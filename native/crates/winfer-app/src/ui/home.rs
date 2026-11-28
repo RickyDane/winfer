@@ -1537,7 +1537,7 @@ impl Root {
         }
         self.home.last_brief = Some(Instant::now());
         let text = HomeEvent::prompt(&format!(
-            "The user opened Home. Give a short brief (3-6 bullets) of what needs them and what happened: agents waiting ({waiting}), reviews ready ({reviews}), open tasks ({open_tasks}), usage left, failures. Look before you write (list_tasks, list_workspaces, usage_status; list_reviews if you have it). No preamble."
+            "The user opened Home. In 1-3 short lines, say what needs them and what failed. Check agents waiting ({waiting}), reviews ready ({reviews}), open tasks ({open_tasks}), usage left and failures, and mention only what matters. Look before you write (list_tasks, list_workspaces, usage_status; list_reviews if you have it). No preamble."
         ))
         .raw;
         self.home.voice_turn = false;
