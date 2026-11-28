@@ -1,0 +1,299 @@
+//! The chat's pictures and pages: what a `show_image` or `show_html` call draws instead of a tool
+//! row. A page can't be drawn by GPUI, so it's rendered offscreen (the browser panel's headless
+//! Chromium, sandboxed) to an image; clicking it opens the page interactive in the file viewer.
+//! See docs/plans/inline-images-html.md.
+
+use super::code_view::{CodeView, Env, OpenLink, alpha, enter, spinner, tip};
+use crate::code::media::{self as calc, Shown};
+use crate::code::state::Item;
+use crate::theme::Colors;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use winfer_backend::media::{self, HtmlSpec};
+
+#[derive(Clone, Debug)]
+enum Snap {
+    Loading,
+    /// The PNG (twice the size) and the CSS px it covers.
+    Ready { file: PathBuf, w: u32, h: u32 },
+    Failed(String),
+}
+
+thread_local! {
+    static DIMS: RefCell<HashMap<PathBuf, Option<(u32, u32)>>> = RefCell::default();
+    static SNAPS: RefCell<HashMap<String, Snap>> = RefCell::default();
+    /// Each page's (html id) last ready snapshot, shown scaled while one for a new width or theme renders.
+    static LAST: RefCell<HashMap<String, String>> = RefCell::default();
+    /// Each page's id by item key (hashing the page every frame would be wasted work).
+    static IDS: RefCell<HashMap<String, (usize, String)>> = RefCell::default();
+    /// The theme's CSS for pages, and whether it's dark (set by `CodeView::render`).
+    static THEME: RefCell<(String, bool)> = RefCell::default();
+    /// Bumped when a snapshot finishes, so rows showing one are measured again.
+    static REVISION: Cell<u64> = const { Cell::new(0) };
+}
+
+fn data_dir() -> PathBuf {
+    winfer_core::backend::data_dir()
+}
+
+/// Part of a media row's signature: changes when a snapshot arrives.
+pub(super) fn revision() -> u64 {
+    REVISION.with(Cell::get)
+}
+
+fn dims(file: &Path) -> Option<(u32, u32)> {
+    DIMS.with(|d| *d.borrow_mut().entry(file.to_path_buf()).or_insert_with(|| image::image_dimensions(file).ok()))
+}
+
+fn hex(h: Hsla) -> String {
+    let r = Rgba::from(h);
+    format!("#{:02x}{:02x}{:02x}", (r.r * 255.0).round() as u8, (r.g * 255.0).round() as u8, (r.b * 255.0).round() as u8)
+}
+
+/// The theme pages get: `media::theme_css` of the chat's colors and fonts.
+pub(super) fn page_theme(c: &Colors, sans: &str, mono: &str) -> (String, bool) {
+    let (bg, card, fg, muted, accent, border, good, warn, bad) = (hex(c.panel), hex(c.raised), hex(c.fg), hex(c.muted), hex(c.accent), hex(c.edge), hex(c.success), hex(c.warning), hex(c.danger));
+    let t = calc::ThemeColors { bg: &bg, card: &card, fg: &fg, muted: &muted, accent: &accent, border: &border, good: &good, warn: &warn, bad: &bad };
+    let dark = !c.light;
+    (media::theme_css(&calc::theme_vars(&t, sans, mono), dark), dark)
+}
+
+fn page_id(key: &str, spec: &HtmlSpec) -> String {
+    IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        match ids.get(key) {
+            Some((len, id)) if *len == spec.html.len() => id.clone(),
+            _ => {
+                let id = spec.id();
+                ids.insert(key.to_string(), (spec.html.len(), id.clone()));
+                id
+            }
+        }
+    })
+}
+
+fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    Some(match media::format_of(bytes)? {
+        "png" => ImageFormat::Png,
+        "jpg" => ImageFormat::Jpeg,
+        "gif" => ImageFormat::Gif,
+        _ => ImageFormat::Webp,
+    })
+}
+
+/// Opens `file` in the chat's full-size preview.
+fn enlarge(view: &WeakEntity<CodeView>, file: &Path, cx: &mut App) {
+    let Some(image) = std::fs::read(file).ok().and_then(|b| Some(Arc::new(Image::from_bytes(image_format(&b)?, b)))) else { return };
+    let _ = view.update(cx, |v, cx| v.show_preview(image, cx));
+}
+
+fn open_link(view: &WeakEntity<CodeView>, link: String, cx: &mut App) {
+    let _ = view.update(cx, |_, cx| cx.emit(OpenLink(link)));
+}
+
+/// A small round button over a picture or page's corner, shown on hover.
+fn corner_button(c: Colors, id: SharedString, icon: IconName, label: &'static str, group: SharedString, on_click: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+    div().id(id).absolute().top(px(8.0)).right(px(8.0)).size(px(26.0)).flex().items_center().justify_center().rounded_md().cursor_pointer()
+        .bg(alpha(c.panel, 0.88)).border_1().border_color(c.edge).text_color(c.fg).opacity(0.0).group_hover(group, |s| s.opacity(1.0))
+        .hover(move |d| d.bg(c.hover)).tooltip(tip(label))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            on_click(cx);
+        })
+        .child(Icon::new(icon).size(px(14.0)))
+}
+
+fn caption(c: Colors, text: Option<&str>) -> Option<Div> {
+    text.map(|t| div().text_size(px(12.0)).line_height(relative(1.45)).text_color(c.muted).child(t.to_string()))
+}
+
+/// A `show_image` call: the picture sized to the column, click to enlarge.
+pub(super) fn image_row(env: &Env, key: &str, s: &Shown) -> AnyElement {
+    let c = env.c;
+    let max = (env.width.min(calc::MAX_WIDTH), calc::MAX_IMAGE_HEIGHT);
+    let group = SharedString::from(format!("cw-img-g-{key}"));
+    let frame = |id: &str, w: f32, h: f32| div().id(SharedString::from(format!("{id}-{key}"))).group(group.clone()).relative().w(px(w)).h(px(h)).flex_shrink_0().rounded_lg().overflow_hidden().border_1().border_color(c.edge).bg(c.raised).cursor_pointer();
+    let body = match (&s.file, s.file.as_deref().and_then(dims), &s.url) {
+        (Some(file), Some((w, h)), _) => {
+            let (w, h) = calc::fit((w as f32, h as f32), max);
+            let (view, view2, big, open) = (env.view.clone(), env.view.clone(), file.clone(), file.display().to_string());
+            frame("cw-img", w, h)
+                .when_some(s.alt.clone(), |d, alt| d.tooltip(tip(alt)))
+                .on_click(move |_, _, cx| enlarge(&view, &big, cx))
+                .child(img(file.clone()).size_full().object_fit(ObjectFit::Contain))
+                .child(corner_button(c, SharedString::from(format!("cw-img-open-{key}")), IconName::PanelRight, "Open in the file viewer", group.clone(), move |cx| open_link(&view2, open.clone(), cx)))
+                .into_any_element()
+        }
+        (None, _, Some(url)) => {
+            let (w, h) = (max.0, (max.0 * 0.5625).min(max.1));
+            let (view, link) = (env.view.clone(), url.clone());
+            frame("cw-img", w, h)
+                .tooltip(tip(s.alt.clone().unwrap_or_else(|| url.clone())))
+                .on_click(move |_, _, cx| open_link(&view, link.clone(), cx))
+                .child(img(SharedUri::from(url.clone())).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element()
+        }
+        _ => div().flex().items_center().gap_2().px_3().py_2().rounded_lg().border_1().border_color(c.edge).bg(c.raised).text_size(px(12.0)).text_color(c.muted)
+            .child(Icon::new(IconName::Image).size(px(14.0)))
+            .child(format!("{} isn't available any more", s.label))
+            .into_any_element(),
+    };
+    enter(env, key, div().w_full().py(px(if env.compact { 3.0 } else { 6.0 })).flex().flex_col().items_start().gap_1p5().child(body).children(caption(c, s.caption.as_deref())))
+}
+
+/// Which snapshot a page shows now: the one for this width and theme, else its last one (scaled).
+fn current(id: &str, want: &str) -> Snap {
+    SNAPS.with(|s| {
+        let s = s.borrow();
+        match s.get(want) {
+            Some(snap @ Snap::Ready { .. }) => snap.clone(),
+            other => {
+                let last = LAST.with(|l| l.borrow().get(id).cloned()).and_then(|k| s.get(&k).cloned()).filter(|s| matches!(s, Snap::Ready { .. }));
+                last.unwrap_or_else(|| other.cloned().unwrap_or(Snap::Loading))
+            }
+        }
+    })
+}
+
+fn want_key(id: &str, width: f32) -> String {
+    THEME.with(|t| calc::snapshot_key(id, &t.borrow().0, calc::render_width(width)))
+}
+
+/// A `show_html` call: its snapshot, click (or the corner button) to open it interactive.
+pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> AnyElement {
+    let c = env.c;
+    let id = page_id(key, spec);
+    let snap = if done { current(&id, &want_key(&id, env.width)) } else { Snap::Loading };
+    let max_w = env.width.min(calc::MAX_WIDTH);
+    let group = SharedString::from(format!("cw-html-g-{key}"));
+    let placeholder_h = spec.height.unwrap_or(160) as f32;
+    let (view, page) = (env.view.clone(), spec.clone());
+    let open = move |cx: &mut App| match write_page(&page) {
+        Ok(file) => open_link(&view, file.display().to_string(), cx),
+        Err(e) => {
+            let _ = view.update(cx, |v, cx| v.notice(format!("Couldn't open the page: {e}"), cx));
+        }
+    };
+    let open = std::rc::Rc::new(open);
+    let body = match snap {
+        Snap::Ready { file, w, h } => {
+            let (dw, dh) = calc::fit((w as f32, h as f32), (max_w, f32::MAX));
+            div().w(px(dw)).h(px(dh)).child(img(file).size_full().object_fit(ObjectFit::Contain))
+        }
+        Snap::Loading => div().w(px(max_w)).h(px(placeholder_h)).flex().items_center().justify_center().gap_2().text_size(px(12.0)).text_color(c.muted)
+            .child(spinner(c.muted, 14.0, SharedString::from(format!("cw-html-spin-{key}"))))
+            .child(if done { "Rendering…" } else { "Writing the page…" }),
+        Snap::Failed(e) => div().w(px(max_w)).h(px(placeholder_h.min(120.0))).flex().flex_col().items_center().justify_center().gap_1().px_4().text_size(px(12.0)).text_color(c.muted)
+            .child("No preview here: click to open it interactive.")
+            .child(div().text_size(px(11.0)).text_color(c.subtle).child(e)),
+    };
+    let title = spec.title.clone().unwrap_or_else(|| "HTML".into());
+    let (o1, o2) = (open.clone(), open);
+    let card = div().id(SharedString::from(format!("cw-html-{key}"))).group(group.clone()).relative().flex_shrink_0().rounded_lg().overflow_hidden().border_1().border_color(c.edge).bg(c.panel).cursor_pointer()
+        .tooltip(tip("Click to open it interactive"))
+        .when(done, |d| d.on_click(move |_, _, cx| o1(cx)))
+        .child(body)
+        .when(done, |d| d.child(corner_button(c, SharedString::from(format!("cw-html-open-{key}")), IconName::PanelRight, "Open interactive in the side panel", group, move |cx| o2(cx))));
+    let head = div().flex().items_center().gap_1p5().text_size(px(12.5)).text_color(c.muted).child(Icon::new(IconName::Code).size(px(13.0))).child(div().text_color(c.fg).child(title));
+    enter(env, key, div().w_full().py(px(if env.compact { 3.0 } else { 6.0 })).flex().flex_col().items_start().gap_1p5().child(head).child(card))
+}
+
+/// The page as the viewer opens it: alone in its own folder (all the viewer serves it), with the
+/// theme of now.
+fn write_page(spec: &HtmlSpec) -> Result<PathBuf, String> {
+    let dir = data_dir().join(media::HTML_DIR).join(spec.id());
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join("index.html");
+    let (css, dark) = THEME.with(|t| t.borrow().clone());
+    let page = media::page(&spec.html, &css, dark);
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(page.as_str()) {
+        std::fs::write(&file, page).map_err(|e| e.to_string())?;
+    }
+    Ok(file)
+}
+
+/// Whether a folder the viewer serves is a chat page's (sandboxed harder: see `viewer/html.rs`).
+pub fn is_chat_page_dir(dir: &Path) -> bool {
+    let root = data_dir().join(media::HTML_DIR);
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canon(dir).starts_with(canon(&root))
+}
+
+impl CodeView {
+    /// Starts the snapshots the chat's finished pages need at `width` in `theme` (from disk when
+    /// rendered before).
+    pub(super) fn request_snapshots(&mut self, items: &[Item], width: f32, theme: (String, bool), cx: &mut Context<Self>) {
+        THEME.with(|t| *t.borrow_mut() = theme.clone());
+        let (css, dark) = theme;
+        for item in items {
+            let Item::Tool { key, name, input, ok: Some(true), .. } = item else { continue };
+            let Some(spec) = calc::html_of(name, input, Some(true)) else { continue };
+            let id = page_id(key, &spec);
+            let render_w = calc::render_width(width);
+            let want = calc::snapshot_key(&id, &css, render_w);
+            if SNAPS.with(|s| s.borrow().contains_key(&want)) {
+                continue;
+            }
+            let cache = data_dir().join("chat-html-cache").join(format!("{want}.png"));
+            if let Some((pw, ph)) = image::image_dimensions(&cache).ok() {
+                ready(&id, &want, Snap::Ready { file: cache, w: pw / 2, h: ph / 2 });
+                continue;
+            }
+            SNAPS.with(|s| s.borrow_mut().insert(want.clone(), Snap::Loading));
+            let page = media::page(&spec.html, &css, dark);
+            let height = spec.height;
+            cx.spawn(async move |this, cx| {
+                let result = tauri::async_runtime::spawn(async move {
+                    use tauri::Manager as _;
+                    let app = crate::backend::app();
+                    let manager = app.state::<winfer_backend::browser::BrowserManager>();
+                    let (png, w, h) = winfer_backend::browser::render_html(app, &manager, &page, render_w, height, calc::MAX_HTML_HEIGHT, dark).await?;
+                    std::fs::create_dir_all(cache.parent().unwrap()).map_err(|e| e.to_string())?;
+                    std::fs::write(&cache, png).map_err(|e| e.to_string())?;
+                    Ok::<_, String>((cache, w, h))
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                let snap = match result {
+                    Ok((file, w, h)) => Snap::Ready { file, w, h },
+                    Err(e) => Snap::Failed(short_error(&e)),
+                };
+                ready(&id, &want, snap);
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+    }
+}
+
+fn ready(id: &str, want: &str, snap: Snap) {
+    if matches!(snap, Snap::Ready { .. }) {
+        LAST.with(|l| l.borrow_mut().insert(id.to_string(), want.to_string()));
+    }
+    SNAPS.with(|s| s.borrow_mut().insert(want.to_string(), snap));
+    REVISION.with(|r| r.set(r.get() + 1));
+}
+
+fn short_error(e: &str) -> String {
+    let e = e.lines().next().unwrap_or(e).trim();
+    if e.chars().count() > 140 { format!("{}…", e.chars().take(140).collect::<String>()) } else { e.to_string() }
+}
+
+/// Where a markdown image in the chat's text comes from: web and data URLs as they are; files
+/// (absolute, `~/`, `file://` or relative to the chat's folder) from disk.
+pub(super) fn markdown_image(uri: &SharedUri, cwd: Option<&str>) -> ImageSource {
+    let u = uri.as_ref();
+    if u.starts_with("http://") || u.starts_with("https://") || u.starts_with("data:") {
+        return ImageSource::from(uri.clone());
+    }
+    let path = super::viewer::percent_decode(u.trim_start_matches("file://"));
+    ImageSource::from(media::resolve(&path, Path::new(cwd.filter(|c| !c.is_empty()).unwrap_or("/"))))
+}

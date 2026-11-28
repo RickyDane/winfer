@@ -29,6 +29,7 @@ mod usage;
 mod usage_history;
 mod vault;
 mod viz;
+mod media;
 mod realtime;
 mod chatgpt_voice;
 mod diagnostics;

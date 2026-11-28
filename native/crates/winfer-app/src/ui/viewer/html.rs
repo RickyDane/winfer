@@ -48,6 +48,27 @@ enum HtmlRoot {
     Remote { peer: String, dir: String },
 }
 
+impl HtmlRoot {
+    /// A chat's `show_html` page: no links out, no navigating away, the sandbox's policy on every
+    /// response (on top of the one in the page).
+    fn sandboxed(&self) -> bool {
+        matches!(self, Self::Local(dir) if crate::ui::media::is_chat_page_dir(dir))
+    }
+}
+
+/// Whether a page in `root` may navigate to `url`: anywhere, except for a chat's page, which stays
+/// on its own folder's files.
+fn may_navigate(root: &HtmlRoot, url: &str) -> bool {
+    if !root.sandboxed() {
+        return true;
+    }
+    let HtmlRoot::Local(dir) = root else { return false };
+    let Some(path) = url.strip_prefix(&origin()) else { return url == "about:blank" };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+    file_for(path).and_then(|f| f.canonicalize().ok()).is_some_and(|f| f.starts_with(dir))
+}
+
 impl Default for HtmlRoot {
     fn default() -> Self {
         Self::Local(PathBuf::new())
@@ -373,6 +394,7 @@ impl ViewerPanel {
             };
             let (tx, rx) = async_channel::unbounded::<String>();
             let popup = tx.clone();
+            let (nav_root, link_root) = (root.clone(), root.clone());
             let built = parent.map_err(|err| err.to_string()).and_then(|parent| {
                 WebViewBuilder::new()
                     .with_asynchronous_custom_protocol(SCHEME.into(), move |_, request, responder| {
@@ -382,7 +404,11 @@ impl ViewerPanel {
                         let range = request.headers().get("range").and_then(|v| v.to_str().ok()).map(str::to_string);
                         match root {
                             HtmlRoot::Local(dir) => {
-                                responder.respond(serve(&dir, &uri_path, query.as_deref(), range.as_deref()));
+                                let mut res = serve(&dir, &uri_path, query.as_deref(), range.as_deref());
+                                if crate::ui::media::is_chat_page_dir(&dir) {
+                                    res.headers_mut().insert("Content-Security-Policy", wry::http::HeaderValue::from_static(winfer_backend::media::CSP));
+                                }
+                                responder.respond(res);
                             }
                             HtmlRoot::Remote { peer, dir } => {
                                 serve_remote_async(peer, dir, uri_path, query, range, responder);
@@ -392,6 +418,7 @@ impl ViewerPanel {
                     .with_ipc_handler(move |request| {
                         let _ = tx.try_send(request.into_body());
                     })
+                    .with_navigation_handler(move |url| may_navigate(&nav_root.lock(), &url))
                     .with_new_window_req_handler(move |url, _| {
                         let _ = popup.try_send(url);
                         NewWindowResponse::Deny
@@ -421,6 +448,9 @@ impl ViewerPanel {
             }
             // Links to other sites (and popups) go to the system browser; local/remote pages open as tabs.
             while let Ok(url) = rx.recv().await {
+                if link_root.lock().sandboxed() {
+                    continue;
+                }
                 let path_part = url.strip_prefix(&origin()).map(|p| p.split(['?', '#']).next().unwrap_or(p));
                 let remote = path_part.and_then(remote_for);
                 let local = if remote.is_none() { path_part.and_then(file_for) } else { None };
@@ -487,6 +517,27 @@ mod tests {
         assert_eq!(rurl, "winferfile://localhost/__remote__/peer1/home/u/my%20site/index.html");
         let rpath = rurl.strip_prefix("winferfile://localhost").unwrap();
         assert_eq!(remote_for(rpath), Some(("peer1".to_string(), "/home/u/my site/index.html".to_string())));
+    }
+
+    #[test]
+    fn chat_pages_stay_on_their_folder() {
+        use super::{HtmlRoot, may_navigate, origin};
+        let pages = winfer_core::backend::data_dir().join(winfer_backend::media::HTML_DIR);
+        let dir = pages.join(format!("test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "x").unwrap();
+        let root = HtmlRoot::Local(dir.clone());
+        assert!(root.sandboxed());
+        let own = format!("{}{}", origin(), url::Url::from_file_path(dir.join("index.html").canonicalize().unwrap()).unwrap().path());
+        assert!(may_navigate(&root, &own));
+        assert!(may_navigate(&root, &format!("{own}#part")));
+        assert!(!may_navigate(&root, "https://example.com/"));
+        assert!(!may_navigate(&root, &format!("{}/etc/hosts", origin())));
+        assert!(!may_navigate(&root, "data:text/html,hi"));
+        // Other pages the viewer shows are as before.
+        let other = HtmlRoot::Local(std::env::temp_dir());
+        assert!(!other.sandboxed() && may_navigate(&other, "https://example.com/"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

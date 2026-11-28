@@ -519,6 +519,11 @@ impl Root {
                         s.add_pane(provider, AddPane { prompt: std::env::var("WINFER_NATIVE_PROMPT").ok(), ..AddPane::default() });
                     }
                 }
+                // Development aid: start on this view ("workspace", "home", "overview").
+                #[cfg(debug_assertions)]
+                if let Ok(view) = std::env::var("WINFER_NATIVE_VIEW") {
+                    s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, _ => View::Workspace });
+                }
                 // Development aid: give the spawned panes these statuses (working:64:Writing tests,
                 // needs::Run prisma migrate?, done:100, …) to check how the UI shows them.
                 #[cfg(debug_assertions)]
