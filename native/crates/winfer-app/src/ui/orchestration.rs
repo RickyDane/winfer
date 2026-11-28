@@ -1,7 +1,7 @@
 //! Race mode, A/B tests, broadcast, recipes and the agent bar (port of `features/orchestration`,
 //! `features/recipes` and `features/overview/AgentBar.tsx`).
 
-use super::commands::{Command, PaneRef, worktree_info};
+use super::commands::{Command, PaneRef, ToastKind, worktree_info};
 use super::review::{self, ReviewStatus, small_button};
 use super::*;
 use crate::model::layout::{PRESETS, Preset, build_preset};
@@ -985,7 +985,8 @@ impl Root {
         self.confirm("Pick winner", detail, "Merge and clean up", window, cx, move |this, cx| {
             let name = this.state.read(cx).provider_name(&winner.provider);
             let branch = info.branch.clone();
-            this.toast(format!("Merging {branch}…"), cx);
+            let key = format!("merge:{branch}");
+            this.toast_progress(key.clone(), format!("Merging `{branch}`…"), cx);
             let message = format!("Changes by {name}");
             cx.spawn(async move |this, cx| {
                 let merged = tauri::async_runtime::spawn(async move {
@@ -1001,7 +1002,7 @@ impl Root {
                 let _ = this.update(cx, |this, cx| {
                     let diff = match merged {
                         Ok(diff) => diff,
-                        Err(err) => return this.toast_err("Merge not possible", err, cx),
+                        Err(err) => return this.toast_update(key, ToastKind::Error, "Merge not possible", Some(err), cx),
                     };
                     this.record_merge_of(&winner, diff.as_ref().map(review::diff_stats), cx);
                     this.set_review_status_for(&winner.id, ReviewStatus::Merged, cx);
@@ -1023,7 +1024,7 @@ impl Root {
                         }
                         s.log_activity(&winner.workspace_id, format!("Race won by {name} ({branch})"), Some(winner.provider.clone()));
                     });
-                    this.toast(format!("Merged {branch}"), cx);
+                    this.toast_done(key, format!("Merged `{branch}`"), cx);
                     this.close_race_results(cx);
                 });
             })

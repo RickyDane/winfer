@@ -372,19 +372,24 @@ impl Toast {
         self
     }
 
+    /// Goes after 2 seconds.
+    pub(super) fn brief(mut self) -> Self {
+        self.life = Some(Duration::from_secs(2));
+        self
+    }
+
     pub(super) fn keyed(mut self, key: impl Into<SharedString>) -> Self {
         self.key = Some(key.into());
         self
     }
 }
 
-/// Errors and toasts with a button stay until dismissed; work in flight waits a minute for its
-/// update; everything else goes after 4 seconds, as before.
+/// Errors and toasts with a button stay until dismissed; everything else goes after 4 seconds.
+/// Keyed progress toasts are the exception: they stay until replaced (see `Toasts::push`).
 pub(super) fn toast_lifetime(kind: ToastKind, has_actions: bool) -> Option<Duration> {
     match kind {
         ToastKind::Error => None,
         _ if has_actions => None,
-        ToastKind::Progress => Some(Duration::from_secs(60)),
         _ => Some(Duration::from_secs(4)),
     }
 }
@@ -452,7 +457,10 @@ impl Toasts {
     /// Adds `toast`, or replaces the one with the same key (or the same title and detail),
     /// restarting its timer. Returns its id.
     pub(super) fn push(&mut self, mut toast: Toast) -> u64 {
-        toast.life = toast_lifetime(toast.kind, !toast.actions.is_empty());
+        // A keyed progress toast waits for its update, however long the work takes. Without a key
+        // nothing can replace it, so it goes like any other. A preset `life` is kept.
+        let waits = toast.kind == ToastKind::Progress && toast.key.is_some();
+        toast.life = toast.life.or_else(|| toast_lifetime(toast.kind, !toast.actions.is_empty()).filter(|_| !waits));
         toast.left = toast.life;
         let same = |t: &Toast| match (&t.key, &toast.key) {
             (Some(a), Some(b)) => a == b,
@@ -473,6 +481,10 @@ impl Toasts {
 
     pub(super) fn dismiss(&mut self, id: u64) {
         self.items.retain(|t| t.id != id);
+        // The deck isn't drawn when empty, so it never reports the pointer leaving.
+        if self.items.is_empty() {
+            self.hovered = false;
+        }
         if self.items.len() <= 3 {
             self.pinned = false;
         }
@@ -610,6 +622,11 @@ impl Root {
         self.push_toast(toast, cx);
     }
 
+    /// Ends the progress toast under `key` with a short "done".
+    pub(super) fn toast_done(&mut self, key: impl Into<SharedString>, title: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.push_toast(Toast::new(ToastKind::Success, title).keyed(key).brief(), cx);
+    }
+
     pub(super) fn push_toast(&mut self, toast: Toast, cx: &mut Context<Self>) -> u64 {
         let id = self.toasts.push(toast);
         self.tick_toasts(cx);
@@ -732,7 +749,7 @@ impl Root {
             .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Ok(())) => {
-                    this.toast_update(format!("merge:{branch}"), ToastKind::Success, format!("Merged `{branch}` into `{base}`"), None, cx);
+                    this.toast_done(format!("merge:{branch}"), format!("Merged `{branch}` into `{base}`"), cx);
                     this.record_merge_of(&pane, stats, cx);
                     this.set_review_status_for(&pane.id, review::ReviewStatus::Merged, cx);
                     this.update_state(cx, |s| s.log_activity(&workspace, format!("Merged {branch} into {base}"), None));
@@ -770,7 +787,7 @@ impl Root {
                 .await;
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(Ok(_)) => this.toast_update(format!("discard:{branch}"), ToastKind::Success, format!("Discarded `{branch}`"), None, cx),
+                        Ok(Ok(_)) => this.toast_done(format!("discard:{branch}"), format!("Discarded `{branch}`"), cx),
                         Ok(Err(err)) => this.toast_update(format!("discard:{branch}"), ToastKind::Error, "Couldn't remove worktree", Some(err.to_string()), cx),
                         Err(err) => this.toast_update(format!("discard:{branch}"), ToastKind::Error, "Couldn't remove worktree", Some(err.to_string()), cx),
                     }
@@ -1294,6 +1311,22 @@ mod tests {
         t.tick(Duration::from_secs(10));
         assert_eq!(t.items.len(), 1);
         t.hovered = false;
+        t.tick(Duration::from_secs(4));
+        assert!(t.items.is_empty());
+    }
+
+    #[test]
+    fn progress_waits_for_its_update_then_done_goes_quickly() {
+        let mut t = Toasts::default();
+        t.push(Toast::new(ToastKind::Progress, "Removing…").keyed("remove"));
+        t.tick(Duration::from_secs(600));
+        assert_eq!(t.items.len(), 1);
+        t.push(Toast::new(ToastKind::Success, "Removed").keyed("remove").brief());
+        assert_eq!(t.items.len(), 1);
+        t.tick(Duration::from_secs(2));
+        assert!(t.items.is_empty());
+        // Nothing can replace an unkeyed one, so it doesn't stay.
+        t.push(Toast::from_text("Sending…"));
         t.tick(Duration::from_secs(4));
         assert!(t.items.is_empty());
     }
