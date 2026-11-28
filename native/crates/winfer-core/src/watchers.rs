@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use winfer_backend::harness::bg;
-use winfer_backend::harness::tools::{kill_tree, shell_command, strip_ansi};
+use winfer_backend::harness::tools::{kill_group, kill_tree, shell_command, strip_ansi};
 
 use crate::reminders::{now_ms, read_json, write_json};
 
@@ -42,6 +42,42 @@ pub struct Spec {
     pub created_at: i64,
     #[serde(default)]
     pub restarts: u32,
+    /// The process it last ran as, to end one a crash left behind.
+    #[serde(default)]
+    pub process: Option<Process>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Process {
+    /// Also its process group (`shell_command` starts one).
+    pub pid: u32,
+    /// When the system says it started, which tells it apart from a later process with its pid.
+    pub started: String,
+}
+
+impl Process {
+    /// Whether this record's group is still ours to kill: `now_started` is the start time of
+    /// whatever has the pid now (None: nothing, or unknown).
+    fn is_leftover(&self, now_started: Option<&str>, own_pid: u32) -> bool {
+        // 0 and 1 would signal far more than one group.
+        self.pid > 1 && self.pid != own_pid && !self.started.is_empty() && now_started == Some(self.started.as_str())
+    }
+}
+
+/// A running process's start time, as `ps` prints it. Not on Windows, where nothing is killed.
+fn start_time(pid: u32) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    let out = std::process::Command::new("ps").args(["-o", "lstart=", "-p", &pid.to_string()]).env("LC_ALL", "C").env("TZ", "UTC").output().ok()?;
+    let started = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !started.is_empty()).then_some(started)
+}
+
+fn kill_leftover(process: &Process) {
+    if process.is_leftover(start_time(process.pid).as_deref(), std::process::id()) {
+        kill_group(process.pid);
+    }
 }
 
 impl Spec {
@@ -74,6 +110,12 @@ impl Registry {
     fn remove(&mut self, id: &str) -> Option<Spec> {
         let i = self.watchers.iter().position(|w| w.id == id)?;
         Some(self.watchers.remove(i))
+    }
+
+    fn set_process(&mut self, id: &str, process: Option<Process>) {
+        if let Some(w) = self.watchers.iter_mut().find(|w| w.id == id) {
+            w.process = process;
+        }
     }
 
     /// Counts a restart of every watcher; those already at the cap are removed and returned.
@@ -117,6 +159,11 @@ struct Running {
 }
 
 impl Running {
+    fn process(&self) -> Option<Process> {
+        let pid = self.child.id();
+        start_time(pid).map(|started| Process { pid, started })
+    }
+
     fn new_output(&mut self) -> Vec<u8> {
         let mut buf = Vec::new();
         if let Ok(mut f) = File::open(&self.log) {
@@ -222,6 +269,8 @@ impl Supervisor {
         let mut ended = Vec::new();
         {
             let mut inner = self.lock();
+            // After a crash the old processes still run: end them, or they'd run twice.
+            inner.registry.watchers.iter().filter_map(|w| w.process.as_ref()).for_each(kill_leftover);
             for spec in inner.registry.count_restarts() {
                 ended.push((spec.clone(), spec.report(&format!("was dropped after {MAX_RESTARTS} restarts"), "")));
             }
@@ -230,6 +279,9 @@ impl Supervisor {
             for spec in inner.registry.watchers.clone() {
                 match self.spawn(&spec) {
                     Ok(running) => {
+                        inner.registry.set_process(&spec.id, running.process());
+                        // At once, so a crash while the others start doesn't lose it.
+                        let _ = self.save(&inner.registry);
                         inner.running.insert(spec.id.clone(), running);
                     }
                     Err(e) => {
@@ -247,17 +299,21 @@ impl Supervisor {
     pub fn start(&self, mut spec: Spec) -> Result<Spec, String> {
         spec.created_at = now_ms();
         spec.restarts = 0;
+        spec.process = None;
         let spec = {
             let mut inner = self.lock();
             if inner.closed {
                 return Err("winfer is quitting".into());
             }
             let spec = inner.registry.add(spec);
-            let started = self.spawn(&spec).and_then(|mut running| match self.save(&inner.registry) {
-                Ok(()) => Ok(running),
-                Err(e) => {
-                    running.kill();
-                    Err(format!("couldn't save it: {e}"))
+            let started = self.spawn(&spec).and_then(|mut running| {
+                inner.registry.set_process(&spec.id, running.process());
+                match self.save(&inner.registry) {
+                    Ok(()) => Ok(running),
+                    Err(e) => {
+                        running.kill();
+                        Err(format!("couldn't save it: {e}"))
+                    }
                 }
             });
             match started {
@@ -432,6 +488,37 @@ mod tests {
         assert_eq!(m.feed(b"booting\nrea"), None);
         assert_eq!(m.feed(b"dy\n"), Some("ready".into()));
         assert_eq!(Matcher::new("").feed(b"anything"), None);
+    }
+
+    #[test]
+    fn only_the_recorded_process_is_a_leftover() {
+        let record = |pid| Process { pid, started: "Sat Nov 28 22:00:00 2026".into() };
+        let same = Some("Sat Nov 28 22:00:00 2026");
+        assert!(record(500).is_leftover(same, 7));
+        // Gone, or its pid went to a later process.
+        assert!(!record(500).is_leftover(None, 7));
+        assert!(!record(500).is_leftover(Some("Sat Nov 28 23:00:00 2026"), 7));
+        // Never groups that would take more with them.
+        assert!(!record(0).is_leftover(same, 7) && !record(1).is_leftover(same, 7) && !record(7).is_leftover(same, 7));
+        assert!(!Process { pid: 500, started: String::new() }.is_leftover(Some(""), 7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resuming_after_a_crash_ends_the_old_process() {
+        let dir = temp("crash");
+        let (crashed, reports) = supervisor(&dir);
+        crashed.start(spec("sleep 30", "")).unwrap();
+        let old = crashed.list()[0].process.clone().unwrap();
+
+        let (next, _) = supervisor(&dir);
+        next.resume();
+        assert_ne!(next.list()[0].process.as_ref().unwrap().pid, old.pid);
+        // The first one still holds the child, so it sees how it ended.
+        poll_until(&crashed, || !reports.lock().unwrap().is_empty());
+        assert!(reports.lock().unwrap()[0].contains("exited with code -1"));
+        next.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

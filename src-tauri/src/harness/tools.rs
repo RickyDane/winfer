@@ -535,18 +535,23 @@ pub fn shell_command(command: &str, cwd: &Path) -> Command {
 }
 
 pub fn kill_tree(child: &mut std::process::Child) {
+    kill_group(child.id());
+    let _ = child.kill();
+}
+
+/// Kills the process group (Windows: tree) of a `shell_command` process by its pid.
+pub fn kill_group(pid: u32) {
     #[cfg(unix)]
     unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
+        libc::kill(-(pid as i32), libc::SIGKILL);
     }
     // PowerShell's children (node, cargo…) outlive it otherwise.
     #[cfg(windows)]
     {
         let mut kill = Command::new("taskkill");
-        kill.args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
+        kill.args(["/T", "/F", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
         let _ = crate::env::no_window(&mut kill).status();
     }
-    let _ = child.kill();
 }
 
 pub fn strip_ansi(s: &str) -> String {
