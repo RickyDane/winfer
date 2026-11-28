@@ -1557,6 +1557,18 @@ pub(super) fn md_style(c: Colors) -> TextViewStyle {
     TextViewStyle::default().table(table).table_head(head)
 }
 
+/// Draws a Home chat's winfer:// links as chips (other chats keep text links).
+pub(super) fn link_chips(env: &Env, key: &str, md: TextView) -> TextView {
+    if env.refs.is_none() {
+        return md;
+    }
+    let view = env.view.clone();
+    let open = Arc::new(move |href, cx: &mut App| {
+        let _ = view.update(cx, |_, cx| cx.emit(OpenLink(href)));
+    });
+    md.plugin(super::root::home_nav::LinkChips { key: key.to_string(), colors: env.c, open })
+}
+
 fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
     let c = env.c;
     let body = if env.remote {
@@ -1564,21 +1576,13 @@ fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
     } else {
         crate::code::links::linkify(text, env.cwd.as_deref())
     };
-    // In Home: "Task 3" drills in; a paired machine's name is a chip.
+    // In Home: "Task 3" drills in and winfer:// links are chips.
     let body = match env.refs.as_deref() {
         Some(refs) => super::root::home_nav::link_refs(&body, refs),
         None => body,
     };
-    let chips = env.refs.is_some() && body.contains(super::root::home_nav::MACHINE_ICON);
     let md = TextView::markdown(SharedString::from(format!("cw-md-{key}")), SharedString::from(body));
-    let md = if chips {
-        let rgba = gpui::Rgba::from(c.accent);
-        let hex = format!("#{:02x}{:02x}{:02x}", (rgba.r * 255.0) as u8, (rgba.g * 255.0) as u8, (rgba.b * 255.0) as u8);
-        let icon = Arc::new(Image::from_bytes(ImageFormat::Svg, super::root::home_nav::machine_icon(&hex).into_bytes()));
-        md.image_source(move |uri| if uri.as_ref() == super::root::home_nav::MACHINE_ICON { ImageSource::Image(icon.clone()) } else { ImageSource::from(uri.clone()) })
-    } else {
-        md
-    };
+    let md = link_chips(env, key, md);
     enter(env, key, div().w_full().py(px(if env.compact { 4.0 } else { 8.0 })).px_0p5().text_size(px(13.5 * env.scale)).line_height(relative(1.62)).text_color(c.fg)
         .child(md.style(md_style(c)).selectable(true).on_link_click({
             let view = env.view.clone();

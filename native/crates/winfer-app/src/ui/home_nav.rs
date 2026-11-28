@@ -4,6 +4,12 @@
 use super::home::TaskMode;
 use crate::code::protocol::Approval;
 use crate::code::state::Item;
+use crate::theme::Colors;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::text::{InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
+use gpui_kit::*;
+use std::sync::Arc;
 
 /// What a task's chat in Home shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,11 +131,8 @@ impl Refs {
     }
 }
 
-/// The inline image a machine chip starts with (see `machine_icon`).
-pub const MACHINE_ICON: &str = "winfer-icon:server";
-
-/// Turns "Task 3" into a link that drills into it and a paired machine's name into a chip
-/// (server icon + name, a link). Code, existing links and their targets stay as they are.
+/// Turns "Task 3" and a paired machine's name into links (drawn as chips, see `LinkChips`).
+/// Code, existing links and their targets stay as they are.
 pub fn link_refs(text: &str, refs: &Refs) -> String {
     if refs.is_empty() {
         return text.to_string();
@@ -187,7 +190,7 @@ fn link_line(line: &str, refs: &Refs, out: &mut String) {
                 }
                 if let Some(m) = refs.machines.iter().filter(|m| !m.is_empty() && line[i..].starts_with(m.as_str()) && boundary_after(line, i + m.len())).max_by_key(|m| m.len()) {
                     out.push_str(&line[plain..i]);
-                    out.push_str(&format!("[![]({MACHINE_ICON}) {m}](winfer://machine/{})", encode(m)));
+                    out.push_str(&format!("[{m}](winfer://machine/{})", encode(m)));
                     i += m.len();
                     plain = i;
                     continue;
@@ -264,16 +267,94 @@ fn encode(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
 }
 
-/// The server icon of a machine chip, as an SVG in `color` (an `#rrggbb`), sized to the text.
-pub fn machine_icon(color: &str) -> String {
-    format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg>"#
-    )
+/// The chip of a machine, task, pane or workspace: an icon and its name, tinted with the accent.
+pub(in crate::ui) fn chip(icon: IconName, label: impl Into<SharedString>, c: Colors) -> Div {
+    div().flex_shrink_0().flex().items_center().gap_1().px_1p5().h(px(18.0)).rounded(px(5.0)).bg(Hsla { a: 0.14, ..c.accent }).text_color(c.accent).text_size(px(10.5)).font_weight(FontWeight::MEDIUM)
+        .child(Icon::new(icon).size(px(10.5)))
+        .child(label.into())
+}
+
+/// The icon of a winfer:// link's chip; None for any other link (it stays a text link).
+fn link_icon(url: &str) -> Option<IconName> {
+    let (kind, rest) = url.strip_prefix("winfer://")?.split_once('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    match kind {
+        "task" => Some(IconName::ListChecks),
+        "pane" => Some(IconName::SquareTerminal),
+        "workspace" => Some(IconName::FolderOpen),
+        "machine" => Some(IconName::Server),
+        _ => None,
+    }
+}
+
+/// The text inside a link, without its markup.
+fn plain_text(nodes: &[markdown_ast::Node], out: &mut String) {
+    for n in nodes {
+        match n {
+            markdown_ast::Node::Text(t) => out.push_str(&t.value),
+            markdown_ast::Node::InlineCode(t) => out.push_str(&t.value),
+            n => plain_text(n.children().map_or(&[], Vec::as_slice), out),
+        }
+    }
+}
+
+struct Link {
+    url: SharedString,
+    icon: IconName,
+    at: usize,
+}
+
+/// Markdown plugin: draws winfer:// links as clickable chips inline in the text.
+pub(in crate::ui) struct LinkChips {
+    pub key: String,
+    pub colors: Colors,
+    /// Gets a clicked chip's target.
+    pub open: Arc<dyn Fn(String, &mut App) + Send + Sync>,
+}
+
+impl MarkdownPlugin for LinkChips {
+    fn name(&self) -> &str {
+        "winfer-link"
+    }
+
+    fn parse(&self, node: &markdown_ast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Link(link) = node else {
+            return None;
+        };
+        let icon = link_icon(&link.url)?;
+        let mut label = String::new();
+        plain_text(&link.children, &mut label);
+        if label.trim().is_empty() {
+            return None;
+        }
+        let at = cx.offset() + link.position.as_ref().map_or(0, |p| p.start.offset);
+        Some(MarkdownNode::new("winfer-link", Link { url: link.url.clone().into(), icon, at }).text(label))
+    }
+
+    fn render_inline(&self, node: &MarkdownNode, _: &InlineRenderContext, _: &mut Window, _: &mut App) -> Option<InlineElement> {
+        let link = node.data::<Link>()?;
+        let (url, open, c) = (link.url.clone(), self.open.clone(), self.colors);
+        let id = format!("wl-{}-{}", self.key, link.at);
+        let selector = id.clone();
+        let pill = chip(link.icon.clone(), node.as_text().to_string(), c)
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .cursor_pointer()
+            .hover(move |d| d.bg(Hsla { a: 0.26, ..c.accent }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| open(url.to_string(), cx));
+        // The label's baseline inside the 18px chip, so it sits on the text's.
+        Some(InlineElement::new(pill).with_baseline(px(13.0)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::prelude::v1::test;
+    use gpui_kit::component::text::TextView;
 
     fn refs() -> Refs {
         Refs { tasks: vec![1, 2, 12], machines: vec!["mac-studio".into(), "hetzner-01".into(), "mac".into()] }
@@ -302,9 +383,47 @@ mod tests {
     }
 
     #[test]
-    fn machines_become_chips_longest_name_first() {
+    fn machines_become_links_longest_name_first() {
         let out = link_refs("Started on mac-studio, and mac.", &refs());
-        assert_eq!(out, format!("Started on [![]({MACHINE_ICON}) mac-studio](winfer://machine/mac-studio), and [![]({MACHINE_ICON}) mac](winfer://machine/mac)."));
+        assert_eq!(out, "Started on [mac-studio](winfer://machine/mac-studio), and [mac](winfer://machine/mac).");
+    }
+
+    struct Chat(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Render for Chat {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicked = self.0.clone();
+            let open = Arc::new(move |href, _: &mut App| clicked.lock().unwrap().push(href));
+            let colors = crate::theme::colors("dark");
+            div().w(px(400.0)).child(TextView::markdown("md", "See [Task 2](winfer://task/2) now.").selectable(true).plugin(LinkChips { key: "k".into(), colors, open }))
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_a_chip_opens_its_target(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let clicked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_, vcx) = cx.add_window_view(|_, _| Chat(clicked.clone()));
+        // The markdown parses in the background, then the chip needs a draw.
+        for _ in 0..2 {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        let chip = vcx.debug_bounds("wl-k-4").expect("the chip is drawn");
+        vcx.simulate_click(chip.center(), Modifiers::default());
+        assert_eq!(*clicked.lock().unwrap(), ["winfer://task/2"]);
+    }
+
+    #[test]
+    fn only_winfer_targets_get_chips() {
+        for url in ["winfer://task/2", "winfer://pane/api/2", "winfer://workspace/api", "winfer://machine/mac"] {
+            assert!(link_icon(url).is_some(), "{url}");
+        }
+        for url in ["https://x.dev/task/2", "winfer://localhost/x.js", "winfer://task/", "src/main.rs"] {
+            assert!(link_icon(url).is_none(), "{url}");
+        }
     }
 
     #[test]
