@@ -3,7 +3,7 @@
 //! as expandable cards, the app's own prompts as muted dividers, and "[silent]" answers hidden
 //! (their event shows "handled"). Only the rendering changes: the orchestrator got the raw text.
 
-use super::code_view::{DisplayRow, Env, OpenLink, alpha, enter, md_style, toggle_body, toggle_chevron};
+use super::code_view::{DisplayRow, Env, OpenLink, alpha, enter, link_chips, md_style, toggle_body, toggle_chevron};
 use crate::code::home_event::{self, EventKind, HomeEvent};
 use crate::code::state::Item;
 use crate::theme::Colors;
@@ -273,6 +273,7 @@ fn report_card(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> An
             let _ = view.update(cx, |_, cx| cx.emit(OpenLink(href)));
         }
     });
+    let md = link_chips(env, &key, md);
     let body = div().pl(px(36.0)).pr_3().pb_2p5().text_size(px(12.5 * env.scale)).line_height(relative(1.55)).text_color(c.muted).child(md)
         .when(!open, |d| d.max_h(px(64.0)).overflow_hidden());
     div().w_full().flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised).overflow_hidden().text_size(px(12.5 * env.scale))
