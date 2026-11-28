@@ -41,37 +41,6 @@ fn section(c: Colors, title: &str, count: Option<usize>) -> Div {
         .children(count.filter(|n| *n > 0).map(|n| div().font_weight(FontWeight::NORMAL).child(n.to_string())))
 }
 
-/// Markdown as one line of plain text (task cards): headings, quotes, list marks, emphasis,
-/// code marks and link targets dropped, whitespace collapsed.
-fn one_line(md: &str) -> String {
-    let mut out = String::new();
-    for line in md.lines() {
-        let mut l = line.trim().trim_start_matches(['#', '>']).trim_start();
-        if l.starts_with("```") {
-            continue;
-        }
-        l = ["- ", "* ", "+ "].iter().find_map(|m| l.strip_prefix(m)).unwrap_or(l);
-        let l = l.replace("**", "").replace("~~", "").replace('`', "");
-        let mut rest = l.as_str();
-        let mut text = String::new();
-        // [text](url) → text
-        while let Some((before, after)) = rest.split_once("](") {
-            let Some((open, (_, tail))) = before.rfind('[').zip(after.split_once(')')) else { break };
-            text.push_str(&before[..open]);
-            text.push_str(&before[open + 1..]);
-            rest = tail;
-        }
-        text.push_str(rest);
-        for word in text.split_whitespace() {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(word);
-        }
-    }
-    out
-}
-
 /// Something waiting for the user in a task: (task id, the agent pane to open, what it asks).
 type Waiting = (String, Option<String>, String);
 
@@ -275,7 +244,7 @@ impl Root {
             .when(!picked, |d| d.text_color(c.fg).font_weight(FontWeight::MEDIUM))
             .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(None), cx)))
             .child(div().flex_shrink_0().child(t.title()))
-            .child(div().min_w_0().max_w(px(320.0)).truncate().text_color(if picked { c.subtle } else { c.muted }).font_weight(FontWeight::NORMAL).child(t.goal.clone()));
+            .child(div().min_w_0().max_w(px(320.0)).truncate().text_color(if picked { c.subtle } else { c.muted }).font_weight(FontWeight::NORMAL).child(home_nav::one_line(&t.goal)));
         let crumbs = div().flex().items_center().gap_0p5().min_w_0().overflow_hidden().child(home_crumb).child(sep()).child(task_crumb).when(picked, |d| {
             let status = match &who {
                 Who::Pane(id) => self.state.read(cx).pane(id).map(|p| p.status).unwrap_or_default(),
@@ -576,8 +545,8 @@ impl Root {
             let tile = tile.map(|p| (None, "Orchestrator".to_string(), first(self.code_models.get(&p.id)), p.status == AgentStatus::NeedsInput));
             let all: Vec<_> = std::iter::once((None, "Orchestrator".to_string(), orch, false)).chain(agents).chain(tile).collect();
             let askers: Vec<home_nav::Asker> = all.iter().map(|(pane, name, a, needs)| home_nav::Asker { pane: pane.clone(), name: name.clone(), approval: a.as_ref(), needs_input: *needs }).collect();
-            let needs_you = (t.stage == Stage::NeedsYou).then_some(t.summary.as_str());
-            out.extend(home_nav::task_waiting(&t.title(), &askers, needs_you).into_iter().map(|(pane, text)| (t.id.clone(), pane, text)));
+            let needs_you = (t.stage == Stage::NeedsYou).then(|| home_nav::one_line(&t.summary));
+            out.extend(home_nav::task_waiting(&t.title(), &askers, needs_you.as_deref()).into_iter().map(|(pane, text)| (t.id.clone(), pane, text)));
         }
         out
     }
@@ -590,11 +559,13 @@ impl Root {
         let mut row = div().flex_1().min_w_0().flex().flex_wrap().items_center().gap_1p5();
         for (i, (task, agent, text)) in waiting.iter().take(4).enumerate() {
             let (task, agent) = (task.clone(), agent.clone());
+            let tip = text.clone();
             row = row.child(
                 div()
                     .id(SharedString::from(format!("home-wait-{i}")))
+                    .min_w_0()
                     .max_w(px(360.0))
-                    .truncate()
+                    .overflow_hidden()
                     .h(px(22.0))
                     .px_2()
                     .flex()
@@ -605,7 +576,9 @@ impl Root {
                     .cursor_pointer()
                     .hover(move |d| d.bg(Hsla { a: 0.2, ..c.warning }))
                     .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task, Some(agent.clone()), cx)))
-                    .child(text.clone()),
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    // The ellipsis needs a block of its own: bare text in a flex box is only clipped.
+                    .child(div().min_w_0().truncate().child(text.clone())),
             );
         }
         if waiting.len() > 4 {
@@ -680,8 +653,8 @@ impl Root {
             let meta_tip = if t.model_note.is_empty() { meta.clone() } else { format!("{meta}: {}", t.model_note) };
             // The workspace of a remote task already names its machine.
             let machine = t.machine.as_deref().and_then(machine_name).filter(|m| !t.workspace.starts_with(&format!("{m}/")));
-            let goal = one_line(&t.goal);
-            let summary = one_line(&t.summary);
+            let goal = home_nav::one_line(&t.goal);
+            let summary = home_nav::one_line(&t.summary);
             sec = sec.child(
                 div()
                     .id(SharedString::from(format!("home-task-{}", t.id)))
@@ -915,16 +888,5 @@ impl Root {
         if home_settings(s).open_on_launch && s.view() == View::Workspace {
             self.update_state(cx, |s| s.set_view(View::Home));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::one_line;
-
-    #[test]
-    fn one_line_strips_markdown() {
-        assert_eq!(one_line("## Result\n\n**Why** it `failed`:\n- see [the log](http://x/y)\n"), "Result Why it failed: see the log");
-        assert_eq!(one_line("a [b] c_d 2 * 3"), "a [b] c_d 2 * 3");
     }
 }

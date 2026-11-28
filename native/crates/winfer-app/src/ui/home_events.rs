@@ -189,7 +189,7 @@ fn event_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> AnyE
     if let Some(b) = &e.branch {
         row = row.child(chip(env, Some(IconName::GitBranch), b));
     }
-    let detail = e.detail.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+    let detail = e.detail.lines().map(super::root::home_nav::one_line).find(|l| !l.is_empty()).unwrap_or_default();
     let what = match e.kind {
         EventKind::Finished => "finished",
         EventKind::NeedsInput => "needs input",
@@ -211,7 +211,7 @@ fn event_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> AnyE
                 }
             }
         }
-        EventKind::Info => row = row.child(div().min_w_0().truncate().child(e.summary())),
+        EventKind::Info => row = row.child(div().min_w_0().truncate().child(super::root::home_nav::one_line(&e.summary()))),
         _ => {
             row = row.child(div().flex_shrink_0().child(format!("{what}{}", if detail.is_empty() { "" } else { ":" })));
             if !detail.is_empty() {

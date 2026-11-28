@@ -54,36 +54,18 @@ pub fn latest_reply(items: &[Item]) -> Option<String> {
         Item::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
         _ => None,
     })?;
-    // The reply's lines (list items too) read as one.
-    let line = text.lines().map(|l| l.trim().trim_start_matches(['#', '-', '*', '>', ' '])).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-    if line.is_empty() {
+    let plain = one_line(text);
+    if plain.is_empty() {
         return None;
     }
-    let plain: String = line.replace("**", "").replace('`', "");
-    // Links read as their text.
-    let plain = strip_links(&plain);
     Some(if plain.chars().count() > 160 { format!("{}…", plain.chars().take(159).collect::<String>().trim_end()) } else { plain })
-}
-
-fn strip_links(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(start) = rest.find('[') {
-        let Some(mid) = rest[start..].find("](").map(|m| start + m) else { break };
-        let Some(end) = rest[mid..].find(')').map(|e| mid + e) else { break };
-        out.push_str(&rest[..start]);
-        out.push_str(&rest[start + 1..mid]);
-        rest = &rest[end + 1..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// What an approval asks, in a line: its first question, or the command it wants to run.
 pub fn ask_text(a: &Approval) -> String {
     match a.questions.first() {
-        Some(q) if !q.question.is_empty() => q.question.clone(),
-        Some(q) => q.header.clone(),
+        Some(q) if !q.question.is_empty() => one_line(&q.question),
+        Some(q) => one_line(&q.header),
         None => format!("wants to run {}", if a.title.is_empty() { &a.tool } else { &a.title }),
     }
 }
@@ -350,6 +332,68 @@ impl MarkdownPlugin for LinkChips {
     }
 }
 
+/// Markdown as one line of plain text (task cards, banner, rows): headings, quotes, list marks, emphasis,
+/// code marks and link targets dropped, whitespace collapsed.
+pub fn one_line(md: &str) -> String {
+    let mut out = String::new();
+    for line in md.lines() {
+        let mut l = line.trim().trim_start_matches(['#', '>']).trim_start();
+        if l.starts_with("```") {
+            continue;
+        }
+        l = ["- ", "* ", "+ "].iter().find_map(|m| l.strip_prefix(m)).unwrap_or(l);
+        // Emphasis only outside code spans (the even parts between backticks).
+        let l: String = l.split('`').enumerate().map(|(i, part)| if i % 2 == 0 { strip_italics(&part.replace("**", "").replace("~~", "")) } else { part.to_string() }).collect();
+        let mut rest = l.as_str();
+        let mut text = String::new();
+        // [text](url) → text
+        while let Some((before, after)) = rest.split_once("](") {
+            let Some((open, (_, tail))) = before.rfind('[').zip(after.split_once(')')) else { break };
+            text.push_str(&before[..open]);
+            text.push_str(&before[open + 1..]);
+            rest = tail;
+        }
+        text.push_str(rest);
+        for word in text.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+/// Drops the marks of `*italic*` and `_italic_`; a lone mark, or one inside a word, stays.
+fn strip_italics(s: &str) -> String {
+    let mut chars: Vec<char> = s.chars().collect();
+    for mark in ['*', '_'] {
+        let alone = |c: &[char], i: usize| c[i] == mark && (i == 0 || c[i - 1] != mark) && c.get(i + 1) != Some(&mark);
+        let edge = |c: Option<&char>| c.is_none_or(|c| !c.is_alphanumeric() && *c != '/');
+        let text = |c: Option<&char>| c.is_some_and(|c| !c.is_whitespace());
+        let (mut open, mut drop) = (None, Vec::new());
+        for i in 0..chars.len() {
+            if !alone(&chars, i) {
+                continue;
+            }
+            let before = i.checked_sub(1).and_then(|p| chars.get(p));
+            let after = chars.get(i + 1);
+            match open {
+                Some(o) if text(before) && edge(after) => {
+                    drop.extend([o, i]);
+                    open = None;
+                }
+                _ if edge(before) && text(after) && after != Some(&'.') => open = Some(i),
+                _ => {}
+            }
+        }
+        for i in drop.into_iter().rev() {
+            chars.remove(i);
+        }
+    }
+    chars.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,5 +543,13 @@ mod tests {
         assert_eq!(ask_text(&q), "Export scope");
         assert_eq!(task_waiting("Task 5", &[], Some("")), vec![(None, "Task 5: needs you".to_string())]);
         assert!(task_waiting("Task 5", &[], None).is_empty());
+    }
+
+    #[test]
+    fn one_line_strips_markdown() {
+        assert_eq!(one_line("## Result\n\n**Why** it `failed`:\n- see [the log](http://x/y)\n"), "Result Why it failed: see the log");
+        assert_eq!(one_line("a [b] c_d 2 * 3"), "a [b] c_d 2 * 3");
+        assert_eq!(one_line("*all* _green_, (**tests**) done"), "all green, (tests) done");
+        assert_eq!(one_line("run `__init__ *a*` on *.rs and src/*, my_var_ 2*3"), "run __init__ *a* on *.rs and src/*, my_var_ 2*3");
     }
 }

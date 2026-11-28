@@ -518,7 +518,7 @@ impl Root {
                     .child(div().font_weight(FontWeight::NORMAL).text_color(c.subtle).font_family(mono.clone()).child(waiting.len().to_string())));
             let s = self.state.read(cx);
             for p in &waiting {
-                let ask = s.progress.get(&p.id).and_then(|e| e.step.clone()).unwrap_or_else(|| "Waiting for your input".into());
+                let ask = s.progress.get(&p.id).and_then(|e| e.step.as_deref()).map_or_else(|| "Waiting for your input".to_string(), super::home_nav::one_line);
                 let (focus, approve, close) = (p.id.clone(), p.id.clone(), p.id.clone());
                 sec = sec.child(
                     div().id(SharedString::from(format!("need-{}", p.id))).flex().items_center().gap(px(9.0)).rounded_md().px_1p5().py(px(7.0)).cursor_pointer()
