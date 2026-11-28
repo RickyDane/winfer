@@ -102,6 +102,17 @@ fn after_words(text: &str, skip: usize) -> String {
     }
 }
 
+/// Whether a request is only "stop" (after "Hey Jarvis, stop", over winfer's voice): stopping was
+/// all it asked for, so nothing goes on to live voice or Home.
+pub fn dismissal(request: &str) -> bool {
+    const ONLY: &[&str] = &["stop", "stopp", "halt", "quiet", "be quiet", "shut up", "silence", "enough", "cancel", "never mind", "nevermind", "thanks", "thank you", "ok", "okay", "pause", "ruhe", "sei still", "still", "genug", "abbrechen", "schon gut", "danke", "egal"];
+    let said: Vec<String> = words(request).into_iter().map(|(w, ..)| w).collect();
+    let said = said.join(" ");
+    let said = said.strip_prefix("please ").or_else(|| said.strip_prefix("bitte ")).unwrap_or(&said);
+    let said = said.strip_suffix(" please").or_else(|| said.strip_suffix(" bitte")).unwrap_or(said);
+    ONLY.contains(&said) || ONLY.iter().any(|w| said.split(' ').all(|part| part == *w))
+}
+
 /// Opens on sound clearly above the room's noise floor and closes after `HANGOVER` of quiet.
 #[derive(Debug, Default)]
 pub struct Gate {
@@ -221,8 +232,8 @@ impl Detector {
         Self { phrase: Phrase::new(phrase), gate: Gate::default(), barge: Barge::default(), capture: None, task: 0, fired: false }
     }
 
-    #[cfg(test)]
-    fn capturing(&self) -> bool {
+    /// Hearing a request after a wake.
+    pub fn capturing(&self) -> bool {
         self.capture.is_some()
     }
 
@@ -354,6 +365,16 @@ mod tests {
         let mut d = Detector::new(DEFAULT_PHRASE);
         assert_eq!(d.text(1, "Jarvis stop", false), None);
         assert!(!d.capturing());
+    }
+
+    #[test]
+    fn stop_alone_is_a_dismissal() {
+        for said in ["stop", "Stop.", "stopp!", "please stop", "Be quiet", "sei still", "never mind", "stop stop"] {
+            assert!(dismissal(said), "{said}");
+        }
+        for said in ["", "stop the build", "which agents are running?", "don't stop"] {
+            assert!(!dismissal(said), "{said}");
+        }
     }
 
     #[test]

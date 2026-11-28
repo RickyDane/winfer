@@ -39,6 +39,8 @@ pub(super) struct WakeUi {
     /// It failed: off until the setting is switched off and on (or the phrase changes).
     failed: Option<String>,
     target: Option<Target>,
+    /// The wake started live voice (rather than finding it on and muted).
+    started_live: bool,
     heard: String,
     /// Held while live voice has the microphone (on and not muted).
     live_pause: Option<wake::Pause>,
@@ -128,7 +130,8 @@ impl Root {
                 self.wake.heard = request;
                 let was_on = self.live_voice_on();
                 self.wake.target = Some(if self.voice_for_wake_ok(window, cx) { Target::Live } else { Target::Conductor });
-                if !was_on && self.wake.target == Some(Target::Live) {
+                self.wake.started_live = !was_on && self.wake.target == Some(Target::Live);
+                if self.wake.started_live {
                     self.wake.idle = Some(detect::Idle::new(Instant::now(), IDLE_AFTER));
                 }
             }
@@ -163,7 +166,19 @@ impl Root {
         self.wake.state = WakeState::Waiting;
         #[cfg(debug_assertions)]
         if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
-            eprintln!("[wake] request for {}: {text:?}", if target == Target::Live && self.live_voice_on() { "live voice" } else { "Home" });
+            let to = if detect::dismissal(&text) { "nobody (a dismissal)" } else if target == Target::Live && self.live_voice_on() { "live voice" } else { "Home" };
+            eprintln!("[wake] request for {to}: {text:?}");
+        }
+        // "Hey Jarvis, stop": the playback stopped on the wake already; that was all.
+        if detect::dismissal(&text) {
+            if target == Target::Live && self.live_voice_on() {
+                if self.wake.started_live {
+                    self.stop_voice(cx);
+                } else {
+                    self.voice_unhear(cx);
+                }
+            }
+            return;
         }
         if target == Target::Live && self.live_voice_on() {
             self.voice_heard(text, cx);

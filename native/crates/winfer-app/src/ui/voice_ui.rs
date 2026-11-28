@@ -279,6 +279,13 @@ impl Root {
         cx.notify();
     }
 
+    /// The wake listener heard nothing to pass on: live voice stays muted as the user left it.
+    pub(super) fn voice_unhear(&mut self, cx: &mut Context<Self>) {
+        self.voice.hearing = false;
+        self.voice.heard = None;
+        cx.notify();
+    }
+
     pub(super) fn stop_voice(&mut self, cx: &mut Context<Self>) {
         self.voice.epoch += 1;
         self.voice.hearing = false;

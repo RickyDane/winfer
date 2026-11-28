@@ -79,7 +79,14 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
         return 0;
     }
     let l = unsafe { &*(ctx as *const Listener) };
-    let (feed, action) = l.detector.lock().level(rms, secs, crate::playback::is_playing());
+    let playing = crate::playback::is_playing();
+    let mut detector = l.detector.lock();
+    let (feed, action) = detector.level(rms, secs, playing);
+    // The user is saying what they need: whatever starts playing now (a spoken update) waits.
+    if playing && detector.capturing() {
+        crate::playback::stop_all();
+    }
+    drop(detector);
     if let Some(a) = action {
         l.act(a);
     }
