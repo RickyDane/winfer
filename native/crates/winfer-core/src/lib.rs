@@ -22,6 +22,7 @@ pub mod status;
 pub mod terminal;
 pub mod theme;
 pub mod version;
+pub mod worktree_cleanup;
 
 pub mod code {
     pub mod bg_note;

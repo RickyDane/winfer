@@ -58,6 +58,8 @@ mod sidebar;
 pub(super) mod pane_header;
 #[path = "worktrees.rs"]
 mod worktrees;
+#[path = "cleanup.rs"]
+mod cleanup;
 #[path = "accounts.rs"]
 mod accounts;
 #[path = "usage_page.rs"]
@@ -480,6 +482,7 @@ impl Root {
                     this.tick_progress(cx);
                     this.tick_meters(cx);
                     this.tick_worktrees(cx);
+                    this.tick_cleanup(cx);
                     this.tick_failover(cx);
                     this.deliver_bg_notes(cx);
                     this.tick_home(cx);

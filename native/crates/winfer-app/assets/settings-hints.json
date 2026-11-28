@@ -1,4 +1,5 @@
 {
+"Auto-clean merged worktrees": "Removes an agent's worktree and branch once its work is merged, squash-merged or pushed. Only when it has no uncommitted files and no pane uses it. Remote branches are never touched.",
 "Use TUI style": "New WinferCode panes show the terminal UI. Turn off for the web interface (timeline of tool calls, inline diffs and approvals). Same sessions, settings and hooks; open panes keep what they started with.",
 "Context meter": "How full the context window is, in the status line. Click it for the breakdown (also /cost).",
 "Cost": "The session's cost in the status line, when the backend reports one (API pricing; your plan may cover it).",

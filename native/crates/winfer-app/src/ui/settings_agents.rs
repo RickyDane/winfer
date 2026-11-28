@@ -14,7 +14,7 @@ const PAGE: &str = "agents";
 /// Which tab a search hit on the Agents page opens.
 pub(super) fn tab_for_label(label: &str) -> &'static str {
     match label {
-        "New panes" | "Default agent" | "Always open new agents in their own worktree" => "panes",
+        "New panes" | "Default agent" | "Always open new agents in their own worktree" | "Auto-clean merged worktrees" => "panes",
         "System prompt" | "Instructions for every agent" => "prompt",
         "Agent tools" => "tools",
         "Review" | "Review & progress" | "Run tests when an agent finishes" | "Screenshot the dev server" | "Session progress" | "Estimate how far working agents are" | "Estimate progress" | "Check every" => "review",
@@ -429,7 +429,14 @@ impl Root {
                     Some("Each new agent gets its own git worktree, so agents can't overwrite each other's files. Saved for this workspace only."), toggle, true)))
         });
 
-        div().flex().flex_col().gap_4().child(head).child(grid).children(fallback_note).child(fallback).children(worktree)
+        let clean = super::cleanup::auto_clean(&s);
+        let clean_toggle = self.toggle("auto-clean-worktrees", clean, c, cx, move |this, cx| this.set_rest("worktrees", "autoClean", json!(!clean), cx));
+        let clean_mark = self.reset_mark("worktrees.autoClean", c, cx);
+        let cleanup = div().flex().flex_col().gap_4()
+            .child(heading(c, "All workspaces", vec![], None))
+            .child(panel(c).child(option_row(c, IconName::GitBranch, "Auto-clean merged worktrees", clean_mark, super::settings_harness::hint("Auto-clean merged worktrees").as_deref(), clean_toggle, true)));
+
+        div().flex().flex_col().gap_4().child(head).child(grid).children(fallback_note).child(fallback).children(worktree).child(cleanup)
     }
 
     /// System prompt: the editor, always open.

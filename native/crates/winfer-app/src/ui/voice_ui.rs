@@ -372,10 +372,11 @@ impl Root {
                 if commands.is_empty() {
                     return Ok("Nothing to do with those arguments.".into());
                 }
+                let asks = matches!(commands.first(), Some(Command::MergeWorktree(_) | Command::DiscardWorktree(_)));
                 for c in commands {
                     self.execute(c, window, cx);
                 }
-                Ok("Done.".into())
+                Ok(if asks { "Not done yet: winfer is asking the user to confirm in a dialog (only if the pane has a worktree). Don't say it happened.".into() } else { "Done.".into() })
             }
             other => Err(format!("Unknown tool {other}")),
         }

@@ -548,7 +548,7 @@ impl Root {
 
     /// A pane's worktree was merged back: its task counts it (and is Merged once all are in).
     pub(super) fn home_worktree_merged(&mut self, pane: &Pane, cx: &mut Context<Self>) {
-        let Some(path) = pane.worktree.as_ref().map(|w| w.path.clone()) else { return };
+        let Some((path, base)) = pane.worktree.as_ref().map(|w| (w.path.clone(), w.base.clone())) else { return };
         self.load_home(cx);
         let mut changed = false;
         for t in &mut self.home.tasks {
@@ -568,6 +568,7 @@ impl Root {
             self.settle_home_tasks(cx);
             cx.notify();
         }
+        self.cleanup_after_merge(&path, &base, cx);
     }
 
     pub(super) fn save_home(&mut self, cx: &mut Context<Self>) {
@@ -1589,6 +1590,20 @@ impl Root {
         let panes = |s: &AppState| -> HashSet<String> { s.workspaces.iter().find(|w| w.id == ws_id).map(|w| w.panes.iter().map(|p| p.id.clone()).collect()).unwrap_or_default() };
         let before = panes(self.state.read(cx));
         let commands = voice_tools::registry_commands(tool, args, &self.voice_context(cx));
+        // Merging and discarding only start here (winfer asks in a dialog): find the pane now,
+        // so a bad target fails instead of reading as done.
+        let asks = commands.as_ref().ok().and_then(|c| match c.first() {
+            Some(Command::MergeWorktree(t)) => Some((true, t.clone())),
+            Some(Command::DiscardWorktree(t)) => Some((false, t.clone())),
+            _ => None,
+        });
+        let asked = asks.map(|(merge, t)| {
+            let pane = self.resolve_pane(&t, cx).filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.worktree.is_some()));
+            (merge, pane)
+        });
+        if let Some((true, Some(pane))) = &asked {
+            self.worktrees.cleanup.merge_waiters.insert(pane.clone(), orch_pane.to_string());
+        }
         if let Ok(commands) = &commands {
             for c in commands.iter().cloned() {
                 self.execute(c, window, cx);
@@ -1602,6 +1617,12 @@ impl Root {
             Err(e) => return Some(Err(e)),
             Ok(c) if c.is_empty() => return Some(Ok("Nothing to do with those arguments.".into())),
             Ok(_) => {}
+        }
+        match asked {
+            Some((_, None)) => return Some(Err("Not done: that pane doesn't exist or has no worktree of its own.".into())),
+            Some((true, _)) => return Some(Ok(format!("Not merged yet{note}: winfer is asking the user to confirm in a dialog. A [winfer] message tells you the outcome; don't report it as merged before that."))),
+            Some((false, _)) => return Some(Ok(format!("Not discarded yet{note}: winfer is asking the user to confirm in a dialog."))),
+            None => {}
         }
         let started: Vec<String> = panes(self.state.read(cx)).difference(&before).cloned().collect();
         for id in &started {
@@ -1672,6 +1693,9 @@ impl Root {
         }
         self.home.remote_watch.remove(id);
         self.settle_home_tasks(cx);
+        if stage == Stage::Merged {
+            self.cleanup_worktrees(cx);
+        }
     }
 
     pub(super) fn tasks_text(&self, all: bool, cx: &App) -> String {

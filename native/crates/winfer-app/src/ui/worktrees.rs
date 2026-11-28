@@ -143,6 +143,7 @@ pub(super) struct WorktreesUi {
     /// Each workspace's panes in worktrees, to re-list when one closes.
     owned: HashMap<String, usize>,
     seconds: u64,
+    pub cleanup: super::cleanup::Cleanup,
 }
 
 impl Root {
@@ -161,6 +162,13 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// Re-lists a workspace's worktrees, if they're listed at all.
+    pub(super) fn refresh_worktrees(&mut self, ws: &Workspace, cx: &mut Context<Self>) {
+        if self.worktrees.found.contains_key(&ws.id) {
+            self.list_worktrees(ws, cx);
+        }
     }
 
     /// Every second: re-lists expanded workspaces' worktrees now and then, and after agents come and go.

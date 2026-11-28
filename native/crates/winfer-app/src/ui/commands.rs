@@ -718,6 +718,7 @@ impl Root {
             };
             let Ok(answer) = cx.update(|window, cx| window.prompt(PromptLevel::Info, "Merge worktree", Some(&question), &[PromptButton::Ok(button.into()), PromptButton::Cancel("Cancel".into())], cx)) else { return };
             if answer.await != Ok(0) {
+                let _ = this.update(cx, |this, cx| this.merge_outcome(&pane.id, format!("{branch} was not merged: the user cancelled."), cx));
                 return;
             }
             let _ = this.update(cx, |this, cx| this.toast_progress(format!("merge:{branch}"), format!("Merging `{branch}` into `{base}`…"), cx));
@@ -735,10 +736,18 @@ impl Root {
                     this.record_merge_of(&pane, stats, cx);
                     this.set_review_status_for(&pane.id, review::ReviewStatus::Merged, cx);
                     this.update_state(cx, |s| s.log_activity(&workspace, format!("Merged {branch} into {base}"), None));
+                    this.merge_outcome(&pane.id, format!("Merged {branch} into {base}."), cx);
                     this.home_worktree_merged(&pane, cx);
                 }
-                Ok(Err(err)) => this.toast_update(format!("merge:{branch}"), ToastKind::Error, "Merge not possible", Some(err.to_string()), cx),
-                Err(err) => this.toast_update(format!("merge:{branch}"), ToastKind::Error, "Merge not possible", Some(err.to_string()), cx),
+                result => {
+                    let err = match result {
+                        Ok(Err(err)) => err.to_string(),
+                        Err(err) => err.to_string(),
+                        Ok(Ok(())) => return,
+                    };
+                    this.merge_outcome(&pane.id, format!("{branch} was not merged: {err}"), cx);
+                    this.toast_update(format!("merge:{branch}"), ToastKind::Error, "Merge not possible", Some(err), cx);
+                }
             });
         })
         .detach();

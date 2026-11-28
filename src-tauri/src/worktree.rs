@@ -119,7 +119,7 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<V
     })
 }
 
-fn git_with_timeout(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub fn git_with_timeout(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let out = run_git(dir, args, timeout)?;
     if out.code == Some(0) {
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
@@ -513,6 +513,13 @@ pub fn merge(info: &WorktreeInfo) -> Result<String, String> {
             "The worktree has uncommitted changes. Ask the agent to commit them first.".into(),
         );
     }
+    // The agent may have switched branches: merging `info.branch` would leave its commits out
+    // and still report success.
+    let working_on = git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
+    if working_on != info.branch {
+        let now = if working_on.is_empty() { "a detached commit".to_string() } else { format!("“{working_on}”") };
+        return Err(format!("The worktree is on {now}, not “{}”. Switch it back first.", info.branch));
+    }
     let current = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
     if current != info.base {
         return Err(format!(
@@ -527,7 +534,11 @@ pub fn merge(info: &WorktreeInfo) -> Result<String, String> {
     }
 
     match git(repo, &["merge", "--no-ff", "--no-edit", &info.branch]) {
-        Ok(out) => Ok(out),
+        Ok(out) => {
+            git(repo, &["merge-base", "--is-ancestor", &info.branch, "HEAD"])
+                .map_err(|_| format!("git reported success, but “{}” isn't in “{}”.", info.branch, info.base))?;
+            Ok(out)
+        }
         Err(err) => {
             let _ = git(repo, &["merge", "--abort"]);
             Err(format!("Merge failed and was aborted:\n{err}"))
@@ -1250,6 +1261,14 @@ mod tests {
         assert_eq!(sync_with_base(&c).unwrap(), SyncOutcome::UpToDate);
         sh(Path::new(&c.path), "grep -q from-a lines.txt");
         merge(&c).unwrap();
+    }
+
+    #[test]
+    fn merge_refuses_a_worktree_that_switched_branches() {
+        let repo = repo();
+        let info = create(&temp_dir("trees"), &repo, "claude").unwrap().unwrap();
+        sh(Path::new(&info.path), "git switch -qc other && echo x > x.txt && git add . && git commit -qm x");
+        assert!(merge(&info).unwrap_err().contains("other"));
     }
 
     #[test]
