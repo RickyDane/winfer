@@ -132,7 +132,8 @@ private final class Listener {
         let input = engine.inputNode
         // Voice processing cancels what the Mac plays from the microphone's signal; it also ducks
         // other apps' audio unless told not to. Without it, Rust's barge-in gate does the work.
-        _ = engine.outputNode
+        // The output joins the engine only for voice processing, which needs it.
+        if processing { _ = engine.outputNode }
         var processed = processing && (try? input.setVoiceProcessingEnabled(true)) != nil
         if processed, #available(macOS 14, *) {
             input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
@@ -399,11 +400,14 @@ private func otherAppRecording() -> String? {
 @_cdecl("wf_wake_start")
 public func wfWakeStart(_ ctx: UnsafeMutableRawPointer?, _ onEvent: WfWakeEvent, _ onLevel: WfWakeLevel, _ phrase: UnsafePointer<CChar>?) {
     let phrase = phrase.map { String(cString: $0) } ?? ""
+    trace("start asked")
     wakeQueue.async {
+        trace("start on the queue")
         listener?.finish()
         let l = Listener(ctx: ctx, onEvent: onEvent, onLevel: onLevel, phrase: phrase)
         listener = l
         authorize { problem in
+            trace("authorized: \(problem ?? "ok")")
             wakeQueue.async {
                 guard !l.ended else { return }
                 if let problem {
