@@ -110,6 +110,7 @@ pub fn shutdown() {
     app.state::<browser::BrowserManager>().shutdown();
     app.state::<android::AndroidManager>().shutdown();
     harness::bg::stop_all();
+    crate::watchers::shutdown();
     if let Some(h) = crate::hooks::get() {
         h.stopping();
     }

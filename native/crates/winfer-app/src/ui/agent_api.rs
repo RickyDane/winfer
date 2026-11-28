@@ -129,6 +129,16 @@ impl Root {
         let tool = payload["tool"].as_str().unwrap_or_default().to_string();
         let pane_id = payload["paneId"].as_str().unwrap_or_default().to_string();
         let args = payload["args"].clone();
+        // The caller's own: they need no workspace, and another machine's agent can't reach them.
+        let scheduled = match tool.as_str() {
+            "remind" => Some(self.tool_remind(&pane_id, &args, cx)),
+            "watch" => Some(self.tool_watch(&pane_id, payload["cwd"].as_str(), &args)),
+            _ => None,
+        };
+        if let Some(result) = scheduled {
+            let ok = result.is_ok();
+            return respond(&id, ok, result.unwrap_or_else(|e| e));
+        }
         match self.run_tool(&id, &tool, &pane_id, &args, window, cx) {
             Outcome::Done(Ok(text)) => respond(&id, true, text),
             Outcome::Done(Err(text)) => respond(&id, false, text),
@@ -142,6 +152,7 @@ impl Root {
             let mut list = self.plugin_agent_tool_list();
             if let Value::Array(tools) = &mut list {
                 tools.extend(super::connect_ui::agent_tools());
+                tools.extend(super::schedule::agent_tools());
                 // Home's orchestrators also get Home's task tools and winfer's UI actions.
                 if home.is_some() {
                     tools.extend(self.orchestrator_mcp_tools(pane_id, cx));

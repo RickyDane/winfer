@@ -14,6 +14,7 @@ pub mod hooks;
 pub mod layout;
 pub mod machine;
 pub mod model;
+pub mod reminders;
 pub mod request;
 pub mod review;
 pub mod scrcpy;
@@ -22,6 +23,7 @@ pub mod status;
 pub mod terminal;
 pub mod theme;
 pub mod version;
+pub mod watchers;
 pub mod worktree_cleanup;
 
 pub mod code {

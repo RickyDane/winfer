@@ -50,7 +50,10 @@ fn run_subcommand() -> bool {
             [download, signature] => std::process::exit(updates::apply_update(download.as_ref(), signature).is_err().into()),
             _ => std::process::exit(2),
         },
-        Some("mcp-stdio") => mcp::run_stdio(),
+        Some("mcp-stdio") => {
+            mcp::add_instructions(winfer_core::reminders::INSTRUCTIONS);
+            mcp::run_stdio()
+        }
         Some("mcp-filter") => std::process::exit(mcp::run_filter(rest)),
         Some("hook") => hooks::run_hook(rest),
         Some("statusline") => usage::run_statusline(),

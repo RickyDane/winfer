@@ -345,6 +345,20 @@ fn all_tools(env: &(String, String, String)) -> Value {
 /// Internal call the stdio server makes to list plugin tools (see agentApi.ts).
 const LIST_PLUGIN_TOOLS: &str = "__plugin_tools";
 
+/// What an app with tools of its own adds to the server's instructions.
+static EXTRA_INSTRUCTIONS: OnceLock<&str> = OnceLock::new();
+
+/// Only the native app has such tools (`remind`, `watch`).
+#[allow(dead_code)]
+pub fn add_instructions(text: &'static str) {
+    let _ = EXTRA_INSTRUCTIONS.set(text);
+}
+
+fn instructions() -> String {
+    const BASE: &str = "You are running inside winfer, a workspace of terminal panes with other coding agents. Use these tools to coordinate with them and to show things to the user. list_chats and read_chat give you the user's earlier winfer code chats, for when they refer to past conversations. usage_status tells you exactly how much of your plan's usage is left; wait_for_usage_reset pauses you until it resets. The browser is shared with the user: before opening a page, list its open tabs and, when one already shows related content (the same site, dev server or page), select it and work there instead of opening another tab; open a new tab for unrelated content rather than navigating a tab the user has open away. To click, type in or fill page elements, take a browser_snapshot and use browser_click, browser_type or browser_fill_form with its element refs instead of querying the DOM in browser_evaluate; if you must click from browser_evaluate, check the element exists first and return a clear message when it doesn't. Run dev servers, watchers, loops and other long-running commands with bg instead of backgrounding them in your shell (&, nohup, run_in_background, a kept-open terminal session): wait on them with bg read until (not sleep loops) and stop them when done; winfer tells you in this pane when one exits.";
+    format!("{BASE}{}", EXTRA_INSTRUCTIONS.get().map_or(String::new(), |more| format!(" {more}")))
+}
+
 fn handle(message: &Value, env: &(String, String, String)) -> Option<Value> {
     let id = message.get("id").cloned()?; // notifications get no response
     let method = message["method"].as_str().unwrap_or_default();
@@ -358,7 +372,7 @@ fn handle(message: &Value, env: &(String, String, String)) -> Option<Value> {
             "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "winfer", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "You are running inside winfer, a workspace of terminal panes with other coding agents. Use these tools to coordinate with them and to show things to the user. list_chats and read_chat give you the user's earlier winfer code chats, for when they refer to past conversations. usage_status tells you exactly how much of your plan's usage is left; wait_for_usage_reset pauses you until it resets. The browser is shared with the user: before opening a page, list its open tabs and, when one already shows related content (the same site, dev server or page), select it and work there instead of opening another tab; open a new tab for unrelated content rather than navigating a tab the user has open away. To click, type in or fill page elements, take a browser_snapshot and use browser_click, browser_type or browser_fill_form with its element refs instead of querying the DOM in browser_evaluate; if you must click from browser_evaluate, check the element exists first and return a clear message when it doesn't. Run dev servers, watchers, loops and other long-running commands with bg instead of backgrounding them in your shell (&, nohup, run_in_background, a kept-open terminal session): wait on them with bg read until (not sleep loops) and stop them when done; winfer tells you in this pane when one exits."
+            "instructions": instructions()
         }),
         "ping" => json!({}),
         // Outside the app (winfer code on its own) only winfer code's `bg` works.
