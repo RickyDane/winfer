@@ -44,13 +44,22 @@ pub enum Down {
     Note(String),
     UpdateSession(Value),
     Mute(bool),
+    /// Something the user said that was heard locally (after the wake phrase): answer it.
+    Say(String),
     Stop,
 }
 
-/// The model's voice waiting to play, at the stream's rate.
+/// The model's voice waiting to play, at the stream's rate. While it has some, it holds a
+/// [`crate::playback::Playing`] guard, and [`crate::playback::stop_all`] cuts it off.
 #[derive(Default)]
 pub struct Player {
     queue: Mutex<VecDeque<f32>>,
+    /// Held while audio comes out, with the stop count when it started.
+    playing: Mutex<Option<(crate::playback::Playing, u64)>>,
+    /// Samples of the current answer item played so far, to truncate it at when cut off.
+    played: std::sync::atomic::AtomicU64,
+    /// Woken when `stop_all` cut the voice off: the connection cancels the answer.
+    stopped: tokio::sync::Notify,
 }
 
 impl Player {
@@ -60,23 +69,50 @@ impl Player {
 
     /// Drops what hasn't played (the user spoke over it).
     pub fn clear(&self) {
-        self.queue.lock().clear();
+        let mut q = self.queue.lock();
+        q.clear();
+        *self.playing.lock() = None;
     }
 
-    /// Fills `out`; whatever isn't there is silence.
+    /// A new answer item starts playing.
+    pub fn new_item(&self) {
+        self.played.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How much of the current answer item has played, in ms.
+    pub fn played_ms(&self) -> u64 {
+        self.played.load(std::sync::atomic::Ordering::Relaxed) * 1000 / u64::from(protocol::RATE)
+    }
+
+    /// Fills `out`; whatever isn't there is silence. Called from the audio callback: no waiting
+    /// beyond the two short locks.
     pub fn pull(&self, out: &mut [f32]) {
         let mut q = self.queue.lock();
+        let mut playing = self.playing.lock();
+        if playing.as_ref().is_some_and(|(_, mark)| crate::playback::stopped_since(*mark)) {
+            q.clear();
+            *playing = None;
+            self.stopped.notify_one();
+        }
+        let n = out.len().min(q.len());
+        self.played.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         for o in out {
             *o = q.pop_front().unwrap_or(0.0);
         }
+        if q.is_empty() {
+            *playing = None;
+        } else if playing.is_none() {
+            *playing = Some((crate::playback::playing(), crate::playback::stops()));
+        }
     }
-
 }
 
 pub struct Config {
     pub url: String,
     pub key: String,
     pub session: Value,
+    /// Start with the microphone muted (the wake listener is still hearing the request).
+    pub muted: bool,
 }
 
 pub struct Handle {
@@ -115,7 +151,9 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
     sink.send(send(protocol::session_update(&config.session))).await.map_err(|e| e.to_string())?;
     let _ = up.send(Up::State(State::Listening)).await;
 
-    let (mut responding, mut user_speaking, mut muted) = (false, false, false);
+    let (mut responding, mut user_speaking, mut muted) = (false, false, config.muted);
+    // The answer item whose audio is playing, to truncate when the user cuts it off.
+    let mut audio_item: Option<String> = None;
     let mut notes: Vec<String> = Vec::new();
     let mut pending_calls: usize = 0;
     let mut outputs: Vec<(String, String)> = Vec::new();
@@ -137,7 +175,18 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
             message = down.recv() => {
                 match message {
                     None | Some(Down::Stop) => break,
-                    Some(Down::Mute(m)) => muted = m,
+                    Some(Down::Mute(m)) => {
+                        // What was captured while muted stays unsent.
+                        if muted && !m {
+                            while capture.try_recv().is_ok() {}
+                        }
+                        muted = m;
+                    }
+                    Some(Down::Say(text)) => {
+                        ai_trace = crate::telemetry::new_ai_id();
+                        sink.send(send(protocol::user_note(&text))).await.map_err(|e| e.to_string())?;
+                        sink.send(send(protocol::response_create())).await.map_err(|e| e.to_string())?;
+                    }
                     Some(Down::UpdateSession(s)) => sink.send(send(protocol::session_update(&s))).await.map_err(|e| e.to_string())?,
                     Some(Down::Note(text)) => {
                         notes.push(text);
@@ -159,6 +208,19 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
                     }
                 }
             }
+            _ = player.stopped.notified() => {
+                // Cut off (the user talked over it, see `playback`): stop the answer where it was heard.
+                if responding {
+                    sink.send(send(protocol::response_cancel())).await.map_err(|e| e.to_string())?;
+                }
+                if let Some(item) = audio_item.take() {
+                    sink.send(send(protocol::truncate(&item, player.played_ms()))).await.map_err(|e| e.to_string())?;
+                }
+                if speaking {
+                    speaking = false;
+                    let _ = up.send(Up::State(if responding { State::Thinking } else { State::Listening })).await;
+                }
+            }
             incoming = stream.next() => {
                 let Some(incoming) = incoming else { break };
                 let text = match incoming.map_err(|e| e.to_string())? {
@@ -171,8 +233,10 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
                     "input_audio_buffer.speech_started" => {
                         user_speaking = true;
                         ai_trace = crate::telemetry::new_ai_id();
-                        // Talking over the model: stop its voice at once.
+                        // Talking over the model: stop its voice at once (and anything else winfer
+                        // says; the player's own stop is already done, so it doesn't cancel again).
                         player.clear();
+                        crate::playback::stop_all();
                         speaking = false;
                         let _ = up.send(Up::State(State::Listening)).await;
                     }
@@ -189,6 +253,10 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
                     }
                     "response.output_audio.delta" | "response.audio.delta" => {
                         use base64::Engine;
+                        if let Some(item) = event["item_id"].as_str().filter(|i| audio_item.as_deref() != Some(i)) {
+                            audio_item = Some(item.to_string());
+                            player.new_item();
+                        }
                         if let Some(bytes) = event["delta"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) {
                             player.push(&resample::from_pcm16(&bytes));
                             if !speaking {
@@ -240,6 +308,11 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
                     }
                     "error" => {
                         let error = &event["error"];
+                        // A cancel or truncate that came too late (the answer was over) is harmless.
+                        let code = error["code"].as_str().unwrap_or_default();
+                        if code.contains("cancel") || code.contains("truncat") {
+                            continue;
+                        }
                         let fatal = protocol::fatal_message(error);
                         let text = fatal.clone().unwrap_or_else(|| error["message"].as_str().unwrap_or("OpenAI reported an error.").to_string());
                         let _ = up.send(Up::Error { text, fatal: fatal.is_some() }).await;
@@ -340,7 +413,7 @@ mod tests {
         let (cap_tx, cap_rx) = mpsc::unbounded_channel();
         let player = Arc::new(Player::default());
         let session = protocol::session("be brief", &[], "marin", false);
-        let handle = start(Config { url, key: "sk-test".into(), session }, up_tx, cap_rx, player.clone());
+        let handle = start(Config { url, key: "sk-test".into(), session, muted: false }, up_tx, cap_rx, player.clone());
         assert!(matches!(next_up(&up_rx).await, Up::State(State::Listening)));
         // Microphone audio goes up as base64 PCM and drives the mock's script forward.
         cap_tx.send(vec![0.1; 480]).unwrap();
@@ -383,7 +456,7 @@ mod tests {
         let (_cap_tx, cap_rx) = mpsc::unbounded_channel();
         let player = Arc::new(Player::default());
         player.push(&[0.3; 100]);
-        let handle = start(Config { url, key: "sk-test".into(), session: json!({}) }, up_tx, cap_rx, player.clone());
+        let handle = start(Config { url, key: "sk-test".into(), session: json!({}), muted: false }, up_tx, cap_rx, player.clone());
         assert!(matches!(next_up(&up_rx).await, Up::State(State::Listening)));
         assert!(matches!(next_up(&up_rx).await, Up::State(State::Listening)));
         assert_eq!(player.pending(), 0);
@@ -399,9 +472,55 @@ mod tests {
     async fn a_refused_connection_is_reported() {
         let (up_tx, up_rx) = async_channel::unbounded();
         let (_cap_tx, cap_rx) = mpsc::unbounded_channel();
-        let _handle = start(Config { url: "ws://127.0.0.1:1".into(), key: "k".into(), session: json!({}) }, up_tx, cap_rx, Arc::new(Player::default()));
+        let _handle = start(Config { url: "ws://127.0.0.1:1".into(), key: "k".into(), session: json!({}), muted: false }, up_tx, cap_rx, Arc::new(Player::default()));
         assert!(matches!(next_up(&up_rx).await, Up::Error { .. }));
         assert!(matches!(next_up(&up_rx).await, Up::Closed));
+    }
+
+    #[tokio::test]
+    async fn cutting_the_voice_off_cancels_and_truncates_the_answer() {
+        use base64::Engine;
+        let voice = base64::engine::general_purpose::STANDARD.encode(resample::to_pcm16(&[0.5; 4800]));
+        let script = vec![json!({ "type": "response.created" }), json!({ "type": "response.output_audio.delta", "item_id": "i1", "delta": voice })];
+        let (url, server) = mock(script).await;
+        let (up_tx, up_rx) = async_channel::unbounded();
+        let (cap_tx, cap_rx) = mpsc::unbounded_channel();
+        let player = Arc::new(Player::default());
+        let handle = start(Config { url, key: "sk-test".into(), session: json!({}), muted: false }, up_tx, cap_rx, player.clone());
+        cap_tx.send(vec![0.1; 480]).unwrap();
+        while !matches!(next_up(&up_rx).await, Up::State(State::Speaking)) {}
+        // 100 ms play, then the user talks over it.
+        let mut out = vec![0.0; 2400];
+        player.pull(&mut out);
+        assert!(crate::playback::is_playing() && out[0] != 0.0);
+        crate::playback::stop_all();
+        player.pull(&mut out);
+        assert!(out.iter().all(|s| *s == 0.0));
+        assert_eq!(player.pending(), 0);
+        loop {
+            if matches!(next_up(&up_rx).await, Up::State(State::Thinking)) {
+                break;
+            }
+        }
+        handle.send(Down::Stop);
+        let received = server.await.unwrap();
+        assert!(received.iter().any(|v| v["type"] == "response.cancel"));
+        let t = received.iter().find(|v| v["type"] == "conversation.item.truncate").expect("a truncate");
+        assert_eq!((t["item_id"].as_str(), t["audio_end_ms"].as_u64()), (Some("i1"), Some(100)));
+    }
+
+    #[tokio::test]
+    async fn heard_requests_are_answered_and_mute_holds_until_lifted() {
+        let (url, server) = mock(vec![]).await;
+        let (up_tx, _up_rx) = async_channel::unbounded();
+        let (cap_tx, cap_rx) = mpsc::unbounded_channel();
+        let handle = start(Config { url, key: "sk-test".into(), session: json!({}), muted: true }, up_tx, cap_rx, Arc::new(Player::default()));
+        cap_tx.send(vec![0.1; 480]).unwrap();
+        handle.send(Down::Say("which agents are running?".into()));
+        let received = server.await.unwrap();
+        let kinds: Vec<&str> = received.iter().map(|v| v["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["session.update", "conversation.item.create", "response.create"]);
+        assert_eq!(received[1]["item"]["content"][0]["text"], "which agents are running?");
     }
 
     #[test]

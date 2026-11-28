@@ -21,8 +21,8 @@ mod model {
     pub use winfer_core::model::*;
 }
 mod pdf;
-// Task 2's wake-word listener uses the rest of its API (stop_all).
-#[allow(dead_code)]
+// Read by the wake listener (`wake`), which is macOS only so far.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod playback;
 mod request {
     pub use winfer_core::request::*;
@@ -34,6 +34,8 @@ mod terminal {
 mod spoken;
 mod updates;
 mod voice;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod wake;
 mod telemetry;
 mod theme;
 mod ui;

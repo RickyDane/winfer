@@ -54,11 +54,15 @@ pub(super) struct VoiceUi {
     working: bool,
     /// The agent browser's tools, once loaded for a workspace.
     web: Option<(String, Vec<serde_json::Value>)>,
+    /// The wake listener is still hearing the request (the microphone here stays muted), and
+    /// what it heard, once over, if the connection isn't there yet.
+    hearing: bool,
+    heard: Option<String>,
 }
 
 impl Default for VoiceUi {
     fn default() -> Self {
-        Self { state: LiveState::Off, muted: false, lines: Vec::new(), tool: None, error: None, level: 0.0, handle: None, audio: None, epoch: 0, attempt: 0, working: false, web: None }
+        Self { state: LiveState::Off, muted: false, lines: Vec::new(), tool: None, error: None, level: 0.0, handle: None, audio: None, epoch: 0, attempt: 0, working: false, web: None, hearing: false, heard: None }
     }
 }
 
@@ -176,7 +180,10 @@ impl Root {
                     return false;
                 }
                 this.voice.audio = Some(audio);
-                this.voice.handle = Some(client::start(client::Config { url, key, session }, up_tx, cap_rx, player));
+                this.voice.handle = Some(client::start(client::Config { url, key, session, muted: this.voice.muted }, up_tx, cap_rx, player));
+                if let Some(text) = this.voice.heard.take() {
+                    this.voice_heard(text, cx);
+                }
                 this.voice_tick(epoch, cx);
                 true
             });
@@ -221,8 +228,61 @@ impl Root {
         .detach();
     }
 
+    /// Whether live voice can start without asking for anything (an API key is there).
+    pub(super) fn voice_can_start(&self, cx: &App) -> bool {
+        self.live_str("liveAuth", cx) != "chatgpt" && realtime::stored_api_key().is_some()
+    }
+
+    pub(super) fn voice_muted(&self) -> bool {
+        self.voice.muted
+    }
+
+    /// Live voice is answering or running a tool (not just listening).
+    pub(super) fn voice_busy(&self) -> bool {
+        !matches!(self.voice.state, LiveState::Listening | LiveState::Off) || self.voice.tool.is_some()
+    }
+
+    /// The wake phrase was heard: start live voice (or take it off mute) with the microphone muted
+    /// while the wake listener hears the request, so it isn't answered twice. Whether it runs.
+    pub(super) fn voice_for_wake(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.voice.state == LiveState::Off {
+            self.start_voice(0, window, cx);
+            if self.voice.state == LiveState::Off {
+                return false;
+            }
+        }
+        self.voice.muted = true;
+        if let Some(h) = &self.voice.handle {
+            h.send(Down::Mute(true));
+        }
+        self.voice.hearing = true;
+        cx.notify();
+        true
+    }
+
+    /// The request the wake listener heard: live voice answers it, then listens itself.
+    pub(super) fn voice_heard(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(h) = &self.voice.handle else {
+            self.voice.heard = Some(text);
+            return;
+        };
+        if !text.trim().is_empty() {
+            h.send(Down::Say(text.clone()));
+        }
+        h.send(Down::Mute(false));
+        self.voice.muted = false;
+        self.voice.hearing = false;
+        if !text.trim().is_empty() {
+            self.add_voice_line(Line::You(text));
+        }
+        self.sync_wake_pause();
+        cx.notify();
+    }
+
     pub(super) fn stop_voice(&mut self, cx: &mut Context<Self>) {
         self.voice.epoch += 1;
+        self.voice.hearing = false;
+        self.voice.heard = None;
         if let Some(h) = self.voice.handle.take() {
             h.send(Down::Stop);
         }
@@ -230,6 +290,7 @@ impl Root {
         self.voice.state = LiveState::Off;
         self.voice.tool = None;
         self.voice.web = None;
+        self.sync_wake_pause();
         cx.notify();
     }
 
@@ -243,6 +304,11 @@ impl Root {
     }
 
     fn on_voice(&mut self, up: Up, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() && !matches!(up, Up::Calls(_)) {
+            eprintln!("[voice] {up:?}");
+        }
+        self.wake_touch();
         match up {
             Up::State(s) => {
                 self.voice.state = match s {
@@ -284,6 +350,7 @@ impl Root {
                 }
             }
         }
+        self.sync_wake_pause();
         cx.notify();
     }
 
@@ -455,6 +522,7 @@ impl Root {
         }
         let c = *c;
         let (label, color) = match self.voice.state {
+            LiveState::Listening | LiveState::Connecting if self.voice.hearing => ("Listening…", c.success),
             LiveState::Connecting => ("Connecting…", c.muted),
             LiveState::Listening if self.voice.muted => ("Muted", c.warning),
             LiveState::Listening => ("Listening", c.success),
@@ -485,9 +553,11 @@ impl Root {
                             .child(div().w(px(46.0)).h(px(4.0)).rounded_full().bg(c.border).child(div().h_full().w(relative(level)).rounded_full().bg(c.success)))
                             .child(icon_button("voice-mute", if muted { IconName::MicOff } else { IconName::Mic }, muted).on_click(cx.listener(|this, _, _, cx| {
                                 this.voice.muted = !this.voice.muted;
+                                this.voice.hearing = false;
                                 if let Some(h) = &this.voice.handle {
                                     h.send(Down::Mute(this.voice.muted));
                                 }
+                                this.sync_wake_pause();
                                 cx.notify();
                             })))
                             .child(icon_button("voice-stop", IconName::X, false).on_click(cx.listener(|this, _, _, cx| this.stop_voice(cx)))))

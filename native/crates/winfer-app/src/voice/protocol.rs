@@ -59,6 +59,15 @@ pub fn response_create() -> Value {
     json!({ "type": "response.create" })
 }
 
+pub fn response_cancel() -> Value {
+    json!({ "type": "response.cancel" })
+}
+
+/// Cuts an answer's audio (and transcript) off where the user stopped hearing it.
+pub fn truncate(item_id: &str, audio_end_ms: u64) -> Value {
+    json!({ "type": "conversation.item.truncate", "item_id": item_id, "content_index": 0, "audio_end_ms": audio_end_ms })
+}
+
 /// A function call the model made, from a `response.done`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {

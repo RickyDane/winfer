@@ -127,7 +127,7 @@ private final class Session {
 /// attributes requests from anything started by another app (Terminal, an editor, a winfer pane
 /// running a dev build) to that app. So only ask when winfer was opened as an app by macOS itself
 /// (a .app whose parent is launchd) and its own Info.plist has the texts.
-private func cantAsk() -> String? {
+func cantAsk() -> String? {
     let opened = Bundle.main.bundleURL.pathExtension == "app" && getppid() == 1
     guard opened else {
         return "macOS only asks for speech recognition and microphone access when winfer is opened as an app. Open it from Finder or the Dock; for a dev build run native/scripts/dev-app-macos.sh."
@@ -137,11 +137,12 @@ private func cantAsk() -> String? {
     return "This build of winfer can't ask for speech recognition: its Info.plist has no usage text for it. Install a newer build."
 }
 
-private let speechDenied = "Allow winfer under System Settings → Privacy & Security → Speech Recognition."
-private let micDenied = "Allow winfer under System Settings → Privacy & Security → Microphone."
+let speechDenied = "Allow winfer under System Settings → Privacy & Security → Speech Recognition."
+let micDenied = "Allow winfer under System Settings → Privacy & Security → Microphone."
 
 /// Checks the permissions, asking only for those not decided yet (and only where that's safe).
-private func authorize(_ done: @escaping (String?) -> Void) {
+/// Also the wake listener's (`wake/listener.swift`, built into the same library).
+func authorize(_ done: @escaping (String?) -> Void) {
     let speech = SFSpeechRecognizer.authorizationStatus()
     let mic = AVCaptureDevice.authorizationStatus(for: .audio)
     switch speech {

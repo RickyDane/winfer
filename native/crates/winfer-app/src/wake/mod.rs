@@ -1,0 +1,81 @@
+//! Hands-free voice: an always-on listener for the wake phrase ("Hey Jarvis") that hands the
+//! request after it to the app, and stops winfer's voice when the user talks over it (see
+//! `playback`). macOS only (`listener.swift`: AVAudioEngine with echo cancellation into
+//! SFSpeechRecognizer, on the device only, so no audio leaves the machine before the wake);
+//! elsewhere `supported()` is false. The decisions are in `detect`.
+//!
+//! One listener at a time; every one ends with exactly one `Event::Ended`. While anything holds a
+//! [`Pause`] (live voice, dictation), it lets go of the microphone.
+
+pub mod detect;
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Listening for the phrase (again).
+    Waiting,
+    /// The phrase (or, with `barge`, the user talking over winfer): `request` is what came after it so far.
+    Woke { request: String, barge: bool },
+    /// The request so far.
+    Heard(String),
+    /// The request is over (empty when nothing followed the phrase).
+    Request(String),
+    /// Not listening for now: `why` ("" when winfer paused it itself).
+    Paused(String),
+    Error(String),
+    Ended,
+}
+
+pub fn supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Starts listening for `phrase`, ending a listener that is still running.
+pub fn start(phrase: &str, tx: async_channel::Sender<Event>) {
+    #[cfg(target_os = "macos")]
+    macos::start(phrase, tx);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = phrase;
+        let _ = tx.try_send(Event::Error("Listening for a wake phrase isn't available on this system.".into()));
+        let _ = tx.try_send(Event::Ended);
+    }
+}
+
+pub fn stop() {
+    #[cfg(target_os = "macos")]
+    macos::stop();
+}
+
+static PAUSES: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
+
+/// Held while something else needs the microphone; the listener resumes once the last is dropped.
+#[must_use]
+pub struct Pause(());
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        let mut n = PAUSES.lock();
+        *n -= 1;
+        if *n == 0 {
+            set_paused(false);
+        }
+    }
+}
+
+pub fn pause() -> Pause {
+    let mut n = PAUSES.lock();
+    *n += 1;
+    if *n == 1 {
+        set_paused(true);
+    }
+    Pause(())
+}
+
+fn set_paused(paused: bool) {
+    #[cfg(target_os = "macos")]
+    macos::set_paused(paused);
+    #[cfg(not(target_os = "macos"))]
+    let _ = paused;
+}

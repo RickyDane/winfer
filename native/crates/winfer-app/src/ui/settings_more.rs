@@ -41,7 +41,7 @@ pub fn live_connection(auth: &str, has_key: bool, codex_ready: bool) -> Option<&
 pub(super) fn voice_tab_for(label: &str) -> &'static str {
     match label {
         "Voice" | "System prompt" => "voice",
-        "Input" | "Microphone" | "Read aloud" | "Spoken updates" | "Spoken updates voice" => "mic",
+        "Input" | "Microphone" | "Read aloud" | "Spoken updates" | "Spoken updates voice" | "Wake phrase" | "Listen for the wake phrase" => "mic",
         _ => "live",
     }
 }
@@ -114,6 +114,8 @@ struct Inputs {
     /// Settings → Home: the conductor's and the task orchestrators' winfer code models.
     conductor_model: Entity<InputState>,
     task_model: Entity<InputState>,
+    /// Settings → Voice → Input: the wake phrase.
+    wake_phrase: Entity<InputState>,
 }
 
 #[derive(Default)]
@@ -174,6 +176,15 @@ impl Root {
             })
             .detach();
         }
+        let wake_value = self.voice_str("wakeWordText", cx).unwrap_or_default();
+        let wake_phrase = cx.new(|cx| InputState::new(window, cx).placeholder(crate::wake::detect::DEFAULT_PHRASE).default_value(wake_value));
+        cx.subscribe(&wake_phrase, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let text = input.read(cx).value().trim().to_string();
+                this.set_rest("voice", "wakeWordText", if text.is_empty() { Value::Null } else { json!(text) }, cx);
+            }
+        })
+        .detach();
         cx.subscribe(&api_key, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         cx.subscribe(&live_model, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -194,7 +205,7 @@ impl Root {
             }
         })
         .detach();
-        self.more.inputs = Some(Inputs { api_key, live_model, live_prompt, writer_model, fish_voice, conductor_model, task_model });
+        self.more.inputs = Some(Inputs { api_key, live_model, live_prompt, writer_model, fish_voice, conductor_model, task_model, wake_phrase });
         self.refresh_more(cx);
     }
 
@@ -574,6 +585,33 @@ impl Root {
             .child(section(c, "Read aloud", Some("examples of what you'd hear".into())))
             .child(read_row)
             .child(examples)
+            .child(section(c, "Wake phrase", Some("hands-free".into())))
+            .child(self.wake_card(c, cx))
+    }
+
+    /// Listening for "Hey Jarvis": on or off, and the phrase.
+    fn wake_card(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let supported = crate::wake::supported();
+        let on = supported && self.rest_bool("voice", "wakeWord", false, cx);
+        let toggle = self.toggle("wake-word", on, c, cx, move |this, cx| {
+            if supported {
+                this.set_rest("voice", "wakeWord", json!(!on), cx);
+            }
+        });
+        let phrase = self.more.inputs.as_ref().unwrap().wake_phrase.clone();
+        let hint = if supported {
+            "Say it, then what you need: live voice answers (or, without an API key, Home's orchestrator gets it). It's recognized on this Mac; nothing is sent anywhere until you say it. Saying it, or talking, while winfer speaks stops it."
+        } else {
+            "Only on macOS for now."
+        };
+        panel(c)
+            .child(div().flex().items_center().gap_2p5().px_3p5().py_2p5()
+                .child(Icon::new(IconName::AudioLines).size(px(15.0)).text_color(c.subtle))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
+                    .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Listen for the wake phrase").children(self.reset_mark("voice.wakeWord", c, cx)))
+                    .child(div().text_size(px(11.5)).text_color(c.subtle).whitespace_normal().child(hint)))
+                .child(toggle))
+            .when(on, |d| d.child(card_row(c, "Wake phrase", Some("Two words or more work best: a bare “Jarvis” doesn't count.".into()), div().w(px(190.0)).child(Input::new(&phrase))).border_t_1().border_color(c.border)))
     }
 
     // ───────────────────────── AI ─────────────────────────
