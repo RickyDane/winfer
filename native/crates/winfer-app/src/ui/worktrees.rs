@@ -2,7 +2,7 @@
 //! worktree parts of `sidebarMenus.ts`): a new worktree from a branch, and the sidebar's list of
 //! the project folder and the worktrees no pane uses.
 
-use super::commands::Command;
+use super::commands::{Command, ToastKind};
 use super::dialogs::relative_time;
 use super::menu::MenuItem;
 use super::orchestration::accent_button;
@@ -286,7 +286,8 @@ impl Root {
             let path = info.path.clone();
             let branch = info.branch.clone();
             this.worktrees.removing.insert(path.clone());
-            this.toast(format!("Removing {branch}…"), cx);
+            let key = format!("remove:{path}");
+            this.toast_progress(key.clone(), format!("Removing `{branch}`…"), cx);
             cx.spawn(async move |this, cx| {
                 let result = tauri::async_runtime::spawn(async move {
                     let info = commands::worktree_info(&info)?;
@@ -299,13 +300,13 @@ impl Root {
                     this.worktrees.removing.remove(&path);
                     match result {
                         Ok(()) => {
-                            this.toast(format!("Removed {branch}"), cx);
+                            this.toast_done(key, format!("Removed `{branch}`"), cx);
                             this.update_state(cx, |s| s.log_activity(&workspace.id, format!("Removed worktree {branch}"), None));
                             if let Some(Some(list)) = this.worktrees.found.get_mut(&workspace.id) {
                                 list.retain(|w| w["info"]["path"].as_str() != Some(path.as_str()));
                             }
                         }
-                        Err(e) => this.toast_err("Couldn't remove worktree", e, cx),
+                        Err(e) => this.toast_update(key, ToastKind::Error, "Couldn't remove worktree", Some(e), cx),
                     }
                     this.list_worktrees(&workspace, cx);
                     this.settle_home_tasks(cx);
@@ -325,7 +326,8 @@ impl Root {
         self.confirm(&title, bulk_warning(&list), "Remove", window, cx, move |this, cx| {
             let paths: Vec<String> = list.iter().filter_map(|w| w["info"]["path"].as_str().map(str::to_string)).collect();
             this.worktrees.removing.extend(paths.iter().cloned());
-            this.toast(format!("Removing {}…", plural(list.len(), "worktree", "worktrees")), cx);
+            let key = format!("remove-many:{}", paths.join("\n"));
+            this.toast_progress(key.clone(), format!("Removing {}…", plural(list.len(), "worktree", "worktrees")), cx);
             let items: Vec<Value> = list.iter().map(|w| json!({ "info": w["info"], "deleteBranch": w["byWinfer"] == true })).collect();
             let total = list.len();
             cx.spawn(async move |this, cx| {
@@ -343,11 +345,11 @@ impl Root {
                 let _ = this.update(cx, |this, cx| {
                     let done = total - failed.len();
                     if failed.is_empty() {
-                        this.toast(format!("Removed {}", plural(done, "worktree", "worktrees")), cx);
+                        this.toast_done(key, format!("Removed {}", plural(done, "worktree", "worktrees")), cx);
                     } else {
                         let detail = failed.iter().map(|f| format!("{}: {}", f["branch"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default())).collect::<Vec<_>>().join("\n");
                         let head = if done > 0 { format!("Removed {done} of {total} worktrees") } else { "Couldn't remove worktrees".into() };
-                        this.toast(format!("{head}\n{detail}"), cx);
+                        this.toast_update(key, ToastKind::Error, head, Some(detail), cx);
                     }
                     if done > 0 {
                         this.update_state(cx, |s| s.log_activity(&workspace.id, format!("Removed {}", plural(done, "worktree", "worktrees")), None));
