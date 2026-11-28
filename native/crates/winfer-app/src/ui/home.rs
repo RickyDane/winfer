@@ -1820,6 +1820,10 @@ impl Root {
         Ok(reply)
     }
 
+    pub(super) fn task_goal(&self, id: &str) -> Option<String> {
+        self.task(id).map(|t| t.goal.clone())
+    }
+
     fn add_task(&mut self, task: HomeTask, cx: &mut Context<Self>) {
         self.home.tasks.push(task);
         self.save_home(cx);
@@ -1839,7 +1843,7 @@ impl Root {
             let available: Vec<&str> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.as_str()).collect();
             return Err(format!("Unknown or uninstalled provider “{provider}”. Available: {}.", available.join(", ")));
         };
-        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), ..Default::default() };
+        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal: Some(task.goal.clone()), ..Default::default() };
         let title = task.title();
         let id = self.state.update(cx, |s, cx| {
             let id = s.add_pane(&p.id, opts);

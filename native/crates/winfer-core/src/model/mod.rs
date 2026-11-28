@@ -84,6 +84,9 @@ pub struct Pane {
     pub cwd: String,
     #[serde(default)]
     pub worktree: Option<WorktreeInfo>,
+    /// The goal of the Home task this pane works on: its new worktree is named after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_goal: Option<String>,
     #[serde(default)]
     pub race_id: Option<String>,
     #[serde(default)]
@@ -403,6 +406,7 @@ pub struct AddPane {
     pub existing_worktree: Option<WorktreeInfo>,
     pub cwd: Option<String>,
     pub resume_session: Option<String>,
+    pub task_goal: Option<String>,
 }
 
 impl AppState {
@@ -788,6 +792,7 @@ impl AppState {
                 cwd,
                 worktree: opts.existing_worktree,
                 wants_worktree: wants,
+                task_goal: opts.task_goal,
                 resume: opts.resume_session.is_some(),
                 session_id: opts.resume_session,
                 custom_title: opts.custom_title,
