@@ -1,4 +1,4 @@
-//! Removes agent worktrees (and their `winfer/…` branches) once their work has landed: merged
+//! Removes agent worktrees (and the branches winfer made for them) once their work has landed: merged
 //! into the default branch, published to a remote, or applied upstream by a squash or rebase.
 //!
 //! Only worktrees winfer made are touched, only clean and unused ones, and never a remote branch.
@@ -166,7 +166,7 @@ pub fn landed(repo: &Repo, branch: &str, tip: &str, merged_into: &[String]) -> O
     if git(dir, &["config", "--get", &format!("branch.{branch}.remote")]).is_ok_and(|r| r == ".")
         && let Ok(up) = git(dir, &["rev-parse", "--symbolic-full-name", &format!("{branch}@{{upstream}}")])
         && up != format!("refs/heads/{branch}")
-        && !up.starts_with("refs/heads/winfer/")
+        && !up.strip_prefix("refs/heads/").is_some_and(|b| worktree::is_winfer_branch(dir, b))
         && is_ancestor(dir, tip, &up)
     {
         return Some(format!("merged into {}", short(&up)));
@@ -457,6 +457,21 @@ mod tests {
         let report = f.clean(&[]);
         assert!(report.cleaned.is_empty() && report.skipped.is_empty(), "{report:?}");
         assert!(outside.exists() && named.exists());
+    }
+
+    #[test]
+    fn named_worktrees_are_cleaned_by_their_mark() {
+        let f = Fixture::new();
+        let ours = worktree::create_named(&f.trees, &f.repo, Some("Fix login"), "app").unwrap().unwrap();
+        // The user's branch with a name like ours, checked out in winfer's folder.
+        let theirs = f.trees.join("repo-1").join("signup");
+        sh(&f.repo, &format!("git worktree add -q -b fix/signup '{}' main", theirs.display()));
+        let report = f.clean(&[]);
+        assert_eq!(report.cleaned.len(), 1, "{report:?}");
+        assert_eq!(report.cleaned[0].branch, "fix/login");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert!(!Path::new(&ours.path).exists() && theirs.exists());
+        assert!(!exists(&f.repo, "refs/heads/fix/login") && exists(&f.repo, "refs/heads/fix/signup"));
     }
 
     #[test]

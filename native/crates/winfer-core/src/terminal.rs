@@ -714,7 +714,9 @@ pub fn spawn(session: Arc<Session>, pane: Pane, settings: SpawnSettings, events:
         let mut pane = pane;
         if pane.wants_worktree && pane.worktree.is_none() {
             let required = pane.race_id.is_some();
-            let created = winfer_backend::worktree::worktree_create(backend::app().clone(), pane.cwd.clone(), pane.provider.clone()).await;
+            // Named after its task, else its first prompt, else its workspace (the pane's title).
+            let work = pane.task_goal.clone().or_else(|| pane.prompt.clone());
+            let created = winfer_backend::worktree::worktree_create_named(backend::app().clone(), pane.cwd.clone(), work, pane.title.clone()).await;
             let info = created.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())).map(|v| serde_json::from_value::<Option<crate::model::WorktreeInfo>>(v).unwrap_or(None));
             match info {
                 Ok(Some(info)) => {

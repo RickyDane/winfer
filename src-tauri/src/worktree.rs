@@ -1,8 +1,11 @@
 //! One git worktree per agent pane, so parallel agents never edit the same checkout.
 //!
-//! Worktrees live under the app data dir (`worktrees/<repo>-<hash>/<provider>-<n>`) on branches
-//! named `winfer/<provider>-<n>`, created from the repo's current branch.
+//! Worktrees live under the app data dir (`worktrees/<repo>-<hash>/<name>`), on new branches
+//! created from the repo's current branch. The native app names them after the work
+//! (`fix/<slug>`, `agent/<workspace>-<n>`; see `create_named`), the Tauri app
+//! `winfer/<provider>-<n>`. Branches winfer made are marked in the repo's git config.
 
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
@@ -379,6 +382,154 @@ pub fn create(
     dir: &Path,
     provider: &str,
 ) -> Result<Option<WorktreeInfo>, String> {
+    add_new(worktrees_dir, dir, |_, n| (format!("winfer/{provider}-{n}"), format!("{provider}-{n}")))
+}
+
+/// Like `create`, named after what the worktree is for: `<type>/<slug>` from `work` (a task's
+/// goal or a pane's first prompt), else `agent/<workspace>-<n>`. The folder is the part after
+/// the slash; taken names get `-2`, `-3`…
+#[allow(dead_code)] // The native app's.
+pub fn create_named(worktrees_dir: &Path, dir: &Path, work: Option<&str>, workspace: &str) -> Result<Option<WorktreeInfo>, String> {
+    let named = work.and_then(branch_slug);
+    // Every word of the workspace's name counts, filler or not.
+    let workspace: String = words(workspace).join("-").chars().take(MAX_SLUG).collect();
+    let workspace = match workspace.trim_end_matches('-') {
+        "" => "pane".to_string(),
+        w => w.to_string(),
+    };
+    add_new(worktrees_dir, dir, |taken, n| {
+        let (kind, leaf) = match &named {
+            Some((kind, slug)) if n == 1 => (*kind, slug.clone()),
+            Some((kind, slug)) => (*kind, format!("{slug}-{n}")),
+            None => ("agent", format!("{workspace}-{n}")),
+        };
+        // A branch called `fix` leaves no room for `fix/…`.
+        let separator = if taken.contains(&kind.to_string()) { '-' } else { '/' };
+        (format!("{kind}{separator}{leaf}"), leaf)
+    })
+}
+
+const MAX_SLUG: usize = 40;
+
+const FILLER: &[&str] = &[
+    "a", "an", "the", "and", "or", "to", "of", "for", "in", "on", "at", "as", "soon", "is", "are", "be", "been", "it", "its", "that", "this",
+    "these", "those", "with", "from", "by", "into", "so", "please", "we", "i", "you", "our", "my", "can", "should", "would", "some", "just",
+    "also", "task",
+];
+
+/// Words starting a side clause: once the name says enough, the rest is left out.
+const CLAUSE: &[&str] = &["when", "once", "because", "while", "instead", "after", "before", "so", "as", "if", "which", "but"];
+
+/// Lowercase ascii words of `text` (apostrophes join, anything else separates).
+fn words(text: &str) -> Vec<String> {
+    let mut plain = String::new();
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            '\'' | '’' => {}
+            'ä' => plain.push_str("ae"),
+            'ö' => plain.push_str("oe"),
+            'ü' => plain.push_str("ue"),
+            'ß' => plain.push_str("ss"),
+            'à' | 'á' | 'â' => plain.push('a'),
+            'è' | 'é' | 'ê' => plain.push('e'),
+            'ç' => plain.push('c'),
+            c if c.is_ascii_alphanumeric() => plain.push(c),
+            _ => plain.push(' '),
+        }
+    }
+    plain.split_whitespace().map(String::from).collect()
+}
+
+/// Up to `max` characters of hyphenated words, without filler, cut between words.
+fn slugify(text: &str, max: usize) -> String {
+    let mut slug = String::new();
+    let mut kept = 0;
+    for word in words(text) {
+        if kept >= 3 && CLAUSE.contains(&word.as_str()) {
+            break;
+        }
+        if FILLER.contains(&word.as_str()) {
+            continue;
+        }
+        if slug.is_empty() {
+            slug = word.chars().take(max).collect();
+        } else if slug.len() + 1 + word.len() <= max {
+            slug.push('-');
+            slug.push_str(&word);
+        } else {
+            break;
+        }
+        kept += 1;
+    }
+    slug
+}
+
+/// The branch type a goal reads like; `task` when it doesn't say.
+fn branch_kind(words: &[String]) -> &'static str {
+    let first = words.iter().map(String::as_str).find(|w| !matches!(*w, "please" | "task" | "can" | "you")).unwrap_or_default();
+    let any = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
+    match first {
+        "fix" | "repair" | "resolve" | "correct" | "stop" | "prevent" | "dismiss" | "debug" => "fix",
+        "refactor" | "simplify" | "extract" | "restructure" | "deduplicate" => "refactor",
+        "document" | "docs" => "docs",
+        _ if any(&["docs", "readme", "documentation", "changelog"]) => "docs",
+        _ if any(&["bug", "crash", "crashes", "broken", "regression", "fix"]) => "fix",
+        "add" | "implement" | "create" | "build" | "support" | "show" | "allow" | "enable" | "introduce" | "make" => "feat",
+        "chore" | "bump" | "update" | "upgrade" | "remove" | "delete" | "clean" | "release" | "rename" => "chore",
+        _ if any(&["refactor"]) => "refactor",
+        _ => "task",
+    }
+}
+
+/// `(type, slug)` for the first line of `work`; `None` when nothing in it can be spelled.
+fn branch_slug(work: &str) -> Option<(&'static str, String)> {
+    let line = work.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let all = words(line);
+    let kind = branch_kind(&all);
+    // "fix/fix-login" says it twice.
+    let mut rest: &[String] = &all;
+    while let Some((head, tail)) = rest.split_first()
+        && (FILLER.contains(&head.as_str()) || head == kind || (head == "document" && kind == "docs"))
+        && !tail.is_empty()
+    {
+        rest = tail;
+    }
+    let slug = slugify(&rest.join(" "), MAX_SLUG);
+    (!slug.is_empty()).then_some((kind, slug))
+}
+
+/// Every local and remote-tracking branch name, lowercased (macOS and Windows ref files ignore
+/// case), along with each of its `/` prefixes, which can't be branches themselves.
+fn taken_names(repo: &Path) -> Result<(HashSet<String>, HashSet<String>), String> {
+    let refs = git(repo, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"])?;
+    let (mut branches, mut used) = (HashSet::new(), HashSet::new());
+    for full in refs.lines().map(str::to_lowercase) {
+        let name = full.strip_prefix("refs/heads/").or_else(|| full.strip_prefix("refs/remotes/").and_then(|r| r.split_once('/')).map(|(_, n)| n));
+        let Some(name) = name else { continue };
+        branches.insert(name.to_string());
+        used.insert(name.to_string());
+        used.extend(name.match_indices('/').map(|(i, _)| name[..i].to_string()));
+    }
+    Ok((branches, used))
+}
+
+/// Git config key marking a branch winfer made, whatever its name.
+fn mark_key(branch: &str) -> String {
+    format!("branch.{branch}.winfermade")
+}
+
+/// Whether winfer made `branch` (`winfer/…` ones predate the mark).
+pub fn is_winfer_branch(repo: &Path, branch: &str) -> bool {
+    branch.starts_with("winfer/") || git(repo, &["config", "--type=bool", "--get", &mark_key(branch)]).is_ok_and(|v| v == "true")
+}
+
+/// Adds a worktree on a new branch off the current one, under the first free name `name` gives
+/// for 1, 2, … (it also gets the existing branch names).
+fn add_new(
+    worktrees_dir: &Path,
+    dir: &Path,
+    name: impl Fn(&HashSet<String>, u32) -> (String, String),
+) -> Result<Option<WorktreeInfo>, String> {
     let Some(repo) = repo_root(dir) else {
         return Ok(None);
     };
@@ -392,18 +543,19 @@ pub fn create(
     let parent = worktrees_parent(worktrees_dir, &repo);
     std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
 
-    // Race and A/B panes start at the same moment, often with the same provider. Picking a
-    // free name and claiming it must not interleave, or both pick `-1` and one fails with
-    // "already exists". The lock covers this process; the retry covers anything else
-    // (another winfer, a manual `git worktree add`) taking the name in between.
+    // Race and A/B panes start at the same moment, often with the same name. Picking a free
+    // one and claiming it must not interleave, or both pick it and one fails with "already
+    // exists". The lock covers this process; the retry covers anything else (another winfer,
+    // a manual `git worktree add`) taking the name in between.
     static CREATE: Mutex<()> = Mutex::new(());
     let _guard = CREATE.lock().unwrap_or_else(|e| e.into_inner());
 
+    let (branches, used) = taken_names(&repo)?;
     // Bounded so an unexpected "already exists" can't loop forever.
     for n in 1..1000 {
-        let branch = format!("winfer/{provider}-{n}");
-        let path = parent.join(format!("{provider}-{n}"));
-        if branch_exists(&repo, &branch) || path.exists() {
+        let (branch, leaf) = name(&branches, n);
+        let path = parent.join(leaf);
+        if used.contains(&branch.to_lowercase()) || branch_exists(&repo, &branch) || path.exists() {
             continue;
         }
         match git_with_timeout(
@@ -411,6 +563,7 @@ pub fn create(
             &[
                 "worktree",
                 "add",
+                "--no-track",
                 "-b",
                 &branch,
                 &path.to_string_lossy(),
@@ -419,6 +572,10 @@ pub fn create(
             WORKTREE_ADD_TIMEOUT,
         ) {
             Ok(_) => {
+                // Without the mark it's treated as the user's: kept, never cleaned up.
+                if let Err(e) = git(&repo, &["config", &mark_key(&branch), "true"]) {
+                    crate::diagnostics::warn("worktree", &format!("couldn't mark {branch} as winfer's: {e}"));
+                }
                 seed_codegraph(&repo, &path);
                 return Ok(Some(WorktreeInfo {
                     repo: repo.to_string_lossy().into_owned(),
@@ -431,7 +588,7 @@ pub fn create(
             Err(e) => return Err(e),
         }
     }
-    Err(format!("couldn't find a free worktree name for {provider}"))
+    Err("couldn't find a free worktree name".into())
 }
 
 /// Largest diff sent to the webview. Far above any diff a human reviews in
@@ -681,7 +838,7 @@ pub fn sync_with_base(info: &WorktreeInfo) -> Result<SyncOutcome, String> {
 pub struct ExistingWorktree {
     /// What a pane needs to work in it (diff, merge, review use `base`).
     pub info: WorktreeInfo,
-    /// Created by winfer (`winfer/<provider>-<n>`), as opposed to by hand or another tool.
+    /// On a branch winfer made (see `is_winfer_branch`), as opposed to by hand or another tool.
     pub by_winfer: bool,
     /// Its folder is gone (`git worktree prune` would drop it).
     pub prunable: bool,
@@ -719,6 +876,7 @@ pub fn list(dir: &Path) -> Result<Vec<ExistingWorktree>, String> {
     let mut found = parse_worktree_list(&porcelain, &repo, &base);
     for wt in &mut found {
         describe(&repo, wt);
+        wt.by_winfer = is_winfer_branch(&repo, &wt.info.branch);
     }
     // The project folder itself comes first: agents can work there directly, without a worktree.
     let mut main = ExistingWorktree {
@@ -799,7 +957,7 @@ fn parse_worktree_list(porcelain: &str, repo: &Path, base: &str) -> Vec<Existing
             }
             let branch = branch.or(detached_head)?;
             Some(ExistingWorktree {
-                by_winfer: branch.starts_with("winfer/"),
+                by_winfer: false,
                 prunable,
                 created_at: None,
                 last_commit_at: None,
@@ -891,6 +1049,13 @@ pub async fn worktree_create(
 ) -> Result<Option<WorktreeInfo>, String> {
     let worktrees = worktrees_dir(&app)?;
     blocking(move || create(&worktrees, &resolve_cwd(Some(&dir)), &provider)).await
+}
+
+/// `create_named` for the native app.
+#[allow(dead_code)] // The native app's.
+pub async fn worktree_create_named(app: AppHandle, dir: String, work: Option<String>, workspace: String) -> Result<Option<WorktreeInfo>, String> {
+    let worktrees = worktrees_dir(&app)?;
+    blocking(move || create_named(&worktrees, &resolve_cwd(Some(&dir)), work.as_deref(), &workspace)).await
 }
 
 #[tauri::command]
@@ -1049,6 +1214,53 @@ mod tests {
             branches,
             ["winfer/claude-1", "winfer/claude-2", "winfer/claude-3", "winfer/claude-4"]
         );
+    }
+
+    #[test]
+    fn slugs_say_what_the_work_is() {
+        let slug = |goal: &str| branch_slug(goal).map(|(kind, slug)| format!("{kind}/{slug}"));
+        let is = |goal: &str, want: &str| assert_eq!(slug(goal).as_deref(), Some(want), "{goal}");
+        is("Dismiss 'Removing worktree…' toast as soon as removal finishes", "fix/dismiss-removing-worktree-toast");
+        is("Fix the login crash", "fix/login-crash");
+        is("Add a dark mode toggle\nDetails follow.", "feat/add-dark-mode-toggle");
+        is("Update the README for Windows", "docs/update-readme-windows");
+        is("Refactor session storage", "refactor/session-storage");
+        is("Bump gpui", "chore/bump-gpui");
+        is("Über die Größe", "task/ueber-die-groesse");
+        is("Investigate memory usage of terminals and browser tabs in long sessions", "task/investigate-memory-usage-terminals");
+        is(&"x".repeat(60), &format!("task/{}", "x".repeat(40)));
+        assert_eq!(slug("  \n "), None);
+        assert_eq!(slug("日本語 …"), None);
+    }
+
+    #[test]
+    fn named_worktrees_skip_taken_branches_and_folders() {
+        let repo = repo();
+        let wts = temp_dir("wt");
+        let make = |work: Option<&str>| create_named(&wts, &repo, work, "My App").unwrap().unwrap();
+        let leaf = |w: &WorktreeInfo| Path::new(&w.path).file_name().unwrap().to_string_lossy().into_owned();
+        // Taken locally, and only on a remote.
+        git(&repo, &["branch", "fix/login-crash"]).unwrap();
+        git(&repo, &["update-ref", "refs/remotes/origin/fix/login-crash-2", "HEAD"]).unwrap();
+        let a = make(Some("Fix login crash"));
+        assert_eq!((a.branch.as_str(), leaf(&a).as_str()), ("fix/login-crash-3", "login-crash-3"));
+        let b = make(Some("Fix login crash"));
+        assert_eq!(b.branch, "fix/login-crash-4");
+
+        let c = make(None);
+        assert_eq!((c.branch.as_str(), leaf(&c).as_str()), ("agent/my-app-1", "my-app-1"));
+        assert_eq!(make(Some("…")).branch, "agent/my-app-2");
+
+        // A branch named like the type.
+        git(&repo, &["branch", "feat"]).unwrap();
+        assert_eq!(make(Some("Add search")).branch, "feat-add-search");
+
+        // Marked as winfer's, unlike the user's own; the mark goes with the branch.
+        assert!(is_winfer_branch(&repo, &a.branch));
+        assert!(!is_winfer_branch(&repo, "fix/login-crash"));
+        assert!(list(&repo).unwrap().iter().filter(|w| !w.is_main).all(|w| w.by_winfer));
+        remove(&a, true).unwrap();
+        assert!(!is_winfer_branch(&repo, &a.branch));
     }
 
     #[test]

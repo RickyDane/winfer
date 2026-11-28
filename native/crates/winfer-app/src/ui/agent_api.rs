@@ -457,7 +457,13 @@ impl Root {
                     let available: Vec<&str> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.as_str()).collect();
                     return Err(format!("Unknown or uninstalled provider “{wanted}”. Available: {}.", available.join(", ")));
                 };
+                // A task orchestrator's agents work on its task: name their worktrees after it.
+                let task_goal = match crate::voice::home_pane(&me.id) {
+                    Some(HomePane::Task(t)) => self.task_goal(&t),
+                    _ => None,
+                };
                 let opts = AddPane {
+                    task_goal,
                     workspace_id: Some(ws.id.clone()),
                     prompt: a["prompt"].as_str().map(str::to_string),
                     worktree: a["worktree"].as_bool(),
