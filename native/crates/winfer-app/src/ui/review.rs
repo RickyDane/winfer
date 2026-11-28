@@ -176,6 +176,25 @@ impl Root {
         Some((provider, model))
     }
 
+    /// Every LLM provider that's available, the one [`Self::llm_provider`] picks first: for jobs
+    /// that try the next when one fails (out of usage, signed out). Empty when off.
+    pub(super) fn llm_providers(&self, cx: &App) -> Vec<String> {
+        let Some((first, _)) = self.llm_provider(cx) else { return Vec::new() };
+        let s = self.state.read(cx);
+        let mut all = vec![first];
+        if chatgpt_signed_in() {
+            all.push("chatgpt".into());
+        }
+        for id in ["codex", "claude"] {
+            if s.providers.iter().any(|p| p.id == id && p.installed) {
+                all.push(id.into());
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|p| seen.insert(p.clone()));
+        all
+    }
+
     /// An agent finished. Hooks fire per turn and idle detection can flap, so wait for it to stay finished.
     pub(super) fn agent_finished(&mut self, pane: &str, cx: &mut Context<Self>) {
         if crate::voice::is_orchestrator(pane) {

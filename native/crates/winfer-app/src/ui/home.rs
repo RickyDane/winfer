@@ -627,6 +627,12 @@ impl Root {
         }
     }
 
+    /// Agent panes Home's orchestrators follow (they tell the user themselves, through the task).
+    pub(super) fn orchestrated_panes(&self) -> HashSet<String> {
+        let orchs = self.home.conductor.iter().chain(self.home.forks.values());
+        orchs.flat_map(|o| o.owned.keys().cloned()).chain(self.home.tasks.iter().flat_map(|t| t.panes.iter().cloned())).collect()
+    }
+
     fn orch_mut(&mut self, pane_id: &str) -> Option<&mut Orch> {
         match home_pane(pane_id)? {
             HomePane::Conductor => self.home.conductor.as_mut(),
@@ -905,6 +911,7 @@ impl Root {
         let first: String = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("Stage:")).unwrap_or_default().chars().take(200).collect();
         self.set_task(task_id, stage, (!first.is_empty()).then_some(first.as_str()), cx);
         let note = HomeEvent::report(&task.title(), &task.workspace, &text.chars().take(MAX_SPOKEN).collect::<String>()).raw;
+        self.spoken_task_report(&task, text, cx);
         self.queue_for(CONDUCTOR, note, cx);
     }
 
@@ -914,6 +921,7 @@ impl Root {
         if pane_id == CONDUCTOR && self.home.conductor.is_none() && self.conductor(cx).is_err() {
             return;
         }
+        self.spoken_home_event(&text, cx);
         if let Some(o) = self.orch_mut(pane_id) {
             o.queue.push(text);
         }
@@ -970,8 +978,13 @@ impl Root {
         if o.queue.is_empty() || o.model.read(cx).state.busy {
             return;
         }
-        let text = std::mem::take(&mut o.queue).join("\n");
+        let events = std::mem::take(&mut o.queue);
         let model = o.model.clone();
+        // Events queued some other way than queue_for (each said once: spoken_home_event remembers).
+        for e in &events {
+            self.spoken_home_event(e, cx);
+        }
+        let text = events.join("\n");
         model.update(cx, |m, cx| m.submit(&text, None, cx));
     }
 

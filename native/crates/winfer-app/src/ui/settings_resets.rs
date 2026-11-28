@@ -59,7 +59,8 @@ pub const RESETS: &[Reset] = &[
         changed: |s| rest_get(s, "progress", "intervalSec").and_then(Value::as_u64).is_some_and(|n| n != DEFAULT_PROGRESS_INTERVAL),
         reset: |s| rest_set(s, "progress", "intervalSec", json!(DEFAULT_PROGRESS_INTERVAL)),
     },
-    Reset { id: "voice.readback", page: "voice", label: "Speak agent updates aloud", changed: |s| rest_get(s, "voice", "readback") == Some(&Value::Bool(true)), reset: |s| rest_set(s, "voice", "readback", Value::Bool(false)) },
+    Reset { id: "voice.spokenUpdates", page: "voice", label: "Spoken updates", changed: |s| rest_get(s, "voice", "spokenUpdates") == Some(&Value::Bool(true)), reset: |s| rest_set(s, "voice", "spokenUpdates", Value::Bool(false)) },
+    Reset { id: "voice.fishVoice", page: "voice", label: "Spoken updates voice", changed: |s| rest_get(s, "voice", "fishVoice").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "fishVoice", Value::Null) },
     Reset { id: "usage.cost", page: "usage", label: "Show task cost on panes", changed: |s| s.show_pane_cost, reset: |s| s.show_pane_cost = false },
     Reset { id: "plugins.icons", page: "plugins", label: "Hide names on plugin tabs", changed: |s| s.page_tab_icons_only, reset: |s| s.page_tab_icons_only = false },
 ];
