@@ -41,7 +41,7 @@ pub fn live_connection(auth: &str, has_key: bool, codex_ready: bool) -> Option<&
 pub(super) fn voice_tab_for(label: &str) -> &'static str {
     match label {
         "Voice" | "System prompt" => "voice",
-        "Input" | "Microphone" | "Read aloud" | "Speak agent updates aloud" => "mic",
+        "Input" | "Microphone" | "Read aloud" | "Spoken updates" | "Spoken updates voice" => "mic",
         _ => "live",
     }
 }
@@ -109,6 +109,8 @@ struct Inputs {
     live_model: Entity<InputState>,
     live_prompt: Entity<TextareaState>,
     writer_model: Entity<InputState>,
+    /// Spoken updates' Fish Audio voice (reference_id).
+    fish_voice: Entity<InputState>,
     /// Settings → Home: the conductor's and the task orchestrators' winfer code models.
     conductor_model: Entity<InputState>,
     task_model: Entity<InputState>,
@@ -152,6 +154,15 @@ impl Root {
         let live_model = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_LIVE_MODEL).default_value(live_model_value));
         let live_prompt = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).default_value(prompt_value));
         let writer_model = cx.new(|cx| InputState::new(window, cx).placeholder("CLI default").default_value(writer_value));
+        let fish_voice_value = self.voice_str("fishVoice", cx).unwrap_or_default();
+        let fish_voice = cx.new(|cx| InputState::new(window, cx).placeholder(crate::spoken::DEFAULT_VOICE).default_value(fish_voice_value));
+        cx.subscribe(&fish_voice, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let id = input.read(cx).value().trim().to_string();
+                this.set_rest("voice", "fishVoice", if id.is_empty() || id == crate::spoken::DEFAULT_VOICE { Value::Null } else { json!(id) }, cx);
+            }
+        })
+        .detach();
         let home = super::home::home_settings(self.state.read(cx));
         let conductor_model = cx.new(|cx| InputState::new(window, cx).placeholder("winfer code default").default_value(home.conductor_model.unwrap_or_default()));
         let task_model = cx.new(|cx| InputState::new(window, cx).placeholder("winfer code default").default_value(home.task_model.unwrap_or_default()));
@@ -183,7 +194,7 @@ impl Root {
             }
         })
         .detach();
-        self.more.inputs = Some(Inputs { api_key, live_model, live_prompt, writer_model, conductor_model, task_model });
+        self.more.inputs = Some(Inputs { api_key, live_model, live_prompt, writer_model, fish_voice, conductor_model, task_model });
         self.refresh_more(cx);
     }
 
@@ -533,14 +544,19 @@ impl Root {
             .child(div().flex().items_center().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Input level").child(div().flex_1())
                 .child(div().text_size(px(11.0)).font_weight(FontWeight::NORMAL).text_color(c.subtle).child(if testing { "speak now" } else { "run a test" })))
             .child(bars);
-        let readback = self.rest_bool("voice", "readback", false, cx);
-        let read_toggle = self.toggle("readback", readback, c, cx, move |this, cx| this.set_rest("voice", "readback", json!(!readback), cx));
-        let read_row = panel(c).flex_row().items_center().gap_2p5().px_3p5().py_2p5()
-            .child(Icon::new(IconName::Volume2).size(px(15.0)).text_color(c.subtle))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Speak agent updates aloud").children(self.reset_mark("voice.readback", c, cx)))
-                .child(div().text_size(px(11.5)).text_color(c.subtle).child("A short sentence when an agent finishes or needs you.")))
-            .child(read_toggle);
+        let readback = self.rest_bool("voice", "spokenUpdates", false, cx);
+        let read_toggle = self.toggle("spoken-updates", readback, c, cx, move |this, cx| this.set_rest("voice", "spokenUpdates", json!(!readback), cx));
+        let fish_voice = self.more.inputs.as_ref().map(|i| i.fish_voice.clone());
+        let read_row = panel(c).gap_2p5().px_3p5().py_2p5()
+            .child(div().flex().items_center().gap_2p5()
+                .child(Icon::new(IconName::Volume2).size(px(15.0)).text_color(c.subtle))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
+                    .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Spoken updates").children(self.reset_mark("voice.spokenUpdates", c, cx)))
+                    .child(div().text_size(px(11.5)).text_color(c.subtle).child("A short spoken sentence, in a Fish Audio voice, when an agent or task finishes, needs you or fails. Needs the FISHAUDIO_API_KEY secret.")))
+                .child(read_toggle))
+            .when_some(fish_voice, |d, input| d.child(div().flex().items_center().gap_2p5().pl(px(25.0)).when(!readback, |d| d.opacity(0.55))
+                .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(c.muted).child("Voice (Fish Audio reference id)"))
+                .child(div().w(px(280.0)).child(Input::new(&input)))));
         let bubble = |provider: &str, text: &str| {
             div().flex().items_center().gap_2().pl_1().pr_3().py_1().rounded_full().bg(c.hover).text_size(px(12.0)).text_color(c.muted)
                 .child(agent_mark(c, provider, 22.0))
@@ -548,8 +564,8 @@ impl Root {
                 .child(text.to_string())
         };
         let examples = div().flex().flex_wrap().gap_2().p_3().rounded(px(10.0)).bg(c.app).when(!readback, |d| d.opacity(0.45))
-            .child(bubble("codex", "“Codex needs your input”"))
-            .child(bubble("claude", "“Claude Code finished”"));
+            .child(bubble("codex", "“Codex in pane 2 needs your OK”"))
+            .child(bubble("claude", "“Task 4 is merged and pushed”"));
         div().flex().flex_col().gap_4()
             .child(div().flex().gap_3().child(mic).child(level))
             .child(panel(c).flex_row().items_center().gap_2p5().px_3().py_2p5().text_size(px(12.0)).text_color(c.muted)
