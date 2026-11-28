@@ -1082,8 +1082,8 @@ impl Bridge {
                     let input = req["input"].clone();
                     // winfer's `bg` only runs something new on start; reading, listing and
                     // stopping its tasks don't ask (like winfer code's own tools).
-                    // `visualize` only draws what it is given in the chat.
-                    let shows = name.starts_with("mcp__winfer") && crate::viz::is_visualize(name);
+                    // `visualize`, `show_image` and `show_html` only draw what they're given in the chat.
+                    let shows = name.starts_with("mcp__winfer") && crate::media::only_shows(name);
                     if shows || name.starts_with("mcp__winfer") && name.ends_with("__bg") && crate::harness::tools::risk("bg", &input) == crate::harness::tools::Risk::Read {
                         self.outbox.push(json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": { "behavior": "allow", "updatedInput": input } } }));
                         return;

@@ -90,6 +90,29 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps.truncate(2);
             steps.push((300, Ev(json!({ "type": "ready", "session": "demo", "model": "codex/gpt-6-luna", "mode": "ask", "cwd": "/tmp/web-os-demo", "branch": "main", "effort": "high" }))));
         }
+        // Pictures and pages: `show_image` (kept through the real backend path), a markdown
+        // image, and a `show_html` page drawn with the theme's variables.
+        "media" => {
+            steps.truncate(2);
+            let shot = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/screenshots/overview.png");
+            let (_, reply) = winfer_backend::media::show_image(&json!({ "path": shot.display().to_string() }), std::path::Path::new("/"), &winfer_core::backend::data_dir());
+            let logo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mobile/public/icons/icon-192.png");
+            // Markdown link targets can't hold spaces: agents write them as %20.
+            let logo = logo.canonicalize().unwrap_or(logo).display().to_string().replace(' ', "%20");
+            steps.push((300, Type("Show me the overview screen and how the release pipeline fits together\r")));
+            steps.push((300, Ev(json!({ "type": "turn_start" }))));
+            steps.push((300, Ev(json!({ "type": "tool_start", "id": "m1", "name": "winfer · show_image", "title": "overview.png", "input": { "path": shot.display().to_string(), "caption": "The overview screen after the change: workspaces on the left, live agents in the grid.", "alt": "winfer overview with four agent panes" } }))));
+            steps.push((300, Ev(json!({ "type": "tool_end", "id": "m1", "ok": true, "output": reply }))));
+            // `WINFER_NATIVE_DEMO_GATE=1`: wait for /tmp/winfer-media-gate here, to look at the picture first.
+            if std::env::var_os("WINFER_NATIVE_DEMO_GATE").is_some() {
+                steps.push((100, Gate("/tmp/winfer-media-gate")));
+            }
+            steps.push((300, Ev(json!({ "type": "text", "id": "ma1", "text": format!("And the app icon, as a markdown image:\n\n![winfer logo]({logo})\n\nAnd the pipeline:") }))));
+            steps.push((300, Ev(json!({ "type": "tool_start", "id": "m2", "name": "winfer · show_html", "title": "Release pipeline", "input": { "title": "Release pipeline", "html": DEMO_PAGE } }))));
+            steps.push((300, Ev(json!({ "type": "tool_end", "id": "m2", "ok": true, "output": "Shown to the user in the chat as a rendered preview." }))));
+            steps.push((300, Ev(json!({ "type": "text", "id": "ma2", "text": "Signing is the slow step; everything before it runs in parallel." }))));
+            steps.push((200, Ev(json!({ "type": "turn_done" }))));
+        }
         "viz" => {
             steps.truncate(2);
             steps.push((300, Type("Show me how the build time splits up\r")));
@@ -197,3 +220,32 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
     }
     steps
 }
+
+/// The `media` demo's page: a small pipeline diagram in the theme's colors.
+const DEMO_PAGE: &str = r#"<style>
+.flow{display:flex;align-items:stretch;gap:10px}
+.step{flex:1;border:1px solid var(--border);background:var(--card);border-radius:10px;padding:10px 12px;position:relative}
+.step b{display:block;font-size:13px;margin-bottom:2px}
+.step span{color:var(--muted);font-size:12px}
+.step.slow{border-color:var(--warn)}
+.bar{height:6px;border-radius:3px;background:var(--border);margin-top:8px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+.slow .bar i{background:var(--warn)}
+.arrow{align-self:center;color:var(--muted);font-family:var(--mono)}
+.legend{margin-top:10px;color:var(--muted);font-size:12px}
+</style>
+<div class="flow" id="flow"></div>
+<div class="legend">Bar: share of the 14 min release · <span style="color:var(--warn)">■</span> slowest · <span id="probe">sandbox: checking…</span></div>
+<script>
+const steps = [["Test", "cargo test, 3 OS", 22], ["Build", "universal binary", 31], ["Sign", "notarize + staple", 38], ["Publish", "update feed", 9]];
+const flow = document.getElementById("flow");
+steps.forEach(([name, what, pct], i) => {
+  if (i) flow.insertAdjacentHTML("beforeend", '<div class="arrow">→</div>');
+  flow.insertAdjacentHTML("beforeend", `<div class="step${pct > 35 ? " slow" : ""}"><b>${name}</b><span>${what}</span><div class="bar"><i style="width:${pct * 2.5}%"></i></div></div>`);
+});
+// The sandbox: no network, no files.
+const probe = document.getElementById("probe"), seen = [];
+const img = new Image(); img.onerror = () => seen.push("file blocked"); img.src = "file:///etc/hosts";
+fetch("https://example.com").then(() => seen.push("NETWORK OPEN"), () => seen.push("network blocked"));
+setTimeout(() => { probe.textContent = "sandbox: " + seen.sort().join(", "); }, 120);
+</script>"#;

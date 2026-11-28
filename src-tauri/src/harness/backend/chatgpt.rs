@@ -1183,6 +1183,8 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
 
     let risk = match &mcp {
         Some((_, tool)) if tool.is_empty() => Risk::Read,
+        // `visualize`, `show_image` and `show_html` only draw in the chat.
+        Some((server, tool)) if server == "winfer" && crate::media::only_shows(tool) => Risk::Read,
         Some(_) => Risk::Exec,
         None => tools::risk(name, &args),
     };

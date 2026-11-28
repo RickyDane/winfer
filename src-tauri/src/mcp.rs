@@ -123,6 +123,8 @@ fn tools() -> Value {
             }, "required": ["id"] }
         },
         crate::viz::tool(),
+        crate::media::image_tool(),
+        crate::media::html_tool(),
         crate::harness::bg::mcp_tool(code_bg().is_some())
     ])
 }
@@ -258,6 +260,20 @@ pub fn dispatch(app: &AppHandle, mut call: Call) -> Reply {
             Ok(report) => Reply { ok: true, text: report.summary() },
             Err(text) => Reply { ok: false, text: format!("Not shown: {text}") },
         };
+    }
+    // Also drawn by the chat from the call; an image is copied first so the chat keeps it.
+    if call.tool == "show_image" {
+        use tauri::Manager;
+        let cwd = call.cwd.as_deref().map(std::path::PathBuf::from).filter(|p| p.is_dir()).or_else(dirs::home_dir).unwrap_or_default();
+        let Ok(data) = app.path().app_data_dir() else {
+            return Reply { ok: false, text: "Not shown: winfer has no data folder".into() };
+        };
+        let (ok, text) = crate::media::show_image(&call.args, &cwd, &data);
+        return Reply { ok, text };
+    }
+    if call.tool == "show_html" {
+        let (ok, text) = crate::media::show_html(&call.args);
+        return Reply { ok, text };
     }
     call.id = format!("{:016x}", rand::random::<u64>());
     let (tx, rx) = mpsc::channel();
@@ -888,6 +904,8 @@ mod tests {
                 "list_chats",
                 "read_chat",
                 "visualize",
+                "show_image",
+                "show_html",
                 "bg"
             ]
         );

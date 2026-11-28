@@ -11,3 +11,4 @@ pub mod code_usage_sheet;
 pub mod code_view;
 mod home_events;
 pub mod viz;
+mod media;

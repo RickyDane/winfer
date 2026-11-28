@@ -10,6 +10,7 @@ pub mod mentions;
 pub use winfer_core::code::mobile;
 pub mod toolbody;
 pub mod viz;
+pub mod media;
 pub mod viz_svg;
 #[cfg(debug_assertions)]
 pub mod demo;

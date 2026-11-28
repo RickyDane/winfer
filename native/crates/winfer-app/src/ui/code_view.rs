@@ -229,7 +229,7 @@ impl DisplayRow {
 }
 
 fn is_work_item(item: &Item) -> bool {
-    matches!(item, Item::Tool { .. } | Item::Reasoning { .. }) && !is_chart(item)
+    matches!(item, Item::Tool { .. } | Item::Reasoning { .. }) && !is_chart(item) && !matches!(item, Item::Tool { name, ok, .. } if *ok != Some(false) && crate::code::media::is_media(name))
 }
 
 /// A `visualize` call drawn as a chart: its own row, never folded into a work group.
@@ -433,6 +433,8 @@ fn describe_step_raw(step: Option<&Item>) -> String {
                 "askuserquestion" | "question" => "Asking a question".into(),
                 "exitplanmode" => "Presenting plan".into(),
                 "background" => if title.is_empty() { "Managing background task".into() } else { truncate_chars(title, 48) },
+                n if winfer_backend::media::is_show_image(n) => "Showing an image".into(),
+                n if winfer_backend::media::is_show_html(n) => if title.is_empty() { "Rendering a page".into() } else { format!("Rendering {}", truncate_chars(title, 36)) },
                 n if n.ends_with(" · visualize") || n == "visualize" => {
                     if !title.is_empty() {
                         format!("Visualizing {}", truncate_chars(title, 36))
@@ -545,6 +547,10 @@ fn signature(item: &Item, env_flipped: &HashSet<String>, env_toggled: &HashMap<S
             let desc = input.get("description").and_then(|v| v.as_str()).unwrap_or("");
             let input_keys = input.as_object().map_or(0, serde_json::Map::len);
             (name.as_str(), title.as_str(), desc, input_keys, output.len(), *ok, diff.as_ref().map(String::len), ended.is_some()).hash(&mut h);
+            // A page's snapshot arriving changes its height.
+            if crate::code::media::is_media(name) {
+                super::media::revision().hash(&mut h);
+            }
             if ended.is_none() {
                 (now / 1000).hash(&mut h);
             }
@@ -1502,6 +1508,20 @@ pub(super) fn enter(env: &Env, key: &str, el: Div) -> AnyElement {
     if env.fresh(key) { rise(el, SharedString::from(format!("in-{key}")), 0, 10.0).into_any_element() } else { el.into_any_element() }
 }
 
+impl CodeView {
+    pub(super) fn show_preview(&mut self, image: Arc<Image>, cx: &mut Context<Self>) {
+        self.preview = Some(image);
+        cx.notify();
+    }
+
+    pub(super) fn notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            m.state.notice(text);
+            cx.notify();
+        });
+    }
+}
+
 fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) -> AnyElement {
     let c = env.c;
     let decoded: Vec<Arc<Image>> = {
@@ -1575,9 +1595,11 @@ fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
         let rgba = gpui::Rgba::from(c.accent);
         let hex = format!("#{:02x}{:02x}{:02x}", (rgba.r * 255.0) as u8, (rgba.g * 255.0) as u8, (rgba.b * 255.0) as u8);
         let icon = Arc::new(Image::from_bytes(ImageFormat::Svg, super::root::home_nav::machine_icon(&hex).into_bytes()));
-        md.image_source(move |uri| if uri.as_ref() == super::root::home_nav::MACHINE_ICON { ImageSource::Image(icon.clone()) } else { ImageSource::from(uri.clone()) })
+        let cwd = env.cwd.clone();
+        md.image_source(move |uri| if uri.as_ref() == super::root::home_nav::MACHINE_ICON { ImageSource::Image(icon.clone()) } else { super::media::markdown_image(uri, cwd.as_deref()) })
     } else {
-        md
+        let cwd = env.cwd.clone();
+        md.image_source(move |uri| super::media::markdown_image(uri, cwd.as_deref()))
     };
     enter(env, key, div().w_full().py(px(if env.compact { 4.0 } else { 8.0 })).px_0p5().text_size(px(13.5 * env.scale)).line_height(relative(1.62)).text_color(c.fg)
         .child(md.style(md_style(c)).selectable(true).on_link_click({
@@ -2356,6 +2378,8 @@ pub(super) fn render_item(env: &Env, item: &Item, first: bool, prev: Option<&Ite
         Item::Text { key, text, streaming } => text_row(env, key, text, *streaming),
         Item::Reasoning { key, text, streaming, started, ended } => reasoning_row(env, key, text, *streaming, *started, *ended),
         Item::Tool { key, .. } if is_chart(item) => report_row(env, key, std::iter::once(item)),
+        Item::Tool { key, name, input, output, ok, .. } if let Some(shown) = crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()).filter(|_| !env.remote) => super::media::image_row(env, key, &shown),
+        Item::Tool { key, name, input, ok, ended, .. } if let Some(spec) = crate::code::media::html_of(name, input, *ok) => super::media::html_row(env, key, &spec, *ok == Some(true) || ended.is_some()),
         Item::Tool { key, name, title, input, output, ok, diff, started, ended } => tool_row(env, key, name, title, input, output, *ok, diff.as_deref(), *started, *ended, link_up, link_down),
         Item::Notice { key, text, error, .. } => notice_row(env, key, text, *error),
         Item::Handoff { key, from_model, from_actual, to_model } => handoff_row(env, key, from_model, from_actual.as_deref(), to_model),
@@ -3607,6 +3631,7 @@ impl Render for CodeView {
         let pane_id = self.model.read(cx).pane_id.clone();
         let remote = self.app.read(cx).pane(&pane_id).is_some_and(|p| p.remote.is_some());
         let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: (self.pane_size.width / px(1.0) - 32.0).max(240.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone() };
+        self.request_snapshots(&items, env.width, super::media::page_theme(&c, &fonts::sans(cx), &mono), cx);
         let model = self.model.clone();
         let rows = self.rows.clone();
         let transcript: AnyElement = if items.is_empty() {
@@ -3996,6 +4021,33 @@ mod tests {
         // A call that failed is an ordinary tool row again, so the error shows in its group.
         let failed = vec![items[0].clone(), items[1].clone(), tool("v", "winfer · visualize", chart, Some(false))];
         assert_eq!(build_display_rows(&failed, false, true).len(), 2);
+    }
+
+    #[test]
+    fn pictures_and_pages_stand_apart_from_work() {
+        use super::{DisplayRow, build_display_rows, describe_step};
+        use crate::code::state::Item;
+        use serde_json::{Value, json};
+
+        let tool = |k: &str, name: &str, input: Value, ok: Option<bool>| Item::Tool { key: k.into(), name: name.into(), title: "Pipeline".into(), input, output: String::new(), ok, diff: None, started: 1, ended: Some(2) };
+        let items = vec![
+            Item::User { key: "u".into(), text: "hi".into(), at: 1, images: vec![] },
+            tool("t1", "Bash", Value::Null, Some(true)),
+            tool("t2", "Bash", Value::Null, Some(true)),
+            tool("i", "winfer · show_image", json!({ "path": "/tmp/a.png" }), Some(true)),
+            tool("t3", "Bash", Value::Null, Some(true)),
+            tool("t4", "Bash", Value::Null, Some(true)),
+            tool("h", "mcp__winfer__show_html", json!({ "html": "<b>x</b>" }), Some(true)),
+        ];
+        let rows = build_display_rows(&items, false, true);
+        assert_eq!(rows[2], DisplayRow::Item(3), "{rows:?}");
+        assert_eq!(rows[4], DisplayRow::Item(6), "{rows:?}");
+        assert!(matches!(rows[1], DisplayRow::WorkGroup { start: 1, end: 2, .. }) && matches!(rows[3], DisplayRow::WorkGroup { start: 4, end: 5, .. }));
+        // A failed call is ordinary work again, so its error shows in the group.
+        let failed = vec![items[0].clone(), items[1].clone(), tool("i", "winfer · show_image", json!({ "path": "/x.png" }), Some(false))];
+        assert!(matches!(build_display_rows(&failed, false, true)[1], DisplayRow::WorkGroup { start: 1, end: 2, .. }));
+        assert_eq!(describe_step(Some(&items[6])), "Rendering Pipeline");
+        assert_eq!(describe_step(Some(&items[3])), "Showing an image");
     }
 
     #[::core::prelude::v1::test]

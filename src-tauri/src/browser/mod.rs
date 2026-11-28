@@ -1332,6 +1332,63 @@ pub async fn browser_screenshot(
     shot
 }
 
+/// Renders a chat's `show_html` page (already wrapped by `media::page`) to a PNG at twice
+/// `width`, in a throwaway context with every network request blocked: a `data:` page has no
+/// origin to read files or cookies from. Returns the PNG and the size it got in CSS px: `width`, or
+/// the content's when that's wider (up to twice), and `height`, else the content's own
+/// (`MIN_HEIGHT` to `max_height`).
+pub async fn render_html(app: &AppHandle, manager: &BrowserManager, page: &str, width: u32, height: Option<u32>, max_height: u32, dark: bool) -> Res<(Vec<u8>, u32, u32)> {
+    use base64::Engine as _;
+    // Its own instance: never one of the user's workspaces and their tabs.
+    let instance = instance(app, manager, "winfer-chat-html").await?;
+    let cdp = instance.cdp().await?;
+    let context = cdp.call("Target.createBrowserContext", json!({}), None).await?["browserContextId"].as_str().ok_or("createBrowserContext returned no id")?.to_string();
+    let url = format!("data:text/html;base64,{}", base64::engine::general_purpose::STANDARD.encode(page));
+    let shot = render_in(&cdp, &context, &url, width, height, max_height, dark).await;
+    let _ = cdp.call("Target.disposeBrowserContext", json!({ "browserContextId": context }), None).await;
+    let (data, w, h) = shot?;
+    let png = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?;
+    Ok((png, w, h))
+}
+
+async fn render_in(cdp: &Cdp, context: &str, url: &str, width: u32, height: Option<u32>, max_height: u32, dark: bool) -> Res<(String, u32, u32)> {
+    let target = cdp.call("Target.createTarget", json!({ "url": "about:blank", "browserContextId": context }), None).await?["targetId"].as_str().ok_or("createTarget returned no id")?.to_string();
+    let session = cdp.call("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None).await?["sessionId"].as_str().ok_or("attach returned no session")?.to_string();
+    let session = Some(session.as_str());
+    cdp.call("Network.enable", json!({}), session).await?;
+    cdp.call("Network.setBlockedURLs", json!({ "urls": ["http://*", "https://*", "ws://*", "wss://*", "file://*", "ftp://*"] }), session).await?;
+    let metrics = |w: u32, h: u32| json!({ "width": w, "height": h, "deviceScaleFactor": 2, "mobile": false });
+    // Measured from the smallest viewport: the document is never shorter than the viewport.
+    cdp.call("Emulation.setDeviceMetricsOverride", metrics(width, height.unwrap_or(crate::media::MIN_HEIGHT)), session).await?;
+    cdp.call("Emulation.setEmulatedMedia", json!({ "features": [{ "name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" } }] }), session).await?;
+    let nav = cdp.call("Page.navigate", json!({ "url": url }), session).await?;
+    if let Some(error) = nav["errorText"].as_str() {
+        return Err(format!("the page didn't load ({error})"));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let state = cdp.call("Runtime.evaluate", json!({ "expression": "document.readyState", "returnByValue": true }), session).await?;
+        if state["result"]["value"] == "complete" || std::time::Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // Fonts, then two frames for scripts that draw on load.
+    let settle = "document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))";
+    let _ = cdp.call("Runtime.evaluate", json!({ "expression": settle, "awaitPromise": true }), session).await;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    // Content wider than the column renders whole (the chat scales it down) rather than cut off.
+    let measure = "[document.documentElement.scrollWidth, Math.ceil(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0))]";
+    let v = cdp.call("Runtime.evaluate", json!({ "expression": measure, "returnByValue": true }), session).await?;
+    let size = |i: usize| v["result"]["value"][i].as_f64().map(|n| n.ceil() as u32);
+    let w = size(0).unwrap_or(width).clamp(width, width * 2);
+    let h = height.unwrap_or_else(|| size(1).unwrap_or(160).clamp(crate::media::MIN_HEIGHT, max_height));
+    cdp.call("Emulation.setDeviceMetricsOverride", metrics(w, h), session).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let shot = cdp.call("Page.captureScreenshot", json!({ "format": "png" }), session).await?;
+    Ok((shot["data"].as_str().ok_or("no screenshot data")?.to_string(), w, h))
+}
+
 async fn capture(cdp: &Cdp, context: &str, url: &str, ignore_certificate_errors: bool) -> Res<String> {
     let target = cdp
         .call(
