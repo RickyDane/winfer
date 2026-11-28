@@ -127,6 +127,7 @@ impl Root {
             _ => tools.push(json!({ "type": "function", "name": USE_BROWSER, "description": "Load the tools to see and control web pages in winfer's browser (snapshot, click, type, fill forms, console). Call before acting on a page.", "parameters": { "type": "object", "properties": {} } })),
         }
         tools.push(json!({ "type": "function", "name": BG, "description": "Run a long-running command (dev server, watcher, build) in the workspace folder in the background.", "parameters": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] } }));
+        tools.push(json!({ "type": "function", "name": "remind", "description": super::schedule::REMIND_DESCRIPTION, "parameters": super::schedule::remind_schema() }));
         tools.push(voice_tools::orchestrate_tool());
         tools.push(voice_tools::end_tool());
         tools.iter().map(voice_tools::clean).collect()
@@ -344,6 +345,7 @@ impl Root {
                 }
                 self.run_voice_agent_tool(name, &args, cx)
             }
+            "remind" => self.tool_remind(winfer_backend::realtime::VOICE_OWNER, args, cx),
             ORCHESTRATE => self.orchestrate(args["request"].as_str().unwrap_or_default(), args["fresh"] == true, cx),
             "open_url" => {
                 let url = args["url"].as_str().unwrap_or_default().trim().to_string();

@@ -36,6 +36,8 @@ struct HeaderBgItem {
     started_at: u64,
     log_file: Option<String>,
     from_code: bool,
+    /// A watcher winfer keeps (see `watchers`): outlives the pane and restarts with winfer.
+    persistent: bool,
 }
 
 fn pane_header_cursor(archived: bool, dragging: bool) -> Option<CursorStyle> {
@@ -632,6 +634,7 @@ impl Root {
                     started_at: t.started_at,
                     log_file: t.ev.output_file.clone(),
                     from_code: true,
+                    persistent: false,
                 });
             }
         }
@@ -651,8 +654,24 @@ impl Root {
                     started_at: t.started_at,
                     log_file: t.log.clone(),
                     from_code: false,
+                    persistent: false,
                 });
             }
+        }
+        if let Some(supervisor) = winfer_core::watchers::get() {
+            out.extend(self.watchers_of(pane_id, cx).into_iter().map(|w| HeaderBgItem {
+                title: w.label(),
+                log_file: Some(supervisor.log_path(&w.id).to_string_lossy().into_owned()),
+                description: Some(w.description).filter(|d| !d.is_empty()),
+                agent: None,
+                model: None,
+                last: Some(w.cmd),
+                recent_lines: Vec::new(),
+                started_at: w.created_at.max(0) as u64,
+                from_code: false,
+                persistent: true,
+                id: w.id,
+            }));
         }
         out
     }
@@ -665,7 +684,9 @@ impl Root {
                 model.update(cx, |m, cx| m.send(crate::code::protocol::Cmd::StopTask(id), cx));
             }
         } else {
-            let _ = winfer_backend::harness::bg::stop(id);
+            if winfer_core::watchers::get().and_then(|w| w.stop(id)).is_none() {
+                let _ = winfer_backend::harness::bg::stop(id);
+            }
             if let Some(list) = self.bg_tasks.get_mut(pane_id) {
                 list.retain(|t| t.id != id);
             }
@@ -693,6 +714,7 @@ impl Root {
                 let label = match (&t.agent, &t.model) {
                     (Some(a), Some(m)) => format!("{a} · {}", crate::code::names::model_name(m, None)),
                     (Some(a), None) => a.clone(),
+                    (None, _) if t.persistent => "persistent".to_string(),
                     (None, _) => "shell".to_string(),
                 };
                 let detail = if t.agent.is_some() { t.recent_lines.last().cloned().or(t.last) } else { t.description.clone().or(t.last) };
@@ -708,7 +730,8 @@ impl Root {
             return None;
         }
         let agents = items.iter().filter(|t| t.agent.is_some()).count();
-        let shells = items.len() - agents;
+        let watchers = items.iter().filter(|t| t.persistent).count();
+        let shells = items.len() - agents - watchers;
         let open = self.bg_popover.as_ref().is_some_and(|(p, _)| p == pane_id);
         let mut parts = Vec::new();
         if agents > 0 {
@@ -716,6 +739,10 @@ impl Root {
         }
         if shells > 0 {
             parts.push(format!("{shells} background shell{}", if shells == 1 { "" } else { "s" }));
+        }
+        let watcher_word = if watchers == 1 { "watcher" } else { "watchers" };
+        if watchers > 0 {
+            parts.push(format!("{watchers} persistent {watcher_word}{}", if pane_id == super::schedule::ORPHANS { " without a pane" } else { "" }));
         }
         let tip = format!("{} running\nClick for details", parts.join(" · "));
         let pid = pane_id.to_string();
@@ -763,8 +790,16 @@ impl Root {
         }
         if shells > 0 {
             chip = chip.child(div().flex().items_center().gap_1()
-                .child(div().font_family(mono).text_color(c.fg).child(shells.to_string()))
+                .child(div().font_family(mono.clone()).text_color(c.fg).child(shells.to_string()))
                 .child(if shells == 1 { "shell" } else { "shells" }));
+        }
+        if watchers > 0 {
+            if agents + shells > 0 {
+                chip = chip.child(div().size(px(3.0)).rounded_full().bg(Hsla { a: 0.6, ..c.subtle }));
+            }
+            chip = chip.child(div().flex().items_center().gap_1()
+                .child(div().font_family(mono).text_color(c.fg).child(watchers.to_string()))
+                .child(watcher_word));
         }
         chip = chip.child(Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(11.0)).text_color(c.subtle));
         Some(chip.into_any_element())
@@ -827,6 +862,7 @@ impl Root {
             let kind_label = match (&item.agent, &item.model) {
                 (Some(a), Some(m)) => format!("{a} · {}", crate::code::names::model_name(m, None)),
                 (Some(a), None) => a.clone(),
+                (None, _) if item.persistent => "persistent".to_string(),
                 (None, _) => "shell".to_string(),
             };
             let elapsed_str = bg_clock(now.saturating_sub(item.started_at));

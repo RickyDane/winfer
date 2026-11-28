@@ -4,6 +4,7 @@
 //! (a template when it can't), and one worker thread speaks them, one at a time. The UI side is
 //! `ui/spoken_ui.rs`.
 
+use winfer_core::reminders::{PREFIX, is_reminder_event};
 use crate::voice::resample::{Resampler, downmix};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -52,8 +53,11 @@ pub enum Kind {
     Reminder,
 }
 
-/// Home events with this prefix are reminders, always worth saying.
-pub const REMINDER_PREFIX: &str = "[winfer] Reminder:";
+/// What each fired reminder in a Home event (or a batch of them, one per line) is about.
+pub fn reminders_in(text: &str) -> impl Iterator<Item = &str> {
+    // A line that is a reminder event itself.
+    text.lines().filter(|line| is_reminder_event(line)).map(|line| line.trim_start().trim_start_matches(PREFIX).trim().trim_start_matches('…').trim())
+}
 
 impl Kind {
     /// The kind for a settled pane status change (`home::Watch::tick`); None for anything else.
@@ -68,7 +72,7 @@ impl Kind {
 
     /// A Home event's text: a reminder is important; any other event isn't spoken from here.
     pub fn of_home_event(text: &str) -> Option<Self> {
-        text.trim_start().starts_with(REMINDER_PREFIX).then_some(Self::Reminder)
+        is_reminder_event(text).then_some(Self::Reminder)
     }
 
     fn describe(self) -> &'static str {
@@ -127,10 +131,12 @@ pub struct Coalescer {
 }
 
 impl Coalescer {
-    /// Adds an event; false when it was dropped as a repeat.
+    /// Adds an event; false when it was dropped as a repeat. A reminder fires on purpose (a
+    /// recurring one with the same words), so it's only dropped while the same one still waits.
     pub fn push(&mut self, event: Event, now: Instant) -> bool {
         let key = (event.source.clone(), event.kind);
-        if self.spoken.get(&key).is_some_and(|at| now.duration_since(*at) < REPEAT) || self.pending.contains(&event) {
+        let repeat = event.kind != Kind::Reminder && self.spoken.get(&key).is_some_and(|at| now.duration_since(*at) < REPEAT);
+        if repeat || self.pending.contains(&event) {
             return false;
         }
         // A newer status of the same pane or task replaces the older one (asked, then finished).
@@ -160,9 +166,10 @@ impl Coalescer {
         for e in &batch {
             self.spoken.insert((e.source.clone(), e.kind), now);
         }
-        // The ones that matter most first: the user is needed, then failures, then good news.
+        // The ones that matter most first: reminders (never cut off) and what needs the user,
+        // then failures, then good news.
         batch.sort_by_key(|e| match e.kind {
-            Kind::NeedsInput | Kind::TaskNeedsYou => 0,
+            Kind::Reminder | Kind::NeedsInput | Kind::TaskNeedsYou => 0,
             Kind::Failed | Kind::TaskFailed => 1,
             _ => 2,
         });
@@ -333,16 +340,25 @@ pub fn template(batch: &[Event], lang: &str) -> String {
     match shown.len() {
         0 => String::new(),
         1..=3 => shown.iter().map(|e| sentence(e, lang)).collect::<Vec<_>>().join(" "),
-        n => {
+        _ => {
+            // Reminders are always said; the rest is counted.
+            let (reminders, rest): (Vec<&Event>, Vec<&Event>) = shown.into_iter().partition(|e| e.kind == Kind::Reminder);
+            let mut said: Vec<String> = reminders.iter().map(|e| sentence(e, lang)).collect();
+            if rest.len() <= 1 {
+                said.extend(rest.iter().map(|e| sentence(e, lang)));
+                return said.join(" ");
+            }
+            let (n, shown) = (rest.len(), rest);
             let waiting = shown.iter().filter(|e| matches!(e.kind, Kind::NeedsInput | Kind::TaskNeedsYou)).count();
-            match (lang == "de", waiting) {
+            said.push(match (lang == "de", waiting) {
                 (false, 0) => format!("{n} updates are in."),
                 (false, 1) => format!("{n} updates are in, and one of them needs you."),
                 (false, w) => format!("{n} updates are in, and {w} of them need you."),
                 (true, 0) => format!("Es gibt {n} neue Updates."),
                 (true, 1) => format!("Es gibt {n} neue Updates, und eins braucht dich."),
                 (true, w) => format!("Es gibt {n} neue Updates, und {w} davon brauchen dich."),
-            }
+            });
+            said.join(" ")
         }
     }
 }
@@ -719,6 +735,29 @@ mod tests {
         assert_eq!(Kind::of_home_event("[winfer] Task 4's agent finished."), None);
         assert_eq!(Kind::of_home_event("Reminder: not from winfer"), None);
         assert_eq!(Kind::of_home_event("[winfer] reminder: wrong case"), None);
+    }
+
+    #[test]
+    fn fired_reminders_are_always_spoken() {
+        // Whatever winfer's scheduler sends, also after other events in a batch.
+        let batch = format!("[winfer] Task 3 finished.\n{PREFIX} tea\n{PREFIX} call Ann (missed while winfer was closed, was due today at 09:00)");
+        assert_eq!(Kind::of_home_event(&batch), Some(Kind::Reminder));
+        assert_eq!(reminders_in(&batch).collect::<Vec<_>>(), ["tea", "call Ann (missed while winfer was closed, was due today at 09:00)"]);
+
+        let reminder = |about: &str| Event { kind: Kind::Reminder, source: about.into(), agent: None, pane: None, task: None, detail: Some(about.into()) };
+        // The same one again soon after (it recurs) is said again.
+        let (mut c, start) = (Coalescer::default(), Instant::now());
+        assert!(c.push(reminder("drink water"), start));
+        assert!(c.take(start + MAX_WAIT).is_some());
+        assert!(c.push(reminder("drink water"), start + Duration::from_secs(60)));
+        // In a crowd it's neither cut off nor folded into the count.
+        for n in 0..MAX_BATCH {
+            c.push(pane(Kind::Finished, &format!("p-{n}"), n), start + Duration::from_secs(61));
+        }
+        let batch = c.take(start + Duration::from_secs(90)).unwrap();
+        let said = template(&batch, "en");
+        assert!(said.starts_with("Reminder: drink water. "), "{said}");
+        assert!(said.ends_with("7 updates are in."), "{said}");
     }
 
     #[test]

@@ -353,10 +353,31 @@ const READ_LINES: usize = 40;
 /// Longest a read may wait.
 const WAIT_MAX: u64 = 600_000;
 
+/// Tasks the app keeps itself (the native app's persistent watchers), as `(action, id, owner)`:
+/// asked first about a `read` or `stop`, and for more lines of a `list`. None: not one of theirs.
+type External = fn(&str, &str, &str) -> Option<(bool, String)>;
+
+static EXTERNAL: OnceLock<External> = OnceLock::new();
+
+/// Only the native app has such tasks.
+#[allow(dead_code)]
+pub fn set_external(f: External) {
+    let _ = EXTERNAL.set(f);
+}
+
+fn external(action: &str, id: &str, owner: &str) -> Option<Outcome> {
+    let (ok, output) = EXTERNAL.get()?(action, id, owner)?;
+    Some(Outcome { ok, output, diff: None, todos: None })
+}
+
 /// Runs a `bg` call for `owner`; `call_id` is the tool call's id.
 pub fn run(args: &Value, cwd: &Path, stop: &AtomicBool, call_id: &str, owner: &str) -> Outcome {
     let id = args["id"].as_str().unwrap_or("");
-    match args["action"].as_str().unwrap_or(if args["cmd"].is_string() { "start" } else { "list" }) {
+    let action = args["action"].as_str().unwrap_or(if args["cmd"].is_string() { "start" } else { "list" });
+    if matches!(action, "read" | "stop") && let Some(out) = external(action, id, owner) {
+        return out;
+    }
+    match action {
         "start" => match args["cmd"].as_str() {
             Some(cmd) => start(cmd, cwd, args, stop, call_id, owner),
             None => Outcome::err("cmd is required"),
@@ -364,9 +385,16 @@ pub fn run(args: &Value, cwd: &Path, stop: &AtomicBool, call_id: &str, owner: &s
         _ if !id.is_empty() && !owns(id, owner) => Outcome::err(format!("no background task {id}; bg list shows yours")),
         "read" => read(id, args, stop),
         "stop" => stop_task(id, false),
-        "list" => list(owner),
+        "list" => with_external(list(owner), owner),
         other => Outcome::err(format!("unknown action {other}; use start, read, stop or list")),
     }
+}
+
+fn with_external(mut own: Outcome, owner: &str) -> Outcome {
+    if let Some(more) = external("list", "", owner) {
+        own.output = if own.output == NO_TASKS { more.output } else { format!("{}\n{}", own.output, more.output) };
+    }
+    own
 }
 
 fn owns(id: &str, owner: &str) -> bool {
@@ -529,11 +557,13 @@ fn stop_task(id: &str, by_user: bool) -> Outcome {
     Outcome::ok(format!("stopped {id} ({}){note}", state(&task)))
 }
 
+const NO_TASKS: &str = "no background tasks";
+
 fn list(owner: &str) -> Outcome {
     let mut all = tasks().lock().unwrap();
     let mut ids: Vec<_> = all.iter().filter(|(_, t)| t.owner == owner).map(|(id, _)| id.clone()).collect();
     if ids.is_empty() {
-        return Outcome::ok("no background tasks");
+        return Outcome::ok(NO_TASKS);
     }
     ids.sort_by_key(|id| id.trim_start_matches("bg").parse::<usize>().unwrap_or(0));
     let lines: Vec<String> = ids

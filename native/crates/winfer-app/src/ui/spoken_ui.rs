@@ -6,7 +6,7 @@ use super::home::{HomeTask, Stage, Watch, numbered};
 use super::*;
 use crate::code::home_event::SILENT;
 use crate::spoken::{self, Config, Event, Kind};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
@@ -16,8 +16,6 @@ pub(super) struct SpokenUi {
     panes: HashMap<String, Watch>,
     /// Each Home task's last stage.
     stages: HashMap<String, Stage>,
-    /// Reminders already handed on (hashes of their text).
-    reminders: HashSet<u64>,
     #[cfg(debug_assertions)]
     demo_started: bool,
 }
@@ -116,24 +114,18 @@ impl Root {
         self.speak_events(vec![task_event(task, Kind::TaskReport, Some(text.to_string()))], cx);
     }
 
-    /// An event delivered to Home's orchestrators: reminders are said (once each).
+    /// An event delivered to Home's orchestrators (call it once per event): reminders are said.
     pub(super) fn spoken_home_event(&mut self, text: &str, cx: &App) {
         let Some(kind) = Kind::of_home_event(text) else { return };
         if !self.spoken.on {
             return;
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.trim().hash(&mut h);
-        let hash = h.finish();
-        if self.spoken.reminders.len() > 500 {
-            self.spoken.reminders.clear();
-        }
-        if !self.spoken.reminders.insert(hash) {
-            return;
-        }
-        let about = text.trim_start().trim_start_matches(spoken::REMINDER_PREFIX).trim().trim_start_matches('…').trim();
-        let event = Event { kind, source: format!("reminder-{hash:x}"), agent: None, pane: None, task: None, detail: Some(about.to_string()) };
-        self.speak_events(vec![event], cx);
+        let events = spoken::reminders_in(text).map(|about| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            about.hash(&mut h);
+            Event { kind, source: format!("reminder-{:x}", h.finish()), agent: None, pane: None, task: None, detail: Some(about.to_string()) }
+        });
+        self.speak_events(events.collect(), cx);
     }
 }
 
