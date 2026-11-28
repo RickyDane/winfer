@@ -63,6 +63,8 @@ fn owner_for(caller: &str, a: &Value) -> Result<String, String> {
 }
 
 fn desktop_notify(pane_id: &str, title: &str, body: &str) {
+    // Without the text, which may be private.
+    winfer_backend::diagnostics::info("notify", &format!("desktop notification \"{title}\" for {pane_id}"));
     let body: String = body.chars().take(240).collect();
     let notification = json!({ "paneId": pane_id, "title": title, "body": body, "kind": "info" });
     backend::background(move || {
