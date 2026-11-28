@@ -373,7 +373,10 @@ pub fn answer_of(items: &[Item]) -> Option<String> {
 /// The tool an orchestrator is running.
 pub fn current_step(items: &[Item]) -> Option<String> {
     items.iter().rev().find_map(|i| match i {
-        Item::Tool { name, title, ended: None, .. } => Some(if title.trim().is_empty() { name.clone() } else { title.trim().chars().take(60).collect() }),
+        Item::Tool { name, title, input, ended: None, .. } => {
+            let title = crate::code::tool_summary::display_title(name, input, title);
+            Some(if title.is_empty() { name.clone() } else { title.chars().take(60).collect() })
+        }
         _ => None,
     })
 }

@@ -47,10 +47,11 @@ pub fn live_thread(state: &CodeState, limit: usize) -> Vec<Value> {
                     _ => "done",
                 };
                 let desc = input.get("description").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                let summary = super::tool_summary::display_title(name, input, title);
                 let mut row = json!({
                     "id": key,
                     "role": "tool",
-                    "text": if title.is_empty() { name } else { title },
+                    "text": if summary.is_empty() { name } else { &summary },
                     "tool": name,
                     "ts": (*started > 0).then_some(*started),
                     "ended": ended.filter(|e| *e > 0),

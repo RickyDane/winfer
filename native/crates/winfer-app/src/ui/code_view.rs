@@ -390,7 +390,8 @@ fn describe_step_raw(step: Option<&Item>) -> String {
         Some(Item::Reasoning { streaming: false, .. }) => "Working…".into(),
         Some(Item::Tool { name, title, input, .. }) => {
             let desc = input.get("description").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-            let title = title.trim();
+            let title = crate::code::tool_summary::display_title(name, input, title);
+            let title = title.as_str();
             let lower = name.to_ascii_lowercase();
             match lower.as_str() {
                 "read" | "ls" | "list" => {
@@ -1816,7 +1817,7 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
         })
         .child(div().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(alpha(tint, 0.14)).child(Icon::new(tool_icon(name)).size(px(13.0)).text_color(tint)))
         .child(div().flex_shrink_0().text_size(env.small()).text_color(c.fg).child(name.to_string()))
-        .child(div().flex_1().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(11.5 * env.scale)).text_color(c.muted).child(title.to_string()))
+        .child(div().flex_1().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(11.5 * env.scale)).text_color(c.muted).child(crate::code::tool_summary::display_title(name, input, title)))
         .when_some(counts, |d, (a, r)| d.child(div().flex().flex_shrink_0().gap_1().text_size(px(11.0)).font_family(env.mono.clone()).child(div().text_color(c.success).child(format!("+{a}"))).child(div().text_color(c.danger).child(format!("−{r}")))))
         .when_some(right, |d, r| d.child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child(r)))
         .child(div().w(px(14.0)).flex_shrink_0().flex().items_center().justify_center().child(status))

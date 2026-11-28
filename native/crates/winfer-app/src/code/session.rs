@@ -355,7 +355,7 @@ pub fn screen_text(state: &CodeState) -> String {
             Item::User { text, .. } => out.push_str(&format!("> {text}\n")),
             Item::Text { text, .. } => out.push_str(&format!("{text}\n")),
             Item::Reasoning { .. } => {}
-            Item::Tool { name, title, ok, .. } => out.push_str(&format!("{} {name} {title}\n", match ok { Some(true) => "✓", Some(false) => "✗", None => "…" })),
+            Item::Tool { name, title, input, ok, .. } => out.push_str(&format!("{} {name} {}\n", match ok { Some(true) => "✓", Some(false) => "✗", None => "…" }, super::tool_summary::display_title(name, input, title))),
             Item::Notice { text, .. } => out.push_str(&format!("· {text}\n")),
             Item::Handoff { from_model, from_actual, to_model, .. } => {
                 let from = super::names::model_name(from_model, from_actual.as_deref());

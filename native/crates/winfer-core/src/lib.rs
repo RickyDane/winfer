@@ -31,4 +31,5 @@ pub mod code {
     pub mod names;
     pub mod protocol;
     pub mod state;
+    pub mod tool_summary;
 }
