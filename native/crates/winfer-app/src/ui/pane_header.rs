@@ -2,6 +2,7 @@
 //! meter in `UsageMeter.tsx` and `TaskCostChip.tsx`): title and rename, progress, context use,
 //! cost, branch, model, dev server link, the "…" menu and the pane buttons.
 
+use super::super::code_view::spinner;
 use super::commands::{Command, PaneRef};
 use super::menu::MenuItem;
 use super::orchestration::{format_cost, format_tokens};
@@ -870,6 +871,11 @@ impl Root {
                                 .child(Icon::new(if is_agent { IconName::Bot } else { IconName::SquareTerminal }).size(px(11.0)).text_color(if is_agent { c.accent } else { c.success })))
                             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(item.title))
                             .child(div().flex_shrink_0().rounded_sm().bg(c.hover).px_1p5().py(px(1.0)).text_size(px(10.0)).text_color(c.subtle).child(kind_label))
+                            .child(
+                                div().flex_shrink_0().flex().items_center().gap_1().text_size(px(10.5)).text_color(c.subtle)
+                                    .child(spinner(c.accent, 11.0, SharedString::from(format!("bg-sp-{}", item.id))))
+                                    .child("running"),
+                            )
                             .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(elapsed_str))
                             .child(
                                 div().id(("bg-stop", i)).flex_shrink_0().flex().items_center().gap_1().h(px(22.0)).px_2().rounded_md().bg(Hsla { a: 0.10, ..c.danger }).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c.danger).cursor_pointer()

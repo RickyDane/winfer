@@ -602,9 +602,9 @@ impl Root {
     }
 }
 
-/// A spinner-free busy label ("Installing…") in place of a button.
+/// A spinning busy label ("Installing…") in place of a button.
 pub(super) fn busy_label(c: Colors, text: &'static str) -> Div {
-    div().flex().items_center().gap_1p5().h(px(24.0)).text_size(px(11.5)).text_color(c.accent).child(Icon::new(IconName::LoaderCircle).size(px(13.0))).child(text)
+    div().flex().items_center().gap_1p5().h(px(24.0)).text_size(px(11.5)).text_color(c.accent).child(crate::ui::code_view::spinner(c.accent, 13.0, text)).child(text)
 }
 
 #[cfg(test)]

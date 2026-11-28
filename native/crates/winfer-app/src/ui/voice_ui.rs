@@ -501,7 +501,7 @@ impl Root {
                             })))
                             .child(icon_button("voice-stop", IconName::X, false).on_click(cx.listener(|this, _, _, cx| this.stop_voice(cx)))))
                         .when(!lines.is_empty(), |d| d.child(div().flex().flex_col().gap_0p5().children(lines)))
-                        .when_some(step, |d, step| d.child(div().flex().items_center().gap_1p5().text_size(px(11.0)).text_color(c.accent).child(Icon::new(IconName::LoaderCircle).size(px(12.0))).child(div().flex_1().min_w_0().truncate().child(format!("Orchestrator · {step}"))))),
+                        .when_some(step, |d, step| d.child(div().flex().items_center().gap_1p5().text_size(px(11.0)).text_color(c.accent).child(crate::ui::code_view::spinner(c.accent, 12.0, "voice-step-sp")).child(div().flex_1().min_w_0().truncate().child(format!("Orchestrator · {step}"))))),
                 )
                 .into_any_element(),
         )

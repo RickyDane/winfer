@@ -1,7 +1,7 @@
 //! Panels that open over the chat: model, effort, mode, sessions, usage, tasks and the rest
 //! (port of `features/code/Sheets.tsx`).
 
-use super::code_view::{CodeView, alpha, ease_out, elapsed, rise, tip};
+use super::code_view::{CodeView, alpha, ease_out, elapsed, rise, spinner, tip};
 use crate::code::names::{BACKENDS, ModelTier, backend_of, base_spec, fast_spec, is_fast, model_name, model_tier};
 use crate::code::protocol::*;
 use crate::code::state::{Sheet, now_ms};
@@ -129,6 +129,11 @@ fn list_item(c: Colors, id: impl Into<ElementId>, selected: bool) -> Stateful<Di
 
 fn dim(c: Colors, text: impl Into<SharedString>) -> Div {
     div().text_size(px(11.5)).text_color(c.subtle).child(text.into())
+}
+
+/// A task's status icon; a running one spins.
+fn status_glyph(running: bool, icon: IconName, color: Hsla, id: SharedString) -> AnyElement {
+    if running { spinner(color, 13.0, id).into_any_element() } else { Icon::new(icon).size(px(13.0)).text_color(color).into_any_element() }
 }
 
 impl CodeView {
@@ -479,6 +484,7 @@ impl CodeView {
                 t.ev.title.clone().or(t.ev.description.clone()).unwrap_or_else(|| t.ev.id.clone())
             };
             let id = t.ev.id.clone();
+            let glyph = status_glyph(running, icon, color, SharedString::from(format!("agents-sp-{id}")));
             let (id_stop, id_log) = (id.clone(), id.clone());
             let has_log = t.ev.output_file.is_some() || !t.recent_lines.is_empty();
             let mut meta = vec![if is_board { "swarm board".to_string() } else if t.ev.agent.is_some() { "subagent".to_string() } else { "shell".to_string() }];
@@ -492,7 +498,7 @@ impl CodeView {
             if t.waiting() { meta.push("waiting".into()); }
             meta.push(elapsed(now.saturating_sub(t.started_at)));
             out = out.child(div().flex().flex_col().gap_0p5().rounded_md().border_1().border_color(c.edge).px_2().py_1p5()
-                .child(div().flex().items_center().gap_1p5().child(Icon::new(icon).size(px(13.0)).text_color(color)).child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c.fg).child(title))
+                .child(div().flex().items_center().gap_1p5().child(glyph).child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c.fg).child(title))
                     .when(has_log, |d| d.child(div().id(SharedString::from(format!("log-{id_log}"))).px_1p5().rounded_md().cursor_pointer().text_size(px(11.0)).text_color(c.muted).hover(move |d| d.bg(c.hover)).on_click(cx.listener(move |this, _, _, cx| {
                         let id = id_log.clone();
                         this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
@@ -543,7 +549,8 @@ impl CodeView {
             if let Some(m) = &t.ev.model { meta.push(model_name(m, None)); }
             meta.push(elapsed(t.elapsed_ms(now_ms())));
             if let (Some(code), false) = (t.ev.exit_code, t.running()) { meta.push(format!("exit {code}")); }
-            out = out.child(div().flex().items_center().gap_1p5().child(Icon::new(icon).size(px(13.0)).text_color(color)).child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c.fg).child(title)))
+            let glyph = status_glyph(label == "running", icon, color, "task-log-sp".into());
+            out = out.child(div().flex().items_center().gap_1p5().child(glyph).child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c.fg).child(title)))
                 .child(dim(c, meta.join(" · ")));
             if !is_board && t.ev.agent.is_some() && !t.recent_lines.is_empty() {
                 let mut steps = div().flex().flex_col().gap_0p5().font_family(mono.clone()).text_size(px(11.0));

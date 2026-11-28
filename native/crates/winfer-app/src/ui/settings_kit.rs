@@ -206,5 +206,11 @@ pub(super) fn meter(c: Colors, share: f32, color: Hsla, height: f32) -> Div {
 
 /// A centered icon and text for an empty list.
 pub(super) fn empty_state(c: Colors, icon: IconName, text: impl Into<SharedString>) -> Div {
-    div().flex().flex_col().items_center().gap_1p5().px_4().py(px(26.0)).text_size(px(12.0)).text_color(c.subtle).child(Icon::new(icon).size(px(22.0))).child(div().text_center().child(text.into()))
+    let text: SharedString = text.into();
+    let glyph: AnyElement = if matches!(icon, IconName::LoaderCircle) {
+        crate::ui::code_view::spinner(c.subtle, 22.0, text.clone()).into_any_element()
+    } else {
+        Icon::new(icon).size(px(22.0)).into_any_element()
+    };
+    div().flex().flex_col().items_center().gap_1p5().px_4().py(px(26.0)).text_size(px(12.0)).text_color(c.subtle).child(glyph).child(div().text_center().child(text))
 }
