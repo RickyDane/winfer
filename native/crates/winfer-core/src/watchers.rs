@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use winfer_backend::harness::bg;
@@ -155,7 +155,8 @@ struct Running {
     log: PathBuf,
     read: u64,
     matcher: Matcher,
-    started: Instant,
+    /// When the watcher was first started (restarts included in what it reports).
+    created_at: i64,
 }
 
 impl Running {
@@ -261,7 +262,7 @@ impl Supervisor {
         let mut command = shell_command(&spec.cmd, cwd);
         command.stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err));
         let child = command.spawn().map_err(|e| format!("couldn't start: {e}"))?;
-        Ok(Running { child, log, read: 0, matcher: Matcher::new(&spec.until), started: Instant::now() })
+        Ok(Running { child, log, read: 0, matcher: Matcher::new(&spec.until), created_at: spec.created_at })
     }
 
     /// Starts every saved watcher again (winfer starting).
@@ -356,7 +357,7 @@ impl Supervisor {
                 let exit = running.child.try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1));
                 let new = running.new_output();
                 let hit = running.matcher.feed(&new);
-                let secs = running.started.elapsed().as_secs();
+                let secs = (now_ms() - running.created_at).max(0) / 1000;
                 let what = match (hit, exit) {
                     (Some(marker), _) => format!("saw \"{marker}\" after {secs}s"),
                     (None, Some(code)) => {
@@ -563,6 +564,20 @@ mod tests {
         poll_until(&third, || !reports.lock().unwrap().is_empty());
         assert!(reports.lock().unwrap()[0].starts_with("[winfer] Watcher w2 (`echo ready; sleep 30`) saw \"ready\""));
         assert!(third.list().is_empty() && Supervisor::new(&dir, |_| {}).list().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_report_counts_the_time_before_a_restart() {
+        let dir = temp("age");
+        let mut reg = Registry::default();
+        reg.add(Spec { created_at: now_ms() - 100_000, ..spec("echo ready", "ready") });
+        write_json(&dir.join("watchers.json"), &reg).unwrap();
+        let (s, reports) = supervisor(&dir);
+        s.resume();
+        poll_until(&s, || !reports.lock().unwrap().is_empty());
+        assert!(reports.lock().unwrap()[0].contains("saw \"ready\" after 10"), "{:?}", reports.lock().unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
 
