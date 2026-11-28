@@ -15,8 +15,13 @@ mod macos;
 pub enum Event {
     /// Listening for the phrase (again).
     Waiting,
-    /// The phrase (or, with `barge`, the user talking over winfer): `request` is what came after it so far.
-    Woke { request: String, barge: bool },
+    /// The phrase: `request` is what came after it so far. The only event that lets a request
+    /// leave the machine.
+    Woke { request: String },
+    /// The user talked over winfer: its playback stopped; listening (locally) for the phrase.
+    BargeIn,
+    /// A barge-in ended without the phrase.
+    Released,
     /// The request so far.
     Heard(String),
     /// The request is over (empty when nothing followed the phrase).
@@ -41,6 +46,13 @@ pub fn start(phrase: &str, tx: async_channel::Sender<Event>) {
         let _ = tx.try_send(Event::Error("Listening for a wake phrase isn't available on this system.".into()));
         let _ = tx.try_send(Event::Ended);
     }
+}
+
+/// Waits until a pause asked for so far has taken effect (the listener's microphone is off).
+/// Blocks: not on the UI thread.
+pub fn settle() {
+    #[cfg(target_os = "macos")]
+    macos::settle();
 }
 
 pub fn stop() {

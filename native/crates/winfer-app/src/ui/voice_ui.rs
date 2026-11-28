@@ -58,11 +58,28 @@ pub(super) struct VoiceUi {
     /// what it heard, once over, if the connection isn't there yet.
     hearing: bool,
     heard: Option<String>,
+    /// Start the next session muted (for the wake listener, which has the microphone).
+    start_muted: bool,
+    /// The microphone and speakers, opened once the wake listener lets go of the microphone.
+    pending_audio: Option<PendingAudio>,
+}
+
+type PendingAudio = (Option<String>, tokio::sync::mpsc::UnboundedSender<Vec<f32>>, Arc<Player>);
+
+/// Opens the microphone and speakers, after the wake listener has let go of the microphone.
+async fn open_audio((device, capture, player): PendingAudio) -> Result<io::Audio, String> {
+    backend::background(move || {
+        crate::wake::settle();
+        io::start(device, capture, player)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r)
 }
 
 impl Default for VoiceUi {
     fn default() -> Self {
-        Self { state: LiveState::Off, muted: false, lines: Vec::new(), tool: None, error: None, level: 0.0, handle: None, audio: None, epoch: 0, attempt: 0, working: false, web: None, hearing: false, heard: None }
+        Self { state: LiveState::Off, muted: false, lines: Vec::new(), tool: None, error: None, level: 0.0, handle: None, audio: None, epoch: 0, attempt: 0, working: false, web: None, hearing: false, heard: None, start_muted: false, pending_audio: None }
     }
 }
 
@@ -154,7 +171,8 @@ impl Root {
         self.voice.attempt = attempt;
         self.voice.working = false;
         self.voice.error = None;
-        self.voice.muted = false;
+        self.voice.muted = std::mem::take(&mut self.voice.start_muted);
+        self.voice.pending_audio = None;
         if attempt == 0 {
             self.voice.lines.clear();
         }
@@ -164,22 +182,29 @@ impl Root {
         let (up_tx, up_rx) = async_channel::unbounded::<Up>();
         let (cap_tx, cap_rx) = tokio::sync::mpsc::unbounded_channel();
         let player = Arc::new(Player::default());
-        let audio_player = player.clone();
+        let mut pending = Some((device, cap_tx, player.clone()));
+        // Muted for the wake listener: it keeps the microphone, ours opens on the hand-off.
+        // Otherwise the listener lets go first (`open_audio` waits for it).
+        let defer = self.voice.muted;
+        self.sync_wake_pause();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let audio = backend::background(move || io::start(device, cap_tx, audio_player)).await.map_err(|e| e.to_string()).and_then(|r| r);
-            let audio = match audio {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = this.update(cx, |this, cx| this.voice_fail(epoch, e, cx));
-                    return;
+            let mut audio = None;
+            if !defer {
+                match open_audio(pending.take().unwrap()).await {
+                    Ok(a) => audio = Some(a),
+                    Err(e) => {
+                        let _ = this.update(cx, |this, cx| this.voice_fail(epoch, e, cx));
+                        return;
+                    }
                 }
-            };
+            }
             let started = this.update(cx, |this, cx| {
                 if this.voice.epoch != epoch {
                     return false;
                 }
-                this.voice.audio = Some(audio);
+                this.voice.audio = audio;
+                this.voice.pending_audio = pending;
                 this.voice.handle = Some(client::start(client::Config { url, key, session, muted: this.voice.muted }, up_tx, cap_rx, player));
                 if let Some(text) = this.voice.heard.take() {
                     this.voice_heard(text, cx);
@@ -246,7 +271,9 @@ impl Root {
     /// while the wake listener hears the request, so it isn't answered twice. Whether it runs.
     pub(super) fn voice_for_wake(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.voice.state == LiveState::Off {
+            self.voice.start_muted = true;
             self.start_voice(0, window, cx);
+            self.voice.start_muted = false;
             if self.voice.state == LiveState::Off {
                 return false;
             }
@@ -276,7 +303,23 @@ impl Root {
             self.add_voice_line(Line::You(text));
         }
         self.sync_wake_pause();
+        self.voice_open_audio(cx);
         cx.notify();
+    }
+
+    /// Opens the microphone and speakers a session started for the wake listener put off.
+    fn voice_open_audio(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.voice.pending_audio.take() else { return };
+        let epoch = self.voice.epoch;
+        cx.spawn(async move |this, cx| {
+            let audio = open_audio(pending).await;
+            let _ = this.update(cx, |this, cx| match audio {
+                Ok(a) if this.voice.epoch == epoch => this.voice.audio = Some(a),
+                Ok(_) => {}
+                Err(e) => this.voice_fail(epoch, e, cx),
+            });
+        })
+        .detach();
     }
 
     /// The wake listener heard nothing to pass on: live voice stays muted as the user left it.
@@ -290,6 +333,8 @@ impl Root {
         self.voice.epoch += 1;
         self.voice.hearing = false;
         self.voice.heard = None;
+        self.voice.pending_audio = None;
+        self.wake_forget_idle();
         if let Some(h) = self.voice.handle.take() {
             h.send(Down::Stop);
         }
@@ -560,11 +605,18 @@ impl Root {
                             .child(div().w(px(46.0)).h(px(4.0)).rounded_full().bg(c.border).child(div().h_full().w(relative(level)).rounded_full().bg(c.success)))
                             .child(icon_button("voice-mute", if muted { IconName::MicOff } else { IconName::Mic }, muted).on_click(cx.listener(|this, _, _, cx| {
                                 this.voice.muted = !this.voice.muted;
-                                this.voice.hearing = false;
+                                // Unmuted while the wake listener hears a request: from here the
+                                // microphone carries it, so the listener's text isn't sent too.
+                                if std::mem::take(&mut this.voice.hearing) {
+                                    this.wake_abandon();
+                                }
                                 if let Some(h) = &this.voice.handle {
                                     h.send(Down::Mute(this.voice.muted));
                                 }
                                 this.sync_wake_pause();
+                                if !this.voice.muted {
+                                    this.voice_open_audio(cx);
+                                }
                                 cx.notify();
                             })))
                             .child(icon_button("voice-stop", IconName::X, false).on_click(cx.listener(|this, _, _, cx| this.stop_voice(cx)))))

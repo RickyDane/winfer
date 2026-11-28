@@ -9,7 +9,10 @@ import Speech
 /// kind: 0 text so far, 1 final text, 2 error message, 3 ended (the context can be freed).
 public typealias WfDictationCallback = @convention(c) (UnsafeMutableRawPointer?, Int32, UnsafePointer<CChar>?) -> Void
 
-private let queue = DispatchQueue(label: "dev.winfer.dictation")
+/// Dictation's and the wake listener's (`wake/listener.swift`) serial queue: one's microphone is
+/// off before the other's starts (the app pauses the listener before it starts dictating).
+let audioQueue = DispatchQueue(label: "dev.winfer.audio")
+private let queue = audioQueue
 private var current: Session?
 
 private final class Session {

@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -50,24 +51,69 @@ pub enum Down {
 }
 
 /// The model's voice waiting to play, at the stream's rate. While it has some, it holds a
-/// [`crate::playback::Playing`] guard, and [`crate::playback::stop_all`] cuts it off.
-#[derive(Default)]
+/// [`crate::playback::Playing`] guard. [`crate::playback::stop_all`] cuts the current answer off:
+/// what's queued and whatever of it still arrives (until the next answer [`begins`](Self::begin)),
+/// and the connection is woken to cancel it.
 pub struct Player {
     queue: Mutex<VecDeque<f32>>,
-    /// Held while audio comes out, with the stop count when it started.
-    playing: Mutex<Option<(crate::playback::Playing, u64)>>,
+    playing: Mutex<Option<crate::playback::Playing>>,
+    /// The stop count when the current answer began.
+    mark: AtomicU64,
+    /// The current answer was cut off.
+    cut: AtomicBool,
     /// Samples of the current answer item played so far, to truncate it at when cut off.
-    played: std::sync::atomic::AtomicU64,
-    /// Woken when `stop_all` cut the voice off: the connection cancels the answer.
+    played: AtomicU64,
     stopped: tokio::sync::Notify,
+    /// [`crate::playback::stops`]; tests that mustn't see other tests' stops use their own.
+    stops: fn() -> u64,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self::with_stops(crate::playback::stops)
+    }
 }
 
 impl Player {
-    pub fn push(&self, samples: &[f32]) {
-        self.queue.lock().extend(samples.iter().copied());
+    fn with_stops(stops: fn() -> u64) -> Self {
+        Self { queue: Mutex::default(), playing: Mutex::default(), mark: AtomicU64::new(stops()), cut: AtomicBool::new(false), played: AtomicU64::new(0), stopped: tokio::sync::Notify::new(), stops }
     }
 
-    /// Drops what hasn't played (the user spoke over it).
+    fn stopped_since_begin(&self) -> bool {
+        (self.stops)() != self.mark.load(Ordering::SeqCst)
+    }
+
+    /// A new answer begins (`response.created`): what a stop before now cut off was the last one.
+    pub fn begin(&self) {
+        self.mark.store((self.stops)(), Ordering::SeqCst);
+        self.cut.store(false, Ordering::SeqCst);
+    }
+
+    fn cut_off(&self, queue: &mut VecDeque<f32>, playing: &mut Option<crate::playback::Playing>) {
+        queue.clear();
+        *playing = None;
+        if !self.cut.swap(true, Ordering::SeqCst) {
+            self.stopped.notify_one();
+        }
+    }
+
+    pub fn push(&self, samples: &[f32]) {
+        let mut q = self.queue.lock();
+        let mut playing = self.playing.lock();
+        if self.cut.load(Ordering::SeqCst) {
+            return;
+        }
+        // Also a stop before the first of it played, or while it was waiting for more (underrun).
+        if self.stopped_since_begin() {
+            return self.cut_off(&mut q, &mut playing);
+        }
+        q.extend(samples.iter().copied());
+        if playing.is_none() && !q.is_empty() {
+            *playing = Some(crate::playback::playing());
+        }
+    }
+
+    /// Drops what hasn't played (the user spoke over it, or the session ended).
     pub fn clear(&self) {
         let mut q = self.queue.lock();
         q.clear();
@@ -76,12 +122,12 @@ impl Player {
 
     /// A new answer item starts playing.
     pub fn new_item(&self) {
-        self.played.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.played.store(0, Ordering::Relaxed);
     }
 
     /// How much of the current answer item has played, in ms.
     pub fn played_ms(&self) -> u64 {
-        self.played.load(std::sync::atomic::Ordering::Relaxed) * 1000 / u64::from(protocol::RATE)
+        self.played.load(Ordering::Relaxed) * 1000 / u64::from(protocol::RATE)
     }
 
     /// Fills `out`; whatever isn't there is silence. Called from the audio callback: no waiting
@@ -89,20 +135,16 @@ impl Player {
     pub fn pull(&self, out: &mut [f32]) {
         let mut q = self.queue.lock();
         let mut playing = self.playing.lock();
-        if playing.as_ref().is_some_and(|(_, mark)| crate::playback::stopped_since(*mark)) {
-            q.clear();
-            *playing = None;
-            self.stopped.notify_one();
+        if !q.is_empty() && self.stopped_since_begin() {
+            self.cut_off(&mut q, &mut playing);
         }
         let n = out.len().min(q.len());
-        self.played.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        self.played.fetch_add(n as u64, Ordering::Relaxed);
         for o in out {
             *o = q.pop_front().unwrap_or(0.0);
         }
         if q.is_empty() {
             *playing = None;
-        } else if playing.is_none() {
-            *playing = Some((crate::playback::playing(), crate::playback::stops()));
         }
     }
 }
@@ -131,9 +173,12 @@ pub fn start(config: Config, up: async_channel::Sender<Up>, capture: mpsc::Unbou
     let (down, down_rx) = mpsc::unbounded_channel();
     tauri::async_runtime::spawn(async move {
         let report = up.clone();
+        let leftover = player.clone();
         if let Err(text) = run(config, up, capture, player, down_rx).await {
             let _ = report.send(Up::Error { text, fatal: false }).await;
         }
+        // Nothing plays (or counts as playing) after the session.
+        leftover.clear();
         let _ = report.send(Up::Closed).await;
     });
     Handle { down }
@@ -154,6 +199,8 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
     let (mut responding, mut user_speaking, mut muted) = (false, false, config.muted);
     // The answer item whose audio is playing, to truncate when the user cuts it off.
     let mut audio_item: Option<String> = None;
+    // Something heard locally (`Down::Say`) waits for an answer until the model is free.
+    let mut reply_due = false;
     let mut notes: Vec<String> = Vec::new();
     let mut pending_calls: usize = 0;
     let mut outputs: Vec<(String, String)> = Vec::new();
@@ -183,9 +230,8 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
                         muted = m;
                     }
                     Some(Down::Say(text)) => {
-                        ai_trace = crate::telemetry::new_ai_id();
                         sink.send(send(protocol::user_note(&text))).await.map_err(|e| e.to_string())?;
-                        sink.send(send(protocol::response_create())).await.map_err(|e| e.to_string())?;
+                        reply_due = true;
                     }
                     Some(Down::UpdateSession(s)) => sink.send(send(protocol::session_update(&s))).await.map_err(|e| e.to_string())?,
                     Some(Down::Note(text)) => {
@@ -248,6 +294,7 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
                     }
                     "response.created" => {
                         responding = true;
+                        player.begin();
                         response_started = std::time::Instant::now();
                         let _ = up.send(Up::State(State::Thinking)).await;
                     }
@@ -324,12 +371,16 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
                 }
             }
         }
-        // Events from the app wait until the model is free.
-        if !responding && !user_speaking && pending_calls == 0 && !notes.is_empty() {
+        // Events from the app, and what was heard locally, wait until the model is free (a
+        // response.create during an answer is refused).
+        if !responding && pending_calls == 0 && (reply_due || (!user_speaking && !notes.is_empty())) {
             ai_trace = crate::telemetry::new_ai_id();
-            let text = notes.drain(..).map(|n| format!("[winfer] {n}")).collect::<Vec<_>>().join("\n");
-            sink.send(send(protocol::user_note(&text))).await.map_err(|e| e.to_string())?;
+            if !user_speaking && !notes.is_empty() {
+                let text = notes.drain(..).map(|n| format!("[winfer] {n}")).collect::<Vec<_>>().join("\n");
+                sink.send(send(protocol::user_note(&text))).await.map_err(|e| e.to_string())?;
+            }
             sink.send(send(protocol::response_create())).await.map_err(|e| e.to_string())?;
+            reply_due = false;
         }
     }
     let _ = sink.close().await;
@@ -353,6 +404,48 @@ mod tests {
         fn pending(&self) -> usize {
             self.queue.lock().len()
         }
+
+        /// Deaf to `stop_all` (other tests call it).
+        fn isolated() -> Self {
+            Self::with_stops(|| 0)
+        }
+    }
+
+    static TEST_STOPS: AtomicU64 = AtomicU64::new(0);
+
+    fn test_stops() -> u64 {
+        TEST_STOPS.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_stop_cuts_the_answer_off_however_it_falls() {
+        let stop = || _ = TEST_STOPS.fetch_add(1, Ordering::SeqCst);
+        let p = Player::with_stops(test_stops);
+        let mut out = [0.0; 4];
+        // While it plays; what of it still arrives is dropped too, until the next answer.
+        p.begin();
+        p.push(&[0.5; 8]);
+        p.pull(&mut out);
+        stop();
+        p.pull(&mut out);
+        assert_eq!((out, p.pending()), ([0.0; 4], 0));
+        p.push(&[0.5; 8]);
+        assert_eq!(p.pending(), 0);
+        p.begin();
+        p.push(&[0.5; 8]);
+        assert_eq!(p.pending(), 8);
+        // Before the first of it played.
+        stop();
+        p.pull(&mut out);
+        assert_eq!((out, p.pending()), ([0.0; 4], 0));
+        // While it waited for more (underrun).
+        p.begin();
+        p.push(&[0.5; 4]);
+        p.pull(&mut out);
+        stop();
+        p.push(&[0.5; 4]);
+        assert_eq!(p.pending(), 0);
+        assert!(p.cut.load(Ordering::SeqCst));
     }
 
     use super::*;
@@ -411,7 +504,7 @@ mod tests {
         let (url, server) = mock(script).await;
         let (up_tx, up_rx) = async_channel::unbounded();
         let (cap_tx, cap_rx) = mpsc::unbounded_channel();
-        let player = Arc::new(Player::default());
+        let player = Arc::new(Player::isolated());
         let session = protocol::session("be brief", &[], "marin", false);
         let handle = start(Config { url, key: "sk-test".into(), session, muted: false }, up_tx, cap_rx, player.clone());
         assert!(matches!(next_up(&up_rx).await, Up::State(State::Listening)));
@@ -454,7 +547,7 @@ mod tests {
         let (url, _server) = mock(script).await;
         let (up_tx, up_rx) = async_channel::unbounded();
         let (_cap_tx, cap_rx) = mpsc::unbounded_channel();
-        let player = Arc::new(Player::default());
+        let player = Arc::new(Player::isolated());
         player.push(&[0.3; 100]);
         let handle = start(Config { url, key: "sk-test".into(), session: json!({}), muted: false }, up_tx, cap_rx, player.clone());
         assert!(matches!(next_up(&up_rx).await, Up::State(State::Listening)));
@@ -472,7 +565,7 @@ mod tests {
     async fn a_refused_connection_is_reported() {
         let (up_tx, up_rx) = async_channel::unbounded();
         let (_cap_tx, cap_rx) = mpsc::unbounded_channel();
-        let _handle = start(Config { url: "ws://127.0.0.1:1".into(), key: "k".into(), session: json!({}), muted: false }, up_tx, cap_rx, Arc::new(Player::default()));
+        let _handle = start(Config { url: "ws://127.0.0.1:1".into(), key: "k".into(), session: json!({}), muted: false }, up_tx, cap_rx, Arc::new(Player::isolated()));
         assert!(matches!(next_up(&up_rx).await, Up::Error { .. }));
         assert!(matches!(next_up(&up_rx).await, Up::Closed));
     }
@@ -485,7 +578,9 @@ mod tests {
         let (url, server) = mock(script).await;
         let (up_tx, up_rx) = async_channel::unbounded();
         let (cap_tx, cap_rx) = mpsc::unbounded_channel();
-        let player = Arc::new(Player::default());
+        // Its own stop counter: other tests stop the real one at any time.
+        static STOPS: AtomicU64 = AtomicU64::new(0);
+        let player = Arc::new(Player::with_stops(|| STOPS.load(Ordering::SeqCst)));
         let handle = start(Config { url, key: "sk-test".into(), session: json!({}), muted: false }, up_tx, cap_rx, player.clone());
         cap_tx.send(vec![0.1; 480]).unwrap();
         while !matches!(next_up(&up_rx).await, Up::State(State::Speaking)) {}
@@ -493,7 +588,7 @@ mod tests {
         let mut out = vec![0.0; 2400];
         player.pull(&mut out);
         assert!(crate::playback::is_playing() && out[0] != 0.0);
-        crate::playback::stop_all();
+        STOPS.fetch_add(1, Ordering::SeqCst);
         player.pull(&mut out);
         assert!(out.iter().all(|s| *s == 0.0));
         assert_eq!(player.pending(), 0);
@@ -514,7 +609,7 @@ mod tests {
         let (url, server) = mock(vec![]).await;
         let (up_tx, _up_rx) = async_channel::unbounded();
         let (cap_tx, cap_rx) = mpsc::unbounded_channel();
-        let handle = start(Config { url, key: "sk-test".into(), session: json!({}), muted: true }, up_tx, cap_rx, Arc::new(Player::default()));
+        let handle = start(Config { url, key: "sk-test".into(), session: json!({}), muted: true }, up_tx, cap_rx, Arc::new(Player::isolated()));
         cap_tx.send(vec![0.1; 480]).unwrap();
         handle.send(Down::Say("which agents are running?".into()));
         let received = server.await.unwrap();
@@ -523,9 +618,24 @@ mod tests {
         assert_eq!(received[1]["item"]["content"][0]["text"], "which agents are running?");
     }
 
+    #[tokio::test]
+    async fn heard_requests_wait_for_the_answer_in_progress() {
+        let (url, server) = mock(vec![json!({ "type": "response.created" })]).await;
+        let (up_tx, up_rx) = async_channel::unbounded();
+        let (cap_tx, cap_rx) = mpsc::unbounded_channel();
+        let handle = start(Config { url, key: "sk-test".into(), session: json!({}), muted: true }, up_tx, cap_rx, Arc::new(Player::isolated()));
+        cap_tx.send(vec![0.1; 480]).unwrap();
+        while !matches!(next_up(&up_rx).await, Up::State(State::Thinking)) {}
+        handle.send(Down::Say("stop that, open the browser".into()));
+        handle.send(Down::Stop);
+        let received = server.await.unwrap();
+        let kinds: Vec<&str> = received.iter().map(|v| v["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["session.update", "conversation.item.create"]);
+    }
+
     #[test]
     fn the_player_pads_with_silence() {
-        let p = Player::default();
+        let p = Player::isolated();
         p.push(&[1.0, 2.0]);
         let mut out = [9.0; 4];
         p.pull(&mut out);

@@ -125,7 +125,14 @@ impl Root {
                 self.wake_request(None, window, cx);
                 self.wake.state = WakeState::Paused(why);
             }
-            Event::Woke { request, .. } => {
+            // Playback stopped; nothing is handed on unless the phrase follows (then `Woke`).
+            Event::BargeIn => self.wake.state = WakeState::Heard,
+            Event::Released => {
+                if self.wake.target.is_none() {
+                    self.wake.state = WakeState::Waiting;
+                }
+            }
+            Event::Woke { request } => {
                 self.wake.state = WakeState::Heard;
                 self.wake.heard = request;
                 let was_on = self.live_voice_on();
@@ -160,10 +167,13 @@ impl Root {
 
     /// The request after the phrase is over (`None`: cut short, with what was heard so far).
     fn wake_request(&mut self, text: Option<String>, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.wake.state == WakeState::Heard {
+            self.wake.state = WakeState::Waiting;
+        }
+        let heard = std::mem::take(&mut self.wake.heard);
+        // No target: a barge-in without the phrase, or the user took over live voice by hand.
         let Some(target) = self.wake.target.take() else { return };
-        let text = text.unwrap_or_else(|| std::mem::take(&mut self.wake.heard));
-        self.wake.heard.clear();
-        self.wake.state = WakeState::Waiting;
+        let text = text.unwrap_or(heard);
         #[cfg(debug_assertions)]
         if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
             let to = if detect::dismissal(&text) { "nobody (a dismissal)" } else if target == Target::Live && self.live_voice_on() { "live voice" } else { "Home" };
@@ -209,6 +219,18 @@ impl Root {
         }
     }
 
+    /// Live voice stopped: whatever the wake started is over.
+    pub(super) fn wake_forget_idle(&mut self) {
+        self.wake.idle = None;
+    }
+
+    /// The user took live voice off mute by hand while a request was being heard: it's theirs.
+    pub(super) fn wake_abandon(&mut self) {
+        if self.wake.target == Some(Target::Live) {
+            self.wake.target = None;
+        }
+    }
+
     /// Live voice did something: the conversation isn't idle.
     pub(super) fn wake_touch(&mut self) {
         if let Some(idle) = self.wake.idle.as_mut() {
@@ -225,7 +247,8 @@ impl Root {
             self.wake.idle = None;
             return;
         }
-        let busy = self.voice_busy() || self.wake.target.is_some() || self.orchestrator_step(cx).is_some();
+        // An answer can go on playing long after the model finished it.
+        let busy = self.voice_busy() || crate::playback::is_playing() || self.wake.target.is_some() || self.orchestrator_step(cx).is_some();
         if self.wake.idle.as_mut().is_some_and(|i| i.expired(Instant::now(), busy)) {
             self.wake.idle = None;
             self.stop_voice(cx);

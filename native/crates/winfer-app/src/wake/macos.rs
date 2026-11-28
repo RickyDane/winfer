@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn wf_wake_stop();
     fn wf_wake_pause(paused: bool);
     fn wf_wake_cue();
+    fn wf_wake_settle();
 }
 
 struct Listener {
@@ -27,15 +28,16 @@ impl Listener {
             Action::Woke(request) => {
                 crate::playback::stop_all();
                 unsafe { wf_wake_cue() };
-                Event::Woke { request, barge: false }
+                Event::Woke { request }
             }
+            // No cue: the sound means "heard the phrase".
             Action::BargeIn => {
                 crate::playback::stop_all();
-                unsafe { wf_wake_cue() };
-                Event::Woke { request: String::new(), barge: true }
+                Event::BargeIn
             }
             Action::Heard(t) => Event::Heard(t),
             Action::Request(t) => Event::Request(t),
+            Action::Released => Event::Released,
         };
         let _ = self.tx.try_send(ev);
     }
@@ -105,6 +107,10 @@ pub fn start(phrase: &str, tx: async_channel::Sender<Event>) {
 
 pub fn stop() {
     unsafe { wf_wake_stop() };
+}
+
+pub fn settle() {
+    unsafe { wf_wake_settle() };
 }
 
 pub fn set_paused(paused: bool) {

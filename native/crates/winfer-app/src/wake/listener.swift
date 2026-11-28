@@ -15,7 +15,8 @@ public typealias WfWakeEvent = @convention(c) (UnsafeMutableRawPointer?, Int32, 
 /// A buffer's RMS and length in seconds → 0 skip it, 1 recognize it, 2 drop the recognition so far and recognize it.
 public typealias WfWakeLevel = @convention(c) (UnsafeMutableRawPointer?, Float, Float) -> Int32
 
-private let wakeQueue = DispatchQueue(label: "dev.winfer.wake")
+/// Shared with dictation (`dictation/macos.swift`), so their engines never overlap.
+private let wakeQueue = audioQueue
 /// Development aid: what the listener does, on stderr.
 private let tracing = ProcessInfo.processInfo.environment["WINFER_NATIVE_WAKE_LOG"] != nil
 private func trace(_ s: @autoclosure () -> String) {
@@ -45,6 +46,9 @@ private final class Listener {
     /// reconfigure over and over with it).
     var useProcessing = true
     var started = Date()
+    /// Starting the microphone failed this many times in a row; a retry is scheduled.
+    var startFailures = 0
+    var retrying = false
     var levels = 0
     var peak: Float = 0
     var reported = false
@@ -88,11 +92,26 @@ private final class Listener {
     /// Starts or stops the microphone to match `shouldRun`.
     func update() {
         guard recognizer != nil, !ended else { return }
-        if shouldRun && engine == nil {
+        if shouldRun && engine == nil && !retrying {
             if let problem = startEngine() {
-                emit(3, 0, problem)
-                return finish()
+                // Often brief (a device switching, a format of 0 Hz mid-change): try again a few
+                // times, waiting longer each time, before giving up.
+                startFailures += 1
+                trace("start failed (\(startFailures)): \(problem)")
+                guard startFailures <= 5 else {
+                    emit(3, 0, problem)
+                    return finish()
+                }
+                retrying = true
+                emit(2, 0, "waiting for the microphone")
+                wakeQueue.asyncAfter(deadline: .now() + 0.5 * pow(2, Double(startFailures - 1))) { [weak self] in
+                    guard let self else { return }
+                    self.retrying = false
+                    self.update()
+                }
+                return
             }
+            startFailures = 0
             emit(1)
         } else if !shouldRun && engine != nil {
             stopEngine()
@@ -101,12 +120,20 @@ private final class Listener {
     }
 
     func startEngine() -> String? {
+        let problem = startEngine(processing: useProcessing)
+        guard problem != nil, useProcessing else { return problem }
+        // Some devices can't do voice processing: listen without it (from now on).
+        useProcessing = false
+        return startEngine(processing: false)
+    }
+
+    private func startEngine(processing: Bool) -> String? {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         // Voice processing cancels what the Mac plays from the microphone's signal; it also ducks
         // other apps' audio unless told not to. Without it, Rust's barge-in gate does the work.
         _ = engine.outputNode
-        var processed = useProcessing && (try? input.setVoiceProcessingEnabled(true)) != nil
+        var processed = processing && (try? input.setVoiceProcessingEnabled(true)) != nil
         if processed, #available(macOS 14, *) {
             input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
         }
@@ -117,11 +144,12 @@ private final class Listener {
             format = input.outputFormat(forBus: 0)
         }
         guard format.sampleRate > 0, format.channelCount > 0, let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, channels: 1, interleaved: false) else {
+            if processed { try? input.setVoiceProcessingEnabled(false) }
             return "No microphone found."
         }
         // macOS 27 raises (an Objective-C exception, which ends the process) for buffers outside
-        // 100–400 ms, so ask for 100 ms. A nil format taps the bus as it is.
-        let frames = AVAudioFrameCount((format.sampleRate * 0.1).rounded(.up))
+        // 100–400 ms: ask for 150 ms, clear of the edge. A nil format taps the bus as it is.
+        let frames = AVAudioFrameCount((format.sampleRate * 0.15).rounded(.up))
         let firstOnly = processed
         input.installTap(onBus: 0, bufferSize: frames, format: nil) { [weak self] buffer, _ in
             guard let m = monoCopy(buffer, mono, firstOnly) else { return }
@@ -130,11 +158,7 @@ private final class Listener {
         engine.prepare()
         do { try engine.start() } catch {
             input.removeTap(onBus: 0)
-            if processed {
-                // Some devices can't do voice processing: listen without it.
-                try? input.setVoiceProcessingEnabled(false)
-                return startPlain(error)
-            }
+            if processed { try? input.setVoiceProcessingEnabled(false) }
             return "Couldn't start the microphone: \(error.localizedDescription)"
         }
         self.engine = engine
@@ -146,33 +170,13 @@ private final class Listener {
                 guard let self, self.engine === engine else { return }
                 trace("configuration change; running \(engine.isRunning)")
                 // Right after starting with voice processing: it's what keeps changing it.
-                if engine.inputNode.isVoiceProcessingEnabled && Date().timeIntervalSince(self.started) < 5 {
+                if processed && Date().timeIntervalSince(self.started) < 5 {
                     self.useProcessing = false
                 }
                 self.stopEngine()
                 self.update()
             }
         }
-        return nil
-    }
-
-    private func startPlain(_ first: Error) -> String? {
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0, let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, channels: 1, interleaved: false) else {
-            return "Couldn't start the microphone: \(first.localizedDescription)"
-        }
-        input.installTap(onBus: 0, bufferSize: AVAudioFrameCount((format.sampleRate * 0.1).rounded(.up)), format: nil) { [weak self] buffer, _ in
-            guard let m = monoCopy(buffer, mono, false) else { return }
-            wakeQueue.async { self?.heard(m) }
-        }
-        engine.prepare()
-        do { try engine.start() } catch {
-            input.removeTap(onBus: 0)
-            return "Couldn't start the microphone: \(error.localizedDescription)"
-        }
-        self.engine = engine
         return nil
     }
 
@@ -337,12 +341,13 @@ private final class Listener {
 }
 
 /// Channel 0 (voice processing puts the processed voice there) or the channels' mean, as mono.
+/// Nil for a buffer that doesn't fit `mono` (the format changed: a restart is on its way).
 private func monoCopy(_ buffer: AVAudioPCMBuffer, _ mono: AVAudioFormat, _ firstOnly: Bool) -> AVAudioPCMBuffer? {
-    guard let src = buffer.floatChannelData, buffer.frameLength > 0, let out = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength), let dst = out.floatChannelData?[0] else { return nil }
+    let all = Int(buffer.format.channelCount)
+    guard all > 0, buffer.format.sampleRate == mono.sampleRate, let src = buffer.floatChannelData, buffer.frameLength > 0, let out = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength), let dst = out.floatChannelData?[0] else { return nil }
     let n = Int(buffer.frameLength)
-    let channels = firstOnly ? 1 : Int(buffer.format.channelCount)
+    let channels = firstOnly ? 1 : all
     if buffer.format.isInterleaved {
-        let all = Int(buffer.format.channelCount)
         for i in 0..<n {
             var s: Float = 0
             for c in 0..<channels { s += src[0][i * all + c] }
@@ -422,6 +427,12 @@ public func wfWakePause(_ paused: Bool) {
         appPaused = paused
         listener?.update()
     }
+}
+
+/// Returns once what was asked of the listener so far (a pause) is done. Not on `audioQueue`.
+@_cdecl("wf_wake_settle")
+public func wfWakeSettle() {
+    wakeQueue.sync {}
 }
 
 /// A short sound: winfer heard the wake phrase.

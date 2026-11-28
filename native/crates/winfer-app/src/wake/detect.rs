@@ -2,6 +2,10 @@
 //! an energy gate (the recognizer only gets audio around speech), the wake phrase in a transcript,
 //! when the request after it has ended, and when the user talks over winfer's own voice.
 //! Time is counted in the seconds of audio seen, so it's all deterministic.
+//!
+//! Privacy: only the phrase in a transcript ([`Action::Woke`]) lets a request out of the machine.
+//! Talking over winfer without it ([`Action::BargeIn`]) stops the playback and listens locally for
+//! the phrase; if it doesn't come, that ends in [`Action::Released`] and nothing goes anywhere.
 
 use std::time::{Duration, Instant};
 
@@ -174,9 +178,11 @@ impl Barge {
     }
 }
 
-/// A request being heard after a wake: what it says so far and when it's over.
+/// A request being heard after a wake (or a barge-in): what it says so far and when it's over.
 #[derive(Debug, Default)]
 struct Capture {
+    /// The phrase was heard. A barge-in's capture isn't, until the phrase shows up in it.
+    woken: bool,
     /// The recognition task the wake came in, and how many of its words were the phrase.
     task: Option<u64>,
     skip: usize,
@@ -199,12 +205,14 @@ impl Capture {
 pub enum Action {
     /// The wake phrase, with what came after it so far.
     Woke(String),
-    /// The user talked over winfer (no phrase): stop it and listen.
+    /// The user talked over winfer (no phrase yet): stop it and listen, locally.
     BargeIn,
     /// The request so far.
     Heard(String),
     /// The request is over.
     Request(String),
+    /// A barge-in ended without the phrase: nothing was asked.
+    Released,
 }
 
 /// What the recognizer should do with the buffer.
@@ -244,9 +252,9 @@ impl Detector {
         let barge = self.barge.level(rms, secs, playing);
         let Some(c) = self.capture.as_mut() else {
             if barge {
+                // The current recognition goes on: the phrase may be in what it's hearing.
                 self.capture = Some(Capture::default());
-                self.fired = true;
-                return (Feed::Fresh, Some(Action::BargeIn));
+                return (Feed::Hear, Some(Action::BargeIn));
             }
             return (if open { Feed::Hear } else { Feed::Skip }, None);
         };
@@ -259,7 +267,8 @@ impl Detector {
         }
         c.elapsed += secs;
         c.quiet = if loud { 0.0 } else { c.quiet + secs };
-        let said = !c.request().is_empty();
+        // A barge-in: the user was talking, so their pause ends it.
+        let said = !c.woken || !c.request().is_empty();
         let over = c.elapsed >= MAX_REQUEST || (c.quiet >= END_QUIET && (said || c.elapsed >= WAIT_REQUEST));
         if over {
             // The recognizer lags the audio: stop feeding it and wait for its final transcript.
@@ -270,9 +279,9 @@ impl Detector {
     }
 
     fn finish(&mut self) -> Action {
-        let request = self.capture.take().map(|c| c.request()).unwrap_or_default();
+        let capture = self.capture.take().unwrap_or_default();
         self.barge = Barge::default();
-        Action::Request(request)
+        if capture.woken { Action::Request(capture.request()) } else { Action::Released }
     }
 
     /// The recognizer's transcript so far for recognition task `task` (`last`: its final one).
@@ -294,7 +303,15 @@ impl Detector {
                 let skip = self.phrase.find(text)?;
                 self.fired = true;
                 let rest = after_words(text, skip);
-                self.capture = Some(Capture { task: Some(task), skip, text: rest.clone(), ..Default::default() });
+                self.capture = Some(Capture { woken: true, task: Some(task), skip, text: rest.clone(), ..Default::default() });
+                Some(Action::Woke(rest))
+            }
+            // A barge-in: only the phrase turns it into a request (even while it's finishing).
+            Some(c) if !c.woken => {
+                let skip = self.phrase.find(text)?;
+                self.fired = true;
+                let rest = after_words(text, skip);
+                *c = Capture { woken: true, task: Some(task), skip, text: rest.clone(), quiet: 0.0, finishing: c.finishing, elapsed: c.elapsed, prior: String::new() };
                 Some(Action::Woke(rest))
             }
             Some(c) => {
@@ -499,14 +516,45 @@ mod tests {
         assert_eq!(d.text(2, "the browser please", false), Some(Action::Heard("open the browser please".into())));
     }
 
+    /// Privacy: talking over winfer stops it, but without the phrase nothing is ever handed on.
     #[test]
-    fn talking_over_playback_starts_a_request() {
+    fn talking_over_playback_without_the_phrase_stays_local() {
         let mut d = Detector::new(DEFAULT_PHRASE);
         run(&mut d, 10, 0.03, true);
         let actions = run(&mut d, 3, 0.3, true);
         assert_eq!(actions, [Action::BargeIn]);
         assert!(d.capturing());
-        assert_eq!(d.text(5, "wait, not that one", false), Some(Action::Heard("wait, not that one".into())));
+        assert_eq!(d.text(5, "wait, not that one", false), None);
+        assert_eq!(d.text(5, "wait, not that one, Jarvis", true), None);
+        let mut all = run(&mut d, 20, 0.3, false);
+        all.extend(run(&mut d, 60, 0.002, false));
+        assert_eq!(all, [Action::Released]);
+        assert!(!d.capturing());
+        // Listening for the phrase as before.
+        assert_eq!(d.text(6, "hey jarvis what's up", false), Some(Action::Woke("what's up".into())));
+    }
+
+    #[test]
+    fn the_phrase_over_playback_turns_the_barge_in_into_a_request() {
+        let mut d = Detector::new(DEFAULT_PHRASE);
+        run(&mut d, 10, 0.03, true);
+        assert_eq!(run(&mut d, 3, 0.3, true), [Action::BargeIn]);
+        assert_eq!(d.text(5, "Hey", false), None);
+        assert_eq!(d.text(5, "Hey Jarvis, stop", false), Some(Action::Woke("stop".into())));
+        run(&mut d, 5, 0.3, false);
+        assert!(run(&mut d, 12, 0.002, false).is_empty());
+        assert_eq!(d.text(5, "Hey Jarvis, stop", true), Some(Action::Request("stop".into())));
+    }
+
+    #[test]
+    fn the_phrase_can_arrive_while_a_barge_in_finishes() {
+        let mut d = Detector::new(DEFAULT_PHRASE);
+        run(&mut d, 10, 0.03, true);
+        assert_eq!(run(&mut d, 3, 0.3, true), [Action::BargeIn]);
+        assert!(run(&mut d, 13, 0.002, false).is_empty());
+        // The recognizer catches up after the user stopped talking.
+        assert_eq!(d.text(5, "hey jarvis open the browser", false), Some(Action::Woke("open the browser".into())));
+        assert_eq!(d.text(5, "hey jarvis open the browser", true), Some(Action::Request("open the browser".into())));
     }
 
     #[test]
