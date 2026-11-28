@@ -8,6 +8,17 @@
 use super::bg_note::{self, BgNote};
 
 pub const PREFIX: &str = "[winfer] ";
+
+/// Whether winfer put this message into a session itself (an event, reminder, watcher report,
+/// wake or background note), not the user or an agent.
+pub fn is_injected(text: &str) -> bool {
+    text.trim_start().starts_with(PREFIX)
+}
+
+/// `text` marked as winfer's own message ([`is_injected`]).
+pub fn injected(text: &str) -> String {
+    if is_injected(text) { text.to_string() } else { format!("{PREFIX}{text}") }
+}
 /// What an orchestrator answers when an event needs nothing from the user.
 pub const SILENT: &str = "[silent]";
 

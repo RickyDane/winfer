@@ -434,7 +434,8 @@ impl Root {
         self.save_wakes(cx);
         for wake in due {
             let Some(workspace) = self.state.read(cx).pane(&wake.pane_id).map(|p| p.workspace_id.clone()) else { continue };
-            self.type_into(&wake.pane_id, &wake.message, false, cx);
+            // Marked as winfer's own, so it doesn't become the pane's title.
+            self.type_into(&wake.pane_id, &crate::code::home_event::injected(&wake.message), false, cx);
             if let Some(session) = SESSIONS.get(&wake.pane_id) {
                 session.send("\r");
             }

@@ -1,6 +1,7 @@
 //! Session progress and race timings (the state parts of `features/progress/progress.ts` and
 //! `features/orchestration/runTimes.ts`).
 
+use crate::code::home_event::is_injected;
 use super::{AgentStatus, AppState, Pane, PaneTask};
 use std::time::SystemTime;
 
@@ -208,10 +209,11 @@ impl AppState {
     }
 
     /// The agent got a new task: progress starts over. Short inputs ("y", "continue", menu picks)
-    /// don't replace the task. The title stays: a follow-up usually continues the same work.
+    /// and winfer's own messages don't replace the task, which names the pane. The title stays: a
+    /// follow-up usually continues the same work.
     pub fn set_task(&mut self, id: &str, text: &str) {
         let task = text.trim();
-        if task.chars().count() < 12 {
+        if task.chars().count() < 12 || is_injected(task) {
             return;
         }
         self.patch_progress(id, |p| {
@@ -252,6 +254,28 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::{AgentStatus as S, RunTime, clean_title, next_run_time, parse_estimate, task_headline};
+
+    #[test]
+    fn winfer_messages_never_title_a_pane() {
+        let mut s = crate::model::AppState::default();
+        let injected = [
+            "[winfer] Reminder: stretch",
+            "  [winfer] Watcher w1 \"build\" (`make`) saw \"done\" after 3s.",
+            "[winfer] Background task bg1 (`make`) exited with code 0 after 9s.",
+            &crate::code::home_event::injected("Your usage limit has reset. Continue where you left off."),
+        ];
+        // Not even as the first thing a pane hears.
+        s.set_task("p", injected[0]);
+        assert!(s.progress.get("p").is_none_or(|p| p.task.is_none()));
+        s.set_task("p", "Fix the login redirect");
+        for text in injected {
+            s.set_task("p", text);
+            assert_eq!(s.progress["p"].task.as_deref(), Some("Fix the login redirect"), "{text}");
+        }
+        // The user writing about one is still the user's task.
+        s.set_task("p", "Why did [winfer] Reminder: show up twice?");
+        assert_eq!(s.progress["p"].task.as_deref(), Some("Why did [winfer] Reminder: show up twice?"));
+    }
 
     #[test]
     fn estimates_tolerate_prose_and_clamp() {
