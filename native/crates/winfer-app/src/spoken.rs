@@ -31,7 +31,12 @@ const MAX_WAIT: Duration = Duration::from_secs(12);
 const REPEAT: Duration = Duration::from_secs(90);
 /// At most this many events go into one rewrite.
 const MAX_BATCH: usize = 8;
-const REWRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one rewrite attempt may take (a CLI provider starts a process).
+const REWRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// A provider that failed (out of usage, signed out) is skipped for this long.
+const PROVIDER_PAUSE: Duration = Duration::from_secs(600);
+/// The voice assistant's OpenAI key, as a rewrite "provider".
+const OPENAI_API: &str = "openai-api";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -103,8 +108,9 @@ pub struct Event {
 pub struct Config {
     /// The Fish Audio voice (reference_id).
     pub voice: String,
-    /// The LLM provider for the rewrite (settings → AI); None: the voice OpenAI key, if any.
-    pub llm: Option<String>,
+    /// The LLM providers for the rewrite, in the order to try them (settings → AI first); after
+    /// them, the voice assistant's OpenAI key, if any.
+    pub llm: Vec<String>,
     /// The user turned AI writing off: templates only.
     pub llm_off: bool,
     /// "de" or "en".
@@ -424,9 +430,29 @@ pub fn push(event: Event, config: Config) {
     }
 }
 
+/// The per-batch trace (events, text and where it came from, playback times): on in debug builds,
+/// or with `WINFER_SPOKEN_LOG=1`. Never the key, never an event's raw text.
+fn trace(msg: impl FnOnce() -> String) {
+    static ON: LazyLock<bool> = LazyLock::new(|| cfg!(debug_assertions) || std::env::var_os("WINFER_SPOKEN_LOG").is_some());
+    if *ON {
+        eprintln!("[spoken {}] {}", clock(), msg());
+    }
+}
+
+/// HH:MM:SS.mmm (UTC).
+fn clock() -> String {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let s = (ms / 1000) % 86_400;
+    format!("{:02}:{:02}:{:02}.{:03}", s / 3600, s / 60 % 60, s % 60, ms % 1000)
+}
+
 fn speak(batch: &[Event], config: &Config) {
     // The user talking over winfer (barge-in) drops this utterance, even before it's audible.
     let mark = crate::playback::stops();
+    trace(|| {
+        let events: Vec<String> = batch.iter().map(|e| format!("{:?}({})", e.kind, e.task.clone().or(e.pane.map(|n| format!("pane {n}"))).unwrap_or_else(|| e.source.chars().take(16).collect()))).collect();
+        format!("batch of {}: {}", batch.len(), events.join(", "))
+    });
     let Some(key) = api_key() else {
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
@@ -434,10 +460,15 @@ fn speak(batch: &[Event], config: &Config) {
         }
         return;
     };
-    let text = rewrite(batch, config).unwrap_or_else(|e| {
-        eprintln!("spoken updates: rewrite failed ({e}); using a template");
-        template(batch, config.lang)
-    });
+    let started = Instant::now();
+    let (text, by) = match rewrite(batch, config) {
+        Ok(done) => done,
+        Err(e) => {
+            eprintln!("spoken updates: rewrite failed ({e}); using a template");
+            (template(batch, config.lang), "fallback".into())
+        }
+    };
+    trace(|| format!("text by {by} ({} ms, {}): {text}", started.elapsed().as_millis(), config.lang));
     if text.is_empty() {
         return;
     }
@@ -445,7 +476,11 @@ fn speak(batch: &[Event], config: &Config) {
         return;
     }
     let voice = if config.voice.trim().is_empty() { DEFAULT_VOICE } else { config.voice.trim() };
-    match fish_tts(&key, voice, &text).and_then(|mp3| play(&mp3, mark)) {
+    let tts = Instant::now();
+    match fish_tts(&key, voice, &text).and_then(|mp3| {
+        trace(|| format!("fish: {} bytes in {} ms", mp3.len(), tts.elapsed().as_millis()));
+        play(&mp3, mark)
+    }) {
         Ok(()) => {}
         Err(e) => eprintln!("spoken updates: {e}"),
     }
@@ -469,31 +504,50 @@ pub fn api_key() -> Option<String> {
     Some(key)
 }
 
-/// The batch as one to three spoken sentences, through the user's LLM (fast model), else the
-/// voice assistant's OpenAI key. Errors when neither works or the answer is unusable.
-fn rewrite(batch: &[Event], config: &Config) -> Result<String, String> {
+/// The batch as one to three spoken sentences, and who wrote them: the user's LLMs (fast models)
+/// in order, then the voice assistant's OpenAI key; a provider that fails is skipped for a while.
+/// Errors when none works or every answer is unusable.
+fn rewrite(batch: &[Event], config: &Config) -> Result<(String, String), String> {
+    static PAUSED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
     if config.llm_off {
         return Err("AI writing is off".into());
     }
     let user = prompt(batch, config.lang);
-    let provider = config.llm.clone();
+    let mut errors = Vec::new();
+    let candidates = config.llm.iter().map(String::as_str).chain(winfer_backend::realtime::stored_api_key().is_some().then_some(OPENAI_API));
+    for provider in candidates {
+        if PAUSED.lock().is_ok_and(|p| p.get(provider).is_some_and(|at| at.elapsed() < PROVIDER_PAUSE)) {
+            continue;
+        }
+        match rewrite_with(provider, &user).and_then(|answer| Some(sanitize(&answer)).filter(|t| !t.is_empty()).ok_or_else(|| "empty answer".to_string())) {
+            Ok(text) => return Ok((text, provider.to_string())),
+            Err(e) => {
+                if let Ok(mut p) = PAUSED.lock() {
+                    p.insert(provider.to_string(), Instant::now());
+                }
+                let e = format!("{provider}: {}", e.lines().next().unwrap_or_default().chars().take(160).collect::<String>());
+                trace(|| format!("rewrite attempt failed, trying the next: {e}"));
+                errors.push(e);
+            }
+        }
+    }
+    Err(if errors.is_empty() { "no LLM available".into() } else { errors.join("; ") })
+}
+
+/// One rewrite attempt with `provider`, given up after [`REWRITE_TIMEOUT`].
+fn rewrite_with(provider: &str, user: &str) -> Result<String, String> {
+    let (provider, user) = (provider.to_string(), user.to_string());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let answer = match provider {
-            Some(provider) => {
-                let req = serde_json::from_value(json!({ "provider": provider, "model": "", "system": ROLE, "user": user, "fast": true })).map_err(|e| e.to_string());
-                req.and_then(|req| tauri::async_runtime::block_on(winfer_backend::llm::llm_compose(req)))
-            }
-            None => match winfer_backend::realtime::stored_api_key() {
-                Some(key) => openai_respond(&key, ROLE, &user),
-                None => Err("no LLM available".into()),
-            },
+        let answer = if provider == OPENAI_API {
+            winfer_backend::realtime::stored_api_key().ok_or_else(|| "no OpenAI key".to_string()).and_then(|key| openai_respond(&key, ROLE, &user))
+        } else {
+            let req = serde_json::from_value(json!({ "provider": provider, "model": "", "system": ROLE, "user": user, "fast": true })).map_err(|e| e.to_string());
+            req.and_then(|req| tauri::async_runtime::block_on(winfer_backend::llm::llm_compose(req)))
         };
         let _ = tx.send(answer);
     });
-    let answer = rx.recv_timeout(REWRITE_TIMEOUT).map_err(|_| "timed out".to_string())??;
-    let text = sanitize(&answer);
-    if text.is_empty() { Err("empty answer".into()) } else { Ok(text) }
+    rx.recv_timeout(REWRITE_TIMEOUT).map_err(|_| "timed out".to_string())?
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
@@ -621,8 +675,10 @@ fn play(mp3: &[u8], mark: u64) -> Result<(), String> {
         other => return Err(format!("unsupported output format {other}")),
     }
     .map_err(|e| format!("couldn't open the speakers: {e}"))?;
+    let overlapping = crate::playback::is_playing();
     let audible = crate::playback::playing();
     stream.play().map_err(|e| e.to_string())?;
+    trace(|| format!("playback start ({:.1} s of audio{})", samples.len() as f64 / out_rate.max(1) as f64, if overlapping { ", WHILE OTHER AUDIO PLAYS" } else { "" }));
     let length = Duration::from_secs_f64(samples.len() as f64 / out_rate.max(1) as f64);
     let started = Instant::now();
     while pos.load(Ordering::Relaxed) < samples.len() && started.elapsed() < length + Duration::from_secs(3) && !crate::playback::stopped_since(mark) {
@@ -634,6 +690,7 @@ fn play(mp3: &[u8], mark: u64) -> Result<(), String> {
     }
     drop(stream);
     drop(audible);
+    trace(|| format!("playback end{}", if crate::playback::stopped_since(mark) { " (stopped: barge-in)" } else { "" }));
     Ok(())
 }
 

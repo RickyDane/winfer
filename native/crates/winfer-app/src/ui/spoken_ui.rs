@@ -18,6 +18,8 @@ pub(super) struct SpokenUi {
     stages: HashMap<String, Stage>,
     /// Reminders already handed on (hashes of their text).
     reminders: HashSet<u64>,
+    #[cfg(debug_assertions)]
+    demo_started: bool,
 }
 
 impl Root {
@@ -33,7 +35,7 @@ impl Root {
         let prompts = s.all_panes().filter_map(|p| p.prompt.as_deref()).take(10);
         Config {
             voice: voice.and_then(|v| v["fishVoice"].as_str()).unwrap_or_default().trim().to_string(),
-            llm: self.llm_provider(cx).map(|p| p.0),
+            llm: self.llm_providers(cx),
             llm_off: voice.and_then(|v| v["writer"].as_str()) == Some("off"),
             lang: spoken::language(goals.chain(prompts)),
         }
@@ -51,11 +53,15 @@ impl Root {
 
     /// Once a second: what changed and matters.
     pub(super) fn tick_spoken(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.state.read(cx).hydrated {
+            self.spoken_demo(cx);
+        }
         let on = self.spoken_on(cx);
         spoken::set_enabled(on);
         if !on {
             if self.spoken.on {
-                self.spoken = SpokenUi::default();
+                self.spoken = SpokenUi { #[cfg(debug_assertions)] demo_started: self.spoken.demo_started, ..Default::default() };
             }
             return;
         }
@@ -134,4 +140,72 @@ impl Root {
 fn task_event(t: &HomeTask, kind: Kind, detail: Option<String>) -> Event {
     let source = if kind == Kind::TaskReport { format!("{}#report", t.id) } else { t.id.clone() };
     Event { kind, source, agent: None, pane: None, task: Some(t.title()), detail }
+}
+
+/// The demo's test task (only ever in the demo instance's data).
+#[cfg(debug_assertions)]
+const DEMO_TASK: &str = "t90-spoken-demo";
+
+impl Root {
+    /// Development aid (`WINFER_NATIVE_SPOKEN_DEMO=1`, best with its own `WINFER_NATIVE_IDENTIFIER`):
+    /// turns Spoken updates on and plays real events through the real paths: a burst of three
+    /// reminders a second apart, then a test task's report, its move to Ready and a reminder, then
+    /// one reminder alone. Watch the `[spoken …]` lines on stderr.
+    #[cfg(debug_assertions)]
+    pub(super) fn spoken_demo(&mut self, cx: &mut Context<Self>) {
+        if std::env::var_os("WINFER_NATIVE_SPOKEN_DEMO").is_none() || std::mem::replace(&mut self.spoken.demo_started, true) {
+            return;
+        }
+        self.load_home(cx);
+        self.set_rest("voice", "spokenUpdates", serde_json::json!(true), cx);
+        let now = super::home::now_secs();
+        self.home.tasks.retain(|t| t.id != DEMO_TASK);
+        self.home.tasks.push(HomeTask {
+            id: DEMO_TASK.into(),
+            number: 90,
+            goal: "Füge in den Einstellungen einen Schalter für den dunklen Modus hinzu und push das".into(),
+            workspace: "demo".into(),
+            mode: super::home::TaskMode::Fork,
+            stage: Stage::Running,
+            created: now,
+            updated: now,
+            ..Default::default()
+        });
+        eprintln!("[spoken demo] started");
+        let steps: [(u64, &str); 7] = [
+            (6, "[winfer] Reminder: Stand-up um 10 Uhr mit dem Team"),
+            (7, "[winfer] Reminder: Die Rechnung an den Kunden schicken"),
+            (8, "[winfer] Reminder: Den Build auf main prüfen"),
+            (45, "report:Stage: ready. Merged the dark mode toggle into main (commit 4f2a9c1) and pushed task/dark-mode; the CI build is running."),
+            (46, "ready"),
+            (47, "[winfer] Reminder: Kurz die Release-Notes lesen"),
+            (85, "[winfer] Reminder: Um sechs ist Feierabend"),
+        ];
+        cx.spawn(async move |this, cx| {
+            let mut at = 0;
+            for (t, step) in steps {
+                cx.background_executor().timer(std::time::Duration::from_secs(t - at)).await;
+                at = t;
+                eprintln!("[spoken demo] t={t}s: {}", step.split(':').next().unwrap_or_default());
+                let ok = this.update(cx, |this, cx| {
+                    let task = this.home.tasks.iter().find(|t| t.id == DEMO_TASK).cloned();
+                    match (step, task) {
+                        ("ready", Some(_)) => {
+                            if let Some(t) = this.home.tasks.iter_mut().find(|t| t.id == DEMO_TASK) {
+                                t.stage = Stage::Ready;
+                            }
+                        }
+                        (s, Some(task)) if s.starts_with("report:") => this.spoken_task_report(&task, &s["report:".len()..], cx),
+                        (s, _) => this.spoken_home_event(s, cx),
+                    }
+                });
+                if ok.is_err() {
+                    return;
+                }
+            }
+            cx.background_executor().timer(std::time::Duration::from_secs(40)).await;
+            eprintln!("[spoken demo] done");
+        })
+        .detach();
+    }
 }

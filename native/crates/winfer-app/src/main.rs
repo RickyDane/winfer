@@ -21,7 +21,7 @@ mod model {
     pub use winfer_core::model::*;
 }
 mod pdf;
-// Task 2's wake-word listener uses the rest of its API (is_playing, stop_all).
+// Task 2's wake-word listener uses the rest of its API (stop_all).
 #[allow(dead_code)]
 mod playback;
 mod request {
