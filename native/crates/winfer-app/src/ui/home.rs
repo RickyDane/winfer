@@ -978,13 +978,8 @@ impl Root {
         if o.queue.is_empty() || o.model.read(cx).state.busy {
             return;
         }
-        let events = std::mem::take(&mut o.queue);
+        let text = std::mem::take(&mut o.queue).join("\n");
         let model = o.model.clone();
-        // Events queued some other way than queue_for (each said once: spoken_home_event remembers).
-        for e in &events {
-            self.spoken_home_event(e, cx);
-        }
-        let text = events.join("\n");
         model.update(cx, |m, cx| m.submit(&text, None, cx));
     }
 
@@ -1002,6 +997,7 @@ impl Root {
         if home_pane(pane_id).is_none() {
             return false;
         }
+        self.spoken_home_event(&text, cx);
         if let Some(o) = self.orch_mut(pane_id) {
             o.queue.push(text);
         }
