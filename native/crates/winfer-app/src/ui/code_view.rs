@@ -3037,7 +3037,7 @@ impl CodeView {
                             cx.notify();
                         }))
                         .child(o.label.clone())
-                        .when(!o.description.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c.subtle).child(o.description.clone()))));
+                        .when(!o.description.is_empty(), |d| d.child(div().min_w_0().whitespace_normal().text_size(px(11.0)).text_color(c.subtle).child(o.description.clone()))));
                 }
                 body = body.child(div().flex().flex_col().gap_1p5().child(div().text_size(px(10.5)).text_color(c.subtle).child(q.header.to_uppercase())).child(div().text_size(px(13.0)).text_color(c.fg).whitespace_normal().child(q.question.clone())).child(options));
             }

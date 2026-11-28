@@ -451,8 +451,8 @@ impl Root {
                     }))
                     .child(div().w_4().flex_shrink_0().text_color(c.subtle).child(if multi { if picked { "☑".to_string() } else { "☐".to_string() } } else { format!("{}.", i + 1) }))
                     .child(
-                        div().min_w_0().flex().flex_col().child(div().text_color(c.fg).child(option.label.clone()))
-                            .when_some(option.description.clone(), |d, t| d.child(div().text_xs().text_color(c.subtle).child(t))),
+                        div().flex_1().min_w_0().flex().flex_col().child(div().min_w_0().text_color(c.fg).child(option.label.clone()))
+                            .when_some(option.description.clone(), |d, t| d.child(div().min_w_0().text_xs().text_color(c.subtle).child(t))),
                     ),
             );
         }

@@ -56,12 +56,12 @@ export function QuestionDialog() {
               key={i}
               ref={i === 0 ? firstRef : undefined}
               onClick={() => (q.multiSelect ? toggle(i) : submit(o.label))}
-              className={`flex items-start gap-2 rounded-md px-3 py-2 text-left text-[13px] shadow-sm hover:bg-hover ${picked.includes(i) ? "bg-hover" : "bg-panel"}`}
+              className={`flex w-full min-w-0 items-start gap-2 rounded-md px-3 py-2 text-left text-[13px] shadow-sm hover:bg-hover ${picked.includes(i) ? "bg-hover" : "bg-panel"}`}
             >
               <span className="w-4 shrink-0 text-fg-subtle">{q.multiSelect ? (picked.includes(i) ? "☑" : "☐") : `${i + 1}.`}</span>
-              <span className="min-w-0">
-                <span className="text-fg">{o.label}</span>
-                {o.description && <span className="block text-xs text-fg-subtle">{o.description}</span>}
+              <span className="min-w-0 flex-1 whitespace-normal break-words [overflow-wrap:anywhere]">
+                <span className="block text-fg">{o.label}</span>
+                {o.description && <span className="block text-xs whitespace-normal break-words [overflow-wrap:anywhere] text-fg-subtle">{o.description}</span>}
               </span>
             </button>
           ))}
