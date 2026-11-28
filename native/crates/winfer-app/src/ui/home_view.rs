@@ -41,6 +41,37 @@ fn section(c: Colors, title: &str, count: Option<usize>) -> Div {
         .children(count.filter(|n| *n > 0).map(|n| div().font_weight(FontWeight::NORMAL).child(n.to_string())))
 }
 
+/// Markdown as one line of plain text (task cards): headings, quotes, list marks, emphasis,
+/// code marks and link targets dropped, whitespace collapsed.
+fn one_line(md: &str) -> String {
+    let mut out = String::new();
+    for line in md.lines() {
+        let mut l = line.trim().trim_start_matches(['#', '>']).trim_start();
+        if l.starts_with("```") {
+            continue;
+        }
+        l = ["- ", "* ", "+ "].iter().find_map(|m| l.strip_prefix(m)).unwrap_or(l);
+        let l = l.replace("**", "").replace("~~", "").replace('`', "");
+        let mut rest = l.as_str();
+        let mut text = String::new();
+        // [text](url) → text
+        while let Some((before, after)) = rest.split_once("](") {
+            let Some((open, (_, tail))) = before.rfind('[').zip(after.split_once(')')) else { break };
+            text.push_str(&before[..open]);
+            text.push_str(&before[open + 1..]);
+            rest = tail;
+        }
+        text.push_str(rest);
+        for word in text.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
+}
+
 /// Something waiting for the user in a task: (task id, the agent pane to open, what it asks).
 type Waiting = (String, Option<String>, String);
 
@@ -624,7 +655,7 @@ impl Root {
     fn home_tasks(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let tasks: Vec<HomeTask> = super::home::listed_tasks(&self.home.tasks).into_iter().cloned().collect();
         let open = self.home.tasks.iter().filter(|t| t.stage.open()).count();
-        let mut sec = div().flex().flex_col().gap_1p5().child(section(c, "Tasks", Some(open)));
+        let mut sec = div().w_full().min_w_0().flex().flex_col().gap_1().child(section(c, "Tasks", Some(open)));
         if tasks.is_empty() {
             return sec.child(div().px_1().text_size(px(12.0)).text_color(c.subtle).child("Ask Home for something to build: it becomes a task here."));
         }
@@ -639,16 +670,32 @@ impl Root {
             let on = self.home.thread.as_deref() == Some(t.id.as_str());
             let (click, close) = (t.clone(), t.id.clone());
             let done = !t.stage.open();
+            let mut meta = format!("{} · {how}", t.workspace);
+            if let Some(m) = t.model.as_deref() {
+                meta = format!("{meta} · {}", crate::code::names::model_name(m, None));
+                if let Some(e) = &t.effort {
+                    meta = format!("{meta} · {e}");
+                }
+            }
+            let meta_tip = if t.model_note.is_empty() { meta.clone() } else { format!("{meta}: {}", t.model_note) };
+            // The workspace of a remote task already names its machine.
+            let machine = t.machine.as_deref().and_then(machine_name).filter(|m| !t.workspace.starts_with(&format!("{m}/")));
+            let goal = one_line(&t.goal);
+            let summary = one_line(&t.summary);
             sec = sec.child(
                 div()
                     .id(SharedString::from(format!("home-task-{}", t.id)))
                     .group("home-task")
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_0p5()
                     .rounded_lg()
-                    .px_2p5()
-                    .py_2()
+                    .px_2()
+                    .py_1()
                     .bg(card_bg(c))
                     .border_1()
                     .border_color(if on { c.accent } else { c.edge })
@@ -658,23 +705,43 @@ impl Root {
                     .on_click(cx.listener(move |this, _, window, cx| this.open_task_card(&click, window, cx)))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(t.title()))
+                            .gap_1p5()
+                            .child(div().flex_shrink_0().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(t.title()))
                             .child(pill(t.stage.label(), color))
                             .when(matches!(t.stage, Stage::Planning | Stage::Running | Stage::Checking), |d| d.child(spinner(color, 12.0, SharedString::from(format!("home-task-sp-{}", t.id)))))
-                            .children(t.machine.as_deref().and_then(machine_name).map(|m| machine_chip(&m, c)))
-                            .child(div().flex_1())
+                            .children(machine.map(|m| machine_chip(&m, c)))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("home-task-meta-{}", t.id)))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(10.5))
+                                    .text_color(c.subtle)
+                                    .child(monogram_tile(t.workspace.rsplit('/').next().unwrap_or(&t.workspace)).size(px(13.0)).rounded(px(4.0)).text_size(px(8.0)))
+                                    .child(div().flex_1().min_w_0().truncate().child(meta))
+                                    .tooltip(move |window, cx| Tooltip::new(meta_tip.clone()).build(window, cx)),
+                            )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("home-task-close-{}", t.id)))
+                                    // Over the end of the meta, so it takes no room until hovered.
+                                    .absolute()
+                                    .top(px(4.0))
+                                    .right(px(4.0))
                                     .invisible()
                                     .group_hover("home-task", |d| d.visible())
                                     .rounded_sm()
                                     .p_0p5()
+                                    .bg(c.panel)
                                     .text_color(c.subtle)
-                                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                    .hover(move |d| d.text_color(c.fg))
                                     .tooltip(move |window, cx| Tooltip::new(if done { "Remove the card" } else { "Close the task (its agents stay)" }).build(window, cx))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -689,17 +756,20 @@ impl Root {
                                     .child(Icon::new(IconName::Close).size(px(12.0))),
                             ),
                     )
-                    .child(div().text_size(px(12.5)).text_color(c.fg).line_clamp(2).child(t.goal.clone()))
-                    .child(div().flex().items_center().gap_1p5().text_size(px(11.0)).text_color(c.subtle).child(monogram_tile(t.workspace.rsplit('/').next().unwrap_or(&t.workspace)).size(px(16.0)).text_size(px(9.0))).child(t.workspace.clone()).child("·").child(how)
-                        .children(t.model.as_deref().map(|m| {
-                            let name = crate::code::names::model_name(m, None);
-                            let name = match &t.effort { Some(e) => format!("{name} · {e}"), None => name };
-                            let tip = if t.model_note.is_empty() { name.clone() } else { format!("{name}: {}", t.model_note) };
-                            div().id(SharedString::from(format!("home-task-model-{}", t.id))).flex().items_center().gap_1p5().child("·").child(div().text_color(c.muted).child(name))
-                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        })))
-                    .when(!t.summary.is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(c.muted).line_clamp(2).child(t.summary.clone())))
-                    .children(step.map(|s| div().flex().items_center().gap_1().text_size(px(11.0)).text_color(c.accent).child(div().size(px(5.0)).rounded_full().bg(c.accent)).child(div().truncate().child(s)))),
+                    .child({
+                        let tip = t.goal.clone();
+                        div()
+                            .id(SharedString::from(format!("home-task-goal-{}", t.id)))
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(c.fg)
+                            .child(goal)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
+                    .when(!done && !summary.is_empty(), |d| d.child(div().w_full().min_w_0().truncate().text_size(px(11.5)).text_color(c.muted).child(summary)))
+                    .children(step.filter(|_| !done).map(|s| div().w_full().min_w_0().flex().items_center().gap_1().text_size(px(11.0)).text_color(c.accent).child(div().flex_shrink_0().size(px(5.0)).rounded_full().bg(c.accent)).child(div().flex_1().min_w_0().truncate().child(s)))),
             );
         }
         sec
@@ -845,5 +915,16 @@ impl Root {
         if home_settings(s).open_on_launch && s.view() == View::Workspace {
             self.update_state(cx, |s| s.set_view(View::Home));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_line;
+
+    #[test]
+    fn one_line_strips_markdown() {
+        assert_eq!(one_line("## Result\n\n**Why** it `failed`:\n- see [the log](http://x/y)\n"), "Result Why it failed: see the log");
+        assert_eq!(one_line("a [b] c_d 2 * 3"), "a [b] c_d 2 * 3");
     }
 }
