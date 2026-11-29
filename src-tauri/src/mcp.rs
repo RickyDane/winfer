@@ -130,11 +130,17 @@ fn tools() -> Value {
 }
 
 fn ask_user_tool() -> Value {
-    json!({
+    let mut tool = json!({
         "name": crate::harness::tools::ASK_USER,
         "description": format!("{} The question shows in winfer and on the user's phone; the call waits until they answer.", crate::harness::tools::ASK_USER_DESCRIPTION),
         "inputSchema": crate::harness::tools::ask_user_schema()
-    })
+    });
+    // Claude Code defers MCP tools behind a tool search, and an agent told to ask with this one
+    // would ask in plain text rather than search for it.
+    if prefers_ask_user() {
+        tool["_meta"] = json!({ "anthropic/alwaysLoad": true });
+    }
+    tool
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -352,6 +358,19 @@ static EXTRA_INSTRUCTIONS: OnceLock<&str> = OnceLock::new();
 #[allow(dead_code)]
 pub fn add_instructions(text: &'static str) {
     let _ = EXTRA_INSTRUCTIONS.set(text);
+}
+
+static PREFER_ASK_USER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Terminal agents are told to ask through `ask_user` (see `pty.rs`). Only the native app, whose
+/// orchestrators answer those questions, turns this on.
+#[allow(dead_code)]
+pub fn prefer_ask_user() {
+    PREFER_ASK_USER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn prefers_ask_user() -> bool {
+    PREFER_ASK_USER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn instructions() -> String {

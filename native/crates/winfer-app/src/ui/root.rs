@@ -24,6 +24,8 @@ use winfer_backend::{providers, store};
 
 #[path = "commands.rs"]
 pub mod commands;
+#[path = "answer.rs"]
+mod answer;
 #[path = "agent_api.rs"]
 mod agent_api;
 #[path = "schedule.rs"]

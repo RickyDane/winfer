@@ -14,6 +14,7 @@ pub mod hooks;
 pub mod layout;
 pub mod machine;
 pub mod model;
+pub mod question;
 pub mod reminders;
 pub mod request;
 pub mod review;

@@ -54,6 +54,7 @@ fn run_subcommand() -> bool {
         },
         Some("mcp-stdio") => {
             mcp::add_instructions(winfer_core::reminders::INSTRUCTIONS);
+            mcp::prefer_ask_user();
             mcp::run_stdio()
         }
         Some("mcp-filter") => std::process::exit(mcp::run_filter(rest)),
@@ -71,6 +72,8 @@ fn main() {
         return;
     }
     telemetry::mark_process_start();
+    // Its orchestrators answer terminal agents' questions, so those ask through `ask_user`.
+    mcp::prefer_ask_user();
     // Lean Codex always comes with the short system prompt in this build (Settings has no switch
     // for it): keep the shared harness setting in step.
     let mut harness = winfer_backend::harness::config::Config::load();
