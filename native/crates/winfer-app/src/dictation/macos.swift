@@ -1,4 +1,4 @@
-// Push-to-talk dictation on macOS: the microphone through AVAudioEngine into SFSpeechRecognizer,
+// Push-to-talk dictation on macOS: the microphone (`audio_input.swift`) into SFSpeechRecognizer,
 // on the device when the language supports it. Built into a static library by build.rs and driven
 // from `dictation/macos.rs`. One session at a time; every session ends with exactly one `ended`.
 
@@ -28,18 +28,26 @@ private var current: Session?
 private final class Session {
     let ctx: UnsafeMutableRawPointer?
     let cb: WfDictationCallback
-    let engine = AVAudioEngine()
+    /// The microphone asked for in the settings; nil: the system's default.
+    let device: String?
+    var capture: InputCapture?
+    var route: RouteWatcher<Route>?
+    /// The first capture's format: what the request gets, whatever microphone takes over.
+    var format: AVAudioFormat?
+    var converter: AVAudioConverter?
+    /// Starting the microphone again after a change failed this many times in a row.
+    var restartFailures = 0
     let request = SFSpeechAudioBufferRecognitionRequest()
     var recognizer: SFSpeechRecognizer?
     var task: SFSpeechRecognitionTask?
     var text = ""
-    var tapped = false
     var stopping = false
     var ended = false
 
-    init(ctx: UnsafeMutableRawPointer?, cb: @escaping WfDictationCallback) {
+    init(ctx: UnsafeMutableRawPointer?, cb: @escaping WfDictationCallback, device: String?) {
         self.ctx = ctx
         self.cb = cb
+        self.device = device
     }
 
     func emit(_ kind: Int32, _ s: String) {
@@ -63,21 +71,8 @@ private final class Session {
         if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
         if #available(macOS 13, *) { request.addsPunctuation = true }
         request.contextualStrings = speechContext
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            emit(2, "No microphone found.")
-            return finish()
-        }
-        let request = self.request
-        // macOS 27 raises (an Objective-C exception, which ends the process) for buffers outside
-        // 100–400 ms, so ask for 100 ms. A nil format taps the bus as it is instead of reformatting it.
-        let frames = AVAudioFrameCount((format.sampleRate * 0.1).rounded(.up))
-        input.installTap(onBus: 0, bufferSize: frames, format: nil) { buffer, _ in request.append(buffer) }
-        tapped = true
-        engine.prepare()
-        do { try engine.start() } catch {
-            emit(2, "Couldn't start the microphone: \(error.localizedDescription)")
+        if let problem = startCapture() {
+            emit(2, problem)
             return finish()
         }
         task = rec.recognitionTask(with: request) { [weak self] result, error in
@@ -102,12 +97,76 @@ private final class Session {
         }
     }
 
+    /// What a capture depends on: the microphone to use, and the one in use.
+    struct Route: Equatable {
+        let wanted: AudioDeviceID?
+        let alive: Bool
+        let rate: Double
+    }
+
+    /// Starts the microphone; why not, when it can't.
+    func startCapture() -> String? {
+        guard let id = AudioDevices.resolveInput(device) else { return "No microphone found." }
+        let capture: InputCapture
+        do {
+            capture = try InputCapture(device: id, chunk: 0.1) { [weak self] in self?.append($0) }
+        } catch {
+            return (error as? CaptureError)?.message ?? error.localizedDescription
+        }
+        self.capture = capture
+        let device = self.device
+        route = RouteWatcher(
+            initial: Route(wanted: id, alive: true, rate: capture.nominalRate),
+            listen: [(systemAudioObject, kAudioHardwarePropertyDevices), (systemAudioObject, kAudioHardwarePropertyDefaultInputDevice), (id, kAudioDevicePropertyDeviceIsAlive), (id, kAudioDevicePropertyNominalSampleRate)],
+            current: { Route(wanted: AudioDevices.resolveInput(device), alive: AudioDevices.isAlive(id), rate: AudioDevices.sampleRate(id)) },
+            changed: { [weak self] _ in self?.restartCapture() })
+        return nil
+    }
+
+    /// The microphone changed or went away: carry on with the one to use now.
+    func restartCapture() {
+        guard !stopping, !ended else { return }
+        stopAudio(flush: true)
+        guard let problem = startCapture() else {
+            restartFailures = 0
+            return
+        }
+        restartFailures += 1
+        guard restartFailures <= 4 else {
+            emit(2, problem)
+            return stop()
+        }
+        // Often brief (a device switching, a format of 0 Hz mid-change).
+        queue.asyncAfter(deadline: .now() + 0.25 * Double(restartFailures)) { [weak self] in self?.restartCapture() }
+    }
+
+    /// A microphone buffer, converted if another microphone with another rate took over.
+    func append(_ buffer: AVAudioPCMBuffer) {
+        guard !ended else { return }
+        let target = format ?? buffer.format
+        format = target
+        if buffer.format.sampleRate == target.sampleRate { return request.append(buffer) }
+        if converter?.inputFormat.sampleRate != buffer.format.sampleRate {
+            converter = AVAudioConverter(from: buffer.format, to: target)
+        }
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * target.sampleRate / buffer.format.sampleRate) + 32
+        guard let converter, let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+        var given = false
+        _ = converter.convert(to: out, error: nil) { _, status in
+            if given { status.pointee = .noDataNow; return nil }
+            given = true
+            status.pointee = .haveData
+            return buffer
+        }
+        if out.frameLength > 0 { request.append(out) }
+    }
+
     /// Runs on `queue`: stops listening and lets the recognizer deliver its final text.
     func stop() {
         guard !stopping else { return }
         stopping = true
         guard task != nil else { return finish() }
-        stopAudio()
+        stopAudio(flush: true)
         request.endAudio()
         // If the recognizer never answers, end with what it heard so far.
         queue.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -123,12 +182,11 @@ private final class Session {
         finish()
     }
 
-    func stopAudio() {
-        if engine.isRunning { engine.stop() }
-        if tapped {
-            engine.inputNode.removeTap(onBus: 0)
-            tapped = false
-        }
+    func stopAudio(flush: Bool = false) {
+        route?.stop()
+        route = nil
+        capture?.stop(flush: flush)
+        capture = nil
     }
 
     func finish() {
@@ -181,10 +239,11 @@ func authorize(_ done: @escaping (String?) -> Void) {
 }
 
 @_cdecl("wf_dictation_start")
-public func wfDictationStart(_ ctx: UnsafeMutableRawPointer?, _ cb: WfDictationCallback) {
+public func wfDictationStart(_ ctx: UnsafeMutableRawPointer?, _ cb: WfDictationCallback, _ device: UnsafePointer<CChar>?) {
+    let device = device.map { String(cString: $0) }
     queue.async {
         current?.cancel()
-        let session = Session(ctx: ctx, cb: cb)
+        let session = Session(ctx: ctx, cb: cb, device: device)
         current = session
         authorize { problem in
             queue.async {

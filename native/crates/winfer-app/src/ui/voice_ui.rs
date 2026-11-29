@@ -124,7 +124,8 @@ impl Root {
         self.voice.endpoint = Some(TextEndpoint::new(Instant::now(), wait));
         crate::dictation::set_context(&terms);
         let (tx, rx) = async_channel::unbounded();
-        crate::dictation::start(tx);
+        let device = Some(self.voice_setting("inputDevice", cx)).filter(|d| !d.is_empty());
+        crate::dictation::start(device.as_deref(), tx);
         // Its events, and a look at the clock every 150 ms (a pause ends the request).
         let (tick_tx, tick_rx) = async_channel::unbounded::<Option<crate::dictation::Event>>();
         let events = tick_tx.clone();

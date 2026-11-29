@@ -1,9 +1,9 @@
 //! Windows: embeds the app icon (resource 1, which GPUI also uses for its windows) and the
 //! version info, so the .exe shows winfer's icon in Explorer, the taskbar and Alt+Tab.
 //!
-//! macOS: compiles `src/dictation/macos.swift` (the composer's dictation) and
-//! `src/wake/listener.swift` (the wake phrase listener) into a static library
-//! and links it with the Swift runtime. The privacy usage texts it needs are in the bundle's
+//! macOS: compiles `src/dictation/macos.swift` (the composer's dictation),
+//! `src/wake/listener.swift` (the wake phrase listener) and the microphone capture they share
+//! (`src/dictation/audio_input.swift`) into a static library and links it with the Swift runtime. The privacy usage texts it needs are in the bundle's
 //! Info.plist (`scripts/bundle-macos.sh`, or `scripts/dev-app-macos.sh` for debug builds).
 
 use std::path::PathBuf;
@@ -33,7 +33,7 @@ fn xcrun(args: &[&str]) -> String {
 }
 
 fn build_swift_dictation() {
-    let srcs = ["src/dictation/macos.swift", "src/wake/listener.swift"];
+    let srcs = ["src/dictation/audio_input.swift", "src/dictation/macos.swift", "src/wake/listener.swift"];
     for src in srcs {
         println!("cargo:rerun-if-changed={src}");
     }
@@ -60,7 +60,7 @@ fn build_swift_dictation() {
     assert!(status.success(), "swiftc failed to build {srcs:?}");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=winfer_dictation");
-    for framework in ["Foundation", "AVFoundation", "Speech", "AppKit", "CoreAudio"] {
+    for framework in ["Foundation", "AVFoundation", "Speech", "AppKit", "CoreAudio", "AudioToolbox"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
     // The Swift runtime: the OS's (macOS 11+ ships it) plus the toolchain's compatibility shims.

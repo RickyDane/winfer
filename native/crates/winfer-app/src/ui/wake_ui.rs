@@ -17,14 +17,23 @@ pub(super) enum WakeState {
     Paused(String),
 }
 
+/// What a listener runs with; a change starts another.
+#[derive(Clone, PartialEq)]
+struct Wanted {
+    phrase: String,
+    /// The microphone's name (`None`: the system's default).
+    input_device: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct WakeUi {
     state: WakeState,
-    /// The phrase the running listener listens for.
-    running: Option<String>,
+    /// What the running listener runs with.
+    running: Option<Wanted>,
     epoch: u64,
-    /// It failed: off until the setting is switched off and on (or the phrase changes).
-    failed: Option<String>,
+    /// It failed: off until the setting is switched off and on (or the phrase or microphone
+    /// changes).
+    failed: Option<Wanted>,
     /// The phrase was heard and its request is still coming.
     woke: bool,
     heard: String,
@@ -41,11 +50,12 @@ impl Root {
             return;
         }
         let on = wake::supported() && self.rest_bool("voice", "wakeWord", false, cx);
-        let phrase = self.wake_phrase(cx);
-        if !on || self.wake.failed.as_ref().is_some_and(|p| *p != phrase) {
+        let input_device = self.state.read(cx).rest.get("voice").and_then(|v| v["inputDevice"].as_str()).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
+        let wanted = Wanted { phrase: self.wake_phrase(cx), input_device };
+        if !on || self.wake.failed.as_ref().is_some_and(|f| *f != wanted) {
             self.wake.failed = None;
         }
-        let want = (on && self.wake.failed.is_none()).then_some(phrase);
+        let want = (on && self.wake.failed.is_none()).then_some(wanted);
         if want == self.wake.running {
             return;
         }
@@ -53,7 +63,7 @@ impl Root {
         self.wake.woke = false;
         self.wake.heard.clear();
         match want {
-            Some(phrase) => self.start_wake(phrase, window, cx),
+            Some(wanted) => self.start_wake(wanted, window, cx),
             None => {
                 wake::stop();
                 self.wake.running = None;
@@ -63,16 +73,16 @@ impl Root {
         cx.notify();
     }
 
-    fn start_wake(&mut self, phrase: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_wake(&mut self, wanted: Wanted, window: &mut Window, cx: &mut Context<Self>) {
         let epoch = self.wake.epoch;
         let (tx, rx) = async_channel::unbounded();
         #[cfg(debug_assertions)]
         if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
-            eprintln!("[wake] listening for {phrase:?}");
+            eprintln!("[wake] listening for {:?} on {:?}", wanted.phrase, wanted.input_device);
         }
         crate::dictation::set_context(&self.speech_terms(cx));
-        wake::start(&phrase, tx);
-        self.wake.running = Some(phrase);
+        wake::start(&wanted.phrase, wanted.input_device.as_deref(), tx);
+        self.wake.running = Some(wanted);
         self.wake.state = WakeState::Starting;
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
@@ -162,7 +172,7 @@ impl Root {
 
     /// The title bar's badge: what the listener is doing.
     pub(super) fn render_wake_badge(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let phrase = self.wake.running.clone()?;
+        let phrase = self.wake.running.as_ref()?.phrase.clone();
         let (label, tip, color, dot) = match &self.wake.state {
             WakeState::Off => return None,
             WakeState::Starting => ("Starting…".to_string(), "Starting the wake phrase listener".to_string(), c.subtle, c.subtle),
