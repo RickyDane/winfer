@@ -69,6 +69,22 @@ impl Snapshot {
         let expired = (self.resets.len() - self.live_resets(now).len()) as i64;
         (self.reset_credits.unwrap_or(0) - expired).max(0)
     }
+
+    /// True when at least one window's reset time has passed and no window still represents an
+    /// active (unexpired) cycle. Such a reading has no live limit data left and would otherwise
+    /// evaluate to 100% left across every window.
+    pub fn is_expired(&self, now: f64) -> bool {
+        let has_expired = self.windows.iter().any(|w| w.resets_at.is_some_and(|r| r <= now));
+        let has_active = self.windows.iter().any(|w| {
+            w.resets_at.is_some_and(|r| r > now) || (w.resets_at.is_none() && w.used_percent > 0.0)
+        });
+        has_expired && !has_active
+    }
+
+    /// True when this reading was measured more than `STALE_SNAPSHOT_MS` ago.
+    pub fn is_stale(&self, now: f64) -> bool {
+        now - self.at > STALE_SNAPSHOT_MS
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +137,7 @@ pub const RATE_LIMIT_MAX_MS: f64 = 15.0 * 60_000.0;
 pub const AUTH_RETRY_MS: f64 = 5.0 * 60_000.0;
 pub const TRANSIENT_NO_DATA_RETRY_MS: f64 = 60_000.0;
 pub const TRANSIENT_WITH_DATA_RETRY_MS: f64 = 3.0 * 60_000.0;
+pub const STALE_SNAPSHOT_MS: f64 = 10.0 * 60_000.0;
 pub const CLAUDE_STAGGER_MS: u64 = 350;
 
 
@@ -209,6 +226,26 @@ pub fn used_now(w: &UsageWindow, now: f64) -> f64 {
 
 pub fn left_now(w: &UsageWindow, now: f64) -> f64 {
     (100.0 - used_now(w, now)).clamp(0.0, 100.0)
+}
+
+/// Whether a cached snapshot (from disk or Claude Code's `.claude.json`) should be seeded over
+/// `current`: non-empty, not completely expired, and newer than what we already have.
+pub fn should_seed_snapshot(candidate: &Snapshot, current: Option<&Snapshot>, now: f64) -> bool {
+    !candidate.windows.is_empty() && !candidate.is_expired(now) && current.is_none_or(|cur| candidate.at > cur.at)
+}
+
+/// True when a window's reset time has already passed AND the snapshot is stale or the latest
+/// poll failed — meaning we cannot claim the window is "100% left" without a fresh reading.
+pub fn is_window_unverified_reset(w: &UsageWindow, snapshot: &Snapshot, poll: Option<&PollState>, now: f64) -> bool {
+    w.resets_at.is_some_and(|r| r <= now)
+        && (snapshot.is_stale(now) || poll.and_then(|p| p.last_error.as_ref()).is_some())
+}
+
+/// True when a snapshot has no live data left (empty, or all windows expired while the reading
+/// is stale or the latest poll failed).
+pub fn is_snapshot_unusable(snapshot: &Snapshot, poll: Option<&PollState>, now: f64) -> bool {
+    snapshot.windows.is_empty()
+        || (snapshot.is_expired(now) && (snapshot.is_stale(now) || poll.and_then(|p| p.last_error.as_ref()).is_some()))
 }
 
 
@@ -417,9 +454,10 @@ pub fn pool_keys(provider: &str, list: &[Account]) -> Vec<String> {
 /// the first account's does, and is as old as the oldest reading in it. The bool is whether more
 /// than one account is pooled.
 pub fn pooled(provider: &str, snapshots: &HashMap<String, Snapshot>, list: &[Account], now: f64) -> Option<(Snapshot, bool)> {
-    let members: Vec<&Snapshot> = pool_keys(provider, list).iter().filter_map(|k| snapshots.get(k)).filter(|s| !s.windows.is_empty()).collect();
+    let usable_snap = |s: &&Snapshot| !s.windows.is_empty() && !(s.is_expired(now) && s.is_stale(now));
+    let members: Vec<&Snapshot> = pool_keys(provider, list).iter().filter_map(|k| snapshots.get(k)).filter(usable_snap).collect();
     match members.as_slice() {
-        [] => snapshots.get(provider).filter(|s| !s.windows.is_empty()).map(|s| (s.clone(), false)),
+        [] => snapshots.get(provider).filter(usable_snap).map(|s| (s.clone(), false)),
         [one] => Some((Snapshot { provider: provider.to_string(), ..(*one).clone() }, false)),
         _ => {
             let mut kinds: Vec<&str> = Vec::new();
@@ -431,7 +469,8 @@ pub fn pooled(provider: &str, snapshots: &HashMap<String, Snapshot>, list: &[Acc
             let windows = kinds.into_iter().map(|kind| {
                 let ws: Vec<&UsageWindow> = members.iter().flat_map(|s| s.windows.iter().filter(|w| w.kind == kind)).collect();
                 let left = ws.iter().map(|w| left_now(w, now)).sum::<f64>() / ws.len() as f64;
-                let resets_at = ws.iter().filter_map(|w| w.resets_at).filter(|r| *r > now).reduce(f64::min);
+                let resets_at = ws.iter().filter_map(|w| w.resets_at).filter(|r| *r > now).reduce(f64::min)
+                    .or_else(|| ws.iter().filter_map(|w| w.resets_at).reduce(f64::max));
                 UsageWindow { kind: kind.to_string(), label: ws[0].label.clone(), used_percent: 100.0 - left, resets_at }
             }).collect();
             let at = members.iter().map(|s| s.at).reduce(f64::min).unwrap_or(now);
@@ -1168,9 +1207,10 @@ impl Poller {
     /// The saved readings (`usage-cache.json`).
     pub fn load(&mut self) {
         let Some(cache) = usage_cache_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<UsageCache>(&t).ok()) else { return };
+        let now = now_ms();
         let mut samples = cache.samples;
-        prune_samples(&mut samples, now_ms());
-        self.snapshots.extend(cache.snapshots.into_iter().filter(|(_, s)| !s.windows.is_empty()));
+        prune_samples(&mut samples, now);
+        self.snapshots.extend(cache.snapshots.into_iter().filter(|(_, s)| !s.windows.is_empty() && !s.is_expired(now)));
         self.samples.extend(samples);
     }
 
@@ -1190,11 +1230,15 @@ impl Poller {
         }
     }
 
-    /// The accounts and Claude Code's cached readings, newer ones over what's kept.
+    /// The accounts and Claude Code's cached readings, newer unexpired ones over what's kept.
     pub fn set_accounts(&mut self, accounts: Vec<Account>, cached: Vec<(String, Snapshot)>) {
+        self.set_accounts_at(accounts, cached, now_ms());
+    }
+
+    pub fn set_accounts_at(&mut self, accounts: Vec<Account>, cached: Vec<(String, Snapshot)>, now: f64) {
         self.accounts = accounts;
         for (key, mut snap) in cached {
-            if !snap.windows.is_empty() && self.snapshots.get(&key).is_none_or(|cur| snap.at > cur.at) {
+            if should_seed_snapshot(&snap, self.snapshots.get(&key), now) {
                 snap.provider = key.clone();
                 self.snapshots.insert(key, snap);
             }
@@ -1230,16 +1274,18 @@ impl Poller {
     /// A `usage://report` (an agent's status line), for `account` (its pane's) or the default.
     pub fn report(&mut self, provider: &str, account: Option<&str>, windows: Vec<UsageWindow>, now: f64) {
         let key = account.map_or_else(|| provider.to_string(), usage_key);
-        // Status-line limits may be cached by Claude Code: a recent live read for this account wins.
+        let snapshot = Snapshot { provider: key.clone(), windows, at: now, reset_credits: None, resets: Vec::new() };
+        // Status-line limits may be cached by Claude Code: a recent live read for this account wins,
+        // and an already-expired reading must not overwrite state or clear a poll error.
         let recent_live = provider == "claude" && self.claude_live_at.get(&key).is_some_and(|&at| now - at < CLAUDE_POLL_INTERVAL_MS);
-        if windows.is_empty() || recent_live {
+        if snapshot.windows.is_empty() || snapshot.is_expired(now) || recent_live {
             return;
         }
         if let Some(state) = self.poll.get_mut(&key) {
             state.last_error = None;
             state.error_kind = None;
         }
-        self.record(Snapshot { provider: key, windows, at: now, reset_credits: None, resets: Vec::new() }, now);
+        self.record(snapshot, now);
     }
 }
 
@@ -1270,5 +1316,109 @@ mod banked_reset_tests {
         assert_eq!(s.banked_resets(100.0), 2);
         assert_eq!(with(Some(2), &[]).banked_resets(100.0), 2, "a count without a list still counts");
         assert_eq!(with(None, &[]).banked_resets(100.0), 0);
+    }
+}
+
+#[cfg(test)]
+mod stale_snapshot_tests {
+    use super::*;
+
+    const HOUR: f64 = 3_600_000.0;
+    const NOW: f64 = 1_800_000_000_000.0;
+
+    fn win(kind: &str, used: f64, resets_at: Option<f64>) -> UsageWindow {
+        UsageWindow { kind: kind.into(), label: kind.into(), used_percent: used, resets_at }
+    }
+
+    fn snap(windows: Vec<UsageWindow>, at: f64) -> Snapshot {
+        Snapshot { provider: "claude".into(), windows, at, reset_credits: None, resets: Vec::new() }
+    }
+
+    #[test]
+    fn expired_snapshot_detection_distinguishes_all_expired_from_active_and_zero_accounts() {
+        // Both 5-hour and weekly already in the past -> expired.
+        let both_past = snap(vec![win("session", 80.0, Some(NOW - 2.0 * HOUR)), win("week", 45.0, Some(NOW - HOUR))], NOW - 3.0 * HOUR);
+        assert!(both_past.is_expired(NOW));
+
+        // 5-hour had 0% (no reset time), weekly expired -> expired.
+        let idle_and_past = snap(vec![win("session", 0.0, None), win("week", 40.0, Some(NOW - HOUR))], NOW - 3.0 * HOUR);
+        assert!(idle_and_past.is_expired(NOW));
+
+        // 5-hour expired, weekly still active -> NOT expired.
+        let partial = snap(vec![win("session", 80.0, Some(NOW - HOUR)), win("week", 40.0, Some(NOW + 24.0 * HOUR))], NOW - 2.0 * HOUR);
+        assert!(!partial.is_expired(NOW));
+
+        // Fresh account with 0% usage and no reset times -> NOT expired.
+        let fresh_zero = snap(vec![win("session", 0.0, None), win("week", 0.0, None)], NOW - 60_000.0);
+        assert!(!fresh_zero.is_expired(NOW));
+    }
+
+    #[test]
+    fn should_seed_snapshot_rejects_expired_cached_readings() {
+        let expired = snap(vec![win("session", 70.0, Some(NOW - 2.0 * HOUR)), win("week", 35.0, Some(NOW - HOUR))], NOW - 3.0 * HOUR);
+        assert!(!should_seed_snapshot(&expired, None, NOW));
+
+        let active = snap(vec![win("session", 70.0, Some(NOW + HOUR)), win("week", 35.0, Some(NOW + 24.0 * HOUR))], NOW - 5.0 * 60_000.0);
+        assert!(should_seed_snapshot(&active, None, NOW));
+
+        // Older snapshot does not overwrite newer one.
+        let newer = snap(vec![win("session", 75.0, Some(NOW + HOUR))], NOW - 60_000.0);
+        assert!(!should_seed_snapshot(&active, Some(&newer), NOW));
+    }
+
+    #[test]
+    fn unverified_reset_and_unusable_snapshot_flag_stale_or_errored_expired_windows() {
+        let mut poll_err = PollState::default();
+        apply_poll_error(&mut poll_err, UsageErrorKind::AuthExpired, "token expired".into(), None, true, NOW);
+
+        // Fresh snapshot with no poll error: recently rolled-over window is still trusted briefly.
+        let fresh_expired = snap(vec![win("session", 90.0, Some(NOW - 30_000.0))], NOW - 2.0 * 60_000.0);
+        assert!(!is_window_unverified_reset(&fresh_expired.windows[0], &fresh_expired, None, NOW));
+        assert!(!is_snapshot_unusable(&fresh_expired, None, NOW));
+
+        // Same fresh snapshot, but latest poll failed -> unverified & unusable.
+        assert!(is_window_unverified_reset(&fresh_expired.windows[0], &fresh_expired, Some(&poll_err), NOW));
+        assert!(is_snapshot_unusable(&fresh_expired, Some(&poll_err), NOW));
+
+        // Stale snapshot (>10m) with expired 5-hour and active weekly:
+        // 5-hour is unverified, weekly is still usable, snapshot overall is usable.
+        let stale_partial = snap(
+            vec![win("session", 90.0, Some(NOW - HOUR)), win("week", 40.0, Some(NOW + 48.0 * HOUR))],
+            NOW - 2.0 * HOUR,
+        );
+        assert!(is_window_unverified_reset(&stale_partial.windows[0], &stale_partial, None, NOW));
+        assert!(!is_window_unverified_reset(&stale_partial.windows[1], &stale_partial, None, NOW));
+        assert!(!is_snapshot_unusable(&stale_partial, None, NOW));
+    }
+
+    #[test]
+    fn poller_rejects_expired_cache_seed_and_expired_statusline_report() {
+        let mut poller = Poller::default();
+        let expired = snap(vec![win("session", 80.0, Some(NOW - 2.0 * HOUR)), win("week", 50.0, Some(NOW - HOUR))], NOW - 3.0 * HOUR);
+        poller.set_accounts_at(Vec::new(), vec![("claude".into(), expired.clone())], NOW);
+        assert!(!poller.snapshots.contains_key("claude"));
+
+        // Poll error stays intact if a stale/expired status-line report arrives.
+        poller.apply("claude", None, Fetch::Err(UsageErrorKind::AuthExpired, "sign-in expired".into(), None), NOW);
+        poller.report("claude", None, expired.windows, NOW);
+        assert!(!poller.snapshots.contains_key("claude"));
+        assert_eq!(poller.poll["claude"].last_error.as_deref(), Some("sign-in expired"));
+    }
+
+    #[test]
+    fn pooled_skips_expired_stale_snapshots() {
+        let acc = |id: &str| Account { id: id.into(), provider: "claude".into(), label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until: None, dir: String::new() };
+        let expired_stale = snap(vec![win("session", 80.0, Some(NOW - 2.0 * HOUR)), win("week", 60.0, Some(NOW - HOUR))], NOW - 3.0 * HOUR);
+        let live = snap(vec![win("session", 60.0, Some(NOW + 2.0 * HOUR)), win("week", 20.0, Some(NOW + 48.0 * HOUR))], NOW - 60_000.0);
+
+        // Single account with only expired+stale snapshot -> None (not fake 100%).
+        let single_only: HashMap<String, Snapshot> = [("claude".into(), expired_stale.clone())].into();
+        assert!(pooled("claude", &single_only, &[acc("claude:default")], NOW).is_none());
+
+        // Multi-account: live account is not diluted with fake 100% from expired+stale sibling.
+        let both: HashMap<String, Snapshot> = [("claude".into(), live), ("claude:a2".into(), expired_stale)].into();
+        let (p, multi) = pooled("claude", &both, &[acc("claude:default"), acc("claude:a2")], NOW).unwrap();
+        assert!(!multi);
+        assert!((left_now(&p.windows[0], NOW) - 40.0).abs() < 1e-9);
     }
 }

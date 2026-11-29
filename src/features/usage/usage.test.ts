@@ -9,7 +9,7 @@ vi.mock("@/stores/toasts", () => ({ toast: vi.fn() }));
 vi.stubGlobal("document", { hasFocus: () => true });
 
 vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
-const { duration, leftNow, poolMembers, pooled, pooledRunsOutAt, pooledSamples, refreshClaude, refreshOpencode, resetWhen, runsOutAt, startUsageTracking, tightest, useUsage } = await import("./usage");
+const { duration, isSnapshotExpired, isSnapshotUnusable, isWindowUnverifiedReset, leftNow, poolMembers, pooled, pooledRunsOutAt, pooledSamples, refreshClaude, refreshOpencode, resetWhen, runsOutAt, startUsageTracking, tightest, useUsage } = await import("./usage");
 
 const HOUR = 3600_000;
 const now = 1_800_000_000_000;
@@ -205,5 +205,27 @@ describe("pooled accounts", () => {
     const later = { ...snapshots, claude: snap("claude", 100, now + 3 * HOUR) };
     const laterSamples = { ...samples, [`claude:session:${now + 3 * HOUR}`]: samples[`claude:session:${now + HOUR}`] };
     expect(pooledRunsOutAt("claude", "session", later, accounts, laterSamples, now)).toBe(now + 1.3 * HOUR);
+  });
+
+  it("identifies expired stale snapshots and excludes them from pooled averages", () => {
+    const expired = {
+      provider: "claude",
+      at: now - 3 * HOUR,
+      windows: [
+        { kind: "session", label: "5-hour", usedPercent: 80, resetsAt: now - 2 * HOUR },
+        { kind: "week", label: "Weekly", usedPercent: 50, resetsAt: now - HOUR },
+      ],
+    };
+    expect(isSnapshotExpired(expired, now)).toBe(true);
+    expect(isSnapshotUnusable(expired, undefined, now)).toBe(true);
+    expect(isWindowUnverifiedReset(expired.windows[0], expired, undefined, now)).toBe(true);
+
+    // Single expired+stale account -> undefined rather than fake 100%.
+    expect(pooled("claude", { claude: expired }, [account("claude:default")], now)).toBeUndefined();
+
+    // Multi-account: expired+stale second account is excluded instead of averaging fake 100%.
+    const active = snap("claude", 60, now + 2 * HOUR, now - 60_000);
+    const result = pooled("claude", { claude: active, "claude:account-2": expired }, accounts, now)!;
+    expect(leftNow(result.windows[0], now)).toBe(40);
   });
 });

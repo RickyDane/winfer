@@ -70,4 +70,26 @@ describe("AccountBreakdown", () => {
     // Account 3 has no email on file: no empty placeholder is rendered for it.
     expect(html.match(/>[^<]*@example\.com</g)).toHaveLength(2);
   });
+
+  it("shows an expired/refresh hint instead of fake 100% for stale expired windows", () => {
+    const staleExpired: PoolMember[] = [{
+      id: "claude:default",
+      key: "claude",
+      label: "Default",
+      email: null,
+      snapshot: {
+        provider: "claude",
+        at: now - 2 * 3600_000,
+        windows: [
+          { kind: "session", label: "5-hour", usedPercent: 80, resetsAt: now - 3600_000 },
+          { kind: "week", label: "Weekly", usedPercent: 40, resetsAt: now + 24 * 3600_000 },
+        ],
+      },
+      counted: true,
+    }];
+    const html = renderToStaticMarkup(createElement(AccountBreakdown, { members: staleExpired, samples: {}, provider: "claude", providerLabel: "Claude Code" }));
+    expect(html).toContain("reset — refresh to update");
+    expect(html).not.toContain("reset — full again");
+    expect(html).not.toContain(">100%<");
+  });
 });

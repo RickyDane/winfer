@@ -7,7 +7,7 @@ import { PROVIDER_COLORS } from "@/features/providers/providers";
 import { providerName, useWorkspaces } from "@/stores/workspaces";
 import { setUsageTab, type ChartKind, type UsageTab } from "./controls";
 import { accountLabel, useAccounts } from "@/features/accounts/accounts";
-import { contextBreakdown, contextColor, duration, leftNow, levelColor, listCodexResets, redeemCodexReset, pooled, pooledRunsOutAt, pooledSamples, poolMembers, refreshUsage, resetOutcomeText, resetWhen, runsOutAt, tightest, tokens, useUsage, when, type ContextPart, type PoolMember, type ResetCredit, type Snapshot, type UsageWindow } from "./usage";
+import { contextBreakdown, contextColor, duration, isSnapshotStale, isSnapshotUnusable, leftNow, levelColor, listCodexResets, redeemCodexReset, pooled, pooledRunsOutAt, pooledSamples, poolMembers, refreshUsage, resetOutcomeText, resetWhen, runsOutAt, tightest, tokens, useUsage, when, type ContextPart, type PoolMember, type ResetCredit, type Snapshot, type UsageWindow } from "./usage";
 import { PART_COLORS } from "./contextParts";
 import { UsageSummary } from "./UsageHistory";
 
@@ -42,7 +42,16 @@ export function LimitRing({ left, size = 22, className, children }: { left: numb
 export function UsageRing({ provider, size = 22, className }: { provider: string; size?: number; className?: string }) {
   const accounts = useAccounts((s) => s.list);
   const snapshots = useUsage((s) => s.snapshots);
+  const errors = useUsage((s) => s.errors);
   const snapshot = pooled(provider, snapshots, accounts);
+  const error = poolMembers(provider, snapshots, accounts).find((m) => m.counted && errors[m.key]) ? errors[provider] ?? "Refresh failed" : errors[provider];
+  if (isSnapshotUnusable(snapshot, error)) {
+    return (
+      <LimitRing left={0} size={size} className={className}>
+        <ProviderIcon provider={provider} size={Math.round(size * 0.45)} />
+      </LimitRing>
+    );
+  }
   const window = tightest(snapshot);
   if (!window) return <ProviderIcon provider={provider} size={Math.round(size * 0.6)} />;
   return (
@@ -53,7 +62,14 @@ export function UsageRing({ provider, size = 22, className }: { provider: string
 }
 
 /** One account's own ring: its tightest window, with the percent left inside. */
-function AccountRing({ snapshot, size = 30 }: { snapshot: Snapshot; size?: number }) {
+function AccountRing({ snapshot, error, size = 30 }: { snapshot: Snapshot; error?: string; size?: number }) {
+  if (isSnapshotUnusable(snapshot, error)) {
+    return (
+      <span className="inline-flex size-[30px] shrink-0 items-center justify-center rounded-full font-mono text-[8px] text-warning shadow-sm" title={error ?? "Reading expired — refresh to update"}>
+        —
+      </span>
+    );
+  }
   const window = tightest(snapshot);
   if (!window) return null;
   const left = leftNow(window);
@@ -67,24 +83,36 @@ function AccountRing({ snapshot, size = 30 }: { snapshot: Snapshot; size?: numbe
 }
 
 /** One window of one account: label, bar, % left, and on its own line the exact reset time (and exact run-out time when projected). */
-function AccountWindowRow({ memberKey, window: w, samples }: { memberKey: string; window: UsageWindow; samples: Record<string, [number, number][]> }) {
-  const left = leftNow(w);
-  const outAt = runsOutAt(memberKey, w, samples);
-  const reset = w.resetsAt ? (w.resetsAt > Date.now() ? `resets ${resetWhen(w.resetsAt)}` : "reset — full again") : null;
+function AccountWindowRow({ memberKey, window: w, samples, stale = false }: { memberKey: string; window: UsageWindow; samples: Record<string, [number, number][]>; stale?: boolean }) {
+  const now = Date.now();
+  const unverifiedReset = w.resetsAt !== null && w.resetsAt <= now && stale;
+  const left = unverifiedReset ? 0 : leftNow(w, now);
+  const outAt = unverifiedReset ? null : runsOutAt(memberKey, w, samples, now);
+  const reset = w.resetsAt
+    ? w.resetsAt > now
+      ? `resets ${resetWhen(w.resetsAt, now)}`
+      : unverifiedReset
+        ? "reset — refresh to update"
+        : "reset — awaiting refresh"
+    : null;
   const title = w.resetsAt ? new Date(w.resetsAt).toLocaleString() : undefined;
   return (
     <div className="space-y-0.5 text-[11px]">
       <div className="flex items-center gap-1.5">
         <span className="w-11 shrink-0 truncate text-fg-muted">{w.label}</span>
         <span className="h-1 min-w-8 flex-1 overflow-hidden rounded-full bg-hover">
-          <span className="block h-full rounded-full transition-[width,background-color] duration-700 ease-out" style={{ width: `${left}%`, background: levelColor(left) }} />
+          {!unverifiedReset && (
+            <span className="block h-full rounded-full transition-[width,background-color] duration-700 ease-out" style={{ width: `${left}%`, background: levelColor(left) }} />
+          )}
         </span>
-        <span className="w-9 shrink-0 text-right font-mono text-[10px] text-fg">{Math.round(left)}%</span>
+        <span className={cn("w-9 shrink-0 text-right font-mono text-[10px]", unverifiedReset ? "text-warning" : "text-fg")}>
+          {unverifiedReset ? "—" : `${Math.round(left)}%`}
+        </span>
       </div>
       {(reset || outAt) && (
-        <div className="pl-[50px] text-[10px] leading-snug text-fg-subtle" title={title}>
+        <div className={cn("pl-[50px] text-[10px] leading-snug", unverifiedReset ? "text-warning" : "text-fg-subtle")} title={title}>
           {reset}
-          {outAt && <span className="text-warning">{reset ? " · " : ""}at this pace runs out {resetWhen(outAt)}</span>}
+          {outAt && <span className="text-warning">{reset ? " · " : ""}at this pace runs out {resetWhen(outAt, now)}</span>}
         </div>
       )}
     </div>
@@ -118,32 +146,48 @@ interface WindowProps {
   samples: [number, number][];
   /** Pooled over several accounts: the shown reset is the first account's. */
   firstReset?: boolean;
+  /** True when the underlying reading is stale or the latest refresh failed. */
+  stale?: boolean;
 }
 
 /** A limit as a card: what's left (colored by level), a bar, when it resets and, when the pace
  *  runs it out first, a warning. Same as the native usage popover. */
-function WindowBar({ window, outAt, firstReset }: WindowProps) {
-  const left = leftNow(window);
+function WindowBar({ window, outAt, firstReset, stale = false }: WindowProps) {
+  const now = Date.now();
+  const unverifiedReset = window.resetsAt !== null && window.resetsAt <= now && stale;
+  const left = unverifiedReset ? 0 : leftNow(window, now);
   return (
     <div className="space-y-1.5 rounded-lg bg-panel p-3 shadow-sm">
       <div className="flex items-baseline gap-2">
         <span className="flex-1 text-xs text-fg-muted">{window.label}</span>
-        <span className="text-lg font-semibold" style={{ color: levelColor(left) }}>
-          {Math.round(left)}%
-        </span>
-        <span className="text-[11px] text-fg-subtle">left</span>
+        {unverifiedReset ? (
+          <span className="text-lg font-semibold text-warning">—</span>
+        ) : (
+          <>
+            <span className="text-lg font-semibold" style={{ color: levelColor(left) }}>
+              {Math.round(left)}%
+            </span>
+            <span className="text-[11px] text-fg-subtle">left</span>
+          </>
+        )}
       </div>
       <span className="block h-1.5 overflow-hidden rounded-full bg-active">
-        <span className="block h-full rounded-full transition-[width,background-color] duration-700 ease-out" style={{ width: `${left}%`, background: levelColor(left) }} />
+        {!unverifiedReset && (
+          <span className="block h-full rounded-full transition-[width,background-color] duration-700 ease-out" style={{ width: `${left}%`, background: levelColor(left) }} />
+        )}
       </span>
       {window.resetsAt && (
-        <div className="text-[11px] text-fg-subtle" title={new Date(window.resetsAt).toLocaleString()}>
-          {window.resetsAt > Date.now() ? `${firstReset ? "first resets" : "resets"} ${resetWhen(window.resetsAt)}` : "reset — full again"}
+        <div className={cn("text-[11px]", unverifiedReset ? "text-warning" : "text-fg-subtle")} title={new Date(window.resetsAt).toLocaleString()}>
+          {window.resetsAt > now
+            ? `${firstReset ? "first resets" : "resets"} ${resetWhen(window.resetsAt, now)}`
+            : unverifiedReset
+              ? "Window reset — refresh to update"
+              : "Reset — awaiting refresh"}
         </div>
       )}
-      {outAt && (
+      {!unverifiedReset && outAt && (
         <div className="flex items-center gap-1.5 rounded-md bg-warning/10 px-2 py-1 text-[11px] text-warning">
-          <AlertTriangle size={11} /> Runs out {resetWhen(outAt)} at this pace
+          <AlertTriangle size={11} /> Runs out {resetWhen(outAt, now)} at this pace
         </div>
       )}
     </div>
@@ -157,9 +201,10 @@ const clock = (t: number, long: boolean) =>
   new Date(t).toLocaleString(undefined, long ? { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" } : { hour: "2-digit", minute: "2-digit" });
 
 /** What's left of a window over its run so far, from the readings kept for the run-out projection. */
-function WindowLine({ window: w, outAt, samples, firstReset }: WindowProps) {
+function WindowLine({ window: w, outAt, samples, firstReset, stale = false }: WindowProps) {
   const [hover, setHover] = useState<number | null>(null);
   const now = Date.now();
+  const unverifiedReset = w.resetsAt !== null && w.resetsAt <= now && stale;
   const left = leftNow(w, now);
   const live = w.resetsAt !== null && w.resetsAt > now;
   const span = SPAN[w.kind] ?? SPAN[w.kind.split("-")[0]];
@@ -184,7 +229,9 @@ function WindowLine({ window: w, outAt, samples, firstReset }: WindowProps) {
     <div className="space-y-1">
       <div className="flex items-baseline gap-2 text-xs">
         <span className="flex-1 text-fg-muted">{w.label}</span>
-        <span className="font-mono text-[11px] text-fg">{Math.round(left)}% left</span>
+        <span className={cn("font-mono text-[11px]", unverifiedReset ? "text-warning" : "text-fg")}>
+          {unverifiedReset ? "—" : `${Math.round(left)}% left`}
+        </span>
       </div>
       <div
         className="relative h-16 rounded-md bg-app shadow-sm"
@@ -224,9 +271,9 @@ function WindowLine({ window: w, outAt, samples, firstReset }: WindowProps) {
         <span>{clock(start, long)}</span>
         <span>{live ? clock(end, long) : "now"}</span>
       </div>
-      <div className="text-[11px] text-fg-subtle" title={w.resetsAt ? new Date(w.resetsAt).toLocaleString() : undefined}>
-        {w.resetsAt && (live ? `${firstReset ? "first resets" : "resets"} ${resetWhen(w.resetsAt)}` : "reset — full again")}
-        {outAt && <span className="text-warning"> · at this pace runs out {resetWhen(outAt)}</span>}
+      <div className={cn("text-[11px]", unverifiedReset ? "text-warning" : "text-fg-subtle")} title={w.resetsAt ? new Date(w.resetsAt).toLocaleString() : undefined}>
+        {w.resetsAt && (live ? `${firstReset ? "first resets" : "resets"} ${resetWhen(w.resetsAt, now)}` : unverifiedReset ? "Window reset — refresh to update" : "Reset — awaiting refresh")}
+        {!unverifiedReset && outAt && <span className="text-warning"> · at this pace runs out {resetWhen(outAt, now)}</span>}
       </div>
     </div>
   );
@@ -346,6 +393,8 @@ export function Limits({ chart = "bars", refresh = true, accounts: showAccounts 
       {limited.map((s) => {
         const members = poolMembers(s.provider, snapshots, accounts);
         const pool = members.filter((m) => m.counted && m.snapshot?.windows.length);
+        const hasError = Boolean(errors[s.provider]) || members.some((m) => m.counted && Boolean(errors[m.key]));
+        const stale = isSnapshotStale(s) || hasError;
         return (
           <section key={s.provider} className="space-y-2">
             <header className="flex items-center gap-2 text-[13px]">
@@ -356,8 +405,8 @@ export function Limits({ chart = "bars", refresh = true, accounts: showAccounts 
                   <span className="font-normal text-fg-muted" title={pool.map((m) => `${m.label}: ${accountLeft(m.snapshot!)}`).join("\n")}> · {pool.length} accounts</span>
                 )}
               </span>
-              <span className={cn("text-[10px]", Date.now() - s.at > 10 * 60_000 ? "text-warning" : "text-fg-subtle")} title={new Date(s.at).toLocaleString()}>
-                {Date.now() - s.at > 10 * 60_000 && "Stale · "}
+              <span className={cn("text-[10px]", isSnapshotStale(s) ? "text-warning" : "text-fg-subtle")} title={new Date(s.at).toLocaleString()}>
+                {isSnapshotStale(s) && "Stale · "}
                 {Date.now() - s.at < 120_000 ? "just now" : `${duration(Date.now() - s.at)} ago`}
               </span>
             </header>
@@ -368,6 +417,7 @@ export function Limits({ chart = "bars", refresh = true, accounts: showAccounts 
                 outAt={pooledRunsOutAt(s.provider, w.kind, snapshots, accounts, samples)}
                 samples={pooledSamples(s.provider, w.kind, snapshots, accounts, samples)}
                 firstReset={pool.length > 1}
+                stale={stale}
               />
             ))}
             {showAccounts && members.length > 1 && <AccountBreakdown members={members} samples={samples} provider={s.provider} providerLabel={providerName(providers, s.provider)} startCollapsed={accountsCollapsed} />}
@@ -400,6 +450,7 @@ const accountLeft = (s: Snapshot) => s.windows.map((w) => `${w.label} ${Math.rou
  *  provider's pooled bars; `startCollapsed` (the popups) hides the accounts until it's opened. */
 export function AccountBreakdown({ members, samples, provider, providerLabel, startCollapsed = false }: { members: PoolMember[]; samples: Record<string, [number, number][]>; provider: string; providerLabel: string; startCollapsed?: boolean }) {
   const color = PROVIDER_COLORS[provider] ?? "var(--color-fg-muted)";
+  const errors = useUsage((s) => s.errors);
   const [open, setOpen] = useState(!startCollapsed);
   const bodyId = useId();
   return (
@@ -434,7 +485,7 @@ export function AccountBreakdown({ members, samples, provider, providerLabel, st
             <div className="flex items-center gap-2">
               <span className="relative shrink-0" title={[`${providerLabel} · ${m.label}`, m.email].filter(Boolean).join(" · ")}>
                 {m.snapshot?.windows.length ? (
-                  <AccountRing snapshot={m.snapshot} />
+                  <AccountRing snapshot={m.snapshot} error={errors[m.key]} />
                 ) : (
                   <span className="inline-flex size-[30px] shrink-0 items-center justify-center rounded-full font-mono text-[8px] text-fg-subtle shadow-sm">—</span>
                 )}
@@ -465,7 +516,9 @@ export function AccountBreakdown({ members, samples, provider, providerLabel, st
             </div>
             {m.snapshot?.windows.length ? (
               <div className="mt-1 space-y-1 pl-[38px]">
-                {m.snapshot.windows.map((w) => <AccountWindowRow key={w.kind} memberKey={m.key} window={w} samples={samples} />)}
+                {m.snapshot.windows.map((w) => (
+                  <AccountWindowRow key={w.kind} memberKey={m.key} window={w} samples={samples} stale={isSnapshotStale(m.snapshot!) || Boolean(errors[m.key])} />
+                ))}
               </div>
             ) : (
               <p className="mt-0.5 pl-[38px] text-[10px] text-fg-subtle">Refresh to check this account.</p>
@@ -507,6 +560,7 @@ export function UsageDetails({ className }: { className?: string }) {
 /** Title bar: one ring per agent with known limits; click for the details. */
 export function UsageMeter() {
   const providers = useWorkspaces((s) => s.providers);
+  const errors = useUsage((s) => s.errors);
   const { limited } = useLimited();
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -527,6 +581,9 @@ export function UsageMeter() {
 
   const summary = limited
     .map((s) => {
+      if (isSnapshotUnusable(s, errors[s.provider])) {
+        return `${providerName(providers, s.provider)}: ${errors[s.provider] ? "refresh failed" : "reading expired"}`;
+      }
       const w = tightest(s)!;
       return `${providerName(providers, s.provider)}: ${Math.round(leftNow(w))}% of ${w.label.toLowerCase()} left`;
     })
