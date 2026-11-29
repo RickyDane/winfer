@@ -511,7 +511,7 @@ Ursprüngliche Fragen:
 
 | Phase | Stand | Abweichungen |
 |---|---|---|
-| 1 – Blase | in Arbeit | |
+| 1 – Blase | **fertig** (gemergt; Code: `desktop/` Plattform-Schicht mit `companion.swift`, `ui/desktop/` Blase + Panel, `voice/mic.rs` Mikro-Sperre) | Einstellung unter Settings → Voice → Desktop companion (keine eigene Jarvis-Seite). Kürzel fest: ⌃⌥⌘J Modus, ⌃⌥⌘M stumm, ⌃⌥⌘K Texteingabe (nicht änderbar). Hauptfenster wird im Desktop-Modus versteckt, nicht geschlossen. Getippte Anfragen laufen über `orchestrate` (Präfix „via voice“), Antwort nur angezeigt, nicht gesprochen. Debug: `WINFER_NATIVE_DESKTOP=type,history,mute,mode,main`. |
 | 2 – Desktop-Karten | offen | |
 | 3 – Zuhören & Proaktiv | offen | |
 | 4 – Gedächtnis | Kern gemergt (`winfer-core/src/memory`: Dateien, index.jsonl, Vorschlagspuffer, Geheimnis-Filter, Löschmarken, Abgleich-Logik); App-Anbindung und Connect offen | |
@@ -523,3 +523,22 @@ Ursprüngliche Fragen:
 ## 10. Manuelle Tests (nur mit echtem Gerät/Nutzer)
 
 Wird je Phase ergänzt.
+
+### Phase 1 – Blase
+
+- [ ] Aussehen der Blase hell/dunkel in allen Zuständen (bereit, hört zu, denkt, spricht, braucht dich, stumm)
+- [ ] Klick startet Push-to-talk, zweiter Klick sendet; Antwort gesprochen und angezeigt
+- [ ] Ziehen löst keinen Klick aus; Position übersteht Neustart je Bildschirm und das Abziehen eines Bildschirms
+- [ ] Rechtsklick-Menü; die App vorne behält den Tastaturfokus
+- [ ] ⌃⌥⌘K: Tippen, Enter sendet, Esc/Klick daneben schließt, Fokus geht an die vorige App zurück
+- [ ] Blase auf allen Spaces, über Vollbild-Apps, in Mission Control; nicht in ⌘Tab; übersteht ⌘H
+- [ ] Menüleisten-Symbol: Hauptfenster, Modus, Stumm, Einstellungen, Beenden
+- [ ] Alle drei Kürzel aus einer anderen App
+- [ ] Hauptfenster schließen im Desktop-Modus: winfer läuft weiter; Moduswechsel aus Vollbild lässt keinen schwarzen Space
+- [ ] „Hey Jarvis, was machen meine Agents?“ bei verstecktem Hauptfenster
+- [ ] „Starte einen Task in api …“: Agent läuft bei verstecktem Fenster wirklich
+- [ ] Mikro-Ring passt zum orangen macOS-Punkt; Stumm (Blase, Kürzel, Tray) schaltet beides ab, auch bei Wake Word, Diktat, Mikro-Test
+- [ ] Wartender Agent zeigt „braucht dich“, Klick öffnet das Hauptfenster
+- [ ] Letzte Turns zeigen Homes Verlauf nach Neustart
+- [ ] Rechte-Dialoge (Mikrofon, Sprache) beim Start im Desktop-Modus bedienbar
+- [ ] Browser-Panel-Nutzung durch Agents bei verstecktem Hauptfenster
