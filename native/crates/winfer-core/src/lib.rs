@@ -13,6 +13,7 @@ pub mod folders;
 pub mod hooks;
 pub mod layout;
 pub mod machine;
+pub mod memory;
 pub mod model;
 pub mod question;
 pub mod reminders;
