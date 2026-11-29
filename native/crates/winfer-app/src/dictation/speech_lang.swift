@@ -19,7 +19,7 @@ private let sureWords = 5
 /// What hearing the wake phrase counts for when the two transcripts are compared.
 private let phraseBonus: Float = 0.15
 /// A single word below this confidence, where the other recognizer heard nothing, is noise.
-private let strayConfidence: Float = 0.4
+private let strayConfidence: Float = 0.5
 /// Auto keeps at most this much audio to hear again; anything longer stays with the live recognizer.
 private let maxHistory: Double = 300
 
@@ -66,51 +66,35 @@ func speechLanguageName() -> String {
     }
 }
 
-/// One recognizer's transcript of the audio.
-private struct Transcript {
-    /// A stretch of speech the recognizer has settled: after a pause it starts its text over.
-    private struct Part {
-        let start: TimeInterval
-        let text: String
-        let confidences: [Float]
-    }
-
+/// What one recognizer heard of the audio.
+private struct Hearing {
     let language: String
-    private var parts: [Part] = []
-    private var partial = ""
+    private(set) var text = ""
+    private var transcript = Transcript()
+    /// The confidences of the words it has settled, by when they start: a later result for the
+    /// same stretch (or an earlier start) replaces them.
+    private var settled: [(start: TimeInterval, confidences: [Float])] = []
 
     init(language: String) { self.language = language }
 
     mutating func add(_ result: SFSpeechRecognitionResult) {
-        let best = result.bestTranscription
-        let text = best.formattedString
-        guard !text.isEmpty else { return }
-        var settled = result.isFinal
-        if #available(macOS 11.3, *), result.speechRecognitionMetadata != nil { settled = true }
-        guard settled else {
-            partial = text
-            return
-        }
-        // A transcript that starts where an earlier one did replaces it.
-        let start = best.segments.first?.timestamp ?? 0
-        parts.removeAll { $0.start >= start - 0.01 }
-        parts.append(Part(start: start, text: text, confidences: best.segments.map { $0.confidence }))
-        partial = ""
-    }
-
-    var text: String {
-        let settled = parts.map { $0.text }.joined(separator: " ")
-        if settled.isEmpty || partial.hasPrefix(settled) { return partial.isEmpty ? settled : partial }
-        return partial.isEmpty ? settled : "\(settled) \(partial)"
+        let all = transcript.take(result)
+        if !all.isEmpty { text = all }
+        let segments = result.bestTranscription.segments
+        var done = result.isFinal
+        if #available(macOS 11.3, *), result.speechRecognitionMetadata != nil { done = true }
+        guard done, let start = segments.first?.timestamp else { return }
+        settled.removeAll { $0.start >= start - 0.01 }
+        settled.append((start, segments.map { $0.confidence }))
     }
 
     /// The mean over the settled words (the recognizer gives none before).
     var confidence: Float {
-        let all = parts.flatMap { $0.confidences }
+        let all = settled.flatMap { $0.confidences }
         return all.isEmpty ? 0 : all.reduce(0, +) / Float(all.count)
     }
 
-    private var words: Int { parts.reduce(0) { $0 + $1.confidences.count } }
+    private var words: Int { settled.reduce(0) { $0 + $1.confidences.count } }
 
     var sure: Bool { confidence >= sureConfidence && words >= sureWords }
 
@@ -136,8 +120,8 @@ final class SpeechStream {
     private var phrase = ""
     /// The recognizer at work, and what the ones before it heard.
     private var index = 0
-    private var current = Transcript(language: "")
-    private var heard: [Transcript] = []
+    private var current = Hearing(language: "")
+    private var heard: [Hearing] = []
     private var errors: [Error] = []
     /// The recognizer at work hears the audio as it comes: its text so far counts.
     private var live = true
@@ -153,6 +137,9 @@ final class SpeechStream {
     private var seconds: Double = 0
     private var keeping = false
     private var ended = false
+    /// The recognizer ended the audio itself, and what came after: for the stream that carries on.
+    private var endedItself = false
+    private var late: [AVAudioPCMBuffer] = []
 
     private var dual: Bool { recognizers.count > 1 }
 
@@ -169,7 +156,7 @@ final class SpeechStream {
         self.recognizers = recognizers
         self.phrase = phrase
         makeRequest = make
-        current = Transcript(language: first.locale.identifier)
+        current = Hearing(language: first.locale.identifier)
         lock.lock()
         defer { lock.unlock() }
         request = make(first)
@@ -187,7 +174,10 @@ final class SpeechStream {
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         defer { lock.unlock() }
-        guard !ended else { return }
+        guard !ended else {
+            if endedItself, let kept = copy(buffer) { late.append(kept) }
+            return
+        }
         request?.append(buffer)
         guard keeping else { return }
         seconds += Double(buffer.frameLength) / buffer.format.sampleRate
@@ -199,10 +189,25 @@ final class SpeechStream {
         }
     }
 
+    /// Hears what arrived at `old` too late for it to recognize.
+    func takeOver(from old: SpeechStream) {
+        old.lock.lock()
+        let missed = old.late
+        old.late = []
+        old.endedItself = false
+        old.lock.unlock()
+        for buffer in missed { append(buffer) }
+    }
+
     /// No more audio: the final text follows.
-    func endAudio() {
+    func endAudio() { close(itself: false) }
+
+    private func close(itself: Bool) {
         lock.lock()
         let live = ended ? nil : request
+        if !ended { endedItself = itself }
+        // The caller's end: nothing after it counts.
+        if !itself { endedItself = false }
         ended = true
         lock.unlock()
         guard let live else { return }
@@ -260,7 +265,7 @@ final class SpeechStream {
         if let error { errors.append(error) }
         // The live recognizer gave up while the audio goes on: the other takes over.
         let failedLive = error != nil && !over
-        if !failedLive { endAudio() }
+        if !failedLive { close(itself: true) }
         let enough = heard.isEmpty && error == nil && current.sure
         if enough || index + 1 >= recognizers.count { return decide() }
         next(live: failedLive)
@@ -281,7 +286,7 @@ final class SpeechStream {
         lock.unlock()
         heard.append(current)
         self.live = live
-        current = Transcript(language: recognizer.locale.identifier)
+        current = Hearing(language: recognizer.locale.identifier)
         if !live { again.endAudio() }
         recognize(again)
     }

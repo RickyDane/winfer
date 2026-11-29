@@ -1,7 +1,7 @@
 //! Hands-free voice: an always-on listener for the wake phrase ("Hey Jarvis") that hands the
 //! request after it to the app, and stops winfer's voice when the user talks over it (see
-//! `playback`). macOS only (`listener.swift`: AVAudioEngine with echo cancellation into
-//! SFSpeechRecognizer, on the device only, so no audio leaves the machine before the wake);
+//! `playback`). macOS only (`listener.swift`: the microphone, with echo cancellation where
+//! that's safe, into SFSpeechRecognizer, on the device only, so no audio leaves the machine before the wake);
 //! elsewhere `supported()` is false. The decisions are in `detect`.
 //!
 //! One listener at a time; every one ends with exactly one `Event::Ended`. While anything holds a
@@ -37,13 +37,14 @@ pub fn supported() -> bool {
 }
 
 /// Starts listening for `phrase` in `language` (see `dictation::language`), ending a listener
-/// that is still running.
-pub fn start(phrase: &str, language: &str, tx: async_channel::Sender<Event>) {
+/// that is still running. `input_device` is the microphone's name (`None`, or one that isn't
+/// connected: the system's default). `pause`: the quiet that ends a request.
+pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, tx: async_channel::Sender<Event>) {
     #[cfg(target_os = "macos")]
-    macos::start(phrase, language, tx);
+    macos::start(phrase, language, input_device, pause, tx);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (phrase, language);
+        let _ = (phrase, language, input_device, pause);
         let _ = tx.try_send(Event::Error("Listening for a wake phrase isn't available on this system.".into()));
         let _ = tx.try_send(Event::Ended);
     }

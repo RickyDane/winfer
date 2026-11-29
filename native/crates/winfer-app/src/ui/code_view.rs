@@ -1106,8 +1106,9 @@ impl CodeView {
         let at = base.chars().count();
         self.dictation = Some(Dictating { base, at, started: now_ms(), stopping: false, heard: false, _wake: crate::wake::pause() });
         let (tx, rx) = async_channel::unbounded();
-        let setting = self.app.read(cx).rest.get("voice").and_then(|v| v["language"].as_str()).unwrap_or_default();
-        crate::dictation::start(crate::dictation::language(setting), tx);
+        let setting = |key: &str| self.app.read(cx).rest.get("voice").and_then(|v| v[key].as_str()).map(str::trim).unwrap_or_default();
+        let device = Some(setting("inputDevice")).filter(|d| !d.is_empty());
+        crate::dictation::start(crate::dictation::language(setting("language")), device, tx);
         self.tick(cx);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {

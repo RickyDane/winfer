@@ -1063,8 +1063,8 @@ pub fn live_cut() {
 
 /// What Jarvis says the moment it has a request, before Home answers (rendered once in the Fish
 /// voice and kept on disk).
-const ACKS_EN: &[&str] = &["On it, sir.", "One moment.", "Right away, sir."];
-const ACKS_DE: &[&str] = &["Einen Moment, Sir.", "Bin dran, Sir.", "Sofort, Sir."];
+const ACKS_EN: &[&str] = &["On it.", "One moment.", "Right away."];
+const ACKS_DE: &[&str] = &["Einen Moment.", "Bin dran.", "Sofort."];
 
 fn acks(lang: &str) -> &'static [&'static str] {
     if lang == "de" { ACKS_DE } else { ACKS_EN }
@@ -1505,7 +1505,7 @@ mod tests {
     fn acknowledgements_are_written_whole_and_played_from_memory() {
         let dir = std::env::temp_dir().join(format!("winfer-acks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = ack_file(&dir, "voice", "s1", "en", "On it, sir.");
+        let path = ack_file(&dir, "voice", "s1", "en", "On it.");
         write_atomic(&path, b"mp3 bytes").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"mp3 bytes");
         write_atomic(&path, b"newer").unwrap();
@@ -1875,12 +1875,12 @@ mod tests {
     #[test]
     fn acknowledgements_are_kept_per_voice_model_and_language() {
         let dir = std::path::Path::new("/tmp/acks");
-        let a = ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it, sir.");
-        assert_eq!(a, ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it, sir."));
-        assert_ne!(a, ack_file(dir, "other", FISH_MODEL, "en", "On it, sir."));
-        assert_ne!(a, ack_file(dir, DEFAULT_VOICE, "s1", "en", "On it, sir."));
-        assert!(ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "de", "Bin dran, Sir.").to_string_lossy().contains("/de-"));
-        assert!(acks("de").iter().all(|a| a.contains("Sir") || a.contains("Moment")));
+        let a = ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it.");
+        assert_eq!(a, ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it."));
+        assert_ne!(a, ack_file(dir, "other", FISH_MODEL, "en", "On it."));
+        assert_ne!(a, ack_file(dir, DEFAULT_VOICE, "s1", "en", "On it."));
+        assert!(ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "de", "Bin dran.").to_string_lossy().contains("/de-"));
+        assert!(acks("de").iter().chain(acks("en")).all(|a| !a.to_lowercase().contains("sir")));
         assert!(acks("en").iter().all(|a| speakable(a) == *a));
     }
 

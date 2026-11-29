@@ -5,7 +5,7 @@ use super::Event;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::mpsc;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::SpeechRecognition::{
     SpeechContinuousRecognitionCompletedEventArgs, SpeechContinuousRecognitionResultGeneratedEventArgs, SpeechContinuousRecognitionSession,
     SpeechRecognitionHypothesisGeneratedEventArgs, SpeechRecognitionResultStatus, SpeechRecognizer,
@@ -22,7 +22,7 @@ static CURRENT: Mutex<Option<mpsc::Sender<Ctl>>> = Mutex::new(None);
 /// HRESULT when "Online speech recognition" is off in Settings → Privacy → Speech.
 const PRIVACY_DECLINED: i32 = 0x80045509_u32 as i32;
 
-pub fn start(tx: async_channel::Sender<Event>) {
+pub fn start(_input_device: Option<&str>, tx: async_channel::Sender<Event>) {
     let (ctl_tx, ctl_rx) = mpsc::channel();
     if let Some(prev) = CURRENT.lock().replace(ctl_tx) {
         let _ = prev.send(Ctl::Cancel);
@@ -90,6 +90,8 @@ fn run(tx: &async_channel::Sender<Event>, ctl: mpsc::Receiver<Ctl>) -> windows::
         }))?;
     }
     let session: SpeechContinuousRecognitionSession = recognizer.ContinuousRecognitionSession()?;
+    // By itself the session gives up after 20 s of quiet; the follow-up window waits longer.
+    session.SetAutoStopSilenceTimeout(TimeSpan { Duration: 90 * 10_000_000 })?;
     {
         let (heard, tx) = (heard.clone(), tx.clone());
         session.ResultGenerated(&TypedEventHandler::<SpeechContinuousRecognitionSession, SpeechContinuousRecognitionResultGeneratedEventArgs>::new(move |_, args| {

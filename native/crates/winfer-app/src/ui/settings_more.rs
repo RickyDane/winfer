@@ -458,10 +458,16 @@ impl Root {
             "Only on macOS for now."
         };
         let keys = commands::keys_for(&Command::LiveVoice, self.state.read(cx));
+        let pauses = crate::voice::ears::PAUSE_CHOICES.map(|s| (s.to_string(), format!("{s} s")));
+        let pause = format!("{} s", self.end_pause(cx).as_secs_f64());
+        let pause_select = self.select_button_flex("end-pause", pause, pauses.to_vec(), 110.0, false, c, cx, |this, v, cx| {
+            this.set_rest("voice", "endPause", v.parse::<f64>().map_or(Value::Null, |s| json!(s)), cx);
+        });
         panel(c).overflow_hidden()
             .child(mic)
             .child(card_row_marked(c, "Listen for the wake phrase", self.reset_mark("voice.wakeWord", c, cx), Some(wake_hint.into()), toggle).border_t_1().border_color(c.border))
             .when(on, |d| d.child(card_row(c, "Wake phrase", Some("Two words or more work best: a bare “Jarvis” doesn't count.".into()), div().w(px(190.0)).child(Input::new(&phrase))).border_t_1().border_color(c.border)))
+            .child(card_row_marked(c, "Pause before sending", self.reset_mark("voice.endPause", c, cx), Some("How long you can stop to think before a spoken request is sent.".into()), div().w(px(110.0)).child(pause_select)).border_t_1().border_color(c.border))
             .child(card_row(c, "Shortcut", Some("Starts or stops a conversation from anywhere in winfer.".into()), match keys {
                 Some(k) => super::settings_kit::kbd(c, &mono, &k).into_any_element(),
                 None => div().text_size(px(12.0)).text_color(c.subtle).child("none").into_any_element(),

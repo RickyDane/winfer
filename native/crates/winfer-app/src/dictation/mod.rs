@@ -49,13 +49,16 @@ pub fn set_language(language: &str) {
     let _ = language;
 }
 
-/// Starts listening in `language`, ending any session that is still running.
-pub fn start(language: &str, tx: async_channel::Sender<Event>) {
+/// Starts listening in `language`, ending any session that is still running. `input_device` is the
+/// microphone's name (`None`, or one that isn't connected: the system's default); Windows'
+/// recognizer always uses the default.
+pub fn start(language: &str, input_device: Option<&str>, tx: async_channel::Sender<Event>) {
     set_language(language);
     #[cfg(any(target_os = "macos", windows))]
-    platform::start(tx);
+    platform::start(input_device, tx);
     #[cfg(not(any(target_os = "macos", windows)))]
     {
+        let _ = input_device;
         let _ = tx.try_send(Event::Error("Dictation isn't available on this system.".into()));
         let _ = tx.try_send(Event::Ended);
     }

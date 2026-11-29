@@ -59,6 +59,7 @@ pub const RESETS: &[Reset] = &[
         changed: |s| rest_get(s, "progress", "intervalSec").and_then(Value::as_u64).is_some_and(|n| n != DEFAULT_PROGRESS_INTERVAL),
         reset: |s| rest_set(s, "progress", "intervalSec", json!(DEFAULT_PROGRESS_INTERVAL)),
     },
+    Reset { id: "voice.endPause", page: "voice", label: "Pause before sending", changed: |s| rest_get(s, "voice", "endPause").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "endPause", Value::Null) },
     Reset { id: "voice.spokenUpdates", page: "voice", label: "Spoken updates", changed: |s| rest_get(s, "voice", "spokenUpdates") == Some(&Value::Bool(true)), reset: |s| rest_set(s, "voice", "spokenUpdates", Value::Bool(false)) },
     Reset { id: "voice.fishVoice", page: "voice", label: "Fish Audio voice", changed: |s| rest_get(s, "voice", "fishVoice").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "fishVoice", Value::Null) },
     Reset { id: "voice.fishVoiceEn", page: "voice", label: "English voice", changed: |s| rest_get(s, "voice", "fishVoiceEn").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "fishVoiceEn", Value::Null) },

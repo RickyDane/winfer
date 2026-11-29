@@ -7,7 +7,7 @@ use std::ffi::{CStr, c_char, c_void};
 type Callback = extern "C" fn(*mut c_void, i32, *const c_char);
 
 unsafe extern "C" {
-    fn wf_dictation_start(ctx: *mut c_void, cb: Callback);
+    fn wf_dictation_start(ctx: *mut c_void, cb: Callback, device: *const c_char);
     fn wf_dictation_stop();
     fn wf_dictation_cancel();
     fn wf_speech_context(terms: *const c_char);
@@ -34,9 +34,11 @@ extern "C" fn on_event(ctx: *mut c_void, kind: i32, text: *const c_char) {
     }
 }
 
-pub fn start(tx: async_channel::Sender<Event>) {
+pub fn start(input_device: Option<&str>, tx: async_channel::Sender<Event>) {
+    let device = input_device.and_then(|d| std::ffi::CString::new(d).ok());
     let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
-    unsafe { wf_dictation_start(ctx, on_event) };
+    // Swift copies the name before returning.
+    unsafe { wf_dictation_start(ctx, on_event, device.as_ref().map_or(std::ptr::null(), |d| d.as_ptr())) };
 }
 
 pub fn set_context(terms: &[String]) {

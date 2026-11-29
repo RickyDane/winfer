@@ -1,8 +1,10 @@
-// The wake listener on macOS: the microphone through AVAudioEngine (with voice processing, for
-// echo cancellation against winfer's own voice) into SFSpeechRecognizer on the device only (the
-// speech language's, see `dictation/speech_lang.swift`). Rust
-// (`wake/macos.rs`) decides per buffer whether the recognizer hears it, so it only runs around
-// speech. Built with `dictation/macos.swift` (whose `authorize` it shares) by build.rs.
+// The wake listener on macOS: the microphone into SFSpeechRecognizer on the device only (the
+// speech language's, see `dictation/speech_lang.swift`). Where it's
+// safe, through AVAudioEngine with voice processing (echo cancellation against winfer's own voice);
+// otherwise (Bluetooth output, a chosen microphone, mismatched devices) through the input-only
+// capture (`dictation/audio_input.swift`). Rust (`wake/macos.rs`) decides per buffer whether the
+// recognizer hears it, so it only runs around speech. Built with `dictation/macos.swift` (whose
+// `authorize` it shares) by build.rs.
 // One listener at a time; every listener ends with exactly one `ended` event.
 
 import AppKit
@@ -34,18 +36,25 @@ private final class Listener {
     let onEvent: WfWakeEvent
     let onLevel: WfWakeLevel
     let phrase: String
+    /// The microphone asked for in the settings; nil: the system's default.
+    let device: String?
     var recognizers: [SFSpeechRecognizer] = []
+    /// The microphone is on through one of these: the engine (voice processing) or the capture.
     var engine: AVAudioEngine?
+    var capture: InputCapture?
+    var route: RouteWatcher<Route>?
     /// The recognition being fed.
     var request: SpeechStream?
     /// The current one, until its final text.
     var task: SpeechStream?
+    /// One that finalized on its own: what came while it did goes to the next.
+    var finished: SpeechStream?
     var taskId: UInt64 = 0
     var taskStarted = Date()
     /// The last few skipped buffers, so a recognition starts with the onset of the speech.
     var preroll: [AVAudioPCMBuffer] = []
     var failures = 0
-    /// Voice processing, until it proves unstable here (some devices, e.g. Bluetooth headsets,
+    /// Voice processing (where `processingSafe`), until it proves unstable here (some devices
     /// reconfigure over and over with it).
     var useProcessing = true
     var started = Date()
@@ -61,11 +70,12 @@ private final class Listener {
     var observer: NSObjectProtocol?
     var ended = false
 
-    init(ctx: UnsafeMutableRawPointer?, onEvent: @escaping WfWakeEvent, onLevel: @escaping WfWakeLevel, phrase: String) {
+    init(ctx: UnsafeMutableRawPointer?, onEvent: @escaping WfWakeEvent, onLevel: @escaping WfWakeLevel, phrase: String, device: String?) {
         self.ctx = ctx
         self.onEvent = onEvent
         self.onLevel = onLevel
         self.phrase = phrase
+        self.device = device
     }
 
     func emit(_ kind: Int32, _ task: UInt64 = 0, _ s: String = "") {
@@ -90,12 +100,13 @@ private final class Listener {
     }
 
     var shouldRun: Bool { !ended && !appPaused && otherApp == nil }
+    var running: Bool { engine != nil || capture != nil }
 
     /// Starts or stops the microphone to match `shouldRun`.
     func update() {
         guard !recognizers.isEmpty, !ended else { return }
-        if shouldRun && engine == nil && !retrying {
-            if let problem = startEngine() {
+        if shouldRun && !running && !retrying {
+            if let problem = startAudio() {
                 // Often brief (a device switching, a format of 0 Hz mid-change): try again a few
                 // times, waiting longer each time, before giving up.
                 startFailures += 1
@@ -115,79 +126,149 @@ private final class Listener {
             }
             startFailures = 0
             emit(1)
-        } else if !shouldRun && engine != nil {
-            stopEngine()
+        } else if !shouldRun && running {
+            stopAudio()
             emit(2, 0, otherApp.map { "\($0) is using the microphone" } ?? "")
         }
     }
 
-    func startEngine() -> String? {
-        let problem = startEngine(processing: useProcessing)
-        guard problem != nil, useProcessing else { return problem }
-        // Some devices can't do voice processing: listen without it (from now on).
-        useProcessing = false
-        return startEngine(processing: false)
+    /// What the microphone's setup depends on.
+    struct Route: Equatable {
+        let input: AudioDeviceID?
+        let outputBluetooth: Bool
+        let processingSafe: Bool
+        /// The capture's device: nil and 0 with voice processing, which reports its own changes.
+        let alive: Bool?
+        let rate: Double
     }
 
-    private func startEngine(processing: Bool) -> String? {
+    private func currentRoute(capturing: AudioDeviceID?) -> Route {
+        let input = AudioDevices.resolveInput(device)
+        return Route(
+            input: input,
+            outputBluetooth: AudioDevices.defaultOutput().map(AudioDevices.isBluetooth) ?? false,
+            processingSafe: useProcessing && input.map(processingSafe) == true,
+            alive: capturing.map(AudioDevices.isAlive),
+            rate: capturing.map(AudioDevices.sampleRate) ?? 0)
+    }
+
+    /// Starts the microphone; why not, when it can't.
+    func startAudio() -> String? {
+        guard let input = AudioDevices.resolveInput(device) else { return "No microphone found." }
+        // AVAudioEngine is not even touched unless it's safe: its input node alone pairs the
+        // default devices into an aggregate, which disturbs a Bluetooth output.
+        if useProcessing && processingSafe(input) {
+            if let problem = startEngine() {
+                // Some devices can't do voice processing: listen without it (from now on).
+                trace("voice processing failed: \(problem)")
+                useProcessing = false
+            } else {
+                watchRoute(input, rate: nil)
+                return nil
+            }
+        }
+        do {
+            let capture = try InputCapture(device: input, chunk: 0.15) { [weak self] in self?.heard($0) }
+            self.capture = capture
+            started = Date()
+            trace("capture started: device \(input) (\(AudioDevices.name(input) ?? "?")), \(capture.sampleRate) Hz × \(capture.channels)")
+            watchRoute(input, rate: capture.nominalRate)
+            return nil
+        } catch {
+            return (error as? CaptureError)?.message ?? error.localizedDescription
+        }
+    }
+
+    /// Restarts when the devices change in a way that matters; `rate`: the capture's.
+    private func watchRoute(_ input: AudioDeviceID, rate: Double?) {
+        let capturing = rate == nil ? nil : input
+        let output = AudioDevices.defaultOutput()
+        let defaults = [AudioDevices.defaultInput(), output]
+        let initial = Route(
+            input: input,
+            outputBluetooth: output.map(AudioDevices.isBluetooth) ?? false,
+            processingSafe: rate == nil,
+            alive: capturing.map { _ in true },
+            rate: rate ?? 0)
+        route = RouteWatcher(
+            initial: initial,
+            listen: [
+                (systemAudioObject, kAudioHardwarePropertyDevices), (systemAudioObject, kAudioHardwarePropertyDefaultInputDevice), (systemAudioObject, kAudioHardwarePropertyDefaultOutputDevice),
+                (input, kAudioDevicePropertyDeviceIsAlive), (input, kAudioDevicePropertyNominalSampleRate), (output, kAudioDevicePropertyNominalSampleRate),
+            ],
+            current: { [weak self] in self?.currentRoute(capturing: capturing) ?? initial },
+            changed: { [weak self] now in
+                guard let self, !self.ended else { return }
+                trace("route changed: \(now)")
+                // Voice processing itself made the same devices unsafe right after starting.
+                if rate == nil && !now.processingSafe && Date().timeIntervalSince(self.started) < 5 && defaults == [AudioDevices.defaultInput(), AudioDevices.defaultOutput()] {
+                    self.useProcessing = false
+                }
+                self.stopAudio()
+                self.update()
+            })
+    }
+
+    /// AVAudioEngine with voice processing; only when `processingSafe`.
+    private func startEngine() -> String? {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         // Voice processing cancels what the Mac plays from the microphone's signal; it also ducks
         // other apps' audio unless told not to. Without it, Rust's barge-in gate does the work.
-        // The output joins the engine only for voice processing, which needs it.
-        if processing { _ = engine.outputNode }
-        var processed = processing && (try? input.setVoiceProcessingEnabled(true)) != nil
-        if processed, #available(macOS 14, *) {
+        // The output joins the engine for it, which needs it.
+        _ = engine.outputNode
+        do { try input.setVoiceProcessingEnabled(true) } catch {
+            return "Couldn't start voice processing: \(error.localizedDescription)"
+        }
+        if #available(macOS 14, *) {
             input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
         }
-        var format = input.outputFormat(forBus: 0)
-        if processed && (format.sampleRate <= 0 || format.channelCount == 0) {
-            try? input.setVoiceProcessingEnabled(false)
-            processed = false
-            format = input.outputFormat(forBus: 0)
-        }
+        let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0, let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, channels: 1, interleaved: false) else {
-            if processed { try? input.setVoiceProcessingEnabled(false) }
+            try? input.setVoiceProcessingEnabled(false)
             return "No microphone found."
         }
         // macOS 27 raises (an Objective-C exception, which ends the process) for buffers outside
         // 100–400 ms: ask for 150 ms, clear of the edge. A nil format taps the bus as it is.
         let frames = AVAudioFrameCount((format.sampleRate * 0.15).rounded(.up))
-        let firstOnly = processed
         input.installTap(onBus: 0, bufferSize: frames, format: nil) { [weak self] buffer, _ in
-            guard let m = monoCopy(buffer, mono, firstOnly) else { return }
+            guard let m = firstChannel(buffer, mono) else { return }
             wakeQueue.async { self?.heard(m) }
         }
         engine.prepare()
         do { try engine.start() } catch {
             input.removeTap(onBus: 0)
-            if processed { try? input.setVoiceProcessingEnabled(false) }
+            try? input.setVoiceProcessingEnabled(false)
             return "Couldn't start the microphone: \(error.localizedDescription)"
         }
         self.engine = engine
         started = Date()
-        trace("engine started: \(format.sampleRate) Hz × \(format.channelCount), voice processing \(processed)")
+        trace("engine started: \(format.sampleRate) Hz × \(format.channelCount), voice processing")
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-            // A different input device or format: start over on the new one.
+            // A different device or format: start over on the new one.
             wakeQueue.async {
                 guard let self, self.engine === engine else { return }
                 trace("configuration change; running \(engine.isRunning)")
-                // Right after starting with voice processing: it's what keeps changing it.
-                if processed && Date().timeIntervalSince(self.started) < 5 {
+                // Right after starting: voice processing is what keeps changing it.
+                if Date().timeIntervalSince(self.started) < 5 {
                     self.useProcessing = false
                 }
-                self.stopEngine()
+                self.stopAudio()
                 self.update()
             }
         }
         return nil
     }
 
-    func stopEngine() {
+    func stopAudio() {
+        route?.stop()
+        route = nil
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         cancelTask()
         preroll.removeAll()
+        capture?.stop()
+        capture = nil
         guard let engine else { return }
         self.engine = nil
         engine.inputNode.removeTap(onBus: 0)
@@ -213,8 +294,8 @@ private final class Listener {
             return all
         }
         let step = Int(mono.sampleRate * 0.1)
-        // A second of quiet after it, so the request can end.
-        let total = Int(out.frameLength) + Int(mono.sampleRate * 2)
+        // Quiet after it, longer than any pause setting, so the request can end.
+        let total = Int(out.frameLength) + Int(mono.sampleRate * 5)
         trace("injecting \(path): \(out.frameLength) frames")
         injecting = true
         for (i, start) in stride(from: 0, to: total, by: step).enumerated() {
@@ -239,7 +320,7 @@ private final class Listener {
     }
 
     func feed(_ buffer: AVAudioPCMBuffer) {
-        guard engine != nil, !ended, let data = buffer.floatChannelData?[0] else { return }
+        guard running, !ended, let data = buffer.floatChannelData?[0] else { return }
         let n = Int(buffer.frameLength)
         var sum: Float = 0
         for i in 0..<n { sum += data[i] * data[i] }
@@ -285,6 +366,8 @@ private final class Listener {
         taskStarted = Date()
         for b in preroll { stream.append(b) }
         preroll.removeAll()
+        if let finished { stream.takeOver(from: finished) }
+        finished = nil
         stream.start { [weak self] text, final, error in
             // Only the current recognition counts: a dropped one's late results would wake again.
             guard let self, !self.ended, id == self.taskId else { return }
@@ -295,6 +378,7 @@ private final class Listener {
                 self.emit(final ? 5 : 0, id, text)
             }
             if final, error == nil {
+                self.finished = self.task
                 self.task = nil
                 self.request = nil
             }
@@ -321,6 +405,7 @@ private final class Listener {
     }
 
     func cancelTask() {
+        finished = nil
         task?.cancel()
         task = nil
         request = nil
@@ -341,32 +426,27 @@ private final class Listener {
         ended = true
         poll?.cancel()
         poll = nil
-        stopEngine()
+        stopAudio()
         if listener === self { listener = nil }
         emit(4)
     }
 }
 
-/// Channel 0 (voice processing puts the processed voice there) or the channels' mean, as mono.
-/// Nil for a buffer that doesn't fit `mono` (the format changed: a restart is on its way).
-private func monoCopy(_ buffer: AVAudioPCMBuffer, _ mono: AVAudioFormat, _ firstOnly: Bool) -> AVAudioPCMBuffer? {
-    let all = Int(buffer.format.channelCount)
-    guard all > 0, buffer.format.sampleRate == mono.sampleRate, let src = buffer.floatChannelData, buffer.frameLength > 0, let out = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength), let dst = out.floatChannelData?[0] else { return nil }
-    let n = Int(buffer.frameLength)
-    let channels = firstOnly ? 1 : all
-    if buffer.format.isInterleaved {
-        for i in 0..<n {
-            var s: Float = 0
-            for c in 0..<channels { s += src[0][i * all + c] }
-            dst[i] = s / Float(channels)
-        }
-    } else {
-        for i in 0..<n {
-            var s: Float = 0
-            for c in 0..<channels { s += src[c][i] }
-            dst[i] = s / Float(channels)
-        }
-    }
+/// Whether voice processing can run on `input` without disturbing anything: the system's default
+/// microphone, an output that isn't Bluetooth, and both one device or the Mac's own at one rate
+/// (else CoreAudio makes a resampling aggregate of them).
+private func processingSafe(_ input: AudioDeviceID) -> Bool {
+    guard input == AudioDevices.defaultInput(), let output = AudioDevices.defaultOutput(), !AudioDevices.isBluetooth(output) else { return false }
+    if input == output { return true }
+    return AudioDevices.isBuiltIn(input) && AudioDevices.isBuiltIn(output) && AudioDevices.sampleRate(input) == AudioDevices.sampleRate(output)
+}
+
+/// Channel 0, where voice processing puts the processed voice, as mono. Nil for a buffer that
+/// doesn't fit `mono` (the format changed: a restart is on its way).
+private func firstChannel(_ buffer: AVAudioPCMBuffer, _ mono: AVAudioFormat) -> AVAudioPCMBuffer? {
+    let stride = buffer.stride
+    guard buffer.format.sampleRate == mono.sampleRate, let src = buffer.floatChannelData, buffer.frameLength > 0, let out = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength), let dst = out.floatChannelData?[0] else { return nil }
+    for i in 0..<Int(buffer.frameLength) { dst[i] = src[0][i * stride] }
     out.frameLength = buffer.frameLength
     return out
 }
@@ -404,13 +484,14 @@ private func otherAppRecording() -> String? {
 }
 
 @_cdecl("wf_wake_start")
-public func wfWakeStart(_ ctx: UnsafeMutableRawPointer?, _ onEvent: WfWakeEvent, _ onLevel: WfWakeLevel, _ phrase: UnsafePointer<CChar>?) {
+public func wfWakeStart(_ ctx: UnsafeMutableRawPointer?, _ onEvent: WfWakeEvent, _ onLevel: WfWakeLevel, _ phrase: UnsafePointer<CChar>?, _ device: UnsafePointer<CChar>?) {
     let phrase = phrase.map { String(cString: $0) } ?? ""
+    let device = device.map { String(cString: $0) }
     trace("start asked")
     wakeQueue.async {
         trace("start on the queue")
         listener?.finish()
-        let l = Listener(ctx: ctx, onEvent: onEvent, onLevel: onLevel, phrase: phrase)
+        let l = Listener(ctx: ctx, onEvent: onEvent, onLevel: onLevel, phrase: phrase, device: device)
         listener = l
         authorize { problem in
             trace("authorized: \(problem ?? "ok")")

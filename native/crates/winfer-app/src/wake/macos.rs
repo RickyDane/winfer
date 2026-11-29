@@ -9,7 +9,7 @@ type EventCallback = extern "C" fn(*mut c_void, i32, u64, *const c_char);
 type LevelCallback = extern "C" fn(*mut c_void, f32, f32) -> i32;
 
 unsafe extern "C" {
-    fn wf_wake_start(ctx: *mut c_void, on_event: EventCallback, on_level: LevelCallback, phrase: *const c_char);
+    fn wf_wake_start(ctx: *mut c_void, on_event: EventCallback, on_level: LevelCallback, phrase: *const c_char, device: *const c_char);
     fn wf_wake_stop();
     fn wf_wake_pause(paused: bool);
     fn wf_wake_cue();
@@ -21,6 +21,7 @@ struct Listener {
     phrase: String,
     /// In auto: the final transcript can come from a second hearing.
     twice: bool,
+    pause: std::time::Duration,
     detector: parking_lot::Mutex<Detector>,
 }
 
@@ -60,7 +61,7 @@ extern "C" fn on_event(ctx: *mut c_void, kind: i32, task: u64, text: *const c_ch
             }
         }
         1 => {
-            *l.detector.lock() = Detector::new(&l.phrase).hearing_twice(l.twice);
+            *l.detector.lock() = Detector::new(&l.phrase).with_pause(l.pause).hearing_twice(l.twice);
             let _ = l.tx.try_send(Event::Waiting);
         }
         2 => {
@@ -101,13 +102,15 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
     }
 }
 
-pub fn start(phrase: &str, language: &str, tx: async_channel::Sender<Event>) {
+pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, tx: async_channel::Sender<Event>) {
     crate::dictation::set_language(language);
     let c_phrase = CString::new(phrase.replace('\0', "")).unwrap_or_default();
+    let device = input_device.and_then(|d| CString::new(d).ok());
     let twice = language == crate::dictation::AUTO;
-    let detector = parking_lot::Mutex::new(Detector::new(phrase).hearing_twice(twice));
-    let ctx = Box::into_raw(Box::new(Listener { tx, phrase: phrase.to_string(), twice, detector })) as *mut c_void;
-    unsafe { wf_wake_start(ctx, on_event, on_level, c_phrase.as_ptr()) };
+    let detector = parking_lot::Mutex::new(Detector::new(phrase).with_pause(pause).hearing_twice(twice));
+    let ctx = Box::into_raw(Box::new(Listener { tx, phrase: phrase.to_string(), twice, pause, detector })) as *mut c_void;
+    // Swift copies the strings before returning.
+    unsafe { wf_wake_start(ctx, on_event, on_level, c_phrase.as_ptr(), device.as_ref().map_or(std::ptr::null(), |d| d.as_ptr())) };
 }
 
 pub fn stop() {
