@@ -7,18 +7,18 @@
 //! Talking over winfer without it ([`Action::BargeIn`]) stops the playback and listens locally for
 //! the phrase; if it doesn't come, that ends in [`Action::Released`] and nothing goes anywhere.
 
-
+use crate::voice::ears;
+use std::time::Duration;
 
 pub const DEFAULT_PHRASE: &str = "Hey Jarvis";
 /// Below this RMS nothing counts as speech, however quiet the room.
 const MIN_SPEECH: f32 = 0.006;
 /// The gate stays open this long after the last loud buffer.
 const HANGOVER: f32 = 1.5;
-/// A request ends after this much quiet once something was said, or at the latest after `MAX_REQUEST`.
-const END_QUIET: f32 = 1.2;
-const MAX_REQUEST: f32 = 30.0;
+/// A request ends after a pause (`ears::END_PAUSE` or the setting) once something was said, or at
+/// the latest after `MAX_REQUEST`.
 /// How long to wait for a request after a bare wake phrase.
-const WAIT_REQUEST: f32 = 6.0;
+const WAIT_REQUEST: f32 = 15.0;
 /// Once it's over, how long the recognizer gets to catch up with its final transcript.
 const FINISH_WAIT: f32 = 2.0;
 /// Talking over winfer: louder than twice the speakers' recent peak in the mic (and at least
@@ -233,11 +233,17 @@ pub struct Detector {
     /// The recognition task the last transcript came from, and whether it woke us already.
     task: u64,
     fired: bool,
+    /// The quiet that ends a request.
+    pause: Duration,
 }
 
 impl Detector {
     pub fn new(phrase: &str) -> Self {
-        Self { phrase: Phrase::new(phrase), gate: Gate::default(), barge: Barge::default(), capture: None, task: 0, fired: false }
+        Self { phrase: Phrase::new(phrase), gate: Gate::default(), barge: Barge::default(), capture: None, task: 0, fired: false, pause: ears::END_PAUSE }
+    }
+
+    pub fn with_pause(self, pause: Duration) -> Self {
+        Self { pause, ..self }
     }
 
     /// Hearing a request after a wake.
@@ -269,7 +275,9 @@ impl Detector {
         c.quiet = if loud { 0.0 } else { c.quiet + secs };
         // A barge-in: the user was talking, so their pause ends it.
         let said = !c.woken || !c.request().is_empty();
-        let over = c.elapsed >= MAX_REQUEST || (c.quiet >= END_QUIET && (said || c.elapsed >= WAIT_REQUEST));
+        // Without the phrase there's no request to wait for.
+        let pause = if c.woken { ears::pause_after(&c.request(), self.pause) } else { ears::STOP_PAUSE };
+        let over = c.elapsed >= ears::MAX_REQUEST.as_secs_f32() || (c.quiet >= pause.as_secs_f32() && (said || c.elapsed >= WAIT_REQUEST));
         if over {
             // The recognizer lags the audio: stop feeding it and wait for its final transcript.
             c.finishing = Some(0.0);
@@ -443,7 +451,7 @@ mod tests {
         run(&mut d, 5, 0.05, false);
         // The recognizer respells the phrase: still only what came after it.
         assert_eq!(d.text(1, "Hay Jarvis, which agents are running?", false), Some(Action::Heard("which agents are running?".into())));
-        assert!(run(&mut d, 12, 0.002, false).is_empty());
+        assert!(run(&mut d, 25, 0.002, false).is_empty());
         // Over: the recognizer stops getting audio and its final transcript is the request.
         assert_eq!(d.level(0.002, 0.1, false).0, Feed::Skip);
         assert_eq!(d.text(1, "Hey Jarvis, which agents are running?", true), Some(Action::Request("which agents are running?".into())));
@@ -458,16 +466,16 @@ mod tests {
         let mut d = Detector::new(DEFAULT_PHRASE);
         assert_eq!(d.text(1, "Hey Jarvis", false), Some(Action::Woke(String::new())));
         // Quiet: it waits a few seconds before giving up with nothing.
-        assert!(run(&mut d, 30, 0.002, false).is_empty());
-        let end = run(&mut d, 60, 0.002, false);
+        assert!(run(&mut d, 140, 0.002, false).is_empty());
+        let end = run(&mut d, 40, 0.002, false);
         assert_eq!(end, [Action::Request(String::new())]);
     }
 
     #[test]
-    fn requests_are_cut_off_at_thirty_seconds() {
+    fn requests_are_cut_off_at_a_minute() {
         let mut d = Detector::new(DEFAULT_PHRASE);
         d.text(1, "hey jarvis tell me", false);
-        let actions = run(&mut d, 321, 0.1, false);
+        let actions = run(&mut d, 630, 0.1, false);
         assert_eq!(actions, [Action::Request("tell me".into())]);
     }
 
@@ -475,11 +483,39 @@ mod tests {
     fn without_a_final_transcript_the_request_ends_after_a_wait() {
         let mut d = Detector::new(DEFAULT_PHRASE);
         d.text(1, "hey jarvis open the", false);
-        assert!(run(&mut d, 12, 0.002, false).is_empty());
+        assert!(run(&mut d, 26, 0.002, false).is_empty());
         // The recognizer still catches up meanwhile.
         assert_eq!(d.text(1, "hey jarvis open the browser", false), None);
         assert!(run(&mut d, 19, 0.002, false).is_empty());
         assert_eq!(d.level(0.002, 0.1, false), (Feed::Fresh, Some(Action::Request("open the browser".into()))));
+    }
+
+    /// The recognizer finalizes in the middle of a pause: what follows is the same request.
+    #[test]
+    fn words_after_a_pause_and_an_early_final_join_the_request() {
+        let mut d = Detector::new(DEFAULT_PHRASE);
+        d.text(1, "hey jarvis add such an extra", false);
+        assert_eq!(d.text(1, "hey jarvis add such an extra", true), None);
+        assert!(run(&mut d, 22, 0.002, false).is_empty(), "still thinking");
+        run(&mut d, 5, 0.05, false);
+        assert_eq!(d.text(2, "setting", false), Some(Action::Heard("add such an extra setting".into())));
+        assert!(run(&mut d, 25, 0.002, false).is_empty());
+        assert_eq!(d.text(2, "setting", true), None);
+        assert_eq!(d.level(0.002, 0.1, false).0, Feed::Skip);
+        assert_eq!(d.text(2, "setting please", true), Some(Action::Request("add such an extra setting please".into())));
+    }
+
+    #[test]
+    fn stop_ends_sooner_and_the_pause_is_configurable() {
+        let mut d = Detector::new(DEFAULT_PHRASE);
+        d.text(1, "hey jarvis stop", false);
+        assert!(run(&mut d, 13, 0.002, false).is_empty());
+        assert_eq!(d.level(0.002, 0.1, false).0, Feed::Skip);
+        let mut d = Detector::new(DEFAULT_PHRASE).with_pause(Duration::from_secs(4));
+        d.text(1, "hey jarvis open the", false);
+        assert!(run(&mut d, 39, 0.002, false).is_empty());
+        run(&mut d, 2, 0.002, false);
+        assert_eq!(d.level(0.002, 0.1, false).0, Feed::Skip);
     }
 
     #[test]

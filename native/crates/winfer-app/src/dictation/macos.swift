@@ -25,6 +25,33 @@ public func wfSpeechContext(_ terms: UnsafePointer<CChar>?) {
 }
 private var current: Session?
 
+/// One recognition task's text. On the device, the recognizer may start its text over after a
+/// pause: an utterance it closed (it comes with metadata) is kept unless the next text repeats it.
+struct Transcript {
+    private var kept = ""
+    private var closed: String?
+
+    mutating func take(_ result: SFSpeechRecognitionResult) -> String {
+        let text = result.bestTranscription.formattedString
+        if let last = closed {
+            let old = words(last), new = words(text)
+            if !new.isEmpty && !(new.first == old.first && new.count * 2 >= old.count) { kept = joined(kept, last) }
+            if !new.isEmpty { closed = nil }
+        }
+        let all = joined(kept, text.isEmpty ? closed ?? "" : text)
+        if #available(macOS 11.3, *), result.speechRecognitionMetadata != nil, !text.isEmpty { closed = text }
+        return all
+    }
+
+    private func words(_ s: String) -> [String] {
+        s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+    }
+}
+
+func joined(_ a: String, _ b: String) -> String {
+    [a, b].filter { !$0.isEmpty }.joined(separator: " ")
+}
+
 private final class Session {
     let ctx: UnsafeMutableRawPointer?
     let cb: WfDictationCallback
@@ -37,10 +64,16 @@ private final class Session {
     var converter: AVAudioConverter?
     /// Starting the microphone again after a change failed this many times in a row.
     var restartFailures = 0
-    let request = SFSpeechAudioBufferRecognitionRequest()
+    var request = SFSpeechAudioBufferRecognitionRequest()
     var recognizer: SFSpeechRecognizer?
     var task: SFSpeechRecognitionTask?
+    /// Everything heard; `earlier`: from the recognitions before the current one.
     var text = ""
+    var earlier = ""
+    var transcript = Transcript()
+    /// Recognitions in a row that ended at once without anything new.
+    var emptyTasks = 0
+    var taskStarted = Date()
     var stopping = false
     var ended = false
 
@@ -67,26 +100,44 @@ private final class Session {
             return finish()
         }
         recognizer = rec
-        request.shouldReportPartialResults = true
-        if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
-        if #available(macOS 13, *) { request.addsPunctuation = true }
-        request.contextualStrings = speechContext
+        prepareRequest(rec)
         if let problem = startCapture() {
             emit(2, problem)
             return finish()
         }
-        task = rec.recognitionTask(with: request) { [weak self] result, error in
+        recognize(rec)
+    }
+
+    func prepareRequest(_ rec: SFSpeechRecognizer) {
+        request.shouldReportPartialResults = true
+        if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
+        if #available(macOS 13, *) { request.addsPunctuation = true }
+        request.contextualStrings = speechContext
+    }
+
+    func recognize(_ rec: SFSpeechRecognizer) {
+        let req = request
+        taskStarted = Date()
+        task = rec.recognitionTask(with: req) { [weak self] result, error in
             queue.async {
-                guard let self, !self.ended else { return }
+                // An earlier recognition's late callbacks don't count.
+                guard let self, !self.ended, req === self.request else { return }
                 if let result {
-                    self.text = result.bestTranscription.formattedString
-                    self.emit(result.isFinal ? 1 : 0, self.text)
-                    if result.isFinal { return self.finish() }
+                    self.text = joined(self.earlier, self.transcript.take(result))
+                    self.emit(0, self.text)
+                    if result.isFinal {
+                        if self.carryOn() { return }
+                        self.emit(1, self.text)
+                        return self.finish()
+                    }
                 }
                 if let error {
                     // "No speech detected" (1110) after a release isn't worth an error; the rest is.
                     let ns = error as NSError
                     let noSpeech = ns.domain == "kAFAssistantErrorDomain" && ns.code == 1110
+                    // Quiet, before or after something was said: the user may still be thinking.
+                    // Whoever listens decides when it has waited long enough.
+                    if noSpeech && self.carryOn() { return }
                     if self.text.isEmpty && !(self.stopping && noSpeech) {
                         self.emit(2, error.localizedDescription)
                     }
@@ -95,6 +146,20 @@ private final class Session {
                 }
             }
         }
+    }
+
+    /// The recognizer ended on its own while still listening: another one takes over, and its words
+    /// follow what was heard. Not when it keeps ending at once with nothing new.
+    func carryOn() -> Bool {
+        guard !stopping, let rec = recognizer, rec.isAvailable else { return false }
+        emptyTasks = text == earlier && Date().timeIntervalSince(taskStarted) < 1 ? emptyTasks + 1 : 0
+        guard emptyTasks < 3 else { return false }
+        earlier = text
+        transcript = Transcript()
+        request = SFSpeechAudioBufferRecognitionRequest()
+        prepareRequest(rec)
+        recognize(rec)
+        return true
     }
 
     /// What a capture depends on: the microphone to use, and the one in use.

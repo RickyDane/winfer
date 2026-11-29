@@ -68,6 +68,11 @@ impl Root {
         }
     }
 
+    /// The quiet after speech that ends a spoken request (Settings → Voice).
+    pub(super) fn end_pause(&self, cx: &App) -> Duration {
+        ears::end_pause(self.state.read(cx).rest.get("voice").and_then(|v| v["endPause"].as_f64()))
+    }
+
     /// The words the recognizers are told to expect.
     pub(super) fn speech_terms(&self, cx: &App) -> Vec<String> {
         let names: Vec<String> = self.state.read(cx).workspaces.iter().map(|w| w.name.clone()).collect();
@@ -121,7 +126,7 @@ impl Root {
         }
         let epoch = self.voice.epoch;
         self.voice.pause = Some(crate::wake::pause());
-        self.voice.endpoint = Some(TextEndpoint::new(Instant::now(), wait));
+        self.voice.endpoint = Some(TextEndpoint::new(Instant::now(), wait).with_pause(self.end_pause(cx)));
         crate::dictation::set_context(&terms);
         let (tx, rx) = async_channel::unbounded();
         let device = Some(self.voice_setting("inputDevice", cx)).filter(|d| !d.is_empty());
@@ -203,11 +208,12 @@ impl Root {
         self.voice.stop_recording = Some(stop.clone());
         self.voice.pause = Some(crate::wake::pause());
         let device = Some(self.voice_setting("inputDevice", cx)).filter(|d| !d.is_empty());
+        let pause = self.end_pause(cx);
         let recorded = backend::background(move || -> Result<Option<Vec<f32>>, String> {
             crate::wake::settle();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<f32>>();
             let audio = crate::voice::io::start(device, tx)?;
-            let mut endpoint = EnergyEndpoint::new(wait);
+            let mut endpoint = EnergyEndpoint::new(wait).with_pause(pause);
             let mut samples = Vec::new();
             let rate = crate::voice::io::RATE as f32;
             while !stop.load(Ordering::SeqCst) {
@@ -221,6 +227,10 @@ impl Root {
                 };
                 let level = crate::voice::resample::rms(&chunk);
                 samples.extend_from_slice(&chunk);
+                // The long wait before speech isn't sent along.
+                if !endpoint.spoke() {
+                    samples.drain(..samples.len().saturating_sub(2 * crate::voice::io::RATE as usize));
+                }
                 match endpoint.level(level, chunk.len() as f32 / rate) {
                     Some(End::Quiet) => return Ok(None),
                     Some(End::Said(_)) => break,
@@ -435,6 +445,23 @@ impl Root {
         } else if self.voice.active {
             cx.notify();
         }
+    }
+
+    /// Home's `end_voice_mode`: the user said goodbye. What Home still says is heard, then the
+    /// conversation closes (`tick_voice`) without a follow-up window. The wake listener goes on.
+    pub(super) fn end_voice_mode(&mut self, cx: &mut Context<Self>) -> String {
+        if !self.voice_on() {
+            return "Voice mode isn't on.".into();
+        }
+        self.voice.follow.close();
+        if self.voice.ear != Ear::Off {
+            self.voice.epoch += 1;
+            self.voice_end_capture();
+            self.voice.ear = Ear::Off;
+            self.voice.heard.clear();
+        }
+        cx.notify();
+        "Voice mode closes once your reply has been spoken: say a short goodbye and nothing else.".into()
     }
 
     /// Cancels: stops listening and speaking (Home still finishes the request, quietly).

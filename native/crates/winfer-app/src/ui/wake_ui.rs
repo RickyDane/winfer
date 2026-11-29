@@ -23,6 +23,8 @@ struct Wanted {
     phrase: String,
     /// The microphone's name (`None`: the system's default).
     input_device: Option<String>,
+    /// The quiet that ends a request.
+    pause: std::time::Duration,
 }
 
 #[derive(Default)]
@@ -51,7 +53,7 @@ impl Root {
         }
         let on = wake::supported() && self.rest_bool("voice", "wakeWord", false, cx);
         let input_device = self.state.read(cx).rest.get("voice").and_then(|v| v["inputDevice"].as_str()).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
-        let wanted = Wanted { phrase: self.wake_phrase(cx), input_device };
+        let wanted = Wanted { phrase: self.wake_phrase(cx), input_device, pause: self.end_pause(cx) };
         if !on || self.wake.failed.as_ref().is_some_and(|f| *f != wanted) {
             self.wake.failed = None;
         }
@@ -81,7 +83,7 @@ impl Root {
             eprintln!("[wake] listening for {:?} on {:?}", wanted.phrase, wanted.input_device);
         }
         crate::dictation::set_context(&self.speech_terms(cx));
-        wake::start(&wanted.phrase, wanted.input_device.as_deref(), tx);
+        wake::start(&wanted.phrase, wanted.input_device.as_deref(), wanted.pause, tx);
         self.wake.running = Some(wanted);
         self.wake.state = WakeState::Starting;
         cx.spawn_in(window, async move |this, cx| {

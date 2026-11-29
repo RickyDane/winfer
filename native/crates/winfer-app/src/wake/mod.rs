@@ -38,12 +38,13 @@ pub fn supported() -> bool {
 
 /// Starts listening for `phrase`, ending a listener that is still running. `input_device` is the
 /// microphone's name (`None`, or one that isn't connected: the system's default).
-pub fn start(phrase: &str, input_device: Option<&str>, tx: async_channel::Sender<Event>) {
+/// `pause`: the quiet that ends a request.
+pub fn start(phrase: &str, input_device: Option<&str>, pause: std::time::Duration, tx: async_channel::Sender<Event>) {
     #[cfg(target_os = "macos")]
-    macos::start(phrase, input_device, tx);
+    macos::start(phrase, input_device, pause, tx);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (phrase, input_device);
+        let _ = (phrase, input_device, pause);
         let _ = tx.try_send(Event::Error("Listening for a wake phrase isn't available on this system.".into()));
         let _ = tx.try_send(Event::Ended);
     }
