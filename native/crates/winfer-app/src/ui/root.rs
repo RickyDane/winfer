@@ -18,6 +18,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Theme as ComponentTheme, ThemeMode};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::Manager;
 use winfer_backend::{providers, store};
@@ -383,6 +384,9 @@ pub struct Root {
     drag: Option<Drag>,
     save_task: Option<Task<()>>,
     last_saved: String,
+    /// Numbers the snapshots taken, and the newest one written.
+    save_seq: u64,
+    saved_seq: Arc<Mutex<u64>>,
     focused_view: Option<String>,
     /// Holds the keyboard when no pane or field does, so app shortcuts always reach `handle_shortcut`.
     focus: FocusHandle,
@@ -444,8 +448,32 @@ pub struct Root {
     welcome: welcome::WelcomeUi,
 }
 
+/// Writes state snapshot number `seq` unless a newer one was already written: a save still on its
+/// way in the background mustn't overwrite the one flushed on quit.
+fn write_in_order(written: &Mutex<u64>, seq: u64, write: impl FnOnce()) {
+    let mut last = written.lock().unwrap_or_else(|e| e.into_inner());
+    if seq > *last {
+        *last = seq;
+        write();
+    }
+}
+
+fn store_snapshot(snapshot: serde_json::Value) {
+    if let Ok(snapshot) = serde_json::from_value(snapshot) {
+        let _ = store::state_save(backend::app().state(), snapshot);
+    }
+}
+
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // The debounced save would be lost on quit and on any restart (they all quit through here),
+        // or when the window closes first.
+        cx.on_app_quit(|this, cx| {
+            this.flush_save(cx);
+            async {}
+        })
+        .detach();
+        cx.on_release(|this, cx| this.flush_save(cx)).detach();
         // The system switching between light and dark re-renders, which re-checks the theme.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         let (tx, rx) = async_channel::unbounded::<SessionEvent>();
@@ -598,7 +626,7 @@ impl Root {
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), bg_popover: None, bg_ticking: false, applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), home: Default::default(), spoken: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), bg_popover: None, bg_ticking: false, applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), home: Default::default(), spoken: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -620,13 +648,24 @@ impl Root {
                     return;
                 }
                 this.last_saved = json;
-                backend::background(move || {
-                    if let Ok(snapshot) = serde_json::from_value(snapshot) {
-                        let _ = store::state_save(backend::app().state(), snapshot);
-                    }
-                });
+                this.save_seq += 1;
+                let (written, seq) = (this.saved_seq.clone(), this.save_seq);
+                backend::background(move || write_in_order(&written, seq, || store_snapshot(snapshot)));
             });
         }));
+    }
+
+    /// Saves the state now, on this thread: the app is going away.
+    fn flush_save(&mut self, cx: &App) {
+        let state = self.state.read(cx);
+        // `suspend_saving`: an import staged for the next start mustn't be overwritten.
+        if !state.hydrated || self.suspend_saving {
+            return;
+        }
+        let snapshot = state.snapshot();
+        self.save_task = None;
+        self.save_seq += 1;
+        write_in_order(&self.saved_seq, self.save_seq, || store_snapshot(snapshot));
     }
 
     fn on_session_event(&mut self, event: SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2165,5 +2204,21 @@ impl Render for Root {
             
             .children(toasts)
             .children(drag_shield)
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::write_in_order;
+
+    #[test]
+    fn an_older_save_never_overwrites_a_newer_one() {
+        let written = std::sync::Mutex::new(0);
+        let mut saved = Vec::new();
+        // The flush on quit (2) ran before the background save (1) it overtook.
+        for seq in [2, 1, 3] {
+            write_in_order(&written, seq, || saved.push(seq));
+        }
+        assert_eq!(saved, [2, 3]);
     }
 }

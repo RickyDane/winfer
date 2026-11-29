@@ -128,6 +128,12 @@ pub fn load(id: &str) -> Option<Saved> {
     serde_json::from_str(&std::fs::read_to_string(dir().join(format!("{id}.json"))).ok()?).ok()
 }
 
+/// The session to resume for `id`: winfer's own id, or else the backend's session id (older
+/// builds of Home saved that one), newest first.
+pub fn find(id: &str) -> Option<Saved> {
+    load(id).or_else(|| load(&list().into_iter().find(|s| s.backend_session.as_deref() == Some(id))?.id))
+}
+
 /// Sessions, newest first (without transcripts).
 pub fn list() -> Vec<Saved> {
     let mut out: Vec<Saved> = std::fs::read_dir(dir())
@@ -260,6 +266,17 @@ mod tests {
         assert_eq!((u.context, u.window), (42000, 475000));
         assert!(context_from_log(Kind::Claude, "{}").is_none());
         assert!(context_from_log(Kind::Codex, "{}").is_none());
+    }
+
+    #[test]
+    fn finds_a_session_by_its_own_or_the_backend_id() {
+        let (id, backend) = (new_id(), format!("backend-{}", new_id()));
+        save(&Saved { id: id.clone(), backend_session: Some(backend.clone()), updated: now(), transcript: vec![Entry { role: "user".into(), text: "hi".into(), ..Default::default() }], ..Default::default() });
+        for key in [&id, &backend] {
+            let found = find(key).unwrap();
+            assert_eq!((found.id.as_str(), found.transcript.len()), (id.as_str(), 1));
+        }
+        assert!(find("no-such-session").is_none());
     }
 
     #[test]

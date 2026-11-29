@@ -304,6 +304,40 @@ fn note_worktrees(t: &mut HomeTask, s: &AppState) -> bool {
     new
 }
 
+/// What to keep as an orchestrator's chat to resume after a restart. `seen`: the session its
+/// process had before, `now`: the one it has; `said`: the chat has a message of the user's.
+/// `None`: leave what's saved; `Some(None)`: forget it.
+fn session_to_keep(seen: Option<&str>, now: &str, said: bool) -> Option<Option<String>> {
+    if said {
+        // winfer code's own session id, which `--resume` takes (not the backend's).
+        Some(Some(now.to_string()))
+    } else if seen.is_some_and(|s| s != now) {
+        // The user started a new chat. Empty ones aren't saved to disk.
+        Some(None)
+    } else {
+        // Just started: a failed resume mustn't replace the chat it was meant to open.
+        None
+    }
+}
+
+fn saved_conductor(rest: &serde_json::Map<String, Value>) -> Option<String> {
+    rest.get("home").and_then(|h| h["conductorSession"].as_str()).filter(|v| !v.is_empty()).map(str::to_string)
+}
+
+fn set_conductor(rest: &mut serde_json::Map<String, Value>, session: Option<&str>) {
+    let entry = rest.entry("home".to_string()).or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    match (session, entry.as_object_mut()) {
+        (Some(session), _) => entry["conductorSession"] = json!(session),
+        (None, Some(h)) => {
+            h.remove("conductorSession");
+        }
+        (None, None) => {}
+    }
+}
+
 /// All of the task's work is in: something was merged, and every other worktree is merged or gone.
 pub fn all_merged(t: &HomeTask, exists: impl Fn(&str) -> bool) -> bool {
     !t.merged.is_empty() && t.worktrees.iter().all(|w| t.merged.contains(w) || !exists(w))
@@ -429,6 +463,8 @@ struct Orch {
     handled: HashSet<String>,
     /// The tool it's running, for the voice HUD and the task card.
     step: Option<String>,
+    /// The session its process had last, to notice the user starting a new chat.
+    session: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -823,7 +859,7 @@ impl Root {
             cx.observe(&model, move |this, _, cx| this.on_orch_changed(&changed, cx)),
             cx.subscribe(&model, move |this, _, _: &CodeEvent, cx| this.on_orch_turn(&turn, cx)),
         ];
-        let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, _subscriptions: subscriptions };
+        let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, session: None, _subscriptions: subscriptions };
         match home_pane(pane_id) {
             Some(HomePane::Task(t)) => {
                 self.home.failed_forks.remove(t);
@@ -842,7 +878,7 @@ impl Root {
         self.load_home(cx);
         let s = self.state.read(cx);
         let settings = home_settings(s);
-        let resume = s.rest.get("home").and_then(|h| h["conductorSession"].as_str()).filter(|v| !v.is_empty()).map(str::to_string);
+        let resume = saved_conductor(&s.rest);
         let cwd = home_dir();
         let model = self.start_orch(CONDUCTOR, cwd, String::new(), settings.conductor_model, CONDUCTOR_ROLE, resume, cx)?;
         self.sync_home_mentions(cx);
@@ -974,7 +1010,8 @@ impl Root {
         let (asks, step, session) = {
             let st = &o.model.read(cx).state;
             let asks: Vec<(String, usize)> = st.approvals.iter().filter(|a| !o.handled.contains(&a.id)).map(|a| (a.id.clone(), a.questions.len())).collect();
-            (asks, if st.busy { current_step(&st.items) } else { None }, st.backend_session.clone())
+            let said = st.items.iter().any(|i| matches!(i, Item::User { .. }));
+            (asks, if st.busy { current_step(&st.items) } else { None }, st.session.clone().map(|s| (s, said)))
         };
         let mut asked = false;
         for (id, questions) in asks {
@@ -995,7 +1032,9 @@ impl Root {
             let text = if pane_id == CONDUCTOR { "Home's orchestrator has a question for you." } else { "I have a question for you." };
             self.orchestrator_says(pane_id, text, cx);
         }
-        self.remember_session(pane_id, session, cx);
+        if let Some((session, said)) = session {
+            self.remember_session(pane_id, session, said, cx);
+        }
         if pane_id == CONDUCTOR {
             if step_changed {
                 self.home.touched_ms = now_secs() * 1000;
@@ -1010,25 +1049,20 @@ impl Root {
     }
 
     /// Keeps an orchestrator's session id, to resume it after a restart.
-    fn remember_session(&mut self, pane_id: &str, session: Option<String>, cx: &mut Context<Self>) {
-        let Some(session) = session else { return };
+    fn remember_session(&mut self, pane_id: &str, session: String, said: bool, cx: &mut Context<Self>) {
+        let Some(o) = self.orch_mut(pane_id) else { return };
+        let seen = o.session.replace(session.clone());
+        let Some(keep) = session_to_keep(seen.as_deref(), &session, said) else { return };
         match home_pane(pane_id) {
             Some(HomePane::Conductor) => {
-                let saved = self.state.read(cx).rest.get("home").and_then(|h| h["conductorSession"].as_str()).map(str::to_string);
-                if saved.as_deref() != Some(session.as_str()) {
-                    self.update_state(cx, |s| {
-                        let entry = s.rest.entry("home".to_string()).or_insert_with(|| json!({}));
-                        if !entry.is_object() {
-                            *entry = json!({});
-                        }
-                        entry["conductorSession"] = json!(session);
-                    });
+                if saved_conductor(&self.state.read(cx).rest) != keep {
+                    self.update_state(cx, |s| set_conductor(&mut s.rest, keep.as_deref()));
                 }
             }
             Some(HomePane::Task(t)) => {
                 let t = t.to_string();
-                if let Some(task) = self.task_mut(&t).filter(|x| x.session.as_deref() != Some(session.as_str())) {
-                    task.session = Some(session);
+                if let Some(task) = self.task_mut(&t).filter(|x| x.session != keep) {
+                    task.session = keep;
                     self.save_home(cx);
                 }
             }
@@ -2331,7 +2365,7 @@ pub(super) fn scope_to_workspace(s: &mut AppState, ws_id: &str) -> UserFocus {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, CONDUCTOR_ROLE, END_VOICE_MODE, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
+    use super::{AppState, saved_conductor, session_to_keep, set_conductor, AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, CONDUCTOR_ROLE, END_VOICE_MODE, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
     use serde_json::json;
 
     fn user(text: &str) -> Item {
@@ -2343,6 +2377,35 @@ mod tests {
     fn tool(title: &str, ended: Option<u64>) -> Item {
         Item::Tool { key: String::new(), name: "Bash".into(), title: title.into(), input: json!({}), output: String::new(), ok: None, diff: None, started: 0, ended }
     }
+    #[test]
+    fn keeps_the_chat_to_resume_after_a_restart() {
+        // Just started (or a resume that failed): what's saved stays.
+        assert_eq!(session_to_keep(None, "new", false), None);
+        assert_eq!(session_to_keep(Some("new"), "new", false), None);
+        // A message was said in it (or it was resumed): keep it.
+        assert_eq!(session_to_keep(None, "a", true), Some(Some("a".into())));
+        // The user started a new chat in it: forget the old one.
+        assert_eq!(session_to_keep(Some("a"), "b", false), Some(None));
+    }
+
+    #[test]
+    fn the_conductor_session_survives_a_save_and_restore() {
+        let mut state = AppState::default();
+        state.hydrate(json!({ "workspaces": [crate::model::Workspace { id: "w".into(), ..Default::default() }], "ui": { "home": { "nextTask": 3 } } }));
+        set_conductor(&mut state.rest, Some("77342bb9a276"));
+        let saved = state.snapshot();
+        let mut restored = AppState::default();
+        restored.hydrate(saved);
+        assert_eq!(saved_conductor(&restored.rest).as_deref(), Some("77342bb9a276"));
+        assert_eq!(restored.rest["home"]["nextTask"], 3);
+        set_conductor(&mut restored.rest, None);
+        assert_eq!(saved_conductor(&restored.rest), None);
+
+        let task = HomeTask { session: Some("abc".into()), ..Default::default() };
+        let back: HomeTask = serde_json::from_value(serde_json::to_value(&task).unwrap()).unwrap();
+        assert_eq!(back.session.as_deref(), Some("abc"));
+    }
+
     #[test]
     fn only_an_event_s_answer_is_read_aloud() {
         // A message typed in Home's chat: its answer is shown, never spoken.
