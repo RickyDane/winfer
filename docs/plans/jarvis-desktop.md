@@ -517,7 +517,7 @@ Ursprüngliche Fragen:
 | 4 – Gedächtnis | Kern (winfer-core) in Arbeit | |
 | 5 – Sicherheit, Overlay & Steuerung | offen | |
 | 7 – Beobachten | offen | |
-| 8 – Alles lokal | Lizenzprüfung TTS in Arbeit | |
+| 8 – Alles lokal | Lizenzprüfung TTS fertig (`jarvis-tts-lizenzen.md`: sherpa-onnx ≥ 2.0 ohne espeak-ng, thorsten-medium + ljspeech-medium, Download bei Bedarf) | |
 | 6 – Plattform-Parität | offen | |
 
 ## 10. Manuelle Tests (nur mit echtem Gerät/Nutzer)
