@@ -182,7 +182,7 @@ impl Root {
         let (up_tx, up_rx) = async_channel::unbounded::<Up>();
         let (cap_tx, cap_rx) = tokio::sync::mpsc::unbounded_channel();
         // Replies are spoken in winfer's Fish voice (the spoken-updates one), never OpenAI's.
-        let speech: Arc<dyn client::Speech> = Arc::new(client::Fish::new(self.live_str("fishVoice", cx)));
+        let speech: Arc<dyn client::Speech> = Arc::new(client::Fish::new(self.live_str("fishVoice", cx), self.live_str("fishModel", cx)));
         let mut pending = Some((device, cap_tx));
         // Muted for the wake listener: it keeps the microphone, ours opens on the hand-off.
         // Otherwise the listener lets go first (`open_audio` waits for it).

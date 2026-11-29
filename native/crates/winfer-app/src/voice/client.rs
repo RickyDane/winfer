@@ -68,18 +68,20 @@ pub trait Speech: Send + Sync {
 /// session started, this one's late `cut` and `hold` do nothing).
 pub struct Fish {
     voice: String,
+    model: String,
     session: u64,
 }
 
 impl Fish {
-    pub fn new(voice: String) -> Self {
-        Self { voice, session: crate::spoken::live_session() }
+    /// Speaks in Fish voice `voice` with Fish model `model` (empty: the defaults).
+    pub fn new(voice: String, model: String) -> Self {
+        Self { voice, model, session: crate::spoken::live_session() }
     }
 }
 
 impl Speech for Fish {
     fn say(&self, piece: &str, mark: u64) {
-        crate::spoken::live_say(piece, mark, &self.voice);
+        crate::spoken::live_say(piece, mark, &self.voice, &self.model);
     }
     fn hold(&self, open: bool) {
         crate::spoken::live_hold_for(self.session, open);

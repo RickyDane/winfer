@@ -1,7 +1,8 @@
-//! Settings → Voice and AI (the "visual + tabs" design in mockups/settings-overhaul/voice.html and
-//! ai.html), plus the buttons and cards those pages and Accounts share.
+//! Settings → Voice (one page, in the order a request travels: Listen, Think, Speak, Speak up on
+//! its own) and AI (mockups/settings-overhaul/ai.html), plus the buttons and cards those pages and
+//! Accounts share.
 
-use super::settings_kit::{PageTab, alpha, badge, icon_tile, panel, radio, section, tab_dot};
+use super::settings_kit::{alpha, badge, icon_tile, panel, radio, section};
 use super::*;
 use crate::audio;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -12,8 +13,6 @@ use winfer_backend::{chatgpt, chatgpt_voice, llm, realtime};
 
 pub const LIVE_ROLE: &str = include_str!("../../assets/live-role.txt");
 const DEFAULT_LIVE_MODEL: &str = "gpt-realtime";
-const DEFAULT_LIVE_VOICE: &str = "marin";
-const LIVE_VOICES: [&str; 10] = ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"];
 const DEFAULT_CHATGPT_VOICE: &str = "cove";
 const CHATGPT_VOICES: [&str; 9] = ["cove", "juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol"];
 /// The providers the AI can run on, in the order the automatic choice tries them.
@@ -37,13 +36,14 @@ pub fn live_connection(auth: &str, has_key: bool, codex_ready: bool) -> Option<&
     }
 }
 
-/// The Voice tab a search hit leads to.
-pub(super) fn voice_tab_for(label: &str) -> &'static str {
-    match label {
-        "Voice" | "System prompt" => "voice",
-        "Input" | "Microphone" | "Read aloud" | "Spoken updates" | "Spoken updates voice" | "Fish Audio API key" | "Wake phrase" | "Listen for the wake phrase" => "mic",
-        _ => "live",
-    }
+/// The assistant's name on the Voice page, from the wake phrase: its last word ("Hey Jarvis" →
+/// "Jarvis", "OK Alfred" → "Alfred"); "Jarvis" without one.
+pub(super) fn assistant_name(phrase: &str) -> String {
+    phrase
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .rfind(|w| !w.is_empty())
+        .map_or_else(|| "Jarvis".to_string(), title_case)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -83,9 +83,14 @@ pub(super) fn result_badge(c: Colors, r: &Result<String, String>) -> AnyElement 
 
 /// A row inside a card: label and hint on the left, the control on the right.
 fn card_row(c: Colors, label: &str, hint: Option<String>, control: impl IntoElement) -> Div {
+    card_row_marked(c, label, None, hint, control)
+}
+
+/// [`card_row`] with a reset mark after the label.
+fn card_row_marked(c: Colors, label: &str, mark: Option<AnyElement>, hint: Option<String>, control: impl IntoElement) -> Div {
     div().flex().items_center().gap_4().px_4().py(px(11.0))
         .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.to_string()))
+            .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.to_string()).children(mark))
             .when_some(hint, |d, h| d.child(div().text_size(px(12.0)).text_color(c.subtle).child(h))))
         .child(div().flex_shrink_0().flex().items_center().gap_2().child(control))
 }
@@ -112,6 +117,7 @@ struct Inputs {
     /// Spoken updates' (and live voice's) Fish Audio voice (reference_id), and API key.
     fish_voice: Entity<InputState>,
     fish_key: Entity<InputState>,
+    fish_model: Entity<InputState>,
     /// Settings → Home: the conductor's and the task orchestrators' winfer code models.
     conductor_model: Entity<InputState>,
     task_model: Entity<InputState>,
@@ -128,7 +134,10 @@ pub(super) struct MoreSettings {
     /// A Fish Audio API key is saved; what saving it or the Test did; the Test is running.
     has_fish_key: Option<bool>,
     fish_result: Option<Result<String, String>>,
+    fish_test: Option<Result<String, String>>,
     fish_testing: bool,
+    /// The system prompt's editor is open.
+    prompt_open: bool,
     devices: Vec<String>,
     level: Arc<AtomicU32>,
     /// The input levels of the running (or last) microphone test, oldest first.
@@ -139,8 +148,6 @@ pub(super) struct MoreSettings {
     models: Vec<String>,
     busy: Option<&'static str>,
     ai_result: Option<Result<String, String>>,
-    /// Which voice list the Voice tab shows (true: the API key's); None follows the connection.
-    api_voices: Option<bool>,
     /// The provider changed: empty the model field on the next render.
     writer_reset: bool,
 }
@@ -164,6 +171,15 @@ impl Root {
         let fish_voice_value = self.voice_str("fishVoice", cx).unwrap_or_default();
         let fish_voice = cx.new(|cx| InputState::new(window, cx).placeholder(crate::spoken::DEFAULT_VOICE).default_value(fish_voice_value));
         let fish_key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Fish Audio API key"));
+        let fish_model_value = self.voice_str("fishModel", cx).unwrap_or_default();
+        let fish_model = cx.new(|cx| InputState::new(window, cx).placeholder(crate::spoken::FISH_MODEL).default_value(fish_model_value));
+        cx.subscribe(&fish_model, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let model = input.read(cx).value().trim().to_string();
+                this.set_rest("voice", "fishModel", if model.is_empty() || model == crate::spoken::FISH_MODEL { Value::Null } else { json!(model) }, cx);
+            }
+        })
+        .detach();
         cx.subscribe(&fish_key, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         cx.subscribe(&fish_voice, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -212,7 +228,7 @@ impl Root {
             }
         })
         .detach();
-        self.more.inputs = Some(Inputs { api_key, live_model, live_prompt, writer_model, fish_voice, fish_key, conductor_model, task_model, wake_phrase });
+        self.more.inputs = Some(Inputs { api_key, live_model, live_prompt, writer_model, fish_voice, fish_key, fish_model, conductor_model, task_model, wake_phrase });
         self.refresh_more(cx);
     }
 
@@ -275,14 +291,15 @@ impl Root {
         let Some(inputs) = &self.more.inputs else { return };
         let typed = Some(inputs.fish_key.read(cx).value().trim().to_string()).filter(|k| !k.is_empty());
         let voice = inputs.fish_voice.read(cx).value().trim().to_string();
+        let model = inputs.fish_model.read(cx).value().trim().to_string();
         self.more.fish_testing = true;
-        self.more.fish_result = None;
+        self.more.fish_test = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = backend::background(move || crate::spoken::speak_test(typed, &voice)).await.unwrap_or_else(|e| Err(e.to_string()));
+            let result = backend::background(move || crate::spoken::speak_test(typed, &voice, &model)).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
                 this.more.fish_testing = false;
-                this.more.fish_result = Some(result.map(|()| "Played".to_string()).map_err(|e| e.lines().next().unwrap_or_default().chars().take(120).collect()));
+                this.more.fish_test = Some(result.map(|()| "Played".to_string()).map_err(|e| e.lines().next().unwrap_or_default().chars().take(120).collect()));
                 cx.notify();
             });
         })
@@ -356,52 +373,135 @@ impl Root {
         }
     }
 
-    pub(super) fn voice_tabs(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let ready = self.more.has_key.is_none() || self.voice_ready(cx);
-        let tabs = vec![
-            PageTab::new("live", "Live voice", IconName::AudioWaveform).extra(Some(tab_dot(if ready { c.success } else { c.warning }))),
-            PageTab::new("voice", "Voice & behaviour", IconName::User),
-            PageTab::new("mic", "Microphone & read aloud", IconName::Mic),
-        ];
-        self.page_tab_bar("voice", "live", tabs, c, cx)
-    }
-
+    /// Settings → Voice: one page, in the order a request travels.
     pub(super) fn page_voice(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.more_inputs(window, cx);
-        let body = match self.page_tab("voice", "live") {
-            "voice" => self.voice_behaviour(c, cx),
-            "mic" => self.voice_mic(c, cx),
-            _ => self.voice_live(c, cx),
-        };
-        body.pt(px(20.0))
+        div().flex().flex_col().gap_4().pt(px(20.0))
+            .child(self.voice_hero(c, cx))
+            .child(section(c, "Listen", Some("your microphone, the wake phrase, the shortcut".into())))
+            .child(self.voice_listen(c, cx))
+            .child(self.voice_think(c, cx))
+            .child(section(c, "Speak", Some("Fish Audio".into())))
+            .child(self.voice_speak(c, cx))
+            .child(section(c, "Speak up on its own", None))
+            .child(self.voice_updates(c, cx))
+            .child(section(c, "Orchestrator", Some("works for you in the background".into())))
+            .child(panel(c).overflow_hidden()
+                .child(card_row(c, "Home's orchestrator", Some("Voice hands it everything that needs looking into or several steps, in any workspace or on any machine. Its models and conversation are in Settings → Home.".into()), btn(c, "voice-home-settings", Some(IconName::LayoutDashboard), "Home settings", Btn::Plain, true).on_click(cx.listener(|this, _, window, cx| {
+                    this.execute(super::commands::Command::Settings(Some("home".into())), window, cx);
+                })))))
     }
 
-    fn voice_live(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    /// The wake phrase in use, and whether listening for it is on.
+    fn wake_phrase_on(&self, cx: &App) -> (String, bool) {
+        let phrase = self.voice_str("wakeWordText", cx).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).unwrap_or_else(|| crate::wake::detect::DEFAULT_PHRASE.to_string());
+        (phrase, crate::wake::supported() && self.rest_bool("voice", "wakeWord", false, cx))
+    }
+
+    fn voice_hero(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let mono = crate::fonts::mono(cx);
-        let (api_key, live_model) = {
+        // Unknown until the keychain and Codex have been asked.
+        let ready = self.more.has_key.map(|_| self.voice_ready(cx));
+        let (phrase, wake) = self.wake_phrase_on(cx);
+        let keys = commands::keys_for(&Command::LiveVoice, self.state.read(cx));
+        let (dot, state) = match ready {
+            Some(true) => (c.success, "ready"),
+            Some(false) => (c.warning, "not set up yet"),
+            None => (c.muted, "checking…"),
+        };
+        panel(c).flex_row().items_center().gap_3p5().px_4().py_3p5()
+            .child(icon_tile(c.accent, IconName::AudioWaveform, 38.0))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
+                .child(div().flex().items_center().gap_2().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
+                    .child(assistant_name(&phrase))
+                    .child(div().size(px(7.0)).rounded_full().bg(dot))
+                    .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(dot).child(state)))
+                .child(div().text_size(px(12.0)).text_color(c.subtle).child("Hears you, answers aloud in your Fish voice and operates winfer."))
+                .child(div().flex().flex_wrap().items_center().gap_1().text_size(px(12.0)).text_color(c.subtle)
+                    .child("Start it with")
+                    .when(wake, |d| d.child(div().text_color(c.fg).child(format!("“{phrase}”"))).child(","))
+                    .child("the wave button in the title bar")
+                    .when_some(keys, |d, k| d.child("or").child(super::settings_kit::kbd(c, &mono, &k)))))
+    }
+
+    /// Listen: the microphone, the wake phrase and the shortcut.
+    fn voice_listen(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let mono = crate::fonts::mono(cx);
+        let selected = self.voice_str("inputDevice", cx).unwrap_or_default();
+        let mut options = vec![(String::new(), "System default".to_string())];
+        options.extend(self.more.devices.iter().map(|d| (d.clone(), d.clone())));
+        let missing = !selected.is_empty() && !self.more.devices.contains(&selected);
+        if missing {
+            options.push((selected.clone(), format!("{selected} — not connected")));
+        }
+        let current = options.iter().find(|o| o.0 == selected).map_or_else(|| "System default".to_string(), |o| o.1.clone());
+        let mic_select = self.select_button_flex("input-device", current, options, 300.0, false, c, cx, |this, v, cx| {
+            this.more.mic_result = None;
+            this.set_rest("voice", "inputDevice", if v.is_empty() { Value::Null } else { json!(v) }, cx);
+        });
+        let testing = self.more.testing;
+        let mut bars = div().flex_1().flex().items_end().gap(px(2.0)).h(px(24.0));
+        let levels = &self.more.levels;
+        for i in 0..LEVEL_BARS {
+            let v = levels.len().checked_sub(LEVEL_BARS - i).and_then(|j| levels.get(j)).copied();
+            let h = v.map_or(2.0, |v| (v * 12.0).clamp(0.0, 1.0) * 20.0 + 2.0);
+            bars = bars.child(div().flex_1().h(px(h)).rounded_full().bg(if v.is_some() { c.success } else { c.border_strong }));
+        }
+        let mic = div().flex().flex_col().gap_2().px_4().py(px(11.0))
+            .child(div().flex().items_center().gap_3()
+                .child(div().flex_1().min_w_0().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Microphone"))
+                .child(div().w(px(260.0)).child(mic_select))
+                .child(btn(c, "mic-test", Some(IconName::AudioWaveform), if testing { "Listening…" } else { "Test" }, Btn::Plain, !testing).on_click(cx.listener(move |this, _, _, cx| {
+                    if !testing {
+                        this.test_mic(cx);
+                    }
+                }))))
+            .child(div().flex().items_center().gap_3()
+                .child(div().w(px(70.0)).text_size(px(11.0)).text_color(c.subtle).child(if testing { "speak now" } else { "input level" }))
+                .child(bars)
+                .when_some(self.more.mic_result.as_ref(), |d, r| d.child(result_badge(c, r))))
+            .when(missing, |d| d.child(div().text_size(px(11.5)).text_color(c.subtle).child("Not plugged in: the system default is used until it's back.")));
+
+        let supported = crate::wake::supported();
+        let (_, on) = self.wake_phrase_on(cx);
+        let toggle = self.toggle("wake-word", on, c, cx, move |this, cx| {
+            if supported {
+                this.set_rest("voice", "wakeWord", json!(!on), cx);
+            }
+        });
+        let phrase = self.more.inputs.as_ref().unwrap().wake_phrase.clone();
+        let wake_hint = if supported {
+            "Say it, then what you need. Recognized on this Mac; nothing is sent anywhere until you say it. Saying it, or talking, while winfer speaks stops it."
+        } else {
+            "Only on macOS for now."
+        };
+        let keys = commands::keys_for(&Command::LiveVoice, self.state.read(cx));
+        panel(c).overflow_hidden()
+            .child(mic)
+            .child(card_row_marked(c, "Listen for the wake phrase", self.reset_mark("voice.wakeWord", c, cx), Some(wake_hint.into()), toggle).border_t_1().border_color(c.border))
+            .when(on, |d| d.child(card_row(c, "Wake phrase", Some("Two words or more work best: a bare “Jarvis” doesn't count.".into()), div().w(px(190.0)).child(Input::new(&phrase))).border_t_1().border_color(c.border)))
+            .child(card_row(c, "Shortcut", Some("Starts or stops a conversation from anywhere in winfer.".into()), match keys {
+                Some(k) => super::settings_kit::kbd(c, &mono, &k).into_any_element(),
+                None => div().text_size(px(12.0)).text_color(c.subtle).child("none").into_any_element(),
+            }).border_t_1().border_color(c.border))
+    }
+
+    /// Think: how it understands you (the connection), its key and model, and its system prompt.
+    fn voice_think(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let mono = crate::fonts::mono(cx);
+        let (api_key, live_model, live_prompt) = {
             let i = self.more.inputs.as_ref().unwrap();
-            (i.api_key.clone(), i.live_model.clone())
+            (i.api_key.clone(), i.live_model.clone(), i.live_prompt.clone())
         };
         let has_key = self.more.has_key.unwrap_or(false);
         let ready = self.more.codex_ready.unwrap_or(false);
         let auth = self.voice_str("liveAuth", cx).unwrap_or_else(|| "auto".into());
         let uses = live_connection(&auth, has_key, ready);
         let (status, ok) = match uses {
-            Some("api") => (if has_key { "OpenAI API key" } else { "OpenAI API key · none saved" }, has_key),
-            Some(_) => (if ready { "ChatGPT plan" } else { "ChatGPT plan · Codex isn't logged in" }, ready),
+            Some("api") => (if has_key { "OpenAI API key · Fish voice" } else { "OpenAI API key · none saved" }, has_key),
+            Some(_) => (if ready { "ChatGPT plan · OpenAI's voice" } else { "ChatGPT plan · Codex isn't logged in" }, ready),
             None => ("Not set up yet", false),
         };
-        let keys = commands::keys_for(&Command::LiveVoice, self.state.read(cx));
-
-        let hero = panel(c).flex_row().items_center().gap_3p5().px_4().py_3p5()
-            .child(icon_tile(c.accent, IconName::AudioWaveform, 38.0))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Talk with winfer"))
-                .child(div().text_size(px(12.0)).text_color(c.subtle).child("A continuous conversation: it hears you, answers aloud and operates winfer."))
-                .child(div().flex().flex_wrap().items_center().gap_1().text_size(px(12.0)).text_color(c.subtle)
-                    .child("Start it with the wave button in the title bar")
-                    .when_some(keys, |d, k| d.child("or").child(super::settings_kit::kbd(c, &mono, &k)))));
-
         let set_auth = |v: &'static str| move |this: &mut Self, cx: &mut Context<Self>| this.set_rest("voice", "liveAuth", json!(v), cx);
         let now_badge = match uses {
             Some("api") => badge(c.accent, "Now: API key"),
@@ -410,12 +510,11 @@ impl Root {
         };
         let cards = div().flex().gap_3()
             .child(self.choice_card(c, "live-auth-auto".into(), auth == "auto", true, icon_tile(c.accent, IconName::WandSparkles, 26.0), "Automatic", "The API key when one is saved, else your ChatGPT plan.", vec![now_badge.into_any_element()], cx, set_auth("auto")))
-            .child(self.choice_card(c, "live-auth-api".into(), auth == "apikey", true, icon_tile(c.muted, IconName::KeyRound, 26.0), "OpenAI API key", "OpenAI's realtime model operates winfer directly.", vec![badge(c.success, "Fastest").into_any_element(), badge(c.muted, "Billed to the API account").into_any_element()], cx, set_auth("apikey")))
-            .child(self.choice_card(c, "live-auth-chatgpt".into(), auth == "chatgpt", true, agent_mark(c, "chatgpt", 26.0), "ChatGPT plan", "Its voice model hands each request to a model that runs winfer's tools.", vec![badge(c.muted, "Actions take a few seconds longer").into_any_element()], cx, set_auth("chatgpt")));
+            .child(self.choice_card(c, "live-auth-api".into(), auth == "apikey", true, icon_tile(c.muted, IconName::KeyRound, 26.0), "OpenAI API key", "OpenAI's realtime model understands you and runs winfer; it answers in your Fish voice.", vec![badge(c.success, "Fish voice").into_any_element(), badge(c.success, "Fastest").into_any_element(), badge(c.muted, "Billed to the API account").into_any_element()], cx, set_auth("apikey")))
+            .child(self.choice_card(c, "live-auth-chatgpt".into(), auth == "chatgpt", true, agent_mark(c, "chatgpt", 26.0), "ChatGPT plan", "Its voice model hands each request to a model that runs winfer's tools. It answers in OpenAI's own voice, not your Fish voice.", vec![badge(c.warning, "OpenAI's voice, not Fish").into_any_element(), badge(c.muted, "Actions take a few seconds longer").into_any_element()], cx, set_auth("chatgpt")));
 
-        let mut page = div().flex().flex_col().gap_4()
-            .child(hero)
-            .child(section(c, "Connection", None).child(div().flex().items_center().gap_1p5().font_weight(FontWeight::NORMAL).text_color(if ok { c.success } else { c.warning })
+        let mut page = div().flex().flex_col().gap_3()
+            .child(section(c, "Think", Some("understands you and runs winfer's tools".into())).child(div().flex().items_center().gap_1p5().font_weight(FontWeight::NORMAL).text_color(if ok { c.success } else { c.warning })
                 .child(div().size(px(6.0)).rounded_full().bg(if ok { c.success } else { c.warning }))
                 .child(format!("Uses: {status}"))))
             .child(cards);
@@ -439,16 +538,89 @@ impl Root {
                 .child(card_row(c, "Realtime model", Some(format!("Empty uses {DEFAULT_LIVE_MODEL}. Only the API key route uses it.")), div().w(px(190.0)).child(Input::new(&live_model))).border_t_1().border_color(c.border)));
         }
         if auth != "apikey" {
-            page = page.child(panel(c).flex_row().items_center().gap_2p5().px_3().py_2p5().text_size(px(12.0)).text_color(c.muted)
-                .child(Icon::new(IconName::Info).size(px(15.0)).text_color(c.accent))
-                .child(div().flex_1().min_w_0().child("The ChatGPT plan always uses its own voice model, on the Codex CLI's login (codex login)."))
-                .child(if ready { badge(c.success, "Codex is logged in") } else { badge(c.warning, "Codex isn't logged in yet") }));
+            let chosen = self.voice_str("liveChatgptVoice", cx).unwrap_or_else(|| DEFAULT_CHATGPT_VOICE.into());
+            let options: Vec<(String, String)> = CHATGPT_VOICES.iter().map(|n| ((*n).to_string(), if *n == DEFAULT_CHATGPT_VOICE { format!("{} (default)", title_case(n)) } else { title_case(n) })).collect();
+            let current_label = options.iter().find(|o| o.0 == chosen).map_or_else(|| title_case(&chosen), |o| o.1.clone());
+            let voice_select = self.select_button("chatgpt-voice", current_label, options, c, cx, |this, v, cx| this.set_rest("voice", "liveChatgptVoice", json!(v), cx));
+            page = page.child(panel(c).overflow_hidden()
+                .child(card_row(c, "ChatGPT plan", Some("Uses the Codex CLI's login (codex login).".into()), if ready { badge(c.success, "Codex is logged in") } else { badge(c.warning, "Codex isn't logged in yet") }))
+                .child(card_row(c, "ChatGPT plan voice", Some("OpenAI's voice, only on this route. The API key route speaks in your Fish voice.".into()), voice_select).border_t_1().border_color(c.border)));
         }
-        page.child(section(c, "Orchestrator", Some("works for you in the background".into())))
-            .child(panel(c).overflow_hidden()
-                .child(card_row(c, "Home's orchestrator", Some("Voice hands it everything that needs looking into or several steps, in any workspace or on any machine. Its models and conversation are in Settings → Home.".into()), btn(c, "voice-home-settings", Some(IconName::LayoutDashboard), "Home settings", Btn::Plain, true).on_click(cx.listener(|this, _, window, cx| {
-                    this.execute(super::commands::Command::Settings(Some("home".into())), window, cx);
-                })))))
+
+        let custom = self.voice_str("livePrompt", cx).is_some();
+        let open = self.more.prompt_open;
+        let reset_input = live_prompt.clone();
+        let chip = |t: &str| div().px_1p5().rounded_md().bg(c.hover).text_size(px(10.5)).text_color(c.muted).child(t.to_string());
+        let prompt = panel(c).overflow_hidden()
+            .child(div().flex().items_center().gap_2().px_4().py(px(11.0))
+                .child(Icon::new(IconName::MessageSquareText).size(px(14.0)).text_color(c.muted))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
+                    .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("System prompt").child(if custom { badge(c.accent, "Custom") } else { badge(c.muted, "Default") }))
+                    .child(div().text_size(px(12.0)).text_color(c.subtle).child("How it behaves and talks.")))
+                .when(custom, |d| d.child(btn(c, "prompt-reset", Some(IconName::Undo2), "Reset to default", Btn::Ghost, true).on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_rest("voice", "livePrompt", Value::Null, cx);
+                    reset_input.update(cx, |s, cx| s.set_value(LIVE_ROLE, window, cx));
+                }))))
+                .child(btn(c, "prompt-open", None, if open { "Hide" } else { "Edit" }, Btn::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
+                    this.more.prompt_open = !open;
+                    cx.notify();
+                }))))
+            .when(open, |d| d
+                .child(div().p_2p5().bg(c.app).border_t_1().border_color(c.border).font_family(mono.clone()).child(Textarea::new(&live_prompt).h(px(310.0)).appearance(false).text_size(px(12.5))))
+                .child(div().flex().flex_wrap().items_center().gap_1p5().px_3().py_2().border_t_1().border_color(c.border).text_size(px(11.0)).text_color(c.subtle)
+                    .child(Icon::new(IconName::Plus).size(px(11.0)))
+                    .child("winfer adds after it:")
+                    .child(chip("current panes")).child(chip("workspaces")).child(chip("browser tabs"))
+                    .child(div().flex_1())
+                    .child(Icon::new(IconName::Zap).size(px(11.0)))
+                    .child("applies right away")));
+        page.child(prompt)
+    }
+
+    /// Speak: Fish Audio's key, voice and model, and a test.
+    fn voice_speak(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let (fish_key, fish_voice, fish_model) = {
+            let i = self.more.inputs.as_ref().unwrap();
+            (i.fish_key.clone(), i.fish_voice.clone(), i.fish_model.clone())
+        };
+        let has_fish = self.more.has_fish_key.unwrap_or(false);
+        let typed = !fish_key.read(cx).value().trim().is_empty();
+        let testing = self.more.fish_testing;
+        let save_input = fish_key.clone();
+        let key_control = div().flex().items_center().gap_2()
+            .when_some(self.more.fish_result.as_ref(), |d, r| d.child(result_badge(c, r)))
+            .when(has_fish && self.more.fish_result.is_none(), |d| d.child(badge(c.success, "Saved in the keychain")))
+            .child(div().w(px(170.0)).child(Input::new(&fish_key)))
+            .child(btn(c, "fish-key-save", None, if has_fish { "Replace" } else { "Save" }, Btn::Plain, typed).on_click(cx.listener(move |this, _, window, cx| {
+                let value = save_input.read(cx).value().trim().to_string();
+                if !value.is_empty() {
+                    this.save_fish_key(Some(value), window, cx);
+                }
+            })))
+            .when(has_fish, |d| d.child(btn(c, "fish-key-remove", None, "Remove", Btn::Ghost, true).on_click(cx.listener(|this, _, window, cx| this.save_fish_key(None, window, cx)))));
+        let test = div().flex().items_center().gap_2()
+            .when_some(self.more.fish_test.as_ref(), |d, r| d.child(result_badge(c, r)))
+            .child(btn(c, "fish-test", Some(IconName::Volume2), if testing { "Speaking…" } else { "Test" }, Btn::Plain, !testing && (typed || has_fish)).on_click(cx.listener(move |this, _, _, cx| {
+                if !testing {
+                    this.test_fish(cx);
+                }
+            })));
+        panel(c).overflow_hidden()
+            .child(card_row(c, "Fish Audio API key", Some("Create one at fish.audio → API keys. Stored in the keychain. Live voice and spoken updates use it.".into()), key_control))
+            .child(card_row_marked(c, "Voice", self.reset_mark("voice.fishVoice", c, cx), Some("A Fish Audio reference id. Empty uses winfer's voice.".into()), div().w(px(280.0)).child(Input::new(&fish_voice))).border_t_1().border_color(c.border))
+            .child(card_row_marked(c, "Model", self.reset_mark("voice.fishModel", c, cx), Some(format!("Empty uses {}.", crate::spoken::FISH_MODEL)), div().w(px(190.0)).child(Input::new(&fish_model))).border_t_1().border_color(c.border))
+            .child(card_row(c, "Test", Some(format!("Says “{}” with the key, voice and model above.", crate::spoken::TEST_SENTENCE)), test).border_t_1().border_color(c.border))
+    }
+
+    /// Speak up on its own: spoken updates.
+    fn voice_updates(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let on = self.rest_bool("voice", "spokenUpdates", false, cx);
+        let toggle = self.toggle("spoken-updates", on, c, cx, move |this, cx| this.set_rest("voice", "spokenUpdates", json!(!on), cx));
+        panel(c).overflow_hidden()
+            .child(card_row_marked(c, "Spoken updates", self.reset_mark("voice.spokenUpdates", c, cx), Some("A short sentence when a task is done, needs you or failed, and for reminders.".into()), toggle))
+            .when(on && self.more.has_fish_key == Some(false), |d| d.child(div().flex().items_center().gap_2().px_4().pb(px(11.0))
+                .child(badge(c.warning, "No key"))
+                .child(div().text_size(px(11.5)).text_color(c.subtle).child("Save a Fish Audio API key in Speak above to hear them."))))
     }
 
     /// Settings → Home → Task agent: the agent tasks' agents run as, or the orchestrators pick.
@@ -508,182 +680,6 @@ impl Root {
             .child(panel(c).overflow_hidden()
                 .child(card_row(c, "Open on Home", Some("Start winfer on Home instead of the last workspace.".into()), launch_toggle))
                 .child(card_row(c, "Brief when I'm back", Some("When you open Home after a while away and something happened, the orchestrator sums it up (uses a little of its model's usage).".into()), brief_toggle).border_t_1().border_color(c.border)))
-    }
-
-    fn voice_behaviour(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mono = crate::fonts::mono(cx);
-        let live_prompt = self.more.inputs.as_ref().unwrap().live_prompt.clone();
-        let auth = self.voice_str("liveAuth", cx).unwrap_or_else(|| "auto".into());
-        let uses_api = live_connection(&auth, self.more.has_key.unwrap_or(false), self.more.codex_ready.unwrap_or(false)) != Some("chatgpt");
-        let api = self.more.api_voices.unwrap_or(uses_api);
-        let (names, key, default): (&[&str], &'static str, &str) = if api { (&LIVE_VOICES, "liveVoice", DEFAULT_LIVE_VOICE) } else { (&CHATGPT_VOICES, "liveChatgptVoice", DEFAULT_CHATGPT_VOICE) };
-        let chosen = self.voice_str(key, cx).unwrap_or_else(|| default.into());
-        let list_seg = self.seg_control("voice-list", vec![(true, "API key voices"), (false, "ChatGPT plan voices")], api, c, cx, |this, v, cx| {
-            this.more.api_voices = Some(v);
-            cx.notify();
-        });
-        let options: Vec<(String, String)> = names.iter().map(|n| {
-            let label = if *n == default { format!("{} (default)", title_case(n)) } else { title_case(n) };
-            ((*n).to_string(), label)
-        }).collect();
-        let current_label = options.iter().find(|o| o.0 == chosen).map_or_else(|| title_case(&chosen), |o| o.1.clone());
-        let voice_select = self.select_button("live-voice", current_label, options, c, cx, move |this, v, cx| {
-            this.set_rest("voice", key, json!(v), cx);
-        });
-        let voice_card = panel(c).flex_row().items_center().gap_3().px_3p5().py_2p5()
-            .child(div().flex_1().min_w_0().flex().items_center().gap_2p5()
-                .child(list_seg)
-                .child(div().truncate().text_size(px(11.5)).text_color(c.subtle).child(if api { "spoken in winfer's Fish voice (Spoken updates voice), never OpenAI's" } else if api == uses_api { "the set your connection uses" } else { "not the set your connection uses" })))
-            // With an API key, live voice answers in text and winfer speaks it in its Fish voice.
-            .when(!api, |d| d.child(voice_select));
-        let custom = self.voice_str("livePrompt", cx).is_some();
-        let reset_input = live_prompt.clone();
-        let chip = |t: &str| div().px_1p5().rounded_md().bg(c.hover).text_size(px(10.5)).text_color(c.muted).child(t.to_string());
-        let editor = panel(c).overflow_hidden()
-            .child(div().flex().items_center().gap_2().px_3().py_2().border_b_1().border_color(c.border).text_size(px(12.0)).text_color(c.muted)
-                .child(Icon::new(IconName::MessageSquareText).size(px(14.0)))
-                .child("System prompt")
-                .child(if custom { badge(c.accent, "Custom") } else { badge(c.muted, "Default") })
-                .child(div().flex_1())
-                .when(custom, |d| d.child(btn(c, "prompt-reset", Some(IconName::Undo2), "Reset to default", Btn::Ghost, true).on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_rest("voice", "livePrompt", Value::Null, cx);
-                    reset_input.update(cx, |s, cx| s.set_value(LIVE_ROLE, window, cx));
-                })))))
-            .child(div().p_2p5().bg(c.app).font_family(mono.clone()).child(Textarea::new(&live_prompt).h(px(310.0)).appearance(false).text_size(px(12.5))))
-            .child(div().flex().flex_wrap().items_center().gap_1p5().px_3().py_2().border_t_1().border_color(c.border).text_size(px(11.0)).text_color(c.subtle)
-                .child(Icon::new(IconName::Plus).size(px(11.0)))
-                .child("winfer adds after it:")
-                .child(chip("current panes")).child(chip("workspaces")).child(chip("browser tabs"))
-                .child(div().flex_1())
-                .child(Icon::new(IconName::Zap).size(px(11.0)))
-                .child("applies right away, mid-conversation too"));
-        div().flex().flex_col().gap_4()
-            .child(section(c, "Voice", Some("applies to the next conversation".into())))
-            .child(voice_card)
-            .child(section(c, "How it behaves", None))
-            .child(editor)
-    }
-
-    fn voice_mic(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let selected = self.voice_str("inputDevice", cx).unwrap_or_default();
-        let mut options = vec![(String::new(), "System default".to_string())];
-        options.extend(self.more.devices.iter().map(|d| (d.clone(), d.clone())));
-        if !selected.is_empty() && !self.more.devices.contains(&selected) {
-            options.push((selected.clone(), format!("{selected} — not connected")));
-        }
-        let current = options.iter().find(|o| o.0 == selected).map_or_else(|| "System default".to_string(), |o| o.1.clone());
-        let mic_select = self.select_button_flex("input-device", current, options, 300.0, false, c, cx, |this, v, cx| {
-            this.more.mic_result = None;
-            this.set_rest("voice", "inputDevice", if v.is_empty() { Value::Null } else { json!(v) }, cx);
-        });
-        let testing = self.more.testing;
-        let mic = panel(c).flex_1().min_w_0().gap_2p5().p_3()
-            .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(icon_tile(c.muted, IconName::Mic, 26.0)).child("Microphone"))
-            .child(mic_select)
-            .child(div().flex().items_center().gap_2()
-                .child(btn(c, "mic-test", Some(IconName::AudioWaveform), if testing { "Listening…" } else { "Test" }, Btn::Plain, !testing).on_click(cx.listener(move |this, _, _, cx| {
-                    if !testing {
-                        this.test_mic(cx);
-                    }
-                })))
-                .when_some(self.more.mic_result.as_ref(), |d, r| d.child(result_badge(c, r))));
-        let mut bars = div().flex_1().flex().items_end().gap(px(2.0)).h(px(46.0)).px_2().pb_1().rounded(px(7.0)).bg(c.app);
-        let levels = &self.more.levels;
-        for i in 0..LEVEL_BARS {
-            let v = levels.len().checked_sub(LEVEL_BARS - i).and_then(|j| levels.get(j)).copied();
-            let h = v.map_or(2.0, |v| (v * 12.0).clamp(0.0, 1.0) * 38.0 + 2.0);
-            bars = bars.child(div().flex_1().h(px(h)).rounded_full().bg(if v.is_some() { c.success } else { c.border_strong }));
-        }
-        let level = panel(c).w(px(230.0)).flex_shrink_0().gap_2().p_3()
-            .child(div().flex().items_center().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Input level").child(div().flex_1())
-                .child(div().text_size(px(11.0)).font_weight(FontWeight::NORMAL).text_color(c.subtle).child(if testing { "speak now" } else { "run a test" })))
-            .child(bars);
-        let readback = self.rest_bool("voice", "spokenUpdates", false, cx);
-        let read_toggle = self.toggle("spoken-updates", readback, c, cx, move |this, cx| this.set_rest("voice", "spokenUpdates", json!(!readback), cx));
-        let fish_voice = self.more.inputs.as_ref().map(|i| i.fish_voice.clone());
-        let fish_key = self.more.inputs.as_ref().map(|i| i.fish_key.clone());
-        let has_fish = self.more.has_fish_key.unwrap_or(false);
-        let typed_fish = fish_key.as_ref().is_some_and(|k| !k.read(cx).value().trim().is_empty());
-        let fish_testing = self.more.fish_testing;
-        let key_row = fish_key.map(|input| {
-            let save_input = input.clone();
-            div().flex().items_center().gap_2().pl(px(25.0))
-                .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(c.muted).child("Fish Audio API key"))
-                .when_some(self.more.fish_result.as_ref(), |d, r| d.child(result_badge(c, r)))
-                .when(has_fish && self.more.fish_result.is_none(), |d| d.child(badge(c.success, "Saved in the keychain")))
-                .child(div().w(px(170.0)).child(Input::new(&input)))
-                .child(btn(c, "fish-key-save", None, if has_fish { "Replace" } else { "Save" }, Btn::Plain, typed_fish).on_click(cx.listener(move |this, _, window, cx| {
-                    let value = save_input.read(cx).value().trim().to_string();
-                    if !value.is_empty() {
-                        this.save_fish_key(Some(value), window, cx);
-                    }
-                })))
-                .when(has_fish, |d| d.child(btn(c, "fish-key-remove", None, "Remove", Btn::Ghost, true).on_click(cx.listener(|this, _, window, cx| this.save_fish_key(None, window, cx)))))
-                .child(btn(c, "fish-test", Some(IconName::Volume2), if fish_testing { "Speaking…" } else { "Test" }, Btn::Plain, !fish_testing && (typed_fish || has_fish)).on_click(cx.listener(move |this, _, _, cx| {
-                    if !fish_testing {
-                        this.test_fish(cx);
-                    }
-                })))
-        });
-        let read_row = panel(c).gap_2p5().px_3p5().py_2p5()
-            .child(div().flex().items_center().gap_2p5()
-                .child(Icon::new(IconName::Volume2).size(px(15.0)).text_color(c.subtle))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Spoken updates").children(self.reset_mark("voice.spokenUpdates", c, cx)))
-                    .child(div().text_size(px(11.5)).text_color(c.subtle).child("A short spoken sentence, in a Fish Audio voice, when an agent or task finishes, needs you or fails. Needs a Fish Audio API key.")))
-                .child(read_toggle))
-            .when(readback && self.more.has_fish_key == Some(false), |d| d.child(div().flex().items_center().gap_2().pl(px(25.0))
-                .child(badge(c.warning, "No key"))
-                .child(div().text_size(px(11.5)).text_color(c.subtle).child("Save a Fish Audio API key to hear updates."))))
-            // The voice and the key are live voice's too: usable with updates off.
-            .when_some(fish_voice, |d, input| d.child(div().flex().items_center().gap_2p5().pl(px(25.0))
-                .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(c.muted).child("Voice (Fish Audio reference id)"))
-                .child(div().w(px(280.0)).child(Input::new(&input)))))
-            .children(key_row);
-        let bubble = |provider: &str, text: &str| {
-            div().flex().items_center().gap_2().pl_1().pr_3().py_1().rounded_full().bg(c.hover).text_size(px(12.0)).text_color(c.muted)
-                .child(agent_mark(c, provider, 22.0))
-                .child(Icon::new(IconName::Volume2).size(px(12.0)).text_color(c.accent))
-                .child(text.to_string())
-        };
-        let examples = div().flex().flex_wrap().gap_2().p_3().rounded(px(10.0)).bg(c.app).when(!readback, |d| d.opacity(0.45))
-            .child(bubble("codex", "“Codex in pane 2 needs your OK”"))
-            .child(bubble("claude", "“Task 4 is merged and pushed”"));
-        div().flex().flex_col().gap_4()
-            .child(div().flex().gap_3().child(mic).child(level))
-            .child(panel(c).flex_row().items_center().gap_2p5().px_3().py_2p5().text_size(px(12.0)).text_color(c.muted)
-                .child(Icon::new(IconName::Info).size(px(15.0)).text_color(c.accent))
-                .child(div().flex_1().min_w_0().child("A saved microphone that isn't plugged in stays in the list, marked “not connected”.")))
-            .child(section(c, "Read aloud", Some("examples of what you'd hear".into())))
-            .child(read_row)
-            .child(examples)
-            .child(section(c, "Wake phrase", Some("hands-free".into())))
-            .child(self.wake_card(c, cx))
-    }
-
-    /// Listening for "Hey Jarvis": on or off, and the phrase.
-    fn wake_card(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let supported = crate::wake::supported();
-        let on = supported && self.rest_bool("voice", "wakeWord", false, cx);
-        let toggle = self.toggle("wake-word", on, c, cx, move |this, cx| {
-            if supported {
-                this.set_rest("voice", "wakeWord", json!(!on), cx);
-            }
-        });
-        let phrase = self.more.inputs.as_ref().unwrap().wake_phrase.clone();
-        let hint = if supported {
-            "Say it, then what you need: live voice answers (or, without an API key, Home's orchestrator gets it). It's recognized on this Mac; nothing is sent anywhere until you say it. Saying it, or talking, while winfer speaks stops it."
-        } else {
-            "Only on macOS for now."
-        };
-        panel(c)
-            .child(div().flex().items_center().gap_2p5().px_3p5().py_2p5()
-                .child(Icon::new(IconName::AudioLines).size(px(15.0)).text_color(c.subtle))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Listen for the wake phrase").children(self.reset_mark("voice.wakeWord", c, cx)))
-                    .child(div().text_size(px(11.5)).text_color(c.subtle).whitespace_normal().child(hint)))
-                .child(toggle))
-            .when(on, |d| d.child(card_row(c, "Wake phrase", Some("Two words or more work best: a bare “Jarvis” doesn't count.".into()), div().w(px(190.0)).child(Input::new(&phrase))).border_t_1().border_color(c.border)))
     }
 
     // ───────────────────────── AI ─────────────────────────
@@ -826,7 +822,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{live_connection, voice_tab_for};
+    use super::{assistant_name, live_connection};
 
     #[test]
     fn live_connection_follows_the_choice() {
@@ -838,9 +834,12 @@ mod tests {
     }
 
     #[test]
-    fn search_hits_open_the_right_voice_tab() {
-        assert_eq!(voice_tab_for("Microphone"), "mic");
-        assert_eq!(voice_tab_for("System prompt"), "voice");
-        assert_eq!(voice_tab_for("OpenAI API key"), "live");
+    fn the_assistant_is_named_after_the_wake_phrase() {
+        assert_eq!(assistant_name("Hey Jarvis"), "Jarvis");
+        assert_eq!(assistant_name("OK Alfred"), "Alfred");
+        assert_eq!(assistant_name("hey, friday!"), "Friday");
+        assert_eq!(assistant_name("Jarvis"), "Jarvis");
+        assert_eq!(assistant_name("  "), "Jarvis");
+        assert_eq!(assistant_name("hey !!"), "Hey");
     }
 }

@@ -468,5 +468,60 @@
   "page": "winfer-code",
   "label": "Permission mode",
   "words": "approve ask yolo plan"
+ },
+ {
+  "page": "voice",
+  "label": "Jarvis",
+  "words": "assistant live voice talk conversation hands-free hey"
+ },
+ {
+  "page": "voice",
+  "label": "Listen",
+  "words": "microphone wake phrase shortcut hear"
+ },
+ {
+  "page": "voice",
+  "label": "Think",
+  "words": "connection understands tools realtime chatgpt plan api key"
+ },
+ {
+  "page": "voice",
+  "label": "Speak",
+  "words": "fish audio voice tts answers aloud"
+ },
+ {
+  "page": "voice",
+  "label": "Fish Audio API key",
+  "words": "fish key tts keychain"
+ },
+ {
+  "page": "voice",
+  "label": "Fish Audio voice",
+  "words": "fish reference id voice"
+ },
+ {
+  "page": "voice",
+  "label": "Fish Audio model",
+  "words": "fish model tts s2.1"
+ },
+ {
+  "page": "voice",
+  "label": "Spoken updates",
+  "words": "read aloud speak up on its own reminders"
+ },
+ {
+  "page": "voice",
+  "label": "Wake phrase",
+  "words": "hey jarvis wake word hands-free listen"
+ },
+ {
+  "page": "voice",
+  "label": "Realtime model",
+  "words": "gpt-realtime model api key"
+ },
+ {
+  "page": "voice",
+  "label": "Orchestrator",
+  "words": "home conductor background"
  }
 ]

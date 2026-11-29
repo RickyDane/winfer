@@ -74,7 +74,6 @@ impl Root {
         match page {
             "winfer-code" => Some(self.code_tabs(c, cx)),
             "agents" => Some(self.agents_tabs(c, cx)),
-            "voice" => Some(self.voice_tabs(c, cx)),
             "usage" => {
                 self.swap_machine_usage();
                 let tabs = self.usage_tabs(c, cx);
@@ -92,7 +91,6 @@ impl Root {
     /// Opens the tab of `page` that holds the search hit `label`.
     pub(super) fn open_tab_for_hit(&mut self, page: &str, label: &str) {
         let tab: Option<(&'static str, &'static str)> = match page {
-            "voice" => Some(("voice", super::settings_more::voice_tab_for(label))),
             "agents" => Some(("agents", super::settings_agents::tab_for_label(label))),
             "winfer-code" => {
                 self.harness_page.ui.tab = super::settings_code::tab_for_label(label);

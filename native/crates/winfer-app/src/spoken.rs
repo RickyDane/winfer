@@ -117,8 +117,9 @@ pub struct Event {
 /// What the worker needs from the app, sent along with each event.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
-    /// The Fish Audio voice (reference_id).
+    /// The Fish Audio voice (reference_id) and model; empty for the defaults.
     pub voice: String,
+    pub model: String,
     /// The LLM providers for the rewrite, in the order to try them (settings → AI first); after
     /// them, the voice assistant's OpenAI key, if any.
     pub llm: Vec<String>,
@@ -500,7 +501,7 @@ fn speak(batch: &[Event], config: &Config) {
     }
     let voice = voice_or_default(&config.voice);
     let tts = Instant::now();
-    match fish_tts(&key, voice, &text).and_then(|mp3| {
+    match fish_tts(&key, voice, model_or_default(&config.model), &text).and_then(|mp3| {
         trace(|| format!("fish: {} bytes in {} ms", mp3.len(), tts.elapsed().as_millis()));
         play(&mp3, mark)
     }) {
@@ -572,9 +573,9 @@ pub fn set_api_key(key: Option<String>) -> Result<(), String> {
 
 /// Settings' Test: speaks [`TEST_SENTENCE`] in `voice` with `key` (else the saved one), through the
 /// same speaker as everything else. Blocks until it's heard; the error never contains the key.
-pub fn speak_test(key: Option<String>, voice: &str) -> Result<(), String> {
+pub fn speak_test(key: Option<String>, voice: &str, model: &str) -> Result<(), String> {
     let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).or_else(api_key).ok_or("No Fish Audio API key: enter one first.")?;
-    let mp3 = fish_tts(&key, voice_or_default(voice), TEST_SENTENCE).map_err(|e| e.replace(&key, "…"))?;
+    let mp3 = fish_tts(&key, voice_or_default(voice), model_or_default(model), TEST_SENTENCE).map_err(|e| e.replace(&key, "…"))?;
     play(&mp3, crate::playback::stops())
 }
 
@@ -657,12 +658,18 @@ fn voice_or_default(voice: &str) -> &str {
 }
 
 /// Speaks `text` in voice `reference_id`: the mp3 bytes.
-pub fn fish_tts(key: &str, reference_id: &str, text: &str) -> Result<Vec<u8>, String> {
-    fish_tts_with(&agent(Duration::from_secs(60)), key, reference_id, text, None)
+/// The Fish Audio model to use: the setting (`voice.fishModel`), else [`FISH_MODEL`].
+pub fn model_or_default(model: &str) -> &str {
+    if model.trim().is_empty() { FISH_MODEL } else { model.trim() }
+}
+
+/// Speaks `text` in voice `reference_id` with Fish model `model`: the mp3 bytes.
+pub fn fish_tts(key: &str, reference_id: &str, model: &str, text: &str) -> Result<Vec<u8>, String> {
+    fish_tts_with(&agent(Duration::from_secs(60)), key, reference_id, model, text, None)
 }
 
 /// [`fish_tts`] through `agent`, with Fish's `latency` mode ("balanced": sooner, for live replies).
-fn fish_tts_with(agent: &ureq::Agent, key: &str, reference_id: &str, text: &str, latency: Option<&str>) -> Result<Vec<u8>, String> {
+fn fish_tts_with(agent: &ureq::Agent, key: &str, reference_id: &str, model: &str, text: &str, latency: Option<&str>) -> Result<Vec<u8>, String> {
     let mut body = json!({ "text": text, "reference_id": reference_id, "format": "mp3" });
     if let Some(l) = latency {
         body["latency"] = json!(l);
@@ -672,7 +679,7 @@ fn fish_tts_with(agent: &ureq::Agent, key: &str, reference_id: &str, text: &str,
         .post(FISH_URL)
         .header("Authorization", &format!("Bearer {key}"))
         .header("Content-Type", "application/json")
-        .header("model", FISH_MODEL)
+        .header("model", model)
         .send(&body[..])
         .map_err(|e| format!("couldn't reach Fish Audio: {e}"))?;
     let status = res.status().as_u16();
@@ -897,6 +904,7 @@ struct Job {
     mark: u64,
     epoch: u64,
     voice: String,
+    model: String,
 }
 
 fn stale(mark: u64, epoch: u64) -> bool {
@@ -938,7 +946,7 @@ fn fetch_piece(agent: &ureq::Agent, job: &Job) -> Option<Clip> {
     }
     let key = api_key()?;
     let started = Instant::now();
-    let mp3 = fish_tts_with(agent, &key, voice_or_default(&job.voice), &job.text, Some("balanced")).map_err(|e| eprintln!("live voice: {e}")).ok()?;
+    let mp3 = fish_tts_with(agent, &key, voice_or_default(&job.voice), model_or_default(&job.model), &job.text, Some("balanced")).map_err(|e| eprintln!("live voice: {e}")).ok()?;
     if stale(job.mark, job.epoch) {
         return None;
     }
@@ -959,7 +967,7 @@ pub fn live_session() -> u64 {
 
 /// Speaks a piece of a live reply (from [`Sentences`]) in `voice`, after the pieces before it;
 /// dropped if the user talks over winfer after `mark`. Nothing without a Fish key.
-pub fn live_say(piece: &str, mark: u64, voice: &str) {
+pub fn live_say(piece: &str, mark: u64, voice: &str, model: &str) {
     let text = speakable(piece);
     if text.is_empty() || !live_can_speak() {
         return;
@@ -967,7 +975,7 @@ pub fn live_say(piece: &str, mark: u64, voice: &str) {
     let epoch = LIVE_EPOCH.load(Ordering::SeqCst);
     // Its place in the queue now; filled when Fish answers (in any order).
     let Some(slot) = speaker().queue.lock().ok().map(|mut q| q.reserve(mark, epoch, Instant::now())) else { return };
-    let sent = jobs().lock().ok().is_some_and(|tx| tx.send(Job { slot, text, mark, epoch, voice: voice.to_string() }).is_ok());
+    let sent = jobs().lock().ok().is_some_and(|tx| tx.send(Job { slot, text, mark, epoch, voice: voice.to_string(), model: model.to_string() }).is_ok());
     if !sent && let Ok(mut q) = speaker().queue.lock() {
         q.fill(slot, None);
     }
@@ -1602,10 +1610,17 @@ mod tests {
     }
 
     #[test]
+    fn the_fish_model_defaults_when_unset() {
+        assert_eq!(model_or_default(""), FISH_MODEL);
+        assert_eq!(model_or_default("  "), "s2.1-pro-free");
+        assert_eq!(model_or_default(" s1 "), "s1");
+    }
+
+    #[test]
     fn the_test_needs_a_key_and_says_so() {
         let _one = KEY_LOCK.lock();
         set_api_key(None).unwrap();
-        assert_eq!(speak_test(Some("   ".into()), ""), Err("No Fish Audio API key: enter one first.".into()));
+        assert_eq!(speak_test(Some("   ".into()), "", ""), Err("No Fish Audio API key: enter one first.".into()));
     }
 
     static KEY_LOCK: Mutex<()> = Mutex::new(());
@@ -1622,11 +1637,11 @@ mod tests {
         live_hold_for(session, true);
         for delta in ["Two agents are ", "running right now, one is building ", "the app. The other waits for you. Want me to open it?"] {
             for piece in sentences.push(delta) {
-                live_say(&piece, mark, "");
+                live_say(&piece, mark, "", "");
             }
             std::thread::sleep(Duration::from_millis(80));
         }
-        live_say(&sentences.finish().unwrap_or_default(), mark, "");
+        live_say(&sentences.finish().unwrap_or_default(), mark, "", "");
         live_hold_for(session, false);
         while !crate::playback::is_playing() {
             assert!(started.elapsed() < Duration::from_secs(15), "nothing played");
@@ -1644,7 +1659,7 @@ mod tests {
     #[ignore]
     fn fish_live() {
         let key = env_key();
-        let mp3 = fish_tts(&key, DEFAULT_VOICE, "Task 4 is merged and pushed. I'm keeping an eye on the build.").expect("Fish Audio call");
+        let mp3 = fish_tts(&key, DEFAULT_VOICE, FISH_MODEL, "Task 4 is merged and pushed. I'm keeping an eye on the build.").expect("Fish Audio call");
         assert!(mp3.len() > 1000, "only {} bytes", mp3.len());
         let path = std::env::temp_dir().join("winfer-fish-test.mp3");
         std::fs::write(&path, &mp3).unwrap();

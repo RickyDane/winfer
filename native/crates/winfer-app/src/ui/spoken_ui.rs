@@ -33,6 +33,7 @@ impl Root {
         let prompts = s.all_panes().filter_map(|p| p.prompt.as_deref()).take(10);
         Config {
             voice: voice.and_then(|v| v["fishVoice"].as_str()).unwrap_or_default().trim().to_string(),
+            model: voice.and_then(|v| v["fishModel"].as_str()).unwrap_or_default().trim().to_string(),
             llm: self.llm_providers(cx),
             llm_off: voice.and_then(|v| v["writer"].as_str()) == Some("off"),
             lang: spoken::language(goals.chain(prompts)),

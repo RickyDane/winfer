@@ -919,6 +919,15 @@ mod settings_search_tests {
     }
 
     #[test]
+    fn the_voice_page_is_found_by_what_it_holds() {
+        for q in ["Jarvis", "Listen", "Think", "Speak", "Fish model", "Fish Audio API key", "Spoken updates", "Wake phrase", "System prompt", "Microphone", "OpenAI API key", "Realtime model", "Orchestrator"] {
+            let hits = search_settings(q);
+            // Among the first hits ("System prompt" is also a label on Agents).
+            assert!(hits.iter().take(3).any(|h| h.0 == "voice"), "{q}: {hits:?}");
+        }
+    }
+
+    #[test]
     fn winfer_provider_is_always_ordered_first() {
         use crate::model::{AgentProvider, AppState};
         use winfer_backend::providers::Provider;
