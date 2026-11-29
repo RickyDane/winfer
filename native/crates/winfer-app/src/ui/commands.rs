@@ -6,6 +6,10 @@ use crate::model::Overlay;
 use crate::model::layout::{Preset, PRESETS, build_preset, equalize, resize_pane, swap_leaves};
 use std::sync::LazyLock;
 
+#[path = "command_results.rs"]
+mod results;
+pub(in crate::ui) use results::{Checked, open_editor};
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaneRef {
     Focused,
@@ -73,6 +77,12 @@ pub enum Command {
     BrowserUndock,
     ToggleSidebar,
     ToggleBrowser,
+    /// Shows (true) or hides the sidebar.
+    SetSidebar(bool),
+    /// Shows (true) or hides the side panel.
+    SetBrowser(bool),
+    /// Whether new agents in the active workspace get their own worktree.
+    SetWorktrees(bool),
     SidePanel { panel: SidePanel, show: bool },
     Palette(Option<String>),
     CheatSheet,
@@ -816,30 +826,9 @@ impl Root {
                 });
             }
             C::SetModel { target, model } => {
-                let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| self.state.read(cx).pane(&id).cloned()) else { return };
-                let provider = self.state.read(cx).providers.iter().find(|p| p.id == pane.provider).cloned();
-                let Some(provider) = provider.filter(|p| p.model_arg.is_some() && pane.model != model) else { return };
-                match (&provider.model_command, &model) {
-                    (Some(command), Some(m)) => {
-                        if let Some(session) = SESSIONS.get(&pane.id) {
-                            session.send(&format!("{}\r", command.replace("{model}", m)));
-                        }
-                        self.update_state(cx, |s| {
-                            if let Some(p) = s.pane_mut(&pane.id) {
-                                p.model = model.clone();
-                            }
-                        });
-                    }
-                    _ => {
-                        self.update_state(cx, |s| {
-                            if let Some(p) = s.pane_mut(&pane.id) {
-                                p.model = model.clone();
-                                p.resume = true;
-                                p.prompt = None;
-                            }
-                        });
-                        self.restart_pane(&pane.id, cx);
-                    }
+                let Some(id) = self.resolve_pane(&target, cx) else { return };
+                if let Err(e) = self.set_pane_model(&id, model.as_deref(), false, cx) {
+                    self.toast_err("Couldn't switch the model", e, cx);
                 }
             }
             C::Split { dir } => {
@@ -930,11 +919,9 @@ impl Root {
                 self.execute(C::Archive { target: PaneRef::Focused, restore }, window, cx);
             }
             C::InterruptAll => {
-                let panes: Vec<Pane> = self.state.read(cx).active().map(|w| w.panes.iter().filter(|p| !p.archived).cloned().collect()).unwrap_or_default();
-                for pane in &panes {
-                    if let Some(session) = SESSIONS.get(&pane.id) {
-                        session.send(if pane.provider == "shell" { "\x03" } else { "\x1b" });
-                    }
+                let panes: Vec<String> = self.state.read(cx).active().map(|w| w.panes.iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default();
+                for id in &panes {
+                    let _ = self.interrupt_pane(id, cx);
                 }
                 self.update_state(cx, |s| {
                     let ws = s.active_workspace_id.clone();
@@ -948,25 +935,19 @@ impl Root {
                 }
             }
             C::Interrupt(target) => {
-                let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| self.state.read(cx).pane(&id).cloned()) else { return };
-                if let Some(session) = SESSIONS.get(&pane.id) {
-                    session.send(if pane.provider == "shell" { "\x03" } else { "\x1b" });
+                if let Some(id) = self.resolve_pane(&target, cx) {
+                    let _ = self.interrupt_pane(&id, cx);
                 }
             }
             C::Approve(target) => {
-                let s = self.state.read(cx);
-                let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| s.pane(&id).cloned()) else { return };
-                let input = s.providers.iter().find(|p| p.id == pane.provider).and_then(|p| p.approve_input.clone()).unwrap_or_else(|| "\r".to_string());
-                if let Some(session) = SESSIONS.get(&pane.id) {
-                    session.send(&input);
+                if let Some(id) = self.resolve_pane(&target, cx) {
+                    let _ = self.approve_pane(&id, false, cx);
                 }
             }
             C::Broadcast { text, submit, pane_ids } => {
-                let targets = pane_ids.unwrap_or_else(|| {
-                    self.state.read(cx).active().map(|w| w.panes.iter().filter(|p| !p.archived && p.provider != "shell").map(|p| p.id.clone()).collect()).unwrap_or_default()
-                });
+                let targets = pane_ids.unwrap_or_else(|| self.broadcast_targets(cx));
                 for id in targets {
-                    self.type_into(&id, &text, submit, cx);
+                    let _ = self.send_text(&id, &text, submit, cx);
                 }
             }
             C::Search => {
@@ -975,7 +956,7 @@ impl Root {
             }
             C::SendText { target, text, submit } => {
                 if let Some(id) = self.resolve_pane(&target, cx) {
-                    self.type_into(&id, &text, submit, cx);
+                    let _ = self.send_text(&id, &text, submit, cx);
                 }
             }
             C::ShowChanges(target) => {
@@ -1005,7 +986,9 @@ impl Root {
                 let editor = editor.or_else(|| self.state.read(cx).editor.clone());
                 self.open_in_editor(path, editor, cx);
             }
-            C::NextAttention => self.next_attention(cx),
+            C::NextAttention => {
+                self.next_attention(cx);
+            }
             C::LayoutEqualize => self.update_layout(cx, |layout, _, _| *layout = layout.as_ref().map(equalize)),
             C::LayoutPreset(preset) => self.update_layout(cx, |layout, zoomed, index| {
                 *index = match preset {
@@ -1066,6 +1049,11 @@ impl Root {
                     w.use_worktrees = !w.use_worktrees;
                 }
             }),
+            C::SetWorktrees(on) => self.update_state(cx, |s| {
+                if let Some(w) = s.active_mut() {
+                    w.use_worktrees = on;
+                }
+            }),
             C::BrowserOpen { url, new_tab } => {
                 self.update_state(cx, |s| {
                     s.browser_open = true;
@@ -1109,6 +1097,8 @@ impl Root {
             }
             C::ToggleSidebar => self.update_state(cx, |s| s.sidebar_open = !s.sidebar_open),
             C::ToggleBrowser => self.update_state(cx, |s| s.browser_open = !s.browser_open),
+            C::SetSidebar(show) => self.update_state(cx, |s| s.sidebar_open = show),
+            C::SetBrowser(show) => self.update_state(cx, |s| s.browser_open = show),
             C::SidePanel { panel, show } => self.update_state(cx, |s| {
                 if !show && s.browser_open && s.side_panel() == panel {
                     s.browser_open = false;
@@ -1186,13 +1176,18 @@ impl Root {
             C::RedeemReset { key, credit } => self.confirm_reset(key, credit, window, cx),
             C::ClaudeLimitReset(key) => self.claude_limit_reset(key, cx),
             C::PluginTool { id, args } => self.run_plugin_tool(&id, args, window, cx),
-            C::RecipeLoad(id) => self.load_recipe(&id, window, cx),
+            C::RecipeLoad(id) => {
+                if let Err(e) = self.load_recipe(&id, window, cx) {
+                    self.toast(e, cx);
+                }
+            }
             C::Unavailable(name) => self.toast(format!("{name} isn't in the native build yet."), cx),
         }
         cx.notify();
     }
 
-    fn next_attention(&mut self, cx: &mut Context<Self>) {
+    /// Focuses the next pane that needs the user (asking first, then unseen results); which one.
+    pub(super) fn next_attention(&mut self, cx: &mut Context<Self>) -> Option<Pane> {
         let s = self.state.read(cx);
         let all: Vec<Pane> = s.workspaces.iter().flat_map(|w| w.layout.as_ref().map(leaves).unwrap_or_default().into_iter().filter_map(|id| w.panes.iter().find(|p| p.id == id).cloned())).collect();
         let focused = s.focused_pane_id.clone();
@@ -1204,7 +1199,7 @@ impl Root {
             if d == 0 { len } else { d }
         };
         let next = all.iter().enumerate().filter(|(_, p)| rank(p) < 2 && Some(&p.id) != focused.as_ref()).min_by_key(|(i, p)| (rank(p), distance(*i))).map(|(_, p)| p.clone());
-        let Some(next) = next else { return };
+        let next = next?;
         self.update_state(cx, |s| {
             if next.workspace_id != s.active_workspace_id {
                 s.set_active_workspace(&next.workspace_id);
@@ -1212,23 +1207,12 @@ impl Root {
             s.focus_pane(&next.id);
         });
         self.focused_view = None;
+        Some(next)
     }
 
     pub(super) fn open_in_editor(&mut self, path: String, editor: Option<String>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let result = tauri::async_runtime::spawn(async move {
-                let list = winfer_backend::editors::editors_list().await;
-                let list = serde_json::to_value(list).unwrap_or(Value::Null);
-                let chosen = editor.or_else(|| list.as_array()?.first()?["id"].as_str().map(str::to_string)).ok_or_else(|| "No code editor found.".to_string())?;
-                winfer_backend::editors::editor_open(chosen, path).await.map_err(|e| e.to_string())
-            })
-            .await;
-            let failure = match result {
-                Ok(Ok(_)) => None,
-                Ok(Err(err)) => Some(err),
-                Err(err) => Some(err.to_string()),
-            };
-            if let Some(err) = failure {
+            if let Err(err) = open_editor(path, editor).await {
                 let _ = this.update(cx, |this, cx| this.toast(err, cx));
             }
         })

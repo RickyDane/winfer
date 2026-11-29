@@ -195,17 +195,7 @@ impl CodeModel {
                         }
                     }
                 }
-                Msg::Input(data) => {
-                    let mut draft = std::mem::take(&mut self.draft);
-                    let before = draft.clone();
-                    let items = self.state.items.len();
-                    type_into(&mut self.state, &mut draft, &data);
-                    self.note_new_user_messages(items, cx);
-                    if draft != before {
-                        self.draft_rev += 1;
-                    }
-                    self.draft = draft;
-                }
+                Msg::Input(data) => self.input(&data, cx),
             }
         }
         self.flush(cx);
@@ -297,6 +287,46 @@ impl CodeModel {
         self.note_new_user_messages(items, cx);
         self.flush(cx);
         cx.notify();
+    }
+
+    /// Keys typed into the pane from outside it, read like its terminal UI reads them (see `type_into`).
+    fn input(&mut self, data: &str, cx: &mut Context<Self>) {
+        let mut draft = std::mem::take(&mut self.draft);
+        let before = draft.clone();
+        let items = self.state.items.len();
+        type_into(&mut self.state, &mut draft, data);
+        self.note_new_user_messages(items, cx);
+        if draft != before {
+            self.draft_rev += 1;
+        }
+        self.draft = draft;
+    }
+
+    /// A message from outside the chat (send_to_pane, broadcast): sent as a message (steering a
+    /// running turn) or run as a slash command, leaving the user's draft alone; with `submit`
+    /// false, added to the composer instead. Whether it went anywhere.
+    pub fn send_text(&mut self, text: &str, submit: bool, cx: &mut Context<Self>) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        if !submit {
+            if !self.draft.is_empty() && !self.draft.ends_with(char::is_whitespace) {
+                self.draft.push(' ');
+            }
+            self.draft.push_str(text);
+            self.draft_rev += 1;
+            cx.notify();
+            return true;
+        }
+        if super::commands::run_command(text, &mut self.state).is_some() {
+            self.flush(cx);
+            cx.notify();
+            return true;
+        }
+        let items = self.state.items.len();
+        self.submit(text, None, cx);
+        self.state.items.len() > items
     }
 
     pub fn set_draft(&mut self, text: String) {

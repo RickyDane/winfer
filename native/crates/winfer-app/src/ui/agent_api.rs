@@ -237,8 +237,19 @@ impl Root {
                     return Outcome::Done(Err("Every coding job is a task: use start_task (it starts the agent and its card on Home). Chores that change no project code aren't tasks and need no new workspace: run them in your own shell here, or on a paired machine with spawn_remote_agent (worktree: false) or send_to_pane.".to_string()));
                 }
                 t => {
-                    if let Some(result) = self.orchestrator_action(pane_id, &ws.id, t, a, window, cx) {
-                        return Outcome::Done(result);
+                    match self.orchestrator_action(pane_id, &ws.id, t, a, window, cx) {
+                        Some(super::commands::Checked::Done(result)) => return Outcome::Done(result),
+                        Some(super::commands::Checked::Later(task)) => {
+                            let call = call.to_string();
+                            cx.spawn(async move |_, _| {
+                                let result = task.await;
+                                let ok = result.is_ok();
+                                respond(&call, ok, result.unwrap_or_else(|e| e));
+                            })
+                            .detach();
+                            return Outcome::Later;
+                        }
+                        None => {}
                     }
                 }
             }
@@ -378,7 +389,12 @@ impl Root {
         let (ws, me) = {
             let s = self.state.read(cx);
             let ws = s.active().cloned().ok_or("There's no workspace open.")?;
-            let focused = ws.panes.iter().find(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str())).or_else(|| ws.panes.iter().find(|p| p.provider != "shell"));
+            // The pane asked about, else the focused one, else the first agent's.
+            let named = match a["pane"].is_null() || a["pane"] == "" || a["pane"] == "focused" {
+                true => None,
+                false => Some(resolve_any(s, &ws, &a["pane"])?.1),
+            };
+            let focused = named.as_ref().or_else(|| ws.panes.iter().find(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str()))).or_else(|| ws.panes.iter().find(|p| p.provider != "shell"));
             let me = Pane { id: "voice".into(), provider: focused.map_or_else(String::new, |p| p.provider.clone()), account_id: focused.and_then(|p| p.account_id.clone()), cwd: ws.root_dir.clone(), ..Default::default() };
             (ws, me)
         };
@@ -453,11 +469,11 @@ impl Root {
                 if text.is_empty() {
                     return Err("text is empty".to_string());
                 }
-                self.type_into(&pane.id, text, a["submit"] != false, cx);
+                let sent = self.send_text(&pane.id, text, a["submit"] != false, cx)?;
                 let target = describe(self.state.read(cx), ws, &pane);
                 let line: String = text.lines().next().unwrap_or("").chars().take(80).collect();
                 self.update_state(cx, |s| s.log_activity(&ws.id, format!("{who} → {target}: {line}"), Some(me.provider.clone())));
-                Ok(format!("Sent to {target}."))
+                Ok(sent)
             }
             "spawn_agent" => {
                 let wanted = a["provider"].as_str().unwrap_or_default();
@@ -478,7 +494,11 @@ impl Root {
                     workspace_id: Some(ws.id.clone()),
                     prompt: a["prompt"].as_str().map(str::to_string),
                     worktree: a["worktree"].as_bool(),
-                    model: a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "default").map(str::to_string),
+                    model: match a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "default") {
+                        // A model as said ("haiku") becomes the spec or id the agent takes.
+                        Some(m) => self.resolve_model_for(&provider.id, None, m, false, cx)?.spec,
+                        None => None,
+                    },
                     effort: a["effort"].as_str().map(str::trim).filter(|e| !e.is_empty() && *e != "default").map(str::to_string),
                     split_from: Some(me.id.clone()).filter(|id| ws.panes.iter().any(|p| p.id == *id)),
                     ..Default::default()
