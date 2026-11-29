@@ -17,9 +17,8 @@ const MIN_SPEECH: f32 = 0.006;
 const HANGOVER: f32 = 1.5;
 /// A request ends after a pause (`ears::END_PAUSE` or the setting) once something was said, or at
 /// the latest after `MAX_REQUEST`.
-const MAX_REQUEST: f32 = 30.0;
 /// How long to wait for a request after a bare wake phrase.
-const WAIT_REQUEST: f32 = 6.0;
+const WAIT_REQUEST: f32 = 15.0;
 /// Once it's over, how long the recognizer gets to catch up with its final transcript.
 const FINISH_WAIT: f32 = 2.0;
 /// Talking over winfer: louder than twice the speakers' recent peak in the mic (and at least
@@ -278,7 +277,7 @@ impl Detector {
         let said = !c.woken || !c.request().is_empty();
         // Without the phrase there's no request to wait for.
         let pause = if c.woken { ears::pause_after(&c.request(), self.pause) } else { ears::STOP_PAUSE };
-        let over = c.elapsed >= MAX_REQUEST || (c.quiet >= pause.as_secs_f32() && (said || c.elapsed >= WAIT_REQUEST));
+        let over = c.elapsed >= ears::MAX_REQUEST.as_secs_f32() || (c.quiet >= pause.as_secs_f32() && (said || c.elapsed >= WAIT_REQUEST));
         if over {
             // The recognizer lags the audio: stop feeding it and wait for its final transcript.
             c.finishing = Some(0.0);
@@ -467,16 +466,16 @@ mod tests {
         let mut d = Detector::new(DEFAULT_PHRASE);
         assert_eq!(d.text(1, "Hey Jarvis", false), Some(Action::Woke(String::new())));
         // Quiet: it waits a few seconds before giving up with nothing.
-        assert!(run(&mut d, 30, 0.002, false).is_empty());
-        let end = run(&mut d, 60, 0.002, false);
+        assert!(run(&mut d, 140, 0.002, false).is_empty());
+        let end = run(&mut d, 40, 0.002, false);
         assert_eq!(end, [Action::Request(String::new())]);
     }
 
     #[test]
-    fn requests_are_cut_off_at_thirty_seconds() {
+    fn requests_are_cut_off_at_a_minute() {
         let mut d = Detector::new(DEFAULT_PHRASE);
         d.text(1, "hey jarvis tell me", false);
-        let actions = run(&mut d, 321, 0.1, false);
+        let actions = run(&mut d, 630, 0.1, false);
         assert_eq!(actions, [Action::Request("tell me".into())]);
     }
 

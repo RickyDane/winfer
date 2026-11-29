@@ -71,8 +71,9 @@ private final class Session {
     var text = ""
     var earlier = ""
     var transcript = Transcript()
-    /// Recognitions in a row that ended without anything new.
+    /// Recognitions in a row that ended at once without anything new.
     var emptyTasks = 0
+    var taskStarted = Date()
     var stopping = false
     var ended = false
 
@@ -116,25 +117,27 @@ private final class Session {
 
     func recognize(_ rec: SFSpeechRecognizer) {
         let req = request
+        taskStarted = Date()
         task = rec.recognitionTask(with: req) { [weak self] result, error in
             queue.async {
                 // An earlier recognition's late callbacks don't count.
                 guard let self, !self.ended, req === self.request else { return }
                 if let result {
                     self.text = joined(self.earlier, self.transcript.take(result))
+                    self.emit(0, self.text)
                     if result.isFinal {
                         if self.carryOn() { return }
                         self.emit(1, self.text)
                         return self.finish()
                     }
-                    self.emit(0, self.text)
                 }
                 if let error {
                     // "No speech detected" (1110) after a release isn't worth an error; the rest is.
                     let ns = error as NSError
                     let noSpeech = ns.domain == "kAFAssistantErrorDomain" && ns.code == 1110
-                    // Quiet after something was said: the user may still be thinking.
-                    if noSpeech && !self.text.isEmpty && self.carryOn() { return }
+                    // Quiet, before or after something was said: the user may still be thinking.
+                    // Whoever listens decides when it has waited long enough.
+                    if noSpeech && self.carryOn() { return }
                     if self.text.isEmpty && !(self.stopping && noSpeech) {
                         self.emit(2, error.localizedDescription)
                     }
@@ -146,17 +149,16 @@ private final class Session {
     }
 
     /// The recognizer ended on its own while still listening: another one takes over, and its words
-    /// follow what was heard. Not when it keeps ending with nothing new.
+    /// follow what was heard. Not when it keeps ending at once with nothing new.
     func carryOn() -> Bool {
         guard !stopping, let rec = recognizer, rec.isAvailable else { return false }
-        emptyTasks = text == earlier ? emptyTasks + 1 : 0
-        guard emptyTasks <= 3 else { return false }
+        emptyTasks = text == earlier && Date().timeIntervalSince(taskStarted) < 1 ? emptyTasks + 1 : 0
+        guard emptyTasks < 3 else { return false }
         earlier = text
         transcript = Transcript()
         request = SFSpeechAudioBufferRecognitionRequest()
         prepareRequest(rec)
         recognize(rec)
-        emit(0, text)
         return true
     }
 

@@ -5,7 +5,7 @@ use super::Event;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::mpsc;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::SpeechRecognition::{
     SpeechContinuousRecognitionCompletedEventArgs, SpeechContinuousRecognitionResultGeneratedEventArgs, SpeechContinuousRecognitionSession,
     SpeechRecognitionHypothesisGeneratedEventArgs, SpeechRecognitionResultStatus, SpeechRecognizer,
@@ -90,6 +90,8 @@ fn run(tx: &async_channel::Sender<Event>, ctl: mpsc::Receiver<Ctl>) -> windows::
         }))?;
     }
     let session: SpeechContinuousRecognitionSession = recognizer.ContinuousRecognitionSession()?;
+    // By itself the session gives up after 20 s of quiet; the follow-up window waits longer.
+    session.SetAutoStopSilenceTimeout(TimeSpan { Duration: 90 * 10_000_000 })?;
     {
         let (heard, tx) = (heard.clone(), tx.clone());
         session.ResultGenerated(&TypedEventHandler::<SpeechContinuousRecognitionSession, SpeechContinuousRecognitionResultGeneratedEventArgs>::new(move |_, args| {

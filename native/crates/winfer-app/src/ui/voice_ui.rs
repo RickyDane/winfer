@@ -227,6 +227,10 @@ impl Root {
                 };
                 let level = crate::voice::resample::rms(&chunk);
                 samples.extend_from_slice(&chunk);
+                // The long wait before speech isn't sent along.
+                if !endpoint.spoke() {
+                    samples.drain(..samples.len().saturating_sub(2 * crate::voice::io::RATE as usize));
+                }
                 match endpoint.level(level, chunk.len() as f32 / rate) {
                     Some(End::Quiet) => return Ok(None),
                     Some(End::Said(_)) => break,

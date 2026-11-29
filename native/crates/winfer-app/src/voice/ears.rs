@@ -24,12 +24,12 @@ pub fn pause_after(request: &str, pause: Duration) -> Duration {
     let opener = request.trim_start().get(..2).is_some_and(|s| s.eq_ignore_ascii_case("ok"));
     if !opener && crate::wake::detect::dismissal(request) { pause.min(STOP_PAUSE) } else { pause }
 }
-/// A request is cut off after this long.
-pub const MAX_REQUEST: Duration = Duration::from_secs(30);
+/// A request is cut off this long after it was first heard.
+pub const MAX_REQUEST: Duration = Duration::from_secs(60);
 /// How long the shortcut or wave button waits for the user to start talking.
-pub const WAIT_SPEECH: Duration = Duration::from_secs(8);
+pub const WAIT_SPEECH: Duration = Duration::from_secs(20);
 /// How long the follow-up window stays open after Jarvis answered.
-pub const FOLLOW_UP: Duration = Duration::from_secs(18);
+pub const FOLLOW_UP: Duration = Duration::from_secs(45);
 
 /// Words the recognizer should expect (SFSpeechRecognizer's contextualStrings, OpenAI's prompt):
 /// the wake phrase, winfer's and git's terms, agents and models, and the open workspaces. German
@@ -71,12 +71,13 @@ pub struct TextEndpoint {
     wait: Duration,
     pause: Duration,
     text: String,
+    first: Option<Instant>,
     last: Option<Instant>,
 }
 
 impl TextEndpoint {
     pub fn new(now: Instant, wait: Duration) -> Self {
-        Self { started: now, wait, pause: END_PAUSE, text: String::new(), last: None }
+        Self { started: now, wait, pause: END_PAUSE, text: String::new(), first: None, last: None }
     }
 
     pub fn with_pause(self, pause: Duration) -> Self {
@@ -89,6 +90,7 @@ impl TextEndpoint {
         if text != self.text {
             self.text = text.to_string();
             if !text.is_empty() {
+                self.first.get_or_insert(now);
                 self.last = Some(now);
             }
         }
@@ -101,7 +103,7 @@ impl TextEndpoint {
     /// Whether it's over (call it every few hundred ms).
     pub fn tick(&self, now: Instant) -> Option<End> {
         match self.last {
-            _ if now.duration_since(self.started) >= MAX_REQUEST => Some(self.finish()),
+            _ if self.first.is_some_and(|f| now.duration_since(f) >= MAX_REQUEST) => Some(self.finish()),
             Some(last) if now.duration_since(last) >= pause_after(&self.text, self.pause) => Some(self.finish()),
             None if now.duration_since(self.started) >= self.wait => Some(End::Quiet),
             _ => None,
@@ -122,6 +124,8 @@ pub struct EnergyEndpoint {
     wait: f32,
     pause: f32,
     elapsed: f32,
+    /// Since speech was first heard.
+    talking: f32,
     speech: f32,
     quiet: f32,
 }
@@ -131,7 +135,7 @@ const MIN_SPEECH_SECS: f32 = 0.25;
 
 impl EnergyEndpoint {
     pub fn new(wait: Duration) -> Self {
-        Self { gate: Default::default(), wait: wait.as_secs_f32(), pause: END_PAUSE.as_secs_f32(), elapsed: 0.0, speech: 0.0, quiet: 0.0 }
+        Self { gate: Default::default(), wait: wait.as_secs_f32(), pause: END_PAUSE.as_secs_f32(), elapsed: 0.0, talking: 0.0, speech: 0.0, quiet: 0.0 }
     }
 
     pub fn with_pause(self, pause: Duration) -> Self {
@@ -148,9 +152,16 @@ impl EnergyEndpoint {
             self.quiet = 0.0;
         } else {
             self.quiet += secs;
+            // Scattered clicks over a long wait don't add up to speech.
+            if !self.spoke() && self.quiet >= 1.0 {
+                self.speech = 0.0;
+            }
         }
-        let spoke = self.speech >= MIN_SPEECH_SECS;
-        if self.elapsed >= MAX_REQUEST.as_secs_f32() || (spoke && self.quiet >= self.pause) {
+        let spoke = self.spoke();
+        if spoke {
+            self.talking += secs;
+        }
+        if self.talking >= MAX_REQUEST.as_secs_f32() || (spoke && self.quiet >= self.pause) {
             return Some(if spoke { End::Said(String::new()) } else { End::Quiet });
         }
         (!spoke && self.elapsed >= self.wait).then_some(End::Quiet)
@@ -260,15 +271,15 @@ mod tests {
     fn nothing_said_closes_quietly() {
         let t0 = Instant::now();
         let e = TextEndpoint::new(t0, FOLLOW_UP);
-        assert_eq!(e.tick(t0 + Duration::from_secs(17)), None, "the follow-up window stays open");
+        assert_eq!(e.tick(t0 + Duration::from_secs(44)), None, "the follow-up window stays open");
         assert_eq!(e.tick(t0 + FOLLOW_UP), Some(End::Quiet));
         assert_eq!(e.finish(), End::Quiet);
         // A long request is cut off.
         let mut e = TextEndpoint::new(t0, WAIT_SPEECH);
-        for s in 0..40 {
+        for s in 5..70 {
             e.text(t0 + Duration::from_secs(s), &"word ".repeat(s as usize + 1));
         }
-        assert!(matches!(e.tick(t0 + MAX_REQUEST), Some(End::Said(_))));
+        assert!(matches!(e.tick(t0 + Duration::from_secs(5) + MAX_REQUEST), Some(End::Said(_))));
     }
 
     #[test]
@@ -281,7 +292,15 @@ mod tests {
         assert_eq!(run(&mut e, 20, 0.002), None, "a pause to think");
         assert_eq!(run(&mut e, 10, 0.002), Some(End::Said(String::new())));
         let mut e = EnergyEndpoint::new(FOLLOW_UP);
-        assert_eq!(run(&mut e, 300, 0.002), Some(End::Quiet));
+        assert_eq!(run(&mut e, 440, 0.002), None);
+        assert_eq!(run(&mut e, 20, 0.002), Some(End::Quiet));
+        // Clicks far apart stay clicks.
+        let mut e = EnergyEndpoint::new(FOLLOW_UP);
+        for _ in 0..5 {
+            assert_eq!(e.level(0.2, 0.1), None);
+            assert_eq!(run(&mut e, 20, 0.002), None);
+        }
+        assert!(!e.spoke());
         // A click isn't speech.
         let mut e = EnergyEndpoint::new(Duration::from_secs(3));
         run(&mut e, 10, 0.002);
