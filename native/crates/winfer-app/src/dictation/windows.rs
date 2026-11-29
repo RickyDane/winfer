@@ -22,7 +22,7 @@ static CURRENT: Mutex<Option<mpsc::Sender<Ctl>>> = Mutex::new(None);
 /// HRESULT when "Online speech recognition" is off in Settings → Privacy → Speech.
 const PRIVACY_DECLINED: i32 = 0x80045509_u32 as i32;
 
-pub fn start(tx: async_channel::Sender<Event>) {
+pub fn start(_input_device: Option<&str>, tx: async_channel::Sender<Event>) {
     let (ctl_tx, ctl_rx) = mpsc::channel();
     if let Some(prev) = CURRENT.lock().replace(ctl_tx) {
         let _ = prev.send(Ctl::Cancel);
