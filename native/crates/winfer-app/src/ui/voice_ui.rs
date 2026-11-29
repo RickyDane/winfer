@@ -96,6 +96,12 @@ impl Root {
     }
 
     /// A conversation is going on (the title bar's wave button lights up).
+    /// Whether a voice request's answer is still being written or spoken, or anything else Jarvis
+    /// has to say.
+    pub(super) fn voice_speaking(&self) -> bool {
+        self.voice.talk.open() || crate::spoken::live_active() || crate::playback::is_playing()
+    }
+
     pub(super) fn voice_on(&self) -> bool {
         self.voice.active || self.voice.ear != Ear::Off
     }

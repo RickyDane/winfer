@@ -39,7 +39,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 }
 
 /// Tools the model must confirm with the user before running.
-const DESTRUCTIVE: [&str; 5] = ["close_pane", "close_all_panes", "discard_worktree", "merge_worktree", "interrupt_all"];
+const DESTRUCTIVE: [&str; 6] = ["close_pane", "close_all_panes", "discard_worktree", "merge_worktree", "interrupt_all", "update_app"];
 
 /// The agent tools, described for voice (no calling pane: "the user's workspace").
 pub fn agent_tools() -> Vec<Value> {
@@ -233,9 +233,9 @@ pub fn clean(tool: &Value) -> Value {
     })
 }
 
-/// Whether a registry tool needs the user's yes first.
+/// Whether a tool needs the user's yes first (`update_app` only to install).
 pub fn needs_confirmation(name: &str, args: &Value) -> bool {
-    DESTRUCTIVE.contains(&name) && args["confirmed"] != true
+    DESTRUCTIVE.contains(&name) && args["confirmed"] != true && !(name == "update_app" && args["action"] != "install")
 }
 
 /// A pane argument as a command target: a number, an id, or the focused pane.

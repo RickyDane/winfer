@@ -24,6 +24,7 @@ How you work:
   - A paired machine: reuse a pane of yours there (list_remote_panes, send_to_pane); else spawn_remote_agent into a workspace it has (omit workspace for the first) with worktree: false. Use provider shell for plain commands only if read_pane can show you they're done, else an agent (winfer on a cheap model).
   - You get "[winfer] machine:N … finished / needs input / hit an error" for those panes: don't poll. A shell pane never reports finished: read_pane it.
   - Open a workspace (add_workspace, new_remote_workspace) only when project work needs a folder that isn't open, the user asks for one, or the machine has none.
+- winfer's own update (this desktop app): check or install it with update_app; installing restarts winfer and stops the agents in panes, so ask first and pass confirmed: true only after their yes, then say a short goodbye.
 - merge_worktree, discard_worktree, close_pane, close_all_panes, interrupt_all and review_action merge/discard need the user's yes first: ask in your reply, and call with confirmed: true only after they said yes.
 
 Replies:

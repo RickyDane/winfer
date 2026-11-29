@@ -1884,6 +1884,7 @@ impl Root {
         let agent = home_settings(self.state.read(cx)).task_agent;
         let mut tools = home_tools(pane_id == CONDUCTOR, agent.as_deref());
         tools.extend(ui_tools(&self.voice_context(cx).providers));
+        tools.push(super::updates_ui::update_app_tool());
         tools
     }
 

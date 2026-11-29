@@ -4,9 +4,11 @@
 use super::commands::{Command, Toast, ToastKind};
 use super::*;
 use crate::backend;
-use crate::updates::{self, Channel, ReleaseChanges};
-use serde_json::json;
+use crate::updates::{self, Channel, Feed, Release, ReleaseChanges};
+use crate::voice::{CONDUCTOR, HomePane, home_pane};
+use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,6 +34,119 @@ pub(super) struct Available {
 pub(super) struct Progress {
     got: AtomicU64,
     total: AtomicU64,
+}
+
+/// The orchestrators' (and so voice's) tool to update this app.
+pub(super) const UPDATE_APP: &str = "update_app";
+/// How long all has to be quiet (the turn over, nothing being said) before a restart `update_app`
+/// asked for, and the longest it waits for that.
+const RESTART_QUIET: Duration = Duration::from_secs(4);
+const RESTART_WAIT: Duration = Duration::from_secs(120);
+const MAX_LISTED: usize = 10;
+
+/// What the channel's feed has for this build.
+enum Lookup {
+    UpToDate,
+    /// A newer version, without a build for this platform.
+    NoBuild(String),
+    Available(Available),
+}
+
+/// `releases` (for the notes) is only asked for when there's an update.
+fn look_up(feed: Option<Feed>, current: &str, releases: impl FnOnce() -> Vec<Release>) -> Lookup {
+    let Some(feed) = feed else { return Lookup::UpToDate };
+    let Some(bundle) = updates::offered(&feed, current) else {
+        let newer = updates::compare_versions(&feed.version, current) == std::cmp::Ordering::Greater;
+        return if newer { Lookup::NoBuild(feed.version) } else { Lookup::UpToDate };
+    };
+    let notes = updates::releases_between(&releases(), Some(current), &feed.version);
+    Lookup::Available(Available { page: updates::release_page(&feed.version), version: feed.version, bundle, notes })
+}
+
+/// Asks the channel's feed (blocking).
+fn find_update(channel: Channel, current: &str) -> Result<Lookup, String> {
+    // The notes come from the releases list; an update without them is still an update.
+    Ok(look_up(updates::fetch_feed(channel)?, current, || updates::fetch_releases().unwrap_or_default()))
+}
+
+pub(super) fn update_app_tool() -> Value {
+    json!({ "name": UPDATE_APP, "description": "Update the winfer desktop app you run in (not a paired server: that's update_server). check: current version, channel, the newest version on offer and what changed. install: download, verify and install it, then restart winfer, which stops the agents in panes: ask the user to confirm first.", "inputSchema": { "type": "object", "properties": {
+        "action": { "type": "string", "enum": ["check", "install"] },
+        "confirmed": { "type": "boolean", "description": "install: true only after the user said yes to restarting winfer" },
+    }, "required": ["action"] } })
+}
+
+/// What an `update_app` call does, decided before anything is fetched.
+#[derive(Debug, PartialEq)]
+enum Gate {
+    Check,
+    Install,
+    Reply(Result<String, String>),
+}
+
+fn gate(args: &Value, dev: bool, installing: bool, stops: &str) -> Gate {
+    match args["action"].as_str() {
+        Some("check") => Gate::Check,
+        Some("install") if dev => Gate::Reply(Err("Can't install: this is a development build, and those don't update themselves.".into())),
+        Some("install") if installing => Gate::Reply(Err("An update is already being installed; winfer restarts when it's done.".into())),
+        Some("install") if super::voice_tools::needs_confirmation(UPDATE_APP, args) => Gate::Reply(Ok(format!("Not done: installing restarts winfer. {stops} Tell the user that, ask, and call again with confirmed: true once they said yes."))),
+        Some("install") => Gate::Install,
+        _ => Gate::Reply(Err("action must be check or install.".into())),
+    }
+}
+
+fn check_text(found: &Lookup, current: &str, channel: Channel) -> String {
+    let have = format!("winfer {current}, {} channel", channel_name(channel));
+    match found {
+        Lookup::UpToDate => format!("{have}: up to date."),
+        Lookup::NoBuild(v) => format!("{have}: {v} is out, but it has no build for this platform ({}), so it can't be installed here.", updates::platform()),
+        Lookup::Available(a) => {
+            let changes: Vec<&str> = a.notes.iter().flat_map(|r| r.changes.iter().map(String::as_str)).collect();
+            let mut out = format!("{have}: {} is available.", a.version);
+            if changes.is_empty() {
+                out.push_str(" No release notes.");
+            } else {
+                out.push_str(" Changes since your version:");
+                for c in changes.iter().take(MAX_LISTED) {
+                    out.push_str(&format!("\n- {c}"));
+                }
+                if changes.len() > MAX_LISTED {
+                    out.push_str(&format!("\n- …and {} more", changes.len() - MAX_LISTED));
+                }
+            }
+            out
+        }
+    }
+}
+
+/// The update an install goes ahead with, or why there's none.
+fn installable(found: Lookup, current: &str, channel: Channel) -> Result<Available, String> {
+    match found {
+        Lookup::Available(a) => Ok(a),
+        other => Err(format!("Nothing installed. {}", check_text(&other, current, channel))),
+    }
+}
+
+/// What restarting stops, from the panes on this machine: agents (`busy` of them working or
+/// waiting for input) and shells.
+fn restart_stops(agents: usize, busy: usize, shells: usize) -> String {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let mut what = Vec::new();
+    if agents > 0 {
+        let busy = if busy > 0 { format!(" ({busy} working or waiting for input)") } else { String::new() };
+        what.push(format!("{agents} agent{}{busy}", s(agents)));
+    }
+    if shells > 0 {
+        what.push(format!("{shells} shell{}", s(shells)));
+    }
+    if what.is_empty() {
+        return "No panes are open; restarting stops any background tasks, and the Home chat is kept.".to_string();
+    }
+    format!("This stops {} in panes, and any background tasks; the Home chat is kept.", what.join(" and "))
+}
+
+fn restart_due(quiet: Duration, waited: Duration) -> bool {
+    quiet >= RESTART_QUIET || waited >= RESTART_WAIT
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -488,11 +603,10 @@ impl Root {
         let (channel, current) = (self.updates.channel, self.updates.version.clone());
         cx.spawn(async move |this, cx| {
             let found = backend::background(move || {
-                let Some(feed) = updates::fetch_feed(channel)? else { return Ok(None) };
-                let Some(bundle) = updates::offered(&feed, &current) else { return Ok(None) };
-                // The notes come from the releases list; an update without them is still an update.
-                let notes = updates::fetch_releases().map(|r| updates::releases_between(&r, Some(&current), &feed.version)).unwrap_or_default();
-                Ok::<_, String>(Some(Available { page: updates::release_page(&feed.version), version: feed.version, bundle, notes }))
+                find_update(channel, &current).map(|found| match found {
+                    Lookup::Available(a) => Some(a),
+                    Lookup::UpToDate | Lookup::NoBuild(_) => None,
+                })
             })
             .await
             .map_err(|e| e.to_string())
@@ -569,12 +683,23 @@ impl Root {
         if self.updates.installing.is_some() {
             return;
         }
+        let admin = if cfg!(windows) { "Windows asks for administrator permission, then " } else { "" };
+        self.toast(format!("Downloading winfer {}… {admin}it restarts once it's installed", a.version), cx);
+        let version = a.version.clone();
+        self.run_install(a, cx, move |this, result, cx| {
+            if let Ok(exe) = result {
+                this.restart_into(&exe, &version, cx);
+            }
+        });
+    }
+
+    /// Downloads, verifies and puts `a` in place, showing the progress; a failure is toasted.
+    /// `then` gets the executable to restart into.
+    fn run_install(&mut self, a: Available, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, Result<PathBuf, String>, &mut Context<Self>) + 'static) {
         let progress = Arc::new(Progress::default());
         self.updates.installing = Some(progress.clone());
         self.updates.status_seq += 1;
         self.updates.open = None;
-        let admin = if cfg!(windows) { "Windows asks for administrator permission, then " } else { "" };
-        self.toast(format!("Downloading winfer {}… {admin}it restarts once it's installed", a.version), cx);
         cx.notify();
         // Redraws the progress until the install ends.
         cx.spawn(async move |this, cx| loop {
@@ -591,22 +716,135 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let bundle = a.bundle.clone();
             let result = backend::background(move || {
-                let exe = updates::install(&bundle, |got, total| {
+                updates::install(&bundle, |got, total| {
                     progress.got.store(got, Ordering::Relaxed);
                     progress.total.store(total.unwrap_or(0), Ordering::Relaxed);
-                })?;
-                updates::relaunch(&exe)
+                })
             })
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r);
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => cx.quit(),
-                Err(err) => {
-                    this.updates.installing = None;
-                    this.updates.status_seq += 1;
-                    this.push_toast(Toast::new(ToastKind::Error, format!("Couldn't install winfer {}", a.version)).detail(err.to_string()).action("Download", Command::DownloadUpdate), cx);
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = &result {
+                    this.install_failed(&a.version, err.clone(), cx);
+                }
+                then(this, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn install_failed(&mut self, version: &str, err: String, cx: &mut Context<Self>) {
+        self.updates.installing = None;
+        self.updates.status_seq += 1;
+        self.push_toast(Toast::new(ToastKind::Error, format!("Couldn't install winfer {version}")).detail(err).action("Download", Command::DownloadUpdate), cx);
+        cx.notify();
+    }
+
+    /// Starts the installed update and quits into it.
+    fn restart_into(&mut self, exe: &std::path::Path, version: &str, cx: &mut Context<Self>) -> bool {
+        match updates::relaunch(exe) {
+            Ok(()) => {
+                cx.quit();
+                true
+            }
+            Err(err) => {
+                self.install_failed(version, err, cx);
+                false
+            }
+        }
+    }
+
+    fn restart_stops_now(&self, cx: &App) -> String {
+        let (mut agents, mut busy, mut shells) = (0, 0, 0);
+        for pane in self.state.read(cx).workspaces.iter().filter(|w| w.remote.is_none()).flat_map(|w| &w.panes) {
+            if pane.provider == "shell" {
+                shells += 1;
+            } else {
+                agents += 1;
+                busy += usize::from(matches!(pane.status, AgentStatus::Working | AgentStatus::NeedsInput));
+            }
+        }
+        restart_stops(agents, busy, shells)
+    }
+
+    /// An orchestrator's `update_app` call (`call`, from `pane_id`): the reply, or None when it
+    /// comes later.
+    pub(super) fn update_app(&mut self, call: &str, pane_id: &str, args: &Value, cx: &mut Context<Self>) -> Option<Result<String, String>> {
+        let stops = self.restart_stops_now(cx);
+        let install = match gate(args, cfg!(debug_assertions), self.updates.is_installing(), &stops) {
+            Gate::Reply(reply) => return Some(reply),
+            Gate::Check => false,
+            Gate::Install => true,
+        };
+        let (call, pane_id) = (call.to_string(), pane_id.to_string());
+        let (channel, current) = (self.updates.channel, self.updates.version.clone());
+        cx.spawn(async move |this, cx| {
+            let version = current.clone();
+            let found = backend::background(move || find_update(channel, &version)).await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                let found = match found {
+                    Ok(found) => found,
+                    Err(e) => return super::agent_api::respond(&call, false, format!("Couldn't check for updates: {e}")),
+                };
+                // Settings → Updates shows the same.
+                if this.updates.channel == channel && !this.updates.is_installing() {
+                    this.updates.available = match &found {
+                        Lookup::Available(a) => Some(a.clone()),
+                        _ => None,
+                    };
                     cx.notify();
+                }
+                if !install {
+                    return super::agent_api::respond(&call, true, check_text(&found, &current, channel));
+                }
+                match installable(found, &current, channel) {
+                    Ok(_) if this.updates.is_installing() => super::agent_api::respond(&call, false, "An update is already being installed.".into()),
+                    Ok(a) => this.install_for_tool(call, pane_id, a, cx),
+                    Err(e) => super::agent_api::respond(&call, false, e),
+                }
+            });
+        })
+        .detach();
+        None
+    }
+
+    /// Installs for `update_app`: replies once it's in place, and restarts only after the reply
+    /// was given (and said).
+    fn install_for_tool(&mut self, call: String, pane_id: String, a: Available, cx: &mut Context<Self>) {
+        self.toast(format!("Downloading winfer {}… it restarts once it's installed", a.version), cx);
+        let version = a.version.clone();
+        self.run_install(a, cx, move |this, result, cx| match result {
+            Ok(exe) => {
+                let stops = this.restart_stops_now(cx);
+                super::agent_api::respond(&call, true, format!("winfer {version} is downloaded, verified and installed. winfer restarts as soon as your reply is finished. {stops} Reply now with a short goodbye that says so, and call no more tools."));
+                this.restart_after_reply(pane_id, exe, version, cx);
+            }
+            Err(e) => super::agent_api::respond(&call, false, format!("Couldn't install winfer {version}: {e}. Nothing was restarted.")),
+        });
+    }
+
+    /// Whether the caller or the conductor (which passes a task's report on) still works, or
+    /// something is still being said.
+    fn reply_pending(&self, pane_id: &str, cx: &App) -> bool {
+        let busy = |id: &str| self.home_model(id).is_some_and(|m| m.read(cx).state.busy);
+        let caller = matches!(home_pane(pane_id), Some(HomePane::Task(_))) && busy(pane_id);
+        caller || busy(CONDUCTOR) || self.voice_speaking()
+    }
+
+    fn restart_after_reply(&mut self, pane_id: String, exe: PathBuf, version: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let tick = Duration::from_millis(200);
+            let (mut quiet, mut waited) = (Duration::ZERO, Duration::ZERO);
+            while !restart_due(quiet, waited) {
+                cx.background_executor().timer(tick).await;
+                let Ok(pending) = this.update(cx, |this, cx| this.reply_pending(&pane_id, cx)) else { return };
+                quiet = if pending { Duration::ZERO } else { quiet + tick };
+                waited += tick;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if !this.restart_into(&exe, &version, cx) {
+                    this.queue_for(CONDUCTOR, format!("[winfer] winfer {version} is installed, but it couldn't restart itself. Tell the user to quit and reopen winfer."), cx);
                 }
             });
         })
@@ -909,5 +1147,68 @@ mod tests {
             let b = breathe(t);
             assert!((0.0..=1.0).contains(&b), "breathe({t}) = {b} out of bounds");
         }
+    }
+}
+
+#[cfg(test)]
+mod update_app_tests {
+    use super::{Channel, Duration, Feed, Gate, Lookup, RESTART_QUIET, RESTART_WAIT, Release, UPDATE_APP, check_text, gate, installable, look_up, restart_due, restart_stops, update_app_tool, updates};
+    use serde_json::json;
+
+    fn feed(version: &str, platform: &str) -> Feed {
+        serde_json::from_value(json!({ "version": version, "platforms": { platform: { "url": "u", "signature": "s" } } })).unwrap()
+    }
+
+    fn releases(changes: usize) -> Vec<Release> {
+        let body = format!("### Changes\n{}", (1..=changes).map(|i| format!("- change {i}\n")).collect::<String>());
+        vec![serde_json::from_value(json!({ "tag_name": "v1.1.0", "body": body })).unwrap()]
+    }
+
+    fn found(version: &str, platform: &str, changes: usize) -> Lookup {
+        look_up(Some(feed(version, platform)), "1.0.0", || releases(changes))
+    }
+
+    #[test]
+    fn check_says_what_is_on_offer() {
+        let here = updates::platform();
+        let text = check_text(&found("1.1.0", &here, 2), "1.0.0", Channel::Stable);
+        assert_eq!(text, "winfer 1.0.0, Stable channel: 1.1.0 is available. Changes since your version:\n- change 1\n- change 2");
+        assert!(check_text(&found("1.1.0", &here, 13), "1.0.0", Channel::Stable).ends_with("- change 10\n- …and 3 more"));
+        assert!(check_text(&found("1.1.0", &here, 0), "1.0.0", Channel::Stable).ends_with("No release notes."));
+        assert_eq!(check_text(&found("1.0.0", &here, 0), "1.0.0", Channel::Nebula), "winfer 1.0.0, Nebula channel: up to date.");
+        assert!(check_text(&look_up(None, "1.0.0", Vec::new), "1.0.0", Channel::Stable).ends_with("up to date."));
+    }
+
+    #[test]
+    fn install_needs_the_users_yes() {
+        for args in [json!({ "action": "install" }), json!({ "action": "install", "confirmed": false })] {
+            let Gate::Reply(Ok(text)) = gate(&args, false, false, &restart_stops(2, 1, 1)) else { panic!("{args} went ahead") };
+            assert!(text.starts_with("Not done") && text.contains("2 agents (1 working or waiting for input) and 1 shell"), "{text}");
+        }
+        assert_eq!(gate(&json!({ "action": "install", "confirmed": true }), false, false, ""), Gate::Install);
+        assert_eq!(gate(&json!({ "action": "check" }), false, false, ""), Gate::Check);
+        assert!(!super::super::voice_tools::needs_confirmation(UPDATE_APP, &json!({ "action": "check" })));
+        assert!(super::super::voice_tools::needs_confirmation(UPDATE_APP, &json!({ "action": "install" })));
+        assert!(update_app_tool()["inputSchema"]["properties"]["confirmed"].is_object());
+    }
+
+    #[test]
+    fn install_says_why_it_cannot() {
+        let yes = json!({ "action": "install", "confirmed": true });
+        assert!(matches!(gate(&yes, true, false, ""), Gate::Reply(Err(e)) if e.contains("development build")));
+        assert!(matches!(gate(&yes, false, true, ""), Gate::Reply(Err(e)) if e.contains("already")));
+        assert!(matches!(gate(&json!({}), false, false, ""), Gate::Reply(Err(_))));
+        let why = |l| installable(l, "1.0.0", Channel::Stable).map(|a| a.version).unwrap_err();
+        assert!(why(found("1.0.0", &updates::platform(), 0)).contains("up to date"));
+        assert!(why(found("1.1.0", "plan9-mips", 0)).contains("no build for this platform"));
+        // A download that fails its signature check is covered by updates::verify's tests.
+    }
+
+    #[test]
+    fn restarts_once_all_is_quiet() {
+        assert!(!restart_due(Duration::from_secs(1), Duration::from_secs(30)));
+        assert!(restart_due(RESTART_QUIET, RESTART_QUIET));
+        assert!(restart_due(Duration::ZERO, RESTART_WAIT));
+        assert_eq!(restart_stops(0, 0, 0), "No panes are open; restarting stops any background tasks, and the Home chat is kept.");
     }
 }
