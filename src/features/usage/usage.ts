@@ -105,10 +105,42 @@ interface UsageState {
 
 const STORAGE = "winfer.usage";
 
+/** Readings older than this are considered stale. */
+export const STALE_SNAPSHOT_MS = 10 * 60_000;
+
+/** True when at least one window's reset has passed and no window still represents an active cycle. */
+export function isSnapshotExpired(snapshot: Snapshot, now = Date.now()): boolean {
+  const hasExpired = snapshot.windows.some((w) => w.resetsAt !== null && w.resetsAt <= now);
+  const hasActive = snapshot.windows.some((w) => (w.resetsAt !== null && w.resetsAt > now) || (w.resetsAt === null && w.usedPercent > 0));
+  return hasExpired && !hasActive;
+}
+
+/** True when the snapshot was measured more than 10 minutes ago. */
+export function isSnapshotStale(snapshot: Snapshot, now = Date.now()): boolean {
+  return now - snapshot.at > STALE_SNAPSHOT_MS;
+}
+
+/** True when a window's reset has passed while the reading is stale or errored, so we can't claim 100% left. */
+export function isWindowUnverifiedReset(w: UsageWindow, snapshot: Snapshot, error?: string, now = Date.now()): boolean {
+  return w.resetsAt !== null && w.resetsAt <= now && (isSnapshotStale(snapshot, now) || Boolean(error));
+}
+
+/** True when a snapshot has no live data left (empty, or all windows expired while stale or errored). */
+export function isSnapshotUnusable(snapshot: Snapshot | undefined, error?: string, now = Date.now()): boolean {
+  if (!snapshot?.windows.length) return true;
+  return isSnapshotExpired(snapshot, now) && (isSnapshotStale(snapshot, now) || Boolean(error));
+}
+
 function load(): Omit<UsageState, "opencode" | "paneSpend" | "refreshing" | "errors"> {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE) ?? "{}");
-    return { snapshots: saved.snapshots ?? {}, samples: saved.samples ?? {}, context: saved.context ?? {}, codexSessions: saved.codexSessions ?? {} };
+    const now = Date.now();
+    const rawSnapshots: Record<string, Snapshot> = saved.snapshots ?? {};
+    const snapshots: Record<string, Snapshot> = {};
+    for (const [key, snap] of Object.entries(rawSnapshots)) {
+      if (snap?.windows?.length && !isSnapshotExpired(snap, now)) snapshots[key] = snap;
+    }
+    return { snapshots, samples: saved.samples ?? {}, context: saved.context ?? {}, codexSessions: saved.codexSessions ?? {} };
   } catch {
     return { snapshots: {}, samples: {}, context: {}, codexSessions: {} };
   }
@@ -184,15 +216,18 @@ export function poolMembers(provider: string, snapshots: Record<string, Snapshot
  * and is as old as the oldest reading in it.
  */
 export function pooled(provider: string, snapshots: Record<string, Snapshot>, list: Account[], now = Date.now()): Snapshot | undefined {
-  const members = poolMembers(provider, snapshots, list).filter((m) => m.counted && m.snapshot?.windows.length);
-  if (members.length === 0) return snapshots[provider]?.windows.length ? snapshots[provider] : undefined;
+  const usableSnap = (s: Snapshot | undefined): s is Snapshot => Boolean(s?.windows.length) && !(isSnapshotExpired(s!, now) && isSnapshotStale(s!, now));
+  const members = poolMembers(provider, snapshots, list).filter((m) => m.counted && usableSnap(m.snapshot));
+  if (members.length === 0) return usableSnap(snapshots[provider]) ? snapshots[provider] : undefined;
   if (members.length === 1) return { ...members[0].snapshot!, provider };
   const kinds = [...new Set(members.flatMap((m) => m.snapshot!.windows.map((w) => w.kind)))];
   const windows = kinds.map((kind) => {
     const ws = members.flatMap((m) => m.snapshot!.windows.filter((w) => w.kind === kind));
     const left = ws.reduce((sum, w) => sum + leftNow(w, now), 0) / ws.length;
-    const resets = ws.map((w) => w.resetsAt).filter((t): t is number => t !== null && t > now);
-    return { kind, label: ws[0].label, usedPercent: 100 - left, resetsAt: resets.length ? Math.min(...resets) : null };
+    const futureResets = ws.map((w) => w.resetsAt).filter((t): t is number => t !== null && t > now);
+    const pastResets = ws.map((w) => w.resetsAt).filter((t): t is number => t !== null && t <= now);
+    const resetsAt = futureResets.length ? Math.min(...futureResets) : pastResets.length ? Math.max(...pastResets) : null;
+    return { kind, label: ws[0].label, usedPercent: 100 - left, resetsAt };
   });
   return { provider, windows, at: Math.min(...members.map((m) => m.snapshot!.at)) };
 }
@@ -363,11 +398,12 @@ function refresh(provider: string, read: () => Promise<void>): Promise<void> {
   const request = Promise.resolve().then(read).then(() => {
     useUsage.setState((s) => ({ errors: { ...s.errors, [provider]: undefined } }));
   }).catch((error: unknown) => {
-    // A fresh reading (e.g. from a running pane's status line) proves the account works.
+    // A fresh, non-expired reading (e.g. from a running pane's status line) proves the account works.
     // Claude Code renews its stored sign-in itself, so a poll that finds that sign-in
     // momentarily expired must not warn over a working account.
-    const at = useUsage.getState().snapshots[provider]?.at;
-    if (at !== undefined && Date.now() - at < 10 * 60_000) return;
+    const snap = useUsage.getState().snapshots[provider];
+    const now = Date.now();
+    if (snap && now - snap.at < STALE_SNAPSHOT_MS && !isSnapshotExpired(snap, now)) return;
     useUsage.setState((s) => ({ errors: { ...s.errors, [provider]: String(error) } }));
   }).finally(() => {
     pending.delete(provider);
@@ -523,8 +559,10 @@ export function startUsageTracking() {
     // A pane on another account reports that account's limits.
     const pane = useWorkspaces.getState().workspaces.flatMap((w) => w.panes).find((p) => p.id === payload.paneId);
     const key = pane?.accountId && providerOfAccount(pane.accountId) === payload.provider ? usageKey(pane.accountId) : payload.provider;
-    if (payload.report.windows?.length && !(key === "claude" && Date.now() - claudeLiveAt < 5 * 60_000)) {
-      record({ provider: key, windows: payload.report.windows, at: Date.now() });
+    const now = Date.now();
+    const candidate = payload.report.windows?.length ? { provider: key, windows: payload.report.windows, at: now } : null;
+    if (candidate && !isSnapshotExpired(candidate, now) && !(key === "claude" && now - claudeLiveAt < 5 * 60_000)) {
+      record(candidate);
     }
     if (payload.report.context) setContext(payload.paneId, payload.report.context);
     const spend = payload.report.spend;

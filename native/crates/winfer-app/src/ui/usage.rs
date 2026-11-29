@@ -32,10 +32,108 @@ pub struct UsageStore {
     pub redeeming: std::collections::HashSet<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum MeterState {
+    Reading { left: f64, has_error: bool },
+    Unavailable { error_kind: Option<UsageErrorKind> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ProviderError {
+    pub account_label: Option<String>,
+    pub kind: UsageErrorKind,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PopoverWindowView {
+    pub left: Option<f64>,
+    pub subtitle: Option<String>,
+    pub subtitle_warning: bool,
+}
+
 impl UsageStore {
     pub fn is_refreshing(&self) -> bool {
         !self.in_flight.is_empty()
     }
+
+    pub(super) fn provider_poll_errors(&self, provider: &str) -> Vec<ProviderError> {
+        let keys = pool_keys(provider, &self.accounts);
+        let multi = keys.len() > 1;
+        keys.into_iter()
+            .filter_map(|key| {
+                let poll = self.poll.get(&key)?;
+                let message = poll.last_error.clone()?;
+                let kind = poll.error_kind.unwrap_or(UsageErrorKind::Transient);
+                let account_label = multi.then(|| account_name(&key, &self.accounts));
+                Some(ProviderError { account_label, kind, message })
+            })
+            .collect()
+    }
+
+    pub(super) fn provider_meter_state(&self, provider: &str, now: f64) -> Option<MeterState> {
+        let keys = pool_keys(provider, &self.accounts);
+        let errors = self.provider_poll_errors(provider);
+        let single_poll = (keys.len() == 1).then(|| self.poll.get(&keys[0])).flatten();
+        let active = pooled(provider, &self.snapshots, &self.accounts, now)
+            .filter(|(s, multi)| *multi || !is_snapshot_unusable(s, single_poll, now));
+        if let Some((snap, _)) = active
+            && let Some(left) = overall_left(Some(&snap), now)
+        {
+            return Some(MeterState::Reading { left, has_error: !errors.is_empty() });
+        }
+        let has_expired_snap = keys.iter().any(|k| self.snapshots.get(k).is_some_and(|s| !s.windows.is_empty()));
+        let has_signed_in = self.accounts.iter().any(|a| a.provider == provider && a.enabled && a.signed_in);
+        if has_expired_snap || (has_signed_in && !errors.is_empty()) {
+            return Some(MeterState::Unavailable { error_kind: errors.first().map(|e| e.kind) });
+        }
+        None
+    }
+}
+
+pub(super) fn error_heading(kind: UsageErrorKind) -> &'static str {
+    match kind {
+        UsageErrorKind::RateLimited => "Rate limited",
+        UsageErrorKind::AuthExpired => "Sign-in expired",
+        UsageErrorKind::Transient => "Refresh failed",
+    }
+}
+
+pub(super) fn snapshot_age_label(at: f64, now: f64) -> (String, bool) {
+    let age = (now - at).max(0.0);
+    let stale = age > STALE_SNAPSHOT_MS;
+    let text = if stale {
+        format!("Stale · {} ago", duration(age))
+    } else if age < 120_000.0 {
+        "Updated just now".to_string()
+    } else {
+        format!("Updated {} ago", duration(age))
+    };
+    (text, stale)
+}
+
+pub(super) fn popover_window_view(w: &UsageWindow, snapshot: &Snapshot, multi: bool, has_error: bool, now: f64) -> PopoverWindowView {
+    let unverified_reset = w.resets_at.is_some_and(|r| r <= now) && (snapshot.is_stale(now) || has_error);
+    if unverified_reset {
+        let ago = w
+            .resets_at
+            .map(|r| now - r)
+            .filter(|&d| d >= 60_000.0)
+            .map(|d| format!(" {} ago", duration(d)))
+            .unwrap_or_default();
+        return PopoverWindowView {
+            left: None,
+            subtitle: Some(format!("Window reset{ago} — refresh to update")),
+            subtitle_warning: true,
+        };
+    }
+    let left = left_now(w, now);
+    let subtitle = match w.resets_at {
+        Some(r) if r > now => Some(format!("{} {}", if multi { "first resets" } else { "resets" }, at_text(r, now))),
+        Some(_) => Some("Reset — awaiting refresh".to_string()),
+        None => None,
+    };
+    PopoverWindowView { left: Some(left), subtitle, subtitle_warning: false }
 }
 
 /// Usage meter color that shifts smoothly from `success` → `warning` → `danger` as quota runs low:
@@ -131,8 +229,9 @@ impl Root {
                 if DEMO.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
+                let now = now_ms();
                 for (key, snap) in cache.snapshots {
-                    if !snap.windows.is_empty() && this.usage.snapshots.get(&key).is_none_or(|cur| snap.at > cur.at) {
+                    if should_seed_snapshot(&snap, this.usage.snapshots.get(&key), now) {
                         this.usage.snapshots.insert(key, snap);
                     }
                 }
@@ -206,10 +305,11 @@ impl Root {
                     return;
                 }
                 this.usage.accounts = parsed;
-                // Seed from Claude Code's own local cache only when it's newer than what we have.
+                let now = now_ms();
+                // Seed from Claude Code's own local cache only when it has unexpired data and is newer than what we have.
                 let mut seeded = false;
                 for (key, mut snap) in cached_claude {
-                    if !snap.windows.is_empty() && this.usage.snapshots.get(&key).is_none_or(|cur| snap.at > cur.at) {
+                    if should_seed_snapshot(&snap, this.usage.snapshots.get(&key), now) {
                         snap.provider = key.clone();
                         this.usage.snapshots.insert(key, snap);
                         seeded = true;
@@ -219,7 +319,6 @@ impl Root {
                     this.save_usage_cache();
                 }
 
-                let now = now_ms();
                 let claude_default_disabled = this.usage.accounts.iter().any(|a| a.id == "claude:default" && !a.enabled);
                 let codex_default_disabled = this.usage.accounts.iter().any(|a| a.id == "codex:default" && !a.enabled);
                 let mut targets: Vec<(String, Option<String>)> = Vec::new();
@@ -413,14 +512,16 @@ impl Root {
         let key = account.as_deref().map_or_else(|| provider.clone(), usage_key);
         let windows: Vec<UsageWindow> = serde_json::from_value(payload["report"]["windows"].clone()).unwrap_or_default();
         let now = now_ms();
-        // Status-line limits may be cached by Claude Code: a recent live API read for this account wins.
+        let snapshot = Snapshot { provider: key.clone(), windows, at: now, reset_credits: None, resets: Vec::new() };
+        // Status-line limits may be cached by Claude Code: a recent live API read for this account wins,
+        // and an already-expired reading must not overwrite state or clear a poll error.
         let recent_live = provider == "claude" && self.usage.claude_live_at.get(&key).is_some_and(|&at| now - at < CLAUDE_POLL_INTERVAL_MS);
-        if !windows.is_empty() && !recent_live {
+        if !snapshot.windows.is_empty() && !snapshot.is_expired(now) && !recent_live {
             if let Some(state) = self.usage.poll.get_mut(&key) {
                 state.last_error = None;
                 state.error_kind = None;
             }
-            self.record_usage(Snapshot { provider: key, windows, at: now, reset_credits: None, resets: Vec::new() }, cx);
+            self.record_usage(snapshot, cx);
         }
     }
 
@@ -495,7 +596,11 @@ impl Root {
     pub(super) fn usage_report(&self, provider: &str, key: &str, cx: &App) -> String {
         let now = now_ms();
         let name = self.name_of(provider, cx);
-        let Some(snapshot) = self.usage.snapshots.get(key).filter(|s| !s.windows.is_empty()) else {
+        let poll = self.usage.poll.get(key);
+        let Some(snapshot) = self.usage.snapshots.get(key).filter(|s| !is_snapshot_unusable(s, poll, now)) else {
+            if let Some(err) = poll.and_then(|p| p.last_error.as_deref()) {
+                return format!("winfer couldn't read current usage limits for {name}: {err}");
+            }
             return match provider {
                 "agy" => format!("winfer has no usage numbers for {name} yet. Sign in to Antigravity (run agy once), then ask again."),
                 "claude" | "codex" => format!("winfer has no usage numbers for {name} yet. They are reported after the agent's first answer in winfer; ask again after your next reply."),
@@ -506,6 +611,10 @@ impl Root {
         let measured = if age < 60_000.0 { "just now".to_string() } else { format!("{} ago", duration(age)) };
         let mut lines = vec![format!("{name} plan usage (measured {measured}, current time {}):", local_time(now))];
         for w in &snapshot.windows {
+            if is_window_unverified_reset(w, snapshot, poll, now) {
+                lines.push(format!("- {}: unknown (window reset since this reading was taken; awaiting refresh)", w.label));
+                continue;
+            }
             let mut parts = vec![format!("- {}: {}% used, {}% left", w.label, round1(used_now(w, now)), round1(left_now(w, now)))];
             match w.resets_at {
                 Some(r) if r <= now => parts.push("(this window has reset since it was measured)".to_string()),
@@ -525,7 +634,9 @@ impl Root {
             let expiry = snapshot.live_resets(now).first().and_then(|r| r.expires_at).map_or(String::new(), |e| format!(" (the next expires {})", at_text(e, now)));
             lines.push(format!("Banked rate limit resets: {banked}{expiry}. Only the user can use one, from winfer's usage popover."));
         }
-        if age > 30.0 * 60_000.0 {
+        if let Some(err) = poll.and_then(|p| p.last_error.as_deref()) {
+            lines.push(format!("Last refresh error: {err}"));
+        } else if age > 30.0 * 60_000.0 {
             lines.push("These numbers may be out of date: no agent has reported usage for a while.".to_string());
         }
         if let Some(a) = self.accounts_report(provider, key, now, cx) {
@@ -540,7 +651,9 @@ impl Root {
         let now = now_ms();
         let mut out = std::collections::HashMap::new();
         for a in self.usage.accounts.iter().filter(|a| a.signed_in) {
-            if let Some(left) = winfer_core::usage::overall_left(self.usage.snapshots.get(&winfer_core::usage::usage_key(&a.id)), now) {
+            let key = winfer_core::usage::usage_key(&a.id);
+            let snap = self.usage.snapshots.get(&key).filter(|s| !is_snapshot_unusable(s, self.usage.poll.get(&key), now));
+            if let Some(left) = winfer_core::usage::overall_left(snap, now) {
                 let best: &mut f64 = out.entry(a.provider.clone()).or_insert(left);
                 *best = best.max(left);
             }
@@ -558,7 +671,9 @@ impl Root {
             .iter()
             .filter(|a| a.signed_in)
             .filter_map(|a| {
-                let left = winfer_core::usage::overall_left(self.usage.snapshots.get(&winfer_core::usage::usage_key(&a.id)), now)?;
+                let key = winfer_core::usage::usage_key(&a.id);
+                let snap = self.usage.snapshots.get(&key).filter(|s| !is_snapshot_unusable(s, self.usage.poll.get(&key), now));
+                let left = winfer_core::usage::overall_left(snap, now)?;
                 let name = s.provider_name(&a.provider);
                 Some((if several(&a.provider) { format!("{name} · {}", a.label) } else { name }, left))
             })
@@ -626,20 +741,37 @@ impl Root {
         let now = now_ms();
         let mut row = div().flex().items_center().gap_1();
         for provider in ["claude", "codex", "agy"] {
-            let pooled = pooled(provider, &self.usage.snapshots, &self.usage.accounts, now);
-            let Some(left) = overall_left(pooled.as_ref().map(|p| &p.0), now) else { continue };
-            let color = level_color(left, &c);
-            let label_color = if left < 40.0 { color } else { c.muted };
+            let Some(meter) = self.usage.provider_meter_state(provider, now) else { continue };
             let toggle = provider.to_string();
-            row = row.child(
-                div().id(SharedString::from(format!("usage-{provider}"))).flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().cursor_pointer().hover(move |d| d.bg(c.hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.usage.popover = if this.usage.popover.as_ref() == Some(&toggle) { None } else { Some(toggle.clone()) };
-                        cx.notify();
-                    }))
-                    .child(usage_ring(provider, left, color, 22.0, c))
-                    .child(div().text_size(px(11.0)).text_color(label_color).child(format!("{:.0}%", left.round()))),
-            );
+            let pill = div()
+                .id(SharedString::from(format!("usage-{provider}")))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded_md()
+                .px_1p5()
+                .py_1()
+                .cursor_pointer()
+                .hover(move |d| d.bg(c.hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.usage.popover = if this.usage.popover.as_ref() == Some(&toggle) { None } else { Some(toggle.clone()) };
+                    cx.notify();
+                }));
+            row = row.child(match meter {
+                MeterState::Reading { left, has_error } => {
+                    let color = level_color(left, &c);
+                    let label_color = if left < 40.0 { color } else { c.muted };
+                    pill.child(usage_ring(provider, left, color, 22.0, c))
+                        .child(div().text_size(px(11.0)).text_color(label_color).child(format!("{:.0}%", left.round())))
+                        .when(has_error, |d| d.child(Icon::new(IconName::TriangleAlert).size(px(10.0)).text_color(c.warning)))
+                }
+                MeterState::Unavailable { error_kind } => {
+                    let tip = error_kind.map(error_short_label).unwrap_or("usage expired — click to refresh").to_string();
+                    pill.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                        .child(usage_ring(provider, 0.0, c.warning, 22.0, c))
+                        .child(Icon::new(IconName::TriangleAlert).size(px(11.0)).text_color(c.warning))
+                }
+            });
         }
         row
     }
@@ -733,36 +865,88 @@ impl Root {
         let c = *c;
         let now = now_ms();
         let name = self.name_of(&provider, cx);
+        let pkeys = pool_keys(&provider, &self.usage.accounts);
+        let single_poll = (pkeys.len() == 1).then(|| self.usage.poll.get(&pkeys[0])).flatten();
+        let errors = self.usage.provider_poll_errors(&provider);
         // Several accounts count toward the agent's limits: the bars are their average.
-        let (snapshot, multi) = pooled(&provider, &self.usage.snapshots, &self.usage.accounts, now)?;
+        let active_snapshot = pooled(&provider, &self.usage.snapshots, &self.usage.accounts, now)
+            .filter(|(s, multi)| *multi || !is_snapshot_unusable(s, single_poll, now));
+        let expired_at = active_snapshot.is_none().then(|| {
+            pkeys.iter().filter_map(|k| self.usage.snapshots.get(k)).filter(|s| !s.windows.is_empty()).map(|s| s.at).reduce(f64::min)
+        }).flatten();
         let mut list = div().flex().flex_col().gap_2p5();
-        for (group_title, items) in group_windows(&snapshot.windows) {
-            let mut card = div().flex().flex_col().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_3();
-            if let Some(title) = group_title {
-                card = card.child(div().pb_2().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()));
-            }
-            for (idx, (label, w)) in items.into_iter().enumerate() {
-                if idx > 0 {
-                    card = card.child(div().my_2p5().h(px(1.0)).w_full().bg(c.border));
+        for err in &errors {
+            let heading = match &err.account_label {
+                Some(acct) => format!("{acct} · {}", error_heading(err.kind)),
+                None => error_heading(err.kind).to_string(),
+            };
+            list = list.child(
+                div().flex().flex_col().gap_1().rounded_lg().border_1().border_color(Hsla { a: 0.3, ..c.warning }).bg(Hsla { a: 0.1, ..c.warning }).px_3().py_2()
+                    .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.warning)
+                        .child(Icon::new(IconName::TriangleAlert).size(px(12.0)))
+                        .child(heading))
+                    .child(div().text_size(px(11.0)).text_color(c.muted).child(err.message.clone())),
+            );
+        }
+        if let Some((snapshot, multi)) = &active_snapshot {
+            let multi = *multi;
+            for (group_title, items) in group_windows(&snapshot.windows) {
+                let mut card = div().flex().flex_col().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_3();
+                if let Some(title) = group_title {
+                    card = card.child(div().pb_2().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()));
                 }
-                let left = left_now(w, now);
-                let color = level_color(left, &c);
-                let reset = w.resets_at.filter(|r| *r > now).map(|r| format!("{} {}", if multi { "first resets" } else { "resets" }, at_text(r, now)));
-                // Only warn when the pace runs it out before it resets.
-                let out = pooled_runs_out_at(&provider, &w.kind, &self.usage.snapshots, &self.usage.accounts, &self.usage.samples, now).filter(|o| w.resets_at.is_none_or(|r| *o < r)).map(|o| format!("Runs out in {} at this pace", duration(o - now)));
-                card = card.child(
-                    div().flex().flex_col().gap_1p5()
-                        .child(div().flex().items_baseline().gap_2()
+                for (idx, (label, w)) in items.into_iter().enumerate() {
+                    if idx > 0 {
+                        card = card.child(div().my_2p5().h(px(1.0)).w_full().bg(c.border));
+                    }
+                    let view = popover_window_view(w, snapshot, multi, !errors.is_empty(), now);
+                    let subtitle_color = if view.subtitle_warning { c.warning } else { c.subtle };
+                    // Only warn when the pace runs it out before it resets.
+                    let out = view.left.and_then(|_| {
+                        pooled_runs_out_at(&provider, &w.kind, &self.usage.snapshots, &self.usage.accounts, &self.usage.samples, now)
+                            .filter(|o| w.resets_at.is_none_or(|r| *o < r))
+                            .map(|o| format!("Runs out in {} at this pace", duration(o - now)))
+                    });
+                    let header_row = match view.left {
+                        Some(left) => {
+                            let color = level_color(left, &c);
+                            div().flex().items_baseline().gap_2()
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(c.muted).child(label.to_string()))
+                                .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(format!("{left:.0}%")))
+                                .child(div().text_size(px(11.0)).text_color(c.subtle).child("left"))
+                        }
+                        None => div().flex().items_baseline().gap_2()
                             .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(c.muted).child(label.to_string()))
-                            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(format!("{left:.0}%")))
-                            .child(div().text_size(px(11.0)).text_color(c.subtle).child("left")))
-                        .child(div().h(px(4.0)).w_full().rounded_full().bg(c.active).child(div().h_full().rounded_full().bg(color).w(relative((left / 100.0).clamp(0.0, 1.0) as f32))))
-                        .when_some(reset, |d, t| d.child(div().text_size(px(11.0)).text_color(c.subtle).child(t)))
-                        .when_some(out, |d, t| d.child(div().flex().items_center().gap_1p5().mt_0p5().rounded_md().bg(Hsla { a: 0.1, ..c.warning }).px_2().py_1().text_size(px(11.0)).text_color(c.warning)
-                            .child(Icon::new(IconName::TriangleAlert).size(px(11.0))).child(t))),
-                );
+                            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.warning).child("—")),
+                    };
+                    let bar = match view.left {
+                        Some(left) => {
+                            let color = level_color(left, &c);
+                            div().h(px(4.0)).w_full().rounded_full().bg(c.active)
+                                .child(div().h_full().rounded_full().bg(color).w(relative((left / 100.0).clamp(0.0, 1.0) as f32)))
+                        }
+                        None => div().h(px(4.0)).w_full().rounded_full().bg(c.active),
+                    };
+                    card = card.child(
+                        div().flex().flex_col().gap_1p5()
+                            .child(header_row)
+                            .child(bar)
+                            .when_some(view.subtitle, |d, t| d.child(div().text_size(px(11.0)).text_color(subtitle_color).child(t)))
+                            .when_some(out, |d, t| d.child(div().flex().items_center().gap_1p5().mt_0p5().rounded_md().bg(Hsla { a: 0.1, ..c.warning }).px_2().py_1().text_size(px(11.0)).text_color(c.warning)
+                                .child(Icon::new(IconName::TriangleAlert).size(px(11.0))).child(t))),
+                    );
+                }
+                list = list.child(card);
             }
-            list = list.child(card);
+        } else if errors.is_empty() {
+            let msg = if self.usage.is_refreshing() {
+                "Refreshing usage limits…".to_string()
+            } else if let Some(at) = expired_at {
+                format!("Last reading ({} ago) expired. Click Refresh to fetch current limits.", duration((now - at).max(60_000.0)))
+            } else {
+                "No current usage reading. Click Refresh to check.".to_string()
+            };
+            list = list.child(div().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_3().text_size(px(11.5)).text_color(c.muted).child(msg));
         }
         let accounts: Vec<&Account> = self.usage.accounts.iter().filter(|a| a.provider == provider).collect();
         if accounts.len() > 1 {
@@ -771,18 +955,25 @@ impl Root {
             for a in accounts {
                 let key = usage_key(&a.id);
                 let snapshot = self.usage.snapshots.get(&key);
-                let left = overall_left(snapshot, now);
                 let poll_state = self.usage.poll.get(&key);
+                let unusable = snapshot.is_some_and(|s| is_snapshot_unusable(s, poll_state, now));
+                let left = (!unusable).then(|| overall_left(snapshot, now)).flatten();
                 let busy_acct = self.usage.in_flight.contains(&key);
-                let color = left.map_or(c.subtle, |l| level_color(l, &c));
+                let color = left.map_or(if poll_state.and_then(|p| p.error_kind).is_some() || unusable { c.warning } else { c.subtle }, |l| level_color(l, &c));
                 let (status_text, status_color, status_tip) = if !a.signed_in {
                     ("not signed in".to_string(), c.warning, None)
                 } else if let Some(l) = left {
-                    (format!("{:.0}% left", l.round()), c.subtle, None)
+                    if let Some(kind) = poll_state.and_then(|p| p.error_kind) {
+                        (format!("{:.0}% · {}", l.round(), error_short_label(kind)), c.warning, poll_state.and_then(|p| p.last_error.clone()))
+                    } else {
+                        (format!("{:.0}% left", l.round()), c.subtle, None)
+                    }
                 } else if busy_acct {
                     ("refreshing…".to_string(), c.subtle, None)
                 } else if let Some(kind) = poll_state.and_then(|p| p.error_kind) {
                     (error_short_label(kind).to_string(), c.warning, poll_state.and_then(|p| p.last_error.clone()))
+                } else if unusable {
+                    ("expired".to_string(), c.warning, None)
                 } else {
                     ("no reading".to_string(), c.subtle, None)
                 };
@@ -800,21 +991,32 @@ impl Root {
                             .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(a.label.clone()))
                             .when_some(a.email.clone(), |d, e| d.child(div().truncate().text_size(px(11.0)).text_color(c.subtle).child(e))))
                         .child(status_el));
-                // Every window of the account (5-hour, weekly, …) with when it resets.
-                for w in snapshot.map_or(&[][..], |s| s.windows.as_slice()) {
-                    let wl = left_now(w, now);
-                    let wc = level_color(wl, &c);
-                    let reset = match w.resets_at {
-                        Some(r) if r > now => format!("resets {}", at_text(r, now)),
-                        Some(_) => "reset — full again".to_string(),
-                        None => String::new(),
-                    };
-                    card = card.child(div().flex().flex_col().pl(px(14.0)).text_size(px(11.0))
-                        .child(div().flex().items_baseline().gap_2()
-                            .child(div().w(px(46.0)).flex_shrink_0().truncate().text_color(c.muted).child(w.label.clone()))
-                            .child(div().flex_1().h(px(3.0)).rounded_full().bg(c.active).child(div().h_full().rounded_full().bg(wc).w(relative((wl / 100.0).clamp(0.0, 1.0) as f32))))
-                            .child(div().w(px(62.0)).flex_shrink_0().text_right().font_family(crate::fonts::mono(cx)).text_color(wc).child(format!("{wl:.0}% left"))))
-                        .when(!reset.is_empty(), |d| d.child(div().pl(px(54.0)).text_size(px(10.5)).text_color(c.subtle).child(reset))));
+                if unusable {
+                    card = card.child(div().pl(px(14.0)).text_size(px(10.5)).text_color(c.warning).child("Previous reading expired — refresh to update"));
+                } else if let Some(snap) = snapshot {
+                    // Every window of the account (5-hour, weekly, …) with when it resets.
+                    for w in &snap.windows {
+                        let unverified = is_window_unverified_reset(w, snap, poll_state, now);
+                        let (wl, wc, pct_text, reset, reset_color) = if unverified {
+                            (0.0, c.warning, "—".to_string(), "reset — refresh to update".to_string(), c.warning)
+                        } else {
+                            let wl = left_now(w, now);
+                            let wc = level_color(wl, &c);
+                            let reset = match w.resets_at {
+                                Some(r) if r > now => format!("resets {}", at_text(r, now)),
+                                Some(_) => "reset — awaiting refresh".to_string(),
+                                None => String::new(),
+                            };
+                            (wl, wc, format!("{wl:.0}% left"), reset, c.subtle)
+                        };
+                        card = card.child(div().flex().flex_col().pl(px(14.0)).text_size(px(11.0))
+                            .child(div().flex().items_baseline().gap_2()
+                                .child(div().w(px(46.0)).flex_shrink_0().truncate().text_color(c.muted).child(w.label.clone()))
+                                .child(div().flex_1().h(px(3.0)).rounded_full().bg(c.active)
+                                    .when(!unverified, |d| d.child(div().h_full().rounded_full().bg(wc).w(relative((wl / 100.0).clamp(0.0, 1.0) as f32)))))
+                                .child(div().w(px(62.0)).flex_shrink_0().text_right().font_family(crate::fonts::mono(cx)).text_color(wc).child(pct_text)))
+                            .when(!reset.is_empty(), |d| d.child(div().pl(px(54.0)).text_size(px(10.5)).text_color(reset_color).child(reset))));
+                    }
                 }
                 rows = rows.child(card);
             }
@@ -824,6 +1026,10 @@ impl Root {
         if let Some(resets) = self.render_banked_resets(&provider, &keys, false, c, cx) {
             list = list.child(resets);
         }
+        let age_meta = active_snapshot
+            .as_ref()
+            .map(|(s, _)| snapshot_age_label(s.at, now))
+            .or_else(|| expired_at.map(|at| (format!("Expired · {} ago", duration((now - at).max(60_000.0))), true)));
         let busy = self.usage.is_refreshing();
         let refresh = div().id("usage-refresh").flex().items_center().gap_1p5().h(px(26.0)).px_2().rounded_md().text_size(px(11.5)).text_color(c.muted)
             .when(!busy, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).on_click(cx.listener(|this, _, _, cx| this.refresh_usage_manual(cx))))
@@ -847,7 +1053,13 @@ impl Root {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().flex().items_center().gap_2()
                             .child(div().size(px(26.0)).flex().items_center().justify_center().rounded_lg().bg(c.hover).child(crate::ui::code_pickers::mark(c, &provider, 14.0, 1.0)))
-                            .child(div().flex_1().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("{name} usage")))
+                            .child(div().flex_1().min_w_0().flex().flex_col()
+                                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("{name} usage")))
+                                .when_some(age_meta, |d, (text, stale)| {
+                                    d.child(div().flex().items_center().gap_1().text_size(px(10.5)).text_color(if stale { c.warning } else { c.subtle })
+                                        .when(stale, |d| d.child(Icon::new(IconName::Clock).size(px(10.5))))
+                                        .child(text))
+                                }))
                             .child(refresh))
                         .child(list)
                         .child(settings),
@@ -916,9 +1128,9 @@ pub(super) fn usage_ring(provider: &str, left: f64, color: Hsla, size: f32, c: C
 #[cfg(test)]
 mod tests {
     use super::{
-        Account, CLAUDE_POLL_INTERVAL_MS, PollState, RATE_LIMIT_BASE_MS, RATE_LIMIT_MAX_MS, Snapshot, TRANSIENT_NO_DATA_RETRY_MS, TRANSIENT_WITH_DATA_RETRY_MS, UsageErrorKind, UsageWindow,
-        apply_poll_error, apply_poll_success, duration, group_windows, left_now, level_color, overall_left, overall_summary, pooled, prune_samples, runs_out_at, should_auto_poll, start_account, theme,
-        tightest, usage_key,
+        Account, CLAUDE_POLL_INTERVAL_MS, MeterState, PollState, RATE_LIMIT_BASE_MS, RATE_LIMIT_MAX_MS, Snapshot, TRANSIENT_NO_DATA_RETRY_MS, TRANSIENT_WITH_DATA_RETRY_MS, UsageErrorKind, UsageStore,
+        UsageWindow, apply_poll_error, apply_poll_success, duration, group_windows, left_now, level_color, overall_left, overall_summary, pooled, popover_window_view, prune_samples, runs_out_at,
+        should_auto_poll, snapshot_age_label, start_account, theme, tightest, usage_key,
     };
     use std::collections::HashMap;
 
@@ -1176,5 +1388,89 @@ mod tests {
         assert!(!samples.contains_key("claude:empty:5000"));
         assert!(samples.contains_key("claude:session:5000"));
         assert!(samples.contains_key("claude:week:"));
+    }
+
+    #[test]
+    fn meter_state_and_errors_surface_single_account_failures_without_fake_100() {
+        let now = 1_800_000_000_000.0;
+        let hour = 3_600_000.0;
+        let mut store = UsageStore::default();
+
+        // Unsigned-in provider with a poll error stays hidden from the title bar.
+        store.accounts.push(Account { id: "claude:default".into(), provider: "claude".into(), label: "Default".into(), enabled: true, signed_in: false, email: None, exhausted_until: None, dir: String::new() });
+        apply_poll_error(store.poll.entry("claude".into()).or_default(), UsageErrorKind::AuthExpired, "Claude sign-in unavailable or expired.".into(), None, false, now);
+        assert_eq!(store.provider_meter_state("claude", now), None);
+
+        // Signed-in single account whose live refresh failed and had no valid snapshot shows Unavailable (not hidden, not 100%).
+        store.accounts[0].signed_in = true;
+        assert_eq!(store.provider_meter_state("claude", now), Some(MeterState::Unavailable { error_kind: Some(UsageErrorKind::AuthExpired) }));
+        let errs = store.provider_poll_errors("claude");
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].account_label, None);
+        assert_eq!(errs[0].kind, UsageErrorKind::AuthExpired);
+        assert!(errs[0].message.contains("expired"));
+
+        // Expired stale snapshot in memory still reports Unavailable, never Reading(100%).
+        store.snapshots.insert("claude".into(), Snapshot {
+            provider: "claude".into(),
+            windows: vec![window("session", 75.0, Some(now - 2.0 * hour)), window("week", 50.0, Some(now - hour))],
+            at: now - 3.0 * hour,
+            reset_credits: None,
+            resets: Vec::new(),
+        });
+        assert_eq!(store.provider_meter_state("claude", now), Some(MeterState::Unavailable { error_kind: Some(UsageErrorKind::AuthExpired) }));
+
+        // Snapshot with active Weekly (60% left) + expired 5-hour + poll error reports Reading(60%, has_error=true).
+        store.snapshots.insert("claude".into(), Snapshot {
+            provider: "claude".into(),
+            windows: vec![window("session", 75.0, Some(now - hour)), window("week", 40.0, Some(now + 48.0 * hour))],
+            at: now - 2.0 * hour,
+            reset_credits: None,
+            resets: Vec::new(),
+        });
+        assert_eq!(store.provider_meter_state("claude", now), Some(MeterState::Reading { left: 60.0, has_error: true }));
+    }
+
+    #[test]
+    fn popover_window_view_marks_stale_or_errored_expired_windows_unknown_instead_of_100() {
+        let now = 1_800_000_000_000.0;
+        let hour = 3_600_000.0;
+        let stale_snap = Snapshot {
+            provider: "claude".into(),
+            windows: vec![window("session", 80.0, Some(now - 2.0 * hour)), window("week", 30.0, Some(now + 24.0 * hour))],
+            at: now - 3.0 * hour,
+            reset_credits: None,
+            resets: Vec::new(),
+        };
+        let expired_view = popover_window_view(&stale_snap.windows[0], &stale_snap, false, false, now);
+        assert_eq!(expired_view.left, None);
+        assert!(expired_view.subtitle_warning);
+        assert_eq!(expired_view.subtitle.as_deref(), Some("Window reset 2h ago — refresh to update"));
+
+        let active_view = popover_window_view(&stale_snap.windows[1], &stale_snap, false, true, now);
+        assert_eq!(active_view.left, Some(70.0));
+        assert!(!active_view.subtitle_warning);
+        assert!(active_view.subtitle.as_deref().is_some_and(|s| s.starts_with("resets ")));
+
+        // Fresh reading without error: a just-passed reset shows 100% with an awaiting-refresh subtitle (never blank).
+        let fresh_snap = Snapshot {
+            provider: "claude".into(),
+            windows: vec![window("session", 80.0, Some(now - 30_000.0))],
+            at: now - 60_000.0,
+            reset_credits: None,
+            resets: Vec::new(),
+        };
+        let fresh_view = popover_window_view(&fresh_snap.windows[0], &fresh_snap, false, false, now);
+        assert_eq!(fresh_view.left, Some(100.0));
+        assert!(!fresh_view.subtitle_warning);
+        assert_eq!(fresh_view.subtitle.as_deref(), Some("Reset — awaiting refresh"));
+
+        // Same fresh reading WITH a poll error -> unknown instead of fake 100%.
+        let errored_view = popover_window_view(&fresh_snap.windows[0], &fresh_snap, false, true, now);
+        assert_eq!(errored_view.left, None);
+        assert!(errored_view.subtitle_warning);
+
+        assert_eq!(snapshot_age_label(now - 30_000.0, now), ("Updated just now".into(), false));
+        assert_eq!(snapshot_age_label(now - 2.0 * hour, now), ("Stale · 2h ago".into(), true));
     }
 }
