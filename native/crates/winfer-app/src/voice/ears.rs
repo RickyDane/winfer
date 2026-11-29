@@ -4,8 +4,26 @@
 
 use std::time::{Duration, Instant};
 
-/// Silence after speech that ends a request.
-pub const END_PAUSE: Duration = Duration::from_millis(1400);
+/// Silence after speech that ends a request, unless Settings → Voice says otherwise: long enough
+/// to stop and think mid-sentence.
+pub const END_PAUSE: Duration = Duration::from_millis(2500);
+/// The shorter silence that ends a request which only says "stop" (and a barge-in without the
+/// wake phrase).
+pub const STOP_PAUSE: Duration = Duration::from_millis(1200);
+/// What "Pause before sending" offers, in seconds.
+pub const PAUSE_CHOICES: [f64; 5] = [1.5, 2.0, 2.5, 3.0, 4.0];
+
+/// The pause of the setting `voice.endPause` (seconds).
+pub fn end_pause(setting: Option<f64>) -> Duration {
+    setting.filter(|s| s.is_finite()).map_or(END_PAUSE, |s| Duration::from_secs_f64(s.clamp(1.0, 10.0)))
+}
+
+/// The silence that ends `request`: `pause`, or less when stopping is all it asks for. "Okay" is
+/// not: a sentence often starts with it.
+pub fn pause_after(request: &str, pause: Duration) -> Duration {
+    let opener = request.trim_start().get(..2).is_some_and(|s| s.eq_ignore_ascii_case("ok"));
+    if !opener && crate::wake::detect::dismissal(request) { pause.min(STOP_PAUSE) } else { pause }
+}
 /// A request is cut off after this long.
 pub const MAX_REQUEST: Duration = Duration::from_secs(30);
 /// How long the shortcut or wave button waits for the user to start talking.
@@ -51,13 +69,18 @@ pub enum End {
 pub struct TextEndpoint {
     started: Instant,
     wait: Duration,
+    pause: Duration,
     text: String,
     last: Option<Instant>,
 }
 
 impl TextEndpoint {
     pub fn new(now: Instant, wait: Duration) -> Self {
-        Self { started: now, wait, text: String::new(), last: None }
+        Self { started: now, wait, pause: END_PAUSE, text: String::new(), last: None }
+    }
+
+    pub fn with_pause(self, pause: Duration) -> Self {
+        Self { pause, ..self }
     }
 
     /// The recognizer's text so far.
@@ -79,7 +102,7 @@ impl TextEndpoint {
     pub fn tick(&self, now: Instant) -> Option<End> {
         match self.last {
             _ if now.duration_since(self.started) >= MAX_REQUEST => Some(self.finish()),
-            Some(last) if now.duration_since(last) >= END_PAUSE => Some(self.finish()),
+            Some(last) if now.duration_since(last) >= pause_after(&self.text, self.pause) => Some(self.finish()),
             None if now.duration_since(self.started) >= self.wait => Some(End::Quiet),
             _ => None,
         }
@@ -97,6 +120,7 @@ impl TextEndpoint {
 pub struct EnergyEndpoint {
     gate: crate::wake::detect::Gate,
     wait: f32,
+    pause: f32,
     elapsed: f32,
     speech: f32,
     quiet: f32,
@@ -107,7 +131,11 @@ const MIN_SPEECH_SECS: f32 = 0.25;
 
 impl EnergyEndpoint {
     pub fn new(wait: Duration) -> Self {
-        Self { gate: Default::default(), wait: wait.as_secs_f32(), elapsed: 0.0, speech: 0.0, quiet: 0.0 }
+        Self { gate: Default::default(), wait: wait.as_secs_f32(), pause: END_PAUSE.as_secs_f32(), elapsed: 0.0, speech: 0.0, quiet: 0.0 }
+    }
+
+    pub fn with_pause(self, pause: Duration) -> Self {
+        Self { pause: pause.as_secs_f32(), ..self }
     }
 
     /// A chunk of `secs` audio at level `rms`: whether it's over.
@@ -122,7 +150,7 @@ impl EnergyEndpoint {
             self.quiet += secs;
         }
         let spoke = self.speech >= MIN_SPEECH_SECS;
-        if self.elapsed >= MAX_REQUEST.as_secs_f32() || (spoke && self.quiet >= END_PAUSE.as_secs_f32()) {
+        if self.elapsed >= MAX_REQUEST.as_secs_f32() || (spoke && self.quiet >= self.pause) {
             return Some(if spoke { End::Said(String::new()) } else { End::Quiet });
         }
         (!spoke && self.elapsed >= self.wait).then_some(End::Quiet)
@@ -205,8 +233,27 @@ mod tests {
         assert_eq!(e.tick(t0 + Duration::from_secs(3)), None, "still waiting for speech");
         e.text(t0 + Duration::from_secs(3), "welche Agenten");
         e.text(t0 + Duration::from_millis(3800), "welche Agenten laufen gerade");
-        assert_eq!(e.tick(t0 + Duration::from_millis(5000)), None);
-        assert_eq!(e.tick(t0 + Duration::from_millis(5300)), Some(End::Said("welche Agenten laufen gerade".into())));
+        assert_eq!(e.tick(t0 + Duration::from_millis(6200)), None, "a pause to think");
+        assert_eq!(e.tick(t0 + Duration::from_millis(6400)), Some(End::Said("welche Agenten laufen gerade".into())));
+    }
+
+    #[test]
+    fn the_pause_is_set_and_shorter_for_stop() {
+        assert_eq!(end_pause(None), END_PAUSE);
+        assert_eq!(end_pause(Some(4.0)), Duration::from_secs(4));
+        assert_eq!(end_pause(Some(-1.0)), Duration::from_secs(1));
+        assert_eq!(pause_after("stop", END_PAUSE), STOP_PAUSE);
+        for said in ["stop the build", "okay", "ok"] {
+            assert_eq!(pause_after(said, END_PAUSE), END_PAUSE, "{said}");
+        }
+        let t0 = Instant::now();
+        let mut e = TextEndpoint::new(t0, WAIT_SPEECH).with_pause(Duration::from_secs(4));
+        e.text(t0, "ergänze in winfer");
+        assert_eq!(e.tick(t0 + Duration::from_millis(3900)), None);
+        assert!(e.tick(t0 + Duration::from_secs(4)).is_some());
+        let mut e = TextEndpoint::new(t0, WAIT_SPEECH);
+        e.text(t0, "Stopp!");
+        assert!(e.tick(t0 + STOP_PAUSE).is_some());
     }
 
     #[test]
@@ -231,7 +278,8 @@ mod tests {
         assert_eq!(run(&mut e, 10, 0.002), None);
         assert_eq!(run(&mut e, 10, 0.1), None);
         assert!(e.spoke());
-        assert_eq!(run(&mut e, 20, 0.002), Some(End::Said(String::new())));
+        assert_eq!(run(&mut e, 20, 0.002), None, "a pause to think");
+        assert_eq!(run(&mut e, 10, 0.002), Some(End::Said(String::new())));
         let mut e = EnergyEndpoint::new(FOLLOW_UP);
         assert_eq!(run(&mut e, 300, 0.002), Some(End::Quiet));
         // A click isn't speech.

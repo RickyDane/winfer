@@ -290,8 +290,8 @@ private final class Listener {
             return all
         }
         let step = Int(mono.sampleRate * 0.1)
-        // A second of quiet after it, so the request can end.
-        let total = Int(out.frameLength) + Int(mono.sampleRate * 2)
+        // Quiet after it, longer than any pause setting, so the request can end.
+        let total = Int(out.frameLength) + Int(mono.sampleRate * 5)
         trace("injecting \(path): \(out.frameLength) frames")
         injecting = true
         for (i, start) in stride(from: 0, to: total, by: step).enumerated() {
@@ -354,12 +354,13 @@ private final class Listener {
         taskStarted = Date()
         for b in preroll { req.append(b) }
         preroll.removeAll()
+        var transcript = Transcript()
         task = rec.recognitionTask(with: req) { [weak self] result, error in
-            let text = result?.bestTranscription.formattedString
             let final = result?.isFinal ?? false
             wakeQueue.async {
                 // Only the current recognition counts: a dropped one's late results would wake again.
                 guard let self, !self.ended, id == self.taskId else { return }
+                let text = result.map { transcript.take($0) }
                 if let error { trace("task \(id) error \(error)") }
                 if let text, !text.isEmpty {
                     trace("task \(id): \(text)")
