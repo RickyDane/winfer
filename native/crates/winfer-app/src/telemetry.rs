@@ -488,7 +488,7 @@ pub fn shutdown() {
         report_commands();
         report_efforts();
         let max = T.get().map(|t| t.size.lock().unwrap_or_else(PoisonError::into_inner).1).unwrap_or_default();
-        track("app_exited", json!({ "session_secs": session_secs, "peak_rss_mb": mb(mem.peak_rss_bytes), "session_max_panes": max.panes, "session_max_workspaces": max.workspaces }));
+        track("app_exited", app_exited_props(session_secs, &mem, max.panes, max.workspaces));
     }
     if !flush(Duration::from_secs(3)) {
         write_pending(&t.queue.lock().unwrap_or_else(PoisonError::into_inner));
@@ -497,6 +497,58 @@ pub fn shutdown() {
 
 fn mb(bytes: Option<u64>) -> Option<u64> {
     bytes.map(|b| b / (1024 * 1024))
+}
+
+fn add_memory_tree_props(props: &mut Value, mem: &diagnostics::MemorySnapshot, include_breakdown: bool) {
+    let Some(map) = props.as_object_mut() else { return };
+    map.insert("tree_rss_mb".into(), json!(mb(mem.tree_rss_bytes)));
+    map.insert("peak_tree_rss_mb".into(), json!(mb(mem.peak_tree_rss_bytes)));
+    map.insert("harness_rss_mb".into(), json!(mb(mem.harness_rss_bytes)));
+    map.insert("peak_harness_rss_mb".into(), json!(mb(mem.peak_harness_rss_bytes)));
+    map.insert("harness_procs".into(), json!(mem.harness_procs));
+    map.insert("browser_rss_mb".into(), json!(mb(mem.browser_rss_bytes)));
+    map.insert("children_rss_mb".into(), json!(mb(mem.children_rss_bytes)));
+    if include_breakdown {
+        map.insert("harness_claude_rss_mb".into(), json!(mb(mem.harness_claude_rss_bytes)));
+        map.insert("harness_agy_rss_mb".into(), json!(mb(mem.harness_agy_rss_bytes)));
+        map.insert("harness_codex_rss_mb".into(), json!(mb(mem.harness_codex_rss_bytes)));
+    }
+    if let Some(footprint) = mb(mem.footprint_bytes) {
+        map.insert("footprint_mb".into(), json!(footprint));
+    }
+}
+
+fn app_exited_props(session_secs: Option<u64>, mem: &diagnostics::MemorySnapshot, max_panes: usize, max_workspaces: usize) -> Value {
+    let mut props = json!({
+        "session_secs": session_secs,
+        "peak_rss_mb": mb(mem.peak_rss_bytes),
+        "session_max_panes": max_panes,
+        "session_max_workspaces": max_workspaces,
+    });
+    add_memory_tree_props(&mut props, mem, false);
+    props
+}
+
+fn memory_milestone_props(hours: u64, mem: &diagnostics::MemorySnapshot, panes: Option<usize>, pty_sessions: usize) -> Value {
+    let mut props = json!({
+        "hours": hours,
+        "rss_mb": mb(mem.rss_bytes),
+        "peak_rss_mb": mb(mem.peak_rss_bytes),
+        "panes": panes,
+        "pty_sessions": pty_sessions,
+    });
+    add_memory_tree_props(&mut props, mem, true);
+    props
+}
+
+fn heartbeat_props(uptime_min: Option<u64>, mem: &diagnostics::MemorySnapshot) -> Value {
+    let mut props = json!({
+        "uptime_min": uptime_min,
+        "rss_mb": mb(mem.rss_bytes),
+        "peak_rss_mb": mb(mem.peak_rss_bytes),
+    });
+    add_memory_tree_props(&mut props, mem, true);
+    props
 }
 
 fn write_pending(events: &[Value]) {
@@ -548,10 +600,8 @@ fn report_memory_milestones() {
     NEXT_MILESTONE.store(passed + 1, Ordering::Relaxed);
     let mem = diagnostics::memory_snapshot();
     let panes = T.get().and_then(|t| t.size.lock().unwrap_or_else(PoisonError::into_inner).0).map(|s| s.panes);
-    track("memory_milestone", json!({
-        "hours": MEMORY_MILESTONES_H[passed], "rss_mb": mb(mem.rss_bytes), "peak_rss_mb": mb(mem.peak_rss_bytes), "panes": panes,
-        "pty_sessions": diagnostics::diagnostics_info(crate::backend::app().clone()).pty_sessions,
-    }));
+    let pty_sessions = diagnostics::diagnostics_info(crate::backend::app().clone()).pty_sessions;
+    track("memory_milestone", memory_milestone_props(MEMORY_MILESTONES_H[passed], &mem, panes, pty_sessions));
 }
 
 fn run() {
@@ -574,7 +624,7 @@ fn run() {
             last_heartbeat = Instant::now();
             let mem = diagnostics::memory_snapshot();
             let uptime_min = PROCESS_START.get().map(|s| s.elapsed().as_secs() / 60);
-            track("heartbeat", json!({ "uptime_min": uptime_min, "rss_mb": mb(mem.rss_bytes), "peak_rss_mb": mb(mem.peak_rss_bytes) }));
+            track("heartbeat", heartbeat_props(uptime_min, &mem));
         }
         flush(Duration::from_secs(15));
     }
@@ -818,5 +868,66 @@ mod tests {
         let b = |hour, provider: &str, input| usage_history::Bucket { hour, provider: provider.into(), model: "m".into(), input, output: 1, cache_read: 0, cache_write: 0, cost: 0.0, priced: true };
         let rows = token_rows(&[b(0, "claude", 10), b(HOUR_MS, "mine", 5), b(2 * HOUR_MS, "codex", 7)], 2 * HOUR_MS);
         assert_eq!(rows, vec![(0, "claude".into(), "m".into(), [10, 1, 0, 0]), (HOUR_MS, "custom".into(), "m".into(), [5, 1, 0, 0])]);
+    }
+
+    #[test]
+    fn memory_event_props_include_tree_harness_and_optional_footprint() {
+        let mib = 1024 * 1024;
+        let mem = diagnostics::MemorySnapshot {
+            rss_bytes: Some(150 * mib),
+            peak_rss_bytes: Some(200 * mib),
+            system_total_bytes: Some(32 * 1024 * mib),
+            system_available_bytes: Some(12 * 1024 * mib),
+            footprint_bytes: Some(180 * mib),
+            children_rss_bytes: Some(900 * mib),
+            tree_rss_bytes: Some(1050 * mib),
+            peak_tree_rss_bytes: Some(1400 * mib),
+            harness_rss_bytes: Some(600 * mib),
+            peak_harness_rss_bytes: Some(850 * mib),
+            harness_procs: 4,
+            harness_claude_rss_bytes: Some(400 * mib),
+            harness_agy_rss_bytes: Some(150 * mib),
+            harness_codex_rss_bytes: Some(0),
+            browser_rss_bytes: Some(220 * mib),
+            other_children_rss_bytes: Some(80 * mib),
+        };
+
+        let hb = heartbeat_props(Some(60), &mem);
+        assert_eq!(hb["uptime_min"], 60);
+        assert_eq!(hb["rss_mb"], 150);
+        assert_eq!(hb["peak_rss_mb"], 200);
+        assert_eq!(hb["tree_rss_mb"], 1050);
+        assert_eq!(hb["peak_tree_rss_mb"], 1400);
+        assert_eq!(hb["harness_rss_mb"], 600);
+        assert_eq!(hb["peak_harness_rss_mb"], 850);
+        assert_eq!(hb["harness_procs"], 4);
+        assert_eq!(hb["browser_rss_mb"], 220);
+        assert_eq!(hb["children_rss_mb"], 900);
+        assert_eq!(hb["harness_claude_rss_mb"], 400);
+        assert_eq!(hb["harness_agy_rss_mb"], 150);
+        assert_eq!(hb["harness_codex_rss_mb"], 0);
+        assert_eq!(hb["footprint_mb"], 180);
+
+        let ms = memory_milestone_props(4, &mem, Some(3), 2);
+        assert_eq!(ms["hours"], 4);
+        assert_eq!(ms["panes"], 3);
+        assert_eq!(ms["pty_sessions"], 2);
+        assert_eq!(ms["tree_rss_mb"], 1050);
+        assert_eq!(ms["harness_claude_rss_mb"], 400);
+        assert_eq!(ms["footprint_mb"], 180);
+
+        let no_fp = diagnostics::MemorySnapshot { footprint_bytes: None, ..mem };
+        let exited = app_exited_props(Some(3600), &no_fp, 5, 2);
+        assert_eq!(exited["session_secs"], 3600);
+        assert_eq!(exited["peak_rss_mb"], 200);
+        assert_eq!(exited["tree_rss_mb"], 1050);
+        assert_eq!(exited["peak_tree_rss_mb"], 1400);
+        assert_eq!(exited["harness_rss_mb"], 600);
+        assert_eq!(exited["peak_harness_rss_mb"], 850);
+        assert_eq!(exited["harness_procs"], 4);
+        assert_eq!(exited["browser_rss_mb"], 220);
+        assert_eq!(exited["children_rss_mb"], 900);
+        assert!(exited.get("footprint_mb").is_none());
+        assert!(exited.get("harness_claude_rss_mb").is_none());
     }
 }

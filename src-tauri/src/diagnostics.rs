@@ -21,7 +21,7 @@
 //! paths unless a line is actually emitted, and the sampler sleeps 5 s
 //! between reads. Nothing here may allocate per PTY byte or per token.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -228,6 +228,11 @@ fn truncate(text: &str, max: usize) -> String {
 
 // ---------------------------------------------------------------- memory
 
+/// Session-wide peaks across all `memory_snapshot()` calls (including the 30 s
+/// background sampler), so transient spikes between hourly heartbeats are kept.
+static PEAK_TREE_RSS: AtomicU64 = AtomicU64::new(0);
+static PEAK_HARNESS_RSS: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemorySnapshot {
@@ -235,12 +240,224 @@ pub struct MemorySnapshot {
     pub peak_rss_bytes: Option<u64>,
     pub system_total_bytes: Option<u64>,
     pub system_available_bytes: Option<u64>,
+    /// macOS `TASK_VM_INFO.phys_footprint` (includes compressed memory).
+    pub footprint_bytes: Option<u64>,
+    /// Total RSS across all descendant processes of `winfer`.
+    pub children_rss_bytes: Option<u64>,
+    /// Self RSS + all descendant RSS.
+    pub tree_rss_bytes: Option<u64>,
+    /// Session peak of `tree_rss_bytes` observed by the sampler / snapshots.
+    pub peak_tree_rss_bytes: Option<u64>,
+    /// RSS of descendant WinferCode harness processes (and their sub-processes).
+    pub harness_rss_bytes: Option<u64>,
+    /// Session peak of `harness_rss_bytes` observed by the sampler / snapshots.
+    pub peak_harness_rss_bytes: Option<u64>,
+    /// Count of descendant processes classified in the harness bucket.
+    pub harness_procs: u32,
+    /// Per-family RSS breakdown for the main harnesses.
+    pub harness_claude_rss_bytes: Option<u64>,
+    pub harness_agy_rss_bytes: Option<u64>,
+    pub harness_codex_rss_bytes: Option<u64>,
+    /// RSS of descendant browser processes (`chrome-headless-shell` / Chromium helpers).
+    pub browser_rss_bytes: Option<u64>,
+    /// RSS of other descendant processes (PTY shells, user commands, etc.).
+    pub other_children_rss_bytes: Option<u64>,
 }
 
-/// This process's current (and peak) resident memory plus system headroom.
-/// `None` fields mean "couldn't read it here", never zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcNode {
+    pid: u32,
+    ppid: u32,
+    name: String,
+    rss_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HarnessFamily {
+    Claude,
+    Agy,
+    Codex,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcBucket {
+    Harness(HarnessFamily),
+    Browser,
+    OtherChild,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ProcessTreeMemory {
+    children_rss_bytes: u64,
+    harness_rss_bytes: u64,
+    harness_procs: u32,
+    harness_claude_rss_bytes: u64,
+    harness_agy_rss_bytes: u64,
+    harness_codex_rss_bytes: u64,
+    browser_rss_bytes: u64,
+    other_children_rss_bytes: u64,
+}
+
+fn normalize_proc_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+fn classify_proc_name(raw: &str) -> ProcBucket {
+    let n = normalize_proc_name(raw);
+    if n.is_empty() {
+        return ProcBucket::OtherChild;
+    }
+    if n.contains("chrome-headless")
+        || n.contains("chromium")
+        || n == "chrome"
+        || n.starts_with("chrome ")
+        || n.starts_with("google chrome")
+        || n == "msedgewebview2"
+        || n.starts_with("webview2")
+    {
+        return ProcBucket::Browser;
+    }
+    if n == "claude" || n.starts_with("claude-") || n.starts_with("claude_") {
+        return ProcBucket::Harness(HarnessFamily::Claude);
+    }
+    if n == "agy" || n.starts_with("agy-") || n.starts_with("agy_") || n.starts_with("antigravity") {
+        return ProcBucket::Harness(HarnessFamily::Agy);
+    }
+    if n == "codex" || n.starts_with("codex-") || n.starts_with("codex_") {
+        return ProcBucket::Harness(HarnessFamily::Codex);
+    }
+    if n == "opencode"
+        || n.starts_with("opencode-")
+        || n == "cursor"
+        || n.starts_with("cursor-")
+        || n == "pi"
+        || n.starts_with("pi-")
+        || n == "winfer"
+        || n == "winferd"
+        || n.starts_with("winfer-")
+        || n == "mcp-stdio"
+        || n == "mcp-filter"
+    {
+        return ProcBucket::Harness(HarnessFamily::Other);
+    }
+    ProcBucket::OtherChild
+}
+
+fn resolve_bucket(own: ProcBucket, inherited: Option<ProcBucket>) -> ProcBucket {
+    match own {
+        ProcBucket::Harness(_) | ProcBucket::Browser => own,
+        ProcBucket::OtherChild => inherited.unwrap_or(ProcBucket::OtherChild),
+    }
+}
+
+/// Indices into `procs` of all descendants of `root_pid` (excluding `root_pid`),
+/// in breadth-first order. Safe against cycles and duplicate PIDs.
+fn descendant_indices(root_pid: u32, procs: &[ProcNode]) -> Vec<usize> {
+    let mut children_by_ppid: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (idx, p) in procs.iter().enumerate() {
+        children_by_ppid.entry(p.ppid).or_default().push(idx);
+    }
+    let mut visited = HashSet::new();
+    visited.insert(root_pid);
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pid);
+    let mut out = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        if let Some(kids) = children_by_ppid.get(&parent) {
+            for &idx in kids {
+                let pid = procs[idx].pid;
+                if visited.insert(pid) {
+                    out.push(idx);
+                    queue.push_back(pid);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pure process-tree walk + bucket classification + RSS aggregation.
+fn summarize_process_tree(root_pid: u32, procs: &[ProcNode]) -> ProcessTreeMemory {
+    let mut children_by_ppid: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (idx, p) in procs.iter().enumerate() {
+        children_by_ppid.entry(p.ppid).or_default().push(idx);
+    }
+    let mut visited = HashSet::new();
+    visited.insert(root_pid);
+    let mut queue: VecDeque<(u32, Option<ProcBucket>)> = VecDeque::new();
+    queue.push_back((root_pid, None));
+
+    let mut summary = ProcessTreeMemory::default();
+    while let Some((parent, inherited)) = queue.pop_front() {
+        let Some(kids) = children_by_ppid.get(&parent) else { continue };
+        for &idx in kids {
+            let p = &procs[idx];
+            if !visited.insert(p.pid) {
+                continue;
+            }
+            let bucket = resolve_bucket(classify_proc_name(&p.name), inherited);
+            summary.children_rss_bytes = summary.children_rss_bytes.saturating_add(p.rss_bytes);
+            match bucket {
+                ProcBucket::Harness(family) => {
+                    summary.harness_rss_bytes = summary.harness_rss_bytes.saturating_add(p.rss_bytes);
+                    summary.harness_procs = summary.harness_procs.saturating_add(1);
+                    match family {
+                        HarnessFamily::Claude => {
+                            summary.harness_claude_rss_bytes = summary.harness_claude_rss_bytes.saturating_add(p.rss_bytes);
+                        }
+                        HarnessFamily::Agy => {
+                            summary.harness_agy_rss_bytes = summary.harness_agy_rss_bytes.saturating_add(p.rss_bytes);
+                        }
+                        HarnessFamily::Codex => {
+                            summary.harness_codex_rss_bytes = summary.harness_codex_rss_bytes.saturating_add(p.rss_bytes);
+                        }
+                        HarnessFamily::Other => {}
+                    }
+                }
+                ProcBucket::Browser => {
+                    summary.browser_rss_bytes = summary.browser_rss_bytes.saturating_add(p.rss_bytes);
+                }
+                ProcBucket::OtherChild => {
+                    summary.other_children_rss_bytes = summary.other_children_rss_bytes.saturating_add(p.rss_bytes);
+                }
+            }
+            let next_inherited = match bucket {
+                ProcBucket::Harness(_) | ProcBucket::Browser => Some(bucket),
+                ProcBucket::OtherChild => None,
+            };
+            queue.push_back((p.pid, next_inherited));
+        }
+    }
+    summary
+}
+
+/// This process's current (and peak) resident memory, descendant process tree
+/// memory breakdown, and system headroom. `None` fields mean "couldn't read it here".
 pub fn memory_snapshot() -> MemorySnapshot {
-    platform_memory()
+    let mut snap = platform_memory();
+    if let Some(tree) = platform_process_tree() {
+        snap.children_rss_bytes = Some(tree.children_rss_bytes);
+        snap.tree_rss_bytes = snap.rss_bytes.map(|self_rss| self_rss.saturating_add(tree.children_rss_bytes));
+        snap.harness_rss_bytes = Some(tree.harness_rss_bytes);
+        snap.harness_procs = tree.harness_procs;
+        snap.harness_claude_rss_bytes = Some(tree.harness_claude_rss_bytes);
+        snap.harness_agy_rss_bytes = Some(tree.harness_agy_rss_bytes);
+        snap.harness_codex_rss_bytes = Some(tree.harness_codex_rss_bytes);
+        snap.browser_rss_bytes = Some(tree.browser_rss_bytes);
+        snap.other_children_rss_bytes = Some(tree.other_children_rss_bytes);
+        if let Some(tree_rss) = snap.tree_rss_bytes {
+            let peak = PEAK_TREE_RSS.fetch_max(tree_rss, Ordering::Relaxed).max(tree_rss);
+            snap.peak_tree_rss_bytes = Some(peak);
+        }
+        let peak_harness = PEAK_HARNESS_RSS
+            .fetch_max(tree.harness_rss_bytes, Ordering::Relaxed)
+            .max(tree.harness_rss_bytes);
+        snap.peak_harness_rss_bytes = Some(peak_harness);
+    }
+    snap
 }
 
 #[cfg(target_os = "windows")]
@@ -292,19 +509,51 @@ fn platform_memory() -> MemorySnapshot {
         policy: i32,
         suspend_count: i32,
     }
+    // mach task_info(TASK_VM_INFO) rev1: includes phys_footprint (what Activity Monitor reports).
+    #[repr(C)]
+    #[derive(Default)]
+    struct TaskVmInfoRev1 {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        phys_footprint: u64,
+    }
     unsafe extern "C" {
         fn mach_task_self() -> u32;
-        fn task_info(task: u32, flavor: u32, info: *mut MachTaskBasicInfo, count: *mut u32) -> i32;
+        fn task_info(task: u32, flavor: u32, info: *mut libc::c_void, count: *mut u32) -> i32;
     }
     const MACH_TASK_BASIC_INFO: u32 = 20;
+    const TASK_VM_INFO: u32 = 22;
 
     let mut snap = MemorySnapshot::default();
     unsafe {
+        let task = mach_task_self();
         let mut info = MachTaskBasicInfo::default();
         let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
-        if task_info(mach_task_self(), MACH_TASK_BASIC_INFO, &mut info, &mut count) == 0 {
+        if task_info(task, MACH_TASK_BASIC_INFO, (&mut info as *mut MachTaskBasicInfo).cast(), &mut count) == 0 {
             snap.rss_bytes = Some(info.resident_size);
             snap.peak_rss_bytes = Some(info.resident_size_max);
+        }
+        let mut vm_info = TaskVmInfoRev1::default();
+        let mut vm_count = (std::mem::size_of::<TaskVmInfoRev1>() / std::mem::size_of::<u32>()) as u32;
+        if task_info(task, TASK_VM_INFO, (&mut vm_info as *mut TaskVmInfoRev1).cast(), &mut vm_count) == 0 {
+            snap.footprint_bytes = Some(vm_info.phys_footprint);
         }
         let page = libc::sysconf(libc::_SC_PAGESIZE);
         if page > 0 {
@@ -365,6 +614,196 @@ fn platform_memory() -> MemorySnapshot {
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn platform_memory() -> MemorySnapshot {
     MemorySnapshot::default()
+}
+
+#[cfg(target_os = "macos")]
+fn c_char_buf_to_string(buf: &[libc::c_char]) -> String {
+    let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_process_tree() -> Option<ProcessTreeMemory> {
+    let root_pid = std::process::id();
+    let n_pids = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if n_pids <= 0 {
+        return None;
+    }
+    let mut pids = vec![0i32; (n_pids as usize).saturating_add(64)];
+    let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), buf_bytes) };
+    if count <= 0 {
+        return None;
+    }
+    pids.truncate((count as usize).min(pids.len()));
+
+    let bsd_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let mut nodes = Vec::with_capacity(pids.len());
+    for pid in pids {
+        if pid <= 0 {
+            continue;
+        }
+        let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut bsd as *mut libc::proc_bsdinfo).cast(),
+                bsd_size,
+            )
+        };
+        if ret == bsd_size {
+            let mut name = c_char_buf_to_string(&bsd.pbi_name);
+            if name.is_empty() {
+                name = c_char_buf_to_string(&bsd.pbi_comm);
+            }
+            nodes.push(ProcNode {
+                pid: bsd.pbi_pid,
+                ppid: bsd.pbi_ppid,
+                name,
+                rss_bytes: 0,
+            });
+        }
+    }
+
+    let task_size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    for idx in descendant_indices(root_pid, &nodes) {
+        let mut task: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                nodes[idx].pid as libc::c_int,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut task as *mut libc::proc_taskinfo).cast(),
+                task_size,
+            )
+        };
+        if ret == task_size {
+            nodes[idx].rss_bytes = task.pti_resident_size;
+        }
+    }
+
+    Some(summarize_process_tree(root_pid, &nodes))
+}
+
+#[cfg(target_os = "windows")]
+fn platform_process_tree() -> Option<ProcessTreeMemory> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+
+    let root_pid = std::process::id();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return None;
+    }
+
+    let mut nodes = Vec::new();
+    unsafe {
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                nodes.push(ProcNode {
+                    pid: entry.th32ProcessID,
+                    ppid: entry.th32ParentProcessID,
+                    name,
+                    rss_bytes: 0,
+                });
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+
+    for idx in descendant_indices(root_pid, &nodes) {
+        let pid = nodes[idx].pid;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+            if !handle.is_null() {
+                let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+                counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                if GetProcessMemoryInfo(handle, &mut counters as *mut _ as *mut _, counters.cb) != 0 {
+                    nodes[idx].rss_bytes = counters.WorkingSetSize as u64;
+                }
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    Some(summarize_process_tree(root_pid, &nodes))
+}
+
+#[cfg(target_os = "linux")]
+fn platform_process_tree() -> Option<ProcessTreeMemory> {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page <= 0 {
+        return None;
+    }
+    let page_size = page as u64;
+    let root_pid = std::process::id();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut nodes = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let proc_dir = entry.path();
+        let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) else {
+            continue;
+        };
+        let Some((stat_comm, ppid)) = parse_proc_stat_comm_ppid(&stat) else {
+            continue;
+        };
+        let name = std::fs::read_to_string(proc_dir.join("comm"))
+            .map(|s| s.trim().to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stat_comm);
+        nodes.push(ProcNode { pid, ppid, name, rss_bytes: 0 });
+    }
+
+    for idx in descendant_indices(root_pid, &nodes) {
+        let pid = nodes[idx].pid;
+        if let Ok(statm) = std::fs::read_to_string(format!("/proc/{pid}/statm")) {
+            nodes[idx].rss_bytes = parse_statm_rss(&statm, page_size).unwrap_or(0);
+        }
+    }
+
+    Some(summarize_process_tree(root_pid, &nodes))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn platform_process_tree() -> Option<ProcessTreeMemory> {
+    None
+}
+
+/// Parses `(comm, ppid)` from `/proc/<pid>/stat`, handling spaces and parens inside `(comm)`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_comm_ppid(stat: &str) -> Option<(String, u32)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = stat[open + 1..close].to_string();
+    let rest = stat.get(close + 1..)?;
+    let ppid = rest.split_whitespace().nth(1)?.parse::<u32>().ok()?;
+    Some((comm, ppid))
 }
 
 /// Resident pages (2nd field of /proc/self/statm) → bytes. Pure, for tests.
@@ -749,7 +1188,7 @@ fn spawn_sampler(dir: PathBuf) {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let Some(s) = state() else { return };
-                let snap = memory_snapshot();
+                let snap = platform_memory();
                 let Some(rss) = snap.rss_bytes else { continue };
                 s.last_rss.store(rss, Ordering::Relaxed);
                 s.peak_rss.fetch_max(rss, Ordering::Relaxed);
@@ -772,6 +1211,10 @@ fn spawn_sampler(dir: PathBuf) {
                 if last_timeline.elapsed() >= Duration::from_secs(30) {
                     last_timeline = Instant::now();
                     last_logged_rss = rss;
+                    // Every 30 s, also walk the descendant process tree so session peaks
+                    // (`peak_tree_rss_bytes`, `peak_harness_rss_bytes`) capture spikes
+                    // between hourly PostHog heartbeats.
+                    let full = memory_snapshot();
                     let gauges = s
                         .gauges
                         .lock()
@@ -784,10 +1227,14 @@ fn spawn_sampler(dir: PathBuf) {
                     info(
                         "memory",
                         &format!(
-                            "rss={} peak={} system_available={}{}",
+                            "rss={} peak={} tree={} harness={}({}) browser={} system_available={}{}",
                             fmt_mb(Some(rss)),
                             fmt_mb(Some(s.peak_rss.load(Ordering::Relaxed))),
-                            fmt_mb(snap.system_available_bytes),
+                            fmt_mb(full.tree_rss_bytes),
+                            fmt_mb(full.harness_rss_bytes),
+                            full.harness_procs,
+                            fmt_mb(full.browser_rss_bytes),
+                            fmt_mb(full.system_available_bytes),
                             gauges,
                         ),
                     );
@@ -1096,5 +1543,122 @@ mod tests {
         drop(w);
         assert_eq!(std::fs::read_to_string(dir.join("winfer.log")).unwrap(), "hello\n");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn classifies_harness_browser_and_other_process_names() {
+        assert_eq!(classify_proc_name("claude"), ProcBucket::Harness(HarnessFamily::Claude));
+        assert_eq!(classify_proc_name("/usr/local/bin/claude-code"), ProcBucket::Harness(HarnessFamily::Claude));
+        assert_eq!(classify_proc_name(r"C:\Users\u\claude.EXE"), ProcBucket::Harness(HarnessFamily::Claude));
+        assert_eq!(classify_proc_name("agy"), ProcBucket::Harness(HarnessFamily::Agy));
+        assert_eq!(classify_proc_name("antigravity-server"), ProcBucket::Harness(HarnessFamily::Agy));
+        assert_eq!(classify_proc_name("codex.exe"), ProcBucket::Harness(HarnessFamily::Codex));
+        assert_eq!(classify_proc_name("opencode"), ProcBucket::Harness(HarnessFamily::Other));
+        assert_eq!(classify_proc_name("cursor-agent"), ProcBucket::Harness(HarnessFamily::Other));
+        assert_eq!(classify_proc_name("pi"), ProcBucket::Harness(HarnessFamily::Other));
+        assert_eq!(classify_proc_name("winfer.exe"), ProcBucket::Harness(HarnessFamily::Other));
+        assert_eq!(classify_proc_name("mcp-stdio"), ProcBucket::Harness(HarnessFamily::Other));
+        assert_eq!(classify_proc_name("mcp-filter"), ProcBucket::Harness(HarnessFamily::Other));
+
+        assert_eq!(classify_proc_name("chrome-headless-shell"), ProcBucket::Browser);
+        assert_eq!(classify_proc_name("chrome-headless"), ProcBucket::Browser);
+        assert_eq!(classify_proc_name("chrome-headless-shell.exe"), ProcBucket::Browser);
+        assert_eq!(classify_proc_name("Google Chrome Helper (Renderer)"), ProcBucket::Browser);
+        assert_eq!(classify_proc_name("msedgewebview2.exe"), ProcBucket::Browser);
+
+        assert_eq!(classify_proc_name("zsh"), ProcBucket::OtherChild);
+        assert_eq!(classify_proc_name("node"), ProcBucket::OtherChild);
+        assert_eq!(classify_proc_name("cargo"), ProcBucket::OtherChild);
+    }
+
+    #[test]
+    fn summarizes_descendant_tree_with_inheritance_and_ignores_unrelated() {
+        let mib = 1024 * 1024;
+        let procs = vec![
+            // Root winfer process (must not be counted in children)
+            ProcNode { pid: 100, ppid: 1, name: "winfer".into(), rss_bytes: 200 * mib },
+            // Unrelated sibling process
+            ProcNode { pid: 999, ppid: 1, name: "claude".into(), rss_bytes: 500 * mib },
+            // Claude harness + its node MCP child (inherits Claude) + winfer mcp-stdio child (explicit Other harness)
+            ProcNode { pid: 101, ppid: 100, name: "claude".into(), rss_bytes: 300 * mib },
+            ProcNode { pid: 102, ppid: 101, name: "node".into(), rss_bytes: 50 * mib },
+            ProcNode { pid: 103, ppid: 101, name: "winfer".into(), rss_bytes: 20 * mib },
+            // Agy harness + child helper (inherits Agy)
+            ProcNode { pid: 110, ppid: 100, name: "agy".into(), rss_bytes: 150 * mib },
+            ProcNode { pid: 111, ppid: 110, name: "python3".into(), rss_bytes: 40 * mib },
+            // PTY shell -> codex -> rg (codex overrides shell, rg inherits codex)
+            ProcNode { pid: 120, ppid: 100, name: "zsh".into(), rss_bytes: 10 * mib },
+            ProcNode { pid: 121, ppid: 120, name: "codex".into(), rss_bytes: 120 * mib },
+            ProcNode { pid: 122, ppid: 121, name: "rg".into(), rss_bytes: 15 * mib },
+            // PTY shell -> cargo (both OtherChild)
+            ProcNode { pid: 130, ppid: 100, name: "bash".into(), rss_bytes: 8 * mib },
+            ProcNode { pid: 131, ppid: 130, name: "cargo".into(), rss_bytes: 90 * mib },
+            // Headless browser + helper (inherits Browser)
+            ProcNode { pid: 140, ppid: 100, name: "chrome-headless-shell".into(), rss_bytes: 250 * mib },
+            ProcNode { pid: 141, ppid: 140, name: "crashpad_handler".into(), rss_bytes: 5 * mib },
+        ];
+
+        let s = summarize_process_tree(100, &procs);
+        assert_eq!(s.harness_claude_rss_bytes, (300 + 50) * mib);
+        assert_eq!(s.harness_agy_rss_bytes, (150 + 40) * mib);
+        assert_eq!(s.harness_codex_rss_bytes, (120 + 15) * mib);
+        assert_eq!(s.harness_rss_bytes, (300 + 50 + 20 + 150 + 40 + 120 + 15) * mib);
+        assert_eq!(s.harness_procs, 7);
+        assert_eq!(s.browser_rss_bytes, (250 + 5) * mib);
+        assert_eq!(s.other_children_rss_bytes, (10 + 8 + 90) * mib);
+        assert_eq!(
+            s.children_rss_bytes,
+            s.harness_rss_bytes + s.browser_rss_bytes + s.other_children_rss_bytes
+        );
+    }
+
+    #[test]
+    fn descendant_walk_handles_cycles_and_self_parent() {
+        let procs = vec![
+            ProcNode { pid: 10, ppid: 10, name: "winfer".into(), rss_bytes: 100 },
+            ProcNode { pid: 20, ppid: 10, name: "claude".into(), rss_bytes: 50 },
+            ProcNode { pid: 30, ppid: 20, name: "node".into(), rss_bytes: 25 },
+            // Malformed cycle back to 20
+            ProcNode { pid: 20, ppid: 30, name: "claude".into(), rss_bytes: 999 },
+        ];
+        let s = summarize_process_tree(10, &procs);
+        assert_eq!(s.children_rss_bytes, 75);
+        assert_eq!(s.harness_procs, 2);
+    }
+
+    #[test]
+    fn parses_linux_proc_stat_comm_with_spaces_and_parens() {
+        let line = "4242 (Web Content (1)) S 1000 1000 1000 0 -1 4194304";
+        assert_eq!(parse_proc_stat_comm_ppid(line), Some(("Web Content (1)".to_string(), 1000)));
+        assert_eq!(parse_proc_stat_comm_ppid("bad"), None);
+    }
+
+    #[test]
+    fn live_memory_snapshot_reports_self_tree_and_footprint() {
+        // Spawn a tiny child process so we verify non-zero descendant accounting too.
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn().ok();
+
+        let snap = memory_snapshot();
+        let rss = snap.rss_bytes.expect("rss_bytes should be readable");
+        assert!(rss > 0, "expected non-zero self rss");
+        let tree = snap.tree_rss_bytes.expect("tree_rss_bytes should be readable");
+        assert!(tree >= rss, "tree ({tree}) must be >= self ({rss})");
+        let peak_tree = snap.peak_tree_rss_bytes.expect("peak_tree_rss_bytes should be set");
+        assert!(peak_tree >= tree, "peak_tree ({peak_tree}) must be >= tree ({tree})");
+        assert!(snap.children_rss_bytes.is_some());
+        assert!(snap.peak_harness_rss_bytes.is_some());
+
+        #[cfg(target_os = "macos")]
+        {
+            let footprint = snap.footprint_bytes.expect("footprint_bytes should be readable on macOS");
+            assert!(footprint > 0, "expected non-zero phys_footprint on macOS");
+        }
+
+        #[cfg(unix)]
+        if let Some(ref mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
