@@ -105,6 +105,9 @@ struct Inputs {
     writer_model: Entity<InputState>,
     /// Spoken updates' (and live voice's) Fish Audio voice (reference_id), and API key.
     fish_voice: Entity<InputState>,
+    /// The voices for English and German (empty: `fish_voice`).
+    fish_voice_en: Entity<InputState>,
+    fish_voice_de: Entity<InputState>,
     fish_key: Entity<InputState>,
     fish_model: Entity<InputState>,
     /// Settings → Home: the conductor's and the task orchestrators' winfer code models.
@@ -170,6 +173,18 @@ impl Root {
             }
         })
         .detach();
+        let [fish_voice_en, fish_voice_de] = ["fishVoiceEn", "fishVoiceDe"].map(|key| {
+            let value = self.voice_str(key, cx).unwrap_or_default();
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Same as Voice").default_value(value));
+            cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let id = input.read(cx).value().trim().to_string();
+                    this.set_rest("voice", key, if id.is_empty() { Value::Null } else { json!(id) }, cx);
+                }
+            })
+            .detach();
+            input
+        });
         let home = super::home::home_settings(self.state.read(cx));
         let conductor_model = cx.new(|cx| InputState::new(window, cx).placeholder("winfer code default").default_value(home.conductor_model.unwrap_or_default()));
         let task_model = cx.new(|cx| InputState::new(window, cx).placeholder("winfer code default").default_value(home.task_model.unwrap_or_default()));
@@ -197,7 +212,7 @@ impl Root {
             }
         })
         .detach();
-        self.more.inputs = Some(Inputs { api_key, writer_model, fish_voice, fish_key, fish_model, conductor_model, task_model, wake_phrase });
+        self.more.inputs = Some(Inputs { api_key, writer_model, fish_voice, fish_voice_en, fish_voice_de, fish_key, fish_model, conductor_model, task_model, wake_phrase });
         self.refresh_more(cx);
     }
 
@@ -254,17 +269,20 @@ impl Root {
         cx.notify();
     }
 
-    /// Speaks a sample in the chosen voice, with the key typed in (else the saved one).
-    fn test_fish(&mut self, cx: &mut Context<Self>) {
+    /// Speaks a sample in `lang`'s ("en" or "de") chosen voice, with the key typed in (else the
+    /// saved one).
+    fn test_fish(&mut self, lang: &'static str, cx: &mut Context<Self>) {
         let Some(inputs) = &self.more.inputs else { return };
         let typed = Some(inputs.fish_key.read(cx).value().trim().to_string()).filter(|k| !k.is_empty());
-        let voice = inputs.fish_voice.read(cx).value().trim().to_string();
+        let typed_voice = |input: &Entity<InputState>| json!(input.read(cx).value().trim());
+        let voices = json!({ "fishVoice": typed_voice(&inputs.fish_voice), "fishVoiceEn": typed_voice(&inputs.fish_voice_en), "fishVoiceDe": typed_voice(&inputs.fish_voice_de) });
+        let voice = crate::spoken::Voices::from_settings(Some(&voices)).for_language(lang).to_string();
         let model = inputs.fish_model.read(cx).value().trim().to_string();
         self.more.fish_testing = true;
         self.more.fish_test = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = backend::background(move || crate::spoken::speak_test(typed, &voice, &model)).await.unwrap_or_else(|e| Err(e.to_string()));
+            let result = backend::background(move || crate::spoken::speak_test(typed, &voice, &model, lang)).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
                 this.more.fish_testing = false;
                 this.more.fish_test = Some(result.map(|()| "Played".to_string()).map_err(|e| e.lines().next().unwrap_or_default().chars().take(120).collect()));
@@ -465,7 +483,7 @@ impl Root {
             })),
         ));
         let set_stt = |v: &'static str| move |this: &mut Self, cx: &mut Context<Self>| this.set_rest("voice", "stt", if v == "device" { Value::Null } else { json!(v) }, cx);
-        let device_note = if crate::dictation::supported() { "Recognized on this computer, in its language; private and free." } else { "Not available on this system." };
+        let device_note = if crate::dictation::supported() { "Recognized on this computer, in the speech language below; private and free." } else { "Not available on this system." };
         let cards = div().flex().gap_3()
             .child(self.choice_card(c, "stt-device".into(), stt == "device", true, icon_tile(c.accent, IconName::Laptop, 26.0), "On this device", device_note, vec![badge(c.success, "Default").into_any_element(), badge(c.muted, "No audio leaves the machine").into_any_element()], cx, set_stt("device")))
             .child(self.choice_card(c, "stt-openai".into(), stt == "openai", true, icon_tile(c.muted, IconName::KeyRound, 26.0), "OpenAI transcription", "Your recording goes to OpenAI (gpt-4o-mini-transcribe); better with mixed languages and noise.", vec![badge(c.muted, "Needs an OpenAI API key").into_any_element(), badge(c.muted, "Billed to the API account").into_any_element()], cx, set_stt("openai")));
@@ -473,7 +491,8 @@ impl Root {
             .child(section(c, "Think", Some("understands you and runs winfer's tools".into())))
             .child(brain)
             .child(section(c, "Speech to text", None).children(self.reset_mark("voice.stt", c, cx)))
-            .child(cards);
+            .child(cards)
+            .child(self.speech_language_row(c, cx));
         if stt == "openai" {
             let can_save = !api_key.read(cx).value().trim().is_empty();
             let key_input = api_key.clone();
@@ -493,11 +512,29 @@ impl Root {
         page
     }
 
+    /// The language speech is recognized in, on the device and by OpenAI.
+    fn speech_language_row(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let options: Vec<(String, String)> = [(crate::dictation::AUTO, "Auto (Deutsch / English)"), ("en-US", "English"), ("de-DE", "Deutsch"), ("system", "System default")]
+            .map(|(value, label)| (value.to_string(), label.to_string()))
+            .to_vec();
+        let selected = self.speech_language(cx);
+        let current = options.iter().find(|o| o.0 == selected).map_or_else(String::new, |o| o.1.clone());
+        let select = self.select_button_flex("speech-language", current, options, 240.0, false, c, cx, |this, v, cx| {
+            this.set_rest("voice", "language", if v == crate::dictation::AUTO { Value::Null } else { json!(v) }, cx);
+        });
+        let hint = if cfg!(target_os = "macos") {
+            "Auto switches between German and English with what you say; the wake phrase listens in it too."
+        } else {
+            "For OpenAI transcription. Recognition on this computer uses the system's language."
+        };
+        panel(c).overflow_hidden().child(card_row_marked(c, "Speech language", self.reset_mark("voice.language", c, cx), Some(hint.into()), div().w(px(240.0)).child(select)))
+    }
+
     /// Speak: Fish Audio's key, voice and model, and a test.
     fn voice_speak(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let (fish_key, fish_voice, fish_model) = {
+        let (fish_key, fish_voice, fish_voice_en, fish_voice_de, fish_model) = {
             let i = self.more.inputs.as_ref().unwrap();
-            (i.fish_key.clone(), i.fish_voice.clone(), i.fish_model.clone())
+            (i.fish_key.clone(), i.fish_voice.clone(), i.fish_voice_en.clone(), i.fish_voice_de.clone(), i.fish_model.clone())
         };
         let has_fish = self.more.has_fish_key.unwrap_or(false);
         let typed = !fish_key.read(cx).value().trim().is_empty();
@@ -516,16 +553,21 @@ impl Root {
             .when(has_fish, |d| d.child(btn(c, "fish-key-remove", None, "Remove", Btn::Ghost, true).on_click(cx.listener(|this, _, window, cx| this.save_fish_key(None, window, cx)))));
         let test = div().flex().items_center().gap_2()
             .when_some(self.more.fish_test.as_ref(), |d, r| d.child(result_badge(c, r)))
-            .child(btn(c, "fish-test", Some(IconName::Volume2), if testing { "Speaking…" } else { "Test" }, Btn::Plain, !testing && (typed || has_fish)).on_click(cx.listener(move |this, _, _, cx| {
-                if !testing {
-                    this.test_fish(cx);
-                }
-            })));
+            .when(testing, |d| d.child(div().text_size(px(11.5)).text_color(c.subtle).child("Speaking…")))
+            .children([("fish-test-en", "Test English", "en"), ("fish-test-de", "Test German", "de")].map(|(id, label, lang)| {
+                btn(c, id, Some(IconName::Volume2), label, Btn::Plain, !testing && (typed || has_fish)).on_click(cx.listener(move |this, _, _, cx| {
+                    if !testing {
+                        this.test_fish(lang, cx);
+                    }
+                }))
+            }));
         panel(c).overflow_hidden()
             .child(card_row(c, "Fish Audio API key", Some("Create one at fish.audio → API keys. Stored in the keychain. Live voice and spoken updates use it.".into()), key_control))
             .child(card_row_marked(c, "Voice", self.reset_mark("voice.fishVoice", c, cx), Some("A Fish Audio reference id. Empty uses winfer's voice.".into()), div().w(px(280.0)).child(Input::new(&fish_voice))).border_t_1().border_color(c.border))
+            .child(card_row_marked(c, "English voice", self.reset_mark("voice.fishVoiceEn", c, cx), Some("A reference id for what's said in English. Empty uses Voice.".into()), div().w(px(280.0)).child(Input::new(&fish_voice_en))).border_t_1().border_color(c.border))
+            .child(card_row_marked(c, "German voice", self.reset_mark("voice.fishVoiceDe", c, cx), Some("A reference id for what's said in German. Empty uses Voice.".into()), div().w(px(280.0)).child(Input::new(&fish_voice_de))).border_t_1().border_color(c.border))
             .child(card_row_marked(c, "Model", self.reset_mark("voice.fishModel", c, cx), Some(format!("Empty uses {}.", crate::spoken::FISH_MODEL)), div().w(px(190.0)).child(Input::new(&fish_model))).border_t_1().border_color(c.border))
-            .child(card_row(c, "Test", Some(format!("Says “{}” with the key, voice and model above.", crate::spoken::TEST_SENTENCE)), test).border_t_1().border_color(c.border))
+            .child(card_row(c, "Test", Some("Says a sentence in that language with its voice, and the key and model above.".into()), test).border_t_1().border_color(c.border))
     }
 
     /// Speak up on its own: spoken updates.

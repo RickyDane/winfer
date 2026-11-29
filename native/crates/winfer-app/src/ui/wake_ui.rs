@@ -20,11 +20,11 @@ pub(super) enum WakeState {
 #[derive(Default)]
 pub(super) struct WakeUi {
     state: WakeState,
-    /// The phrase the running listener listens for.
-    running: Option<String>,
+    /// The phrase and speech language the running listener listens with.
+    running: Option<(String, &'static str)>,
     epoch: u64,
-    /// It failed: off until the setting is switched off and on (or the phrase changes).
-    failed: Option<String>,
+    /// It failed: off until the setting is switched off and on (or the phrase or language changes).
+    failed: Option<(String, &'static str)>,
     /// The phrase was heard and its request is still coming.
     woke: bool,
     heard: String,
@@ -41,11 +41,11 @@ impl Root {
             return;
         }
         let on = wake::supported() && self.rest_bool("voice", "wakeWord", false, cx);
-        let phrase = self.wake_phrase(cx);
-        if !on || self.wake.failed.as_ref().is_some_and(|p| *p != phrase) {
+        let wanted = (self.wake_phrase(cx), self.speech_language(cx));
+        if !on || self.wake.failed.as_ref().is_some_and(|f| *f != wanted) {
             self.wake.failed = None;
         }
-        let want = (on && self.wake.failed.is_none()).then_some(phrase);
+        let want = (on && self.wake.failed.is_none()).then_some(wanted);
         if want == self.wake.running {
             return;
         }
@@ -53,7 +53,7 @@ impl Root {
         self.wake.woke = false;
         self.wake.heard.clear();
         match want {
-            Some(phrase) => self.start_wake(phrase, window, cx),
+            Some((phrase, language)) => self.start_wake(phrase, language, window, cx),
             None => {
                 wake::stop();
                 self.wake.running = None;
@@ -63,16 +63,16 @@ impl Root {
         cx.notify();
     }
 
-    fn start_wake(&mut self, phrase: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_wake(&mut self, phrase: String, language: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let epoch = self.wake.epoch;
         let (tx, rx) = async_channel::unbounded();
         #[cfg(debug_assertions)]
         if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
-            eprintln!("[wake] listening for {phrase:?}");
+            eprintln!("[wake] listening for {phrase:?} ({language})");
         }
         crate::dictation::set_context(&self.speech_terms(cx));
-        wake::start(&phrase, tx);
-        self.wake.running = Some(phrase);
+        wake::start(&phrase, language, tx);
+        self.wake.running = Some((phrase, language));
         self.wake.state = WakeState::Starting;
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
@@ -162,7 +162,7 @@ impl Root {
 
     /// The title bar's badge: what the listener is doing.
     pub(super) fn render_wake_badge(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let phrase = self.wake.running.clone()?;
+        let (phrase, _) = self.wake.running.clone()?;
         let (label, tip, color, dot) = match &self.wake.state {
             WakeState::Off => return None,
             WakeState::Starting => ("Starting…".to_string(), "Starting the wake phrase listener".to_string(), c.subtle, c.subtle),

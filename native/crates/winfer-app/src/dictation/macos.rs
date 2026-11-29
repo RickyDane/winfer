@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn wf_dictation_stop();
     fn wf_dictation_cancel();
     fn wf_speech_context(terms: *const c_char);
+    fn wf_speech_language(language: *const c_char);
 }
 
 extern "C" fn on_event(ctx: *mut c_void, kind: i32, text: *const c_char) {
@@ -42,6 +43,12 @@ pub fn set_context(terms: &[String]) {
     let joined: String = terms.iter().map(|t| t.replace('\n', " ")).collect::<Vec<_>>().join("\n");
     if let Ok(c) = std::ffi::CString::new(joined) {
         unsafe { wf_speech_context(c.as_ptr()) };
+    }
+}
+
+pub fn set_language(language: &str) {
+    if let Ok(c) = std::ffi::CString::new(language) {
+        unsafe { wf_speech_language(c.as_ptr()) };
     }
 }
 

@@ -19,6 +19,8 @@ unsafe extern "C" {
 struct Listener {
     tx: async_channel::Sender<Event>,
     phrase: String,
+    /// In auto: the final transcript can come from a second hearing.
+    twice: bool,
     detector: parking_lot::Mutex<Detector>,
 }
 
@@ -58,7 +60,7 @@ extern "C" fn on_event(ctx: *mut c_void, kind: i32, task: u64, text: *const c_ch
             }
         }
         1 => {
-            *l.detector.lock() = Detector::new(&l.phrase);
+            *l.detector.lock() = Detector::new(&l.phrase).hearing_twice(l.twice);
             let _ = l.tx.try_send(Event::Waiting);
         }
         2 => {
@@ -99,9 +101,12 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
     }
 }
 
-pub fn start(phrase: &str, tx: async_channel::Sender<Event>) {
+pub fn start(phrase: &str, language: &str, tx: async_channel::Sender<Event>) {
+    crate::dictation::set_language(language);
     let c_phrase = CString::new(phrase.replace('\0', "")).unwrap_or_default();
-    let ctx = Box::into_raw(Box::new(Listener { tx, phrase: phrase.to_string(), detector: parking_lot::Mutex::new(Detector::new(phrase)) })) as *mut c_void;
+    let twice = language == crate::dictation::AUTO;
+    let detector = parking_lot::Mutex::new(Detector::new(phrase).hearing_twice(twice));
+    let ctx = Box::into_raw(Box::new(Listener { tx, phrase: phrase.to_string(), twice, detector })) as *mut c_void;
     unsafe { wf_wake_start(ctx, on_event, on_level, c_phrase.as_ptr()) };
 }
 

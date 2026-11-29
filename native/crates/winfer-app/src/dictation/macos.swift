@@ -1,5 +1,6 @@
-// Push-to-talk dictation on macOS: the microphone through AVAudioEngine into SFSpeechRecognizer,
-// on the device when the language supports it. Built into a static library by build.rs and driven
+// Push-to-talk dictation on macOS: the microphone through AVAudioEngine into SFSpeechRecognizer
+// (the speech language's, see `speech_lang.swift`), on the device when the language supports it.
+// Built into a static library by build.rs and driven
 // from `dictation/macos.rs`. One session at a time; every session ends with exactly one `ended`.
 
 import AVFoundation
@@ -29,9 +30,9 @@ private final class Session {
     let ctx: UnsafeMutableRawPointer?
     let cb: WfDictationCallback
     let engine = AVAudioEngine()
-    let request = SFSpeechAudioBufferRecognitionRequest()
-    var recognizer: SFSpeechRecognizer?
-    var task: SFSpeechRecognitionTask?
+    let request = SpeechStream()
+    /// `request` once it's recognizing.
+    var task: SpeechStream?
     var text = ""
     var tapped = false
     var stopping = false
@@ -49,20 +50,20 @@ private final class Session {
     /// Runs on `queue`.
     func begin() {
         if stopping { return finish() }
-        // The Mac's language, on the device; English on the device only when that can't be; else
-        // the Mac's language as Apple offers it.
-        let local = SFSpeechRecognizer(locale: Locale.current)
-        let english = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-        let picked = [local, english].compactMap { $0 }.first { $0.supportsOnDeviceRecognition && $0.isAvailable } ?? local ?? SFSpeechRecognizer()
-        guard let rec = picked, rec.isAvailable else {
-            emit(2, "Speech recognition isn't available for this language right now.")
+        let recognizers = speechRecognizers(wake: false)
+        guard !recognizers.isEmpty else {
+            emit(2, "Speech recognition isn't available for \(speechLanguageName()) right now.")
             return finish()
         }
-        recognizer = rec
-        request.shouldReportPartialResults = true
-        if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
-        if #available(macOS 13, *) { request.addsPunctuation = true }
-        request.contextualStrings = speechContext
+        let context = speechContext
+        request.prepare(recognizers) { rec in
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.shouldReportPartialResults = true
+            if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
+            if #available(macOS 13, *) { request.addsPunctuation = true }
+            request.contextualStrings = context
+            return request
+        }
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
@@ -80,25 +81,22 @@ private final class Session {
             emit(2, "Couldn't start the microphone: \(error.localizedDescription)")
             return finish()
         }
-        task = rec.recognitionTask(with: request) { [weak self] result, error in
-            queue.async {
-                guard let self, !self.ended else { return }
-                if let result {
-                    self.text = result.bestTranscription.formattedString
-                    self.emit(result.isFinal ? 1 : 0, self.text)
-                    if result.isFinal { return self.finish() }
-                }
-                if let error {
-                    // "No speech detected" (1110) after a release isn't worth an error; the rest is.
-                    let ns = error as NSError
-                    let noSpeech = ns.domain == "kAFAssistantErrorDomain" && ns.code == 1110
-                    if self.text.isEmpty && !(self.stopping && noSpeech) {
-                        self.emit(2, error.localizedDescription)
-                    }
-                    self.emit(1, self.text)
-                    self.finish()
-                }
+        task = request
+        request.start { [weak self] text, final, error in
+            guard let self, !self.ended else { return }
+            guard let error else {
+                self.text = text
+                self.emit(final ? 1 : 0, text)
+                if final { self.finish() }
+                return
             }
+            if !text.isEmpty { self.text = text }
+            // "No speech detected" (1110) after a release isn't worth an error; the rest is.
+            if self.text.isEmpty && !(self.stopping && isNoSpeech(error)) {
+                self.emit(2, error.localizedDescription)
+            }
+            self.emit(1, self.text)
+            self.finish()
         }
     }
 
@@ -110,7 +108,7 @@ private final class Session {
         stopAudio()
         request.endAudio()
         // If the recognizer never answers, end with what it heard so far.
-        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+        queue.asyncAfter(deadline: .now() + request.timeLimit) { [weak self] in
             guard let self, !self.ended else { return }
             self.emit(1, self.text)
             self.finish()

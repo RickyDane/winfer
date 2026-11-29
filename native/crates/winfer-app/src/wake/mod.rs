@@ -36,13 +36,14 @@ pub fn supported() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// Starts listening for `phrase`, ending a listener that is still running.
-pub fn start(phrase: &str, tx: async_channel::Sender<Event>) {
+/// Starts listening for `phrase` in `language` (see `dictation::language`), ending a listener
+/// that is still running.
+pub fn start(phrase: &str, language: &str, tx: async_channel::Sender<Event>) {
     #[cfg(target_os = "macos")]
-    macos::start(phrase, tx);
+    macos::start(phrase, language, tx);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = phrase;
+        let _ = (phrase, language);
         let _ = tx.try_send(Event::Error("Listening for a wake phrase isn't available on this system.".into()));
         let _ = tx.try_send(Event::Ended);
     }
