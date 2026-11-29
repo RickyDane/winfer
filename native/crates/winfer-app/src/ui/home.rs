@@ -1885,12 +1885,6 @@ impl Root {
         let panes = |s: &AppState| -> HashSet<String> { s.workspaces.iter().find(|w| w.id == ws_id).map(|w| w.panes.iter().map(|p| p.id.clone()).collect()).unwrap_or_default() };
         let before = panes(self.state.read(cx));
         let commands = voice_tools::registry_commands(tool, args, &self.voice_context(cx));
-        // A merge's outcome comes later, as a [winfer] message to whoever asked for it.
-        if let Ok([Command::MergeWorktree(t)]) = commands.as_deref()
-            && let Some(pane) = self.resolve_pane(t, cx).filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.worktree.is_some()))
-        {
-            self.worktrees.cleanup.merge_waiters.insert(pane, orch_pane.to_string());
-        }
         let outcome = match commands {
             Ok(commands) => self.run_all(commands, window, cx),
             Err(e) => Checked::Done(Err(e)),

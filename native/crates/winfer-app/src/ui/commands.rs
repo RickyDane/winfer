@@ -54,6 +54,11 @@ pub enum Command {
     ShowChanges(PaneRef),
     MergeWorktree(PaneRef),
     DiscardWorktree(PaneRef),
+    /// `MergeWorktree` without the dialog, for an orchestrator's tool once the user said yes to it;
+    /// `commit`: the yes covered committing the worktree's uncommitted changes too.
+    MergeNow { target: PaneRef, commit: bool },
+    /// `DiscardWorktree` without the dialog, likewise.
+    DiscardNow(PaneRef),
     EditorOpen { target: Option<PaneRef>, editor: Option<String> },
     NextAttention,
     LayoutEqualize,
@@ -729,15 +734,9 @@ impl Root {
     fn merge_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         let info = pane.worktree.clone().unwrap();
         let (branch, base) = (info.branch.clone(), info.base.clone());
-        let name = self.state.read(cx).provider_name(&pane.provider);
-        let workspace = pane.workspace_id.clone();
-        let commit_message = self.commit_message_for(&pane.id).unwrap_or_else(|| format!("Changes by {name}"));
+        let commit_message = self.merge_commit_message(&pane, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let probe = info.clone();
-            let diff = tauri::async_runtime::spawn(async move { winfer_backend::worktree::worktree_diff(worktree_info(&probe)?).await }).await;
-            let diff = diff.ok().and_then(Result::ok).and_then(|d| serde_json::to_value(d).ok());
-            let dirty = diff.as_ref().is_some_and(|v| v["dirty"] == true);
-            let stats = diff.as_ref().map(review::diff_stats);
+            let (dirty, stats) = landing::probe(info).await;
             let (question, button) = if dirty {
                 (format!("The agent left uncommitted changes in {branch}. Commit them and merge into {base}?"), "Commit and merge")
             } else {
@@ -745,37 +744,9 @@ impl Root {
             };
             let Ok(answer) = cx.update(|window, cx| window.prompt(PromptLevel::Info, "Merge worktree", Some(&question), &[PromptButton::Ok(button.into()), PromptButton::Cancel("Cancel".into())], cx)) else { return };
             if answer.await != Ok(0) {
-                let _ = this.update(cx, |this, cx| this.merge_outcome(&pane.id, format!("{branch} was not merged: the user cancelled."), cx));
                 return;
             }
-            let _ = this.update(cx, |this, cx| this.toast_progress(format!("merge:{branch}"), format!("Merging `{branch}` into `{base}`…"), cx));
-            let result = tauri::async_runtime::spawn(async move {
-                let info = worktree_info(&info)?;
-                if dirty {
-                    winfer_backend::worktree::worktree_commit(info.clone(), commit_message).await?;
-                }
-                winfer_backend::worktree::worktree_merge(info).await.map(|_| ())
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(Ok(())) => {
-                    this.toast_done(format!("merge:{branch}"), format!("Merged `{branch}` into `{base}`"), cx);
-                    this.record_merge_of(&pane, stats, cx);
-                    this.set_review_status_for(&pane.id, review::ReviewStatus::Merged, cx);
-                    this.update_state(cx, |s| s.log_activity(&workspace, format!("Merged {branch} into {base}"), None));
-                    this.merge_outcome(&pane.id, format!("Merged {branch} into {base}."), cx);
-                    this.home_worktree_merged(&pane, cx);
-                }
-                result => {
-                    let err = match result {
-                        Ok(Err(err)) => err.to_string(),
-                        Err(err) => err.to_string(),
-                        Ok(Ok(())) => return,
-                    };
-                    this.merge_outcome(&pane.id, format!("{branch} was not merged: {err}"), cx);
-                    this.toast_update(format!("merge:{branch}"), ToastKind::Error, "Merge not possible", Some(err), cx);
-                }
-            });
+            let _ = this.update(cx, |this, cx| this.run_merge(pane, dirty.then_some(commit_message), stats, cx).detach());
         })
         .detach();
     }
@@ -783,29 +754,7 @@ impl Root {
     fn discard_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         let info = pane.worktree.clone().unwrap();
         let detail = format!("Close this pane, delete {} and the branch {}? Unmerged work is lost.", info.path, info.branch);
-        self.confirm("Discard worktree", detail, "Discard", window, cx, move |this, cx| {
-            let branch = info.branch.clone();
-            this.close_pane(&pane.id, cx);
-            this.set_review_status_for(&pane.id, review::ReviewStatus::Discarded, cx);
-            this.update_state(cx, |s| s.log_activity(&pane.workspace_id, format!("Discarded {branch}"), None));
-            this.toast_progress(format!("discard:{branch}"), format!("Discarding `{branch}`…"), cx);
-            cx.spawn(async move |this, cx| {
-                let result = tauri::async_runtime::spawn(async move {
-                    let info = worktree_info(&info)?;
-                    winfer_backend::worktree::worktree_remove(info, true).await.map_err(|e| e.to_string())
-                })
-                .await;
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok(Ok(_)) => this.toast_done(format!("discard:{branch}"), format!("Discarded `{branch}`"), cx),
-                        Ok(Err(err)) => this.toast_update(format!("discard:{branch}"), ToastKind::Error, "Couldn't remove worktree", Some(err.to_string()), cx),
-                        Err(err) => this.toast_update(format!("discard:{branch}"), ToastKind::Error, "Couldn't remove worktree", Some(err.to_string()), cx),
-                    }
-                    this.settle_home_tasks(cx);
-                });
-            })
-            .detach();
-        });
+        self.confirm("Discard worktree", detail, "Discard", window, cx, move |this, cx| this.run_discard(pane, cx).detach());
     }
 
     pub(super) fn execute(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
@@ -976,6 +925,16 @@ impl Root {
             C::DiscardWorktree(target) => {
                 if let Some(pane) = self.worktree_of(&target, cx) {
                     self.discard_pane(pane, window, cx);
+                }
+            }
+            C::MergeNow { target, commit } => {
+                if let Some(pane) = self.worktree_of(&target, cx) {
+                    self.merge_confirmed(pane, commit, cx).detach();
+                }
+            }
+            C::DiscardNow(target) => {
+                if let Some(pane) = self.worktree_of(&target, cx) {
+                    self.run_discard(pane, cx).detach();
                 }
             }
             C::EditorOpen { target, editor } => {

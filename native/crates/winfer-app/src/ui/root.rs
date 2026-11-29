@@ -65,6 +65,8 @@ pub(super) mod pane_header;
 mod worktrees;
 #[path = "cleanup.rs"]
 mod cleanup;
+#[path = "landing.rs"]
+mod landing;
 #[path = "accounts.rs"]
 mod accounts;
 #[path = "usage_page.rs"]
