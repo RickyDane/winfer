@@ -14,6 +14,7 @@ use winfer_core::layout::leaves;
 use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, clean_agent_title};
 use winfer_core::terminal::{self, CodeHooks, Event, SESSIONS, SpawnSettings};
 use winfer_core::{backend, connect, connect_term, status};
+use winfer_core::question::{self, Asked, PICKER_UNSUPPORTED, Picker};
 
 const MAX_REPLY: usize = 4000;
 
@@ -40,6 +41,37 @@ const ROUTING: &str = include_str!("../../winfer-app/assets/model-routing.md");
 /// "Task 3 · goal": a pane Home started as a task orchestrator.
 fn is_task_title(title: &str) -> bool {
     title.strip_prefix("Task ").is_some_and(|rest| rest.contains(" · ") || rest.starts_with("· "))
+}
+
+/// What a pane's agent asks, when it waits on a question (not on a permission).
+enum PaneAsk {
+    Chat(Vec<Asked>),
+    Picker(Picker),
+    Unsupported,
+}
+
+impl PaneAsk {
+    fn describe(&self) -> String {
+        match self {
+            PaneAsk::Chat(asked) => question::describe(asked),
+            PaneAsk::Picker(p) => question::describe(std::slice::from_ref(&p.asked)),
+            PaneAsk::Unsupported => PICKER_UNSUPPORTED.to_string(),
+        }
+    }
+}
+
+fn pane_asks(pane: &Pane) -> Option<PaneAsk> {
+    if let Some(asked) = crate::chats::questions(&pane.id) {
+        return Some(PaneAsk::Chat(asked));
+    }
+    if pane.provider != "claude" {
+        return None;
+    }
+    let screen = SESSIONS.get(&pane.id).filter(|s| !s.exited.load(Ordering::Relaxed))?.read_text(40);
+    Some(match question::claude_picker(&screen)? {
+        Ok(p) => PaneAsk::Picker(p),
+        Err(_) => PaneAsk::Unsupported,
+    })
 }
 
 /// This server's agents' calls waiting on another machine: request id → MCP call id.
@@ -679,6 +711,42 @@ impl Host {
         self.state.lock().log_activity(&pane.workspace_id, text, Some(pane.provider.clone()));
     }
 
+    /// `answer_agent`: a chat's open questions, or Claude Code's single-choice picker.
+    fn answer_pane(&self, pane: &Pane, answers: &Value, who: &str) -> Result<String, String> {
+        let ask = pane_asks(pane).ok_or("Not answered: it isn't waiting on a question winfer can answer. Permission requests: remote_pane_action.")?;
+        let asked = match &ask {
+            PaneAsk::Chat(asked) => asked.clone(),
+            PaneAsk::Picker(p) => vec![p.asked.clone()],
+            PaneAsk::Unsupported => return Err(format!("Not answered: {PICKER_UNSUPPORTED}")),
+        };
+        let resolved = question::resolve(&asked, answers)?;
+        let said = question::answered(&asked, &resolved);
+        match ask {
+            PaneAsk::Chat(_) => {
+                for answer in &resolved {
+                    crate::chats::answer(&pane.id, 0, answer)?;
+                }
+            }
+            PaneAsk::Picker(picker) => {
+                let (digit, typed) = picker.keys(&resolved[0])?;
+                let session = SESSIONS.get(&pane.id).ok_or("It isn't running.")?;
+                session.send(&digit);
+                // "Type something" opens a text field: type the answer into it.
+                if let Some(typed) = typed {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        session.send(&typed);
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        session.send("\r");
+                    });
+                }
+            }
+            PaneAsk::Unsupported => {}
+        }
+        self.log(pane, cut(&format!("{who} answered: {said}"), 160).to_string());
+        Ok(format!("Answered: {said}"))
+    }
+
     pub(crate) fn type_into(&self, pane: &Pane, text: &str) {
         let running = SESSIONS.get(&pane.id).is_some_and(|s| s.spawned.load(Ordering::Relaxed) && !s.exited.load(Ordering::Relaxed));
         if !running {
@@ -763,6 +831,10 @@ impl Host {
         self.state.lock().log_activity(&ws, format!("Started {name} from {via}"), None);
         self.start_pane(&id);
         json!({"t": "ack", "ok": true, "paneId": id})
+    }
+
+    fn is_task_orchestrator(&self, pane: &str) -> bool {
+        self.state.lock().pane(pane).is_some_and(|p| p.provider == "winfer" && p.custom_title.as_deref().is_some_and(is_task_title))
     }
 
     /// Starts a pane's process (no window here: panes start when asked for).
@@ -887,7 +959,14 @@ impl Host {
                 let lines = a["lines"].as_f64().unwrap_or(80.0).clamp(1.0, 400.0) as usize;
                 let session = SESSIONS.get(id).ok_or("That pane hasn't started yet.")?;
                 let text = session.read_text(lines);
-                Ok(if text.is_empty() { "(no output yet)".into() } else { text })
+                let pane = self.state.lock().pane(id).cloned();
+                let asks = pane.and_then(|p| pane_asks(&p)).map_or_else(String::new, |q| format!("\n\n{}", q.describe()));
+                Ok(if text.is_empty() { "(no output yet)".to_string() } else { text } + &asks)
+            }
+            "answer_agent" => {
+                let pane = self.state.lock().pane(a["pane"].as_str().unwrap_or_default()).cloned().ok_or("No such pane on this machine.")?;
+                let who = if peer.is_empty() { "Its task orchestrator".to_string() } else { client_name(peer) };
+                self.answer_pane(&pane, &a["answers"], &who)
             }
             "send_to_pane" => {
                 let id = a["pane"].as_str().unwrap_or_default();
@@ -895,6 +974,11 @@ impl Host {
                 let text = a["text"].as_str().unwrap_or_default();
                 if text.is_empty() {
                     return Err("Nothing to send.".into());
+                }
+                // A message wouldn't answer an open question (and in a terminal picker its Enter
+                // would pick whatever is highlighted).
+                if let Some(q) = pane_asks(&pane) {
+                    return Err(format!("Not sent: it's waiting on a question, which a message doesn't answer. Answer it with answer_agent (then send the rest), or ask the user.\n\n{}", q.describe()));
                 }
                 // A pane that isn't running starts, and gets the text once it's up (type_into).
                 let running = SESSIONS.get(id).is_some_and(|s| s.spawned.load(Ordering::Relaxed) && !s.exited.load(Ordering::Relaxed));
@@ -932,7 +1016,13 @@ impl Host {
             format!("{who} on {}", connect.status().name)
         };
         let result = match tool {
-            "__plugin_tools" => Ok(Value::Array(server_tools()).to_string()),
+            "__plugin_tools" => {
+                let mut tools = server_tools();
+                if self.is_task_orchestrator(me) {
+                    tools.push(question::tool());
+                }
+                Ok(Value::Array(tools).to_string())
+            }
             "list_machines" => {
                 let rows: Vec<String> = connect
                     .status()
@@ -978,7 +1068,8 @@ impl Host {
                 let args = json!({"provider": a["provider"], "prompt": a["prompt"], "worktree": a["worktree"], "workspace": a["workspace"], "model": a["model"], "effort": a["effort"]});
                 return Some(self.forward(call, a["machine"].as_str().unwrap_or_default(), "spawn_agent", args, &caller()));
             }
-            "read_pane" | "send_to_pane" if pane_ref.is_some() => {
+            "answer_agent" if !self.is_task_orchestrator(me) => Err("Only winfer's orchestrators answer another agent's questions.".into()),
+            "read_pane" | "send_to_pane" | "answer_agent" if pane_ref.is_some() => {
                 let (machine, n) = pane_ref?;
                 let mut args = a.clone();
                 args["pane"] = json!(n.trim());
@@ -1104,7 +1195,8 @@ impl Host {
                     None => Err("No workspace.".into()),
                 }
             }
-            "read_pane" | "send_to_pane" => {
+            "answer_agent" if !self.is_task_orchestrator(me) => Err("Only winfer's orchestrators answer another agent's questions.".into()),
+            "read_pane" | "send_to_pane" | "answer_agent" => {
                 // Numbers are this workspace's order, as list_panes shows them.
                 let id = {
                     let s = self.state.lock();
@@ -1113,7 +1205,7 @@ impl Host {
                     ws.and_then(|w| n.and_then(|n| ordered(w).get((n as usize).wrapping_sub(1)).map(|p| p.id.clone())))
                 };
                 match id {
-                    Some(id) => self.remote_tool("", tool, &json!({"pane": id, "lines": a["lines"], "text": a["text"]})),
+                    Some(id) => self.remote_tool("", tool, &json!({"pane": id, "lines": a["lines"], "text": a["text"], "answers": a["answers"]})),
                     None => Err("No such pane. list_panes shows them.".into()),
                 }
             }

@@ -393,7 +393,7 @@ impl Root {
             let Some(model) = self.code_models.get(id).cloned() else { return Err(format!("{} hasn't started, so it isn't asking for anything.", capital(&label))) };
             let Some(asked) = model.read(cx).state.approvals.first().cloned() else { return Err(format!("{} isn't asking for permission right now.", capital(&label))) };
             if !asked.questions.is_empty() {
-                return Err(format!("{} is asking a question, not for permission (“{}”): the user answers it in the pane.", capital(&label), asked.title));
+                return Err(format!("{} is asking a question, not for permission (“{}”): read_pane shows it; answer_agent or the user answers it.", capital(&label), asked.title));
             }
             model.update(cx, |m, cx| m.send(Cmd::Approve { id: asked.id.clone(), decision: Decision::Allow }, cx));
             if model.read(cx).state.approvals.iter().any(|a| a.id == asked.id) {
@@ -404,6 +404,10 @@ impl Root {
         }
         if strict && pane.status != AgentStatus::NeedsInput {
             return Err(format!("{} isn't asking for anything right now (it's {}).", capital(&label), super::agent_api::status_name(pane.status)));
+        }
+        // Enter would pick whatever the question's picker highlights.
+        if strict && self.pane_asks(id, cx).is_some() {
+            return Err(format!("{} is asking a question, not for permission: read_pane shows it; answer_agent or the user answers it.", capital(&label)));
         }
         let input = self.state.read(cx).providers.iter().find(|p| p.id == pane.provider).and_then(|p| p.approve_input.clone()).unwrap_or_else(|| "\r".to_string());
         if pane.remote.is_some() {

@@ -1119,15 +1119,18 @@ impl Root {
                 }
                 Some(self.remote_tool(call, &peer, &name, "spawn_agent", args, &caller, cx))
             }
-            "read_pane" | "send_to_pane" => {
+            "read_pane" | "send_to_pane" | "answer_agent" => {
                 let (peer, number, name) = match self.remote_ref(&a["pane"])? {
                     Ok(r) => r,
                     Err(e) => return Some(ToolOutcome::Done(Err(e))),
                 };
+                if tool == "answer_agent" && !crate::voice::is_orchestrator(pane) {
+                    return Some(ToolOutcome::Done(Err("Only winfer's orchestrators answer another agent's questions.".into())));
+                }
                 let mut args = a.clone();
                 args["pane"] = json!(number);
                 // The conductor hears back from a pane it messages: sent by its id, which stays.
-                if tool == "send_to_pane"
+                if matches!(tool, "send_to_pane" | "answer_agent")
                     && pane == crate::voice::CONDUCTOR
                     && let Some(target) = number.parse::<usize>().ok().and_then(|n| self.remote_order(&peer).into_iter().nth(n.checked_sub(1)?))
                 {
@@ -1488,6 +1491,12 @@ impl Root {
             let request = json!({"device": crate::connect::device(peer), "msg": {"t": kind, "paneId": a["pane"], "id": format!("tool-{}", id.as_str().unwrap_or_default())}});
             self.on_mobile_request(&request, window, cx);
             return answer(true, "Done.".into());
+        }
+        if tool == "answer_agent" {
+            return match self.answer_pane(a["pane"].as_str().unwrap_or_default(), &a["answers"], &caller, window, cx) {
+                Ok(t) => answer(true, t),
+                Err(t) => answer(false, t),
+            };
         }
         let s = self.state.read(cx);
         // The workspace: the target pane's, the one named, or the first.

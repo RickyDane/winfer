@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use winfer_core::code::mobile;
 use winfer_core::code::protocol::{Cmd, Decision, LineBuffer, parse_line};
 use winfer_core::code::state::CodeState;
+use winfer_core::question::Asked;
 use winfer_core::request::AgentRequest;
 
 #[derive(Default)]
@@ -121,6 +122,14 @@ pub fn request(pane: &str) -> Option<AgentRequest> {
 /// Whether the chat waits on a question (its answers are typed or picked).
 pub fn asks_question(pane: &str) -> bool {
     CHATS.lock().get(pane).and_then(|c| c.state.approvals.first()).is_some_and(|a| !a.questions.is_empty())
+}
+
+/// The chat's questions still open.
+pub fn questions(pane: &str) -> Option<Vec<Asked>> {
+    let chats = CHATS.lock();
+    let chat = chats.get(pane)?;
+    let a = chat.state.approvals.first().filter(|a| !a.questions.is_empty())?;
+    Some(a.questions.iter().skip(answered(chat)).map(Asked::from).collect())
 }
 
 /// Allows or denies the tool call the chat waits on; false when it waits on none.

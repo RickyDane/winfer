@@ -37,7 +37,7 @@ pub(super) struct MobileBridge {
     /// Chat panes that were waiting on an approval or question at the last look.
     chat_asking: HashSet<String>,
     /// A form's answers so far, per chat pane (its approval's id, one answer per question).
-    answers: HashMap<String, (String, Vec<String>)>,
+    pub(super) answers: HashMap<String, (String, Vec<String>)>,
     /// Phones reading a chat pane's thread, with when each lease ends; they get its changes live.
     watching: HashMap<String, HashMap<String, Instant>>,
     push_pending: HashSet<String>,
@@ -214,7 +214,7 @@ impl Root {
     }
 
     /// How many of the chat's pending form the phone has answered.
-    fn chat_answered(&self, id: &str, cx: &App) -> usize {
+    pub(super) fn chat_answered(&self, id: &str, cx: &App) -> usize {
         let Some(model) = self.chat(id) else { return 0 };
         let first = model.read(cx).state.approvals.first().map(|a| a.id.clone());
         self.mobile.answers.get(id).filter(|(a, _)| Some(a) == first.as_ref()).map_or(0, |(_, v)| v.len())

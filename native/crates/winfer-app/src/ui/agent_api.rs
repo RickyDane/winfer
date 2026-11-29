@@ -160,6 +160,7 @@ impl Root {
                 tools.extend(super::schedule::agent_tools());
                 // Home's orchestrators also get Home's task tools and winfer's UI actions.
                 if home.is_some() {
+                    tools.push(winfer_core::question::tool());
                     tools.extend(self.orchestrator_mcp_tools(pane_id, cx));
                 }
             }
@@ -316,6 +317,8 @@ impl Root {
                 self.tool_open_file(call.to_string(), path, me.cwd.clone(), line, on_screen, ws.id.clone(), who, me.provider.clone(), cx);
                 Outcome::Later
             }
+            // Only orchestrators answer for the user, and only here: it may redraw the dialog.
+            winfer_core::question::ANSWER_AGENT if home.is_some() => Outcome::Done(resolve_any(self.state.read(cx), &ws, &a["pane"]).and_then(|(_, p)| self.answer_pane(&p.id, &a["answers"], &who, window, cx))),
             "ask_user" => {
                 let questions = parse_questions(&a["questions"]);
                 if questions.is_empty() {
@@ -437,15 +440,17 @@ impl Root {
                 let (ws, pane) = (&ws, &pane);
                 let lines = a["lines"].as_f64().unwrap_or(80.0).clamp(1.0, 400.0) as usize;
                 // A WinferCode pane is a chat, not a terminal screen: its transcript.
+                // Its open question follows, in full: the screen may cut it or not show it at all.
+                let asks = self.pane_asks(&pane.id, cx).map_or_else(String::new, |q| format!("\n\n{}", q.describe()));
                 if let Some(model) = self.code_models.get(&pane.id) {
                     let md = model.read(cx).state.export_markdown();
                     let all: Vec<&str> = md.lines().collect();
                     let text = all[all.len().saturating_sub(lines)..].join("\n");
-                    return Ok(if text.trim().is_empty() { "(no messages yet)".to_string() } else { text });
+                    return Ok(if text.trim().is_empty() { "(no messages yet)".to_string() } else { text } + &asks);
                 }
                 let session = SESSIONS.get(&pane.id).ok_or_else(|| format!("{} hasn't started yet.", describe(self.state.read(cx), ws, pane)))?;
                 let text = session.read_text(lines);
-                Ok(if text.is_empty() { "(no output yet)".to_string() } else { text })
+                Ok(if text.is_empty() { "(no output yet)".to_string() } else { text } + &asks)
             }
             "send_to_pane" => {
                 let (ws, pane) = resolve_any(self.state.read(cx), ws, &a["pane"])?;
@@ -456,6 +461,15 @@ impl Root {
                 let text = a["text"].as_str().unwrap_or_default();
                 if text.is_empty() {
                     return Err("text is empty".to_string());
+                }
+                // An orchestrator's message wouldn't answer an open question (and in a terminal
+                // picker its Enter would pick whatever is highlighted).
+                let orchestrator = crate::voice::is_orchestrator(&me.id) || me.id.starts_with("remote:");
+                if orchestrator
+                    && let Some(q) = self.pane_asks(&pane.id, cx)
+                    && (a["submit"] != false || !self.is_code_pane(&pane, cx))
+                {
+                    return Err(format!("Not sent: it's waiting on a question, which a message doesn't answer. Answer it with answer_agent (then send the rest), or ask the user.\n\n{}", q.describe()));
                 }
                 let sent = self.send_text(&pane.id, text, a["submit"] != false, cx)?;
                 let target = describe(self.state.read(cx), ws, &pane);
@@ -621,23 +635,26 @@ impl Root {
         }
         let done = self.questions.pop_front().unwrap();
         respond(&done.call, true, answers_text(&done.questions, &done.answers));
-        self.finish_question(&done.pane_id, window, cx);
+        self.finish_question(&done.pane_id, true, window, cx);
     }
 
     pub(super) fn dismiss_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(done) = self.questions.pop_front() {
             respond(&done.call, true, DISMISSED.to_string());
-            self.finish_question(&done.pane_id, window, cx);
+            self.finish_question(&done.pane_id, true, window, cx);
         }
     }
 
-    fn finish_question(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// A question left the queue; `shown`: it was the one the dialog showed.
+    pub(super) fn finish_question(&mut self, pane_id: &str, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.read(cx).pane(pane_id).is_some_and(|p| p.status == AgentStatus::NeedsInput) {
             status::report(&self.state, pane_id, AgentStatus::Working, None, cx);
         }
-        self.reset_question_input(window, cx);
-        self.question_picked.clear();
-        self.focused_view = None;
+        if shown {
+            self.reset_question_input(window, cx);
+            self.question_picked.clear();
+            self.focused_view = None;
+        }
         if crate::voice::is_orchestrator(pane_id) {
             self.mobile_home_status(cx);
         }

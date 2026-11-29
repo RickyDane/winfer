@@ -43,7 +43,7 @@ static QUESTION_PAREN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\?\s*\(")
 static LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+\.|❯|>)\s").unwrap());
 static PERMISSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)permission|approv").unwrap());
 
-fn clean(line: &str) -> String {
+pub(crate) fn clean(line: &str) -> String {
     SPACES.replace_all(&CHROME.replace_all(line, " "), " ").trim().to_string()
 }
 

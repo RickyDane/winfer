@@ -1305,6 +1305,13 @@ impl Root {
     fn watch_home_panes(&mut self, orch_pane: &str, cx: &mut Context<Self>) -> Vec<String> {
         let conductor = orch_pane == CONDUCTOR;
         let tasks = self.home.tasks.clone();
+        // What its agents ask, for their "needs input" events (read before `o` borrows Home).
+        let owned: Vec<String> = self.orch(orch_pane).map(|o| o.owned.keys().cloned().collect()).unwrap_or_default();
+        let questions: HashMap<String, String> = owned
+            .into_iter()
+            .filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.status == AgentStatus::NeedsInput))
+            .filter_map(|id| self.pane_asks(&id, cx).filter(|q| !q.asked.is_empty()).map(|q| (id, winfer_core::question::summary(&q.asked))))
+            .collect();
         let s = self.state.read(cx);
         let Some(o) = (match home_pane(orch_pane) {
             Some(HomePane::Conductor) => self.home.conductor.as_mut(),
@@ -1321,7 +1328,7 @@ impl Root {
             let Some(ws) = s.workspaces.iter().find(|w| w.id == pane.workspace_id) else { continue };
             let place = if conductor { address(ws, id) } else { format!("pane {}", numbered(ws).iter().position(|p| p == id).map_or(0, |n| n + 1)) };
             let task = conductor.then(|| tasks.iter().find(|t| t.panes.contains(id))).flatten();
-            let message = s.status_messages.get(id).map(String::as_str);
+            let message = questions.get(id).or_else(|| s.status_messages.get(id)).map(String::as_str);
             events.push(pane_event(task, &place, &s.provider_name(&pane.provider), pane.worktree.as_ref().map(|t| t.branch.as_str()), what, message));
         }
         events
