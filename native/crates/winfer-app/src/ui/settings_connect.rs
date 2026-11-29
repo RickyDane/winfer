@@ -395,6 +395,8 @@ impl Root {
                 let name = peer.name.clone();
                 let notify = peer.notify;
                 let notify_id = id.clone();
+                let memory = peer.memory;
+                let memory_id = id.clone();
                 let icon = if peer.kind == Kind::Server { IconName::Server } else { IconName::Monitor };
                 list = list.child(div().flex().items_center().gap_3().px_3p5().py_2p5().when(i > 0, |d| d.border_t_1().border_color(c.border))
                     .child(icon_tile(if up { c.accent } else { c.muted }, icon, 30.0))
@@ -412,6 +414,8 @@ impl Root {
                         }
                         cx.notify();
                     })))
+                    // Jarvis's memory syncs between desktops only: servers don't get the switch.
+                    .when(peer.kind == Kind::Desktop, |d| d.child(button(c, SharedString::from(format!("connect-memory-{id}")), Some(IconName::Brain), if memory { "Memory synced" } else { "Memory off" }, Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.memory_switch(&memory_id, !memory, cx)))))
                     .child(button(c, SharedString::from(format!("connect-unpair-{id}")), Some(IconName::Unlink), "Unpair", Look::Danger, true).on_click(cx.listener(move |this, _, window, cx| {
                         let target = id.clone();
                         this.confirm(&format!("Unpair {name}"), format!("{name} and this machine will no longer reach each other's sessions. Pair again to reconnect."), "Unpair", window, cx, move |this, cx| {
@@ -425,6 +429,8 @@ impl Root {
             }
             list
         };
+
+        let conflicts = self.memory_conflicts(c, cx);
 
         // This instance.
         let name_input = self.connect_page.name.clone().unwrap();
@@ -474,6 +480,7 @@ impl Root {
             .when_some(nearby, |d, list| d.child(section(c, "On this network", Some("winfer instances you haven't paired".into()))).child(list))
             .child(section(c, "Paired machines", Some(format!("{count} machine{}", if count == 1 { "" } else { "s" }))))
             .child(peers)
+            .children(conflicts)
             .child(section(c, "This machine", None))
             .child(me)
     }

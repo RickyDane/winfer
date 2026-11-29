@@ -223,7 +223,11 @@ impl MemoryStore {
             let content = fs::read_to_string(&path)?;
             let parsed = parse_markdown(&content);
 
-            for item in parsed {
+            for mut item in parsed {
+                // A copied line carries its original's ID: the copy is a new entry.
+                if item.id.as_ref().is_some_and(|id| seen_ids_on_disk.contains(id)) {
+                    item.id = None;
+                }
                 match item.id {
                     Some(id) => {
                         // Ignore items whose ID is tombstoned (unless user removed the ID comment).
@@ -307,10 +311,10 @@ impl MemoryStore {
             }
         }
 
-        // Entries still left in `metas` whose Markdown file existed on disk were deleted by hand:
+        // Entries still left in `metas` were deleted by hand (their line, or their whole file):
         // hand edits always win, so turn them into permanent tombstones.
-        for (id, meta) in metas {
-            if disk_areas.contains(&meta.area) && !seen_ids_on_disk.contains(&id) {
+        for id in metas.into_keys() {
+            if !seen_ids_on_disk.contains(&id) {
                 let rev = self.clock.tick(ts);
                 self.stand.observe(&rev);
                 let tomb = Tombstone {

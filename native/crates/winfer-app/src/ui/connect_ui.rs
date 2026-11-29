@@ -297,6 +297,7 @@ impl Root {
         let peer = payload["peer"].as_str().unwrap_or_default().to_string();
         if payload["up"] == true {
             self.connect_request(&peer, json!({"t": "panes.get"}), None);
+            self.memory_greet(&peer);
             self.viewer.update(cx, |v, cx| v.on_peer_up(&peer, cx));
             // Tiles showing its panes attach again (a new link: nothing was replayed).
             for local in crate::connect_term::locals_of_peer(&peer) {
@@ -312,6 +313,7 @@ impl Root {
             }
         } else {
             crate::connect::unsubscribe(&peer);
+            self.memory_peer_down(&peer);
             for local in crate::connect_term::locals_of_peer(&peer) {
                 if let Some(session) = SESSIONS.get(&local) {
                     session.write_screen(&[]);
@@ -519,6 +521,7 @@ impl Root {
             crate::connect::send(&peer, a);
         };
         match kind {
+            "hello" | "mem.hello" | "mem.delta" | "mem.ack" => self.on_memory_message(&peer, msg, cx),
             "workspace.remove" => {
                 let key = msg["workspaceId"].as_str().or(msg["name"].as_str()).unwrap_or_default().to_string();
                 answer(match self.workspace_remove_here(&key, cx) {
@@ -931,6 +934,7 @@ impl Root {
             if connect.is_up(&p.peer_id) {
                 self.connect_request(&p.peer_id, json!({"t": "panes.get"}), None);
                 crate::connect::subscribe(&p.peer_id);
+                self.memory_greet(&p.peer_id);
                 let mut all = self.mobile_mirror(cx);
                 all["t"] = json!("panes");
                 crate::connect::send(&p.peer_id, all);
