@@ -26,10 +26,34 @@ pub fn supported() -> bool {
     cfg!(any(target_os = "macos", windows))
 }
 
-/// Starts listening, ending any session that is still running. `input_device` is the microphone's
-/// name (`None`, or one that isn't connected: the system's default); Windows' recognizer always
-/// uses the default.
-pub fn start(input_device: Option<&str>, tx: async_channel::Sender<Event>) {
+/// The speech language that hears German and English, whichever is spoken (the default).
+pub const AUTO: &str = "auto";
+
+/// Settings → Voice → Speech language (`rest["voice"]["language"]`) as the recognizers take it:
+/// [`AUTO`] (also when unset), "en-US", "de-DE" or "system" (the computer's).
+pub fn language(setting: &str) -> &'static str {
+    match setting.trim() {
+        "en-US" => "en-US",
+        "de-DE" => "de-DE",
+        "system" => "system",
+        _ => AUTO,
+    }
+}
+
+/// The [`language`] for dictation and the wake listener alike; set before a session starts. macOS
+/// only: Windows' recognizer has its own.
+pub fn set_language(language: &str) {
+    #[cfg(target_os = "macos")]
+    macos::set_language(language);
+    #[cfg(not(target_os = "macos"))]
+    let _ = language;
+}
+
+/// Starts listening in `language`, ending any session that is still running. `input_device` is the
+/// microphone's name (`None`, or one that isn't connected: the system's default); Windows'
+/// recognizer always uses the default.
+pub fn start(language: &str, input_device: Option<&str>, tx: async_channel::Sender<Event>) {
+    set_language(language);
     #[cfg(any(target_os = "macos", windows))]
     platform::start(input_device, tx);
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -86,7 +110,14 @@ pub fn insert(draft: &str, at: usize, text: &str) -> (String, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::insert;
+    use super::{insert, language};
+
+    #[test]
+    fn an_unset_or_unknown_speech_language_is_auto() {
+        for (setting, want) in [("", "auto"), ("auto", "auto"), ("fr-FR", "auto"), ("en-US", "en-US"), (" de-DE ", "de-DE"), ("system", "system")] {
+            assert_eq!(language(setting), want, "{setting:?}");
+        }
+    }
 
     #[test]
     fn inserts_with_spaces_only_where_needed() {

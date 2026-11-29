@@ -20,9 +20,12 @@ pub(super) enum WakeState {
 /// What a listener runs with; a change starts another.
 #[derive(Clone, PartialEq)]
 struct Wanted {
+    language: &'static str,
     phrase: String,
     /// The microphone's name (`None`: the system's default).
     input_device: Option<String>,
+    /// The quiet that ends a request.
+    pause: std::time::Duration,
 }
 
 #[derive(Default)]
@@ -31,8 +34,8 @@ pub(super) struct WakeUi {
     /// What the running listener runs with.
     running: Option<Wanted>,
     epoch: u64,
-    /// It failed: off until the setting is switched off and on (or the phrase or microphone
-    /// changes).
+    /// It failed: off until the setting is switched off and on (or the phrase, language or
+    /// microphone changes).
     failed: Option<Wanted>,
     /// The phrase was heard and its request is still coming.
     woke: bool,
@@ -51,7 +54,7 @@ impl Root {
         }
         let on = wake::supported() && self.rest_bool("voice", "wakeWord", false, cx);
         let input_device = self.state.read(cx).rest.get("voice").and_then(|v| v["inputDevice"].as_str()).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
-        let wanted = Wanted { phrase: self.wake_phrase(cx), input_device };
+        let wanted = Wanted { phrase: self.wake_phrase(cx), language: self.speech_language(cx), input_device, pause: self.end_pause(cx) };
         if !on || self.wake.failed.as_ref().is_some_and(|f| *f != wanted) {
             self.wake.failed = None;
         }
@@ -78,10 +81,10 @@ impl Root {
         let (tx, rx) = async_channel::unbounded();
         #[cfg(debug_assertions)]
         if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
-            eprintln!("[wake] listening for {:?} on {:?}", wanted.phrase, wanted.input_device);
+            eprintln!("[wake] listening for {:?} ({}) on {:?}", wanted.phrase, wanted.language, wanted.input_device);
         }
         crate::dictation::set_context(&self.speech_terms(cx));
-        wake::start(&wanted.phrase, wanted.input_device.as_deref(), tx);
+        wake::start(&wanted.phrase, wanted.language, wanted.input_device.as_deref(), wanted.pause, tx);
         self.wake.running = Some(wanted);
         self.wake.state = WakeState::Starting;
         cx.spawn_in(window, async move |this, cx| {

@@ -44,11 +44,28 @@ pub fn prompt(terms: &[String]) -> String {
     format!("winfer, coding agents. {}", terms.join(", ")).chars().take(800).collect()
 }
 
-/// Transcribes `samples` (mono, `rate`) with `key`. Blocks.
-pub fn transcribe(key: &str, samples: &[f32], rate: u32, terms: &[String]) -> Result<String, String> {
+/// The speech language setting as the transcription's `language`: none for "auto" and "system",
+/// where the model tells German from English itself.
+pub fn language_code(setting: &str) -> Option<&'static str> {
+    match setting {
+        "en-US" => Some("en"),
+        "de-DE" => Some("de"),
+        _ => None,
+    }
+}
+
+/// The form's text fields.
+fn fields<'a>(prompt: &'a str, language: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut fields = vec![("model", MODEL), ("response_format", "json"), ("prompt", prompt)];
+    fields.extend(language.map(|l| ("language", l)));
+    fields
+}
+
+/// Transcribes `samples` (mono, `rate`) with `key`, in `language` (ISO 639-1) if given. Blocks.
+pub fn transcribe(key: &str, samples: &[f32], rate: u32, terms: &[String], language: Option<&str>) -> Result<String, String> {
     let boundary = format!("winfer{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
     let prompt = prompt(terms);
-    let body = form(&boundary, &[("model", MODEL), ("response_format", "json"), ("prompt", &prompt)], &wav(samples, rate));
+    let body = form(&boundary, &fields(&prompt, language), &wav(samples, rate));
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(30))).http_status_as_error(false).build().into();
     let mut res = agent
         .post(URL)
@@ -86,5 +103,21 @@ mod tests {
         assert!(body.starts_with("--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-4o-mini-transcribe\r\n"));
         assert!(body.contains("filename=\"request.wav\"\r\nContent-Type: audio/wav\r\n\r\nAUDIO\r\n--B--\r\n"));
         assert!(prompt(&["Jarvis".into(), "worktree".into()]).ends_with("Jarvis, worktree"));
+    }
+
+    #[test]
+    fn without_a_language_the_form_leaves_it_to_the_model() {
+        for setting in ["", "auto", "system"] {
+            let body = String::from_utf8_lossy(&form("B", &fields("p", language_code(setting)), b"A")).to_string();
+            assert!(body.contains("name=\"prompt\"") && !body.contains("name=\"language\""), "{setting:?}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_language_is_sent() {
+        for (setting, code) in [("en-US", "en"), ("de-DE", "de")] {
+            let body = String::from_utf8_lossy(&form("B", &fields("p", language_code(setting)), b"A")).to_string();
+            assert!(body.contains(&format!("--B\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{code}\r\n")), "{setting}");
+        }
     }
 }

@@ -27,6 +27,7 @@ const KEY_SERVICE: &str = "dev.winfer.app.voice";
 const KEY_NAME: &str = "FISH_API_KEY";
 /// Spoken in Settings' Test.
 pub const TEST_SENTENCE: &str = "Voice check, sir. All systems are, as ever, ready when you are.";
+pub const TEST_SENTENCE_DE: &str = "Sprachtest, Sir. Alle Systeme sind wie immer bereit, wenn Sie es sind.";
 const ROLE: &str = include_str!("../assets/spoken-role.txt");
 /// The OpenAI model for the rewrite when only the voice assistant's API key is there.
 const API_MODEL: &str = "gpt-6-luna";
@@ -112,6 +113,28 @@ pub struct Event {
     pub task: Option<String>,
     /// What it was about, or said: context for the rewrite, never read out.
     pub detail: Option<String>,
+}
+
+/// Settings → Voice's Fish Audio voices (reference ids): the default one, and one per language.
+#[derive(Clone, Debug, Default)]
+pub struct Voices {
+    default: String,
+    en: String,
+    de: String,
+}
+
+impl Voices {
+    /// From the settings' `voice` group.
+    pub fn from_settings(voice: Option<&serde_json::Value>) -> Self {
+        let get = |key: &str| voice.and_then(|v| v[key].as_str()).unwrap_or_default().trim().to_string();
+        Self { default: get("fishVoice"), en: get("fishVoiceEn"), de: get("fishVoiceDe") }
+    }
+
+    /// `lang`'s ("de" or "en") voice, else the default one (empty: winfer's).
+    pub fn for_language(&self, lang: &str) -> &str {
+        let own = if lang == "de" { &self.de } else { &self.en };
+        if own.is_empty() { &self.default } else { own }
+    }
 }
 
 /// What the worker needs from the app, sent along with each event.
@@ -266,6 +289,22 @@ pub fn sanitize(text: &str) -> String {
 
 /// "de" when the user's own words look German, else "en".
 pub fn language<'a>(samples: impl IntoIterator<Item = &'a str>) -> &'static str {
+    let (de, en) = language_words(samples);
+    if de > en { "de" } else if en > 0 { "en" } else { locale_language() }
+}
+
+/// The language to say `text` in ("de" or "en"): the one more of its words are in; when they
+/// don't tell, that of `context` (what was asked).
+pub fn language_of(text: &str, context: Option<&str>) -> &'static str {
+    match language_words([text]) {
+        (de, en) if de > en => "de",
+        (de, en) if en > de => "en",
+        _ => language(context),
+    }
+}
+
+/// How many words look German, and how many English.
+fn language_words<'a>(samples: impl IntoIterator<Item = &'a str>) -> (usize, usize) {
     const GERMAN: [&str; 24] = ["und", "der", "die", "das", "ist", "nicht", "ich", "bitte", "mit", "für", "auf", "ein", "eine", "den", "dem", "wenn", "noch", "auch", "mach", "soll", "wir", "kannst", "dass", "oder"];
     const ENGLISH: [&str; 20] = ["the", "and", "is", "not", "please", "with", "for", "on", "a", "an", "if", "make", "should", "we", "can", "you", "that", "this", "or", "to"];
     let (mut de, mut en) = (0, 0);
@@ -276,7 +315,7 @@ pub fn language<'a>(samples: impl IntoIterator<Item = &'a str>) -> &'static str 
             en += usize::from(ENGLISH.contains(&w.as_str()));
         }
     }
-    if de > en { "de" } else if en > 0 { "en" } else { locale_language() }
+    (de, en)
 }
 
 fn locale_language() -> &'static str {
@@ -571,12 +610,17 @@ pub fn set_api_key(key: Option<String>) -> Result<(), String> {
     result
 }
 
-/// Settings' Test: speaks [`TEST_SENTENCE`] in `voice` with `key` (else the saved one), through the
-/// same speaker as everything else. Blocks until it's heard; the error never contains the key.
-pub fn speak_test(key: Option<String>, voice: &str, model: &str) -> Result<(), String> {
+/// Settings' Test: speaks `lang`'s test sentence in `voice` with `key` (else the saved one),
+/// through the same speaker as everything else. Blocks until it's heard; the error never contains
+/// the key.
+pub fn speak_test(key: Option<String>, voice: &str, model: &str, lang: &str) -> Result<(), String> {
     let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).or_else(api_key).ok_or("No Fish Audio API key: enter one first.")?;
-    let mp3 = fish_tts(&key, voice_or_default(voice), model_or_default(model), TEST_SENTENCE).map_err(|e| e.replace(&key, "…"))?;
+    let mp3 = fish_tts(&key, voice_or_default(voice), model_or_default(model), test_sentence(lang)).map_err(|e| e.replace(&key, "…"))?;
     play(&mp3, crate::playback::stops())
+}
+
+pub fn test_sentence(lang: &str) -> &'static str {
+    if lang == "de" { TEST_SENTENCE_DE } else { TEST_SENTENCE }
 }
 
 /// The batch as one to three spoken sentences, and who wrote them: the user's LLMs (fast models)
@@ -1019,8 +1063,8 @@ pub fn live_cut() {
 
 /// What Jarvis says the moment it has a request, before Home answers (rendered once in the Fish
 /// voice and kept on disk).
-const ACKS_EN: &[&str] = &["On it, sir.", "One moment.", "Right away, sir."];
-const ACKS_DE: &[&str] = &["Einen Moment, Sir.", "Bin dran, Sir.", "Sofort, Sir."];
+const ACKS_EN: &[&str] = &["On it.", "One moment.", "Right away."];
+const ACKS_DE: &[&str] = &["Einen Moment.", "Bin dran.", "Sofort."];
 
 fn acks(lang: &str) -> &'static [&'static str] {
     if lang == "de" { ACKS_DE } else { ACKS_EN }
@@ -1069,7 +1113,7 @@ pub fn ack(lang: &str, voice: &str, model: &str) -> bool {
     let phrases = acks(lang);
     let phrase = phrases[NEXT.fetch_add(1, Ordering::Relaxed) as usize % phrases.len()];
     let Some((samples, rate)) = ack_clip(&ack_file(&dir, &voice, &model, lang, phrase)) else {
-        warm_acks(dir, voice, model, vec![lang.to_string()]);
+        warm_acks(dir, model, vec![(lang.to_string(), voice)]);
         return false;
     };
     let epoch = LIVE_EPOCH.load(Ordering::SeqCst);
@@ -1082,23 +1126,24 @@ pub fn ack(lang: &str, voice: &str, model: &str) -> bool {
     true
 }
 
-/// Gets the acknowledgements ready ahead of a request (in the background).
-pub fn warm_acks_for(voice: &str, model: &str) {
-    let langs = ["en", "de"].map(str::to_string).to_vec();
-    warm_acks(ack_dir(), voice_or_default(voice).to_string(), model_or_default(model).to_string(), langs);
+/// Gets the acknowledgements ready ahead of a request (in the background), each language's in
+/// its voice.
+pub fn warm_acks_for(voice_en: &str, voice_de: &str, model: &str) {
+    let langs = [("en", voice_en), ("de", voice_de)].map(|(lang, voice)| (lang.to_string(), voice_or_default(voice).to_string())).to_vec();
+    warm_acks(ack_dir(), model_or_default(model).to_string(), langs);
 }
 
 /// Loads the acknowledgements into memory, rendering those not on disk yet (once at a time; none
 /// rendered without a key).
-fn warm_acks(dir: std::path::PathBuf, voice: String, model: String, langs: Vec<String>) {
+fn warm_acks(dir: std::path::PathBuf, model: String, langs: Vec<(String, String)>) {
     static WARMING: AtomicBool = AtomicBool::new(false);
     if WARMING.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
         let mut key = None;
-        for (lang, phrase) in langs.iter().flat_map(|l| acks(l).iter().map(move |p| (l.as_str(), *p))) {
-            let path = ack_file(&dir, &voice, &model, lang, phrase);
+        for (lang, voice, phrase) in langs.iter().flat_map(|(l, v)| acks(l).iter().map(move |p| (l.as_str(), v.as_str(), *p))) {
+            let path = ack_file(&dir, voice, &model, lang, phrase);
             if ack_clip(&path).is_some() {
                 continue;
             }
@@ -1109,7 +1154,7 @@ fn warm_acks(dir: std::path::PathBuf, voice: String, model: String, langs: Vec<S
                         key = api_key();
                     }
                     let Some(key) = key.as_deref() else { break };
-                    match fish_tts(key, &voice, &model, phrase) {
+                    match fish_tts(key, voice, &model, phrase) {
                         Ok(mp3) => {
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = write_atomic(&path, &mp3);
@@ -1460,7 +1505,7 @@ mod tests {
     fn acknowledgements_are_written_whole_and_played_from_memory() {
         let dir = std::env::temp_dir().join(format!("winfer-acks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = ack_file(&dir, "voice", "s1", "en", "On it, sir.");
+        let path = ack_file(&dir, "voice", "s1", "en", "On it.");
         write_atomic(&path, b"mp3 bytes").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"mp3 bytes");
         write_atomic(&path, b"newer").unwrap();
@@ -1731,6 +1776,26 @@ mod tests {
         assert_eq!(language(["Prüfe den Build"]), "de");
     }
 
+    #[test]
+    fn each_language_gets_its_voice_or_the_default() {
+        let all = Voices::from_settings(Some(&serde_json::json!({"fishVoice": "d", "fishVoiceEn": " e ", "fishVoiceDe": "g"})));
+        assert_eq!((all.for_language("en"), all.for_language("de")), ("e", "g"));
+        let german = Voices::from_settings(Some(&serde_json::json!({"fishVoice": "d", "fishVoiceEn": null, "fishVoiceDe": "g"})));
+        assert_eq!((german.for_language("en"), german.for_language("de")), ("d", "g"));
+        let default = Voices::from_settings(Some(&serde_json::json!({"fishVoice": "d", "fishVoiceDe": "  "})));
+        assert_eq!((default.for_language("en"), default.for_language("de")), ("d", "d"));
+        assert_eq!(Voices::from_settings(None).for_language("de"), "");
+    }
+
+    #[test]
+    fn a_telling_text_picks_its_language_else_the_request_does() {
+        let (de, en) = ("Mach bitte die Tests grün", "Please run the tests");
+        assert_eq!(language_of("The build is green.", Some(de)), "en");
+        assert_eq!(language_of("Der Build ist grün.", Some(en)), "de");
+        assert_eq!(language_of("Okay.", Some(de)), "de");
+        assert_eq!(language_of("Okay.", Some(en)), "en");
+    }
+
     /// The ignored tests below call Fish Audio with a key from the environment (only here):
     /// `FISHAUDIO_API_KEY=… cargo test -p winfer-app fish_live -- --ignored --nocapture`
     fn env_key() -> String {
@@ -1810,12 +1875,12 @@ mod tests {
     #[test]
     fn acknowledgements_are_kept_per_voice_model_and_language() {
         let dir = std::path::Path::new("/tmp/acks");
-        let a = ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it, sir.");
-        assert_eq!(a, ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it, sir."));
-        assert_ne!(a, ack_file(dir, "other", FISH_MODEL, "en", "On it, sir."));
-        assert_ne!(a, ack_file(dir, DEFAULT_VOICE, "s1", "en", "On it, sir."));
-        assert!(ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "de", "Bin dran, Sir.").to_string_lossy().contains("/de-"));
-        assert!(acks("de").iter().all(|a| a.contains("Sir") || a.contains("Moment")));
+        let a = ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it.");
+        assert_eq!(a, ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it."));
+        assert_ne!(a, ack_file(dir, "other", FISH_MODEL, "en", "On it."));
+        assert_ne!(a, ack_file(dir, DEFAULT_VOICE, "s1", "en", "On it."));
+        assert!(ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "de", "Bin dran.").to_string_lossy().contains("/de-"));
+        assert!(acks("de").iter().chain(acks("en")).all(|a| !a.to_lowercase().contains("sir")));
         assert!(acks("en").iter().all(|a| speakable(a) == *a));
     }
 
@@ -1836,7 +1901,7 @@ mod tests {
     fn the_test_needs_a_key_and_says_so() {
         let _one = KEY_LOCK.lock();
         set_api_key(None).unwrap();
-        assert_eq!(speak_test(Some("   ".into()), "", ""), Err("No Fish Audio API key: enter one first.".into()));
+        assert_eq!(speak_test(Some("   ".into()), "", "", "en"), Err("No Fish Audio API key: enter one first.".into()));
     }
 
     static KEY_LOCK: Mutex<()> = Mutex::new(());

@@ -1,4 +1,5 @@
-// The wake listener on macOS: the microphone into SFSpeechRecognizer on the device only. Where it's
+// The wake listener on macOS: the microphone into SFSpeechRecognizer on the device only (the
+// speech language's, see `dictation/speech_lang.swift`). Where it's
 // safe, through AVAudioEngine with voice processing (echo cancellation against winfer's own voice);
 // otherwise (Bluetooth output, a chosen microphone, mismatched devices) through the input-only
 // capture (`dictation/audio_input.swift`). Rust (`wake/macos.rs`) decides per buffer whether the
@@ -37,13 +38,17 @@ private final class Listener {
     let phrase: String
     /// The microphone asked for in the settings; nil: the system's default.
     let device: String?
-    var recognizer: SFSpeechRecognizer?
+    var recognizers: [SFSpeechRecognizer] = []
     /// The microphone is on through one of these: the engine (voice processing) or the capture.
     var engine: AVAudioEngine?
     var capture: InputCapture?
     var route: RouteWatcher<Route>?
-    var request: SFSpeechAudioBufferRecognitionRequest?
-    var task: SFSpeechRecognitionTask?
+    /// The recognition being fed.
+    var request: SpeechStream?
+    /// The current one, until its final text.
+    var task: SpeechStream?
+    /// One that finalized on its own: what came while it did goes to the next.
+    var finished: SpeechStream?
     var taskId: UInt64 = 0
     var taskStarted = Date()
     /// The last few skipped buffers, so a recognition starts with the onset of the speech.
@@ -80,12 +85,11 @@ private final class Listener {
     /// Runs on `wakeQueue`, once permissions are there.
     func begin() {
         // Only on the device: the wake listener never sends audio anywhere.
-        let candidates = [SFSpeechRecognizer(locale: Locale.current), SFSpeechRecognizer(locale: Locale(identifier: "en-US"))]
-        guard let rec = candidates.compactMap({ $0 }).first(where: { $0.supportsOnDeviceRecognition }) else {
-            emit(3, 0, "On-device speech recognition isn't available for \(Locale.current.identifier), so winfer can't listen for the wake phrase (it never sends audio to a server for that). Add the language under System Settings → Keyboard → Dictation.")
+        recognizers = speechRecognizers(wake: true)
+        guard !recognizers.isEmpty else {
+            emit(3, 0, "On-device speech recognition isn't available for \(speechLanguageName()), so winfer can't listen for the wake phrase (it never sends audio to a server for that). Add the language under System Settings → Keyboard → Dictation.")
             return finish()
         }
-        recognizer = rec
         let timer = DispatchSource.makeTimerSource(queue: wakeQueue)
         timer.schedule(deadline: .now() + 2, repeating: 2)
         timer.setEventHandler { [weak self] in self?.checkOtherApps() }
@@ -100,7 +104,7 @@ private final class Listener {
 
     /// Starts or stops the microphone to match `shouldRun`.
     func update() {
-        guard recognizer != nil, !ended else { return }
+        guard !recognizers.isEmpty, !ended else { return }
         if shouldRun && !running && !retrying {
             if let problem = startAudio() {
                 // Often brief (a device switching, a format of 0 Hz mid-change): try again a few
@@ -290,8 +294,8 @@ private final class Listener {
             return all
         }
         let step = Int(mono.sampleRate * 0.1)
-        // A second of quiet after it, so the request can end.
-        let total = Int(out.frameLength) + Int(mono.sampleRate * 2)
+        // Quiet after it, longer than any pause setting, so the request can end.
+        let total = Int(out.frameLength) + Int(mono.sampleRate * 5)
         trace("injecting \(path): \(out.frameLength) frames")
         injecting = true
         for (i, start) in stride(from: 0, to: total, by: step).enumerated() {
@@ -343,44 +347,51 @@ private final class Listener {
     }
 
     func startTask() {
-        guard let rec = recognizer else { return }
+        guard !recognizers.isEmpty else { return }
+        // One recognition runs at a time: an earlier one still at work is dropped.
+        task?.cancel()
         taskId += 1
         let id = taskId
-        let req = SFSpeechAudioBufferRecognitionRequest()
-        req.shouldReportPartialResults = true
-        req.requiresOnDeviceRecognition = true
-        req.contextualStrings = speechContext.contains(phrase) ? speechContext : [phrase] + speechContext
-        request = req
+        let stream = SpeechStream()
+        let context = speechContext.contains(phrase) ? speechContext : [phrase] + speechContext
+        stream.prepare(recognizers, phrase: phrase) { _ in
+            let req = SFSpeechAudioBufferRecognitionRequest()
+            req.shouldReportPartialResults = true
+            req.requiresOnDeviceRecognition = true
+            req.contextualStrings = context
+            return req
+        }
+        request = stream
+        task = stream
         taskStarted = Date()
-        for b in preroll { req.append(b) }
+        for b in preroll { stream.append(b) }
         preroll.removeAll()
-        task = rec.recognitionTask(with: req) { [weak self] result, error in
-            let text = result?.bestTranscription.formattedString
-            let final = result?.isFinal ?? false
-            wakeQueue.async {
-                // Only the current recognition counts: a dropped one's late results would wake again.
-                guard let self, !self.ended, id == self.taskId else { return }
-                if let error { trace("task \(id) error \(error)") }
-                if let text, !text.isEmpty {
-                    trace("task \(id): \(text)")
-                    self.failures = 0
-                    self.emit(final ? 5 : 0, id, text)
-                }
-                if final, error == nil {
-                    self.task = nil
-                    self.request = nil
-                }
-                if let error, self.task != nil {
-                    self.task = nil
-                    self.request = nil
-                    // Cancelled or nothing said is normal; something else over and over isn't.
-                    let ns = error as NSError
-                    let normal = (ns.domain == "kAFAssistantErrorDomain" && [203, 216, 301, 1110].contains(ns.code)) || ns.code == NSUserCancelledError
-                    if !normal { self.failures += 1 }
-                    if self.failures >= 5 && !self.reported {
-                        self.reported = true
-                        self.emit(3, 0, "Speech recognition keeps failing: \(error.localizedDescription)")
-                    }
+        if let finished { stream.takeOver(from: finished) }
+        finished = nil
+        stream.start { [weak self] text, final, error in
+            // Only the current recognition counts: a dropped one's late results would wake again.
+            guard let self, !self.ended, id == self.taskId else { return }
+            if let error { trace("task \(id) error \(error)") }
+            if !text.isEmpty {
+                trace("task \(id): \(text)")
+                self.failures = 0
+                self.emit(final ? 5 : 0, id, text)
+            }
+            if final, error == nil {
+                self.finished = self.task
+                self.task = nil
+                self.request = nil
+            }
+            if let error, self.task != nil {
+                self.task = nil
+                self.request = nil
+                // Cancelled or nothing said is normal; something else over and over isn't.
+                let ns = error as NSError
+                let normal = (ns.domain == "kAFAssistantErrorDomain" && [203, 216, 301, 1110].contains(ns.code)) || ns.code == NSUserCancelledError
+                if !normal { self.failures += 1 }
+                if self.failures >= 5 && !self.reported {
+                    self.reported = true
+                    self.emit(3, 0, "Speech recognition keeps failing: \(error.localizedDescription)")
                 }
             }
         }
@@ -394,6 +405,7 @@ private final class Listener {
     }
 
     func cancelTask() {
+        finished = nil
         task?.cancel()
         task = nil
         request = nil
