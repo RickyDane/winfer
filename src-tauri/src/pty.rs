@@ -275,6 +275,33 @@ fn full_system_prompt(user: Option<String>) -> String {
     }
 }
 
+/// Added to a terminal agent's system prompt when [`asks_through_winfer`], naming the tool as
+/// the agent knows it.
+fn ask_user_prompt(provider_id: &str) -> String {
+    let tool = if provider_id == "claude" { "the `mcp__winfer__ask_user` tool (if it isn't there yet, wait for the winfer MCP server with WaitForMcpServers first)" } else { "the `ask_user` tool of the winfer MCP server" };
+    format!("Whenever you ask the user a question or need a decision, call {tool} (load it first if it's deferred): never ask in plain text or with your own question dialog. Permission prompts stay as they are.")
+}
+
+/// Whether this agent asks the user through `ask_user`: those it works for (checked against the
+/// CLIs: MCP tool exposed, long waits allowed, [`ask_user_args`] spares a permission prompt),
+/// unless the tool is switched off. winfer code has its own picker.
+fn asks_through_winfer(req: &SpawnRequest) -> bool {
+    !req.plain && matches!(req.provider_id.as_str(), "claude" | "codex" | "agy") && !req.hidden_tools.iter().any(|t| t == crate::harness::tools::ASK_USER)
+}
+
+/// Launch flags that allow `ask_user` for this session without a permission prompt (asking the
+/// user needs no permission to ask); the user's config files stay untouched. Claude Code also
+/// loses its own dialog: it defers MCP tools, so it would take that one despite the instruction.
+fn ask_user_args(provider_id: &str) -> Vec<String> {
+    match provider_id {
+        // One argument each: these flags take lists, and would swallow the prompt after them.
+        "claude" => vec!["--allowedTools=mcp__winfer__ask_user".into(), "--disallowedTools=AskUserQuestion".into()],
+        "codex" => vec!["-c".into(), "mcp_servers.winfer.tools.ask_user.approval_mode=\"approve\"".into()],
+        "agy" => vec!["--settings".into(), crate::harness::backend::agy::allow_settings("mcp(winfer/ask_user)")],
+        _ => Vec::new(),
+    }
+}
+
 /// Moves the system prompt into the start prompt for agents with no system prompt flag (only for
 /// a fresh session, which is the only one that gets a start prompt). Plain A/B runs get none.
 fn with_system_prompt(mut req: SpawnRequest) -> SpawnRequest {
@@ -282,7 +309,10 @@ fn with_system_prompt(mut req: SpawnRequest) -> SpawnRequest {
     if req.plain {
         return req;
     }
-    let system = full_system_prompt(user);
+    let mut system = full_system_prompt(user);
+    if mcp::prefers_ask_user() && asks_through_winfer(&req) {
+        system = format!("{system}\n\n{}", ask_user_prompt(&req.provider_id));
+    }
     let system = if cfg!(windows) { format!("{system} {WINDOWS_SHELL_HINT}") } else { system };
     match providers::find(&req.provider_id) {
         Some(p) if p.command.is_some() && !p.system_prompt_args.is_empty() => req.system_prompt = Some(system),
@@ -462,8 +492,9 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
                 if codegraph.is_some() {
                     hidden.extend(mcp::CODEGRAPH_COVERS.map(String::from));
                 }
-                // Claude Code asks with its own AskUserQuestion, winfer code with its picker.
-                if matches!(provider.id.as_str(), "claude" | "winfer") {
+                // winfer code asks with its picker; Claude Code with its own AskUserQuestion,
+                // unless it's told to ask through winfer.
+                if provider.id == "winfer" || (provider.id == "claude" && !mcp::prefers_ask_user()) {
                     hidden.push(crate::harness::tools::ASK_USER.into());
                 }
                 mcp::winfer_server(&req.pane_id, &hidden)
@@ -536,6 +567,9 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
                 (plain_args(&provider.id), hooks::provider_args(&provider.id))
             } else {
                 let mut mcp = mcp::agent_args(&provider.id, &servers);
+                if mcp::prefers_ask_user() && asks_through_winfer(req) && servers.iter().any(|s| s.name == "winfer") {
+                    mcp.extend(ask_user_args(&provider.id));
+                }
                 if req.lean && provider.id == "codex" {
                     mcp.extend(codex_output_cap());
                     mcp.extend(lean_codex_args(false));
@@ -1062,6 +1096,25 @@ mod tests {
             agent_args(codex, vec!["-c".into(), "a=1".into()], vec![], None, true, Some("0199-uuid"), None),
             ["-c", "a=1", "resume", "0199-uuid"]
         );
+    }
+
+    /// Which agents are told to ask through `ask_user`, and what allows it for them.
+    #[test]
+    fn terminal_agents_that_ask_through_winfer() {
+        let req = |provider: &str, hidden: &[&str], plain: bool| {
+            let v = serde_json::json!({ "paneId": "p", "providerId": provider, "cols": 80, "rows": 24, "hiddenTools": hidden, "plain": plain });
+            serde_json::from_value::<SpawnRequest>(v).unwrap()
+        };
+        for p in ["claude", "codex", "agy"] {
+            assert!(asks_through_winfer(&req(p, &[], false)), "{p}");
+            assert!(!asks_through_winfer(&req(p, &["ask_user"], false)) && !asks_through_winfer(&req(p, &[], true)), "{p}");
+            assert!(ask_user_args(p).iter().any(|a| a.contains("ask_user")), "{p}");
+        }
+        for p in ["winfer", "opencode", "pi", "grok", "cursor", "muse", "shell"] {
+            assert!(!asks_through_winfer(&req(p, &[], false)), "{p}");
+        }
+        assert!(ask_user_prompt("claude").contains("`mcp__winfer__ask_user` tool") && ask_user_prompt("codex").contains("`ask_user` tool of the winfer"));
+        assert_eq!(ask_user_args("claude"), ["--allowedTools=mcp__winfer__ask_user", "--disallowedTools=AskUserQuestion"]);
     }
 
     #[test]

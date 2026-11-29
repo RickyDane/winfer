@@ -346,6 +346,19 @@ fn settings_arg(
     Some(json!({ "permissions": perms }).to_string())
 }
 
+/// Session-only `--settings` JSON that adds `rule` to the user's own allow rules.
+pub(crate) fn allow_settings(rule: &str) -> String {
+    with_allowed(rule, user_settings().as_ref())
+}
+
+fn with_allowed(rule: &str, existing: Option<&Value>) -> String {
+    let mut perms = existing.and_then(|v| v["permissions"].as_object()).cloned().unwrap_or_default();
+    let mut allow: Vec<String> = perms.get("allow").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    push_unique(&mut allow, rule.into());
+    perms.insert("allow".into(), json!(allow));
+    json!({ "permissions": perms }).to_string()
+}
+
 fn user_settings() -> Option<Value> {
     let path = dirs::home_dir()?.join(".gemini/antigravity-cli/settings.json");
     let text = std::fs::read_to_string(path).ok()?;
