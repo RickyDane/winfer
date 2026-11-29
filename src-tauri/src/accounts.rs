@@ -122,7 +122,9 @@ pub fn default_dir(provider: &str) -> Option<PathBuf> {
         "codex" => ("CODEX_HOME", ".codex"),
         _ => return None,
     };
-    std::env::var_os(var).map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(name)))
+    crate::env::env_var(var)
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(name)))
 }
 
 /// Where an account keeps its sign-in and state.
@@ -142,7 +144,7 @@ pub fn config_dir(provider: &str, account: Option<&str>) -> Option<PathBuf> {
 
 /// Whether the agent itself sees this dir as overridden (Claude Code's Keychain naming).
 pub fn overridden(id: &str) -> bool {
-    !is_default(id) || std::env::var_os(if provider_of(id) == "claude" { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" }).is_some()
+    !is_default(id) || crate::env::env_var(if provider_of(id) == "claude" { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" }).is_some()
 }
 
 /// What an account shares with the default dir. Never credentials or the account record.
@@ -206,12 +208,17 @@ fn seed_claude_state(dir: &Path) {
     if target.exists() {
         return;
     }
-    let source = if std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
+    let source = if crate::env::env_var("CLAUDE_CONFIG_DIR").is_some() {
         default_dir("claude").map(|d| d.join(".claude.json"))
     } else {
         dirs::home_dir().map(|h| h.join(".claude.json"))
     };
-    let Some(mut state) = source.and_then(|s| std::fs::read_to_string(s).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+    let Some(mut state) = source
+        .and_then(|s| std::fs::read_to_string(s).ok())
+        .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
+    else {
+        return;
+    };
     if let Some(obj) = state.as_object_mut() {
         for key in ["oauthAccount", "userID", "primaryApiKey", "customApiKeyResponses", "s1mAccessCache", "cachedGrowthBookFeatures", "cachedStatsigGates"] {
             obj.remove(key);
@@ -261,20 +268,20 @@ fn email(id: &str) -> Option<String> {
     match provider_of(id) {
         "claude" => {
             let mut files = vec![dir.join(".claude.json")];
-            if is_default(id) {
+            if !overridden(id) {
                 if let Some(home) = dirs::home_dir() {
                     files.insert(0, home.join(".claude.json"));
                 }
             }
             files.iter().find_map(|f| {
                 let text = std::fs::read_to_string(f).ok()?;
-                let value: Value = serde_json::from_str(&text).ok()?;
+                let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
                 claude_email(&value)
             })
         }
         "codex" => {
             let text = std::fs::read_to_string(dir.join("auth.json")).ok()?;
-            let auth: Value = serde_json::from_str(&text).ok()?;
+            let auth: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
             codex_email(&auth)
         }
         _ => None,
@@ -284,7 +291,7 @@ fn email(id: &str) -> Option<String> {
 /// Claude Code's own record of the account (`.claude.json`, with `oauthAccount`): next to the
 /// config dir for the default sign-in, inside it otherwise.
 pub fn claude_record(id: &str) -> Option<PathBuf> {
-    if is_default(id) && std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+    if !overridden(id) {
         return dirs::home_dir().map(|h| h.join(".claude.json"));
     }
     dir(id).map(|d| d.join(".claude.json"))
@@ -302,7 +309,7 @@ fn claude_signed_in(dir: &Path, record: Option<&Path>, keychain: bool, token: bo
 /// A sign-in the default Claude account gets from winfer's environment (`claude setup-token`,
 /// an API key); the other accounts' config dirs don't change that, so only the default counts it.
 fn claude_env_token() -> bool {
-    ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"].iter().any(|v| std::env::var_os(v).is_some_and(|s| !s.is_empty()))
+    ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"].iter().any(|v| crate::env::env_var(v).is_some())
 }
 
 /// Whether the account has a sign-in on this machine (from its files; no Keychain prompt).
