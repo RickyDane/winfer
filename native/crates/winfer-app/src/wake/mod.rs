@@ -36,15 +36,15 @@ pub fn supported() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// Starts listening for `phrase`, ending a listener that is still running. `input_device` is the
-/// microphone's name (`None`, or one that isn't connected: the system's default).
-/// `pause`: the quiet that ends a request.
-pub fn start(phrase: &str, input_device: Option<&str>, pause: std::time::Duration, tx: async_channel::Sender<Event>) {
+/// Starts listening for `phrase` in `language` (see `dictation::language`), ending a listener
+/// that is still running. `input_device` is the microphone's name (`None`, or one that isn't
+/// connected: the system's default). `pause`: the quiet that ends a request.
+pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, tx: async_channel::Sender<Event>) {
     #[cfg(target_os = "macos")]
-    macos::start(phrase, input_device, pause, tx);
+    macos::start(phrase, language, input_device, pause, tx);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (phrase, input_device, pause);
+        let _ = (phrase, language, input_device, pause);
         let _ = tx.try_send(Event::Error("Listening for a wake phrase isn't available on this system.".into()));
         let _ = tx.try_send(Event::Ended);
     }

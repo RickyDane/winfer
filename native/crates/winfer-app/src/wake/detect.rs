@@ -21,6 +21,8 @@ const HANGOVER: f32 = 1.5;
 const WAIT_REQUEST: f32 = 15.0;
 /// Once it's over, how long the recognizer gets to catch up with its final transcript.
 const FINISH_WAIT: f32 = 2.0;
+/// The same when a second recognizer hears the request again (the speech language "auto").
+const FINISH_WAIT_TWICE: f32 = 6.0;
 /// Talking over winfer: louder than twice the speakers' recent peak in the mic (and at least
 /// `MIN_BARGE`) for `BARGE_FOR`, once playback has gone on for `BARGE_WARMUP`.
 const MIN_BARGE: f32 = 0.02;
@@ -193,6 +195,9 @@ struct Capture {
     quiet: f32,
     /// Over: how long it has waited for the final transcript.
     finishing: Option<f32>,
+    /// The phrase came with a recognition's final transcript and nothing was said or heard since:
+    /// no other final one is to come.
+    settled: bool,
 }
 
 impl Capture {
@@ -233,17 +238,24 @@ pub struct Detector {
     /// The recognition task the last transcript came from, and whether it woke us already.
     task: u64,
     fired: bool,
+    finish_wait: f32,
     /// The quiet that ends a request.
     pause: Duration,
 }
 
 impl Detector {
     pub fn new(phrase: &str) -> Self {
-        Self { phrase: Phrase::new(phrase), gate: Gate::default(), barge: Barge::default(), capture: None, task: 0, fired: false, pause: ears::END_PAUSE }
+        Self { phrase: Phrase::new(phrase), gate: Gate::default(), barge: Barge::default(), capture: None, task: 0, fired: false, finish_wait: FINISH_WAIT, pause: ears::END_PAUSE }
     }
 
     pub fn with_pause(self, pause: Duration) -> Self {
         Self { pause, ..self }
+    }
+
+    /// With two recognizers, one after the other, the final transcript gets longer to arrive.
+    pub fn hearing_twice(mut self, twice: bool) -> Self {
+        self.finish_wait = if twice { FINISH_WAIT_TWICE } else { FINISH_WAIT };
+        self
     }
 
     /// Hearing a request after a wake.
@@ -266,19 +278,23 @@ impl Detector {
         };
         if let Some(waited) = c.finishing.as_mut() {
             *waited += secs;
-            if *waited >= FINISH_WAIT {
+            if *waited >= self.finish_wait {
                 return (Feed::Fresh, Some(self.finish()));
             }
             return (Feed::Skip, None);
         }
         c.elapsed += secs;
         c.quiet = if loud { 0.0 } else { c.quiet + secs };
+        c.settled &= !loud;
         // A barge-in: the user was talking, so their pause ends it.
         let said = !c.woken || !c.request().is_empty();
         // Without the phrase there's no request to wait for.
         let pause = if c.woken { ears::pause_after(&c.request(), self.pause) } else { ears::STOP_PAUSE };
         let over = c.elapsed >= ears::MAX_REQUEST.as_secs_f32() || (c.quiet >= pause.as_secs_f32() && (said || c.elapsed >= WAIT_REQUEST));
         if over {
+            if c.settled {
+                return (Feed::Fresh, Some(self.finish()));
+            }
             // The recognizer lags the audio: stop feeding it and wait for its final transcript.
             c.finishing = Some(0.0);
             return (Feed::Skip, None);
@@ -311,7 +327,7 @@ impl Detector {
                 let skip = self.phrase.find(text)?;
                 self.fired = true;
                 let rest = after_words(text, skip);
-                self.capture = Some(Capture { woken: true, task: Some(task), skip, text: rest.clone(), ..Default::default() });
+                self.capture = Some(Capture { woken: true, task: Some(task), skip, text: rest.clone(), settled: last, ..Default::default() });
                 Some(Action::Woke(rest))
             }
             // A barge-in: only the phrase turns it into a request (even while it's finishing).
@@ -319,13 +335,14 @@ impl Detector {
                 let skip = self.phrase.find(text)?;
                 self.fired = true;
                 let rest = after_words(text, skip);
-                *c = Capture { woken: true, task: Some(task), skip, text: rest.clone(), quiet: 0.0, finishing: c.finishing, elapsed: c.elapsed, prior: String::new() };
+                *c = Capture { woken: true, task: Some(task), skip, text: rest.clone(), quiet: 0.0, finishing: c.finishing, elapsed: c.elapsed, prior: String::new(), settled: last };
                 Some(Action::Woke(rest))
             }
             Some(c) => {
                 // The recognizer may respell the phrase as it goes: skip as many words as it had.
                 let rest = if c.task == Some(task) { self.phrase.after(text).unwrap_or_else(|| after_words(text, c.skip)) } else { self.phrase.after(text).unwrap_or_else(|| text.trim().to_string()) };
                 c.task.get_or_insert(task);
+                c.settled = false;
                 let changed = rest != c.text;
                 if changed {
                     c.text = rest;
@@ -567,4 +584,22 @@ mod tests {
         assert_eq!(d.text(5, "hey jarvis open the browser", true), Some(Action::Request("open the browser".into())));
     }
 
+
+    #[test]
+    fn a_second_hearing_corrects_the_request() {
+        let mut d = Detector::new(DEFAULT_PHRASE).hearing_twice(true);
+        assert_eq!(d.text(1, "Hey Jarvis please Check the Billard", false), Some(Action::Woke("please Check the Billard".into())));
+        run(&mut d, 5, 0.1, false);
+        // The pause ends it; the other recognizer's final transcript takes longer than one alone.
+        assert!(run(&mut d, 60, 0.0, false).is_empty());
+        assert_eq!(d.text(1, "Hey Jarvis, please check the build.", true), Some(Action::Request("please check the build.".into())));
+    }
+
+    #[test]
+    fn a_phrase_only_the_final_transcript_has_still_ends_the_request() {
+        let mut d = Detector::new(DEFAULT_PHRASE);
+        assert_eq!(d.text(1, "Hey Jarvis, open settings", true), Some(Action::Woke("open settings".into())));
+        // Quiet ends it, without waiting for another final transcript.
+        assert_eq!(run(&mut d, 26, 0.0, false), vec![Action::Request("open settings".into())]);
+    }
 }

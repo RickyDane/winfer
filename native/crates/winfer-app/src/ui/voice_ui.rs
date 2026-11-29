@@ -37,6 +37,8 @@ pub(super) struct VoiceUi {
     endpoint: Option<TextEndpoint>,
     /// The wake listener lets go of the microphone while a capture of ours runs.
     pause: Option<crate::wake::Pause>,
+    /// Dictation in auto is over and its final text is awaited.
+    settling: bool,
     /// OpenAI capture: set to stop recording early.
     stop_recording: Option<Arc<AtomicBool>>,
     /// The voice requests in Home's chat and the answer being spoken.
@@ -51,8 +53,22 @@ pub(super) struct VoiceUi {
 }
 
 impl Root {
-    fn voice_setting(&self, key: &str, cx: &App) -> String {
+    pub(super) fn voice_setting(&self, key: &str, cx: &App) -> String {
         self.state.read(cx).rest.get("voice").and_then(|v| v[key].as_str()).unwrap_or_default().trim().to_string()
+    }
+
+    /// The speech language (see `dictation::language`).
+    pub(super) fn speech_language(&self, cx: &App) -> &'static str {
+        crate::dictation::language(&self.voice_setting("language", cx))
+    }
+
+    fn fish_voices(&self, cx: &App) -> crate::spoken::Voices {
+        crate::spoken::Voices::from_settings(self.state.read(cx).rest.get("voice"))
+    }
+
+    fn warm_acks(&self, cx: &App) {
+        let voices = self.fish_voices(cx);
+        crate::spoken::warm_acks_for(voices.for_language("en"), voices.for_language("de"), &self.voice_setting("fishModel", cx));
     }
 
     pub(super) fn voice_context(&self, cx: &App) -> voice_tools::Context {
@@ -106,7 +122,7 @@ impl Root {
         self.voice.active = true;
         self.voice.follow.disarm();
         self.voice.ear = Ear::Listening { follow_up };
-        crate::spoken::warm_acks_for(&self.voice_setting("fishVoice", cx), &self.voice_setting("fishModel", cx));
+        self.warm_acks(cx);
         let wait = if follow_up { ears::FOLLOW_UP } else { ears::WAIT_SPEECH };
         let terms = self.speech_terms(cx);
         if self.voice_setting("stt", cx) == "openai" {
@@ -130,7 +146,7 @@ impl Root {
         crate::dictation::set_context(&terms);
         let (tx, rx) = async_channel::unbounded();
         let device = Some(self.voice_setting("inputDevice", cx)).filter(|d| !d.is_empty());
-        crate::dictation::start(device.as_deref(), tx);
+        crate::dictation::start(self.speech_language(cx), device.as_deref(), tx);
         // Its events, and a look at the clock every 150 ms (a pause ends the request).
         let (tick_tx, tick_rx) = async_channel::unbounded::<Option<crate::dictation::Event>>();
         let events = tick_tx.clone();
@@ -167,7 +183,7 @@ impl Root {
 
     /// A dictation event (or `None`: time passed). Whether to keep following it.
     fn on_dictation_heard(&mut self, epoch: u64, ev: Option<crate::dictation::Event>, cx: &mut Context<Self>) -> bool {
-        if epoch != self.voice.epoch || !matches!(self.voice.ear, Ear::Listening { .. }) {
+        if epoch != self.voice.epoch || !(matches!(self.voice.ear, Ear::Listening { .. }) || self.voice.settling) {
             return false;
         }
         let now = Instant::now();
@@ -187,13 +203,32 @@ impl Root {
             Some(crate::dictation::Event::Ended) => Some(self.voice.endpoint.as_ref().map_or(End::Quiet, TextEndpoint::finish)),
             None => None,
         };
-        match ended.or_else(|| self.voice.endpoint.as_ref().and_then(|e| e.tick(now))) {
+        let due = || self.voice.endpoint.as_ref().filter(|_| !self.voice.settling).and_then(|e| e.tick(now));
+        let ended = match (ended, due()) {
+            // In auto the text so far may be in the wrong language, or missing: the final one decides.
+            (None, Some(end)) if self.speech_language(cx) == crate::dictation::AUTO => {
+                self.voice_settle(matches!(end, End::Said(_)), cx);
+                None
+            }
+            (ended, due) => ended.or(due),
+        };
+        match ended {
             Some(end) => {
                 self.voice_heard(end, cx);
                 false
             }
             None => true,
         }
+    }
+
+    /// Stops dictating and waits for the final text, which comes with `Ended`.
+    fn voice_settle(&mut self, said: bool, cx: &mut Context<Self>) {
+        self.voice.settling = true;
+        if said {
+            self.voice.ear = Ear::Transcribing;
+        }
+        crate::dictation::stop();
+        cx.notify();
     }
 
     /// With OpenAI's transcription: the microphone, until a pause after speech.
@@ -208,6 +243,7 @@ impl Root {
         self.voice.stop_recording = Some(stop.clone());
         self.voice.pause = Some(crate::wake::pause());
         let device = Some(self.voice_setting("inputDevice", cx)).filter(|d| !d.is_empty());
+        let language = crate::voice::stt::language_code(self.speech_language(cx));
         let pause = self.end_pause(cx);
         let recorded = backend::background(move || -> Result<Option<Vec<f32>>, String> {
             crate::wake::settle();
@@ -263,7 +299,7 @@ impl Root {
                     cx.notify();
                 }
             });
-            let text = backend::background(move || crate::voice::stt::transcribe(&key, &samples, crate::voice::io::RATE, &terms)).await.map_err(|e| e.to_string()).and_then(|r| r);
+            let text = backend::background(move || crate::voice::stt::transcribe(&key, &samples, crate::voice::io::RATE, &terms, language)).await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 if this.voice.epoch != epoch {
                     return;
@@ -287,6 +323,9 @@ impl Root {
             stop.store(true, Ordering::SeqCst);
             return;
         }
+        if self.voice.endpoint.is_some() && self.speech_language(cx) == crate::dictation::AUTO {
+            return self.voice_settle(true, cx);
+        }
         let end = self.voice.endpoint.as_ref().map_or(End::Quiet, TextEndpoint::finish);
         self.voice_heard(end, cx);
     }
@@ -298,6 +337,7 @@ impl Root {
         if self.voice.endpoint.take().is_some() {
             crate::dictation::cancel();
         }
+        self.voice.settling = false;
         self.voice.pause = None;
     }
 
@@ -323,7 +363,7 @@ impl Root {
         self.voice.follow.disarm();
         self.voice.talk.cut();
         self.voice.heard = request.to_string();
-        crate::spoken::warm_acks_for(&self.voice_setting("fishVoice", cx), &self.voice_setting("fishModel", cx));
+        self.warm_acks(cx);
         cx.notify();
     }
 
@@ -369,7 +409,7 @@ impl Root {
         // Once while Home is on voice requests, never again for one sent meanwhile.
         if asked.ack {
             let lang = crate::spoken::language([text.as_str()]);
-            if !crate::spoken::ack(lang, &self.voice_setting("fishVoice", cx), &self.voice_setting("fishModel", cx)) {
+            if !crate::spoken::ack(lang, self.fish_voices(cx).for_language(lang), &self.voice_setting("fishModel", cx)) {
                 crate::wake::cue();
             }
         }
@@ -383,11 +423,14 @@ impl Root {
         self.voice.talk.cut();
     }
 
-    /// Speaks `pieces` of a reply in the Fish voice (dropped once the user talks over them).
+    /// Speaks `pieces` of a reply in their language's Fish voice (dropped once the user talks
+    /// over them).
     fn voice_say(&mut self, pieces: Vec<String>, mark: u64, cx: &App) {
-        let (voice, model) = (self.voice_setting("fishVoice", cx), self.voice_setting("fishModel", cx));
+        let lang = crate::spoken::language_of(&pieces.join(" "), self.voice.asked.as_deref());
+        let (voices, model) = (self.fish_voices(cx), self.voice_setting("fishModel", cx));
+        let voice = voices.for_language(lang);
         for p in pieces {
-            crate::spoken::live_say(&p, mark, &voice, &model);
+            crate::spoken::live_say(&p, mark, voice, &model);
         }
     }
 

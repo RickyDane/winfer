@@ -2,8 +2,10 @@
 //! version info, so the .exe shows winfer's icon in Explorer, the taskbar and Alt+Tab.
 //!
 //! macOS: compiles `src/dictation/macos.swift` (the composer's dictation),
-//! `src/wake/listener.swift` (the wake phrase listener) and the microphone capture they share
-//! (`src/dictation/audio_input.swift`) into a static library and links it with the Swift runtime. The privacy usage texts it needs are in the bundle's
+//! `src/wake/listener.swift` (the wake phrase listener), the microphone capture they share
+//! (`src/dictation/audio_input.swift`) and the speech language and recognition both use
+//! (`src/dictation/speech_lang.swift`) into a static library
+//! and links it with the Swift runtime. The privacy usage texts it needs are in the bundle's
 //! Info.plist (`scripts/bundle-macos.sh`, or `scripts/dev-app-macos.sh` for debug builds).
 
 use std::path::PathBuf;
@@ -33,7 +35,7 @@ fn xcrun(args: &[&str]) -> String {
 }
 
 fn build_swift_dictation() {
-    let srcs = ["src/dictation/audio_input.swift", "src/dictation/macos.swift", "src/wake/listener.swift"];
+    let srcs = ["src/dictation/audio_input.swift", "src/dictation/macos.swift", "src/dictation/speech_lang.swift", "src/wake/listener.swift"];
     for src in srcs {
         println!("cargo:rerun-if-changed={src}");
     }
