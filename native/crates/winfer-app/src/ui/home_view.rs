@@ -382,7 +382,8 @@ impl Root {
         let note = |text: String| div().flex_1().flex().flex_col().items_center().justify_center().gap_3().p_6().text_size(px(13.0)).text_color(c.muted).child(text);
         match who {
             Who::Orchestrator => {
-                if self.home_model(&task_pane(&t.id)).is_none() && !t.stage.open() {
+                // A closed task with a chat opens it, to show its history.
+                if self.home_model(&task_pane(&t.id)).is_none() && !t.stage.open() && t.session.is_none() {
                     let id = t.id.clone();
                     return note(format!("{} is closed; its orchestrator isn't running.", t.title()))
                         .child(div().id("home-resume").h(px(28.0)).px_3().flex().items_center().rounded_lg().border_1().border_color(c.edge).text_size(px(12.5)).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))

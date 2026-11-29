@@ -190,9 +190,17 @@ impl Serve {
                 "to_model": e.to_model,
             })).collect::<Vec<_>>()
         }));
-        let resume = saved.backend_session.clone();
+        let mut resume = saved.backend_session.clone();
+        // Claude Code's log of the conversation is gone: resuming it would only fail.
+        let log_gone = kind == Kind::Claude && resume.as_deref().is_some_and(|s| super::tui::app::session_log(kind, s, &saved.cwd).is_none());
         self.ultracode = false;
         self.saved = saved;
+        if lost_conversation(&self.saved, log_gone) {
+            resume = None;
+            self.saved.backend_session = None;
+            self.saved.pending_handoff = Some(PendingHandoff { from_spec: self.spec(), from_actual: None, to_spec: self.spec(), marker_index: None });
+            out(&json!({ "type": "notice", "text": "Couldn't resume the model's conversation. The chat above is passed along with your next message." }));
+        }
         self.usage_sent = None;
         self.on_event(Ev::Usage(self.saved.restored_usage()));
         self.start_backend(resume);
@@ -432,7 +440,9 @@ impl Serve {
                 .saved
                 .pending_handoff
                 .as_ref()
-                .is_some_and(|p| backend::parse_spec(&p.from_spec).0 == kind);
+                .is_some_and(|p| backend::parse_spec(&p.from_spec).0 == kind)
+                // Only with its conversation still at hand (not after a restart or a lost one).
+                && self.origin_session.as_ref().is_some_and(|(k, _)| *k == kind);
 
             if returning_to_origin {
                 if let Some(pending) = self.saved.pending_handoff.take() {
@@ -553,11 +563,10 @@ impl Serve {
                 let full = text.clone() + &mentions(&self.cwd, self.kind, &text, &mut images);
                 let mut msg = UserMsg { text: full, images, skill: v.get("skill").and_then(Value::as_str).map(String::from) };
                 // Build any pending handoff digest BEFORE appending this turn to the transcript.
-                let had_handoff = self.apply_pending_handoff(&mut msg);
+                self.apply_pending_handoff(&mut msg);
                 self.user_message(&if n == 0 { text.clone() } else { format!("{text}{}[{n} image{}]", if text.is_empty() { "" } else { " " }, if n == 1 { "" } else { "s" }) });
-                if had_handoff {
-                    self.save();
-                }
+                // Saved at once: the app may quit or crash before the turn ends.
+                self.save();
                 let steer = s("type") == "steer" && self.busy;
                 self.send(if steer { Cmd::Steer(msg) } else { Cmd::Send(msg) });
             }
@@ -709,6 +718,12 @@ impl Serve {
     }
 }
 
+/// A saved chat whose backend can't continue it: no session of its own to resume (or its log is
+/// gone) and no handoff already waiting to carry the transcript over.
+fn lost_conversation(saved: &Saved, log_gone: bool) -> bool {
+    saved.pending_handoff.is_none() && (log_gone || saved.backend_session.is_none()) && handoff::has_context(&saved.transcript)
+}
+
 /// Browser uploads get their own directory; never trust a supplied filename as a path.
 fn save_files(v: &Value) -> Result<Vec<PathBuf>, String> {
     use base64::Engine;
@@ -811,9 +826,14 @@ pub fn run(launch: Launch) -> i32 {
 
     let cwd_str = cwd.to_string_lossy().into_owned();
     let resume = launch.resume.clone().or_else(|| launch.cont.then(|| session::list().into_iter().find(|s| s.cwd == cwd_str).map(|s| s.id)).flatten());
-    match resume.and_then(|id| session::load(&id)) {
+    match resume.as_deref().and_then(session::find) {
         Some(saved) => app.restore(saved),
-        None => app.start_backend(None),
+        None => {
+            if let Some(id) = &resume {
+                out(&json!({ "type": "notice", "text": format!("Couldn't resume the last chat ({id}): its saved file is missing or unreadable. This is a new chat.") }));
+            }
+            app.start_backend(None);
+        }
     }
     app.ready();
     hook("session_start", json!({ "session_id": app.saved.id }));
@@ -915,6 +935,19 @@ mod tests {
             tool_notes: HashMap::new(),
             origin_session: None,
         }
+    }
+
+    #[test]
+    fn a_chat_without_a_backend_conversation_carries_its_transcript_over() {
+        let mut s = test_serve();
+        assert!(!lost_conversation(&s.saved, false), "nothing was said yet");
+        s.user_message("Remember the blue door");
+        assert!(lost_conversation(&s.saved, false));
+        s.saved.backend_session = Some("b1".into());
+        assert!(!lost_conversation(&s.saved, false));
+        assert!(lost_conversation(&s.saved, true));
+        s.saved.pending_handoff = Some(PendingHandoff::default());
+        assert!(!lost_conversation(&s.saved, true));
     }
 
     #[test]
