@@ -2050,10 +2050,12 @@ mod tests {
         let n = |b: &mut Bridge, method: &str, p: Value| b.on_notification(method, &p);
         let usage = |total: u64, last: u64, reasoning: u64| json!({ "threadId": "main", "tokenUsage": { "total": { "outputTokens": total }, "last": { "outputTokens": last, "reasoningOutputTokens": reasoning } } });
         n(&mut b, "turn/started", json!({ "threadId": "main", "turn": { "id": "t1" } }));
+        b.turn_tokens.request_started(std::time::Instant::now() - std::time::Duration::from_millis(200));
         n(&mut b, "item/agentMessage/delta", json!({ "threadId": "main", "itemId": "m", "delta": "x".repeat(200) }));
         n(&mut b, "thread/tokenUsage/updated", usage(80, 80, 30));
         // A command ran; the next request starts when it finished.
         n(&mut b, "item/completed", json!({ "threadId": "main", "item": { "type": "commandExecution", "id": "c1", "exitCode": 0, "status": "completed" } }));
+        b.turn_tokens.request_started(std::time::Instant::now() - std::time::Duration::from_millis(200));
         n(&mut b, "thread/tokenUsage/updated", usage(120, 40, 0));
         // A count that didn't grow ends no request.
         n(&mut b, "thread/tokenUsage/updated", usage(120, 40, 0));
@@ -2079,16 +2081,16 @@ mod tests {
         // it must not clobber Request 1's start, and must open Request 2 once usage lands.
         n(&mut b, "item/started", json!({ "threadId": "main", "item": { "type": "fileChange", "id": "f1", "changes": [] } }));
         n(&mut b, "item/completed", json!({ "threadId": "main", "item": { "type": "fileChange", "id": "f1", "status": "completed", "changes": [] } }));
-        n(&mut b, "thread/tokenUsage/updated", usage(400, 400, 350));
+        n(&mut b, "thread/tokenUsage/updated", usage(60, 60, 50));
         let u1 = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
-        assert_eq!(u1.turn_streamed, 400);
+        assert_eq!(u1.turn_streamed, 60);
         assert!(u1.turn_active_ms >= 70, "pre-summary hidden reasoning time must be counted, got {}ms", u1.turn_active_ms);
         assert!(b.turn_tokens.has_request(), "next request should open after fast tool + usage");
         // Request 2 also thinks silently before finishing.
         std::thread::sleep(std::time::Duration::from_millis(60));
-        n(&mut b, "thread/tokenUsage/updated", usage(600, 200, 150));
+        n(&mut b, "thread/tokenUsage/updated", usage(100, 40, 30));
         let u2 = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
-        assert_eq!(u2.turn_streamed, 600);
+        assert_eq!(u2.turn_streamed, 100);
         assert!(u2.turn_active_ms >= u1.turn_active_ms + 50, "second request must include its own wait time, got {} -> {}ms", u1.turn_active_ms, u2.turn_active_ms);
     }
 
@@ -2119,9 +2121,9 @@ mod tests {
             n(&mut b, "item/agentMessage/delta", json!({ "threadId": "main", "itemId": "m1", "delta": "x".repeat(40) }));
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
-        n(&mut b, "thread/tokenUsage/updated", json!({ "threadId": "main", "tokenUsage": { "total": { "outputTokens": 530 }, "last": { "outputTokens": 530, "reasoningOutputTokens": 0 } } }));
+        n(&mut b, "thread/tokenUsage/updated", json!({ "threadId": "main", "tokenUsage": { "total": { "outputTokens": 180 }, "last": { "outputTokens": 180, "reasoningOutputTokens": 0 } } }));
         let u = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
-        assert_eq!(u.turn_streamed, 530);
+        assert_eq!(u.turn_streamed, 180);
         assert!(u.turn_active_ms >= 200, "must include pre-text tool-call generation time, got {}ms", u.turn_active_ms);
     }
 
@@ -2144,8 +2146,9 @@ mod tests {
         let (mut b, rx) = bridge();
         let n = |b: &mut Bridge, method: &str, p: Value| b.on_notification(method, &p);
         n(&mut b, "turn/started", json!({ "threadId": "main", "turn": { "id": "t1" } }));
+        b.turn_tokens.request_started(std::time::Instant::now() - std::time::Duration::from_millis(30));
         // Request 1 closes via tokenUsage BEFORE item/started for its tool arrives.
-        n(&mut b, "thread/tokenUsage/updated", json!({ "threadId": "main", "tokenUsage": { "total": { "outputTokens": 50 }, "last": { "outputTokens": 50, "reasoningOutputTokens": 0 } } }));
+        n(&mut b, "thread/tokenUsage/updated", json!({ "threadId": "main", "tokenUsage": { "total": { "outputTokens": 20 }, "last": { "outputTokens": 20, "reasoningOutputTokens": 0 } } }));
         assert!(!b.turn_tokens.has_request());
         n(&mut b, "item/started", json!({ "threadId": "main", "item": { "type": "fileChange", "id": "f1", "changes": [] } }));
         assert!(!b.unstreamed_tool, "tool from already-closed Request 1 must not set unstreamed_tool");
@@ -2157,10 +2160,10 @@ mod tests {
             n(&mut b, "item/agentMessage/delta", json!({ "threadId": "main", "itemId": "m2", "delta": "x".repeat(100) }));
             std::thread::sleep(std::time::Duration::from_millis(55));
         }
-        n(&mut b, "thread/tokenUsage/updated", json!({ "threadId": "main", "tokenUsage": { "total": { "outputTokens": 125 }, "last": { "outputTokens": 75, "reasoningOutputTokens": 0 } } }));
+        n(&mut b, "thread/tokenUsage/updated", json!({ "threadId": "main", "tokenUsage": { "total": { "outputTokens": 95 }, "last": { "outputTokens": 75, "reasoningOutputTokens": 0 } } }));
         let u = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
-        // Request 1 (50 tok, ~0ms) + Request 2 decode (50 tok after chunk 1, ~110-180ms), excluding the 150ms prefill.
-        assert_eq!(u.turn_streamed, 100);
+        // Request 1 (20 tok, ~30ms) + Request 2 decode (50 tok after chunk 1, ~110-180ms), excluding the 150ms prefill.
+        assert_eq!(u.turn_streamed, 70);
         assert!(u.turn_active_ms < 250, "prefill must not be included in Request 2 decode time, got {}ms", u.turn_active_ms);
     }
 

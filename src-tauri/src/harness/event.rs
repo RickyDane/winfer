@@ -240,8 +240,12 @@ impl TurnTokens {
         (0, std::time::Duration::ZERO)
     }
 
+    fn plausible_rate(tokens: f64, dur: std::time::Duration) -> bool {
+        tokens > 0.0 && !dur.is_zero() && tokens / dur.as_secs_f64() <= Self::MAX_RATE
+    }
+
     fn plausible_span(tokens: f64, dur: std::time::Duration) -> bool {
-        tokens > 0.0 && dur >= std::time::Duration::from_millis(Self::MIN_DECODE_MS) && tokens / dur.as_secs_f64() <= Self::MAX_RATE
+        dur >= std::time::Duration::from_millis(Self::MIN_DECODE_MS) && Self::plausible_rate(tokens, dur)
     }
 
     /// The main agent's output so far, in tokens (`Usage::turn_streamed`): the exact counts of
@@ -307,6 +311,13 @@ impl TurnTokens {
         self.request.as_ref().is_some_and(|r| r.first.is_some())
     }
 
+    /// Marks the backend as self-timed without opening a request (e.g. an autonomous wake-up whose
+    /// request start wasn't observed: any streamed deltas open an implicit request rather than
+    /// falling back to untimed `paced / 4`).
+    pub fn mark_timed(&mut self) {
+        self.timed = true;
+    }
+
     /// A main-agent model request starts.
     pub fn request_started(&mut self, at: std::time::Instant) {
         self.request = Some(Request {
@@ -354,9 +365,9 @@ impl TurnTokens {
             (Some(first), Some(tokens)) if !from_start && r.pieces >= 3 && Self::plausible_span(tokens as f64, at.saturating_duration_since(first)) => {
                 (first, tokens)
             }
-            _ if r.explicit => (r.start, output),
-            // Implicit request (`start == first`) failed validation or had unstreamed/hidden tokens:
-            // falling back to `r.start` would still time from the first delta and inflate tok/s.
+            _ if r.explicit && Self::plausible_rate(output as f64, at.saturating_duration_since(r.start)) => (r.start, output),
+            // Implicit request (`start == first`) failed validation or had unstreamed/hidden tokens,
+            // or explicit request took 0ms / exceeded `MAX_RATE`: skip to avoid inflating tok/s.
             _ => return,
         };
         self.made += counted;
@@ -858,6 +869,31 @@ mod tps_tests {
         assert_eq!((turn.streamed_total(), turn.active_ms()), (50, 800));
         turn.request_done(75, at(3_800), false);
         assert_eq!((turn.streamed_total(), turn.active_ms()), (50, 800));
+    }
+
+    #[test]
+    fn explicit_request_exceeding_max_rate_or_zero_duration_is_rejected() {
+        use super::TurnTokens;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut turn = TurnTokens::default();
+        // Cumulative/broken usage burst on an explicit request (47,434 tok in 1.279s = 37,086 tok/s > MAX_RATE).
+        turn.request_started(at(0));
+        turn.request_done(47_434, at(1_279), true);
+        assert_eq!((turn.streamed_total(), turn.active_ms()), (0, 0));
+        // Zero-duration explicit completion is also rejected.
+        turn.request_started(at(2_000));
+        turn.request_done(50, at(2_000), true);
+        assert_eq!((turn.streamed_total(), turn.active_ms()), (0, 0));
+        // Legitimate fast short explicit request (50 tok in 80ms = 625 tok/s <= MAX_RATE) still counts.
+        turn.request_started(at(3_000));
+        turn.request_done(50, at(3_080), true);
+        assert_eq!((turn.streamed_total(), turn.active_ms()), (50, 80));
+        // Buffered burst exceeding MAX_RATE even from explicit request_started is rejected.
+        turn.request_started(at(4_000));
+        turn.first_token(at(4_000));
+        turn.request_done(200, at(4_050), false);
+        assert_eq!((turn.streamed_total(), turn.active_ms()), (50, 80));
     }
 }
 

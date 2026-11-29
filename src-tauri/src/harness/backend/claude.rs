@@ -1924,7 +1924,7 @@ mod tests {
         let (mut b, rx) = bridge();
         let ev = |e: Value| json!({ "type": "stream_event", "event": e });
         let outputs = |rx: &std::sync::mpsc::Receiver<Ev>| rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u.turn) } else { None }).collect::<Vec<_>>();
-        b.live.turn.request_started(std::time::Instant::now());
+        b.live.turn.request_started(std::time::Instant::now() - std::time::Duration::from_millis(200));
         b.on_line(&ev(json!({ "type": "message_start", "message": { "id": "m1", "usage": { "input_tokens": 10, "cache_read_input_tokens": 90, "output_tokens": 2 } } })));
         b.on_line(&ev(json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text" } })));
         b.on_line(&ev(json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "x".repeat(400) } })));
