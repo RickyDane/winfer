@@ -538,6 +538,9 @@ pub fn ui_tools(providers: &[(String, String)]) -> Vec<Value> {
     voice_tools::registry_tools(providers).into_iter().map(|t| json!({ "name": t["name"], "description": t["description"], "inputSchema": t["parameters"] })).collect()
 }
 
+/// The conductor's tool to close voice mode.
+const END_VOICE_MODE: &str = "end_voice_mode";
+
 /// Home's own tools: the conductor's and a task orchestrator's.
 /// `agent`: the agent the user set for tasks (Settings → Home), if any.
 pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
@@ -553,6 +556,7 @@ pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
     tools.push(json!({ "name": "list_tasks", "description": "List Home's tasks: number, stage, workspace, how it runs (light, fork, remote), its model, its agents and summary. Done ones (merged, cancelled) only with all: true.", "inputSchema": { "type": "object", "properties": { "all": { "type": "boolean" } } } }));
     if conductor {
         tools.extend([
+            json!({ "name": END_VOICE_MODE, "description": "Close voice mode (Jarvis stops listening for follow-ups) after your reply has been spoken. Only when the user asks to end the voice conversation itself or says goodbye (\"end voice mode\", \"that's all\", \"goodbye\", \"we're done\", \"beende den Sprachmodus\", \"das war's\", \"tschüss Jarvis\"). Never for ending something else (\"end task 2\", \"beende Aufgabe 2\", \"stop the build\").", "inputSchema": { "type": "object", "properties": {} } }),
             json!({ "name": "start_task", "description": "Start a coding task in a workspace and get a card for it on Home (not for chores that change no project code, like running commands or updating an app). Light (default): one agent with your prompt, which you follow yourself; give a complete standalone prompt. fork: true: a task orchestrator plans, runs and checks it there and reports to you; give the goal and what you know. Workspaces on other machines always fork, on that machine.", "inputSchema": { "type": "object", "properties": {
                 "workspace": { "type": "string", "description": "Workspace name from list_workspaces; \"machine/name\" for another machine's" },
                 "goal": { "type": "string", "description": "One line: what the task achieves (the card's title)" },
@@ -1892,6 +1896,7 @@ impl Root {
             }
         };
         Some(match tool {
+            END_VOICE_MODE if conductor => Ok(self.end_voice_mode(cx)),
             "list_tasks" => Ok(self.tasks_text(a["all"] == true, cx)),
             "update_task" => pick(self).and_then(|t| {
                 let stage = match a["stage"].as_str().filter(|s| !s.is_empty()) {
@@ -2318,7 +2323,7 @@ pub(super) fn scope_to_workspace(s: &mut AppState, ws_id: &str) -> UserFocus {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
+    use super::{AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, CONDUCTOR_ROLE, END_VOICE_MODE, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
     use serde_json::json;
 
     fn user(text: &str) -> Item {
@@ -2674,6 +2679,8 @@ mod tests {
         let names = |c: bool| home_tools(c, None).iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert!(names(true).contains(&"start_task".to_string()));
         assert!(!names(false).contains(&"start_task".to_string()));
+        assert!(names(true).contains(&END_VOICE_MODE.to_string()) && !names(false).contains(&END_VOICE_MODE.to_string()));
+        assert!(CONDUCTOR_ROLE.contains(END_VOICE_MODE) && CONDUCTOR_ROLE.contains("beende Aufgabe 2"));
         assert!(names(false).contains(&"update_task".to_string()));
         // Both pick and switch models; only the conductor names the task.
         for c in [true, false] {

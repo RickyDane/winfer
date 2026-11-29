@@ -177,15 +177,23 @@ impl EnergyEndpoint {
 #[derive(Debug, Default)]
 pub struct FollowUp {
     armed: bool,
+    /// The user asked to end voice mode: no window for this conversation.
+    closed: bool,
 }
 
 impl FollowUp {
     pub fn arm(&mut self) {
-        self.armed = true;
+        self.armed = !self.closed;
     }
 
+    /// Something new starts (or all is cancelled).
     pub fn disarm(&mut self) {
-        self.armed = false;
+        *self = Self::default();
+    }
+
+    /// No window, whatever is answered from here until [`Self::disarm`].
+    pub fn close(&mut self) {
+        *self = Self { armed: false, closed: true };
     }
 
     pub fn armed(&self) -> bool {
@@ -318,6 +326,21 @@ mod tests {
         // Nobody listens.
         assert_eq!(narration(true, false, false), Narration::Nobody);
         assert_eq!(narration(false, true, false), Narration::Nobody);
+    }
+
+    #[test]
+    fn no_follow_up_once_the_user_ended_voice_mode() {
+        let mut f = FollowUp::default();
+        f.arm();
+        f.close();
+        assert!(!f.due(false, false));
+        // The goodbye's turn ends after the tool call.
+        f.arm();
+        assert!(!f.armed() && !f.due(false, false));
+        // The next conversation has its window again.
+        f.disarm();
+        f.arm();
+        assert!(f.due(false, false));
     }
 
     #[test]

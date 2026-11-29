@@ -447,6 +447,23 @@ impl Root {
         }
     }
 
+    /// Home's `end_voice_mode`: the user said goodbye. What Home still says is heard, then the
+    /// conversation closes (`tick_voice`) without a follow-up window. The wake listener goes on.
+    pub(super) fn end_voice_mode(&mut self, cx: &mut Context<Self>) -> String {
+        if !self.voice_on() {
+            return "Voice mode isn't on.".into();
+        }
+        self.voice.follow.close();
+        if self.voice.ear != Ear::Off {
+            self.voice.epoch += 1;
+            self.voice_end_capture();
+            self.voice.ear = Ear::Off;
+            self.voice.heard.clear();
+        }
+        cx.notify();
+        "Voice mode closes once your reply has been spoken: say a short goodbye and nothing else.".into()
+    }
+
     /// Cancels: stops listening and speaking (Home still finishes the request, quietly).
     pub(super) fn stop_voice(&mut self, cx: &mut Context<Self>) {
         self.voice.epoch += 1;
