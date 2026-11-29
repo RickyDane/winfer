@@ -133,37 +133,6 @@ impl EnergyEndpoint {
     }
 }
 
-/// Voice requests on their way through Home's conductor: each is answered aloud; the instant
-/// acknowledgement plays only for the first while Home isn't already on one.
-#[derive(Debug, Default)]
-pub struct VoiceTurns {
-    pending: usize,
-}
-
-impl VoiceTurns {
-    /// A request was sent: whether to play the acknowledgement.
-    pub fn asked(&mut self) -> bool {
-        self.pending += 1;
-        self.pending == 1
-    }
-
-    /// A conductor turn ended: whether it answered a voice request (speak it). `still_busy`: Home
-    /// went straight on (with a request it got meanwhile).
-    pub fn answered(&mut self, still_busy: bool) -> bool {
-        let was = self.pending > 0;
-        self.pending = if still_busy { self.pending.saturating_sub(1) } else { 0 };
-        was
-    }
-
-    pub fn pending(&self) -> bool {
-        self.pending > 0
-    }
-
-    pub fn clear(&mut self) {
-        self.pending = 0;
-    }
-}
-
 /// The follow-up window: armed when Home answered a voice request, opened once Home is done and
 /// nothing is playing any more.
 #[derive(Debug, Default)]
@@ -270,20 +239,6 @@ mod tests {
         run(&mut e, 10, 0.002);
         assert_eq!(e.level(0.2, 0.1), None);
         assert_eq!(run(&mut e, 40, 0.002), Some(End::Quiet));
-    }
-
-    #[test]
-    fn a_request_while_home_works_is_answered_but_acknowledged_once() {
-        let mut t = VoiceTurns::default();
-        assert!(t.asked(), "the first gets the acknowledgement");
-        assert!(!t.asked(), "one while Home is on it doesn't");
-        // Home answers the first and goes straight on with the second.
-        assert!(t.answered(true));
-        assert!(t.pending());
-        assert!(t.answered(false), "the queued one is spoken too");
-        assert!(!t.pending());
-        assert!(!t.answered(false), "an event's turn isn't a voice turn");
-        assert!(t.asked());
     }
 
     #[test]

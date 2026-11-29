@@ -1802,6 +1802,11 @@ impl Render for Root {
                     self.toast(e, cx);
                 }
             }
+            if let Ok(request) = std::env::var("WINFER_NATIVE_VOICE_SAY")
+                && !SENT.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                self.voice_submit(&request, cx);
+            }
         }
         #[cfg(debug_assertions)]
         if self.state.read(cx).hydrated && !self.dev_layer_opened {

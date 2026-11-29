@@ -1038,51 +1038,99 @@ fn ack_dir() -> std::path::PathBuf {
     crate::backend::data_dir().join("voice-acks")
 }
 
+/// Acknowledgements decoded and ready to play, by file (filled off the UI thread).
+fn ack_clips() -> &'static Mutex<HashMap<std::path::PathBuf, (Arc<Vec<f32>>, u32)>> {
+    static CLIPS: OnceLock<Mutex<HashMap<std::path::PathBuf, (Arc<Vec<f32>>, u32)>>> = OnceLock::new();
+    CLIPS.get_or_init(Default::default)
+}
+
+/// A decoded acknowledgement, if it's in memory (never touches the disk).
+fn ack_clip(path: &std::path::Path) -> Option<(Arc<Vec<f32>>, u32)> {
+    ack_clips().lock().ok()?.get(path).cloned()
+}
+
+/// Writes `bytes` so that `path` is either missing or complete (a crash mid-write leaves no
+/// half-written mp3 to play).
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Plays an acknowledgement in `lang` at once, on the live lane (it gives way to the answer and
-/// to a barge-in). False when none is rendered yet (they're rendered meanwhile, in the background).
+/// to a barge-in). False when none is ready yet (they're loaded or rendered meanwhile, in the
+/// background). Called on the UI thread: it only looks in memory.
 pub fn ack(lang: &str, voice: &str, model: &str) -> bool {
     let (voice, model) = (voice_or_default(voice).to_string(), model_or_default(model).to_string());
     let dir = ack_dir();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let phrases = acks(lang);
     let phrase = phrases[NEXT.fetch_add(1, Ordering::Relaxed) as usize % phrases.len()];
-    let cached = std::fs::read(ack_file(&dir, &voice, &model, lang, phrase)).ok().and_then(|mp3| decode_mp3(&mp3).ok());
-    let Some((samples, rate)) = cached else {
-        warm_acks(dir, voice, model, lang.to_string());
+    let Some((samples, rate)) = ack_clip(&ack_file(&dir, &voice, &model, lang, phrase)) else {
+        warm_acks(dir, voice, model, vec![lang.to_string()]);
         return false;
     };
     let epoch = LIVE_EPOCH.load(Ordering::SeqCst);
     let s = speaker();
     if let Ok(mut q) = s.queue.lock() {
         let slot = q.reserve(crate::playback::stops(), epoch, Instant::now());
-        q.fill(slot, Some(Clip { samples, rate, epoch, done: None, ack: true }));
+        q.fill(slot, Some(Clip { samples: samples.to_vec(), rate, epoch, done: None, ack: true }));
     }
     s.wake.notify_all();
     true
 }
 
-/// Renders the acknowledgements not on disk yet (once at a time; nothing without a key).
-fn warm_acks(dir: std::path::PathBuf, voice: String, model: String, lang: String) {
+/// Gets the acknowledgements ready ahead of a request (in the background).
+pub fn warm_acks_for(voice: &str, model: &str) {
+    let langs = ["en", "de"].map(str::to_string).to_vec();
+    warm_acks(ack_dir(), voice_or_default(voice).to_string(), model_or_default(model).to_string(), langs);
+}
+
+/// Loads the acknowledgements into memory, rendering those not on disk yet (once at a time; none
+/// rendered without a key).
+fn warm_acks(dir: std::path::PathBuf, voice: String, model: String, langs: Vec<String>) {
     static WARMING: AtomicBool = AtomicBool::new(false);
     if WARMING.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(move || {
-        if let Some(key) = api_key() {
-            let _ = std::fs::create_dir_all(&dir);
-            for phrase in acks(&lang) {
-                let path = ack_file(&dir, &voice, &model, &lang, phrase);
-                if path.exists() {
-                    continue;
+        let mut key = None;
+        for (lang, phrase) in langs.iter().flat_map(|l| acks(l).iter().map(move |p| (l.as_str(), *p))) {
+            let path = ack_file(&dir, &voice, &model, lang, phrase);
+            if ack_clip(&path).is_some() {
+                continue;
+            }
+            let mp3 = match std::fs::read(&path) {
+                Ok(mp3) => mp3,
+                Err(_) => {
+                    if key.is_none() {
+                        key = api_key();
+                    }
+                    let Some(key) = key.as_deref() else { break };
+                    match fish_tts(key, &voice, &model, phrase) {
+                        Ok(mp3) => {
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = write_atomic(&path, &mp3);
+                            mp3
+                        }
+                        Err(e) => {
+                            eprintln!("voice: couldn't render an acknowledgement: {e}");
+                            break;
+                        }
+                    }
                 }
-                match fish_tts(&key, &voice, &model, phrase) {
-                    Ok(mp3) => {
-                        let _ = std::fs::write(&path, mp3);
+            };
+            match decode_mp3(&mp3) {
+                Ok((samples, rate)) => {
+                    if let Ok(mut clips) = ack_clips().lock() {
+                        clips.insert(path, (Arc::new(samples), rate));
                     }
-                    Err(e) => {
-                        eprintln!("voice: couldn't render an acknowledgement: {e}");
-                        break;
-                    }
+                }
+                // A broken file: rendered again next time.
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
                 }
             }
         }
@@ -1406,6 +1454,25 @@ mod tests {
 
     fn task(kind: Kind, number: u32) -> Event {
         Event { kind, source: format!("task-{number}"), agent: None, pane: None, task: Some(format!("Task {number}")), detail: None }
+    }
+
+    #[test]
+    fn acknowledgements_are_written_whole_and_played_from_memory() {
+        let dir = std::env::temp_dir().join(format!("winfer-acks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = ack_file(&dir, "voice", "s1", "en", "On it, sir.");
+        write_atomic(&path, b"mp3 bytes").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"mp3 bytes");
+        write_atomic(&path, b"newer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
+        // On disk but not loaded: the UI thread doesn't read or decode it, it isn't ready yet.
+        assert!(ack_clip(&path).is_none());
+        ack_clips().lock().unwrap().insert(path.clone(), (Arc::new(vec![0.0; 4]), 24_000));
+        assert_eq!(ack_clip(&path).map(|(s, r)| (s.len(), r)), Some((4, 24_000)));
+        ack_clips().lock().unwrap().remove(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn pieces(deltas: &[&str]) -> Vec<String> {

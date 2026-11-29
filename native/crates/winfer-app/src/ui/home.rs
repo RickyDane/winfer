@@ -19,6 +19,7 @@ use crate::code::session::{CodeEvent, CodeModel};
 use crate::code::mentions::{Mention, slug};
 use crate::code::state::Item;
 use crate::model::{Pane, Workspace};
+use crate::voice::stream::{Origin, VOICE_PREFIX};
 use crate::voice::{CONDUCTOR, HomePane, home_pane, task_pane};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -369,6 +370,20 @@ pub fn answer_of(items: &[Item]) -> Option<String> {
     let text = said.join(" ");
     let bare = text.trim().trim_end_matches('.').trim();
     (!bare.is_empty() && !bare.eq_ignore_ascii_case(SILENT)).then(|| text.chars().take(MAX_SPOKEN).collect())
+}
+
+/// The turn that just ended: who the message it answered is from, and its answer.
+pub fn ended_answer(items: &[Item]) -> (Option<Origin>, Option<String>) {
+    match crate::voice::stream::ended_turn(items) {
+        Some((user, end)) => (crate::voice::stream::origin_at(items, user), answer_of(&items[..end])),
+        None => (None, answer_of(items)),
+    }
+}
+
+/// Whether Home's reply to a turn is read aloud as an event's: only for app events, never for a
+/// message typed in its chat (nor a voice request, spoken as it streamed).
+pub fn speaks_reply(origin: Option<Origin>) -> bool {
+    origin == Some(Origin::Event)
 }
 
 /// The tool an orchestrator is running.
@@ -765,7 +780,7 @@ impl Root {
         let model = self.conductor(cx)?;
         let busy = model.read(cx).state.busy;
         self.home.voice_turn = true;
-        model.update(cx, |m, cx| m.submit(&format!("User (via voice): {request}"), None, cx));
+        model.update(cx, |m, cx| m.submit(&format!("{VOICE_PREFIX} {request}"), None, cx));
         cx.notify();
         Ok(if busy {
             "Passed on to Home's orchestrator while it works; it answers in an [winfer] Orchestrator message.".into()
@@ -891,15 +906,19 @@ impl Root {
         let answer = answer_of(&o.model.read(cx).state.items);
         match home_pane(pane_id) {
             Some(HomePane::Conductor) => {
-                let still_busy = self.home.conductor.as_ref().is_some_and(|o| o.model.read(cx).state.busy);
-                // A voice turn's reply was spoken as it was written; an event's reply is spoken as
-                // Home said it (no second rewrite), and shown as before.
-                if !self.voice_turn_ended(answer.as_deref(), still_busy, cx) {
-                    if let Some(text) = answer {
+                // The turn answered the latest message with something after it (one sent while
+                // Home worked waits for the next turn).
+                let (origin, answer) = self.home.conductor.as_ref().map_or((None, answer), |o| ended_answer(&o.model.read(cx).state.items));
+                // A voice request's answer was spoken as it was written; an event's is spoken as
+                // Home said it (no second rewrite); a typed message's is only shown.
+                let origin = self.voice_turn_ended(answer.as_deref(), cx).or(origin);
+                if origin != Some(Origin::Voice)
+                    && let Some(text) = answer
+                {
+                    if speaks_reply(origin) {
                         self.voice_event_reply(&text, cx);
-                        self.orchestrator_says(CONDUCTOR, &text, cx);
                     }
-                    self.home.voice_turn = false;
+                    self.orchestrator_says(CONDUCTOR, &text, cx);
                 }
             }
             Some(HomePane::Task(t)) => {
@@ -2095,7 +2114,7 @@ pub(super) fn scope_to_workspace(s: &mut AppState, ws_id: &str) -> UserFocus {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, HomeTask, Item, Mirror, Stage, TaskMode, Watch, all_merged, answer_of, finished, free_number, new_task_id, remote_pane_open, reopen, current_step, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
+    use super::{AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, remote_pane_open, reopen, current_step, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
     use serde_json::json;
 
     fn user(text: &str) -> Item {
@@ -2107,6 +2126,24 @@ mod tests {
     fn tool(title: &str, ended: Option<u64>) -> Item {
         Item::Tool { key: String::new(), name: "Bash".into(), title: title.into(), input: json!({}), output: String::new(), ok: None, diff: None, started: 0, ended }
     }
+    #[test]
+    fn only_an_event_s_answer_is_read_aloud() {
+        // A message typed in Home's chat: its answer is shown, never spoken.
+        let (origin, answer) = ended_answer(&[user("what's running?"), said("Two agents, both on Opus.")]);
+        assert_eq!((origin, answer.as_deref()), (Some(Origin::Typed), Some("Two agents, both on Opus.")));
+        assert!(!speaks_reply(origin));
+        // An app event: Home's answer is what's said.
+        let (origin, answer) = ended_answer(&[user("[winfer] Task 3 · api/1 (Codex) finished."), said("Task 3 is done, sir.")]);
+        assert_eq!((origin, answer.as_deref()), (Some(Origin::Event), Some("Task 3 is done, sir.")));
+        assert!(speaks_reply(origin));
+        // A voice request was spoken as it streamed.
+        assert!(!speaks_reply(Some(Origin::Voice)));
+        // A typed message sent while an event's turn ran waits for the next turn: the turn that
+        // ended was the event's, with its own answer.
+        let (origin, answer) = ended_answer(&[user("[winfer] Pane 2 finished."), said("Pane 2 is done."), user("typed meanwhile")]);
+        assert_eq!((origin, answer.as_deref()), (Some(Origin::Event), Some("Pane 2 is done.")));
+    }
+
     fn task(n: u32) -> HomeTask {
         HomeTask { id: format!("t{n}"), number: n, goal: "Fix it".into(), workspace: "api".into(), ..Default::default() }
     }

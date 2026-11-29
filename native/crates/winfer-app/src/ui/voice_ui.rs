@@ -7,10 +7,9 @@
 use super::voice_tools;
 use super::*;
 use crate::backend;
-use crate::voice::ears::{self, End, EnergyEndpoint, FollowUp, TextEndpoint, VoiceTurns};
-use crate::code::state::Item;
+use crate::voice::ears::{self, End, EnergyEndpoint, FollowUp, TextEndpoint};
 use crate::voice::CONDUCTOR;
-use crate::voice::stream::ReplyStream;
+use crate::voice::stream::{Conversation, Origin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -40,8 +39,8 @@ pub(super) struct VoiceUi {
     pause: Option<crate::wake::Pause>,
     /// OpenAI capture: set to stop recording early.
     stop_recording: Option<Arc<AtomicBool>>,
-    turns: VoiceTurns,
-    stream: ReplyStream,
+    /// The voice requests in Home's chat and the answer being spoken.
+    talk: Conversation,
     /// The barge-in mark and speaker session of the voice turn being answered.
     mark: u64,
     session: u64,
@@ -102,6 +101,7 @@ impl Root {
         self.voice.active = true;
         self.voice.follow.disarm();
         self.voice.ear = Ear::Listening { follow_up };
+        crate::spoken::warm_acks_for(&self.voice_setting("fishVoice", cx), &self.voice_setting("fishModel", cx));
         let wait = if follow_up { ears::FOLLOW_UP } else { ears::WAIT_SPEECH };
         let terms = self.speech_terms(cx);
         if self.voice_setting("stt", cx) == "openai" {
@@ -310,8 +310,9 @@ impl Root {
         self.voice.ear = Ear::Off;
         self.voice.active = true;
         self.voice.follow.disarm();
-        self.voice.stream.cut();
+        self.voice.talk.cut();
         self.voice.heard = request.to_string();
+        crate::spoken::warm_acks_for(&self.voice_setting("fishVoice", cx), &self.voice_setting("fishModel", cx));
         cx.notify();
     }
 
@@ -342,11 +343,20 @@ impl Root {
         self.voice.active = true;
         self.voice.asked = Some(text.clone());
         self.voice.answered = None;
-        if self.voice.turns.asked() {
+        let cut = crate::playback::stopped_since(self.voice.mark);
+        let asked = match self.home_model(CONDUCTOR) {
+            Some(model) => self.voice.talk.asked(&model.read(cx).state.items, cut),
+            None => return,
+        };
+        self.home.voice_turn = true;
+        if asked.fresh {
+            // Talked over (or the first request): its answer is heard under a new mark.
             self.voice.mark = crate::playback::stops();
             self.voice.session = crate::spoken::live_session();
-            self.voice.stream = ReplyStream::default();
             crate::spoken::live_hold_for(self.voice.session, true);
+        }
+        // Once while Home is on voice requests, never again for one sent meanwhile.
+        if asked.ack {
             let lang = crate::spoken::language([text.as_str()]);
             if !crate::spoken::ack(lang, &self.voice_setting("fishVoice", cx), &self.voice_setting("fishModel", cx)) {
                 crate::wake::cue();
@@ -359,7 +369,7 @@ impl Root {
     fn voice_barge_in(&mut self) {
         crate::playback::stop_all();
         crate::spoken::live_cut();
-        self.voice.stream.cut();
+        self.voice.talk.cut();
     }
 
     /// Speaks `pieces` of a reply in the Fish voice (dropped once the user talks over them).
@@ -370,53 +380,35 @@ impl Root {
         }
     }
 
-    /// Home's conductor changed (a delta of its reply): speak what's new of a voice turn's reply.
+    /// Home's conductor changed (a delta of its reply): speak what's new of the answers to voice
+    /// requests.
     pub(super) fn voice_reply_changed(&mut self, cx: &mut Context<Self>) {
-        if !self.voice.turns.pending() {
-            return;
-        }
-        if crate::playback::stopped_since(self.voice.mark) {
-            self.voice.stream.cut();
-            return;
-        }
         let Some(model) = self.home_model(CONDUCTOR) else { return };
-        let pieces = {
-            let items = &model.read(cx).state.items;
-            let start = items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |n| n + 1);
-            let texts = items[start..].iter().filter_map(|i| match i {
-                Item::Text { key, text, streaming } => Some((key.as_str(), text.as_str(), *streaming)),
-                _ => None,
-            });
-            self.voice.stream.feed(texts)
-        };
+        let cut = crate::playback::stopped_since(self.voice.mark);
+        let pieces = self.voice.talk.changed(&model.read(cx).state.items, cut);
         self.voice_say(pieces, self.voice.mark, cx);
     }
 
-    /// A conductor turn ended with `answer` (None: silent). Whether it was a voice turn (then it
-    /// was spoken here, and the follow-up window opens once it's been heard).
-    pub(super) fn voice_turn_ended(&mut self, answer: Option<&str>, still_busy: bool, cx: &mut Context<Self>) -> bool {
-        if !self.voice.turns.answered(still_busy) {
-            return false;
-        }
+    /// A conductor turn ended with `answer` (None: silent): who the message it answered is from. A
+    /// voice request's answer was spoken here, and the follow-up window opens once it's been
+    /// heard and no other voice request waits.
+    pub(super) fn voice_turn_ended(&mut self, answer: Option<&str>, cx: &mut Context<Self>) -> Option<Origin> {
+        let model = self.home_model(CONDUCTOR)?;
         let cut = crate::playback::stopped_since(self.voice.mark);
-        let mut pieces = self.voice.stream.finish();
-        if !self.voice.stream.spoke() && !cut && let Some(answer) = answer {
-            // A provider that doesn't stream: the whole answer, now.
-            pieces = whole(answer);
-        }
-        self.voice_say(pieces, self.voice.mark, cx);
-        self.voice.answered = answer.map(str::to_string);
-        if still_busy {
-            self.voice.stream = ReplyStream::default();
-        } else {
-            crate::spoken::live_hold_for(self.voice.session, false);
-            if !cut {
-                self.voice.follow.arm();
+        let end = self.voice.talk.turn_ended(&model.read(cx).state.items, cut);
+        self.voice_say(end.pieces, self.voice.mark, cx);
+        self.home.voice_turn = end.waiting;
+        if end.origin == Some(Origin::Voice) {
+            self.voice.answered = answer.map(str::to_string);
+            if !end.waiting {
+                crate::spoken::live_hold_for(self.voice.session, false);
+                if !end.cut && self.voice.active {
+                    self.voice.follow.arm();
+                }
             }
         }
-        self.home.voice_turn = self.voice.turns.pending();
         cx.notify();
-        true
+        end.origin
     }
 
     /// Home answered an event (a task's report, a reminder, a watcher): spoken as Home said it
@@ -436,7 +428,7 @@ impl Root {
         let busy = self.orchestrator_step(cx).is_some();
         if self.voice.follow.due(busy, audible) {
             self.voice_start_listening(true, cx);
-        } else if self.voice.active && self.voice.ear == Ear::Off && !self.voice.turns.pending() && !audible && !busy && !self.voice.follow.armed() {
+        } else if self.voice.active && self.voice.ear == Ear::Off && !self.voice.talk.open() && !audible && !busy && !self.voice.follow.armed() {
             self.voice.active = false;
             cx.notify();
         } else if self.voice.active {
@@ -451,7 +443,7 @@ impl Root {
         self.voice_barge_in();
         self.voice.ear = Ear::Off;
         self.voice.follow.disarm();
-        self.voice.turns.clear();
+        self.voice.talk.clear();
         self.home.voice_turn = false;
         self.voice.active = false;
         cx.notify();
@@ -472,7 +464,7 @@ impl Root {
         }
         let c = *c;
         let speaking = crate::spoken::live_active();
-        let thinking = self.voice.ear == Ear::Off && self.voice.turns.pending() && !speaking;
+        let thinking = self.voice.ear == Ear::Off && self.voice.talk.open() && !speaking;
         let (label, color) = match self.voice.ear {
             Ear::Listening { follow_up: true } => ("Listening for a follow-up…".to_string(), c.success),
             Ear::Listening { follow_up: false } => ("Listening…".to_string(), c.success),

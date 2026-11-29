@@ -198,6 +198,14 @@ fn call_tool(root: &mut Root, name: &str, args: &Value, window: &mut Window, cx:
     let Some(ws) = ws else {
         return Checked::Done(Err("There's no workspace open.".into()));
     };
-    let me = Pane { id: "voice".into(), cwd: ws.root_dir.clone(), ..Default::default() };
+    let named = match args["pane"].is_null() || args["pane"] == "" || args["pane"] == "focused" {
+        true => None,
+        false => match super::super::agent_api::resolve_pane_for_check(root.state.read(cx), &ws, &args["pane"]) {
+            Ok(p) => Some(p),
+            Err(e) => return Checked::Done(Err(e)),
+        },
+    };
+    let focused = named.as_ref().or_else(|| ws.panes.iter().find(|p| root.state.read(cx).focused_pane_id.as_deref() == Some(p.id.as_str()))).or_else(|| ws.panes.iter().find(|p| p.provider != "shell"));
+    let me = Pane { id: "voice".into(), provider: focused.map_or_else(String::new, |p| p.provider.clone()), account_id: focused.and_then(|p| p.account_id.clone()), cwd: ws.root_dir.clone(), ..Default::default() };
     Checked::Done(root.run_sync_tool(name, &ws, &me, args, "Voice", cx))
 }

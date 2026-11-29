@@ -102,6 +102,11 @@ fn resolve<'a>(ws: &'a Workspace, reference: &Value) -> Result<&'a Pane, String>
 }
 
 /// A pane by number or id in `ws`, or anywhere here as "workspace/N".
+#[cfg(debug_assertions)]
+pub(super) fn resolve_pane_for_check(s: &AppState, ws: &Workspace, reference: &Value) -> Result<Pane, String> {
+    resolve_any(s, ws, reference).map(|(_, p)| p)
+}
+
 fn resolve_any(s: &AppState, ws: &Workspace, reference: &Value) -> Result<(Workspace, Pane), String> {
     if let Some((name, n)) = reference.as_str().and_then(|r| r.rsplit_once('/'))
         && n.trim().parse::<usize>().is_ok()
@@ -452,11 +457,11 @@ impl Root {
                 if text.is_empty() {
                     return Err("text is empty".to_string());
                 }
-                self.type_into(&pane.id, text, a["submit"] != false, cx);
+                let sent = self.send_text(&pane.id, text, a["submit"] != false, cx)?;
                 let target = describe(self.state.read(cx), ws, &pane);
                 let line: String = text.lines().next().unwrap_or("").chars().take(80).collect();
                 self.update_state(cx, |s| s.log_activity(&ws.id, format!("{who} → {target}: {line}"), Some(me.provider.clone())));
-                Ok(format!("Sent to {target}."))
+                Ok(sent)
             }
             "spawn_agent" => {
                 let wanted = a["provider"].as_str().unwrap_or_default();
@@ -477,7 +482,11 @@ impl Root {
                     workspace_id: Some(ws.id.clone()),
                     prompt: a["prompt"].as_str().map(str::to_string),
                     worktree: a["worktree"].as_bool(),
-                    model: a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "default").map(str::to_string),
+                    model: match a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "default") {
+                        // A model as said ("haiku") becomes the spec or id the agent takes.
+                        Some(m) => self.resolve_model_for(&provider.id, None, m, false, cx)?.spec,
+                        None => None,
+                    },
                     effort: a["effort"].as_str().map(str::trim).filter(|e| !e.is_empty() && *e != "default").map(str::to_string),
                     split_from: Some(me.id.clone()).filter(|id| ws.panes.iter().any(|p| p.id == *id)),
                     ..Default::default()
