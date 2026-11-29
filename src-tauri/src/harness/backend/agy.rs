@@ -812,6 +812,14 @@ enum Next {
     Stop,
 }
 
+/// Result of handling a command while the `agy` child process is asleep.
+#[derive(Debug)]
+enum SleepCmd {
+    Handled,
+    Wake(Cmd),
+    Shutdown,
+}
+
 struct Bridge {
     events: Events,
     session: Option<String>,
@@ -959,6 +967,86 @@ impl Bridge {
             Next::Go
         } else {
             Next::Restart
+        }
+    }
+
+    /// Whether the `agy` child process can be put to sleep while idle and resumed later.
+    fn can_sleep(&self, has_proc: bool) -> bool {
+        has_proc
+            && !self.busy
+            && self.queued == 0
+            && self.calls.is_empty()
+            && !self.has_running_subagents()
+            && !self.has_active_swarm()
+            && self.asks.open.lock().unwrap().is_empty()
+            && !self.restart
+            && self.session.is_some()
+    }
+
+    /// Handles commands that arrive while `proc` is asleep, updating state/opts without waking
+    /// unless a user message needs a live `agy` process.
+    fn on_cmd_sleeping(&mut self, cmd: Cmd, opts: &mut Opts) -> SleepCmd {
+        match cmd {
+            cmd @ (Cmd::Send(_) | Cmd::Steer(_)) => SleepCmd::Wake(cmd),
+            Cmd::SetModel(m) => {
+                opts.model = split_effort(&m).0.to_string();
+                self.model = opts.model.clone();
+                self.usage.window = window(&self.model);
+                SleepCmd::Handled
+            }
+            Cmd::SetEffort(e) => {
+                opts.model = split_effort(&opts.model).0.to_string();
+                opts.effort = e;
+                SleepCmd::Handled
+            }
+            Cmd::SetMode(mode) => {
+                self.mode = mode;
+                opts.mode = mode;
+                crate::harness::bg::set_mode(&self.bg_owner, mode);
+                SleepCmd::Handled
+            }
+            Cmd::SetUltracode(on) => {
+                self.ultracode = on;
+                opts.ultracode = on;
+                if on {
+                    self.swarm_exit_pending = false;
+                } else if self.swarm_invoked {
+                    self.swarm_invoked = false;
+                    self.swarm_exit_pending = true;
+                }
+                SleepCmd::Handled
+            }
+            Cmd::SetCompaction { .. } | Cmd::SetSubagent { .. } => SleepCmd::Handled,
+            Cmd::Interrupt => {
+                self.asks.decline_all();
+                SleepCmd::Handled
+            }
+            Cmd::Approve(id, _) => {
+                self.asks.declined.lock().unwrap().insert(id);
+                SleepCmd::Handled
+            }
+            Cmd::Answer(id, answers) => {
+                self.asks.answers.lock().unwrap().insert(id, answers);
+                SleepCmd::Handled
+            }
+            Cmd::Compact => {
+                self.emit(Ev::Notice("Antigravity compacts its context on its own; /compact isn't available.".into()));
+                SleepCmd::Handled
+            }
+            Cmd::Undo { .. } => {
+                self.emit(Ev::Undone(Err("Antigravity's CLI can't rewind a conversation.".into())));
+                SleepCmd::Handled
+            }
+            Cmd::StopTask(id) => {
+                if !crate::harness::bg::stop(&id) {
+                    self.emit(Ev::Notice("Antigravity can't stop that task from here.".into()));
+                }
+                SleepCmd::Handled
+            }
+            Cmd::Shutdown => {
+                self.asks.decline_all();
+                SleepCmd::Shutdown
+            }
         }
     }
 
@@ -1814,40 +1902,6 @@ impl Bridge {
     }
 }
 
-/// Kills agy with the commands it runs: they live in shells of their own that outlast it.
-fn kill_tree(proc: &mut LineProcess) {
-    let root = proc.child.id();
-    #[cfg(unix)]
-    {
-        let table = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let pairs: Vec<(u32, u32)> = table
-            .lines()
-            .filter_map(|l| {
-                let mut it = l.split_whitespace().map(|n| n.parse::<u32>().ok());
-                Some((it.next()??, it.next()??))
-            })
-            .collect();
-        let mut tree = vec![root];
-        let mut i = 0;
-        while i < tree.len() {
-            let parent = tree[i];
-            tree.extend(pairs.iter().filter(|(_, pp)| *pp == parent).map(|(p, _)| *p));
-            i += 1;
-        }
-        for pid in tree.into_iter().skip(1) {
-            // SAFETY: plain kill(2) on a pid we just listed.
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-        }
-    }
-    #[cfg(windows)]
-    {
-        let mut cmd = std::process::Command::new("taskkill");
-        cmd.args(["/T", "/F", "/PID", &root.to_string()]);
-        let _ = crate::env::no_window(&mut cmd).output();
-    }
-    let _ = proc.child.kill();
-}
-
 fn spawn(opts: &Opts, mcp_dir: Option<&Path>, settings: Option<&str>, catalog: &[ModelInfo], me: &Sender<In>) -> Result<LineProcess, String> {
     LineProcess::spawn("agy", &args(opts, mcp_dir, settings, catalog), &[], &opts.cwd, me.clone())
 }
@@ -1972,7 +2026,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     };
     let settings = settings_for(&opts, mcp_dir.is_some());
     let mut proc = match spawn(&opts, mcp_dir.as_ref().map(|d| d.0.as_path()), settings.as_deref(), &catalog, &me) {
-        Ok(p) => p,
+        Ok(p) => Some(p),
         Err(e) => {
             let _ = events.send(Ev::Exited(e));
             return;
@@ -2010,16 +2064,18 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     if opts.mode == Mode::Ask {
         b.emit(Ev::Notice("Antigravity's CLI runs tools without asking (it has no approval protocol).".into()));
     }
-    // Commands that came in during a restart, and exits of replaced processes still to come.
+    // Commands that came in during a restart or sleep, and exits of replaced processes still to come.
     let mut held: VecDeque<Cmd> = VecDeque::new();
     let mut stale_exits = 0;
+    let mut idle = super::IdleSleep::from_env();
     loop {
         let msg = match held.pop_front() {
-            Some(cmd) => In::Cmd(cmd),
+            Some(cmd) => Some(In::Cmd(cmd)),
             None if b.has_running_subagents() || b.has_active_swarm() => {
+                idle.sync(proc.is_some(), false, std::time::Instant::now());
                 let wait = if b.has_running_subagents() { Duration::from_millis(250) } else { Duration::from_millis(1000) };
                 match rx.recv_timeout(wait) {
-                    Ok(m) => m,
+                    Ok(m) => Some(m),
                     Err(RecvTimeoutError::Timeout) => {
                         b.poll_swarm();
                         b.poll_subagents();
@@ -2027,53 +2083,97 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         b.finish_subagents("stopped");
-                        kill_tree(&mut proc);
+                        if let Some(p) = proc.as_mut() {
+                            p.kill_tree();
+                        }
                         return;
                     }
                 }
             }
-            None => match super::recv(&rx) {
-                Some(m) => m,
-                None => {
-                    b.finish_subagents("stopped");
-                    kill_tree(&mut proc);
-                    return;
+            None => {
+                let now = std::time::Instant::now();
+                idle.sync(proc.is_some(), b.can_sleep(proc.is_some()), now);
+                match super::recv_until(&rx, idle.remaining(now)) {
+                    Some(m) => m,
+                    None => {
+                        b.finish_subagents("stopped");
+                        if let Some(p) = proc.as_mut() {
+                            p.kill_tree();
+                        }
+                        return;
+                    }
                 }
-            },
+            }
         };
         let next = match msg {
-            In::Line(line) => {
+            // Idle-sleep timeout (handled below).
+            None => Next::Go,
+            Some(In::Line(_)) if proc.is_none() => Next::Go,
+            Some(In::Line(line)) => {
+                idle.touch(std::time::Instant::now());
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
                     b.on_line(&v);
                 }
                 if b.restart && !b.busy { Next::Restart } else { Next::Go }
             }
-            In::Closed if stale_exits > 0 => {
+            Some(In::Closed) if stale_exits > 0 => {
                 stale_exits -= 1;
                 Next::Go
             }
-            In::Closed => {
+            Some(In::Closed) if proc.is_none() => Next::Go,
+            Some(In::Closed) => {
                 b.finish_subagents("stopped");
-                let reason = proc.exit_reason();
+                let reason = proc.as_mut().unwrap().exit_reason();
                 let _ = b.events.send(Ev::Exited(format!("Antigravity stopped: {reason}")));
                 return;
             }
-            In::Cmd(cmd) => b.on_cmd(cmd, &mut proc, &mut opts),
+            Some(In::Cmd(cmd)) => match proc.as_mut() {
+                Some(p) => {
+                    idle.touch(std::time::Instant::now());
+                    b.on_cmd(cmd, p, &mut opts)
+                }
+                None => match b.on_cmd_sleeping(cmd, &mut opts) {
+                    SleepCmd::Handled => Next::Go,
+                    SleepCmd::Shutdown => Next::Stop,
+                    SleepCmd::Wake(cmd) => {
+                        opts.resume = b.session.clone();
+                        let settings = settings_for(&opts, mcp_dir.is_some());
+                        match spawn(&opts, mcp_dir.as_ref().map(|d| d.0.as_path()), settings.as_deref(), &catalog, &me) {
+                            Ok(p) => {
+                                proc = Some(p);
+                                idle.on_wake();
+                                b.on_cmd(cmd, proc.as_mut().unwrap(), &mut opts)
+                            }
+                            Err(e) => {
+                                let _ = b.events.send(Ev::Exited(format!("Antigravity didn't restart: {e}")));
+                                return;
+                            }
+                        }
+                    }
+                },
+            },
         };
         match next {
             Next::Go => {}
             Next::Stop => {
                 b.finish_subagents("stopped");
-                kill_tree(&mut proc);
+                if let Some(p) = proc.as_mut() {
+                    p.kill_tree();
+                }
                 return;
             }
             Next::Restart => {
                 // Stop it and carry on with the same conversation in a new process.
-                kill_tree(&mut proc);
-                let _ = proc.child.wait();
-                let mut cmds = Vec::new();
-                stale_exits += usize::from(!super::drain_closed(&rx, &mut cmds));
-                held.extend(cmds);
+                if let Some(mut p) = proc.take() {
+                    if b.busy {
+                        p.kill_tree();
+                    } else {
+                        p.terminate();
+                    }
+                    let mut cmds = Vec::new();
+                    stale_exits += usize::from(!super::drain_closed(&rx, &mut cmds));
+                    held.extend(cmds);
+                }
                 b.finish_subagents("stopped");
                 if b.busy {
                     b.end_turn("Interrupted.");
@@ -2083,12 +2183,29 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                 opts.resume = b.session.clone();
                 let settings = settings_for(&opts, mcp_dir.is_some());
                 proc = match spawn(&opts, mcp_dir.as_ref().map(|d| d.0.as_path()), settings.as_deref(), &catalog, &me) {
-                    Ok(p) => p,
+                    Ok(p) => {
+                        idle.on_wake();
+                        Some(p)
+                    }
                     Err(e) => {
                         let _ = b.events.send(Ev::Exited(format!("Antigravity didn't restart: {e}")));
                         return;
                     }
                 };
+            }
+        }
+        if held.is_empty() {
+            let now = std::time::Instant::now();
+            idle.sync(proc.is_some(), b.can_sleep(proc.is_some()), now);
+            if idle.due(now) && b.can_sleep(proc.is_some()) {
+                if let Some(mut p) = proc.take() {
+                    p.terminate();
+                    let mut cmds = Vec::new();
+                    let ended = super::drain_closed(&rx, &mut cmds);
+                    stale_exits += usize::from(!ended);
+                    held.extend(cmds);
+                }
+                idle.on_sleep();
             }
         }
     }
@@ -2135,7 +2252,7 @@ mod tests {
         assert_eq!(resolve_model_and_effort("gpt-oss-120b", Some("high"), &out), ("gpt-oss-120b".into(), None));
     }
 
-    fn test_bridge(tx: Sender<Ev>, model: &str) -> Bridge {
+    pub(super) fn test_bridge(tx: Sender<Ev>, model: &str) -> Bridge {
         Bridge {
             events: tx, session: None, model: model.into(), system: None, busy: true, queued: 0,
             calls: HashMap::new(), subagents: HashMap::new(), brain_dir: None, swarm: SwarmState::default(),
@@ -2761,5 +2878,145 @@ mod tests {
         assert_eq!(u.turn_streamed, 40);
         assert!(u.turn_active_ms >= 35, "tool DONE usage must close the open request, got {}ms", u.turn_active_ms);
         assert!(b.turn.has_request(), "and open the next request after applying usage");
+    }
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::tests::test_bridge;
+    use super::*;
+
+    fn opts() -> Opts {
+        Opts {
+            cwd: std::env::temp_dir(),
+            model: "gemini-4-neon".into(),
+            effort: None,
+            ultracode: false,
+            mode: Mode::Ask,
+            resume: None,
+            system: None,
+            mcp: Default::default(),
+            allowed_commands: Vec::new(),
+            trim_at: 60,
+            compact_at: 85,
+            lean: false,
+            skills: crate::harness::claude_skills::LeanSkills::All,
+            bg_owner: "agy-sleep-test".into(),
+            sub_model: None,
+            sub_effort: None,
+            account: None,
+        }
+    }
+
+    fn idle_bridge() -> (Bridge, std::sync::mpsc::Receiver<Ev>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut b = test_bridge(tx, "gemini-4-neon");
+        b.busy = false;
+        b.session = Some("conv-1".into());
+        b.bg_owner = "agy-sleep-test".into();
+        (b, rx)
+    }
+
+    fn subagent(is_swarm: bool, status: &str) -> Subagent {
+        Subagent {
+            agent: "worker".into(),
+            log_path: None,
+            offset: 0,
+            tools: 0,
+            model: None,
+            last: None,
+            sent_reply: false,
+            saw_error: false,
+            done: false,
+            is_swarm,
+            status: status.into(),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn sleeps_only_when_idle_and_resumable() {
+        let (b, _rx) = idle_bridge();
+        assert!(b.can_sleep(true));
+        assert!(!b.can_sleep(false), "already asleep");
+        let blocked: [(&str, fn(&mut Bridge)); 8] = [
+            ("turn running", |b| b.busy = true),
+            ("queued turns", |b| b.queued = 1),
+            ("tool call open", |b| {
+                b.calls.insert("c1".into(), Call { before: None });
+            }),
+            ("subagent running", |b| {
+                b.subagents.insert("s1".into(), subagent(false, "running"));
+            }),
+            ("swarm active", |b| {
+                b.swarm.active = true;
+                b.subagents.insert("w1".into(), subagent(true, "idle"));
+            }),
+            ("question waiting", |b| {
+                b.asks.open.lock().unwrap().insert("q1".into());
+            }),
+            ("settings restart pending", |b| b.restart = true),
+            ("no conversation to resume yet", |b| b.session = None),
+        ];
+        for (why, block) in blocked {
+            let (mut b, _rx) = idle_bridge();
+            block(&mut b);
+            assert!(!b.can_sleep(true), "{why}");
+        }
+        // A finished subagent no longer holds it awake.
+        let (mut b, _rx) = idle_bridge();
+        let mut done = subagent(false, "completed");
+        done.done = true;
+        b.subagents.insert("s1".into(), done);
+        assert!(b.can_sleep(true));
+    }
+
+    #[test]
+    fn settings_change_while_asleep_and_the_wake_resumes_the_conversation() {
+        let (mut b, _rx) = idle_bridge();
+        let mut o = opts();
+        b.system = Some("winfer system prompt".into());
+        let handled = |r: SleepCmd| matches!(r, SleepCmd::Handled);
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetModel("gemini-4-argon-high".into()), &mut o)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetEffort(Some("low".into())), &mut o)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetMode(Mode::Yolo), &mut o)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetCompaction { trim: 1, compact: 2 }, &mut o)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetSubagent { model: None, effort: None }, &mut o)));
+        assert_eq!((o.model.as_str(), o.effort.as_deref(), o.mode), ("gemini-4-argon", Some("low"), Mode::Yolo));
+        assert_eq!((b.model.as_str(), b.mode), ("gemini-4-argon", Mode::Yolo));
+        assert!(!b.restart, "no restart: the next spawn takes them");
+        assert_eq!(b.system.as_deref(), Some("winfer system prompt"), "the unsent system prompt survives the sleep");
+        // The wake spawns on the same conversation.
+        o.resume = b.session.clone();
+        let a = args(&o, None, None, &[]);
+        assert!(a.windows(2).any(|w| w[0] == "--conversation" && w[1] == "conv-1"), "{a:?}");
+    }
+
+    #[test]
+    fn ultracode_toggles_while_asleep_keep_the_swarm_state() {
+        let (mut b, _rx) = idle_bridge();
+        let mut o = opts();
+        assert!(matches!(b.on_cmd_sleeping(Cmd::SetUltracode(true), &mut o), SleepCmd::Handled));
+        assert!(b.ultracode && o.ultracode);
+        b.swarm_invoked = true;
+        assert!(matches!(b.on_cmd_sleeping(Cmd::SetUltracode(false), &mut o), SleepCmd::Handled));
+        assert!(!b.ultracode && !o.ultracode && !b.swarm_invoked && b.swarm_exit_pending);
+    }
+
+    #[test]
+    fn messages_wake_it_and_the_rest_is_answered_without() {
+        let (mut b, rx) = idle_bridge();
+        let mut o = opts();
+        let msg = || UserMsg { text: "hi".into(), ..Default::default() };
+        assert!(matches!(b.on_cmd_sleeping(Cmd::Send(msg()), &mut o), SleepCmd::Wake(Cmd::Send(_))));
+        assert!(matches!(b.on_cmd_sleeping(Cmd::Steer(msg()), &mut o), SleepCmd::Wake(Cmd::Steer(_))));
+        for cmd in [Cmd::Compact, Cmd::Undo { files: false }, Cmd::Interrupt, Cmd::StopTask("x".into())] {
+            assert!(matches!(b.on_cmd_sleeping(cmd, &mut o), SleepCmd::Handled));
+        }
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Undone(Err(_)))));
+        assert!(matches!(b.on_cmd_sleeping(Cmd::Answer("q".into(), vec!["a".into()]), &mut o), SleepCmd::Handled));
+        assert_eq!(b.asks.answers.lock().unwrap().get("q").cloned(), Some(vec!["a".to_string()]));
+        assert!(matches!(b.on_cmd_sleeping(Cmd::Shutdown, &mut o), SleepCmd::Shutdown));
     }
 }

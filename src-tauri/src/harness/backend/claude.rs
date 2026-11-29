@@ -2,7 +2,7 @@
 //! prompts come back as `can_use_tool` control requests (`--permission-prompt-tool stdio`) and
 //! are answered by the TUI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 
@@ -316,6 +316,9 @@ struct Bridge {
     account: Option<String>,
     /// Rate-limit windows reported by `rate_limit_event` for the active account, keyed by kind.
     rate_limits: HashMap<String, crate::usage::Window>,
+    /// The session scheduled prompts inside Claude Code (`CronCreate`, `ScheduleWakeup`): they
+    /// live in its process, so it never sleeps while idle.
+    scheduled: bool,
 }
 
 struct Checkpoint {
@@ -430,22 +433,58 @@ fn in_plans(plans: &Path, path: &str) -> bool {
     parent.is_some() && parent == plans.canonicalize().ok()
 }
 
+/// Tools that schedule prompts inside the running Claude Code process (lost if it stops).
+const SCHEDULE_TOOLS: [&str; 2] = ["CronCreate", "ScheduleWakeup"];
+
 /// Tools whose changes Claude Code's file checkpoints cover.
 const EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
 
+/// Result of handling a command while the Claude Code child process is asleep.
+#[derive(Debug)]
+enum SleepCmd {
+    Handled,
+    Wake(Cmd),
+    Shutdown,
+}
+
+fn prepare_resume_opts(b: &Bridge, opts: &mut Opts) {
+    if let Some(session) = &b.session {
+        opts.resume = Some(session.clone());
+    }
+    opts.mode = b.mode;
+    opts.ultracode = b.ultracode;
+}
+
+fn spawn_claude(opts: &Opts, me: &Sender<In>) -> Result<LineProcess, String> {
+    let mut proc = LineProcess::spawn("claude", &args(opts), &super::env_pairs(&env(opts)), &opts.cwd, me.clone())?;
+    let _ = proc.write(&json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }));
+    if opts.ultracode {
+        let _ = proc.write(&json!({ "type": "control_request", "request_id": "init-ultracode", "request": { "subtype": "apply_flag_settings", "settings": ultracode_settings(true) } }));
+    }
+    Ok(proc)
+}
+
+fn wake_claude(b: &mut Bridge, proc: &mut Option<LineProcess>, opts: &mut Opts, me: &Sender<In>, idle: &mut super::IdleSleep) -> Result<(), String> {
+    if proc.is_some() {
+        return Ok(());
+    }
+    prepare_resume_opts(b, opts);
+    let p = spawn_claude(opts, me)?;
+    b.live.restarted();
+    *proc = Some(p);
+    idle.on_wake();
+    Ok(())
+}
+
 pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let mut opts = opts;
-    let mut proc = match LineProcess::spawn("claude", &args(&opts), &super::env_pairs(&env(&opts)), &opts.cwd, me.clone()) {
-        Ok(p) => p,
+    let mut proc = match spawn_claude(&opts, &me) {
+        Ok(p) => Some(p),
         Err(e) => {
             let _ = events.send(Ev::Exited(e));
             return;
         }
     };
-    let _ = proc.write(&json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }));
-    if opts.ultracode {
-        let _ = proc.write(&json!({ "type": "control_request", "request_id": "init-ultracode", "request": { "subtype": "apply_flag_settings", "settings": ultracode_settings(true) } }));
-    }
     let mut b = Bridge {
         model: String::new(),
         events,
@@ -466,7 +505,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         plan: Plan::default(),
         mode: opts.mode,
         bg_owner: opts.bg_owner.clone(),
-        session: None,
+        session: opts.resume.clone(),
         trim_at: opts.trim_at,
         compact_at: opts.compact_at,
         running: Default::default(),
@@ -482,44 +521,80 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         ultracode: opts.ultracode,
         account: opts.account.clone(),
         rate_limits: HashMap::new(),
+        scheduled: false,
     };
     b.set_model(&opts.model);
     crate::harness::bg::set_mode(&b.bg_owner, b.mode);
-    // Exits of processes replaced by a micro-compact that ended late.
+    // Exits of processes replaced by a micro-compact or idle sleep that ended late.
     let mut stale_exits = 0;
-    // The subagent model changed: Claude Code takes it at start, so it restarts once idle.
+    // The subagent model / Ultracode changed: Claude Code takes it at start, so it restarts once idle.
     let mut respawn = false;
-    while let Some(msg) = super::recv_or_wake(&rx, &b.wait) {
+    // Commands received while terminating/restarting the child process.
+    let mut held: VecDeque<Cmd> = VecDeque::new();
+    let mut idle = super::IdleSleep::from_env();
+    loop {
+        let msg = match held.pop_front() {
+            Some(cmd) => Some(In::Cmd(cmd)),
+            None => {
+                let now = std::time::Instant::now();
+                idle.sync(proc.is_some(), b.can_sleep(proc.is_some(), respawn), now);
+                match super::recv_or_wake(&rx, &b.wait, &idle, now) {
+                    Some(m) => m,
+                    None => break,
+                }
+            }
+        };
         match msg {
-            // Time to continue after waiting out a usage limit (below).
+            // Usage-limit reset or idle-sleep timeout (handled below).
             None => {}
+            Some(In::Line(_)) if proc.is_none() => {}
             Some(In::Line(line)) => {
+                idle.touch(std::time::Instant::now());
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
                     b.on_line(&v);
                 }
-                for out in std::mem::take(&mut b.outbox) {
-                    let _ = proc.write(&out);
+                if let Some(p) = proc.as_mut() {
+                    for out in std::mem::take(&mut b.outbox) {
+                        let _ = p.write(&out);
+                    }
                 }
             }
             Some(In::Closed) if stale_exits > 0 => stale_exits -= 1,
+            Some(In::Closed) if proc.is_none() => {}
             Some(In::Closed) => {
-                let reason = proc.exit_reason();
+                let reason = proc.as_mut().unwrap().exit_reason();
                 let _ = b.events.send(Ev::Exited(format!("Claude Code stopped: {reason}")));
                 return;
             }
             Some(In::Cmd(cmd)) => {
                 // Out of usage: messages wait for the reset.
                 let Some(cmd) = b.wait.intercept(cmd, &b.events) else { continue };
+                let cmd = if proc.is_none() {
+                    match b.on_cmd_sleeping(cmd, &mut opts) {
+                        SleepCmd::Handled => continue,
+                        SleepCmd::Shutdown => return,
+                        SleepCmd::Wake(cmd) => cmd,
+                    }
+                } else {
+                    idle.touch(std::time::Instant::now());
+                    cmd
+                };
                 // The account is nearly out: the turn starts on the next one.
                 if matches!(cmd, Cmd::Send(_)) && b.low && b.idle() && b.session.is_some() {
                     b.low = false;
                     if let Some(next) = super::next_account("claude", opts.account.as_deref(), None) {
                         let notice = super::switched_notice(opts.account.as_deref(), &next, None, "claude");
-                        if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits) {
+                        if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
                             let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
                             return;
                         }
                         b.emit(Ev::Notice(notice));
+                    }
+                }
+                if proc.is_none() {
+                    if let Err(e) = wake_claude(&mut b, &mut proc, &mut opts, &me, &mut idle) {
+                        let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
+                        return;
                     }
                 }
                 // A restart starts Claude Code with the session's current settings.
@@ -538,7 +613,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     }
                     _ => {}
                 }
-                if !b.on_cmd(cmd, &mut proc) {
+                if !b.on_cmd(cmd, proc.as_mut().unwrap()) {
                     return;
                 }
             }
@@ -548,13 +623,13 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             match super::next_account("claude", opts.account.as_deref(), reset).filter(|_| b.session.is_some()) {
                 Some(next) => {
                     let notice = super::switched_notice(opts.account.as_deref(), &next, reset, "claude");
-                    if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits) {
+                    if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
                         let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
                         return;
                     }
                     b.emit(Ev::Notice(notice));
                     let msg = crate::harness::event::UserMsg { text: super::CONTINUE_PROMPT.into(), ..Default::default() };
-                    if !b.on_cmd(Cmd::Send(msg), &mut proc) {
+                    if !b.on_cmd(Cmd::Send(msg), proc.as_mut().unwrap()) {
                         return;
                     }
                 }
@@ -577,13 +652,13 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     if again.is_some() {
                         b.session = None;
                     }
-                    if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits) {
+                    if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
                         let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
                         return;
                     }
                     b.emit(Ev::Notice(notice));
                     let msg = again.unwrap_or_else(|| crate::harness::event::UserMsg { text: super::SIGNED_IN_PROMPT.into(), ..Default::default() });
-                    if !b.on_cmd(Cmd::Send(msg), &mut proc) {
+                    if !b.on_cmd(Cmd::Send(msg), proc.as_mut().unwrap()) {
                         return;
                     }
                 }
@@ -595,28 +670,30 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             let next = super::resume_account("claude", opts.account.as_deref()).filter(|_| b.idle() && b.session.is_some());
             if let Some(next) = next {
                 let notice = format!("Continuing on \"{}\".", crate::accounts::label(&next));
-                if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits) {
+                if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
                     let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
                     return;
                 }
                 b.emit(Ev::Notice(notice));
             }
-            if !b.on_cmd(Cmd::Send(msg), &mut proc) {
+            if proc.is_none() {
+                if let Err(e) = wake_claude(&mut b, &mut proc, &mut opts, &me, &mut idle) {
+                    let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
+                    return;
+                }
+            }
+            if !b.on_cmd(Cmd::Send(msg), proc.as_mut().unwrap()) {
                 return;
             }
         }
         let path = b.micro_compact_file();
-        if path.is_some() || (respawn && b.idle()) {
+        if path.is_some() || (respawn && b.idle() && proc.is_some()) {
             respawn = false;
-            match micro_compact(&mut b, &mut proc, &mut opts, path.as_deref(), &rx, &me) {
-                        Ok((held, ended)) => {
-                            stale_exits += usize::from(!ended);
-                            for cmd in held {
-                                if !b.on_cmd(cmd, &mut proc) {
-                                    return;
-                                }
-                            }
-                        }
+            match micro_compact(&mut b, &mut proc, &mut opts, path.as_deref(), &rx, &me, &mut idle) {
+                Ok((cmds, ended)) => {
+                    stale_exits += usize::from(!ended);
+                    held.extend(cmds);
+                }
                 Err(e) => {
                     let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
                     return;
@@ -626,9 +703,29 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         // The messages queued while out of usage go one at a time, each once the agent is done.
         if b.limit.is_none() && b.idle() {
             if let Some(msg) = b.wait.next(&b.events) {
-                if !b.on_cmd(Cmd::Send(msg), &mut proc) {
+                if proc.is_none() {
+                    if let Err(e) = wake_claude(&mut b, &mut proc, &mut opts, &me, &mut idle) {
+                        let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
+                        return;
+                    }
+                }
+                if !b.on_cmd(Cmd::Send(msg), proc.as_mut().unwrap()) {
                     return;
                 }
+            }
+        }
+        if held.is_empty() {
+            let now = std::time::Instant::now();
+            idle.sync(proc.is_some(), b.can_sleep(proc.is_some(), respawn), now);
+            if idle.due(now) && b.can_sleep(proc.is_some(), respawn) {
+                if let Some(mut p) = proc.take() {
+                    p.terminate();
+                    let mut cmds = Vec::new();
+                    let ended = super::drain_closed(&rx, &mut cmds);
+                    stale_exits += usize::from(!ended);
+                    held.extend(cmds);
+                }
+                idle.on_sleep();
             }
         }
     }
@@ -636,39 +733,52 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
 
 /// Restarts Claude Code on the session signed in to another account.
 #[allow(clippy::too_many_arguments)]
-fn switch_account(b: &mut Bridge, proc: &mut LineProcess, opts: &mut Opts, account: String, rx: &Receiver<In>, me: &Sender<In>, stale_exits: &mut usize) -> Result<(), String> {
+fn switch_account(
+    b: &mut Bridge,
+    proc: &mut Option<LineProcess>,
+    opts: &mut Opts,
+    account: String,
+    rx: &Receiver<In>,
+    me: &Sender<In>,
+    stale_exits: &mut usize,
+    held: &mut VecDeque<Cmd>,
+    idle: &mut super::IdleSleep,
+) -> Result<(), String> {
     opts.account = Some(account.clone());
     b.account = Some(account.clone());
     b.rate_limits.clear();
     b.plans = plans_dir(opts.account.as_deref());
-    let (held, ended) = micro_compact(b, proc, opts, None, rx, me)?;
+    let (cmds, ended) = micro_compact(b, proc, opts, None, rx, me, idle)?;
     *stale_exits += usize::from(!ended);
     b.emit(Ev::Account(account));
-    for cmd in held {
-        let _ = me.send(In::Cmd(cmd));
-    }
+    held.extend(cmds);
     Ok(())
 }
 
 /// Restarts Claude Code on the session (with `path`, its session file, micro-compacted first:
 /// old tool output trimmed) so it picks up the current settings. Returns the commands that came
 /// meanwhile, and whether the old process's output ended (else its exit arrives later).
-fn micro_compact(b: &mut Bridge, proc: &mut LineProcess, opts: &mut Opts, path: Option<&std::path::Path>, rx: &Receiver<In>, me: &Sender<In>) -> Result<(Vec<Cmd>, bool), String> {
-    let _ = proc.child.kill();
-    let _ = proc.child.wait();
+fn micro_compact(
+    b: &mut Bridge,
+    proc: &mut Option<LineProcess>,
+    opts: &mut Opts,
+    path: Option<&std::path::Path>,
+    rx: &Receiver<In>,
+    me: &Sender<In>,
+    idle: &mut super::IdleSleep,
+) -> Result<(Vec<Cmd>, bool), String> {
     let mut held = Vec::new();
-    let ended = super::drain_closed(rx, &mut held);
+    let ended = if let Some(mut p) = proc.take() {
+        p.terminate();
+        super::drain_closed(rx, &mut held)
+    } else {
+        true
+    };
     let saved = path.map_or(0, |p| microcompact::trim_file(p, Format::Claude, 1, true).unwrap_or(0));
-    if let Some(session) = &b.session {
-        opts.resume = Some(session.clone());
-    }
-    opts.mode = b.mode;
-    *proc = LineProcess::spawn("claude", &args(opts), &super::env_pairs(&env(opts)), &opts.cwd, me.clone())?;
+    prepare_resume_opts(b, opts);
+    *proc = Some(spawn_claude(opts, me)?);
     b.live.restarted();
-    let _ = proc.write(&json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }));
-    if opts.ultracode {
-        let _ = proc.write(&json!({ "type": "control_request", "request_id": "init-ultracode", "request": { "subtype": "apply_flag_settings", "settings": ultracode_settings(true) } }));
-    }
+    idle.on_wake();
     if saved > 0 {
         b.live.usage.context = b.live.usage.context.saturating_sub(saved as u64 / 4);
         b.emit(Ev::Usage(b.live.usage.clone()));
@@ -740,6 +850,62 @@ impl Bridge {
     /// Nothing a restart would cut short: no turn, approval, undo or subagent running.
     fn idle(&self) -> bool {
         !self.busy && self.pending.is_empty() && self.undoing.is_none() && self.running.is_empty()
+    }
+
+    /// Whether the child process can be put to sleep while idle and resumed later.
+    fn can_sleep(&self, has_proc: bool, respawn: bool) -> bool {
+        has_proc
+            && self.idle()
+            && self.session.is_some()
+            && self.limit.is_none()
+            && self.signed_out.is_none()
+            && !self.wait.waiting()
+            && !self.scheduled
+            && !respawn
+    }
+
+    /// Handles commands that arrive while `proc` is asleep, updating state/opts without waking
+    /// unless the command needs a live Claude Code process.
+    fn on_cmd_sleeping(&mut self, cmd: Cmd, opts: &mut Opts) -> SleepCmd {
+        match cmd {
+            Cmd::SetModel(m) => {
+                opts.model = m.clone();
+                self.set_model(&m);
+                SleepCmd::Handled
+            }
+            Cmd::SetEffort(e) => {
+                opts.effort = e;
+                SleepCmd::Handled
+            }
+            Cmd::SetMode(mode) => {
+                self.mode = mode;
+                opts.mode = mode;
+                crate::harness::bg::set_mode(&self.bg_owner, mode);
+                SleepCmd::Handled
+            }
+            Cmd::SetUltracode(on) => {
+                self.ultracode = on;
+                opts.ultracode = on;
+                SleepCmd::Handled
+            }
+            Cmd::SetSubagent { model, effort } => {
+                opts.sub_model = model;
+                opts.sub_effort = effort;
+                SleepCmd::Handled
+            }
+            Cmd::SetCompaction { trim, compact } => {
+                self.trim_at = trim;
+                self.compact_at = compact;
+                SleepCmd::Handled
+            }
+            Cmd::Interrupt | Cmd::Approve(_, _) | Cmd::Answer(_, _) => SleepCmd::Handled,
+            Cmd::StopTask(id) => {
+                let _ = crate::harness::bg::stop(&id);
+                SleepCmd::Handled
+            }
+            Cmd::Shutdown => SleepCmd::Shutdown,
+            cmd @ (Cmd::Send(_) | Cmd::Steer(_) | Cmd::Compact | Cmd::Undo { .. }) => SleepCmd::Wake(cmd),
+        }
     }
 
     fn control(&mut self, proc: &mut LineProcess, request: Value) {
@@ -978,6 +1144,9 @@ impl Bridge {
                         if self.plan.created(&c.input, &output) {
                             self.emit(Ev::Todos(self.plan.todos()));
                         }
+                    }
+                    if ok && call.as_ref().is_some_and(|c| SCHEDULE_TOOLS.contains(&c.name.as_str())) {
+                        self.scheduled = true;
                     }
                     let diff = call.and_then(|c| ok.then(|| edit_diff(&c.name, &c.input)).flatten());
                     self.emit(Ev::ToolEnd { id, ok, output, diff });
@@ -1586,7 +1755,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
-    fn bridge() -> (Bridge, std::sync::mpsc::Receiver<Ev>) {
+    pub(super) fn bridge() -> (Bridge, std::sync::mpsc::Receiver<Ev>) {
         let (tx, rx) = channel();
         let b = Bridge {
             model: String::new(),
@@ -1613,7 +1782,7 @@ mod tests {
             compact_at: 0,
             running: Default::default(),
             settled: false, limit: None, low: false, signed_out: None, last_sent: None, answered: false, wait: Default::default(),
-            plans: None, plan_file: None, ultracode: false,
+            plans: None, plan_file: None, ultracode: false, scheduled: false,
             account: None, rate_limits: HashMap::new(),
         };
         (b, rx)
@@ -2174,5 +2343,152 @@ mod tests {
         assert!(b.limit.is_some());
         assert_eq!(b.limit.as_ref().unwrap().1, crate::usage::parse_rfc3339("2026-10-14T00:00:00Z"));
         assert_eq!(b.rate_limits["session"].used_percent, 100.0);
+    }
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::tests::bridge;
+    use super::*;
+
+    fn test_opts() -> Opts {
+        Opts {
+            cwd: std::env::temp_dir(),
+            model: String::new(),
+            effort: None,
+            ultracode: false,
+            mode: Mode::Ask,
+            resume: None,
+            system: None,
+            mcp: Default::default(),
+            allowed_commands: Vec::new(),
+            trim_at: 60,
+            compact_at: 85,
+            lean: false,
+            skills: LeanSkills::All,
+            bg_owner: String::new(),
+            sub_model: None,
+            sub_effort: None,
+            account: None,
+        }
+    }
+
+    fn idle_bridge() -> (Bridge, std::sync::mpsc::Receiver<Ev>) {
+        let (mut b, rx) = bridge();
+        b.busy = false;
+        b.session = Some("sess-1".into());
+        b.bg_owner = "claude-sleep-test".into();
+        (b, rx)
+    }
+
+    #[test]
+    fn sleeps_only_when_idle_and_resumable() {
+        let (b, _rx) = idle_bridge();
+        assert!(b.can_sleep(true, false));
+        assert!(!b.can_sleep(false, false), "already asleep");
+        assert!(!b.can_sleep(true, true), "a settings respawn is pending");
+        let blocked: [(&str, fn(&mut Bridge)); 9] = [
+            ("turn running", |b| b.busy = true),
+            ("no session to resume yet", |b| b.session = None),
+            ("approval or question pending", |b| {
+                b.pending.insert("r1".into(), (json!({}), json!([])));
+            }),
+            ("undo in flight", |b| b.undoing = Some(Vec::new())),
+            ("background task / subagent running", |b| {
+                b.running.insert("task-1".into());
+            }),
+            ("out of usage", |b| b.limit = Some((String::new(), None))),
+            ("signed out", |b| b.signed_out = Some("Not logged in".into())),
+            ("waiting for a usage reset", |b| {
+                let (tx, _rx) = std::sync::mpsc::channel();
+                b.wait.start(Some(super::super::now_ms() + 3_600_000), &tx);
+            }),
+            ("scheduled prompts live in the process", |b| b.scheduled = true),
+        ];
+        for (why, block) in blocked {
+            let (mut b, _rx) = idle_bridge();
+            block(&mut b);
+            assert!(!b.can_sleep(true, false), "{why}");
+        }
+    }
+
+    #[test]
+    fn background_tasks_and_subagents_block_sleep_until_they_finish() {
+        let (mut b, _rx) = idle_bridge();
+        b.on_line(&json!({ "type": "system", "subtype": "task_started", "task_id": "a1", "tool_use_id": "toolu_1", "description": "Explore", "subagent_type": "Explore", "is_backgrounded": true }));
+        assert!(!b.can_sleep(true, false));
+        b.on_line(&json!({ "type": "system", "subtype": "task_notification", "task_id": "a1", "status": "completed", "summary": "ok" }));
+        assert!(b.can_sleep(true, false));
+    }
+
+    #[test]
+    fn a_scheduled_prompt_keeps_claude_awake() {
+        let (mut b, _rx) = idle_bridge();
+        let call = |name: &str, id: &str| json!({ "type": "assistant", "message": { "id": format!("m-{id}"), "content": [{ "type": "tool_use", "id": id, "name": name, "input": {} }] } });
+        let result = |id: &str, err: bool| json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok", "is_error": err }] } });
+        // A failed schedule changes nothing; other tools neither.
+        b.on_line(&call("CronCreate", "c1"));
+        b.on_line(&result("c1", true));
+        b.on_line(&call("Read", "r1"));
+        b.on_line(&result("r1", false));
+        assert!(!b.scheduled);
+        b.on_line(&call("ScheduleWakeup", "w1"));
+        b.on_line(&result("w1", false));
+        assert!(b.scheduled);
+        assert!(!b.can_sleep(true, false));
+    }
+
+    #[test]
+    fn settings_change_while_asleep_without_waking_and_apply_on_resume() {
+        let (mut b, rx) = idle_bridge();
+        let mut opts = test_opts();
+        opts.model = "sonnet".into();
+        b.set_model("sonnet");
+        let handled = |r: SleepCmd| matches!(r, SleepCmd::Handled);
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetModel("opus".into()), &mut opts)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetEffort(Some("high".into())), &mut opts)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetMode(Mode::Yolo), &mut opts)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetUltracode(true), &mut opts)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetSubagent { model: Some("haiku".into()), effort: Some("low".into()) }, &mut opts)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::SetCompaction { trim: 40, compact: 70 }, &mut opts)));
+        // Nothing to interrupt or answer while asleep.
+        assert!(handled(b.on_cmd_sleeping(Cmd::Interrupt, &mut opts)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::Approve("x".into(), Decision::Allow), &mut opts)));
+        assert!(handled(b.on_cmd_sleeping(Cmd::StopTask("nope".into()), &mut opts)));
+        assert_eq!((b.model.as_str(), b.mode, b.ultracode, b.trim_at, b.compact_at), ("opus", Mode::Yolo, true, 40, 70));
+        assert!(rx.try_iter().any(|e| matches!(e, Ev::Model(m) if m == "opus")), "the model still shows as changed");
+        // Waking resumes the same session with every setting changed meanwhile.
+        prepare_resume_opts(&b, &mut opts);
+        let a = args(&opts);
+        let has = |flag: &str, value: &str| a.windows(2).any(|w| w[0] == flag && w[1] == value);
+        assert!(has("--resume", "sess-1"));
+        assert!(has("--model", "opus"));
+        assert!(has("--effort", "high"));
+        assert!(has("--permission-mode", permission_mode(Mode::Yolo)));
+        assert!(env(&opts).contains(&("CLAUDE_CODE_SUBAGENT_MODEL".into(), "haiku".into())));
+        assert!(env(&opts).contains(&("CLAUDE_CODE_WORKFLOWS".into(), "1".into())));
+    }
+
+    #[test]
+    fn work_wakes_claude_and_shutdown_ends_it() {
+        let (mut b, _rx) = idle_bridge();
+        let mut opts = test_opts();
+        let msg = || UserMsg { text: "hi".into(), ..Default::default() };
+        for cmd in [Cmd::Send(msg()), Cmd::Steer(msg()), Cmd::Compact, Cmd::Undo { files: true }] {
+            assert!(matches!(b.on_cmd_sleeping(cmd, &mut opts), SleepCmd::Wake(_)));
+        }
+        assert!(matches!(b.on_cmd_sleeping(Cmd::Shutdown, &mut opts), SleepCmd::Shutdown));
+    }
+
+    #[test]
+    fn resume_keeps_a_session_from_the_start() {
+        // A pane reopened on a saved session can sleep before its first new turn.
+        let mut opts = test_opts();
+        opts.resume = Some("saved".into());
+        let (mut b, _rx) = bridge();
+        b.session = opts.resume.clone();
+        opts.resume = None;
+        prepare_resume_opts(&b, &mut opts);
+        assert_eq!(opts.resume.as_deref(), Some("saved"));
     }
 }

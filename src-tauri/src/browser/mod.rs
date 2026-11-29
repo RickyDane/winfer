@@ -935,6 +935,14 @@ struct Browser {
     profile: PathBuf,
 }
 
+/// However the browser goes (`shutdown`, replaced after it quit, the manager dropped), its
+/// process group and watchdog go with it.
+impl Drop for Browser {
+    fn drop(&mut self) {
+        chrome::terminate(&mut self.child, self.port);
+    }
+}
+
 /// How often each workspace's cookies are saved (also when the app quits).
 const SAVE_COOKIES_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -948,7 +956,7 @@ fn managed_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
 impl BrowserManager {
     /// The shared browser's DevTools port, launching it if it isn't running (without waiting
-    /// for it to come up). Synchronous so PTY spawns can get a CDP URL.
+    /// for it to come up).
     fn running(&self, app: &AppHandle) -> Res<u16> {
         let mut browser = self.browser.lock().unwrap();
         if let Some(b) = browser.as_mut() {
@@ -956,6 +964,8 @@ impl BrowserManager {
                 Ok(None) => return Ok(b.port),
                 status => log::warning!("browser quit ({status:?}), starting it again"),
             }
+            // Its helpers and watchdog go before the new one starts.
+            browser.take();
         }
         let exe = chrome::find(&managed_dir(app)?).ok_or("no browser installed")?;
         let profile = data_dir(app)?.join("browser-profiles").join("shared");
@@ -1003,7 +1013,11 @@ impl BrowserManager {
                     tokio::task::block_in_place(|| {
                         let mut browser = self.browser.lock().unwrap();
                         let b = browser.as_mut().ok_or("the browser was shut down")?;
-                        chrome::spawn(&b.exe, &b.profile, b.port).map(|c| b.child = c)
+                        let child = chrome::spawn(&b.exe, &b.profile, b.port)?;
+                        // The one that quit: its helpers and watchdog go too.
+                        let mut old = std::mem::replace(&mut b.child, child);
+                        chrome::terminate(&mut old, b.port);
+                        Ok::<_, String>(())
                     })?;
                     deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                     continue;
@@ -1022,11 +1036,21 @@ impl BrowserManager {
         }
     }
 
-    /// The workspace's part of the browser, starting the browser. Synchronous so PTY spawns can
-    /// get the CDP URL. The instance (and its proxy port) is made once and kept, also across
+    /// Whether there's a browser to start (or one runs), without starting it.
+    fn available(&self, app: &AppHandle) -> Res<()> {
+        if self.browser.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        chrome::find(&managed_dir(app)?).map(drop).ok_or_else(|| "no browser installed".into())
+    }
+
+    /// The workspace's part of the browser. Synchronous so PTY spawns can get the CDP URL. The
+    /// browser itself starts on first use, when an agent connects to the proxy or the panel
+    /// connects (both through `Instance::cdp`), not with every pane: most never browse, and
+    /// it's 150–300 MB. The instance (and its proxy port) is made once and kept, also across
     /// browser restarts.
     fn ensure(&self, app: &AppHandle, workspace_id: &str) -> Res<Arc<Instance>> {
-        self.running(app)?;
+        self.available(app)?;
         let mut instances = self.instances.lock().unwrap();
         if let Some(instance) = instances.get(workspace_id) {
             return Ok(instance.clone());
@@ -1076,7 +1100,8 @@ impl BrowserManager {
         Ok(instance)
     }
 
-    /// CDP endpoint for agents in this workspace, starting the browser if one is installed.
+    /// CDP endpoint for agents in this workspace, if a browser is installed (it starts once an
+    /// agent connects).
     pub fn cdp_url(&self, app: &AppHandle, workspace_id: &str) -> Option<String> {
         self.ensure(app, workspace_id)
             .ok()
@@ -1102,9 +1127,8 @@ impl BrowserManager {
             });
             let _ = tokio::time::timeout(std::time::Duration::from_secs(3), futures_util::future::join_all(saves)).await;
         });
-        if let Some(mut browser) = self.browser.lock().unwrap().take() {
-            chrome::terminate(&mut browser.child, browser.port);
-        }
+        // Dropping it ends it (`Drop for Browser`).
+        drop(self.browser.lock().unwrap().take());
     }
 }
 

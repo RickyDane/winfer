@@ -582,8 +582,9 @@ pub fn start(kind: Kind, mut opts: Opts, events: Events) -> Handle {
 /// [`In::Line`], stderr is kept for error messages.
 pub struct LineProcess {
     pub child: Child,
-    pub stdin: ChildStdin,
+    pub stdin: Option<ChildStdin>,
     pub stderr: Arc<Mutex<String>>,
+    reaped: bool,
 }
 
 impl LineProcess {
@@ -623,19 +624,91 @@ impl LineProcess {
                 }
             }
         });
-        Ok(LineProcess { child, stdin, stderr })
+        Ok(LineProcess { child, stdin: Some(stdin), stderr, reaped: false })
     }
 
     pub fn write(&mut self, value: &Value) -> Result<(), String> {
         use std::io::Write;
+        let stdin = self.stdin.as_mut().ok_or_else(|| "stdin closed".to_string())?;
         let mut line = value.to_string();
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).and_then(|_| self.stdin.flush()).map_err(|e| e.to_string())
+        stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| e.to_string())
+    }
+
+    fn wait_exit(&mut self, max: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + max;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    self.reaped = true;
+                    return true;
+                }
+                Ok(None) => {}
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(20)));
+        }
+    }
+
+    /// Force-kills the child and all of its descendants (MCP servers, subshells) and reaps it.
+    pub fn kill_tree(&mut self) {
+        self.stdin.take();
+        if self.reaped {
+            return;
+        }
+        #[cfg(unix)]
+        kill_pids(&descendants(self.child.id()));
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("taskkill");
+            cmd.args(["/T", "/F", "/PID", &self.child.id().to_string()]);
+            let _ = crate::env::no_window(&mut cmd).output();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+
+    /// Gracefully shuts down the child (closing stdin for EOF, then `SIGTERM` on Unix) and
+    /// falls back to [`Self::kill_tree`]. Descendants are listed before the child is asked to go:
+    /// once it exits they're reparented and can no longer be found from its pid, so whatever of
+    /// them outlives it (an MCP server that ignores EOF) is killed by that list.
+    pub fn terminate(&mut self) {
+        if self.reaped {
+            return;
+        }
+        #[cfg(unix)]
+        let tree = descendants(self.child.id());
+        self.stdin.take();
+        if self.wait_exit(std::time::Duration::from_millis(400)) {
+            #[cfg(unix)]
+            kill_pids(&tree);
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let pid = self.child.id() as i32;
+            // SAFETY: `self.child` has not been reaped yet (`wait_exit` returned false).
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            if self.wait_exit(std::time::Duration::from_secs(1)) {
+                kill_pids(&tree);
+                return;
+            }
+            // Children it started since the listing go with `kill_tree`'s own.
+            kill_pids(&tree);
+        }
+        self.kill_tree();
     }
 
     /// Why the process ended, from the tail of its stderr.
     pub fn exit_reason(&mut self) -> String {
-        let status = self.child.try_wait().ok().flatten();
+        let status = if self.reaped { None } else { self.child.try_wait().ok().flatten() };
+        if status.is_some() {
+            self.reaped = true;
+        }
         let err = self.stderr.lock().unwrap();
         let tail: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect();
         let tail: Vec<&str> = tail.into_iter().rev().collect();
@@ -649,8 +722,60 @@ impl LineProcess {
 
 impl Drop for LineProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stdin.take();
+        if self.reaped {
+            return;
+        }
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.reaped = true;
+            return;
+        }
+        self.kill_tree();
+    }
+}
+
+/// `(pid, ppid)` of every process, from `ps`.
+#[cfg(unix)]
+fn process_table() -> Vec<(u32, u32)> {
+    let out = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    out.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().map(|n| n.parse::<u32>().ok());
+            Some((it.next()??, it.next()??))
+        })
+        .collect()
+}
+
+/// `root`'s descendants in `table`, parents before their children (`root` itself excluded).
+#[cfg(any(unix, test))]
+fn descendants_in(root: u32, table: &[(u32, u32)]) -> Vec<u32> {
+    let mut tree = vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        for &(p, pp) in table {
+            if pp == parent && p != root && !tree.contains(&p) {
+                tree.push(p);
+            }
+        }
+        i += 1;
+    }
+    tree.remove(0);
+    tree
+}
+
+/// The running descendants of `root` (MCP servers, shells and what they started).
+#[cfg(unix)]
+pub(crate) fn descendants(root: u32) -> Vec<u32> {
+    descendants_in(root, &process_table())
+}
+
+/// SIGKILLs `pids`, deepest first so nothing gets to respawn a child that's already gone.
+#[cfg(unix)]
+pub(crate) fn kill_pids(pids: &[u32]) {
+    for &pid in pids.iter().rev() {
+        // SAFETY: plain kill(2); a pid that's gone already just returns ESRCH.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
 }
 
@@ -698,15 +823,86 @@ pub fn drain_closed(rx: &Receiver<In>, held: &mut Vec<Cmd>) -> bool {
     }
 }
 
+/// Default idle duration before a long-lived backend CLI process is put to sleep and later
+/// seamlessly resumed on the next turn. Overridable via `WINFER_IDLE_SLEEP_SECS` (`0` disables).
+pub const DEFAULT_IDLE_SLEEP_SECS: u64 = 180;
+
+fn parse_idle_sleep_secs(raw: Option<&str>) -> Option<std::time::Duration> {
+    match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(secs) => Some(std::time::Duration::from_secs(secs)),
+        None => Some(std::time::Duration::from_secs(DEFAULT_IDLE_SLEEP_SECS)),
+    }
+}
+
+/// Idle auto-sleep timer for long-lived CLI backends (`claude`, `agy`, `codex`).
+///
+/// Tracks `idle_since` only while the child process is awake and eligible to sleep (`can_sleep`),
+/// so busy, sleeping, or non-resumable bridges incur zero polling.
+pub struct IdleSleep {
+    timeout: Option<std::time::Duration>,
+    idle_since: Option<std::time::Instant>,
+}
+
+impl IdleSleep {
+    pub fn from_env() -> Self {
+        let raw = std::env::var("WINFER_IDLE_SLEEP_SECS").ok();
+        Self::new(parse_idle_sleep_secs(raw.as_deref()))
+    }
+
+    pub fn new(timeout: Option<std::time::Duration>) -> Self {
+        Self { timeout, idle_since: None }
+    }
+
+    /// Updates `idle_since` for the current state: arms it when awake and eligible to sleep,
+    /// clears it otherwise.
+    pub fn sync(&mut self, awake: bool, can_sleep: bool, now: std::time::Instant) {
+        if self.timeout.is_none() || !awake || !can_sleep {
+            self.idle_since = None;
+        } else {
+            self.idle_since.get_or_insert(now);
+        }
+    }
+
+    /// Resets the idle countdown on activity (commands, output) if currently armed.
+    pub fn touch(&mut self, now: std::time::Instant) {
+        if self.idle_since.is_some() {
+            self.idle_since = Some(now);
+        }
+    }
+
+    /// Clears the idle timer when transitioning to sleep.
+    pub fn on_sleep(&mut self) {
+        self.idle_since = None;
+    }
+
+    /// Clears the idle timer when waking the child process.
+    pub fn on_wake(&mut self) {
+        self.idle_since = None;
+    }
+
+    /// Remaining wait before auto-sleep triggers, or `None` when disabled, sleeping, or ineligible.
+    pub fn remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let timeout = self.timeout?;
+        let since = self.idle_since?;
+        Some(timeout.saturating_sub(now.saturating_duration_since(since)))
+    }
+
+    /// Whether the child process has been continuously idle long enough to sleep.
+    pub fn due(&self, now: std::time::Instant) -> bool {
+        self.remaining(now).is_some_and(|d| d.is_zero())
+    }
+}
+
 /// Waits for the next message, giving up once the receiver closes.
 pub fn recv(rx: &Receiver<In>) -> Option<In> {
     rx.recv().ok()
 }
 
-/// [`recv`] for a bridge that may be waiting out a usage limit: `Some(None)` when it's time to
-/// continue.
-pub fn recv_or_wake(rx: &Receiver<In>, wait: &LimitWait) -> Option<Option<In>> {
-    match wait.timeout() {
+/// Waits for the next message, or at most `timeout` if set (`Some(None)` on timeout, `None` when
+/// the receiver closes). With `timeout == None`, blocks indefinitely with zero polling.
+pub fn recv_until(rx: &Receiver<In>, timeout: Option<std::time::Duration>) -> Option<Option<In>> {
+    match timeout {
         None => rx.recv().ok().map(Some),
         Some(t) => match rx.recv_timeout(t) {
             Ok(msg) => Some(Some(msg)),
@@ -714,6 +910,18 @@ pub fn recv_or_wake(rx: &Receiver<In>, wait: &LimitWait) -> Option<Option<In>> {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
         },
     }
+}
+
+/// [`recv`] for a bridge that may be waiting out a usage limit or an idle-sleep timer:
+/// `Some(None)` when either timer fires.
+pub fn recv_or_wake(rx: &Receiver<In>, wait: &LimitWait, idle: &IdleSleep, now: std::time::Instant) -> Option<Option<In>> {
+    let timeout = match (wait.timeout(), idle.remaining(now)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    recv_until(rx, timeout)
 }
 
 #[cfg(test)]
@@ -825,5 +1033,224 @@ mod account_tests {
         assert!(!signed_out("Claude AI usage limit reached|1730000000"));
         assert!(!signed_out("API Error: 500 Internal server error"));
         assert_eq!(usage_limit("Not logged in · Please run /login"), None);
+    }
+}
+
+#[cfg(test)]
+mod idle_sleep_tests {
+    use super::{DEFAULT_IDLE_SLEEP_SECS, IdleSleep, In, LimitWait, descendants_in, now_ms, parse_idle_sleep_secs, recv_or_wake, recv_until};
+    #[cfg(unix)]
+    use super::LineProcess;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    const SEC: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn env_value_sets_or_disables_the_timeout() {
+        let default = Some(Duration::from_secs(DEFAULT_IDLE_SLEEP_SECS));
+        assert_eq!(parse_idle_sleep_secs(None), default);
+        assert_eq!(parse_idle_sleep_secs(Some("")), default);
+        assert_eq!(parse_idle_sleep_secs(Some("soon")), default);
+        assert_eq!(parse_idle_sleep_secs(Some("-5")), default);
+        assert_eq!(parse_idle_sleep_secs(Some("0")), None, "0 turns idle sleep off");
+        assert_eq!(parse_idle_sleep_secs(Some(" 45 ")), Some(Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn arms_only_while_awake_and_eligible() {
+        let t0 = Instant::now();
+        let mut idle = IdleSleep::new(Some(10 * SEC));
+        idle.sync(true, false, t0);
+        assert_eq!(idle.remaining(t0), None, "busy: no timer");
+        idle.sync(false, true, t0);
+        assert_eq!(idle.remaining(t0), None, "asleep: no timer");
+        idle.sync(true, true, t0);
+        assert_eq!(idle.remaining(t0), Some(10 * SEC));
+        // Staying eligible keeps the original start instead of restarting the countdown.
+        idle.sync(true, true, t0 + 4 * SEC);
+        assert_eq!(idle.remaining(t0 + 4 * SEC), Some(6 * SEC));
+        // Becoming ineligible (a turn starts) clears it.
+        idle.sync(true, false, t0 + 5 * SEC);
+        assert_eq!(idle.remaining(t0 + 5 * SEC), None);
+        assert!(!idle.due(t0 + 100 * SEC));
+    }
+
+    #[test]
+    fn disabled_timer_never_arms_or_fires() {
+        let t0 = Instant::now();
+        let mut idle = IdleSleep::new(None);
+        idle.sync(true, true, t0);
+        idle.touch(t0);
+        assert_eq!(idle.remaining(t0), None);
+        assert!(!idle.due(t0 + 1_000_000 * SEC));
+    }
+
+    #[test]
+    fn activity_restarts_the_countdown_and_fires_after_the_timeout() {
+        let t0 = Instant::now();
+        let mut idle = IdleSleep::new(Some(10 * SEC));
+        // Touching an unarmed timer doesn't arm it.
+        idle.touch(t0);
+        assert_eq!(idle.remaining(t0), None);
+        idle.sync(true, true, t0);
+        assert!(!idle.due(t0 + 9 * SEC));
+        idle.touch(t0 + 9 * SEC);
+        assert!(!idle.due(t0 + 18 * SEC), "output/commands restart it");
+        assert!(idle.due(t0 + 19 * SEC));
+        assert_eq!(idle.remaining(t0 + 30 * SEC), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn sleeping_and_waking_clear_the_timer() {
+        let t0 = Instant::now();
+        let mut idle = IdleSleep::new(Some(SEC));
+        idle.sync(true, true, t0);
+        assert!(idle.due(t0 + SEC));
+        idle.on_sleep();
+        assert!(!idle.due(t0 + SEC));
+        idle.sync(true, true, t0 + 2 * SEC);
+        idle.on_wake();
+        assert_eq!(idle.remaining(t0 + 2 * SEC), None);
+        // Re-armed from the next idle moment, not from before the wake.
+        idle.sync(true, true, t0 + 3 * SEC);
+        assert!(!idle.due(t0 + 3 * SEC + SEC / 2));
+    }
+
+    #[test]
+    fn recv_until_times_out_delivers_and_ends() {
+        let (tx, rx) = channel();
+        assert!(matches!(recv_until(&rx, Some(Duration::from_millis(10))), Some(None)));
+        tx.send(In::Closed).unwrap();
+        assert!(matches!(recv_until(&rx, Some(SEC)), Some(Some(In::Closed))));
+        tx.send(In::Line("x".into())).unwrap();
+        assert!(matches!(recv_until(&rx, None), Some(Some(In::Line(l))) if l == "x"));
+        drop(tx);
+        assert!(recv_until(&rx, None).is_none());
+        assert!(recv_until(&rx, Some(SEC)).is_none());
+    }
+
+    #[test]
+    fn recv_or_wake_wakes_for_the_earlier_timer() {
+        let (_tx, rx) = channel::<In>();
+        let (events, _ev) = channel();
+        let now = Instant::now();
+        // An armed idle timer wakes the loop even without a usage-limit wait.
+        let mut idle = IdleSleep::new(Some(Duration::from_millis(30)));
+        idle.sync(true, true, now);
+        let start = Instant::now();
+        assert!(matches!(recv_or_wake(&rx, &LimitWait::default(), &idle, now), Some(None)));
+        assert!(start.elapsed() < 5 * SEC);
+        // A usage-limit wait that's further off doesn't delay the idle timer.
+        let mut wait = LimitWait::default();
+        wait.start(Some(now_ms() + 3_600_000), &events);
+        let start = Instant::now();
+        assert!(matches!(recv_or_wake(&rx, &wait, &idle, Instant::now()), Some(None)));
+        assert!(start.elapsed() < 5 * SEC);
+        // A sooner usage-limit reset wins over a long idle timer.
+        let mut long = IdleSleep::new(Some(3600 * SEC));
+        long.sync(true, true, Instant::now());
+        wait.until = Some(now_ms() + 20);
+        let start = Instant::now();
+        assert!(matches!(recv_or_wake(&rx, &wait, &long, Instant::now()), Some(None)));
+        assert!(start.elapsed() < 5 * SEC);
+    }
+
+    #[test]
+    fn recv_or_wake_blocks_without_timers() {
+        let (tx, rx) = channel();
+        let idle = IdleSleep::new(Some(SEC)); // never synced: unarmed
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = tx.send(In::Line("late".into()));
+        });
+        assert!(matches!(recv_or_wake(&rx, &LimitWait::default(), &idle, Instant::now()), Some(Some(In::Line(l))) if l == "late"));
+        assert!(recv_or_wake(&rx, &LimitWait::default(), &idle, Instant::now()).is_none(), "sender gone");
+    }
+
+    #[test]
+    fn descendants_walk_the_whole_tree_without_the_root_or_strangers() {
+        // 10 → 11 → 13, 10 → 12; 20 is unrelated; 1 → 10 is the root's own parent.
+        let table = [(1, 0), (10, 1), (11, 10), (12, 10), (13, 11), (20, 1), (21, 20)];
+        assert_eq!(descendants_in(10, &table), vec![11, 12, 13]);
+        assert_eq!(descendants_in(13, &table), Vec::<u32>::new());
+        // A pid-reuse cycle can't loop forever.
+        assert_eq!(descendants_in(5, &[(5, 6), (6, 5)]), vec![6]);
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks that the pid exists.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn gone_soon(pid: u32) -> bool {
+        let until = Instant::now() + 5 * SEC;
+        while Instant::now() < until {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A shell standing in for an agent CLI: it starts a long-lived helper (an MCP server that
+    /// ignores stdin EOF), reports its pid and exits once stdin closes.
+    #[cfg(unix)]
+    fn agent_with_helper() -> (LineProcess, u32, std::sync::mpsc::Receiver<In>) {
+        let (tx, rx) = channel();
+        let script = "sleep 300 </dev/null >/dev/null 2>&1 & echo $!; cat >/dev/null".to_string();
+        let proc = LineProcess::spawn("sh", &["-c".into(), script], &[], &std::env::temp_dir(), tx).unwrap();
+        let helper = match rx.recv_timeout(5 * SEC) {
+            Ok(In::Line(l)) => l.trim().parse().unwrap(),
+            _ => panic!("no helper pid"),
+        };
+        assert!(alive(helper));
+        (proc, helper, rx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_lets_the_cli_exit_and_kills_helpers_it_leaves_behind() {
+        let (mut proc, helper, rx) = agent_with_helper();
+        let root = proc.child.id();
+        let start = Instant::now();
+        proc.terminate();
+        assert!(start.elapsed() < Duration::from_millis(1500), "EOF was enough: no SIGTERM/SIGKILL wait");
+        assert!(proc.write(&serde_json::json!({})).is_err(), "stdin is closed");
+        assert!(gone_soon(helper), "orphaned helper killed");
+        assert!(!alive(root), "child reaped (no zombie)");
+        assert!(matches!(rx.recv_timeout(5 * SEC), Ok(In::Closed)));
+        // Idempotent, and Drop after terminate does nothing more.
+        proc.terminate();
+        proc.kill_tree();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_escalates_when_the_cli_ignores_eof_and_sigterm() {
+        let (tx, rx) = channel();
+        let script = "trap '' TERM; sleep 300 </dev/null >/dev/null 2>&1 & echo $!; while :; do sleep 1; done".to_string();
+        let mut proc = LineProcess::spawn("sh", &["-c".into(), script], &[], &std::env::temp_dir(), tx).unwrap();
+        let helper: u32 = match rx.recv_timeout(5 * SEC) {
+            Ok(In::Line(l)) => l.trim().parse().unwrap(),
+            _ => panic!("no helper pid"),
+        };
+        let root = proc.child.id();
+        proc.terminate();
+        assert!(!alive(root));
+        assert!(gone_soon(helper));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_running_process_kills_its_tree() {
+        let (proc, helper, _rx) = agent_with_helper();
+        let root = proc.child.id();
+        drop(proc);
+        assert!(!alive(root), "child killed and reaped");
+        assert!(gone_soon(helper));
     }
 }
