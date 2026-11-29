@@ -192,9 +192,9 @@ impl Root {
         if attempt == 0 {
             // Without a Fish Audio key the replies are only shown.
             cx.spawn(async move |this, cx| {
-                if !backend::background(crate::spoken::live_can_speak).await.unwrap_or(true) {
+                if !backend::background(crate::spoken::has_api_key).await.unwrap_or(true) {
                     let _ = this.update(cx, |this, cx| {
-                        this.toast_action("Live voice answers in text only: add a Fish Audio key (FISHAUDIO_API_KEY) to hear them in winfer's voice.", "Open settings", Command::Settings(Some("voice".into())), cx);
+                        this.toast_action("Live voice answers in text only: add a Fish Audio API key in Settings → Voice to hear them in winfer's voice.", "Open settings", Command::Settings(Some("voice".into())), cx);
                     });
                 }
             })

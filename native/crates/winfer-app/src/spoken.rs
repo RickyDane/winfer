@@ -21,9 +21,12 @@ use std::time::{Duration, Instant};
 pub const FISH_URL: &str = "https://api.fish.audio/v1/tts";
 pub const FISH_MODEL: &str = "s2.1-pro-free";
 pub const DEFAULT_VOICE: &str = "05b36da8574341d0803391491850db20";
-/// The winfer secret (Secrets plugin) holding the Fish Audio key; also read from the environment.
-pub const KEY_NAME: &str = "FISHAUDIO_API_KEY";
-const SECRETS_PLUGIN: &str = "secrets";
+/// Where the Fish Audio API key is kept: the keychain, next to live voice's OpenAI key
+/// (Settings → Voice → Spoken updates). Nowhere else: not winfer's secrets, not the environment.
+const KEY_SERVICE: &str = "dev.winfer.app.voice";
+const KEY_NAME: &str = "FISH_API_KEY";
+/// Spoken in Settings' Test.
+pub const TEST_SENTENCE: &str = "Winfer voice check. Ready when you are.";
 const ROLE: &str = include_str!("../assets/spoken-role.txt");
 /// The OpenAI model for the rewrite when only the voice assistant's API key is there.
 const API_MODEL: &str = "gpt-6-luna";
@@ -476,7 +479,7 @@ fn speak(batch: &[Event], config: &Config) {
     let Some(key) = api_key() else {
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
-            eprintln!("spoken updates: no {KEY_NAME} in winfer's secrets or the environment; staying quiet");
+            eprintln!("spoken updates: no Fish Audio API key saved (Settings → Voice → Spoken updates); staying quiet");
         }
         return;
     };
@@ -506,23 +509,73 @@ fn speak(batch: &[Event], config: &Config) {
     }
 }
 
-/// The Fish Audio key: winfer's secret store first, then the environment. Cached for a while (its
-/// absence for half a minute, so asking for every piece of a reply doesn't read the vault each time).
+/// The keychain, or in tests a map in memory (tests never touch the developer's keychain).
+mod key_store {
+    #[cfg(not(test))]
+    pub use winfer_backend::vault::values::{delete, get, set};
+
+    #[cfg(test)]
+    mod memory {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        static VALUES: Mutex<Option<HashMap<(String, String), String>>> = Mutex::new(None);
+        pub fn get(service: &str, key: &str) -> Result<String, String> {
+            VALUES.lock().unwrap().as_ref().and_then(|m| m.get(&(service.into(), key.into())).cloned()).ok_or_else(|| "not found".into())
+        }
+        pub fn set(service: &str, key: &str, value: &str) -> Result<(), String> {
+            VALUES.lock().unwrap().get_or_insert_with(HashMap::new).insert((service.into(), key.into()), value.into());
+            Ok(())
+        }
+        pub fn delete(service: &str, key: &str) -> Result<(), String> {
+            VALUES.lock().unwrap().get_or_insert_with(HashMap::new).remove(&(service.into(), key.into()));
+            Ok(())
+        }
+    }
+    #[cfg(test)]
+    pub use memory::{delete, get, set};
+}
+
+static KEY_CACHE: Mutex<Option<(Option<String>, Instant)>> = Mutex::new(None);
+
+/// The Fish Audio API key from the keychain (only there). Cached for a while (its absence for half
+/// a minute, so asking for every piece of a reply doesn't read the keychain each time); saving or
+/// removing it in Settings takes effect at once.
 pub fn api_key() -> Option<String> {
-    static CACHE: Mutex<Option<(Option<String>, Instant)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().ok()?;
+    let mut cache = KEY_CACHE.lock().ok()?;
     if let Some((key, at)) = cache.as_ref()
         && at.elapsed() < if key.is_some() { Duration::from_secs(600) } else { Duration::from_secs(30) }
     {
         return key.clone();
     }
-    let key = winfer_backend::vault::value(SECRETS_PLUGIN, KEY_NAME)
-        .ok()
-        .or_else(|| std::env::var(KEY_NAME).ok())
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty());
+    let key = key_store::get(KEY_SERVICE, KEY_NAME).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     *cache = Some((key.clone(), Instant::now()));
     key
+}
+
+/// Whether a Fish Audio API key is saved.
+pub fn has_api_key() -> bool {
+    api_key().is_some()
+}
+
+/// Saves the Fish Audio API key in the keychain (`None` or blank: removes it).
+pub fn set_api_key(key: Option<String>) -> Result<(), String> {
+    let result = match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        Some(k) => key_store::set(KEY_SERVICE, KEY_NAME, &k),
+        None => key_store::delete(KEY_SERVICE, KEY_NAME),
+    };
+    // Read afresh next time, whatever happened.
+    if let Ok(mut cache) = KEY_CACHE.lock() {
+        *cache = None;
+    }
+    result
+}
+
+/// Settings' Test: speaks [`TEST_SENTENCE`] in `voice` with `key` (else the saved one), through the
+/// same speaker as everything else. Blocks until it's heard; the error never contains the key.
+pub fn speak_test(key: Option<String>, voice: &str) -> Result<(), String> {
+    let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).or_else(api_key).ok_or("No Fish Audio API key: enter one first.")?;
+    let mp3 = fish_tts(&key, voice_or_default(voice), TEST_SENTENCE).map_err(|e| e.replace(&key, "…"))?;
+    play(&mp3, crate::playback::stops())
 }
 
 /// The batch as one to three spoken sentences, and who wrote them: the user's LLMs (fast models)
@@ -1523,11 +1576,44 @@ mod tests {
         assert_eq!(language(["Prüfe den Build"]), "de");
     }
 
-    /// The real Fish Audio call. Needs the key in the environment:
+    /// The ignored tests below call Fish Audio with a key from the environment (only here):
     /// `FISHAUDIO_API_KEY=… cargo test -p winfer-app fish_live -- --ignored --nocapture`
+    fn env_key() -> String {
+        let key = std::env::var("FISHAUDIO_API_KEY").expect("set FISHAUDIO_API_KEY");
+        set_api_key(Some(key.clone())).unwrap();
+        key
+    }
+
+    #[test]
+    fn the_key_lives_in_the_keychain_only_and_changes_at_once() {
+        let _one = KEY_LOCK.lock();
+        set_api_key(None).unwrap();
+        // The environment (and winfer's secrets) don't count.
+        unsafe { std::env::set_var("FISHAUDIO_API_KEY", "from-the-environment") };
+        assert_eq!(api_key(), None);
+        unsafe { std::env::remove_var("FISHAUDIO_API_KEY") };
+        // Cached as missing, yet a save is seen at once (not after the 30 s), and so is a removal.
+        set_api_key(Some("  fish-key  ".into())).unwrap();
+        assert_eq!(api_key().as_deref(), Some("fish-key"));
+        assert!(has_api_key());
+        set_api_key(Some(" ".into())).unwrap();
+        assert!(!has_api_key());
+        assert_eq!(key_store::get(KEY_SERVICE, KEY_NAME), Err("not found".into()));
+    }
+
+    #[test]
+    fn the_test_needs_a_key_and_says_so() {
+        let _one = KEY_LOCK.lock();
+        set_api_key(None).unwrap();
+        assert_eq!(speak_test(Some("   ".into()), ""), Err("No Fish Audio API key: enter one first.".into()));
+    }
+
+    static KEY_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     #[ignore = "calls Fish Audio and plays on the speakers"]
     fn live_reply_out_loud() {
+        env_key();
         // A reply streaming in: when it begins to be heard, and that the pieces play in order.
         let started = Instant::now();
         let mark = crate::playback::stops();
@@ -1557,7 +1643,7 @@ mod tests {
     #[test]
     #[ignore]
     fn fish_live() {
-        let key = std::env::var(KEY_NAME).expect("set FISHAUDIO_API_KEY");
+        let key = env_key();
         let mp3 = fish_tts(&key, DEFAULT_VOICE, "Task 4 is merged and pushed. I'm keeping an eye on the build.").expect("Fish Audio call");
         assert!(mp3.len() > 1000, "only {} bytes", mp3.len());
         let path = std::env::temp_dir().join("winfer-fish-test.mp3");

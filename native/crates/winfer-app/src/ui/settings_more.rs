@@ -41,7 +41,7 @@ pub fn live_connection(auth: &str, has_key: bool, codex_ready: bool) -> Option<&
 pub(super) fn voice_tab_for(label: &str) -> &'static str {
     match label {
         "Voice" | "System prompt" => "voice",
-        "Input" | "Microphone" | "Read aloud" | "Spoken updates" | "Spoken updates voice" | "Wake phrase" | "Listen for the wake phrase" => "mic",
+        "Input" | "Microphone" | "Read aloud" | "Spoken updates" | "Spoken updates voice" | "Fish Audio API key" | "Wake phrase" | "Listen for the wake phrase" => "mic",
         _ => "live",
     }
 }
@@ -109,8 +109,9 @@ struct Inputs {
     live_model: Entity<InputState>,
     live_prompt: Entity<TextareaState>,
     writer_model: Entity<InputState>,
-    /// Spoken updates' Fish Audio voice (reference_id).
+    /// Spoken updates' (and live voice's) Fish Audio voice (reference_id), and API key.
     fish_voice: Entity<InputState>,
+    fish_key: Entity<InputState>,
     /// Settings → Home: the conductor's and the task orchestrators' winfer code models.
     conductor_model: Entity<InputState>,
     task_model: Entity<InputState>,
@@ -124,6 +125,10 @@ pub(super) struct MoreSettings {
     has_key: Option<bool>,
     codex_ready: Option<bool>,
     voice_result: Option<Result<String, String>>,
+    /// A Fish Audio API key is saved; what saving it or the Test did; the Test is running.
+    has_fish_key: Option<bool>,
+    fish_result: Option<Result<String, String>>,
+    fish_testing: bool,
     devices: Vec<String>,
     level: Arc<AtomicU32>,
     /// The input levels of the running (or last) microphone test, oldest first.
@@ -158,6 +163,8 @@ impl Root {
         let writer_model = cx.new(|cx| InputState::new(window, cx).placeholder("CLI default").default_value(writer_value));
         let fish_voice_value = self.voice_str("fishVoice", cx).unwrap_or_default();
         let fish_voice = cx.new(|cx| InputState::new(window, cx).placeholder(crate::spoken::DEFAULT_VOICE).default_value(fish_voice_value));
+        let fish_key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Fish Audio API key"));
+        cx.subscribe(&fish_key, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         cx.subscribe(&fish_voice, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                 let id = input.read(cx).value().trim().to_string();
@@ -205,22 +212,23 @@ impl Root {
             }
         })
         .detach();
-        self.more.inputs = Some(Inputs { api_key, live_model, live_prompt, writer_model, fish_voice, conductor_model, task_model, wake_phrase });
+        self.more.inputs = Some(Inputs { api_key, live_model, live_prompt, writer_model, fish_voice, fish_key, conductor_model, task_model, wake_phrase });
         self.refresh_more(cx);
     }
 
     fn refresh_more(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let (key, ready, status, devices) = backend::background(|| {
+            let (key, ready, status, devices, fish) = backend::background(|| {
                 let status = serde_json::to_value(chatgpt::chatgpt_status()).unwrap_or_default();
-                (realtime::realtime_has_api_key(), chatgpt_voice::chatgpt_voice_ready(), status, audio::input_devices())
+                (realtime::realtime_has_api_key(), chatgpt_voice::chatgpt_voice_ready(), status, audio::input_devices(), crate::spoken::has_api_key())
             })
             .await
-            .unwrap_or((false, false, Value::Null, Vec::new()));
+            .unwrap_or((false, false, Value::Null, Vec::new(), false));
             let signed = status["signedIn"] == true;
             let models = if signed { tauri::async_runtime::spawn(chatgpt::chatgpt_models()).await.ok().and_then(Result::ok).unwrap_or_default() } else { Vec::new() };
             let _ = this.update(cx, |this, cx| {
                 this.more.has_key = Some(key);
+                this.more.has_fish_key = Some(fish);
                 this.more.codex_ready = Some(ready);
                 this.more.signed_in = Some((signed, status["email"].as_str().map(str::to_string)));
                 this.more.models = models;
@@ -245,6 +253,40 @@ impl Root {
             Err(e) => Err(e),
         });
         cx.notify();
+    }
+
+    fn save_fish_key(&mut self, key: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = key.is_some();
+        self.more.fish_result = Some(match crate::spoken::set_api_key(key) {
+            Ok(()) => {
+                self.more.has_fish_key = Some(saved);
+                if let Some(i) = &self.more.inputs {
+                    i.fish_key.update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                Ok(if saved { "Saved".into() } else { "Removed".into() })
+            }
+            Err(e) => Err(e),
+        });
+        cx.notify();
+    }
+
+    /// Speaks a sample in the chosen voice, with the key typed in (else the saved one).
+    fn test_fish(&mut self, cx: &mut Context<Self>) {
+        let Some(inputs) = &self.more.inputs else { return };
+        let typed = Some(inputs.fish_key.read(cx).value().trim().to_string()).filter(|k| !k.is_empty());
+        let voice = inputs.fish_voice.read(cx).value().trim().to_string();
+        self.more.fish_testing = true;
+        self.more.fish_result = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = backend::background(move || crate::spoken::speak_test(typed, &voice)).await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.more.fish_testing = false;
+                this.more.fish_result = Some(result.map(|()| "Played".to_string()).map_err(|e| e.lines().next().unwrap_or_default().chars().take(120).collect()));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn test_mic(&mut self, cx: &mut Context<Self>) {
@@ -559,16 +601,45 @@ impl Root {
         let readback = self.rest_bool("voice", "spokenUpdates", false, cx);
         let read_toggle = self.toggle("spoken-updates", readback, c, cx, move |this, cx| this.set_rest("voice", "spokenUpdates", json!(!readback), cx));
         let fish_voice = self.more.inputs.as_ref().map(|i| i.fish_voice.clone());
+        let fish_key = self.more.inputs.as_ref().map(|i| i.fish_key.clone());
+        let has_fish = self.more.has_fish_key.unwrap_or(false);
+        let typed_fish = fish_key.as_ref().is_some_and(|k| !k.read(cx).value().trim().is_empty());
+        let fish_testing = self.more.fish_testing;
+        let key_row = fish_key.map(|input| {
+            let save_input = input.clone();
+            div().flex().items_center().gap_2().pl(px(25.0))
+                .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(c.muted).child("Fish Audio API key"))
+                .when_some(self.more.fish_result.as_ref(), |d, r| d.child(result_badge(c, r)))
+                .when(has_fish && self.more.fish_result.is_none(), |d| d.child(badge(c.success, "Saved in the keychain")))
+                .child(div().w(px(170.0)).child(Input::new(&input)))
+                .child(btn(c, "fish-key-save", None, if has_fish { "Replace" } else { "Save" }, Btn::Plain, typed_fish).on_click(cx.listener(move |this, _, window, cx| {
+                    let value = save_input.read(cx).value().trim().to_string();
+                    if !value.is_empty() {
+                        this.save_fish_key(Some(value), window, cx);
+                    }
+                })))
+                .when(has_fish, |d| d.child(btn(c, "fish-key-remove", None, "Remove", Btn::Ghost, true).on_click(cx.listener(|this, _, window, cx| this.save_fish_key(None, window, cx)))))
+                .child(btn(c, "fish-test", Some(IconName::Volume2), if fish_testing { "Speaking…" } else { "Test" }, Btn::Plain, !fish_testing && (typed_fish || has_fish)).on_click(cx.listener(move |this, _, _, cx| {
+                    if !fish_testing {
+                        this.test_fish(cx);
+                    }
+                })))
+        });
         let read_row = panel(c).gap_2p5().px_3p5().py_2p5()
             .child(div().flex().items_center().gap_2p5()
                 .child(Icon::new(IconName::Volume2).size(px(15.0)).text_color(c.subtle))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                     .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Spoken updates").children(self.reset_mark("voice.spokenUpdates", c, cx)))
-                    .child(div().text_size(px(11.5)).text_color(c.subtle).child("A short spoken sentence, in a Fish Audio voice, when an agent or task finishes, needs you or fails. Needs the FISHAUDIO_API_KEY secret.")))
+                    .child(div().text_size(px(11.5)).text_color(c.subtle).child("A short spoken sentence, in a Fish Audio voice, when an agent or task finishes, needs you or fails. Needs a Fish Audio API key.")))
                 .child(read_toggle))
-            .when_some(fish_voice, |d, input| d.child(div().flex().items_center().gap_2p5().pl(px(25.0)).when(!readback, |d| d.opacity(0.55))
+            .when(readback && self.more.has_fish_key == Some(false), |d| d.child(div().flex().items_center().gap_2().pl(px(25.0))
+                .child(badge(c.warning, "No key"))
+                .child(div().text_size(px(11.5)).text_color(c.subtle).child("Save a Fish Audio API key to hear updates."))))
+            // The voice and the key are live voice's too: usable with updates off.
+            .when_some(fish_voice, |d, input| d.child(div().flex().items_center().gap_2p5().pl(px(25.0))
                 .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(c.muted).child("Voice (Fish Audio reference id)"))
-                .child(div().w(px(280.0)).child(Input::new(&input)))));
+                .child(div().w(px(280.0)).child(Input::new(&input)))))
+            .children(key_row);
         let bubble = |provider: &str, text: &str| {
             div().flex().items_center().gap_2().pl_1().pr_3().py_1().rounded_full().bg(c.hover).text_size(px(12.0)).text_color(c.muted)
                 .child(agent_mark(c, provider, 22.0))
