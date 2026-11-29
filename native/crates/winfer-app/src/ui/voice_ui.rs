@@ -85,6 +85,8 @@ impl Root {
             providers: s.providers.iter().filter(|p| p.installed).map(|p| (p.id.clone(), p.name.clone())).collect(),
             panes: s.active().and_then(|w| w.layout.as_ref()).map(leaves).unwrap_or_default(),
             workspaces: s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect(),
+            remote_workspaces: s.workspaces.iter().filter(|w| w.remote.is_some()).map(|w| w.id.clone()).collect(),
+            archived: s.active().map(|w| w.panes.iter().filter(|p| p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default(),
             themes: theme::THEMES.iter().map(|t| t.id.clone()).collect(),
             recipes: self.recipe_names(cx),
         }
@@ -118,19 +120,10 @@ impl Root {
         if attempt > 0 {
             return Vec::new();
         }
-        let ctx = self.voice_context(cx);
-        let mut tools = voice_tools::agent_tools();
-        tools.extend(voice_tools::registry_tools(&ctx.providers));
+        let providers = self.voice_context(cx).providers;
         let active = self.state.read(cx).active_workspace_id.clone();
-        match &self.voice.web {
-            Some((ws, list)) if *ws == active => tools.extend(list.iter().cloned()),
-            _ => tools.push(json!({ "type": "function", "name": USE_BROWSER, "description": "Load the tools to see and control web pages in winfer's browser (snapshot, click, type, fill forms, console). Call before acting on a page.", "parameters": { "type": "object", "properties": {} } })),
-        }
-        tools.push(json!({ "type": "function", "name": BG, "description": "Run a long-running command (dev server, watcher, build) in the workspace folder in the background.", "parameters": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] } }));
-        tools.push(json!({ "type": "function", "name": "remind", "description": super::schedule::REMIND_DESCRIPTION, "parameters": super::schedule::remind_schema() }));
-        tools.push(voice_tools::orchestrate_tool());
-        tools.push(voice_tools::end_tool());
-        tools.iter().map(voice_tools::clean).collect()
+        let web = self.voice.web.as_ref().filter(|(ws, _)| *ws == active).map(|(_, list)| list.as_slice());
+        voice_tools::voice_tool_list(&providers, web)
     }
 
     fn voice_session(&self, attempt: u8, cx: &App) -> serde_json::Value {
@@ -314,7 +307,8 @@ impl Root {
         let (id, name, args) = (call.id, call.name, call.args);
         self.voice.tool = Some(name.clone());
         if name == END_CONVERSATION {
-            // Let a goodbye finish playing first.
+            // Answered, so other calls of the same turn get theirs; then a goodbye finishes playing.
+            self.voice_result(&id, &name, voice_tools::ENDING.to_string(), cx);
             let epoch = self.voice.epoch;
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(1500)).await;
@@ -332,12 +326,26 @@ impl Root {
             self.voice_async_call(id, name, args, workspace, cx);
             return;
         }
-        let result = self.voice_sync_call(&name, &args, window, cx);
-        self.voice_result(&id, &name, result.unwrap_or_else(|e| format!("Error: {e}")), cx);
+        match self.voice_sync_call(&name, &args, window, cx) {
+            commands::Checked::Done(result) => self.voice_result(&id, &name, result.unwrap_or_else(|e| format!("Error: {e}")), cx),
+            commands::Checked::Later(task) => {
+                let epoch = self.voice.epoch;
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.voice.epoch == epoch {
+                            this.voice_result(&id, &name, result.unwrap_or_else(|e| format!("Error: {e}")), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
-    fn voice_sync_call(&mut self, name: &str, args: &serde_json::Value, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
-        match name {
+    /// A tool call answered here: what it did, now or once its work in flight ends.
+    pub(super) fn voice_sync_call(&mut self, name: &str, args: &serde_json::Value, window: &mut Window, cx: &mut Context<Self>) -> commands::Checked {
+        commands::Checked::Done(match name {
             "list_panes" | "read_pane" | "send_to_pane" | "spawn_agent" | "usage_status" => {
                 let mut args = args.clone();
                 if name == "read_pane" && args["lines"].is_null() {
@@ -347,41 +355,19 @@ impl Root {
             }
             "remind" => self.tool_remind(winfer_backend::realtime::VOICE_OWNER, args, cx),
             ORCHESTRATE => self.orchestrate(args["request"].as_str().unwrap_or_default(), args["fresh"] == true, cx),
-            "open_url" => {
-                let url = args["url"].as_str().unwrap_or_default().trim().to_string();
-                if url.is_empty() {
-                    return Err("url is empty".into());
-                }
-                self.execute(Command::BrowserOpen { url: url.clone(), new_tab: args["new_tab"] == true }, window, cx);
-                Ok(format!("Opening {url}."))
-            }
-            "open_file" => {
-                let path = args["path"].as_str().unwrap_or_default().trim().to_string();
-                if path.is_empty() {
-                    return Err("path is empty".into());
-                }
-                let root = self.state.read(cx).active().map(|w| w.root_dir.clone()).unwrap_or_default();
-                let full = if std::path::Path::new(&path).is_absolute() { path.clone() } else { std::path::Path::new(&root).join(&path).to_string_lossy().into_owned() };
-                let line = args["line"].as_u64().map(|l| l as usize);
-                self.viewer.update(cx, |v, cx| v.open(full, line, false, cx));
-                Ok(format!("Opened {path}."))
-            }
+            "open_url" => return self.execute_checked(Command::BrowserOpen { url: args["url"].as_str().unwrap_or_default().to_string(), new_tab: args["new_tab"] == true }, window, cx),
+            "open_file" => return self.open_file_checked(args["path"].as_str().unwrap_or_default(), args["line"].as_u64().map(|l| l as usize), cx),
             registry if voice_tools::is_registry_tool(registry) => {
                 if voice_tools::needs_confirmation(registry, args) {
-                    return Ok("Not done: ask the user to confirm this first, then call again with confirmed: true.".into());
+                    return commands::Checked::Done(Ok("Not done: ask the user to confirm this first, then call again with confirmed: true.".into()));
                 }
-                let commands = voice_tools::registry_commands(registry, args, &self.voice_context(cx))?;
-                if commands.is_empty() {
-                    return Ok("Nothing to do with those arguments.".into());
+                match voice_tools::registry_commands(registry, args, &self.voice_context(cx)) {
+                    Ok(commands) => return self.run_all(commands, window, cx),
+                    Err(e) => Err(e),
                 }
-                let asks = matches!(commands.first(), Some(Command::MergeWorktree(_) | Command::DiscardWorktree(_)));
-                for c in commands {
-                    self.execute(c, window, cx);
-                }
-                Ok(if asks { "Not done yet: winfer is asking the user to confirm in a dialog (only if the pane has a worktree). Don't say it happened.".into() } else { "Done.".into() })
             }
             other => Err(format!("Unknown tool {other}")),
-        }
+        })
     }
 
     /// The agent browser's tools and background commands, which take a moment.
@@ -398,9 +384,12 @@ impl Root {
                         .map(|t| json!({ "type": "function", "name": format!("{WEB}{}", t["name"].as_str().unwrap_or_default().trim_start_matches("browser_")), "description": t["description"].as_str().unwrap_or_default().lines().next().unwrap_or_default().chars().take(300).collect::<String>(), "parameters": t.get("inputSchema").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })) }))
                         .collect();
                     let names: Vec<String> = tools.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+                    if names.is_empty() {
+                        return Err("The browser didn't offer any tools; it may not be running.".to_string());
+                    }
                     Ok((format!("Browser tools ready: {}. Take a web_snapshot to see the page and get element refs.", names.join(", ")), Some(tools)))
                 } else if call_name == BG {
-                    let reply = realtime::realtime_bg(call_args, cwd).await?;
+                    let reply = realtime::realtime_bg(voice_tools::bg_args(&call_args)?, cwd).await?;
                     let v = serde_json::to_value(reply).unwrap_or_default();
                     let text = v["text"].as_str().unwrap_or_default().to_string();
                     Ok((if v["ok"] == true { text } else { format!("Error: {text}") }, None))
@@ -409,7 +398,7 @@ impl Root {
                     let reply = realtime::realtime_browser_call(app, ws, tool, call_args).await?;
                     let v = serde_json::to_value(reply).unwrap_or_default();
                     let text = v["text"].as_str().unwrap_or_default().to_string();
-                    Ok((if v["ok"] == true { if text.is_empty() { "Done.".to_string() } else { text } } else { format!("Error: {text}") }, None))
+                    Ok((if v["ok"] == true { if text.is_empty() { "The browser did it and returned nothing to show.".to_string() } else { text } } else { format!("Error: {}", if text.is_empty() { "the browser tool failed without saying why" } else { &text }) }, None))
                 }
             })
             .await

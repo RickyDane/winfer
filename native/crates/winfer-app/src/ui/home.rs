@@ -11,6 +11,7 @@
 //! - remote: a task orchestrator on the paired machine the workspace is on.
 
 use super::connect_ui::{Mirror, RemotePane};
+use super::commands::Checked;
 use super::voice_tools;
 use super::*;
 use crate::code::protocol::{Cmd, Decision};
@@ -1030,6 +1031,8 @@ impl Root {
     /// Every second: tells orchestrators what their agents did, follows remote tasks, keeps the
     /// cards' stages current, and hands over what waited for the orchestrators to be free.
     pub(super) fn tick_home(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        self.voice_tools_check(cx);
         self.load_home(cx);
         self.sync_home_mentions(cx);
         self.tick_models(cx);
@@ -1563,19 +1566,20 @@ impl Root {
 
     // ---- UI actions ----
 
-    /// One of winfer's UI actions an orchestrator called; `None` when `tool` isn't one.
-    pub(super) fn orchestrator_action(&mut self, orch_pane: &str, ws_id: &str, tool: &str, args: &Value, window: &mut Window, cx: &mut Context<Self>) -> Option<Result<String, String>> {
+    /// One of winfer's UI actions an orchestrator called; `None` when `tool` isn't one. Says what
+    /// really happened (or why nothing did), now or once its work in flight ends.
+    pub(super) fn orchestrator_action(&mut self, orch_pane: &str, ws_id: &str, tool: &str, args: &Value, window: &mut Window, cx: &mut Context<Self>) -> Option<Checked> {
         if !voice_tools::is_registry_tool(tool) {
             return None;
         }
         if voice_tools::needs_confirmation(tool, args) {
-            return Some(Ok("Not done: ask the user in your reply, and call again with confirmed: true once they said yes.".into()));
+            return Some(Checked::Done(Ok("Not done: ask the user in your reply, and call again with confirmed: true once they said yes.".into())));
         }
         // Orchestrators act in the background: the user's view, workspace and focus stay put.
         // Only the conductor may navigate, and only through the explicit navigation tools.
         let conductor = orch_pane == CONDUCTOR;
         if NAVIGATION_TOOLS.contains(&tool) && !conductor {
-            return Some(Ok("Not done: task orchestrators don't change the user's view. Tell the user in your reply instead.".into()));
+            return Some(Checked::Done(Ok("Not done: task orchestrators don't change the user's view. Tell the user in your reply instead.".into())));
         }
         let mut note = String::new();
         // The conductor shows a pane because the user asked: go to its workspace like before.
@@ -1602,39 +1606,19 @@ impl Root {
         let panes = |s: &AppState| -> HashSet<String> { s.workspaces.iter().find(|w| w.id == ws_id).map(|w| w.panes.iter().map(|p| p.id.clone()).collect()).unwrap_or_default() };
         let before = panes(self.state.read(cx));
         let commands = voice_tools::registry_commands(tool, args, &self.voice_context(cx));
-        // Merging and discarding only start here (winfer asks in a dialog): find the pane now,
-        // so a bad target fails instead of reading as done.
-        let asks = commands.as_ref().ok().and_then(|c| match c.first() {
-            Some(Command::MergeWorktree(t)) => Some((true, t.clone())),
-            Some(Command::DiscardWorktree(t)) => Some((false, t.clone())),
-            _ => None,
-        });
-        let asked = asks.map(|(merge, t)| {
-            let pane = self.resolve_pane(&t, cx).filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.worktree.is_some()));
-            (merge, pane)
-        });
-        if let Some((true, Some(pane))) = &asked {
-            self.worktrees.cleanup.merge_waiters.insert(pane.clone(), orch_pane.to_string());
+        // A merge's outcome comes later, as a [winfer] message to whoever asked for it.
+        if let Ok([Command::MergeWorktree(t)]) = commands.as_deref()
+            && let Some(pane) = self.resolve_pane(t, cx).filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.worktree.is_some()))
+        {
+            self.worktrees.cleanup.merge_waiters.insert(pane, orch_pane.to_string());
         }
-        if let Ok(commands) = &commands {
-            for c in commands.iter().cloned() {
-                self.execute(c, window, cx);
-            }
-        }
+        let outcome = match commands {
+            Ok(commands) => self.run_all(commands, window, cx),
+            Err(e) => Checked::Done(Err(e)),
+        };
         if let Some((saved, focused_view)) = saved {
             self.update_state(cx, |s| saved.restore(s));
             self.focused_view = focused_view;
-        }
-        match commands {
-            Err(e) => return Some(Err(e)),
-            Ok(c) if c.is_empty() => return Some(Ok("Nothing to do with those arguments.".into())),
-            Ok(_) => {}
-        }
-        match asked {
-            Some((_, None)) => return Some(Err("Not done: that pane doesn't exist or has no worktree of its own.".into())),
-            Some((true, _)) => return Some(Ok(format!("Not merged yet{note}: winfer is asking the user to confirm in a dialog. A [winfer] message tells you the outcome; don't report it as merged before that."))),
-            Some((false, _)) => return Some(Ok(format!("Not discarded yet{note}: winfer is asking the user to confirm in a dialog."))),
-            None => {}
         }
         let started: Vec<String> = panes(self.state.read(cx)).difference(&before).cloned().collect();
         for id in &started {
@@ -1643,7 +1627,11 @@ impl Root {
                 self.task_gets_pane(t, id, cx);
             }
         }
-        Some(Ok(if started.is_empty() { format!("Done{note}.") } else { format!("Done{note}: started {} pane(s); list_panes shows them.", started.len()) }))
+        let with_note = move |r: Result<String, String>| r.map(|text| if note.is_empty() { text } else { format!("{}{note}.", text.trim_end_matches('.')) });
+        Some(match outcome {
+            Checked::Done(r) => Checked::Done(with_note(r)),
+            Checked::Later(task) => Checked::Later(cx.spawn(async move |_, _| with_note(task.await))),
+        })
     }
 
     /// The MCP tools a Home orchestrator gets on top of the agent tools.

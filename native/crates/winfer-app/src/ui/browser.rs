@@ -1174,6 +1174,16 @@ impl BrowserPanel {
         self.favicons.entry(key).or_insert_with(|| favicon_image(&tab.favicon, dark)).clone()
     }
 
+    /// The tab the panel shows, if one is open (what closing or picking acts on).
+    pub fn current_tab_label(&self) -> Option<String> {
+        self.active().map(|(_, t)| tab_label(t))
+    }
+
+    /// Waiting for the user to pick an element on the page.
+    pub fn is_picking(&self) -> bool {
+        self.picking
+    }
+
     /// Titles of a workspace's tabs, for voice.
     pub fn tab_labels(&self, workspace: &str) -> Vec<String> {
         self.tabs.get(workspace).map(|t| t.iter().map(tab_label).collect()).unwrap_or_default()

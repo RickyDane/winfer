@@ -350,14 +350,25 @@ impl Root {
         self.recipes(cx).into_iter().map(|r| (r.id, r.name)).collect()
     }
 
-    pub(super) fn load_recipe(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(recipe) = self.recipes(cx).into_iter().find(|r| r.id == id) else { return };
+    /// Starts a recipe's agents in the active workspace and arranges them; what it started.
+    pub(super) fn load_recipe(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
+        let recipe = self.recipes(cx).into_iter().find(|r| r.id == id).ok_or_else(|| format!("No recipe “{id}”."))?;
+        if self.state.read(cx).active().is_none() {
+            return Err("There's no workspace open to load the recipe into.".into());
+        }
+        let (mut started, mut skipped) = (Vec::new(), Vec::new());
         self.update_state(cx, |s| {
             let installed: Vec<String> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.clone()).collect();
             for pane in &recipe.panes {
                 if installed.contains(&pane.provider) {
                     s.add_pane(&pane.provider, AddPane { prompt: pane.prompt.clone(), ..Default::default() });
+                    started.push(s.provider_name(&pane.provider));
+                } else {
+                    skipped.push(pane.provider.clone());
                 }
+            }
+            if started.is_empty() {
+                return;
             }
             let preset = preset_from(&recipe.preset);
             if let Some(w) = s.active_mut() {
@@ -368,9 +379,23 @@ impl Root {
             let ws = s.active_workspace_id.clone();
             s.log_activity(&ws, format!("Loaded recipe “{}”", recipe.name), None);
         });
+        if started.is_empty() {
+            return Err(if recipe.panes.is_empty() {
+                format!("Recipe “{}” has no agents to start.", recipe.name)
+            } else {
+                format!("None of recipe “{}”'s agents are installed ({}); nothing was started.", recipe.name, skipped.join(", "))
+            });
+        }
+        let mut out = format!("Loaded recipe “{}”: started {} ({}) arranged as {}", recipe.name, started.len(), started.join(", "), recipe.preset);
+        if !skipped.is_empty() {
+            out.push_str(&format!("; skipped {} (not installed)", skipped.join(", ")));
+        }
         if let Some(url) = recipe.url {
+            out.push_str(&format!("; opening {url} in the browser"));
             self.execute(Command::BrowserOpen { url, new_tab: false }, window, cx);
         }
+        out.push('.');
+        Ok(out)
     }
 
     fn save_recipe(&mut self, name: String, cx: &mut Context<Self>) {
@@ -813,7 +838,9 @@ impl Root {
                     .child(div().min_w_0().flex_1().child(div().text_size(px(13.0)).text_color(c.fg).child(r.name.clone())).child(div().truncate().text_color(c.subtle).child(description)))
                     .child(accent_button(c, SharedString::from(format!("recipe-load-{i}")), "Load", true).on_click(cx.listener(move |this, _, window, cx| {
                         this.dismiss_overlay(cx);
-                        this.load_recipe(&load, window, cx);
+                        if let Err(e) = this.load_recipe(&load, window, cx) {
+                            this.toast(e, cx);
+                        }
                     })))
                     .when(saved.iter().any(|own| own.id == r.id), |d| {
                         d.child(small_button(c, SharedString::from(format!("recipe-del-{i}")), "Delete").on_click(cx.listener(move |this, _, _, cx| {

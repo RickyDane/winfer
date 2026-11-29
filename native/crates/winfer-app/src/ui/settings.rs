@@ -41,6 +41,11 @@ const GROUPS: [(&str, &[Page]); 5] = [
     ]),
 ];
 
+/// Every settings page: (id, label).
+pub(super) fn settings_pages() -> Vec<(&'static str, &'static str)> {
+    GROUPS.iter().flat_map(|(_, pages)| pages.iter().map(|p| (p.0, p.1))).collect()
+}
+
 fn page_info(id: &str) -> (&'static str, Page) {
     GROUPS.iter().find_map(|(g, pages)| pages.iter().find(|p| p.0 == id).map(|p| (*g, *p))).unwrap_or((GROUPS[0].0, GROUPS[0].1[0]))
 }

@@ -219,6 +219,137 @@ pub fn match_model<'a>(models: &'a [crate::code::protocol::ModelInfo], spec: &st
     })
 }
 
+/// What a model name someone said ("haiku", "claude haiku", "gemini neon") points at among
+/// `(spec or id, label)` options; indexes into them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelPick {
+    Found(usize),
+    Ambiguous(Vec<usize>),
+    Unknown,
+}
+
+/// Lowercase alphanumeric words ("gpt-6.1-sol" → gpt 6 1 sol).
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
+/// Words people add around a model's name.
+const FILLER: [&str; 6] = ["model", "the", "a", "to", "use", "on"];
+
+/// The backend that makes a model family: Claude's models on claude, GPT on codex, Gemini on agy.
+fn native_backend(tail: &[String]) -> Option<&'static str> {
+    let has = |list: &[&str]| tail.iter().any(|w| list.contains(&w.as_str()));
+    if has(&["claude", "opus", "sonnet", "haiku", "fable"]) {
+        Some("claude")
+    } else if has(&["gpt", "o3", "o4", "codex"]) || tail.first().is_some_and(|w| w.starts_with("gpt")) {
+        Some("codex")
+    } else if has(&["gemini"]) {
+        Some("agy")
+    } else {
+        None
+    }
+}
+
+fn numbers(ws: &[String]) -> Vec<u64> {
+    ws.iter().filter_map(|w| w.parse().ok()).collect()
+}
+
+/// Finds the model meant by `query`: an exact spec, else an exact label or shown name, else an
+/// exact model part of the spec ("haiku" → claude/haiku), else the options having every word said.
+/// Among several: a fast twin gives way to its base, a backend's own model to another backend's
+/// copy (claude/haiku over agy/claude-haiku-…), the closest name to longer ones, and versions of
+/// one model to the newest.
+pub fn find_model(options: &[(&str, &str)], query: &str) -> ModelPick {
+    let q = query.trim();
+    let qw: Vec<String> = words(q).into_iter().filter(|w| !FILLER.contains(&w.as_str())).collect();
+    if q.is_empty() || qw.is_empty() {
+        return ModelPick::Unknown;
+    }
+    let shown = |spec: &str| if is_spec(spec) { model_name(spec, None) } else { display_model_name(spec) };
+    let pick = |hits: Vec<usize>| if hits.is_empty() { None } else { Some(hits) };
+    // 1. The spec itself (or with a legacy effort suffix).
+    if let Some(i) = options.iter().position(|(s, _)| s.eq_ignore_ascii_case(q)) {
+        return ModelPick::Found(i);
+    }
+    let infos: Vec<super::protocol::ModelInfo> = options.iter().map(|(s, _)| super::protocol::ModelInfo { spec: s.to_lowercase(), label: String::new(), detail: String::new(), efforts: None }).collect();
+    if let Some(m) = match_model(&infos, &q.to_lowercase()) {
+        return infos.iter().position(|i| i.spec == m.spec).map_or(ModelPick::Unknown, ModelPick::Found);
+    }
+    // 2. Its label or the name winfer shows for it.
+    let hits = pick((0..options.len()).filter(|&i| words(options[i].1) == qw || words(&shown(options[i].0)) == qw).collect())
+        // 3. The model part of the spec.
+        .or_else(|| pick((0..options.len()).filter(|&i| words(tail(options[i].0)) == qw).collect()))
+        // 4. Every word said is in its spec, label, shown name or backend.
+        .or_else(|| {
+            pick((0..options.len())
+                .filter(|&i| {
+                    let (spec, label) = options[i];
+                    let mut all = words(spec);
+                    all.extend(words(label));
+                    all.extend(words(&shown(spec)));
+                    if let Some((id, name)) = backend_of(spec) {
+                        all.extend(words(id));
+                        all.extend(words(name));
+                    }
+                    qw.iter().all(|w| all.contains(w))
+                })
+                .collect())
+        });
+    let Some(mut hits) = hits else { return ModelPick::Unknown };
+    if hits.len() > 1 && !qw.iter().any(|w| w == "fast") {
+        let bases: Vec<String> = hits.iter().filter(|&&i| !is_fast(options[i].0)).map(|&i| options[i].0.to_string()).collect();
+        hits.retain(|&i| !is_fast(options[i].0) || !bases.contains(&base_spec(options[i].0)));
+    }
+    if hits.len() > 1 {
+        let native: Vec<usize> = hits.iter().copied().filter(|&i| native_backend(&words(tail(options[i].0))).is_some_and(|b| backend_of(options[i].0).is_some_and(|(id, _)| id == b))).collect();
+        if !native.is_empty() {
+            hits = native;
+        }
+    }
+    if hits.len() > 1 {
+        // What the model part has beyond the words said: none, then fewest non-numeric ones.
+        let extra = |i: usize| -> (usize, usize) {
+            let t = words(tail(options[i].0));
+            let rest: Vec<&String> = t.iter().filter(|w| !qw.contains(w)).collect();
+            (rest.iter().filter(|w| w.parse::<u64>().is_err()).count(), rest.len())
+        };
+        if hits.iter().any(|&i| extra(i).1 == 0) {
+            hits.retain(|&i| extra(i).1 == 0);
+        } else {
+            let fewest = hits.iter().map(|&i| extra(i).0).min().unwrap_or(0);
+            hits.retain(|&i| extra(i).0 == fewest);
+        }
+    }
+    if hits.len() > 1 {
+        // Versions of one model (same words but the numbers): the newest.
+        let letters = |i: usize| words(tail(options[i].0)).into_iter().filter(|w| w.parse::<u64>().is_err()).collect::<Vec<_>>();
+        let first = letters(hits[0]);
+        if hits.iter().all(|&i| letters(i) == first) {
+            let newest = hits.iter().copied().max_by_key(|&i| numbers(&words(tail(options[i].0)))).unwrap_or(hits[0]);
+            hits = vec![newest];
+        }
+    }
+    match hits[..] {
+        [one] => ModelPick::Found(one),
+        _ => ModelPick::Ambiguous(hits),
+    }
+}
+
+/// Options as a speakable list: "Haiku 5.5 (claude/haiku), Opus 5.5 (claude/opus), …".
+pub fn model_choices(options: &[(&str, &str)], which: Option<&[usize]>, max: usize) -> String {
+    let all: Vec<usize> = which.map_or_else(|| (0..options.len()).collect(), <[usize]>::to_vec);
+    let name = |i: usize| {
+        let (spec, label) = options[i];
+        let shown = if !label.is_empty() { label.to_string() } else if is_spec(spec) { model_name(spec, None) } else { display_model_name(spec) };
+        if shown.eq_ignore_ascii_case(spec) { spec.to_string() } else { format!("{shown} ({spec})") }
+    };
+    let mut out: Vec<String> = all.iter().take(max).map(|&i| name(i)).collect();
+    if all.len() > max {
+        out.push(format!("and {} more", all.len() - max));
+    }
+    out.join(", ")
+}
+
 /// The levels a model offers, "default" first.
 pub fn effort_levels(offered: Option<Vec<String>>) -> Vec<String> {
     match offered {
@@ -262,5 +393,81 @@ mod tests {
         assert_eq!(model_tier("claude/opus", ""), ModelTier::Frontier);
         assert_eq!(model_tier("codex/gpt-6.1-sol", "Latest workhorse"), ModelTier::Balanced);
         assert_eq!(model_tier("muse/wonder", "most capable"), ModelTier::Frontier);
+    }
+
+    /// WinferCode's model list, as it reports it.
+    const CODE: [(&str, &str); 12] = [
+        ("claude/fable", "Fable"),
+        ("claude/opus", "Opus"),
+        ("claude/sonnet", "Sonnet"),
+        ("claude/haiku", "Haiku"),
+        ("codex/gpt-6.1-sol", "GPT 6.1 Sol"),
+        ("codex/gpt-6.1-sol-fast", "GPT 6.1 Sol (fast)"),
+        ("codex/gpt-6-luna", "GPT 6 Luna"),
+        ("codex/gpt-6-luna-fast", "GPT 6 Luna (fast)"),
+        ("agy/gemini-4-neon", "Gemini 4 Neon"),
+        ("agy/gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("agy/claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
+        ("agy/claude-haiku-4-5", "Claude Haiku 4.5"),
+    ];
+
+    fn spec_of(options: &[(&str, &str)], query: &str) -> Option<String> {
+        match find_model(options, query) {
+            ModelPick::Found(i) => Some(options[i].0.to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn friendly_model_names_find_their_spec() {
+        for (said, spec) in [
+            ("haiku", "claude/haiku"),
+            ("Haiku", "claude/haiku"),
+            ("claude haiku", "claude/haiku"),
+            ("Claude Haiku", "claude/haiku"),
+            ("the haiku model", "claude/haiku"),
+            ("opus", "claude/opus"),
+            ("Opus 5.5", "claude/opus"),
+            ("sonnet", "claude/sonnet"),
+            ("gemini neon", "agy/gemini-4-neon"),
+            ("Gemini 4 Neon", "agy/gemini-4-neon"),
+            ("gpt luna", "codex/gpt-6-luna"),
+            ("luna fast", "codex/gpt-6-luna-fast"),
+            ("gpt 6.1 sol", "codex/gpt-6.1-sol"),
+            ("claude/haiku", "claude/haiku"),
+            ("CLAUDE/OPUS", "claude/opus"),
+            ("agy/gemini-4-neon-xhigh", "agy/gemini-4-neon"),
+            ("gemini flash", "agy/gemini-3.8-flash"),
+            ("antigravity opus", "agy/claude-opus-4-6-thinking"),
+        ] {
+            assert_eq!(spec_of(&CODE, said).as_deref(), Some(spec), "{said}");
+        }
+    }
+
+    #[test]
+    fn unknown_and_ambiguous_names_say_so() {
+        assert_eq!(find_model(&CODE, "haiku-99"), ModelPick::Unknown);
+        assert_eq!(find_model(&CODE, "llama"), ModelPick::Unknown);
+        assert_eq!(find_model(&CODE, "  "), ModelPick::Unknown);
+        assert_eq!(find_model(&[], "haiku"), ModelPick::Unknown);
+        // "claude" alone is any of four.
+        let ModelPick::Ambiguous(list) = find_model(&CODE, "claude") else { panic!("claude should be ambiguous") };
+        assert_eq!(list.len(), 4);
+        let ModelPick::Ambiguous(list) = find_model(&CODE, "gpt") else { panic!("gpt should be ambiguous") };
+        assert!(list.iter().all(|&i| !CODE[i].0.ends_with("-fast")), "fast twins give way: {list:?}");
+        assert!(model_choices(&CODE, Some(&list), 10).contains("GPT 6 Luna (codex/gpt-6-luna)"));
+    }
+
+    #[test]
+    fn terminal_model_lists_resolve_too() {
+        // Claude Code's own aliases, and a CLI's listed ids with labels.
+        let claude = [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")];
+        assert_eq!(spec_of(&claude, "claude haiku"), None, "no claude word in a bare alias");
+        assert_eq!(spec_of(&claude, "Haiku").as_deref(), Some("haiku"));
+        let agy = [("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"), ("gemini-4-neon", "Gemini 4 Neon"), ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)")];
+        assert_eq!(spec_of(&agy, "gemini neon").as_deref(), Some("gemini-4-neon"));
+        assert_eq!(spec_of(&agy, "opus").as_deref(), Some("claude-opus-4-6-thinking"));
+        let versions = [("gemini-4-neon", ""), ("gemini-4-5-neon", "")];
+        assert_eq!(spec_of(&versions, "gemini neon").as_deref(), Some("gemini-4-5-neon"), "the newest version");
     }
 }
