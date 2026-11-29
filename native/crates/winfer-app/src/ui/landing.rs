@@ -261,7 +261,7 @@ mod tests {
         sh(&f.wt.path, "echo changed > a.txt && echo new > n.txt");
         let landed = land(&f.wt, Some("Changes by Claude")).unwrap();
         assert!(matches!(landed, Landed { merge: Some(_), committed: true }));
-        assert_eq!(sh(&f.wt.repo, "cat a.txt n.txt && git status --porcelain"), "changed\nnew");
+        assert_eq!(sh(&f.wt.repo, "cat a.txt n.txt && git status --porcelain").replace("\r\n", "\n"), "changed\nnew");
         assert_eq!(sh(&f.wt.repo, "git log -1 --format=%s HEAD^2"), "Changes by Claude");
     }
 
