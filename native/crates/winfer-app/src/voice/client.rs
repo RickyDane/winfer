@@ -64,9 +64,17 @@ pub trait Speech: Send + Sync {
     }
 }
 
-/// The real one: `spoken`'s live lane, in the spoken-updates voice.
+/// The real one: `spoken`'s live lane, in the spoken-updates voice, for one session (once a newer
+/// session started, this one's late `cut` and `hold` do nothing).
 pub struct Fish {
-    pub voice: String,
+    voice: String,
+    session: u64,
+}
+
+impl Fish {
+    pub fn new(voice: String) -> Self {
+        Self { voice, session: crate::spoken::live_session() }
+    }
 }
 
 impl Speech for Fish {
@@ -74,13 +82,13 @@ impl Speech for Fish {
         crate::spoken::live_say(piece, mark, &self.voice);
     }
     fn hold(&self, open: bool) {
-        crate::spoken::live_hold(open);
+        crate::spoken::live_hold_for(self.session, open);
     }
     fn active(&self) -> bool {
         crate::spoken::live_active()
     }
     fn cut(&self) {
-        crate::spoken::live_cut();
+        crate::spoken::live_cut_for(self.session);
     }
 }
 
@@ -300,13 +308,18 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
                             let text = fatal.clone().unwrap_or_else(|| error["message"].as_str().unwrap_or("OpenAI couldn't answer.").to_string());
                             let _ = up.send(Up::Error { text, fatal: fatal.is_some() }).await;
                         }
+                        // While its words are still to be heard, the HUD stays on Speaking (the tick
+                        // moves it on when they're over), not flickering to Listening or Thinking.
+                        let audible = speaking || (!cut && speech.active());
                         if calls.is_empty() {
-                            if !speaking {
+                            if !audible {
                                 let _ = up.send(Up::State(State::Listening)).await;
                             }
                         } else {
                             pending_calls += calls.len();
-                            let _ = up.send(Up::State(State::Thinking)).await;
+                            if !audible {
+                                let _ = up.send(Up::State(State::Thinking)).await;
+                            }
                             let _ = up.send(Up::Calls(calls)).await;
                         }
                     }
@@ -340,7 +353,9 @@ async fn run(config: Config, up: async_channel::Sender<Up>, mut capture: mpsc::U
             reply_due = false;
         }
     }
-    let _ = sink.close().await;
+    // Silent at once (not after the close, which can take a while).
+    speech.cut();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), sink.close()).await;
     Ok(())
 }
 
@@ -499,6 +514,48 @@ mod tests {
         handle.send(Down::Stop);
         while !matches!(next_up(&up_rx).await, Up::Closed) {}
         assert!(heard.cut.load(Ordering::SeqCst), "nothing is heard after the session");
+    }
+
+    /// A short reply that's over before its words are heard: Speaking, never Listening first; and
+    /// a tool call while it plays doesn't switch the HUD to Thinking under it.
+    #[tokio::test]
+    async fn the_hud_waits_for_the_words_to_be_heard() {
+        for done in [json!({ "type": "response.done", "response": { "status": "completed", "output": [] } }), json!({ "type": "response.done", "response": { "status": "completed", "output": [{ "type": "function_call", "call_id": "c1", "name": "list_panes", "arguments": "{}" }] } })] {
+            let tool = !done["response"]["output"].as_array().unwrap().is_empty();
+            let script = vec![json!({ "type": "response.created" }), json!({ "type": "response.output_text.delta", "delta": "Sure! " }), done];
+            let (url, _server) = mock(script).await;
+            let (up_tx, up_rx) = async_channel::unbounded();
+            let (cap_tx, cap_rx) = mpsc::unbounded_channel();
+            let heard = Arc::new(Heard::default());
+            let handle = start(Config { url, key: "sk-test".into(), session: json!({}), muted: false }, up_tx, cap_rx, heard.clone());
+            assert!(matches!(next_up(&up_rx).await, Up::State(State::Listening)));
+            cap_tx.send(vec![0.1; 480]).unwrap();
+            cap_tx.send(vec![0.1; 480]).unwrap();
+            let mut states = Vec::new();
+            loop {
+                match next_up(&up_rx).await {
+                    Up::State(State::Speaking) => break,
+                    Up::State(s) => states.push(s),
+                    Up::Calls(_) => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(states, [State::Thinking], "tool call: {tool}");
+            // Heard out: Thinking while the tool runs, else Listening.
+            heard.active.store(false, Ordering::SeqCst);
+            loop {
+                match next_up(&up_rx).await {
+                    Up::State(s) => {
+                        assert_eq!(s, if tool { State::Thinking } else { State::Listening });
+                        break;
+                    }
+                    Up::Calls(_) => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            handle.send(Down::Stop);
+            while !matches!(next_up(&up_rx).await, Up::Closed) {}
+        }
     }
 
     #[tokio::test]
