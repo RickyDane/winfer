@@ -405,7 +405,8 @@ pub fn runs_out_at(key: &str, w: &UsageWindow, samples: &HashMap<String, Vec<(f6
     let resets = w.resets_at.filter(|r| *r > now)?;
     let points = samples.get(&window_key(key, w))?;
     let (&(t0, u0), &(t1, u1)) = (points.first()?, points.last()?);
-    if points.len() < 2 || t1 - t0 < 15.0 * 60_000.0 || u1 <= u0 {
+    // Nothing to predict once it shows 0% left.
+    if points.len() < 2 || t1 - t0 < 15.0 * 60_000.0 || u1 <= u0 || u1 >= 99.5 {
         return None;
     }
     let at = t1 + (100.0 - u1) / ((u1 - u0) / (t1 - t0));
@@ -1403,6 +1404,14 @@ mod stale_snapshot_tests {
         poller.report("claude", None, expired.windows, NOW);
         assert!(!poller.snapshots.contains_key("claude"));
         assert_eq!(poller.poll["claude"].last_error.as_deref(), Some("sign-in expired"));
+    }
+
+    #[test]
+    fn a_used_up_window_has_no_run_out_pace() {
+        let w = win("session", 100.0, Some(NOW + HOUR));
+        let at = |used: f64| runs_out_at("agy", &w, &[(window_key("agy", &w), vec![(NOW - HOUR, 20.0), (NOW, used)])].into(), NOW);
+        assert!(at(90.0).is_some());
+        assert_eq!(at(100.0), None);
     }
 
     #[test]

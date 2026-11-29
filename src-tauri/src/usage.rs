@@ -10,7 +10,8 @@
 //!   records after every turn in its session logs (`~/.codex/sessions`), which go stale when
 //!   Codex is used elsewhere (another machine, the IDE extension, the cloud).
 //! - Antigravity: asked live from Google's Code Assist quota endpoints with Antigravity's own
-//!   sign-in (the system keyring), the 5-hour and weekly limits its `/usage` shows.
+//!   sign-in (the system keyring) and CLI `User-Agent`, the 5-hour and weekly limits its
+//!   `/usage` shows.
 //! - OpenCode has no plan limits of its own (it uses whatever model providers are set up), so
 //!   it reports today's tokens and cost.
 
@@ -987,7 +988,7 @@ pub async fn usage_codex_redeem_reset(credit_id: Option<String>, account: Option
 // Antigravity -----------------------------------------------------------------------------------
 
 const AGY_QUOTA_URL: &str = "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus";
-const AGY_LEGACY_QUOTA_URL: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+const AGY_DAILY_QUOTA_URL: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 
 /// Antigravity's stored sign-in (go-keyring: service "gemini", user "antigravity"), as
 /// `{ token: { access_token, expiry, … }, … }`. Antigravity renews it itself while it runs.
@@ -1033,22 +1034,58 @@ fn agy_summary_root(body: &Value) -> &Value {
     if body["quotaSummary"].is_object() { &body["quotaSummary"] } else { body }
 }
 
-fn agy_has_gemini_summary(body: &Value) -> bool {
-    agy_summary_root(body)["groups"].as_array().is_some_and(|groups| {
-        groups.iter().any(|g| {
-            g["displayName"].as_str().is_some_and(|n| n.to_ascii_lowercase().contains("gemini"))
-                || g["buckets"].as_array().is_some_and(|bs| {
-                    bs.iter().any(|b| b["bucketId"].as_str().is_some_and(|id| id.to_ascii_lowercase().starts_with("gemini")))
-                })
+fn agy_summary_groups(body: &Value) -> &[Value] {
+    agy_summary_root(body)["groups"].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn agy_is_gemini_group(group: &Value) -> bool {
+    group["displayName"].as_str().is_some_and(|n| n.to_ascii_lowercase().contains("gemini"))
+        || group["buckets"].as_array().is_some_and(|bs| {
+            bs.iter().any(|b| b["bucketId"].as_str().is_some_and(|id| id.to_ascii_lowercase().starts_with("gemini")))
         })
-    })
+}
+
+fn agy_gemini_group(body: &Value) -> Option<&Value> {
+    agy_summary_groups(body).iter().find(|g| agy_is_gemini_group(g))
+}
+
+/// Whether the summary has a Gemini group that shows anything used.
+fn agy_gemini_used(body: &Value) -> bool {
+    agy_gemini_group(body).is_some_and(|g| agy_summary_windows(&json!({ "groups": [g] })).iter().any(|w| w.used_percent > 0.0))
+}
+
+/// The plan's windows from whichever sources answered: Cloud Code Assist's summary (`daily`, what
+/// `/usage` shows), AI Code's quota status (`aicode`) and the per-model buckets (`per_model`).
+/// A source that doesn't meter an account's Gemini use still answers with an untouched (100% left)
+/// Gemini group, so a Gemini figure showing real use always wins over an untouched one.
+pub fn agy_windows(daily: Option<&Value>, aicode: Option<&Value>, per_model: Option<&Value>) -> Vec<Window> {
+    let summaries = || [daily, aicode].into_iter().flatten();
+    let per_model = per_model.and_then(agy_gemini_window);
+    let gemini = summaries()
+        .find(|s| agy_gemini_used(s))
+        .or_else(|| match &per_model {
+            Some(w) if w.used_percent > 0.0 => None,
+            _ => summaries().find(|s| agy_gemini_group(s).is_some()),
+        })
+        .and_then(agy_gemini_group);
+    let others = summaries()
+        .map(|s| agy_summary_groups(s).iter().filter(|g| !agy_is_gemini_group(g)))
+        .map(|groups| groups.cloned().collect::<Vec<_>>())
+        .find(|groups| !groups.is_empty())
+        .unwrap_or_default();
+    let groups: Vec<Value> = gemini.cloned().into_iter().chain(others).collect();
+    let mut ws = agy_summary_windows(&json!({ "groups": groups }));
+    if gemini.is_none() {
+        ws.extend(per_model);
+    }
+    ws
 }
 
 /// Groups of models sharing a 5-hour and a weekly limit, from `fetchQuotaStatus`'s `quotaSummary`
 /// (with `refreshWindowLabel`) or legacy `retrieveUserQuotaSummary` (with `window`). With more
 /// than one group, each group's windows are named after it.
 pub fn agy_summary_windows(body: &Value) -> Vec<Window> {
-    let groups = agy_summary_root(body)["groups"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let groups = agy_summary_groups(body);
     let many = groups.len() > 1;
     groups
         .iter()
@@ -1078,8 +1115,8 @@ pub fn agy_summary_windows(body: &Value) -> Vec<Window> {
         .collect()
 }
 
-/// Per-model buckets (`fetchQuotaStatus` or `retrieveUserQuota`). Used when Gemini models aren't
-/// in the summary's groups: picks the Gemini model with the least left.
+/// Per-model buckets (`retrieveUserQuota`). Used when no summary has a trustworthy Gemini group:
+/// picks the Gemini model with the least left.
 pub fn agy_gemini_window(body: &Value) -> Option<Window> {
     let (bucket, left) = body["buckets"]
         .as_array()?
@@ -1102,20 +1139,47 @@ pub fn agy_gemini_window(body: &Value) -> Option<Window> {
     Some(Window { kind: "gemini".into(), label: "Gemini models".into(), used_percent: ((1.0 - left) * 100.0).clamp(0.0, 100.0), resets_at: seconds_or_date(&bucket["resetTime"]) })
 }
 
+const AGY_FALLBACK_VERSION: &str = "1.5.20";
+
+/// The Antigravity CLI's own `User-Agent` (`antigravity/cli/<version>`). Cloud Code Assist leaves
+/// the Gemini group out of the quota summary for any other client, including plain `antigravity`.
+fn agy_user_agent() -> &'static str {
+    static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UA.get_or_init(|| {
+        let version = crate::env::launcher("agy")
+            .and_then(|launcher| {
+                crate::env::no_window(
+                    Command::new(&launcher.program)
+                        .args(&launcher.args)
+                        .arg("--version")
+                        .env("PATH", crate::env::path_var())
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null()),
+                )
+                .output()
+                .ok()
+            })
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_claude_version(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_else(|| AGY_FALLBACK_VERSION.to_string());
+        format!("antigravity/cli/{version}")
+    })
+}
+
 fn agy_fetch_quota_status(agent: &ureq::Agent, token: &str) -> Result<Value, ureq::Error> {
     agent.get(AGY_QUOTA_URL)
         .header("Authorization", &format!("Bearer {token}"))
-        .header("User-Agent", "antigravity")
+        .header("User-Agent", agy_user_agent())
         .call()?
         .body_mut()
         .read_json()
 }
 
-fn agy_legacy_call(agent: &ureq::Agent, token: &str, method: &str) -> Result<Value, ureq::Error> {
-    agent.post(&format!("{AGY_LEGACY_QUOTA_URL}:{method}"))
+fn agy_daily_call(agent: &ureq::Agent, token: &str, method: &str) -> Result<Value, ureq::Error> {
+    agent.post(&format!("{AGY_DAILY_QUOTA_URL}:{method}"))
         .header("Authorization", &format!("Bearer {token}"))
         // The quota endpoints only answer Antigravity's own clients.
-        .header("User-Agent", "antigravity")
+        .header("User-Agent", agy_user_agent())
         .send_json(json!({}))?
         .body_mut()
         .read_json()
@@ -1137,27 +1201,23 @@ pub async fn usage_agy() -> Result<Snapshot, String> {
         let token = agy_credentials().and_then(|a| agy_token(&a, now_ms()))
             .ok_or("Antigravity sign-in unavailable or expired. Run agy once to renew it, then refresh.")?;
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(10))).build().into();
-        let windows = match agy_fetch_quota_status(&agent, &token) {
-            Ok(status) => {
-                let mut ws = agy_summary_windows(&status);
-                if !agy_has_gemini_summary(&status) {
-                    ws.extend(agy_gemini_window(&status));
-                }
-                ws
-            }
-            Err(ureq::Error::StatusCode(429)) => return Err(agy_error_message(ureq::Error::StatusCode(429))),
-            Err(_) => {
-                // Fall back to daily Cloud Code Assist if AI Code's quota endpoint isn't available for this sign-in.
-                let summary = agy_legacy_call(&agent, &token, "retrieveUserQuotaSummary").map_err(agy_error_message)?;
-                let mut ws = agy_summary_windows(&summary);
-                if !agy_has_gemini_summary(&summary) {
-                    ws.extend(agy_legacy_call(&agent, &token, "retrieveUserQuota").ok().as_ref().and_then(agy_gemini_window));
-                }
-                ws
-            }
+        let daily = match agy_daily_call(&agent, &token, "retrieveUserQuotaSummary") {
+            // A passing failure: keep the last reading rather than trust the other sources alone.
+            Err(e) if !matches!(e, ureq::Error::StatusCode(400 | 401 | 403 | 404)) => return Err(agy_error_message(e)),
+            daily => daily,
         };
+        // Real Gemini use in the summary settles it; otherwise ask the other sources too.
+        let (aicode, per_model) = if daily.as_ref().is_ok_and(agy_gemini_used) {
+            (None, None)
+        } else {
+            (Some(agy_fetch_quota_status(&agent, &token)), agy_daily_call(&agent, &token, "retrieveUserQuota").ok())
+        };
+        let windows = agy_windows(daily.as_ref().ok(), aicode.as_ref().and_then(|r| r.as_ref().ok()), per_model.as_ref());
         if windows.is_empty() {
-            return Err("Antigravity returned no plan limits.".to_string());
+            return Err(match (daily, aicode) {
+                (Err(e), _) | (_, Some(Err(e))) => agy_error_message(e),
+                _ => "Antigravity returned no plan limits.".to_string(),
+            });
         }
         Ok(Snapshot { provider: "agy".into(), windows, at: now_ms(), reset_credits: None, resets: Vec::new() })
     }).await.map_err(|_| "Antigravity usage refresh failed.".to_string())?
@@ -1732,7 +1792,7 @@ mod tests {
                 ]
             }
         });
-        assert!(agy_has_gemini_summary(&status));
+        assert!(agy_gemini_used(&status));
         let ws = agy_summary_windows(&status);
         assert_eq!(ws.len(), 4);
         assert_eq!((ws[0].kind.as_str(), ws[0].label.as_str()), ("week-0", "Weekly (Gemini Models)"));
@@ -1749,7 +1809,7 @@ mod tests {
             { "window": "weekly", "resetTime": "2026-11-27T13:06:39Z", "remainingFraction": 0.75 },
             { "window": "5h", "resetTime": "2026-11-20T18:06:39Z", "remainingFraction": 0.5 },
         ]}]});
-        assert!(!agy_has_gemini_summary(&summary));
+        assert!(agy_gemini_group(&summary).is_none());
         let ws = agy_summary_windows(&summary);
         assert_eq!(ws.iter().map(|w| (w.kind.as_str(), w.used_percent)).collect::<Vec<_>>(), [("week", 25.0), ("session", 50.0)]);
         assert_eq!(ws[1].resets_at, parse_rfc3339("2026-11-20T18:06:39Z"));
@@ -1767,6 +1827,38 @@ mod tests {
         ]});
         assert!((agy_gemini_window(&nested_quota).unwrap().used_percent - 20.0).abs() < 1e-9);
         assert!(agy_gemini_window(&json!({ "buckets": [] })).is_none());
+    }
+
+    #[test]
+    fn untouched_antigravity_gemini_buckets_never_mask_real_use() {
+        let group = |name: &str, id: &str, weekly: f64, five: f64| {
+            json!({ "displayName": name, "buckets": [
+                { "bucketId": format!("{id}-weekly"), "window": "weekly", "resetTime": "2026-12-03T09:44:57Z", "remainingFraction": weekly },
+                { "bucketId": format!("{id}-5h"), "window": "5h", "resetTime": "2026-11-29T19:12:27Z", "remainingFraction": five },
+            ]})
+        };
+        let claude = group("Claude and GPT models", "3p", 0.5, 0.0);
+        // AI Code answers with a Gemini group it doesn't meter.
+        let aicode = json!({ "quotaSummary": { "groups": [group("Gemini Models", "gemini", 1.0, 1.0), claude.clone()] } });
+        let daily = json!({ "groups": [group("Gemini Models", "gemini", 0.14, 0.0), claude.clone()] });
+        let claude_only = json!({ "groups": [claude.clone()] });
+        let per_model = json!({ "buckets": [{ "modelId": "gemini-4-neon-high", "remainingFraction": 0.14, "resetTime": "2026-12-03T09:44:57Z" }] });
+        let used = |ws: Vec<Window>| ws.iter().map(|w| (w.kind.clone(), w.used_percent.round())).collect::<Vec<_>>();
+        let expect = |list: &[(&str, f64)]| list.iter().map(|(k, u)| (k.to_string(), *u)).collect::<Vec<_>>();
+        let real = expect(&[("week-0", 86.0), ("session-0", 100.0), ("week-1", 50.0), ("session-1", 100.0)]);
+
+        assert_eq!(used(agy_windows(Some(&daily), Some(&aicode), Some(&per_model))), real);
+        assert_eq!(used(agy_windows(Some(&daily), None, None)), real);
+        // A summary without Gemini: the per-model use replaces AI Code's untouched group.
+        assert_eq!(used(agy_windows(Some(&claude_only), Some(&aicode), Some(&per_model))), expect(&[("week", 50.0), ("session", 100.0), ("gemini", 86.0)]));
+        // An account metered by AI Code, with an untouched or missing summary elsewhere.
+        let untouched = json!({ "groups": [group("Gemini Models", "gemini", 1.0, 1.0), claude] });
+        assert_eq!(used(agy_windows(Some(&untouched), Some(&daily), None)), real);
+        assert_eq!(used(agy_windows(None, Some(&daily), None)), real);
+        // Nothing used anywhere is a real 100% left.
+        let fresh = json!({ "buckets": [{ "modelId": "gemini-4-neon-high", "remainingFraction": 1 }] });
+        assert_eq!(used(agy_windows(Some(&claude_only), Some(&aicode), Some(&fresh)))[..2], expect(&[("week-0", 0.0), ("session-0", 0.0)]));
+        assert!(agy_windows(None, None, None).is_empty());
     }
 
     #[test]
