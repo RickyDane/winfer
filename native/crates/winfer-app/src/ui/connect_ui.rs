@@ -78,6 +78,29 @@ pub fn parse_status(s: &str) -> AgentStatus {
     }
 }
 
+/// A remote tile's `term.snapshot`: its past, replayed from the start. The process is there to
+/// attach to, so an earlier `term.exit` no longer holds back input.
+fn show_snapshot(session: &std::sync::Arc<terminal::Session>, model: Option<Entity<CodeModel>>, data: &[u8], cx: &mut App) {
+    session.exited.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some(model) = model {
+        model.update(cx, |m, cx| m.reset(cx));
+    } else {
+        session.write_screen(b"\x1b[2J\x1b[3J\x1b[H");
+    }
+    session.on_output(data);
+}
+
+/// A remote tile's `term.exit`; `gone`: its machine no longer has the pane.
+fn show_exit(session: &std::sync::Arc<terminal::Session>, model: Option<Entity<CodeModel>>, code: u32, gone: bool, cx: &mut App) {
+    session.exited.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(model) = model {
+        model.update(cx, |m, cx| m.on_exit(code, cx));
+    } else {
+        let why = if gone { "That session is gone on its machine." } else { "The process exited on its machine." };
+        session.write_screen(format!("\r\n\x1b[2m{why}\x1b[0m\r\n").as_bytes());
+    }
+}
+
 /// A paired machine's sessions as last heard.
 #[derive(Clone, Debug, Default)]
 pub struct Mirror {
@@ -370,12 +393,8 @@ impl Root {
             match msg["t"].as_str().unwrap_or_default() {
                 "term.snapshot" => {
                     crate::connect_term::set_reclaimed(&local, false);
-                    if let Some(model) = self.code_models.get(&local).cloned() {
-                        model.update(cx, |m, cx| m.reset(cx));
-                    } else {
-                        session.write_screen(b"\x1b[2J\x1b[3J\x1b[H");
-                    }
-                    session.on_output(&crate::connect_term::unb64(msg["data"].as_str().unwrap_or_default()));
+                    let data = crate::connect_term::unb64(msg["data"].as_str().unwrap_or_default());
+                    show_snapshot(&session, self.code_models.get(&local).cloned(), &data, cx);
                 }
                 "term.out" => session.on_output(&crate::connect_term::unb64(msg["data"].as_str().unwrap_or_default())),
                 "term.reclaim" => {
@@ -384,13 +403,7 @@ impl Root {
                 }
                 _ => {
                     let code = msg["code"].as_u64().unwrap_or(0) as u32;
-                    session.exited.store(true, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(model) = self.code_models.get(&local).cloned() {
-                        model.update(cx, |m, cx| m.on_exit(code, cx));
-                    } else {
-                        let why = if msg["gone"] == true { "That session is gone on its machine." } else { "The process exited on its machine." };
-                        session.write_screen(format!("\r\n\x1b[2m{why}\x1b[0m\r\n").as_bytes());
-                    }
+                    show_exit(&session, self.code_models.get(&local).cloned(), code, msg["gone"] == true, cx);
                     let status = if code == 0 { AgentStatus::Done } else { AgentStatus::Error };
                     let focused = status::window_focused();
                     self.state.update(cx, |s, cx| {
@@ -2162,8 +2175,9 @@ impl KeptView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, KeptView, RemotePane, Value, View, no_spawn_workspace, parse_status, spawn_workspace};
+    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, Value, View, no_spawn_workspace, parse_status, show_exit, show_snapshot, spawn_workspace, terminal};
     use crate::model::{AddPane, AppState};
+    use gpui_kit::gpui;
 
     #[test]
     fn a_remote_spawn_uses_a_workspace_here_without_making_or_showing_one() {
@@ -2189,6 +2203,39 @@ mod tests {
         assert_eq!(s.active().and_then(|w| w.zoomed_pane_id.as_deref()), Some(mine.as_str()));
         assert!(!s.pane(&theirs).unwrap().wants_worktree);
         assert_eq!(s.workspaces.len(), 3);
+    }
+
+    #[gpui::test]
+    fn a_snapshot_after_an_exit_lets_input_through_again(cx: &mut gpui_kit::TestAppContext) {
+        use std::sync::atomic::Ordering;
+        let local = "p-reattach-test";
+        let events = async_channel::unbounded().0;
+        let session = SESSIONS.get_or_create(local, &events);
+        let mut state = AppState::default();
+        let ws = state.workspace_for_folder("/code/api", "api");
+        let id = state.add_pane("shell", AddPane { workspace_id: Some(ws), worktree: Some(false), ..Default::default() });
+        let mut pane = state.pane(&id).unwrap().clone();
+        pane.id = local.to_string();
+        pane.remote = Some(crate::model::RemoteRef { peer: "peer".into(), pane: "p1".into(), machine: "server".into() });
+        let settings = terminal::SpawnSettings { auto_approve: false, system_prompt: String::new(), lean: false, hidden_tools: Vec::new() };
+        terminal::spawn(session.clone(), pane, settings, events);
+
+        cx.update(|cx| show_exit(&session, None, 0, false, cx));
+        assert!(session.exited.load(Ordering::Relaxed));
+        assert!(!session.write_process("a"));
+
+        cx.update(|cx| show_snapshot(&session, None, b"back", cx));
+        assert!(!session.exited.load(Ordering::Relaxed));
+        assert!(session.write_process("b"));
+        // Sending a remote tile's input takes its size back: shows `send` reached the writer.
+        crate::connect_term::set_reclaimed(local, true);
+        session.send("c");
+        let started = Instant::now();
+        while crate::connect_term::is_reclaimed(local) && started.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert!(!crate::connect_term::is_reclaimed(local));
+        terminal::close(local);
     }
 
     #[test]
