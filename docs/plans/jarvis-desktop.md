@@ -1,6 +1,6 @@
 # Jarvis als Desktop-Begleiter (native-gpui)
 
-**Status: Plan** (noch nichts gebaut). Gilt nur für die native Version (`native/crates/winfer-app`), weil
+**Status: in Arbeit** (Umsetzung seit 29.11.2026, Stand je Phase in 9). Gilt nur für die native Version (`native/crates/winfer-app`), weil
 nur sie Home und den Voice-Orchestrator hat. Die Tauri-App bleibt unverändert.
 
 Ziel: winfer ohne das große Fenster benutzen. Eine kleine Sprachblase unten rechts auf dem Desktop
@@ -480,6 +480,22 @@ Home-Chat; Hauptfenster per Menü; Stumm schließt das Mikro nachweisbar; Neusta
 
 ## 8. Neue offene Fragen
 
+**Standards, von Home gesetzt (29.11.2026), damit die Umsetzung nicht wartet; der Nutzer kann sie ändern:**
+
+1. Conductor-Shell bleibt global erhalten (der Text-Chat von Home braucht sie). Im Desktop-Modus und für die
+   Computer-Steuerung laufen Aktionen über den Desktop-Helfer, Ja-Pflicht und Sperrliste im Code. Der Umweg über die
+   freie Shell bleibt ein **bekanntes Restrisiko** (in den Einstellungen genannt).
+2. Ja-Pflicht und Sperrliste gelten nur für Jarvis/Desktop-Modus und die Computer-Steuerung, nicht für Task-Agents in Panes.
+3. Bezahlen, Löschen von Nutzerdateien und Passwörter: nur Klick-Bestätigung; übrige sensible Aktionen: Ja per Stimme oder Text.
+4. Banken: mitgelieferte Standardliste (gängige Banking-Apps, PayPal, Bank-Domains), in den Einstellungen bearbeitbar.
+5. Bildschirminhalt geht nur an ein Cloud-Modell, wenn eine Anfrage ihn braucht; kein laufendes Lernen in der Cloud,
+   Beobachten lokal (OCR).
+6. Gedächtnis wird nicht mit `winferd`-Servern abgeglichen, nur zwischen gekoppelten Desktops.
+7. Keine GPL-Bestandteile im App-Binary; sherpa-onnx (Apache-2.0) mit Piper-Stimmen, deren Lizenz die Weitergabe
+   erlaubt, oder Stimmen bei Bedarf laden. Lizenzprüfung: `docs/plans/jarvis-tts-lizenzen.md`.
+
+Ursprüngliche Fragen:
+
 1. **Conductor-Shell**: Darf Jarvis die freie Shell verlieren (Empfehlung: ja)? Sonst sind 4.1 und 4.2 nicht im Code
    erzwingbar.
 2. **Task-Agents**: Gelten Ja-Pflicht und Sperrliste auch für Agents in Panes (z. B. `git push`, `npm install` im
@@ -490,3 +506,20 @@ Home-Chat; Hauptfenster per Menü; Stumm schließt das Mikro nachweisbar; Neusta
    daraus lernen?
 6. **Server**: Soll das Gedächtnis auch auf `winferd`-Server (Vorschlag: nein)?
 7. **TTS-Lizenz**: Sind GPL-Bestandteile (Piper/espeak-ng) in der Auslieferung in Ordnung, ggf. als eigener Prozess?
+
+## 9. Umsetzungsstand
+
+| Phase | Stand | Abweichungen |
+|---|---|---|
+| 1 – Blase | in Arbeit | |
+| 2 – Desktop-Karten | offen | |
+| 3 – Zuhören & Proaktiv | offen | |
+| 4 – Gedächtnis | Kern (winfer-core) in Arbeit | |
+| 5 – Sicherheit, Overlay & Steuerung | offen | |
+| 7 – Beobachten | offen | |
+| 8 – Alles lokal | Lizenzprüfung TTS in Arbeit | |
+| 6 – Plattform-Parität | offen | |
+
+## 10. Manuelle Tests (nur mit echtem Gerät/Nutzer)
+
+Wird je Phase ergänzt.
