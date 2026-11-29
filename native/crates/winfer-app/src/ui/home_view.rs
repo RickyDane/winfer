@@ -4,7 +4,7 @@
 
 use crate::ui::code_view::spinner;
 use super::commands::{Command, PaneRef, ViewTarget};
-use super::home::{HomeTask, Stage, TaskMode, home_settings};
+use super::home::{HomeTask, Shown, Stage, TaskMode, home_settings};
 use super::home_nav::{self, Refs, Who};
 use super::menu::MenuItem;
 use super::sidebar::{card_bg, monogram_tile};
@@ -16,6 +16,14 @@ use gpui_kit::component::tooltip::Tooltip;
 const RAIL_WIDTH: f32 = 320.0;
 
 /// A card's stage pill colors.
+fn shown_color(status: Shown, c: &Colors) -> Hsla {
+    match status {
+        Shown::Stage(stage) => stage_color(stage, c),
+        Shown::Paused => c.warning,
+        Shown::Idle => c.muted,
+    }
+}
+
 fn stage_color(stage: Stage, c: &Colors) -> Hsla {
     match stage {
         Stage::Planning | Stage::Checking | Stage::Running => c.accent,
@@ -277,7 +285,10 @@ impl Root {
             .child(div().flex_1())
             .children(step.map(|s| div().max_w(px(220.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
             .children(bg_chip)
-            .child(pill(t.stage.label(), stage_color(t.stage, &c)))
+            .child({
+                let status = self.task_status(t, cx);
+                pill(status.label(), shown_color(status, &c))
+            })
             .children(t.machine.as_deref().and_then(machine_name).map(|m| machine_chip(&m, c)))
             .child(
                 ghost("home-task-pane")
@@ -633,7 +644,8 @@ impl Root {
             return sec.child(div().px_1().text_size(px(12.0)).text_color(c.subtle).child("Ask Home for something to build: it becomes a task here."));
         }
         for t in tasks {
-            let color = stage_color(t.stage, &c);
+            let status = self.task_status(&t, cx);
+            let color = shown_color(status, &c);
             let how = match t.mode {
                 TaskMode::Light => "one agent",
                 TaskMode::Fork => "orchestrated",
@@ -684,8 +696,8 @@ impl Root {
                             .items_center()
                             .gap_1p5()
                             .child(div().flex_shrink_0().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(t.title()))
-                            .child(pill(t.stage.label(), color))
-                            .when(matches!(t.stage, Stage::Planning | Stage::Running | Stage::Checking), |d| d.child(spinner(color, 12.0, SharedString::from(format!("home-task-sp-{}", t.id)))))
+                            .child(pill(status.label(), color))
+                            .when(status.spins(), |d| d.child(spinner(color, 12.0, SharedString::from(format!("home-task-sp-{}", t.id)))))
                             .children(machine.map(|m| machine_chip(&m, c)))
                             .child(
                                 div()

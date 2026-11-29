@@ -10,6 +10,7 @@
 //! - fork: a task orchestrator here plans, runs and checks it in its workspace;
 //! - remote: a task orchestrator on the paired machine the workspace is on.
 
+use super::accounts::{ACCOUNT_PROVIDERS, is_limit_message};
 use super::connect_ui::{Mirror, RemotePane};
 use super::commands::Checked;
 use super::voice_tools;
@@ -17,7 +18,7 @@ use super::*;
 use crate::code::protocol::{Cmd, Decision};
 use crate::code::session::{CodeEvent, CodeModel};
 use crate::code::mentions::{Mention, slug};
-use crate::code::state::Item;
+use crate::code::state::{CodeState, Item};
 use crate::model::{Pane, Workspace};
 use crate::voice::stream::{Origin, VOICE_PREFIX};
 use crate::voice::{CONDUCTOR, HomePane, home_pane, task_pane};
@@ -47,6 +48,12 @@ const MAX_TOAST: usize = 280;
 const NO_PICKER: &str = "Nobody sees questions asked here. Put the question in your reply instead.";
 /// The opening brief at most this often.
 const BRIEF_EVERY: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long a task just started or messaged keeps its stage before its agent shows as working.
+const STARTUP_GRACE: Duration = Duration::from_secs(10);
+/// A terminal showing a limit message and quiet this long has stopped, whatever its status says.
+const LIMIT_QUIET_MS: u64 = 5000;
+/// A reply longer than this that mentions a usage limit is about one, not stopped by it.
+const MAX_LIMIT_REPLY: usize = 300;
 
 // ---------------------------------------------------------------------------------------------
 // Tasks
@@ -163,6 +170,123 @@ impl HomeTask {
 
 pub(super) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a card shows: its stage, checked against what its agents are really doing.
+
+/// What a task's orchestrator or one of its agents is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Working,
+    NeedsInput,
+    Failed,
+    /// Stopped by a usage limit (or waiting for it to reset).
+    Limited,
+    Quiet,
+}
+
+/// A task's status as shown. `Paused` and `Idle` are never saved: the stored stage stays, so the
+/// card goes back to it as soon as something works again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    Stage(Stage),
+    Paused,
+    Idle,
+}
+
+impl Shown {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stage(s) => s.label(),
+            Self::Paused => "Paused",
+            Self::Idle => "Idle",
+        }
+    }
+
+    pub fn spins(self) -> bool {
+        matches!(self, Self::Stage(Stage::Planning | Stage::Running | Stage::Checking))
+    }
+}
+
+/// `units`: the task's orchestrator and agents. `fresh`: it was only just started or messaged.
+/// A stage that says work is going on holds only while something works.
+pub fn shown_stage(stage: Stage, units: &[Activity], fresh: bool) -> Shown {
+    if !Shown::Stage(stage).spins() || units.contains(&Activity::Working) {
+        Shown::Stage(stage)
+    } else if units.contains(&Activity::NeedsInput) {
+        Shown::Stage(Stage::NeedsYou)
+    } else if units.contains(&Activity::Failed) {
+        Shown::Stage(Stage::Failed)
+    } else if units.contains(&Activity::Limited) {
+        Shown::Paused
+    } else if fresh {
+        Shown::Stage(stage)
+    } else {
+        Shown::Idle
+    }
+}
+
+/// An agent pane's activity, from its status, its chat (WinferCode) and whether a usage limit
+/// holds it (its screen says so, or it waits for a wake-up).
+pub fn pane_activity(status: AgentStatus, chat: Option<Activity>, limited: bool) -> Activity {
+    let own = match status {
+        AgentStatus::Working => Activity::Working,
+        AgentStatus::NeedsInput => Activity::NeedsInput,
+        AgentStatus::Error => Activity::Failed,
+        AgentStatus::Idle | AgentStatus::Done => Activity::Quiet,
+    };
+    let any = |a| own == a || chat == Some(a);
+    // A chat held by a limit isn't working, even if its status hasn't caught up.
+    if chat == Some(Activity::Limited) {
+        Activity::Limited
+    } else if any(Activity::Working) {
+        Activity::Working
+    } else if any(Activity::NeedsInput) {
+        Activity::NeedsInput
+    } else if limited {
+        Activity::Limited
+    } else if any(Activity::Failed) {
+        Activity::Failed
+    } else {
+        Activity::Quiet
+    }
+}
+
+fn limit_reply(text: &str) -> bool {
+    text.chars().count() <= MAX_LIMIT_REPLY && is_limit_message(text)
+}
+
+/// How a chat's last turn ended: on a usage limit, on an error, or normally.
+pub fn ended_activity(items: &[Item]) -> Activity {
+    let last = items
+        .iter()
+        .rev()
+        .take_while(|i| !matches!(i, Item::User { .. }))
+        .find(|i| matches!(i, Item::Text { .. } | Item::Tool { .. } | Item::Notice { error: true, .. }));
+    match last {
+        Some(Item::Notice { text, .. }) if is_limit_message(text) => Activity::Limited,
+        Some(Item::Notice { .. }) => Activity::Failed,
+        Some(Item::Text { text, .. }) if limit_reply(text) => Activity::Limited,
+        _ => Activity::Quiet,
+    }
+}
+
+/// A winfer code session's activity. `orchestrator`: only its questions wait for the user (its
+/// approvals are answered for it).
+fn chat_activity(st: &CodeState, orchestrator: bool) -> Activity {
+    if st.paused_until.is_some() {
+        Activity::Limited
+    } else if st.approvals.iter().any(|a| !orchestrator || !a.questions.is_empty()) {
+        Activity::NeedsInput
+    } else if st.busy {
+        Activity::Working
+    } else {
+        match ended_activity(&st.items) {
+            Activity::Quiet if st.exited.is_some() => Activity::Failed,
+            ended => ended,
+        }
+    }
 }
 
 /// Remembers the worktrees of the task's agent panes; true when one is new. A tile of another
@@ -287,6 +411,12 @@ pub(super) struct Home {
     remote_calls: HashMap<String, String>,
     /// Panes on paired machines the conductor started or messaged.
     pub follows: super::home_follow::Follows,
+    /// When tasks were last started or messaged (for [`STARTUP_GRACE`]).
+    poked: HashMap<String, Instant>,
+    /// Forked tasks whose orchestrator stopped with an error, until it starts again.
+    failed_forks: HashSet<String>,
+    /// What the cards showed at the last tick, to repaint when it changes.
+    statuses: HashMap<String, Shown>,
 }
 
 struct Orch {
@@ -557,6 +687,8 @@ impl Root {
             self.home.remote_watch.remove(id);
             self.home.pending_remote.remove(id);
             self.home.remote_calls.retain(|_, task| task != id);
+            self.home.poked.remove(id);
+            self.home.failed_forks.remove(id);
             self.stop_fork(id, cx);
         }
         if changed || !gone.is_empty() {
@@ -690,6 +822,7 @@ impl Root {
         let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, _subscriptions: subscriptions };
         match home_pane(pane_id) {
             Some(HomePane::Task(t)) => {
+                self.home.failed_forks.remove(t);
                 self.home.forks.insert(t.to_string(), orch);
             }
             _ => self.home.conductor = Some(orch),
@@ -1044,7 +1177,13 @@ impl Root {
         let Some(which) = home_pane(pane_id) else { return false };
         let gone = match which {
             HomePane::Conductor => self.home.conductor.take(),
-            HomePane::Task(t) => self.home.forks.remove(t),
+            HomePane::Task(t) => {
+                let busy = self.home.forks.get(t).is_some_and(|o| o.model.read(cx).state.busy);
+                if code != 0 || busy {
+                    self.home.failed_forks.insert(t.to_string());
+                }
+                self.home.forks.remove(t)
+            }
         };
         if let Some(o) = gone {
             SESSIONS.remove(pane_id);
@@ -1103,6 +1242,64 @@ impl Root {
         }
         self.tick_light_stages(cx);
         self.tick_remote_tasks(cx);
+        let statuses: HashMap<String, Shown> = self.home.tasks.iter().filter(|t| t.stage.open()).map(|t| (t.id.clone(), self.task_status(t, cx))).collect();
+        if self.home.statuses != statuses {
+            self.home.statuses = statuses;
+            cx.notify();
+        }
+    }
+
+    /// What a task's card shows now.
+    pub(super) fn task_status(&self, t: &HomeTask, cx: &App) -> Shown {
+        if !Shown::Stage(t.stage).spins() {
+            return Shown::Stage(t.stage);
+        }
+        let s = self.state.read(cx);
+        let mut units: Vec<Activity> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| self.agent_activity(p, cx)).collect();
+        match t.mode {
+            // The conductor checks a light task's work.
+            TaskMode::Light => {
+                let checking = t.stage == Stage::Checking && self.home.conductor.as_ref().is_some_and(|o| o.model.read(cx).state.busy);
+                units.extend(checking.then_some(Activity::Working));
+            }
+            TaskMode::Fork => match self.home.forks.get(&t.id) {
+                Some(o) => units.push(chat_activity(&o.model.read(cx).state, true)),
+                None => units.extend(self.home.failed_forks.contains(&t.id).then_some(Activity::Failed)),
+            },
+            // Only while its machine is reachable: what it last said may be long over.
+            TaskMode::Remote => {
+                let pane = t.machine.as_ref().filter(|p| crate::connect::get().is_some_and(|c| c.is_up(p))).and_then(|p| self.connect.mirrors.get(p)).and_then(|m| m.panes.iter().find(|p| t.orchestrated_by(p)));
+                units.extend(pane.map(|p| {
+                    let limited = [&p.message, &p.reply].into_iter().flatten().any(|m| limit_reply(m));
+                    pane_activity(p.status, None, limited)
+                }));
+            }
+        }
+        let starting = self.home.pending_remote.get(&t.id).is_some_and(|at| at.elapsed() <= Duration::from_secs(120));
+        let poked = self.home.poked.get(&t.id).is_some_and(|at| at.elapsed() < STARTUP_GRACE);
+        shown_stage(t.stage, &units, starting || poked)
+    }
+
+    fn agent_activity(&self, pane: &Pane, cx: &App) -> Activity {
+        if self.state.read(cx).starting.contains_key(&pane.id) {
+            return Activity::Working;
+        }
+        let chat = self.code_models.get(&pane.id).map(|m| chat_activity(&m.read(cx).state, false));
+        let mut status = pane.status;
+        let mut limited = self.usage.wakes.iter().any(|w| w.pane_id == pane.id);
+        if chat.is_none()
+            && ACCOUNT_PROVIDERS.contains(&pane.provider.as_str())
+            && let Some(session) = SESSIONS.get(&pane.id)
+            && is_limit_message(&session.read_text(6))
+        {
+            if status != AgentStatus::Working {
+                limited = true;
+            } else if session.output_age_ms() >= LIMIT_QUIET_MS {
+                // No hook said it stopped, but nothing moves under the limit message.
+                (status, limited) = (AgentStatus::Idle, true);
+            }
+        }
+        pane_activity(status, chat, limited)
     }
 
     fn watch_home_panes(&mut self, orch_pane: &str, cx: &mut Context<Self>) -> Vec<String> {
@@ -1167,7 +1364,9 @@ impl Root {
                 }
                 continue;
             };
-            self.home.pending_remote.remove(&task.id);
+            if self.home.pending_remote.remove(&task.id).is_some() {
+                self.home.poked.insert(task.id.clone(), Instant::now());
+            }
             if task.remote_pane.is_none() {
                 if let Some(t) = self.task_mut(&task.id) {
                     t.remote_pane = Some(pane.id.clone());
@@ -1175,8 +1374,9 @@ impl Root {
                 self.save_home(cx);
             }
             let watch = self.home.remote_watch.entry(task.id.clone()).or_insert_with(|| Watch::new(pane.status));
+            let resumed = pane.status == AgentStatus::Working && watch.seen != AgentStatus::Working;
             let what = watch.tick(pane.status);
-            if pane.status == AgentStatus::Working && task.stage == Stage::Planning {
+            if pane.status == AgentStatus::Working && (task.stage == Stage::Planning || (resumed && matches!(task.stage, Stage::NeedsYou | Stage::Failed))) {
                 self.set_task(&task.id, Some(Stage::Running), None, cx);
             }
             let Some(what) = what else { continue };
@@ -1506,6 +1706,7 @@ impl Root {
         }
         // A new agent for a done task: it's being worked on again.
         reopen(&mut self.home.tasks, task_id);
+        self.home.poked.insert(task_id.to_string(), Instant::now());
         let Some(t) = self.task_mut(task_id) else { return };
         t.panes.push(pane_id.to_string());
         t.updated = now_secs();
@@ -1753,7 +1954,7 @@ impl Root {
                         Some(format!("{} {} ({})", address(ws, p), s.provider_name(&pane.provider), super::agent_api::status_name(pane.status)))
                     })
                     .collect();
-                let mut line = format!("{} · {} · {} · {how} · {}", t.title(), t.stage.label(), t.workspace, t.goal);
+                let mut line = format!("{} · {} · {} · {how} · {}", t.title(), self.task_status(t, cx).label(), t.workspace, t.goal);
                 if let Some(m) = &t.model {
                     line.push_str(&format!(" · model {m}{}", t.effort.as_ref().map(|e| format!(" ({e})")).unwrap_or_default()));
                 }
@@ -1855,6 +2056,7 @@ impl Root {
     }
 
     fn add_task(&mut self, task: HomeTask, cx: &mut Context<Self>) {
+        self.home.poked.insert(task.id.clone(), Instant::now());
         self.home.tasks.push(task);
         self.save_home(cx);
         cx.notify();
@@ -1931,6 +2133,7 @@ impl Root {
             context.trim()
         );
         model.update(cx, |m, cx| m.submit(&text, None, cx));
+        self.home.poked.insert(id.to_string(), Instant::now());
         cx.notify();
         Ok(format!("{} now has its own orchestrator; it reports to you.", task.title()))
     }
@@ -1942,6 +2145,7 @@ impl Root {
             return Err("text is empty".into());
         }
         let message = format!("[Home] {text}");
+        self.home.poked.insert(task.id.clone(), Instant::now());
         match task.mode {
             TaskMode::Fork => {
                 let model = self.fork(&task.id, cx)?;
@@ -2114,7 +2318,7 @@ pub(super) fn scope_to_workspace(s: &mut AppState, ws_id: &str) -> UserFocus {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, remote_pane_open, reopen, current_step, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
+    use super::{AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
     use serde_json::json;
 
     fn user(text: &str) -> Item {
@@ -2269,6 +2473,86 @@ mod tests {
         assert_eq!(light_stage(Stage::Checking, &[Idle]), None);
         assert_eq!(light_stage(Stage::Checking, &[Done]), None);
         assert_eq!(light_stage(Stage::Checking, &[Working]), Some(Stage::Running));
+    }
+
+    /// What a light task's card shows after a tick with its agents at `statuses`.
+    fn light_shows(current: Stage, statuses: &[AgentStatus]) -> Shown {
+        let stage = light_stage(current, statuses).unwrap_or(current);
+        let units: Vec<Activity> = statuses.iter().map(|s| pane_activity(*s, None, false)).collect();
+        shown_stage(stage, &units, false)
+    }
+
+    #[test]
+    fn light_cards_run_only_while_their_agent_works() {
+        use AgentStatus::*;
+        assert_eq!(light_shows(Stage::Running, &[Working]), Shown::Stage(Stage::Running));
+        assert_eq!(light_shows(Stage::Running, &[NeedsInput]), Shown::Stage(Stage::NeedsYou));
+        assert_eq!(light_shows(Stage::Running, &[Error]), Shown::Stage(Stage::Failed));
+        assert_eq!(light_shows(Stage::Running, &[Error, Working]), Shown::Stage(Stage::Running));
+        assert_eq!(light_shows(Stage::Running, &[Idle, Idle]), Shown::Idle);
+        assert_eq!(light_shows(Stage::Running, &[]), Shown::Idle);
+        // Done moves it to checking, which only spins while someone checks.
+        assert_eq!(light_stage(Stage::Running, &[Done]), Some(Stage::Checking));
+        assert_eq!(shown_stage(Stage::Checking, &[Activity::Quiet, Activity::Working], false), Shown::Stage(Stage::Checking));
+        assert_eq!(light_shows(Stage::Running, &[Done]), Shown::Idle);
+        // A usage limit, whatever the status says it ended as.
+        for status in [Idle, Done, Error] {
+            let shown = shown_stage(Stage::Running, &[pane_activity(status, None, true)], false);
+            assert_eq!((shown, shown.label(), shown.spins()), (Shown::Paused, "Paused", false), "{status:?}");
+        }
+        // WinferCode paused on the limit while its status still says working.
+        assert_eq!(pane_activity(Working, Some(Activity::Limited), false), Activity::Limited);
+        assert_eq!(pane_activity(Working, None, true), Activity::Working);
+    }
+
+    #[test]
+    fn a_just_started_task_keeps_its_stage_for_a_moment() {
+        for stage in [Stage::Planning, Stage::Running, Stage::Checking] {
+            assert_eq!(shown_stage(stage, &[Activity::Quiet], true), Shown::Stage(stage));
+            assert_eq!(shown_stage(stage, &[Activity::Quiet], false), Shown::Idle);
+        }
+        assert_eq!(shown_stage(Stage::Running, &[Activity::Limited], true), Shown::Paused);
+        assert_eq!(shown_stage(Stage::Running, &[Activity::Failed], true), Shown::Stage(Stage::Failed));
+        for stage in [Stage::NeedsYou, Stage::Ready, Stage::Merged, Stage::Failed, Stage::Cancelled] {
+            for unit in [Activity::Working, Activity::Limited, Activity::Failed, Activity::Quiet] {
+                assert_eq!(shown_stage(stage, &[unit], false), Shown::Stage(stage));
+            }
+        }
+    }
+
+    #[test]
+    fn forked_cards_follow_the_orchestrator_and_its_workers() {
+        use Activity::{Limited, Quiet, Working};
+        let running = Shown::Stage(Stage::Running);
+        let idle_worker = pane_activity(AgentStatus::Idle, None, false);
+        let done_worker = pane_activity(AgentStatus::Done, None, false);
+        assert_eq!(shown_stage(Stage::Running, &[idle_worker, done_worker, Working], false), running);
+        let limit = [user("go"), Item::Notice { key: String::new(), text: "You've hit your 5-hour limit · resets 5pm".into(), error: true }];
+        assert_eq!(ended_activity(&limit), Limited);
+        let shown = shown_stage(Stage::Running, &[idle_worker, Limited], false);
+        assert_eq!((shown, shown.spins()), (Shown::Paused, false));
+        // After a restart: no orchestrator session, dormant workers.
+        let shown = shown_stage(Stage::Running, &[idle_worker, Quiet], false);
+        assert_eq!((shown, shown.spins()), (Shown::Idle, false));
+        // A worker resumes.
+        let resumed = pane_activity(AgentStatus::Working, None, false);
+        assert_eq!(shown_stage(Stage::Running, &[resumed, Limited], false), running);
+    }
+
+    #[test]
+    fn a_chats_last_turn_says_how_it_ended() {
+        let error = |text: &str| Item::Notice { key: String::new(), text: text.into(), error: true };
+        assert_eq!(ended_activity(&[user("x"), error("API error 500")]), Activity::Failed);
+        assert_eq!(ended_activity(&[user("x"), said("You've hit your weekly limit")]), Activity::Limited);
+        // Recovered since: a later reply, or a new message.
+        assert_eq!(ended_activity(&[user("x"), error("API error 500"), said("Done.")]), Activity::Quiet);
+        assert_eq!(ended_activity(&[user("x"), error("Usage limit reached"), user("continue")]), Activity::Quiet);
+
+        let mut st = super::CodeState::default();
+        st.busy = true;
+        assert_eq!(chat_activity(&st, true), Activity::Working);
+        st.paused_until = Some(1);
+        assert_eq!(chat_activity(&st, true), Activity::Limited);
     }
 
     #[test]
