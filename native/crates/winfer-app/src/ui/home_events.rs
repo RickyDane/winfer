@@ -3,7 +3,9 @@
 //! as expandable cards, the app's own prompts as muted dividers, and "[silent]" answers hidden
 //! (their event shows "handled"). Only the rendering changes: the orchestrator got the raw text.
 
-use super::code_view::{DisplayRow, Env, OpenLink, alpha, enter, link_chips, md_style, toggle_body, toggle_chevron};
+use super::code_view::{DisplayRow, EdgeFade, Env, OpenLink, alpha, enter, link_chips, md_style, paint_bottom_edge_fade, toggle_body, toggle_chevron};
+use std::cell::Cell;
+use std::rc::Rc;
 use crate::code::home_event::{self, EventKind, HomeEvent};
 use crate::code::state::Item;
 use crate::theme::Colors;
@@ -237,6 +239,117 @@ fn event_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> AnyE
         .into_any_element()
 }
 
+/// Collapsed height cap for task report cards.
+const REPORT_COLLAPSED_MAX_H: f32 = 64.0;
+
+/// Max non-empty lines parsed into the collapsed report preview (preserving blank lines so
+/// markdown blocks like tables and paragraphs keep their structure while still clipping at
+/// [`REPORT_COLLAPSED_MAX_H`]).
+const REPORT_PREVIEW_LINES: usize = 6;
+
+/// Visual overflow tolerance in px before treating a collapsed report body as clipped.
+const REPORT_OVERFLOW_EPS: f32 = 0.5;
+
+/// Eased bottom fade painted over a collapsed report card when more content lies beneath.
+const REPORT_BOTTOM_FADE: EdgeFade = EdgeFade {
+    height: 28.0,
+    max_share: 0.48,
+    alphas: [1.0, 0.80, 0.48, 0.16, 0.0],
+};
+
+/// Slices `detail` for a collapsed report preview, keeping up to `max_non_empty` non-empty lines
+/// and preserving blank lines between them. Returns `(preview, truncated)`.
+fn report_preview(detail: &str, max_non_empty: usize) -> (String, bool) {
+    let mut out: Vec<&str> = Vec::new();
+    let mut pending_blank: Vec<&str> = Vec::new();
+    let mut non_empty = 0usize;
+    for line in detail.lines() {
+        if line.trim().is_empty() {
+            if non_empty > 0 {
+                pending_blank.push(line);
+            }
+            continue;
+        }
+        if non_empty >= max_non_empty {
+            return (out.join("\n"), true);
+        }
+        out.append(&mut pending_blank);
+        out.push(line);
+        non_empty += 1;
+    }
+    (out.join("\n"), false)
+}
+
+/// Whether a report card body should paint a bottom fade gradient: only when collapsed (`!open`)
+/// AND either the preview truncated `e.detail` or the laid-out content bottom extends past the
+/// clipped container's bottom edge.
+fn report_has_more_content(open: bool, truncated: bool, content_bottom: Option<Pixels>, container_bottom: Pixels) -> bool {
+    if open {
+        return false;
+    }
+    if truncated {
+        return true;
+    }
+    content_bottom.is_some_and(|cb| cb > container_bottom + px(REPORT_OVERFLOW_EPS))
+}
+
+/// Wraps a collapsed report body at [`REPORT_COLLAPSED_MAX_H`], measures the inner content's
+/// unconstrained bottom edge during prepaint, and paints a bottom fade to `fade_color` during
+/// paint only when `truncated` or visual clipping actually occurs.
+fn collapsed_report_body(
+    content: impl IntoElement,
+    truncated: bool,
+    fade_color: Hsla,
+    scale: f32,
+    text_color: Hsla,
+    on_fade_decision: Option<Rc<Cell<Option<bool>>>>,
+) -> Div {
+    let content_bottom: Rc<Cell<Option<Pixels>>> = Rc::new(Cell::new(None));
+    let measure_bottom = content_bottom.clone();
+    let inner = div()
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .child(content)
+        .child(
+            canvas(
+                move |bounds, _, _| measure_bottom.set(Some(bounds.bottom())),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        );
+    let fade_overlay = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let show = report_has_more_content(false, truncated, content_bottom.get(), bounds.bottom());
+            if let Some(slot) = &on_fade_decision {
+                slot.set(Some(show));
+            }
+            if show {
+                paint_bottom_edge_fade(bounds, fade_color, REPORT_BOTTOM_FADE, window);
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+    div()
+        .relative()
+        .w_full()
+        .flex()
+        .flex_col()
+        .pl(px(36.0))
+        .pr_3()
+        .pb_2p5()
+        .max_h(px(REPORT_COLLAPSED_MAX_H))
+        .overflow_hidden()
+        .text_size(px(12.5 * scale))
+        .line_height(relative(1.55))
+        .text_color(text_color)
+        .child(inner)
+        .child(fade_overlay)
+}
+
 /// A task orchestrator's report: "Task 7 · report", the first lines, expandable to the full markdown.
 fn report_card(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> AnyElement {
     let c = env.c;
@@ -261,10 +374,10 @@ fn report_card(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> An
         .when(handled, |d| d.child(div().text_size(px(10.5)).text_color(c.subtle).child("handled")))
         .child(div().text_size(px(11.0)).text_color(c.subtle).child(hhmm(at)))
         .child(toggle_chevron(&key, open, toggled, c.subtle));
-    let body_md = if open || matches!(toggled, Some((_, false))) {
-        e.detail.clone()
+    let (body_md, truncated) = if open || matches!(toggled, Some((_, false))) {
+        (e.detail.clone(), false)
     } else {
-        e.detail.lines().filter(|l| !l.trim().is_empty()).take(3).collect::<Vec<_>>().join("\n")
+        report_preview(&e.detail, REPORT_PREVIEW_LINES)
     };
     let md = TextView::markdown(SharedString::from(format!("cw-evmd-{id}-{open}")), SharedString::from(body_md)).style(md_style(c)).selectable(open).on_link_click({
         let view = env.view.clone();
@@ -274,8 +387,11 @@ fn report_card(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> An
         }
     });
     let md = link_chips(env, &key, md);
-    let body = div().pl(px(36.0)).pr_3().pb_2p5().text_size(px(12.5 * env.scale)).line_height(relative(1.55)).text_color(c.muted).child(md)
-        .when(!open, |d| d.max_h(px(64.0)).overflow_hidden());
+    let body = if open {
+        div().pl(px(36.0)).pr_3().pb_2p5().text_size(px(12.5 * env.scale)).line_height(relative(1.55)).text_color(c.muted).child(md)
+    } else {
+        collapsed_report_body(md, truncated, c.raised, env.scale, c.muted, None)
+    };
     div().w_full().flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised).overflow_hidden().text_size(px(12.5 * env.scale))
         .child(head)
         .child(if toggled.is_some() { toggle_body(&key, toggled, body) } else { body.into_any_element() })
@@ -349,7 +465,11 @@ pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's `test` attribute would shadow the std one.
-    use super::{DisplayRow, HomeEvent, Item, fold, home_event, summary};
+    use super::{
+        Cell, DisplayRow, HomeEvent, Item, REPORT_PREVIEW_LINES, Rc, collapsed_report_body, fold, home_event, md_style, report_has_more_content, report_preview, summary,
+    };
+    use gpui_kit::component::text::TextView;
+    use gpui_kit::{Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, px};
 
     fn user(k: &str, text: &str) -> Item {
         Item::User { key: k.into(), text: text.into(), at: 1, images: Vec::new() }
@@ -408,5 +528,85 @@ mod tests {
             .map(|t| home_event::parse(t).unwrap())
             .collect();
         assert_eq!(summary(&evs.iter().collect::<Vec<_>>()), "5 events · 2 done · 1 needs input · 2 errors");
+    }
+
+    #[test]
+    fn report_preview_preserves_markdown_blocks_and_tracks_truncation() {
+        let short = "\n\nAll tests passed.\n\n";
+        assert_eq!(report_preview(short, REPORT_PREVIEW_LINES), ("All tests passed.".into(), false));
+
+        let with_table = "Summary.\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
+        let (preview, truncated) = report_preview(with_table, REPORT_PREVIEW_LINES);
+        assert!(!truncated);
+        assert_eq!(preview, with_table);
+
+        let long = (1..=10).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
+        let (preview, truncated) = report_preview(&long, REPORT_PREVIEW_LINES);
+        assert!(truncated);
+        assert_eq!(preview.lines().count(), REPORT_PREVIEW_LINES);
+    }
+
+    #[test]
+    fn report_fade_decision_covers_all_states() {
+        // Short report that fits cleanly inside the collapsed box.
+        assert!(!report_has_more_content(false, false, Some(px(40.0)), px(64.0)));
+        assert!(!report_has_more_content(false, false, Some(px(64.4)), px(64.0)));
+        assert!(!report_has_more_content(false, false, None, px(64.0)));
+
+        // Multi-line truncated report always fades when collapsed.
+        assert!(report_has_more_content(false, true, Some(px(40.0)), px(64.0)));
+        assert!(report_has_more_content(false, true, None, px(64.0)));
+
+        // Visually overflowing report (not line-truncated, but laid-out height exceeds 64px).
+        assert!(report_has_more_content(false, false, Some(px(96.0)), px(64.0)));
+
+        // Expanded report never fades, regardless of truncation or overflow.
+        assert!(!report_has_more_content(true, true, Some(px(200.0)), px(64.0)));
+        assert!(!report_has_more_content(true, false, Some(px(200.0)), px(64.0)));
+    }
+
+    struct ReportPreviewHarness {
+        detail: String,
+        fade_shown: Rc<Cell<Option<bool>>>,
+    }
+
+    impl Render for ReportPreviewHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let c = crate::theme::colors("dark");
+            let (body_md, truncated) = report_preview(&self.detail, REPORT_PREVIEW_LINES);
+            let md = TextView::markdown(SharedString::from("test-report-md"), SharedString::from(body_md)).style(md_style(c));
+            div().w(px(360.0)).child(collapsed_report_body(md, truncated, c.raised, 1.0, c.muted, Some(self.fade_shown.clone())))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn collapsed_report_measures_real_overflow_in_gpui(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let run = |cx: &mut gpui_kit::TestAppContext, detail: &str| {
+            let fade_shown = Rc::new(Cell::new(None));
+            let (_, vcx) = cx.add_window_view(|_, _| ReportPreviewHarness { detail: detail.into(), fade_shown: fade_shown.clone() });
+            for _ in 0..3 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+            fade_shown.get().expect("fade overlay painted")
+        };
+
+        // Short single-line report fits inside 64px -> no fade.
+        assert!(!run(cx, "Done — all checks passed."));
+
+        // Visually overflowing markdown table (<= REPORT_PREVIEW_LINES, so not truncated) -> fade shown.
+        let table = "Summary:\n\n| Crate | Status |\n| --- | --- |\n| winfer-app | ok |\n| gpui-kit | ok |";
+        assert!(run(cx, table));
+
+        // Long wrapping single paragraph (1 line, not truncated) -> fade shown.
+        let wrapping = "This single paragraph is long enough that it wraps across many visual lines inside the 360px card container and therefore exceeds the 64px collapsed preview height even though it is only one source line.";
+        assert!(run(cx, wrapping));
+
+        // Multi-line truncated report -> fade shown.
+        let many_lines = (1..=12).map(|i| format!("- item {i}")).collect::<Vec<_>>().join("\n");
+        assert!(run(cx, &many_lines));
     }
 }

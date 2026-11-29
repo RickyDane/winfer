@@ -2057,20 +2057,21 @@ fn paint_scroll_edge_fades(bounds: Bounds<Pixels>, handle: &ScrollHandle, color:
     paint_scroll_edge_fades_with(bounds, handle, color, EdgeFade { height: WORK_GROUP_FADE_H, max_share: 0.42, alphas: [1.0, 0.80, 0.48, 0.16, 0.0] }, window);
 }
 
-/// How tall and strong [`paint_scroll_edge_fades_with`] paints: at most `height` px or `max_share` of
-/// the box, with `alphas` from the clipped edge inwards.
+/// How tall and strong [`paint_edge_fades`] / [`paint_scroll_edge_fades_with`] paints: at most
+/// `height` px or `max_share` of the box, with `alphas` from the clipped edge inwards.
+#[derive(Clone, Copy)]
 pub(crate) struct EdgeFade {
     pub height: f32,
     pub max_share: f32,
     pub alphas: [f32; 5],
 }
 
-pub(crate) fn paint_scroll_edge_fades_with(bounds: Bounds<Pixels>, handle: &ScrollHandle, color: Hsla, fade: EdgeFade, window: &mut Window) {
+/// Paint eased 4-band top and/or bottom edge fades inside `bounds` with strengths in `0.0..=1.0`.
+pub(crate) fn paint_edge_fades(bounds: Bounds<Pixels>, top_strength: f32, bottom_strength: f32, color: Hsla, fade: EdgeFade, window: &mut Window) {
     let h = bounds.size.height / px(1.0);
     if h <= 4.0 {
         return;
     }
-    let (top_s, bot_s) = scroll_edge_fade_strengths(handle.offset().y / px(1.0), handle.max_offset().y / px(1.0));
     let fade_h = fade.height.min(h * fade.max_share).round();
     if fade_h <= 1.0 {
         return;
@@ -2080,7 +2081,7 @@ pub(crate) fn paint_scroll_edge_fades_with(bounds: Bounds<Pixels>, handle: &Scro
     #[allow(non_snake_case)]
     let ALPHAS = fade.alphas;
 
-    if top_s > 0.001 {
+    if top_strength > 0.001 {
         let top_y = bounds.origin.y / px(1.0);
         for i in 0..4 {
             let (y0, y1) = (top_y + ys[i], top_y + ys[i + 1]);
@@ -2092,14 +2093,14 @@ pub(crate) fn paint_scroll_edge_fades_with(bounds: Bounds<Pixels>, handle: &Scro
                 band,
                 linear_gradient(
                     180.0,
-                    linear_color_stop(alpha(color, ALPHAS[i] * top_s), 0.0),
-                    linear_color_stop(alpha(color, ALPHAS[i + 1] * top_s), 1.0),
+                    linear_color_stop(alpha(color, ALPHAS[i] * top_strength), 0.0),
+                    linear_color_stop(alpha(color, ALPHAS[i + 1] * top_strength), 1.0),
                 ),
             ));
         }
     }
 
-    if bot_s > 0.001 {
+    if bottom_strength > 0.001 {
         let bot_y = (bounds.origin.y + bounds.size.height) / px(1.0);
         for i in 0..4 {
             let (y0, y1) = (bot_y - ys[i + 1], bot_y - ys[i]);
@@ -2111,12 +2112,22 @@ pub(crate) fn paint_scroll_edge_fades_with(bounds: Bounds<Pixels>, handle: &Scro
                 band,
                 linear_gradient(
                     180.0,
-                    linear_color_stop(alpha(color, ALPHAS[i + 1] * bot_s), 0.0),
-                    linear_color_stop(alpha(color, ALPHAS[i] * bot_s), 1.0),
+                    linear_color_stop(alpha(color, ALPHAS[i + 1] * bottom_strength), 0.0),
+                    linear_color_stop(alpha(color, ALPHAS[i] * bottom_strength), 1.0),
                 ),
             ));
         }
     }
+}
+
+/// Paint a full-strength eased bottom edge fade inside `bounds`.
+pub(crate) fn paint_bottom_edge_fade(bounds: Bounds<Pixels>, color: Hsla, fade: EdgeFade, window: &mut Window) {
+    paint_edge_fades(bounds, 0.0, 1.0, color, fade, window);
+}
+
+pub(crate) fn paint_scroll_edge_fades_with(bounds: Bounds<Pixels>, handle: &ScrollHandle, color: Hsla, fade: EdgeFade, window: &mut Window) {
+    let (top_s, bot_s) = scroll_edge_fade_strengths(handle.offset().y / px(1.0), handle.max_offset().y / px(1.0));
+    paint_edge_fades(bounds, top_s, bot_s, color, fade, window);
 }
 
 /// Vertically scrollable body for an expanded compacted work group: caps at `max_h`,
