@@ -1992,7 +1992,11 @@ mod tests {
         assert_eq!(a, ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it."));
         assert_ne!(a, ack_file(dir, "other", FISH_MODEL, "en", "On it."));
         assert_ne!(a, ack_file(dir, DEFAULT_VOICE, "s1", "en", "On it."));
-        assert!(ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "de", "Bin dran.").to_string_lossy().contains("/de-"));
+        assert!(ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "de", "Bin dran.")
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("de-"));
         assert!(acks("de").iter().chain(acks("en")).all(|a| !a.to_lowercase().contains("sir")));
         assert!(acks("en").iter().all(|a| speakable(a) == *a));
     }
