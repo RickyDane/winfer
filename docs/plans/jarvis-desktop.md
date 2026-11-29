@@ -514,8 +514,8 @@ Ursprüngliche Fragen:
 | 1 – Blase | in Arbeit | |
 | 2 – Desktop-Karten | offen | |
 | 3 – Zuhören & Proaktiv | offen | |
-| 4 – Gedächtnis | Kern (winfer-core) in Arbeit | |
-| 5 – Sicherheit, Overlay & Steuerung | offen | |
+| 4 – Gedächtnis | Kern gemergt (`winfer-core/src/memory`: Dateien, index.jsonl, Vorschlagspuffer, Geheimnis-Filter, Löschmarken, Abgleich-Logik); App-Anbindung und Connect offen | |
+| 5 – Sicherheit, Overlay & Steuerung | Richtlinien-Kern (winfer-core) in Arbeit | |
 | 7 – Beobachten | offen | |
 | 8 – Alles lokal | Lizenzprüfung TTS fertig (`jarvis-tts-lizenzen.md`: sherpa-onnx ≥ 2.0 ohne espeak-ng, thorsten-medium + ljspeech-medium, Download bei Bedarf) | |
 | 6 – Plattform-Parität | offen | |
