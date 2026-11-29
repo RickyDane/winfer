@@ -26,7 +26,7 @@ pub const DEFAULT_VOICE: &str = "05b36da8574341d0803391491850db20";
 const KEY_SERVICE: &str = "dev.winfer.app.voice";
 const KEY_NAME: &str = "FISH_API_KEY";
 /// Spoken in Settings' Test.
-pub const TEST_SENTENCE: &str = "Winfer voice check. Ready when you are.";
+pub const TEST_SENTENCE: &str = "Voice check, sir. All systems are, as ever, ready when you are.";
 const ROLE: &str = include_str!("../assets/spoken-role.txt");
 /// The OpenAI model for the rewrite when only the voice assistant's API key is there.
 const API_MODEL: &str = "gpt-6-luna";
@@ -311,7 +311,7 @@ fn sentence(e: &Event, lang: &str) -> String {
         (Kind::Finished, false) => format!("{who} is done."),
         (Kind::Finished, true) => format!("{who} ist fertig."),
         (Kind::NeedsInput, false) => format!("{who} needs your input."),
-        (Kind::NeedsInput, true) => format!("{who} braucht deine Eingabe."),
+        (Kind::NeedsInput, true) => format!("{who} braucht Ihre Eingabe."),
         (Kind::Failed, false) => format!("{who} ran into a problem."),
         (Kind::Failed, true) => format!("{who} hat ein Problem."),
         (Kind::TaskReady, false) => format!("{task} is ready."),
@@ -319,7 +319,7 @@ fn sentence(e: &Event, lang: &str) -> String {
         (Kind::TaskMerged, false) => format!("{task} is merged."),
         (Kind::TaskMerged, true) => format!("{task} ist gemergt."),
         (Kind::TaskNeedsYou, false) => format!("{task} needs you."),
-        (Kind::TaskNeedsYou, true) => format!("{task} braucht dich."),
+        (Kind::TaskNeedsYou, true) => format!("{task} braucht Sie."),
         (Kind::TaskFailed, false) => format!("{task} failed."),
         (Kind::TaskFailed, true) => format!("{task} ist fehlgeschlagen."),
         (Kind::TaskReport, false) => format!("There's news on {task}."),
@@ -330,7 +330,7 @@ fn sentence(e: &Event, lang: &str) -> String {
             let about = about.trim().trim_end_matches(['.', '!', '?']);
             match (about.is_empty(), de) {
                 (true, false) => "You have a reminder.".into(),
-                (true, true) => "Du hast eine Erinnerung.".into(),
+                (true, true) => "Sie haben eine Erinnerung.".into(),
                 (false, false) => format!("Reminder: {about}."),
                 (false, true) => format!("Erinnerung: {about}."),
             }
@@ -363,8 +363,8 @@ pub fn template(batch: &[Event], lang: &str) -> String {
                 (false, 1) => format!("{n} updates are in, and one of them needs you."),
                 (false, w) => format!("{n} updates are in, and {w} of them need you."),
                 (true, 0) => format!("Es gibt {n} neue Updates."),
-                (true, 1) => format!("Es gibt {n} neue Updates, und eins braucht dich."),
-                (true, w) => format!("Es gibt {n} neue Updates, und {w} davon brauchen dich."),
+                (true, 1) => format!("Es gibt {n} neue Updates, und eins braucht Sie."),
+                (true, w) => format!("Es gibt {n} neue Updates, und {w} davon brauchen Sie."),
             });
             said.join(" ")
         }
@@ -1564,10 +1564,10 @@ mod tests {
         assert_eq!(template(&[task(Kind::TaskReport, 4), task(Kind::TaskReady, 4)], "en"), "Task 4 is ready.");
         let many: Vec<Event> = (1..=5).map(|i| pane(if i == 1 { Kind::NeedsInput } else { Kind::Finished }, &format!("p{i}"), i)).collect();
         assert_eq!(template(&many, "en"), "5 updates are in, and one of them needs you.");
-        assert_eq!(template(&many, "de"), "Es gibt 5 neue Updates, und eins braucht dich.");
+        assert_eq!(template(&many, "de"), "Es gibt 5 neue Updates, und eins braucht Sie.");
         let reminder = |d: &str| Event { kind: Kind::Reminder, source: "r".into(), agent: None, pane: None, task: None, detail: Some(d.into()) };
         assert_eq!(template(&[reminder("Check the build of src/main.rs at 5.")], "en"), "Reminder: Check the build of at 5.");
-        assert_eq!(template(&[reminder("`x`")], "de"), "Du hast eine Erinnerung.");
+        assert_eq!(template(&[reminder("`x`")], "de"), "Sie haben eine Erinnerung.");
     }
 
     #[test]
@@ -1607,6 +1607,57 @@ mod tests {
         set_api_key(Some(" ".into())).unwrap();
         assert!(!has_api_key());
         assert_eq!(key_store::get(KEY_SERVICE, KEY_NAME), Err("not found".into()));
+    }
+
+    /// Both prompts are the same character, and the live one keeps its working rules.
+    #[test]
+    fn both_voices_are_jarvis_and_keep_their_rules() {
+        let live = include_str!("../assets/live-role.txt");
+        for role in [ROLE, live] {
+            assert!(role.contains("JARVIS") && role.to_lowercase().contains("\"sir\"") && role.contains("Sie"), "{role}");
+            assert!(role.contains("Aufgabe 4 ist gemergt, Sir."));
+        }
+        for rule in ["orchestrate", "remind", "confirmed: true", "\"cloud\" means Claude", "[winfer] Reminder", "no markdown", "Never joke about real trouble"] {
+            assert!(live.contains(rule), "live role lost: {rule}");
+        }
+        for rule in ["no questions back", "ids, hashes", "Put what needs the user first"] {
+            assert!(ROLE.contains(rule), "spoken role lost: {rule}");
+        }
+    }
+
+    /// Prints what the prompts make real models say (no keychain: winfer's LLM providers, as
+    /// spoken updates use them). `cargo test -p winfer-app jarvis_samples -- --ignored --nocapture`
+    #[test]
+    #[ignore = "calls real models"]
+    fn jarvis_samples() {
+        let providers: Vec<String> = std::env::var("WINFER_SAMPLE_LLM").unwrap_or_else(|_| "chatgpt,claude".into()).split(',').map(str::to_string).collect();
+        let ev = |kind, task: Option<&str>, agent: Option<&str>, pane: Option<usize>, detail: Option<&str>| Event { kind, source: "t".into(), task: task.map(Into::into), agent: agent.map(Into::into), pane, detail: detail.map(Into::into) };
+        let batches: Vec<(&str, Vec<Event>)> = vec![
+            ("en", vec![ev(Kind::TaskMerged, Some("Task 4"), None, None, Some("merged after three attempts; the first two failed review"))]),
+            ("en", vec![ev(Kind::Failed, None, Some("Codex"), Some(2), Some("cargo build failed again, same linker error as an hour ago"))]),
+            ("en", vec![ev(Kind::NeedsInput, None, Some("Claude Code"), Some(3), Some("Would you like me to proceed with deleting the old migration files? (y/n)"))]),
+            ("de", vec![ev(Kind::TaskMerged, Some("Task 7"), None, None, Some("nach drei Anläufen gemergt"))]),
+        ];
+        for (lang, batch) in batches {
+            let config = Config { llm: providers.clone(), lang: if lang == "de" { "de" } else { "en" }, ..Default::default() };
+            match rewrite(&batch, &config) {
+                Ok((text, by)) => println!("SPOKEN [{lang}, {by}]: {text}"),
+                Err(e) => println!("SPOKEN [{lang}] failed: {e}"),
+            }
+        }
+        let live = include_str!("../assets/live-role.txt");
+        for user in ["[winfer] Orchestrator: The nightly build on main failed again, in the integration tests, for the second time today. Task 4 was merged an hour ago after three attempts.", "Is Claude in pane 3 still waiting for me?\n[winfer] read_pane result: pane 3 (Claude Code) is waiting: \"Would you like me to proceed with deleting the old migration files? (y/n)\""] {
+            for p in &providers {
+                let req = serde_json::from_value(json!({ "provider": p, "model": "", "system": live, "user": user, "fast": true })).unwrap();
+                match tauri::async_runtime::block_on(winfer_backend::llm::llm_compose(req)) {
+                    Ok(t) => {
+                        println!("LIVE [{p}]: {}", t.trim());
+                        break;
+                    }
+                    Err(e) => println!("LIVE [{p}] failed: {}", e.lines().next().unwrap_or_default()),
+                }
+            }
+        }
     }
 
     #[test]
