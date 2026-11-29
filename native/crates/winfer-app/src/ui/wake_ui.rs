@@ -248,7 +248,7 @@ impl Root {
             return;
         }
         // An answer can go on playing long after the model finished it.
-        let busy = self.voice_busy() || crate::playback::is_playing() || self.wake.target.is_some() || self.orchestrator_step(cx).is_some();
+        let busy = self.voice_busy() || crate::playback::is_playing() || crate::spoken::live_active() || self.wake.target.is_some() || self.orchestrator_step(cx).is_some();
         if self.wake.idle.as_mut().is_some_and(|i| i.expired(Instant::now(), busy)) {
             self.wake.idle = None;
             self.stop_voice(cx);

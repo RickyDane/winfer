@@ -5,22 +5,23 @@ use serde_json::{Value, json};
 
 pub const RATE: u32 = 24_000;
 pub const DEFAULT_MODEL: &str = "gpt-realtime";
-pub const DEFAULT_VOICE: &str = "marin";
 pub const URL: &str = "wss://api.openai.com/v1/realtime";
 
 pub fn url(model: &str) -> String {
     format!("{URL}?model={}", if model.trim().is_empty() { DEFAULT_MODEL } else { model.trim() })
 }
 
-/// The session the model runs: its instructions, tools and how it hears and speaks. A `bare`
+/// The session the model runs: its instructions, tools and how it hears. It answers in text only:
+/// winfer speaks the text itself, in its Fish Audio voice (`spoken`), never in OpenAI's. A `bare`
 /// session has none of the extras (the last thing tried when OpenAI fails the fuller ones).
-pub fn session(instructions: &str, tools: &[Value], voice: &str, bare: bool) -> Value {
+pub fn session(instructions: &str, tools: &[Value], bare: bool) -> Value {
     if bare {
-        return json!({ "type": "realtime", "instructions": instructions });
+        return json!({ "type": "realtime", "instructions": instructions, "output_modalities": ["text"] });
     }
     let mut s = json!({
         "type": "realtime",
         "instructions": instructions,
+        "output_modalities": ["text"],
         "audio": {
             "input": {
                 "format": { "type": "audio/pcm", "rate": RATE },
@@ -28,7 +29,6 @@ pub fn session(instructions: &str, tools: &[Value], voice: &str, bare: bool) -> 
                 "noise_reduction": { "type": "far_field" },
                 "turn_detection": { "type": "semantic_vad", "eagerness": "auto", "create_response": true, "interrupt_response": true },
             },
-            "output": { "format": { "type": "audio/pcm", "rate": RATE }, "voice": if voice.trim().is_empty() { DEFAULT_VOICE } else { voice.trim() } },
         },
     });
     if !tools.is_empty() {
@@ -61,11 +61,6 @@ pub fn response_create() -> Value {
 
 pub fn response_cancel() -> Value {
     json!({ "type": "response.cancel" })
-}
-
-/// Cuts an answer's audio (and transcript) off where the user stopped hearing it.
-pub fn truncate(item_id: &str, audio_end_ms: u64) -> Value {
-    json!({ "type": "conversation.item.truncate", "item_id": item_id, "content_index": 0, "audio_end_ms": audio_end_ms })
 }
 
 /// A function call the model made, from a `response.done`.
@@ -111,17 +106,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_full_session_carries_audio_settings_and_tools() {
+    fn the_full_session_carries_audio_settings_and_tools_and_answers_in_text() {
         let tool = json!({ "type": "function", "name": "list_panes", "description": "", "parameters": { "type": "object", "properties": {} } });
-        let s = session("be brief", &[tool], "cedar", false);
+        let s = session("be brief", &[tool], false);
         assert_eq!(s["type"], "realtime");
-        assert_eq!(s["audio"]["output"]["voice"], "cedar");
         assert_eq!(s["audio"]["input"]["format"]["rate"], 24_000);
         assert_eq!(s["tools"].as_array().map(Vec::len), Some(1));
         assert_eq!(s["tool_choice"], "auto");
-        let bare = session("be brief", &[], "", true);
+        let bare = session("be brief", &[], true);
         assert!(bare.get("audio").is_none() && bare.get("tools").is_none());
-        assert_eq!(session("x", &[], "", false)["audio"]["output"]["voice"], DEFAULT_VOICE);
+        // Never OpenAI's voice: text out, no output voice, in every session.
+        for s in [s, bare] {
+            assert_eq!(s["output_modalities"], json!(["text"]));
+            assert!(s["audio"].get("output").is_none());
+        }
     }
 
     #[test]

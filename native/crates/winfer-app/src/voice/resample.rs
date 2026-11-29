@@ -52,6 +52,7 @@ pub fn to_pcm16(samples: &[f32]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 pub fn from_pcm16(bytes: &[u8]) -> Vec<f32> {
     bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect()
 }

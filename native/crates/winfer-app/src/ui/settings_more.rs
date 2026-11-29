@@ -491,8 +491,9 @@ impl Root {
         let voice_card = panel(c).flex_row().items_center().gap_3().px_3p5().py_2p5()
             .child(div().flex_1().min_w_0().flex().items_center().gap_2p5()
                 .child(list_seg)
-                .child(div().truncate().text_size(px(11.5)).text_color(c.subtle).child(if api == uses_api { "the set your connection uses" } else { "not the set your connection uses" })))
-            .child(voice_select);
+                .child(div().truncate().text_size(px(11.5)).text_color(c.subtle).child(if api { "spoken in winfer's Fish voice (Spoken updates voice), never OpenAI's" } else if api == uses_api { "the set your connection uses" } else { "not the set your connection uses" })))
+            // With an API key, live voice answers in text and winfer speaks it in its Fish voice.
+            .when(!api, |d| d.child(voice_select));
         let custom = self.voice_str("livePrompt", cx).is_some();
         let reset_input = live_prompt.clone();
         let chip = |t: &str| div().px_1p5().rounded_md().bg(c.hover).text_size(px(10.5)).text_color(c.muted).child(t.to_string());

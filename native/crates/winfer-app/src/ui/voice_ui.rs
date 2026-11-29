@@ -4,7 +4,7 @@
 use super::voice_tools::{self, END_CONVERSATION, ORCHESTRATE};
 use super::*;
 use crate::backend;
-use crate::voice::client::{self, Down, Handle, Player, State, Up, Who};
+use crate::voice::client::{self, Down, Handle, State, Up, Who};
 use crate::voice::{io, protocol};
 use serde_json::json;
 use std::sync::Arc;
@@ -64,13 +64,13 @@ pub(super) struct VoiceUi {
     pending_audio: Option<PendingAudio>,
 }
 
-type PendingAudio = (Option<String>, tokio::sync::mpsc::UnboundedSender<Vec<f32>>, Arc<Player>);
+type PendingAudio = (Option<String>, tokio::sync::mpsc::UnboundedSender<Vec<f32>>);
 
-/// Opens the microphone and speakers, after the wake listener has let go of the microphone.
-async fn open_audio((device, capture, player): PendingAudio) -> Result<io::Audio, String> {
+/// Opens the microphone, after the wake listener has let go of it.
+async fn open_audio((device, capture): PendingAudio) -> Result<io::Audio, String> {
     backend::background(move || {
         crate::wake::settle();
-        io::start(device, capture, player)
+        io::start(device, capture)
     })
     .await
     .map_err(|e| e.to_string())
@@ -150,7 +150,7 @@ impl Root {
     fn voice_session(&self, attempt: u8, cx: &App) -> serde_json::Value {
         let prompt = Some(self.live_str("livePrompt", cx)).filter(|p| !p.trim().is_empty()).unwrap_or_else(|| super::settings_more::LIVE_ROLE.to_string());
         let instructions = format!("{}\n\n{}", prompt.trim(), self.voice_summary(cx));
-        protocol::session(&instructions, &self.voice_tool_list(attempt, cx), &self.live_str("liveVoice", cx), attempt >= 2)
+        protocol::session(&instructions, &self.voice_tool_list(attempt, cx), attempt >= 2)
     }
 
     pub(super) fn start_voice(&mut self, attempt: u8, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,13 +181,25 @@ impl Root {
         let device = Some(self.live_str("inputDevice", cx)).filter(|d| !d.is_empty());
         let (up_tx, up_rx) = async_channel::unbounded::<Up>();
         let (cap_tx, cap_rx) = tokio::sync::mpsc::unbounded_channel();
-        let player = Arc::new(Player::default());
-        let mut pending = Some((device, cap_tx, player.clone()));
+        // Replies are spoken in winfer's Fish voice (the spoken-updates one), never OpenAI's.
+        let speech: Arc<dyn client::Speech> = Arc::new(client::Fish { voice: self.live_str("fishVoice", cx) });
+        let mut pending = Some((device, cap_tx));
         // Muted for the wake listener: it keeps the microphone, ours opens on the hand-off.
         // Otherwise the listener lets go first (`open_audio` waits for it).
         let defer = self.voice.muted;
         self.sync_wake_pause();
         cx.notify();
+        if attempt == 0 {
+            // Without a Fish Audio key the replies are only shown.
+            cx.spawn(async move |this, cx| {
+                if !backend::background(crate::spoken::live_can_speak).await.unwrap_or(true) {
+                    let _ = this.update(cx, |this, cx| {
+                        this.toast_action("Live voice answers in text only: add a Fish Audio key (FISHAUDIO_API_KEY) to hear them in winfer's voice.", "Open settings", Command::Settings(Some("voice".into())), cx);
+                    });
+                }
+            })
+            .detach();
+        }
         cx.spawn_in(window, async move |this, cx| {
             let mut audio = None;
             if !defer {
@@ -205,7 +217,7 @@ impl Root {
                 }
                 this.voice.audio = audio;
                 this.voice.pending_audio = pending;
-                this.voice.handle = Some(client::start(client::Config { url, key, session, muted: this.voice.muted }, up_tx, cap_rx, player));
+                this.voice.handle = Some(client::start(client::Config { url, key, session, muted: this.voice.muted }, up_tx, cap_rx, speech));
                 if let Some(text) = this.voice.heard.take() {
                     this.voice_heard(text, cx);
                 }
@@ -307,7 +319,7 @@ impl Root {
         cx.notify();
     }
 
-    /// Opens the microphone and speakers a session started for the wake listener put off.
+    /// Opens the microphone a session started for the wake listener put off.
     fn voice_open_audio(&mut self, cx: &mut Context<Self>) {
         let Some(pending) = self.voice.pending_audio.take() else { return };
         let epoch = self.voice.epoch;

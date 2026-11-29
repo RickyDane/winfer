@@ -3,15 +3,19 @@
 //! Events coalesce for a few seconds, an LLM rewrites the batch into one or two human sentences
 //! (a template when it can't), and one worker thread speaks them, one at a time. The UI side is
 //! `ui/spoken_ui.rs`.
+//!
+//! Everything winfer says goes through the one speaker here: spoken updates and live voice's
+//! replies (text from the Realtime model, spoken sentence by sentence in the same Fish voice). Live
+//! replies come first; a spoken update waits for them, or is dropped once stale.
 
 use winfer_core::reminders::{PREFIX, is_reminder_event};
 use crate::voice::resample::{Resampler, downmix};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const FISH_URL: &str = "https://api.fish.audio/v1/tts";
@@ -491,7 +495,7 @@ fn speak(batch: &[Event], config: &Config) {
     if crate::playback::stopped_since(mark) {
         return;
     }
-    let voice = if config.voice.trim().is_empty() { DEFAULT_VOICE } else { config.voice.trim() };
+    let voice = voice_or_default(&config.voice);
     let tts = Instant::now();
     match fish_tts(&key, voice, &text).and_then(|mp3| {
         trace(|| format!("fish: {} bytes in {} ms", mp3.len(), tts.elapsed().as_millis()));
@@ -594,9 +598,22 @@ fn openai_respond(key: &str, instructions: &str, input: &str) -> Result<String, 
     if text.trim().is_empty() { Err("OpenAI gave no text".into()) } else { Ok(text) }
 }
 
+fn voice_or_default(voice: &str) -> &str {
+    if voice.trim().is_empty() { DEFAULT_VOICE } else { voice.trim() }
+}
+
 /// Speaks `text` in voice `reference_id`: the mp3 bytes.
 pub fn fish_tts(key: &str, reference_id: &str, text: &str) -> Result<Vec<u8>, String> {
-    let body = serde_json::to_vec(&json!({ "text": text, "reference_id": reference_id, "format": "mp3" })).map_err(|e| e.to_string())?;
+    fish_tts_with(key, reference_id, text, None)
+}
+
+/// [`fish_tts`], with Fish's `latency` mode ("balanced": sooner, for live replies).
+fn fish_tts_with(key: &str, reference_id: &str, text: &str, latency: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut body = json!({ "text": text, "reference_id": reference_id, "format": "mp3" });
+    if let Some(l) = latency {
+        body["latency"] = json!(l);
+    }
+    let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let mut res = agent(Duration::from_secs(60))
         .post(FISH_URL)
         .header("Authorization", &format!("Bearer {key}"))
@@ -657,57 +674,475 @@ pub fn decode_mp3(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
     if samples.is_empty() || rate == 0 { Err("the mp3 had no audio".into()) } else { Ok((samples, rate)) }
 }
 
-/// Plays an mp3 on the default output and waits for it to end, or for a barge-in after `mark`
-/// (a [`crate::playback::stops`] value).
+/// Plays a spoken update's mp3 (after any live reply) and waits for it to end, or for a barge-in
+/// after `mark` (a [`crate::playback::stops`] value).
 fn play(mp3: &[u8], mark: u64) -> Result<(), String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use cpal::{Sample, SampleFormat};
-
     let (mono, rate) = decode_mp3(mp3)?;
     if crate::playback::stopped_since(mark) {
         return Ok(());
     }
-    let speaker = cpal::default_host().default_output_device().ok_or("no audio output")?;
-    let config = speaker.default_output_config().map_err(|e| e.to_string())?;
-    let (out_rate, channels) = (config.sample_rate().0, (config.channels() as usize).max(1));
-    let samples = Arc::new(Resampler::new(rate, out_rate).process(&mono));
-    let pos = Arc::new(AtomicUsize::new(0));
-    let next = {
-        let (samples, pos) = (samples.clone(), pos.clone());
-        move || {
-            if crate::playback::stopped_since(mark) {
-                pos.store(samples.len(), Ordering::Relaxed);
-                return 0.0;
-            }
-            let i = pos.fetch_add(1, Ordering::Relaxed);
-            samples.get(i).copied().unwrap_or(0.0)
-        }
-    };
-    let on_error = |e| eprintln!("spoken updates: audio output: {e}");
-    let stream_config = config.config();
-    let stream = match config.sample_format() {
-        SampleFormat::F32 => speaker.build_output_stream(&stream_config, move |data: &mut [f32], _: &_| data.chunks_exact_mut(channels).for_each(|f| f.fill(next())), on_error, None),
-        SampleFormat::I16 => speaker.build_output_stream(&stream_config, move |data: &mut [i16], _: &_| data.chunks_exact_mut(channels).for_each(|f| f.fill(Sample::from_sample(next()))), on_error, None),
-        other => return Err(format!("unsupported output format {other}")),
-    }
-    .map_err(|e| format!("couldn't open the speakers: {e}"))?;
-    let overlapping = crate::playback::is_playing();
-    let audible = crate::playback::playing();
-    stream.play().map_err(|e| e.to_string())?;
-    trace(|| format!("playback start ({:.1} s of audio{})", samples.len() as f64 / out_rate.max(1) as f64, if overlapping { ", WHILE OTHER AUDIO PLAYS" } else { "" }));
-    let length = Duration::from_secs_f64(samples.len() as f64 / out_rate.max(1) as f64);
-    let started = Instant::now();
-    while pos.load(Ordering::Relaxed) < samples.len() && started.elapsed() < length + Duration::from_secs(3) && !crate::playback::stopped_since(mark) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Let the device's buffer drain (not after a barge-in: stop now).
-    if !crate::playback::stopped_since(mark) {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    drop(stream);
-    drop(audible);
-    trace(|| format!("playback end{}", if crate::playback::stopped_since(mark) { " (stopped: barge-in)" } else { "" }));
+    let (done_tx, done) = mpsc::channel::<()>();
+    speaker().push(Lane::Update, Clip { samples: mono, rate, epoch: 0, done: Some(done_tx) }, mark);
+    // The speaker drops the sender when the clip ended (played, cut off or dropped as stale).
+    let _ = done.recv();
     Ok(())
+}
+
+// ───────────────────────── live replies ─────────────────────────
+
+/// Splits a reply streaming in as text into pieces to speak: whole sentences, and the first one
+/// early (at a clause break once it's long enough), so speech starts soon.
+#[derive(Default)]
+pub struct Sentences {
+    buf: String,
+    pieces: usize,
+}
+
+/// The first piece may end at a comma once it has this many characters.
+const FIRST_CLAUSE: usize = 20;
+/// A full stop ends a piece only after this many characters ("Dr. ", "Ok. " at the start stay).
+const MIN_PIECE: usize = 12;
+/// A run without a sentence end is split at a space after this many characters.
+const MAX_PIECE: usize = 240;
+
+impl Sentences {
+    /// Adds a delta of the reply: the pieces it completed.
+    pub fn push(&mut self, delta: &str) -> Vec<String> {
+        self.buf.push_str(delta);
+        let mut out = Vec::new();
+        while let Some(cut) = self.cut() {
+            let piece: String = self.buf.drain(..cut).collect();
+            let piece = piece.trim();
+            if !piece.is_empty() {
+                out.push(piece.to_string());
+                self.pieces += 1;
+            }
+        }
+        out
+    }
+
+    /// The reply is over: what's left.
+    pub fn finish(&mut self) -> Option<String> {
+        let rest = std::mem::take(&mut self.buf);
+        let rest = rest.trim();
+        (!rest.is_empty()).then(|| {
+            self.pieces += 1;
+            rest.to_string()
+        })
+    }
+
+    fn cut(&self) -> Option<usize> {
+        let chars: Vec<(usize, char)> = self.buf.char_indices().collect();
+        let start = chars.iter().position(|(_, c)| !c.is_whitespace())?;
+        for (k, &(i, c)) in chars.iter().enumerate().skip(start) {
+            let len = k - start + 1;
+            let end = i + c.len_utf8();
+            if c == '\n' && len > 1 {
+                return Some(end);
+            }
+            if len >= MAX_PIECE && c.is_whitespace() {
+                return Some(i);
+            }
+            // What follows decides: a space ends it, "3.5" or "e.g" doesn't.
+            let Some(&(_, next)) = chars.get(k + 1) else { break };
+            if !next.is_whitespace() {
+                continue;
+            }
+            let ends = match c {
+                '!' | '?' | '…' => true,
+                '.' => len >= MIN_PIECE && !abbreviation(&self.buf[..i]),
+                ',' | ';' | ':' | '—' | '–' => self.pieces == 0 && len >= FIRST_CLAUSE,
+                _ => false,
+            };
+            if ends {
+                return Some(end);
+            }
+        }
+        None
+    }
+}
+
+/// Whether the word before a full stop is an abbreviation or a number ("z.B.", "Dr.", "3.").
+fn abbreviation(before: &str) -> bool {
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or_default().to_lowercase();
+    word.contains('.') || word.chars().all(|c| c.is_ascii_digit()) || matches!(word.as_str(), "dr" | "mr" | "mrs" | "ms" | "vs" | "nr" | "ca" | "bzw" | "st" | "prof")
+}
+
+/// A piece of a reply as it's spoken: no markdown, code or links (`sanitize`), and a clause stays
+/// a clause (no full stop after a comma).
+pub fn speakable(piece: &str) -> String {
+    // Emphasis inside a word's punctuation ("**Done**:") that `sanitize` leaves.
+    let mut s = sanitize(&piece.replace(['*', '#'], "").replace("__", ""));
+    if piece.trim_end().ends_with([',', ';', ':', '—', '–']) && s.ends_with('.') {
+        s.pop();
+        if !s.ends_with([',', ';', ':']) {
+            s.push(',');
+        }
+    }
+    s
+}
+
+/// A live reply is being written (between the model's response.created and response.done): spoken
+/// updates wait meanwhile.
+static LIVE_OPEN: AtomicBool = AtomicBool::new(false);
+/// Pieces of live replies sent to Fish and not yet queued.
+static LIVE_FETCHING: AtomicUsize = AtomicUsize::new(0);
+/// A live clip is playing.
+static LIVE_PLAYING: AtomicBool = AtomicBool::new(false);
+/// Bumped by [`live_cut`]: what live voice had queued from before is dropped.
+static LIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+struct Piece {
+    text: String,
+    mark: u64,
+    epoch: u64,
+    voice: String,
+}
+
+fn fetcher() -> &'static Mutex<Sender<Piece>> {
+    static FETCHER: OnceLock<Mutex<Sender<Piece>>> = OnceLock::new();
+    FETCHER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Piece>();
+        // Each piece is fetched at once, alongside the others (Fish takes about as long for a
+        // short piece as it takes to play one); they're queued in order as they come back.
+        let spawned = std::thread::Builder::new().name("winfer-live-tts".into()).spawn(move || {
+            for (seq, p) in (0u64..).zip(rx) {
+                let started = std::thread::Builder::new().name("winfer-live-piece".into()).spawn(move || deliver(seq, p.mark, fetch_piece(&p)));
+                if started.is_err() {
+                    deliver(seq, 0, None);
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("live voice: couldn't start the speech thread: {e}");
+        }
+        Mutex::new(tx)
+    })
+}
+
+/// Queues fetched pieces in the order they were said.
+fn deliver(seq: u64, mark: u64, clip: Option<Clip>) {
+    static ORDER: Mutex<(u64, std::collections::BTreeMap<u64, (u64, Option<Clip>)>)> = Mutex::new((0, std::collections::BTreeMap::new()));
+    let Ok(mut order) = ORDER.lock() else { return };
+    order.1.insert(seq, (mark, clip));
+    loop {
+        let next = order.0;
+        let Some((mark, clip)) = order.1.remove(&next) else { break };
+        order.0 += 1;
+        // Queued before the fetch counts as done, so an update can't slip in between.
+        if let Some(clip) = clip {
+            speaker().push(Lane::Live, clip, mark);
+        }
+        LIVE_FETCHING.fetch_sub(1, Ordering::SeqCst);
+    }
+    speaker().wake.notify_all();
+}
+
+fn fetch_piece(p: &Piece) -> Option<Clip> {
+    if p.epoch != LIVE_EPOCH.load(Ordering::SeqCst) || crate::playback::stopped_since(p.mark) {
+        return None;
+    }
+    let key = api_key()?;
+    let started = Instant::now();
+    match fish_tts_with(&key, voice_or_default(&p.voice), &p.text, Some("balanced")).and_then(|mp3| decode_mp3(&mp3)) {
+        Ok((samples, rate)) => {
+            trace(|| format!("live piece in {} ms ({:.1} s): {}", started.elapsed().as_millis(), samples.len() as f64 / rate.max(1) as f64, p.text));
+            Some(Clip { samples, rate, epoch: p.epoch, done: None })
+        }
+        Err(e) => {
+            eprintln!("live voice: {e}");
+            None
+        }
+    }
+}
+
+/// Whether live replies can be spoken (there's a Fish Audio key).
+pub fn live_can_speak() -> bool {
+    api_key().is_some()
+}
+
+/// Speaks a piece of a live reply (from [`Sentences`]) in `voice`, after the pieces before it;
+/// dropped if the user talks over winfer after `mark`.
+pub fn live_say(piece: &str, mark: u64, voice: &str) {
+    let text = speakable(piece);
+    if text.is_empty() {
+        return;
+    }
+    LIVE_FETCHING.fetch_add(1, Ordering::SeqCst);
+    let sent = fetcher().lock().ok().is_some_and(|tx| tx.send(Piece { text, mark, epoch: LIVE_EPOCH.load(Ordering::SeqCst), voice: voice.to_string() }).is_ok());
+    if !sent {
+        LIVE_FETCHING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A live reply is being written (`true`) or done.
+pub fn live_hold(open: bool) {
+    LIVE_OPEN.store(open, Ordering::SeqCst);
+    speaker().wake.notify_all();
+}
+
+/// A live reply is on its way to being heard: fetching, queued or playing.
+pub fn live_active() -> bool {
+    LIVE_FETCHING.load(Ordering::SeqCst) > 0 || LIVE_PLAYING.load(Ordering::SeqCst) || speaker().queue.lock().is_ok_and(|q| q.has_live())
+}
+
+/// Drops whatever live voice has queued or playing (the session ended).
+pub fn live_cut() {
+    LIVE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    LIVE_OPEN.store(false, Ordering::SeqCst);
+    if let Ok(mut q) = speaker().queue.lock() {
+        q.clear_live();
+    }
+    speaker().wake.notify_all();
+}
+
+fn live_coming() -> bool {
+    LIVE_OPEN.load(Ordering::SeqCst) || LIVE_FETCHING.load(Ordering::SeqCst) > 0
+}
+
+// ───────────────────────── the speaker ─────────────────────────
+
+/// Whose a clip is: live voice's replies come first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    Live,
+    Update,
+}
+
+/// How long a spoken update may wait behind live replies before it's no news any more.
+const STALE: Duration = Duration::from_secs(30);
+
+/// Clips waiting to be played, in two lanes: live replies first; spoken updates only when no live
+/// reply is queued or on its way, and not once stale. Each clip has the barge-in mark it dies with.
+pub struct Queue<T> {
+    live: VecDeque<(T, u64)>,
+    updates: VecDeque<(T, u64, Instant)>,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Self { live: VecDeque::new(), updates: VecDeque::new() }
+    }
+}
+
+impl<T> Queue<T> {
+    pub fn push(&mut self, lane: Lane, clip: T, mark: u64, now: Instant) {
+        match lane {
+            Lane::Live => self.live.push_back((clip, mark)),
+            Lane::Update => self.updates.push_back((clip, mark, now)),
+        }
+    }
+
+    /// The next clip to play. `live_coming`: a live reply is still being written or fetched;
+    /// `stopped(mark)`: the user talked over winfer since.
+    pub fn next(&mut self, now: Instant, live_coming: bool, stopped: impl Fn(u64) -> bool) -> Option<(Lane, T, u64)> {
+        self.live.retain(|(_, m)| !stopped(*m));
+        self.updates.retain(|(_, m, at)| !stopped(*m) && now.duration_since(*at) < STALE);
+        if let Some((clip, mark)) = self.live.pop_front() {
+            return Some((Lane::Live, clip, mark));
+        }
+        if live_coming {
+            return None;
+        }
+        self.updates.pop_front().map(|(clip, mark, _)| (Lane::Update, clip, mark))
+    }
+
+    pub fn has_live(&self) -> bool {
+        !self.live.is_empty()
+    }
+
+    pub fn clear_live(&mut self) {
+        self.live.clear();
+    }
+}
+
+struct Clip {
+    samples: Vec<f32>,
+    rate: u32,
+    /// Live clips: the [`LIVE_EPOCH`] they belong to.
+    epoch: u64,
+    /// Dropped when the clip is over (a spoken update waits on it).
+    done: Option<Sender<()>>,
+}
+
+struct Speaker {
+    queue: Mutex<Queue<Clip>>,
+    wake: Condvar,
+}
+
+impl Speaker {
+    fn push(&self, lane: Lane, clip: Clip, mark: u64) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push(lane, clip, mark, Instant::now());
+        }
+        self.wake.notify_all();
+    }
+}
+
+fn speaker() -> &'static Speaker {
+    static SPEAKER: OnceLock<Speaker> = OnceLock::new();
+    static THREAD: OnceLock<()> = OnceLock::new();
+    let s = SPEAKER.get_or_init(|| Speaker { queue: Mutex::new(Queue::default()), wake: Condvar::new() });
+    THREAD.get_or_init(|| {
+        if let Err(e) = std::thread::Builder::new().name("winfer-speaker".into()).spawn(speak_loop) {
+            eprintln!("spoken updates: couldn't start the speaker: {e}");
+        }
+    });
+    s
+}
+
+/// What the output stream plays: the current clip, at the device's rate.
+#[derive(Default)]
+struct Current {
+    samples: Arc<Vec<f32>>,
+    pos: usize,
+}
+
+/// The default output, kept open while clips follow each other (no gap between a reply's pieces).
+struct Output {
+    _stream: cpal::Stream,
+    current: Arc<Mutex<Current>>,
+    rate: u32,
+}
+
+impl Output {
+    fn open() -> Result<Self, String> {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        use cpal::{Sample, SampleFormat};
+        let speaker = cpal::default_host().default_output_device().ok_or("no audio output")?;
+        let config = speaker.default_output_config().map_err(|e| e.to_string())?;
+        let (rate, channels) = (config.sample_rate().0, (config.channels() as usize).max(1));
+        let current = Arc::new(Mutex::new(Current::default()));
+        let shared = current.clone();
+        // The audio callback: a short lock, no allocation.
+        let next = move |frames: &mut dyn FnMut(f32) -> bool| {
+            let Ok(mut c) = shared.lock() else { return };
+            loop {
+                let s = c.samples.get(c.pos).copied();
+                if s.is_some() {
+                    c.pos += 1;
+                }
+                if !frames(s.unwrap_or(0.0)) {
+                    break;
+                }
+            }
+        };
+        let on_error = |e| eprintln!("spoken updates: audio output: {e}");
+        let stream_config = config.config();
+        let stream = match config.sample_format() {
+            SampleFormat::F32 => speaker.build_output_stream(
+                &stream_config,
+                move |data: &mut [f32], _: &_| {
+                    let mut frames = data.chunks_exact_mut(channels);
+                    next(&mut |s| frames.next().map(|f| f.fill(s)).is_some());
+                },
+                on_error,
+                None,
+            ),
+            SampleFormat::I16 => speaker.build_output_stream(
+                &stream_config,
+                move |data: &mut [i16], _: &_| {
+                    let mut frames = data.chunks_exact_mut(channels);
+                    next(&mut |s| frames.next().map(|f| f.fill(Sample::from_sample(s))).is_some());
+                },
+                on_error,
+                None,
+            ),
+            other => return Err(format!("unsupported output format {other}")),
+        }
+        .map_err(|e| format!("couldn't open the speakers: {e}"))?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Self { _stream: stream, current, rate })
+    }
+
+    fn play(&self, samples: Vec<f32>) {
+        if let Ok(mut c) = self.current.lock() {
+            *c = Current { samples: Arc::new(samples), pos: 0 };
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.current.lock().map_or(true, |c| c.pos >= c.samples.len())
+    }
+
+    fn cut(&self) {
+        if let Ok(mut c) = self.current.lock() {
+            c.pos = c.samples.len();
+        }
+    }
+}
+
+/// How long the output stays open with nothing to play (live voice may be fetching the next piece).
+const KEEP_OPEN: Duration = Duration::from_millis(1500);
+
+fn speak_loop() {
+    let s = speaker();
+    let mut output: Option<Output> = None;
+    let mut idle_since = Instant::now();
+    loop {
+        let next = {
+            let Ok(mut q) = s.queue.lock() else { return };
+            loop {
+                if let Some(n) = q.next(Instant::now(), live_coming(), crate::playback::stopped_since) {
+                    break Some(n);
+                }
+                if output.is_some() && idle_since.elapsed() > KEEP_OPEN && !live_coming() {
+                    break None;
+                }
+                let Ok((guard, _)) = s.wake.wait_timeout(q, Duration::from_millis(100)) else { return };
+                q = guard;
+            }
+        };
+        let Some((lane, clip, mark)) = next else {
+            // Nothing for a while: let the device go (its buffer has long played out).
+            output = None;
+            continue;
+        };
+        if lane == Lane::Live && clip.epoch != LIVE_EPOCH.load(Ordering::SeqCst) {
+            continue;
+        }
+        if output.is_none() {
+            match Output::open() {
+                Ok(o) => output = Some(o),
+                Err(e) => {
+                    eprintln!("spoken updates: {e}");
+                    continue;
+                }
+            }
+        }
+        let out = output.as_ref().unwrap();
+        let samples = if clip.rate == out.rate { clip.samples } else { Resampler::new(clip.rate, out.rate).process(&clip.samples) };
+        let secs = samples.len() as f64 / out.rate.max(1) as f64;
+        let overlapping = crate::playback::is_playing();
+        let audible = crate::playback::playing();
+        LIVE_PLAYING.store(lane == Lane::Live, Ordering::SeqCst);
+        out.play(samples);
+        trace(|| format!("playback start ({lane:?}, {secs:.1} s of audio{})", if overlapping { ", WHILE OTHER AUDIO PLAYS" } else { "" }));
+        let started = Instant::now();
+        let mut why = "";
+        while !out.done() {
+            if crate::playback::stopped_since(mark) {
+                why = " (stopped: barge-in)";
+            } else if lane == Lane::Live && clip.epoch != LIVE_EPOCH.load(Ordering::SeqCst) {
+                why = " (stopped: live voice ended)";
+            } else if lane == Lane::Update && s.queue.lock().is_ok_and(|q| q.has_live()) {
+                // A live reply is an answer to the user: it doesn't wait for an update.
+                why = " (stopped: a live reply)";
+            } else if started.elapsed() > Duration::from_secs_f64(secs + 3.0) {
+                why = " (stopped: the device stalled)";
+            }
+            if !why.is_empty() {
+                out.cut();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        LIVE_PLAYING.store(false, Ordering::SeqCst);
+        drop(audible);
+        drop(clip.done);
+        idle_since = Instant::now();
+        trace(|| format!("playback end{why}"));
+    }
 }
 
 #[cfg(test)]
@@ -720,6 +1155,64 @@ mod tests {
 
     fn task(kind: Kind, number: u32) -> Event {
         Event { kind, source: format!("task-{number}"), agent: None, pane: None, task: Some(format!("Task {number}")), detail: None }
+    }
+
+    fn pieces(deltas: &[&str]) -> Vec<String> {
+        let mut s = Sentences::default();
+        let mut out: Vec<String> = deltas.iter().flat_map(|d| s.push(d)).collect();
+        out.extend(s.finish());
+        out
+    }
+
+    #[test]
+    fn replies_are_spoken_sentence_by_sentence_the_first_early() {
+        // The first piece ends at a clause break once long enough; later ones at sentence ends.
+        assert_eq!(
+            pieces(&["Two agents are running right now, ", "one is building the app. The other ", "waits for you! Want me", " to open it?"]),
+            ["Two agents are running right now,", "one is building the app.", "The other waits for you!", "Want me to open it?"]
+        );
+        // A short first sentence goes at once; versions, abbreviations and numbers don't split.
+        assert_eq!(pieces(&["Sure! Version 3.5 is out, e.g. for Dr. Smith on the 3. of May. Done."]), ["Sure!", "Version 3.5 is out, e.g. for Dr. Smith on the 3. of May.", "Done."]);
+        // Lines end pieces; a long run without an end is split at a space.
+        assert_eq!(pieces(&["First line\nsecond"]), ["First line", "second"]);
+        let long = "word ".repeat(80);
+        let split = pieces(&[&long]);
+        assert!(split.len() >= 2 && split.iter().all(|p| p.chars().count() <= MAX_PIECE));
+        // Nothing is lost or made up.
+        assert_eq!(pieces(&["  "]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_piece_is_speakable() {
+        assert_eq!(speakable("Two agents are running right now,"), "Two agents are running right now,");
+        assert_eq!(speakable("**Done**: see `main.rs`."), "Done: see.");
+    }
+
+    #[test]
+    fn live_replies_come_before_spoken_updates() {
+        let now = Instant::now();
+        let never = |_| false;
+        let mut q = Queue::default();
+        q.push(Lane::Update, "update", 0, now);
+        q.push(Lane::Live, "reply 1", 0, now);
+        q.push(Lane::Live, "reply 2", 0, now);
+        assert_eq!(q.next(now, false, never).map(|n| n.1), Some("reply 1"));
+        assert_eq!(q.next(now, false, never).map(|n| n.1), Some("reply 2"));
+        // While a reply is still being written or fetched, the update waits.
+        assert!(q.next(now, true, never).is_none());
+        assert_eq!(q.next(now, false, never).map(|n| (n.0, n.1)), Some((Lane::Update, "update")));
+        // An update that waited too long is no news any more.
+        q.push(Lane::Update, "old", 0, now);
+        assert!(q.next(now + STALE, false, never).is_none());
+        // A barge-in drops what it cut off, in both lanes, but not what came after it.
+        q.push(Lane::Live, "cut", 1, now);
+        q.push(Lane::Update, "cut too", 1, now);
+        q.push(Lane::Live, "after", 2, now);
+        assert_eq!(q.next(now, false, |m| m == 1).map(|n| n.1), Some("after"));
+        assert!(q.next(now, false, |m| m == 1).is_none());
+        q.push(Lane::Live, "x", 3, now);
+        q.clear_live();
+        assert!(!q.has_live());
     }
 
     #[test]
@@ -857,6 +1350,33 @@ mod tests {
 
     /// The real Fish Audio call. Needs the key in the environment:
     /// `FISHAUDIO_API_KEY=… cargo test -p winfer-app fish_live -- --ignored --nocapture`
+    #[test]
+    #[ignore = "calls Fish Audio and plays on the speakers"]
+    fn live_reply_out_loud() {
+        // A reply streaming in: when it begins to be heard, and that the pieces play in order.
+        let started = Instant::now();
+        let mark = crate::playback::stops();
+        let mut sentences = Sentences::default();
+        live_hold(true);
+        for delta in ["Two agents are ", "running right now, one is building ", "the app. The other waits for you. Want me to open it?"] {
+            for piece in sentences.push(delta) {
+                live_say(&piece, mark, "");
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        live_say(&sentences.finish().unwrap_or_default(), mark, "");
+        live_hold(false);
+        while !crate::playback::is_playing() {
+            assert!(started.elapsed() < Duration::from_secs(15), "nothing played");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("first audio {} ms after the reply began", started.elapsed().as_millis());
+        while live_active() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("done after {} ms", started.elapsed().as_millis());
+    }
+
     /// Writes the mp3 to `$TMPDIR/winfer-fish-test.mp3`.
     #[test]
     #[ignore]
