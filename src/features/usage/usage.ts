@@ -280,8 +280,9 @@ export function runsOutAt(provider: string, w: UsageWindow, samples = useUsage.g
   if (points.length < 2) return null;
   const [t0, u0] = points[0];
   const [t1, u1] = points[points.length - 1];
-  // Too little to go on: under 15 minutes of history or no usage in it.
-  if (t1 - t0 < 15 * 60_000 || u1 <= u0) return null;
+  // Too little to go on: under 15 minutes of history or no usage in it. Nothing to predict once
+  // it shows 0% left.
+  if (t1 - t0 < 15 * 60_000 || u1 <= u0 || u1 >= 99.5) return null;
   const perMs = (u1 - u0) / (t1 - t0);
   const at = t1 + (100 - u1) / perMs;
   return at < w.resetsAt ? at : null;
