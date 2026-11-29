@@ -83,8 +83,8 @@ pub fn registry_tools(providers: &[(String, String)]) -> Vec<Value> {
         tool("show_history", "Open the history of finished work (stays open if it is).", json!({}), &[]),
         tool("review_work", "Open the review inbox with finished work to look over and merge (stays open if it is).", json!({}), &[]),
         tool("show_changes", "Show an agent's uncommitted changes (diff).", json!({ "target": single_target_param() }), &[]),
-        tool("merge_worktree", "Merge a pane's worktree branch back: opens a dialog where the user confirms; it isn't merged before that.", json!({ "target": single_target_param() }), &[]),
-        tool("discard_worktree", "Throw a pane's worktree and branch away: opens a dialog where the user confirms.", json!({ "target": single_target_param() }), &[]),
+        tool("merge_worktree", "Merge a pane's worktree branch into its base now; no dialog, the user's yes to you is the confirmation. Says the merge commit, or why nothing was merged (conflicts are aborted).", json!({ "target": single_target_param(), "commit": { "type": "boolean", "description": "First commit the worktree's uncommitted changes; only after the user said yes to that" } }), &[]),
+        tool("discard_worktree", "Throw a pane's worktree and branch away now and close the pane; unmerged work is lost. No dialog: the user's yes to you is the confirmation.", json!({ "target": single_target_param() }), &[]),
         tool("toggle_worktrees", "Set whether new agents in this workspace get their own git worktree (on), or switch it.", json!({ "on": { "type": "boolean", "description": "true: worktrees, false: none; leave out to switch" } }), &[]),
         tool("open_in_editor", "Open a pane's folder (its worktree if it has one) in the user's code editor; with no pane focused, the workspace folder.", json!({ "target": single_target_param() }), &[]),
         tool("toggle_sidebar", "Show or hide the sidebar.", json!({ "show": { "type": "boolean", "description": "true shows, false hides; leave out to switch" } }), &[]),
@@ -379,8 +379,8 @@ pub fn registry_commands(name: &str, a: &Value, ctx: &Context) -> Result<Vec<Com
         "show_history" => vec![C::Overlay { overlay: Overlay::History, provider: None }],
         "review_work" => vec![C::Overlay { overlay: Overlay::Review, provider: None }],
         "show_changes" => vec![C::ShowChanges(target)],
-        "merge_worktree" => vec![C::MergeWorktree(target)],
-        "discard_worktree" => vec![C::DiscardWorktree(target)],
+        "merge_worktree" => vec![C::MergeNow { target, commit: a["commit"] == true }],
+        "discard_worktree" => vec![C::DiscardNow(target)],
         "toggle_worktrees" => vec![a["on"].as_bool().map_or(C::ToggleWorktrees, C::SetWorktrees)],
         "open_in_editor" => vec![C::EditorOpen { target: Some(target), editor: None }],
         "toggle_sidebar" => vec![a["show"].as_bool().map_or(C::ToggleSidebar, C::SetSidebar)],
@@ -620,6 +620,21 @@ mod tests {
         assert!(close["parameters"]["properties"]["confirmed"].is_object());
     }
 
+    #[test]
+    fn worktrees_land_only_after_a_yes() {
+        for name in ["merge_worktree", "discard_worktree"] {
+            for args in [json!({}), json!({ "confirmed": false }), json!({ "confirmed": "true" }), json!({ "commit": true })] {
+                assert!(needs_confirmation(name, &args), "{name} {args}");
+            }
+            assert!(!needs_confirmation(name, &json!({ "confirmed": true })));
+        }
+        // Confirmed, the tools never go the way of the buttons, which opens a dialog.
+        let run = |name: &str, args: Value| registry_commands(name, &args, &ctx()).unwrap();
+        assert_eq!(run("merge_worktree", json!({ "target": "2", "confirmed": true })), [Command::MergeNow { target: PaneRef::Index(2), commit: false }]);
+        assert_eq!(run("merge_worktree", json!({ "confirmed": true, "commit": true })), [Command::MergeNow { target: PaneRef::Focused, commit: true }]);
+        assert_eq!(run("discard_worktree", json!({ "confirmed": true })), [Command::DiscardNow(PaneRef::Focused)]);
+    }
+
     fn names(tools: &[Value]) -> Vec<String> {
         tools.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
     }
@@ -679,7 +694,11 @@ mod tests {
         let d = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["description"].as_str().unwrap().to_string();
         assert!(!d("change_model").starts_with("Restart") && d("change_model").contains("in place"));
         assert!(tools.iter().find(|t| t["name"] == "broadcast").unwrap()["parameters"]["properties"]["panes"].is_object());
-        assert!(d("merge_worktree").contains("dialog") && d("create_workspace").contains("picker"));
+        for n in ["merge_worktree", "discard_worktree"] {
+            assert!(d(n).contains("No dialog") || d(n).contains("no dialog"), "{n}");
+            assert!(d(n).ends_with("Ask the user to confirm first.") && d(n).chars().count() <= 300, "{n}: {}", d(n).chars().count());
+        }
+        assert!(d("create_workspace").contains("picker"));
     }
 
     #[test]

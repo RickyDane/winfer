@@ -598,14 +598,14 @@ impl Root {
                 self.execute(C::ShowChanges(PaneRef::Id(p.id)), window, cx);
                 format!("Showing {label}'s changes on branch {}.", info.branch)
             }),
-            C::MergeWorktree(target) => self.worktree_pane(&target, "nothing to merge", cx).map(|(p, label, info)| {
-                self.execute(C::MergeWorktree(PaneRef::Id(p.id)), window, cx);
-                format!("Not merged yet: winfer opened a dialog asking the user to merge {} ({label}) into {}. It's merged only once they confirm.", info.branch, info.base)
-            }),
-            C::DiscardWorktree(target) => self.worktree_pane(&target, "nothing to discard", cx).map(|(p, label, info)| {
-                self.execute(C::DiscardWorktree(PaneRef::Id(p.id)), window, cx);
-                format!("Not discarded yet: winfer opened a dialog asking the user to confirm throwing away {} and its branch ({label}).", info.path)
-            }),
+            C::MergeNow { target, commit } => match self.worktree_pane(&target, "nothing to merge", cx) {
+                Ok((p, ..)) => return Checked::Later(self.merge_confirmed(p, commit, cx)),
+                Err(e) => Err(e),
+            },
+            C::DiscardNow(target) => match self.worktree_pane(&target, "nothing to discard", cx) {
+                Ok((p, ..)) => return Checked::Later(self.run_discard(p, cx)),
+                Err(e) => Err(e),
+            },
             C::ToggleWorktrees => {
                 self.execute(C::ToggleWorktrees, window, cx);
                 self.worktrees_state(cx)

@@ -20,8 +20,6 @@ pub(super) struct Cleanup {
     merged_into: HashSet<(PathBuf, String)>,
     /// Why each worktree was last kept, so the log only says it when that changes.
     kept: HashMap<String, String>,
-    /// Merges an orchestrator asked for: pane → the orchestrator to tell the outcome.
-    pub merge_waiters: HashMap<String, String>,
 }
 
 pub(super) fn auto_clean(s: &AppState) -> bool {
@@ -40,13 +38,6 @@ impl Root {
     pub(super) fn cleanup_after_merge(&mut self, path: &str, base: &str, cx: &mut Context<Self>) {
         self.worktrees.cleanup.merged_into.insert((PathBuf::from(path), base.to_string()));
         self.cleanup_worktrees(cx);
-    }
-
-    /// Tells the orchestrator that asked for a merge how it went.
-    pub(super) fn merge_outcome(&mut self, pane_id: &str, outcome: String, cx: &mut Context<Self>) {
-        if let Some(orch) = self.worktrees.cleanup.merge_waiters.remove(pane_id) {
-            self.orchestrator_note(&orch, format!("[winfer] {outcome}"), cx);
-        }
     }
 
     /// Fetches, then removes every landed worktree nothing uses.
