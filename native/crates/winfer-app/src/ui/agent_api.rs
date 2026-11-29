@@ -176,6 +176,9 @@ impl Root {
         {
             return Outcome::Done(result);
         }
+        if home.is_some() && tool == super::updates_ui::UPDATE_APP {
+            return self.update_app(call, pane_id, a, cx).map_or(Outcome::Later, Outcome::Done);
+        }
         // "machine/workspace/N" → "machine:N", the address the other machine resolves.
         let mut a = self.normalize_pane_ref(a);
         // A task's agents run as the agent set for it (Settings → Home, or the user's ask).
