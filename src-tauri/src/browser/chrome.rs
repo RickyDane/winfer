@@ -262,6 +262,11 @@ pub fn spawn(exe: &Executable, profile_dir: &Path, port: u16) -> Result<Child, S
     let child = cmd.spawn().map_err(|e| e.to_string());
     let child = child.map_err(|e| format!("couldn't start {}: {e}", exe.path.display()))?;
     let _ = std::fs::write(profile_dir.join(PORT_FILE), port.to_string());
+    #[cfg(unix)]
+    {
+        holders::record_group(profile_dir, child.id(), &exe.path);
+        watchdog::guard(child.id());
+    }
     Ok(child)
 }
 
@@ -291,6 +296,9 @@ pub fn terminate(child: &mut Child, port: u16) {
     }
     #[cfg(windows)]
     job::kill_tree(child.id());
+    // Ended normally: its watchdog goes without touching anything.
+    #[cfg(unix)]
+    watchdog::release(child.id());
 }
 
 /// Frees a profile for a new browser: ends whatever browser still runs on it (an earlier run's
@@ -299,7 +307,7 @@ pub fn terminate(child: &mut Child, port: u16) {
 fn reclaim(profile_dir: &Path) {
     close_running(profile_dir);
     #[cfg(unix)]
-    if holders::end(|dir| dir == profile_dir).is_empty() {
+    if holders::end(|dir| dir == profile_dir, &[profile_dir.to_path_buf()]).is_empty() {
         holders::clear_lock(profile_dir);
     }
     #[cfg(windows)]
@@ -309,18 +317,17 @@ fn reclaim(profile_dir: &Path) {
 /// Ends browsers left on any profile in `profiles_dir` by a run that didn't exit cleanly and
 /// clears their locks. Waits until they're gone, so launches right after don't race them.
 pub fn reclaim_all(profiles_dir: &Path) {
+    let profiles: Vec<PathBuf> = std::fs::read_dir(profiles_dir).map(|e| e.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     // One process listing for all profiles: one per profile took ~50 ms each.
     #[cfg(unix)]
-    let busy = holders::end(|dir| dir.parent() == Some(profiles_dir));
-    if let Ok(entries) = std::fs::read_dir(profiles_dir) {
-        for entry in entries.flatten() {
-            #[cfg(unix)]
-            if !busy.contains(&entry.path()) {
-                holders::clear_lock(&entry.path());
-            }
-            #[cfg(windows)]
-            job::end_holders(&entry.path());
+    let busy = holders::end(|dir| dir.parent() == Some(profiles_dir), &profiles);
+    for profile in &profiles {
+        #[cfg(unix)]
+        if !busy.contains(profile) {
+            holders::clear_lock(profile);
         }
+        #[cfg(windows)]
+        job::end_holders(profile);
     }
 }
 
@@ -346,7 +353,9 @@ fn wait_startup_reclaim() {
 }
 
 /// Browser processes found by their `--user-data-dir`, so ones from earlier runs (which winfer
-/// no longer holds a handle to) are found too.
+/// no longer holds a handle to) are found too. Their helpers (GPU, network, renderers) don't all
+/// carry the flag, so a browser is ended with its process group and descendants; and a group
+/// whose browser is already gone is found through the record its launch left in the profile.
 #[cfg(unix)]
 mod holders {
     use std::collections::HashSet;
@@ -355,6 +364,8 @@ mod holders {
     use std::time::{Duration, Instant};
 
     const FLAG: &str = "--user-data-dir=";
+    /// The launched browser's process group and the path its processes run from.
+    const GROUP_FILE: &str = "winfer-browser-group";
 
     /// The profile a command line runs on. The path may contain spaces; the next `--` flag
     /// (or our trailing `about:blank`) ends it.
@@ -364,33 +375,111 @@ mod holders {
         Some(Path::new(value.strip_suffix(" about:blank").unwrap_or(value)))
     }
 
-    /// Browser processes on a profile `on` accepts: pid and profile.
-    fn holders(on: &impl Fn(&Path) -> bool) -> Vec<(i32, PathBuf)> {
-        let Ok(out) = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() else {
-            return Vec::new();
-        };
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
+    #[derive(Debug, Clone, PartialEq)]
+    pub(super) struct Proc {
+        pub pid: i32,
+        pub ppid: i32,
+        pub pgid: i32,
+        pub zombie: bool,
+        pub command: String,
+    }
+
+    /// `ps` output (`pid ppid pgid stat command`) as processes.
+    pub(super) fn parse_table(out: &str) -> Vec<Proc> {
+        out.lines()
             .filter_map(|line| {
-                let (pid, command) = line.trim_start().split_once(' ')?;
-                let dir = profile_of(command).filter(|dir| on(dir))?;
-                Some((pid.parse().ok()?, dir.to_path_buf()))
+                let mut rest = line.trim_start();
+                let mut next = || {
+                    let (field, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                    rest = tail.trim_start();
+                    field
+                };
+                let (pid, ppid, pgid, stat) = (next().parse().ok()?, next().parse().ok()?, next().parse().ok()?, next());
+                Some(Proc { pid, ppid, pgid, zombie: stat.starts_with('Z'), command: rest.to_string() })
             })
-            .filter(|&(pid, _)| pid != std::process::id() as i32)
             .collect()
     }
 
-    fn pids(on: &impl Fn(&Path) -> bool) -> Vec<i32> {
-        holders(on).into_iter().map(|(pid, _)| pid).collect()
+    fn table() -> Vec<Proc> {
+        let Ok(out) = Command::new("ps").args(["-axww", "-o", "pid=,ppid=,pgid=,stat=,command="]).output() else {
+            return Vec::new();
+        };
+        parse_table(&String::from_utf8_lossy(&out.stdout))
     }
 
-    fn signal_until_gone(on: &impl Fn(&Path) -> bool, signal: i32, wait: Duration) -> bool {
-        for pid in pids(on) {
+    /// Where a browser's processes run from: its `.app` bundle on macOS (helpers live inside
+    /// it), else the executable itself (Linux helpers re-run the same binary).
+    pub(super) fn install_root(exe: &Path) -> PathBuf {
+        exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).unwrap_or(exe).to_path_buf()
+    }
+
+    /// Notes the launched browser's process group in its profile, so a later run can end
+    /// helpers it left behind even once the browser itself (the one carrying the flag) is gone.
+    pub fn record_group(profile_dir: &Path, pgid: u32, exe: &Path) {
+        let _ = std::fs::write(profile_dir.join(GROUP_FILE), format!("{pgid}\n{}", install_root(exe).display()));
+    }
+
+    fn recorded(profile_dir: &Path) -> Option<(i32, PathBuf)> {
+        let text = std::fs::read_to_string(profile_dir.join(GROUP_FILE)).ok()?;
+        let (pgid, root) = text.split_once('\n')?;
+        Some((pgid.trim().parse().ok()?, PathBuf::from(root.trim_end())))
+    }
+
+    /// What to end: the browsers on profiles `on` accepts (with their profiles), the process
+    /// groups they lead (`spawn` starts each in its own), their descendants, and recorded groups
+    /// that still have a process running from the browser's install. Never `me` (pid, group).
+    pub(super) fn targets(procs: &[Proc], on: &impl Fn(&Path) -> bool, records: &[(i32, PathBuf)], me: (i32, i32)) -> (Vec<(i32, PathBuf)>, Vec<i32>, Vec<(i32, i32)>) {
+        let live = || procs.iter().filter(|p| !p.zombie && p.pid != me.0 && p.pgid != me.1);
+        let holders: Vec<(i32, PathBuf)> = live().filter_map(|p| Some((p.pid, profile_of(&p.command).filter(|d| on(d))?.to_path_buf()))).collect();
+        let mut groups: Vec<i32> = live().filter(|p| p.pgid == p.pid && holders.iter().any(|(h, _)| *h == p.pid)).map(|p| p.pgid).collect();
+        for (pgid, root) in records {
+            let root = root.to_string_lossy();
+            if *pgid > 1 && !groups.contains(pgid) && live().any(|p| p.pgid == *pgid && p.command.starts_with(&*root)) {
+                groups.push(*pgid);
+            }
+        }
+        // Holders and group members, then everything they started.
+        let mut tracked: Vec<(i32, i32)> = Vec::new();
+        let mut seen = HashSet::new();
+        for p in live().filter(|p| groups.contains(&p.pgid) || holders.iter().any(|(h, _)| *h == p.pid)) {
+            if seen.insert(p.pid) {
+                tracked.push((p.pid, p.pgid));
+            }
+        }
+        let mut i = 0;
+        while i < tracked.len() {
+            let parent = tracked[i].0;
+            for p in live().filter(|p| p.ppid == parent) {
+                if seen.insert(p.pid) {
+                    tracked.push((p.pid, p.pgid));
+                }
+            }
+            i += 1;
+        }
+        (holders, groups, tracked)
+    }
+
+    /// Which of `tracked` (pid, group) still run (a zombie has ended; a pid now in another
+    /// group was reused).
+    fn alive(tracked: &[(i32, i32)]) -> Vec<(i32, i32)> {
+        let now = table();
+        tracked.iter().copied().filter(|&(pid, pgid)| now.iter().any(|p| p.pid == pid && p.pgid == pgid && !p.zombie)).collect()
+    }
+
+    fn signal(groups: &[i32], tracked: &[(i32, i32)], signal: i32) {
+        for &g in groups {
+            unsafe { libc::kill(-g, signal) };
+        }
+        for &(pid, _) in tracked {
             unsafe { libc::kill(pid, signal) };
         }
+    }
+
+    fn signal_until_gone(groups: &[i32], tracked: &[(i32, i32)], sig: i32, wait: Duration) -> bool {
+        signal(groups, tracked, sig);
         let deadline = Instant::now() + wait;
         loop {
-            if pids(on).is_empty() {
+            if alive(tracked).is_empty() {
                 return true;
             }
             if Instant::now() > deadline {
@@ -400,16 +489,25 @@ mod holders {
         }
     }
 
-    /// SIGTERM, then SIGKILL for browsers that hang. Returns at once when none run. Returns the
-    /// profiles a browser still runs on: none, unless one survived SIGKILL.
-    pub fn end(on: impl Fn(&Path) -> bool) -> HashSet<PathBuf> {
-        if holders(&on).is_empty()
-            || signal_until_gone(&on, libc::SIGTERM, Duration::from_secs(3))
-            || signal_until_gone(&on, libc::SIGKILL, Duration::from_secs(2))
+    /// Ends the browsers on profiles `on` accepts, with all their helpers, and helpers whose
+    /// browser is gone from launches recorded in `profiles`: SIGTERM, then SIGKILL for the ones
+    /// that hang. Returns at once when none run. Returns the profiles a browser still runs on:
+    /// none, unless one survived SIGKILL.
+    pub fn end(on: impl Fn(&Path) -> bool, profiles: &[PathBuf]) -> HashSet<PathBuf> {
+        let records: Vec<(i32, PathBuf)> = profiles.iter().filter_map(|p| recorded(p)).collect();
+        let me = (std::process::id() as i32, unsafe { libc::getpgrp() });
+        let (holders, groups, tracked) = targets(&table(), &on, &records, me);
+        if !tracked.is_empty()
+            && !signal_until_gone(&groups, &tracked, libc::SIGTERM, Duration::from_secs(3))
+            && !signal_until_gone(&groups, &tracked, libc::SIGKILL, Duration::from_secs(2))
         {
-            return HashSet::new();
+            let left = alive(&tracked);
+            return holders.into_iter().filter(|(pid, _)| left.iter().any(|(p, _)| p == pid)).map(|(_, dir)| dir).collect();
         }
-        holders(&on).into_iter().map(|(_, dir)| dir).collect()
+        for p in profiles {
+            let _ = std::fs::remove_file(p.join(GROUP_FILE));
+        }
+        HashSet::new()
     }
 
     /// Removes a profile's singleton lock; only for a profile no browser runs on (see `end`).
@@ -438,6 +536,293 @@ mod holders {
             );
             assert_eq!(profile_of("chrome --user-data-dir=/p/ws-12"), Some(Path::new("/p/ws-12")));
             assert_eq!(profile_of("chrome --type=renderer"), None);
+        }
+
+        #[test]
+        fn parses_the_process_table() {
+            let out = "    1     0     1 Ss   /sbin/launchd\n  420   1  420 S+   /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/p/shared about:blank\n  421  420  420 Z    (Google Chrome He)\nbogus line\n";
+            let t = parse_table(out);
+            assert_eq!(t.len(), 3);
+            assert_eq!((t[1].pid, t[1].ppid, t[1].pgid, t[1].zombie), (420, 1, 420, false));
+            assert!(t[1].command.starts_with("/Applications/Google Chrome.app/"));
+            assert!(t[2].zombie);
+        }
+
+        #[test]
+        fn install_roots() {
+            assert_eq!(install_root(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")), Path::new("/Applications/Google Chrome.app"));
+            assert_eq!(install_root(Path::new("/d/browser/chrome-headless-shell-mac-arm64/chrome-headless-shell")), Path::new("/d/browser/chrome-headless-shell-mac-arm64/chrome-headless-shell"));
+        }
+
+        fn p(pid: i32, ppid: i32, pgid: i32, command: &str) -> Proc {
+            Proc { pid, ppid, pgid, zombie: false, command: command.into() }
+        }
+
+        #[test]
+        fn targets_take_helpers_without_the_flag_but_nothing_else() {
+            let exe = "/opt/shell/chrome-headless-shell";
+            let procs = vec![
+                p(1, 0, 1, "/sbin/launchd"),
+                // winfer itself and a browser that somehow shares its group: never touched.
+                p(50, 1, 50, "winfer"),
+                p(51, 50, 50, &format!("{exe} --user-data-dir=/p/shared about:blank")),
+                // The shared browser leads its own group; its GPU helper has no flag, the
+                // crashpad handler was reparented but kept the group, a renderer forked a child.
+                p(100, 1, 100, &format!("{exe} --user-data-dir=/p/shared about:blank")),
+                p(101, 100, 100, &format!("{exe} --type=gpu-process")),
+                p(102, 1, 100, &format!("{exe} --type=crashpad-handler")),
+                p(103, 100, 100, &format!("{exe} --type=renderer --user-data-dir=/p/shared")),
+                p(104, 103, 777, "/bin/sh -c something-it-started"),
+                // A browser on another profile, and an unrelated group.
+                p(200, 1, 200, &format!("{exe} --user-data-dir=/p/other about:blank")),
+                p(300, 1, 300, "/usr/bin/vim notes"),
+                // Helpers of a browser that's gone (recorded group 400), and a recorded group whose
+                // pid was reused by something else (500).
+                p(401, 1, 400, &format!("{exe} --type=utility")),
+                p(501, 1, 500, "/usr/bin/python3 server.py"),
+                Proc { zombie: true, ..p(600, 100, 100, &format!("{exe} --type=renderer")) },
+            ];
+            let records = vec![(400, PathBuf::from(exe)), (500, PathBuf::from(exe)), (100, PathBuf::from(exe))];
+            let (holders, groups, tracked) = targets(&procs, &|d: &Path| d == Path::new("/p/shared"), &records, (50, 50));
+            let holder_pids: Vec<i32> = holders.iter().map(|(pid, _)| *pid).collect();
+            assert_eq!(holder_pids, [100, 103]);
+            assert_eq!(groups, [100, 400]);
+            let mut pids: Vec<i32> = tracked.iter().map(|(pid, _)| *pid).collect();
+            pids.sort();
+            assert_eq!(pids, [100, 101, 102, 103, 104, 401]);
+            // Nothing on the profile and no record: nothing to do.
+            let (h, g, t) = targets(&procs, &|d: &Path| d == Path::new("/p/none"), &[], (50, 50));
+            assert!(h.is_empty() && g.is_empty() && t.is_empty());
+        }
+
+        fn wait_gone(pid: i32) -> bool {
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until {
+                if table().iter().all(|p| p.pid != pid || p.zombie) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        }
+
+        /// A stand-in browser (`sh` with the profile flag) leading its own group, with a helper
+        /// that lacks the flag: both go.
+        #[test]
+        fn ending_a_browser_takes_its_helpers() {
+            use std::os::unix::process::CommandExt;
+            let dir = std::env::temp_dir().join(format!("winfer-holders-{:x}", rand::random::<u32>()));
+            let profile = dir.join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            let mut browser = Command::new("/bin/sh")
+                .args(["-c", "sleep 300 & echo $!; wait", "fake-browser", &format!("{FLAG}{}", profile.display()), "about:blank"])
+                .stdout(std::process::Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(browser.stdout.take().unwrap()), &mut line).unwrap();
+            let helper: i32 = line.trim().parse().unwrap();
+            let still = end(|d| d == profile, std::slice::from_ref(&profile));
+            assert!(still.is_empty());
+            assert!(browser.try_wait().unwrap().is_some() || wait_gone(browser.id() as i32));
+            assert!(wait_gone(helper), "the helper without the flag survived");
+            let _ = browser.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The browser is gone, its flagless helper is not: the launch's record finds it.
+        #[test]
+        fn a_recorded_group_without_its_browser_is_ended() {
+            use std::os::unix::process::CommandExt;
+            let dir = std::env::temp_dir().join(format!("winfer-holders-{:x}", rand::random::<u32>()));
+            let profile = dir.join("profile");
+            std::fs::create_dir_all(&profile).unwrap();
+            // `sleep` stands in for the browser binary: the group's helper runs from it.
+            let sleep = Path::new("/bin/sleep");
+            let mut group = Command::new(sleep).arg("300").process_group(0).spawn().unwrap();
+            record_group(&profile, group.id(), sleep);
+            assert!(profile.join(GROUP_FILE).exists());
+            let still = end(|d| d == profile, std::slice::from_ref(&profile));
+            assert!(still.is_empty());
+            assert!(group.try_wait().unwrap().is_some() || wait_gone(group.id() as i32));
+            assert!(!profile.join(GROUP_FILE).exists(), "the record goes with the group");
+            let _ = group.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Unix: ends a browser whose winfer died without stopping it (crash, SIGKILL, a dev server or
+/// `winferd` being stopped). The browser runs in its own process group, so `terminate` can end
+/// its helpers and a Ctrl-C meant for winfer doesn't hit it, which also means nothing ends it
+/// with winfer: it's reparented to init and runs on. macOS has no parent-death signal, and
+/// Linux's `PR_SET_PDEATHSIG` fires when the spawning *thread* ends (here a short-lived worker),
+/// so neither is used.
+///
+/// Instead each browser gets a watchdog: `/bin/sh` blocked reading a pipe whose only write end
+/// winfer holds (close-on-exec, so no other child inherits it). However winfer ends, the kernel
+/// closes that end: the read sees EOF and the watchdog ends the browser's group (SIGTERM so it
+/// can flush its profile, SIGKILL after 2 s). A normal stop writes a line first and the
+/// watchdog exits at once, touching nothing, and is reaped. It ignores job-control signals and
+/// sits in its own group, so the Ctrl-C or hangup that stops winfer can't end it first. Costs
+/// one idle `sh` (~1 MB) per browser and no polling.
+#[cfg(unix)]
+mod watchdog {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// `$1`: the browser's process group.
+    const SCRIPT: &str = r#"trap '' HUP INT QUIT TERM PIPE
+if read -r line; then exit 0; fi
+kill -s TERM -- "-$1" 2>/dev/null || exit 0
+i=0
+while [ "$i" -lt 20 ] && kill -s 0 -- "-$1" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+kill -s KILL -- "-$1" 2>/dev/null
+exit 0"#;
+
+    pub(super) struct Watchdog {
+        pub(super) child: Child,
+        /// The write end: a line means "stopped normally", EOF without one "winfer is gone".
+        pub(super) pipe: Option<ChildStdin>,
+    }
+
+    impl Watchdog {
+        pub(super) fn spawn(group: u32) -> std::io::Result<Self> {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", SCRIPT, "winfer-browser-watchdog", &group.to_string()])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()?;
+            let pipe = child.stdin.take();
+            Ok(Watchdog { child, pipe })
+        }
+    }
+
+    impl Drop for Watchdog {
+        /// The browser was stopped normally: lets the watchdog go and reaps it.
+        fn drop(&mut self) {
+            if let Some(mut pipe) = self.pipe.take() {
+                let _ = pipe.write_all(b"\n");
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Watchdogs by the pid of the browser they guard.
+    static WATCHDOGS: Mutex<Option<HashMap<u32, Watchdog>>> = Mutex::new(None);
+
+    /// Starts the watchdog for the browser `pid` (the leader of its process group).
+    pub fn guard(pid: u32) {
+        match Watchdog::spawn(pid) {
+            Ok(w) => {
+                let old = WATCHDOGS.lock().unwrap().get_or_insert_with(HashMap::new).insert(pid, w);
+                drop(old);
+            }
+            Err(e) => crate::browser::log::warning!("no watchdog for the browser (it may outlive a crash): {e}"),
+        }
+    }
+
+    /// The browser `pid` was ended: its watchdog exits without doing anything.
+    pub fn release(pid: u32) {
+        let w = WATCHDOGS.lock().unwrap().as_mut().and_then(|m| m.remove(&pid));
+        drop(w);
+    }
+
+    #[cfg(test)]
+    pub(super) fn guarded(pid: u32) -> bool {
+        WATCHDOGS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&pid))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn alive(pid: u32) -> bool {
+            unsafe { libc::kill(pid as i32, 0) == 0 }
+        }
+
+        fn group_alive(pgid: u32) -> bool {
+            unsafe { libc::kill(-(pgid as i32), 0) == 0 }
+        }
+
+        fn until(mut what: impl FnMut() -> bool, secs: u64) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < deadline {
+                if what() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        }
+
+        /// A stand-in browser: `sh` leading its own group with a helper `sleep` in it, which
+        /// ignores SIGTERM like a hung renderer.
+        fn fake_browser() -> Child {
+            Command::new("/bin/sh").args(["-c", "trap '' TERM; sleep 300 & wait"]).process_group(0).spawn().unwrap()
+        }
+
+        fn end(mut browser: Child) {
+            unsafe { libc::kill(-(browser.id() as i32), libc::SIGKILL) };
+            let _ = browser.wait();
+        }
+
+        #[test]
+        fn a_normal_stop_lets_the_watchdog_go_and_leaves_the_browser_alone() {
+            let browser = fake_browser();
+            let w = Watchdog::spawn(browser.id()).unwrap();
+            let dog = w.child.id();
+            let start = Instant::now();
+            drop(w);
+            assert!(start.elapsed() < Duration::from_millis(900), "it exited on the line, not on the kill");
+            assert!(!alive(dog), "the watchdog was reaped");
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(group_alive(browser.id()), "a normal stop doesn't touch the browser");
+            end(browser);
+        }
+
+        /// The process holding the pipe's write end is SIGKILLed (winfer crashing): the kernel
+        /// closes the pipe and the watchdog takes the browser's whole group down, SIGKILL
+        /// included for the helper that ignores SIGTERM, then exits itself.
+        #[test]
+        fn the_holder_dying_ends_the_browser_group() {
+            let mut browser = fake_browser();
+            let mut w = Watchdog::spawn(browser.id()).unwrap();
+            // Hand the only write end to a stand-in winfer, then kill that one.
+            let pipe = w.pipe.take().unwrap();
+            let mut holder = Command::new("/bin/sleep").arg("300").stdout(Stdio::from(pipe)).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(group_alive(browser.id()), "nothing happens while the holder lives");
+            unsafe { libc::kill(holder.id() as i32, libc::SIGKILL) };
+            let _ = holder.wait();
+            assert!(until(|| matches!(browser.try_wait(), Ok(Some(_))), 5), "the browser outlived its parent");
+            assert!(until(|| !group_alive(browser.id()), 5), "a helper outlived the browser");
+            assert!(until(|| matches!(w.child.try_wait(), Ok(Some(_))), 5), "the watchdog didn't exit");
+        }
+
+        #[test]
+        fn release_ends_the_registered_watchdog() {
+            let browser = fake_browser();
+            guard(browser.id());
+            assert!(guarded(browser.id()));
+            let dog = WATCHDOGS.lock().unwrap().as_ref().unwrap()[&browser.id()].child.id();
+            release(browser.id());
+            assert!(!guarded(browser.id()));
+            assert!(!alive(dog));
+            release(browser.id());
+            end(browser);
         }
     }
 }
@@ -741,8 +1126,7 @@ pub(crate) struct ChromeGuard(pub Child);
 #[cfg(test)]
 impl Drop for ChromeGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        terminate(&mut self.0, 0);
     }
 }
 

@@ -1,7 +1,7 @@
 //! Codex bridge: `codex app-server` (JSON-RPC over stdio), with Codex's own tools, sandbox and
 //! login. Approval requests from the server are answered by the TUI.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -156,12 +156,16 @@ struct UserTurn {
 
 struct Bridge {
     events: Events,
-    proc: LineProcess,
+    proc: Option<LineProcess>,
     next: u64,
     pending: HashMap<u64, Pending>,
     thread: Option<String>,
     turn: Option<String>,
     queued: Vec<UserMsg>,
+    /// Deferred `/compact` waiting for `Pending::Thread` after waking from idle sleep.
+    pending_compact: bool,
+    /// Deferred `/undo` (`files`) waiting for `Pending::Thread` after waking from idle sleep.
+    pending_undo: Option<bool>,
     mode: Mode,
     /// Mode used when the currently running turn was started (cleared on `turn/completed`).
     turn_mode: Option<Mode>,
@@ -281,6 +285,148 @@ fn subagent_args(opts: &Opts) -> Vec<String> {
     args
 }
 
+fn sync_model_params(model: Option<&str>, thread_params: &mut Value, start_params: &mut Value, fast_flag: &mut bool) {
+    match model.filter(|m| !m.is_empty()) {
+        Some(m) => {
+            let (base, fast) = split_fast(m);
+            thread_params["model"] = json!(base);
+            start_params["model"] = json!(base);
+            if fast {
+                thread_params["serviceTier"] = json!(FAST_TIER);
+                start_params["serviceTier"] = json!(FAST_TIER);
+                *fast_flag = true;
+            } else {
+                if let Some(obj) = thread_params.as_object_mut() {
+                    obj.remove("serviceTier");
+                }
+                if let Some(obj) = start_params.as_object_mut() {
+                    obj.remove("serviceTier");
+                }
+            }
+        }
+        None => {
+            if let Some(obj) = thread_params.as_object_mut() {
+                obj.remove("model");
+                obj.remove("serviceTier");
+            }
+            if let Some(obj) = start_params.as_object_mut() {
+                obj.remove("model");
+                obj.remove("serviceTier");
+            }
+        }
+    }
+}
+
+fn build_resume_params(thread: &str, thread_params: &Value) -> Value {
+    let mut p = thread_params.clone();
+    p["threadId"] = json!(thread);
+    p["excludeTurns"] = json!(true);
+    p
+}
+
+/// Applies settings commands (`SetModel`, `SetEffort`, `SetMode`, `SetUltracode`, `SetSubagent`,
+/// `SetCompaction`) to `Bridge`, `Opts`, server `args`, and `thread_params`/`start_params`.
+/// Safe to call while `b.proc` is asleep (updates state without waking or setting `respawn`).
+/// Returns `Err(cmd)` for any non-settings command.
+#[allow(clippy::too_many_arguments)]
+fn apply_settings_cmd(
+    cmd: Cmd,
+    b: &mut Bridge,
+    opts: &mut Opts,
+    args: &mut Vec<String>,
+    thread_params: &mut Value,
+    start_params: &mut Value,
+    respawn: &mut bool,
+) -> Result<(), Cmd> {
+    match cmd {
+        Cmd::SetModel(m) => {
+            opts.model = m.clone();
+            b.model = Some(m).filter(|m| !m.is_empty());
+            sync_model_params(b.model.as_deref(), thread_params, start_params, &mut b.fast);
+            Ok(())
+        }
+        Cmd::SetEffort(e) => {
+            opts.effort = e.clone();
+            b.effort = e;
+            Ok(())
+        }
+        Cmd::SetUltracode(on) => {
+            b.ultracode = on;
+            if opts.ultracode != on {
+                opts.ultracode = on;
+                *args = server_args(opts);
+                if b.proc.is_some() {
+                    *respawn = true;
+                }
+            }
+            Ok(())
+        }
+        Cmd::SetMode(m) => {
+            b.mode = m;
+            opts.mode = m;
+            thread_params["approvalPolicy"] = json!(approval_policy(m));
+            thread_params["sandbox"] = json!(sandbox(m));
+            start_params["approvalPolicy"] = json!(approval_policy(m));
+            start_params["sandbox"] = json!(sandbox(m));
+            crate::harness::bg::set_mode(&b.bg_owner, m);
+            if b.proc.is_some() {
+                b.resolve_approvals_for_mode();
+            }
+            Ok(())
+        }
+        Cmd::SetCompaction { trim, compact } => {
+            b.trim_at = trim;
+            b.compact_at = compact;
+            Ok(())
+        }
+        Cmd::SetSubagent { model, effort } => {
+            if (&model, &effort) != (&opts.sub_model, &opts.sub_effort) {
+                b.sub_model = model.clone();
+                opts.sub_model = model;
+                opts.sub_effort = effort;
+                *args = server_args(opts);
+                let dev = json!(developer_instructions(super::extra_system(opts)));
+                thread_params["developerInstructions"] = dev.clone();
+                start_params["developerInstructions"] = dev;
+                if b.proc.is_some() {
+                    *respawn = true;
+                }
+            }
+            Ok(())
+        }
+        other => Err(other),
+    }
+}
+
+fn wake_codex(
+    b: &mut Bridge,
+    args: &[String],
+    opts: &Opts,
+    me: &Sender<In>,
+    resume: &mut Option<String>,
+    idle: &mut super::IdleSleep,
+) -> Result<(), String> {
+    if b.proc.is_some() {
+        return Ok(());
+    }
+    let proc = LineProcess::spawn("codex", args, &super::env_pairs(&opts.account_env()), &opts.cwd, me.clone())?;
+    attach_woken(b, proc, resume);
+    idle.on_wake();
+    Ok(())
+}
+
+/// Hands the slept thread to a freshly started app-server: it's resumed (`thread/resume`) once
+/// `initialize` is answered, and what's sent meanwhile waits for it (`queued`).
+fn attach_woken(b: &mut Bridge, proc: LineProcess, resume: &mut Option<String>) {
+    b.proc = Some(proc);
+    // Only fire-and-forget requests can be left from the old process (`idle` saw to that).
+    b.pending.clear();
+    if let Some(thread) = b.thread.take() {
+        *resume = Some(thread);
+    }
+    b.initialize();
+}
+
 pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let mut opts = opts;
     let mut args = server_args(&opts);
@@ -294,12 +440,14 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let cwd = opts.cwd.to_string_lossy().into_owned();
     let mut b = Bridge {
         events,
-        proc,
+        proc: Some(proc),
         next: 0,
         pending: HashMap::new(),
         thread: None,
         turn: None,
         queued: Vec::new(),
+        pending_compact: false,
+        pending_undo: None,
         mode: opts.mode,
         turn_mode: None,
         applied_mode: None,
@@ -345,29 +493,36 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         "approvalPolicy": approval_policy(opts.mode),
         "sandbox": sandbox(opts.mode),
     });
-    if let Some(m) = &b.model {
-        let (model, fast) = split_fast(m);
-        thread_params["model"] = json!(model);
-        if fast {
-            thread_params["serviceTier"] = json!(FAST_TIER);
-            b.fast = true;
-        }
-    }
     thread_params["developerInstructions"] = json!(developer_instructions(super::extra_system(&opts)));
     let mut resume = opts.resume.clone();
-    // Exits of processes replaced by a micro-compact that ended late.
+    // Exits of processes replaced by a micro-compact or idle sleep that ended late.
     let mut stale_exits = 0;
-    // The subagents' model changed: Codex takes it at start, so it restarts once idle.
+    // The subagents' model / Ultracode changed: Codex takes it at start, so it restarts once idle.
     let mut respawn = false;
     // A message held back while the bridge moves to another account first.
     let mut switch_send: Option<crate::harness::event::UserMsg> = None;
+    // Commands received while terminating/restarting the child process.
+    let mut held: VecDeque<Cmd> = VecDeque::new();
+    let mut idle = super::IdleSleep::from_env();
     // New threads keep paginated history, which `thread/revert` (/undo) needs.
     let mut start_params = thread_params.clone();
     start_params["historyMode"] = json!("paginated");
     // winfer code's question tool (Codex's own `request_user_input` only works in its plan mode).
     start_params["dynamicTools"] = dynamic_tools();
+    sync_model_params(b.model.as_deref(), &mut thread_params, &mut start_params, &mut b.fast);
 
-    while let Some(msg) = super::recv_or_wake(&rx, &b.wait) {
+    loop {
+        let msg = match held.pop_front() {
+            Some(cmd) => Some(In::Cmd(cmd)),
+            None => {
+                let now = std::time::Instant::now();
+                idle.sync(b.proc.is_some(), b.can_sleep(respawn), now);
+                match super::recv_or_wake(&rx, &b.wait, &idle, now) {
+                    Some(m) => m,
+                    None => break,
+                }
+            }
+        };
         let msg = match msg {
             Some(In::Cmd(cmd)) => match b.wait.intercept(cmd, &b.events) {
                 Some(cmd) => Some(In::Cmd(cmd)),
@@ -377,9 +532,11 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             msg => msg,
         };
         match msg {
-            // Time to continue after waiting out a usage limit (below).
+            // Usage-limit reset or idle-sleep timeout (handled below).
             None => {}
+            Some(In::Line(_)) if b.proc.is_none() => {}
             Some(In::Line(line)) => {
+                idle.touch(std::time::Instant::now());
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 if let Some(id) = v.get("id").filter(|_| v.get("method").is_none()) {
                     // A response to one of our requests.
@@ -414,14 +571,14 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     let result = &v["result"];
                     match kind {
                         Some(Pending::Init) => {
-                            let _ = b.proc.write(&json!({ "method": "initialized" }));
+                            let _ = b.write(&json!({ "method": "initialized" }));
                             b.request("skills/list", json!({ "cwds": [b.cwd.clone()] }), Pending::Skills);
-                            b.applied_mode = Some(b.mode);
+                            if b.applied_mode.is_none() {
+                                b.applied_mode = Some(b.mode);
+                            }
                             match &resume {
                                 Some(thread) => {
-                                    let mut p = thread_params.clone();
-                                    p["threadId"] = json!(thread);
-                                    p["excludeTurns"] = json!(true);
+                                    let p = build_resume_params(thread, &thread_params);
                                     b.request("thread/resume", p, Pending::Thread);
                                 }
                                 None => b.request("thread/start", start_params.clone(), Pending::Thread),
@@ -434,7 +591,13 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                                 let fast = result["serviceTier"].as_str() == Some(FAST_TIER);
                                 b.emit(Ev::Model(if fast { format!("{m}{FAST_SUFFIX}") } else { m.to_string() }));
                             }
-                            b.thread = Some(id);
+                            b.thread = Some(id.clone());
+                            if let Some(files) = b.pending_undo.take() {
+                                b.undo(files);
+                            }
+                            if std::mem::take(&mut b.pending_compact) {
+                                b.request("thread/compact/start", json!({ "threadId": id }), Pending::Ignore);
+                            }
                             for msg in std::mem::take(&mut b.queued) {
                                 b.start_turn(msg);
                             }
@@ -463,115 +626,137 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                 }
             }
             Some(In::Closed) if stale_exits > 0 => stale_exits -= 1,
+            Some(In::Closed) if b.proc.is_none() => {}
             Some(In::Closed) => {
-                let reason = b.proc.exit_reason();
+                let reason = b.proc.as_mut().unwrap().exit_reason();
                 b.emit(Ev::Exited(format!("Codex stopped: {reason}")));
                 return;
             }
-            Some(In::Cmd(cmd)) => match cmd {
-                // The account is nearly out: the turn starts on the next one, after a restart.
-                Cmd::Send(msg) if b.low && b.idle() && b.thread.is_some() && crate::accounts::has_alternatives("codex") => {
-                    b.low = false;
-                    b.limit = Some((String::new(), None));
-                    switch_send = Some(msg);
+            Some(In::Cmd(cmd)) => {
+                if b.proc.is_some() {
+                    idle.touch(std::time::Instant::now());
                 }
-                Cmd::Send(msg) => {
-                    b.emit(Ev::TurnStart);
-                    if b.thread.is_some() {
-                        b.start_turn(msg);
-                    } else {
-                        b.queued.push(msg);
+                let cmd = match apply_settings_cmd(cmd, &mut b, &mut opts, &mut args, &mut thread_params, &mut start_params, &mut respawn) {
+                    Ok(()) => continue,
+                    Err(cmd) => cmd,
+                };
+                match cmd {
+                    // The account is nearly out: the turn starts on the next one, after a restart.
+                    Cmd::Send(msg) if b.low && b.idle() && b.thread.is_some() && crate::accounts::has_alternatives("codex") => {
+                        b.low = false;
+                        b.limit = Some((String::new(), None));
+                        switch_send = Some(msg);
                     }
-                }
-                Cmd::Steer(msg) => match (b.thread.clone(), b.turn.clone()) {
-                    (Some(thread), Some(turn)) => {
-                        if let Some(from) = b.turn_mode.filter(|tm| sandbox(*tm) != sandbox(b.mode)) {
-                            // `turn/steer` cannot change the running turn's sandbox; interrupt it
-                            // and start a fresh turn with the new sandboxPolicy and approvalPolicy.
-                            b.awaiting_ask_done = false;
-                            b.reenter_turn = Some((from, Some(msg)));
-                            b.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Ignore);
+                    Cmd::Send(msg) => {
+                        if b.proc.is_none() {
+                            if let Err(e) = wake_codex(&mut b, &args, &opts, &me, &mut resume, &mut idle) {
+                                b.emit(Ev::Exited(format!("Codex didn't restart: {e}")));
+                                return;
+                            }
+                        }
+                        b.emit(Ev::TurnStart);
+                        if b.thread.is_some() {
+                            b.start_turn(msg);
                         } else {
-                            let input = b.input(&msg);
-                            b.request("turn/steer", json!({ "threadId": thread, "expectedTurnId": turn, "input": input }), Pending::Steer(msg));
+                            b.queued.push(msg);
                         }
                     }
-                    _ => {
-                        b.emit(Ev::TurnStart);
-                        match b.thread {
-                            Some(_) => b.start_turn(msg),
-                            None => b.queued.push(msg),
+                    Cmd::Steer(msg) => match (b.proc.is_some(), b.thread.clone(), b.turn.clone()) {
+                        (true, Some(thread), Some(turn)) => {
+                            if let Some(from) = b.turn_mode.filter(|tm| sandbox(*tm) != sandbox(b.mode)) {
+                                // `turn/steer` cannot change the running turn's sandbox; interrupt it
+                                // and start a fresh turn with the new sandboxPolicy and approvalPolicy.
+                                b.awaiting_ask_done = false;
+                                b.reenter_turn = Some((from, Some(msg)));
+                                b.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Ignore);
+                            } else {
+                                let input = b.input(&msg);
+                                b.request("turn/steer", json!({ "threadId": thread, "expectedTurnId": turn, "input": input }), Pending::Steer(msg));
+                            }
+                        }
+                        _ => {
+                            if b.proc.is_none() {
+                                if let Err(e) = wake_codex(&mut b, &args, &opts, &me, &mut resume, &mut idle) {
+                                    b.emit(Ev::Exited(format!("Codex didn't restart: {e}")));
+                                    return;
+                                }
+                            }
+                            b.emit(Ev::TurnStart);
+                            match b.thread {
+                                Some(_) => b.start_turn(msg),
+                                None => b.queued.push(msg),
+                            }
+                        }
+                    },
+                    Cmd::Interrupt => {
+                        b.awaiting_ask_done = false;
+                        b.reenter_turn = None;
+                        if b.proc.is_some() {
+                            if let (Some(thread), Some(turn)) = (b.thread.clone(), b.turn.clone()) {
+                                b.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Ignore);
+                            }
                         }
                     }
-                },
-                Cmd::Interrupt => {
-                    b.awaiting_ask_done = false;
-                    b.reenter_turn = None;
-                    if let (Some(thread), Some(turn)) = (b.thread.clone(), b.turn.clone()) {
-                        b.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Ignore);
+                    Cmd::Approve(id, _) if b.asks.contains_key(&id) => b.answer(&id, None),
+                    Cmd::Answer(id, answers) => b.answer(&id, Some(answers)),
+                    Cmd::Approve(id, decision) => {
+                        let Some((rpc, _kind)) = b.approvals.remove(&id) else { continue };
+                        let decision = match decision {
+                            Decision::Allow => "accept",
+                            Decision::Always => "acceptForSession",
+                            Decision::Deny => "decline",
+                        };
+                        let _ = b.write(&json!({ "id": rpc, "result": { "decision": decision } }));
                     }
-                }
-                Cmd::Approve(id, _) if b.asks.contains_key(&id) => b.answer(&id, None),
-                Cmd::Answer(id, answers) => b.answer(&id, Some(answers)),
-                Cmd::Approve(id, decision) => {
-                    let Some((rpc, _kind)) = b.approvals.remove(&id) else { continue };
-                    let decision = match decision {
-                        Decision::Allow => "accept",
-                        Decision::Always => "acceptForSession",
-                        Decision::Deny => "decline",
-                    };
-                    let _ = b.proc.write(&json!({ "id": rpc, "result": { "decision": decision } }));
-                }
-                Cmd::SetModel(m) => b.model = Some(m),
-                Cmd::SetEffort(e) => b.effort = e,
-                Cmd::SetUltracode(on) => {
-                    b.ultracode = on;
-                    if opts.ultracode != on {
-                        opts.ultracode = on;
-                        args = server_args(&opts);
-                        respawn = true;
+                    Cmd::Compact => {
+                        if b.proc.is_none() {
+                            if b.thread.is_some() {
+                                if let Err(e) = wake_codex(&mut b, &args, &opts, &me, &mut resume, &mut idle) {
+                                    b.emit(Ev::Exited(format!("Codex didn't restart: {e}")));
+                                    return;
+                                }
+                                b.emit(Ev::TurnStart);
+                                b.pending_compact = true;
+                            }
+                        } else if let Some(thread) = b.thread.clone() {
+                            b.emit(Ev::TurnStart);
+                            b.request("thread/compact/start", json!({ "threadId": thread }), Pending::Ignore);
+                        } else {
+                            b.emit(Ev::TurnStart);
+                            b.pending_compact = true;
+                        }
                     }
-                }
-                Cmd::SetMode(m) => {
-                    b.mode = m;
-                    opts.mode = m;
-                    thread_params["approvalPolicy"] = json!(approval_policy(m));
-                    thread_params["sandbox"] = json!(sandbox(m));
-                    start_params["approvalPolicy"] = json!(approval_policy(m));
-                    start_params["sandbox"] = json!(sandbox(m));
-                    crate::harness::bg::set_mode(&b.bg_owner, m);
-                    b.resolve_approvals_for_mode();
-                }
-                Cmd::Compact => {
-                    if let Some(thread) = b.thread.clone() {
-                        b.emit(Ev::TurnStart);
-                        b.request("thread/compact/start", json!({ "threadId": thread }), Pending::Ignore);
+                    Cmd::Undo { files } => {
+                        if b.proc.is_none() {
+                            if b.thread.is_some() && b.turns.last().and_then(|t| t.id.as_ref()).is_some() {
+                                if let Err(e) = wake_codex(&mut b, &args, &opts, &me, &mut resume, &mut idle) {
+                                    b.emit(Ev::Exited(format!("Codex didn't restart: {e}")));
+                                    return;
+                                }
+                                b.pending_undo = Some(files);
+                            } else {
+                                b.undo(files);
+                            }
+                        } else if b.thread.is_none() && b.turns.last().and_then(|t| t.id.as_ref()).is_some() {
+                            b.pending_undo = Some(files);
+                        } else {
+                            b.undo(files);
+                        }
                     }
-                }
-                Cmd::SetCompaction { trim, compact } => {
-                    b.trim_at = trim;
-                    b.compact_at = compact;
-                }
-                Cmd::Undo { files } => b.undo(files),
-                Cmd::StopTask(id) if b.background.contains(&id) => b.stop_shell(id),
-                Cmd::StopTask(id) if crate::harness::bg::stop(&id) => {}
-                Cmd::StopTask(thread) => {
-                    match b.children.get(&thread).and_then(|c| c.turn.clone()) {
-                        Some(turn) => b.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Ignore),
-                        None => b.emit(Ev::Notice("That subagent isn't running.".into())),
+                    Cmd::StopTask(id) if b.proc.is_some() && b.background.contains(&id) => b.stop_shell(id),
+                    Cmd::StopTask(id) if crate::harness::bg::stop(&id) => {}
+                    Cmd::StopTask(thread) => {
+                        if b.proc.is_some() {
+                            match b.children.get(&thread).and_then(|c| c.turn.clone()) {
+                                Some(turn) => b.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Ignore),
+                                None => b.emit(Ev::Notice("That subagent isn't running.".into())),
+                            }
+                        }
                     }
+                    Cmd::Shutdown => return,
+                    Cmd::SetModel(_) | Cmd::SetEffort(_) | Cmd::SetUltracode(_) | Cmd::SetMode(_) | Cmd::SetCompaction { .. } | Cmd::SetSubagent { .. } => unreachable!(),
                 }
-                Cmd::SetSubagent { model, effort } => {
-                    if (&model, &effort) != (&opts.sub_model, &opts.sub_effort) {
-                        b.sub_model = model.clone();
-                        opts.sub_model = model;
-                        opts.sub_effort = effort;
-                        args = server_args(&opts);
-                        respawn = true;
-                    }
-                }
-                Cmd::Shutdown => return,
-            },
+            }
         }
         // Out of usage: move to the next account, resume the thread there and carry on (with the
         // message that was about to start, or by asking Codex to continue).
@@ -610,6 +795,12 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     switched = Some(msg);
                 }
                 None => {
+                    if b.proc.is_none() {
+                        if let Err(e) = wake_codex(&mut b, &args, &opts, &me, &mut resume, &mut idle) {
+                            b.emit(Ev::Exited(format!("Codex didn't restart: {e}")));
+                            return;
+                        }
+                    }
                     b.emit(Ev::TurnStart);
                     match b.thread {
                         Some(_) => b.start_turn(msg),
@@ -620,7 +811,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         }
         let restart = match b.micro_compact_file() {
             Some((thread, path)) => Some((thread, Some(path))),
-            None if (respawn || switched.is_some()) && b.idle() => b.thread.clone().map(|t| (t, None)),
+            None if ((respawn && b.proc.is_some()) || switched.is_some()) && b.idle() => b.thread.clone().map(|t| (t, None)),
             None => None,
         };
         if let Some((thread, path)) = restart {
@@ -628,13 +819,15 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             // app-server with the current settings; what's sent meanwhile waits for the thread
             // (`queued`).
             respawn = false;
-            let _ = b.proc.child.kill();
-            let _ = b.proc.child.wait();
-            let mut held = Vec::new();
-            stale_exits += usize::from(!super::drain_closed(&rx, &mut held));
+            if let Some(mut p) = b.proc.take() {
+                p.terminate();
+                let mut cmds = Vec::new();
+                stale_exits += usize::from(!super::drain_closed(&rx, &mut cmds));
+                held.extend(cmds);
+            }
             let saved = path.map_or(0, |p| microcompact::trim_file(&p, Format::Codex, 1, true).unwrap_or(0));
             b.proc = match LineProcess::spawn("codex", &args, &super::env_pairs(&opts.account_env()), &opts.cwd, me.clone()) {
-                Ok(p) => p,
+                Ok(p) => Some(p),
                 Err(e) => {
                     b.emit(Ev::Exited(format!("Codex didn't restart: {e}")));
                     return;
@@ -644,6 +837,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             b.thread = None;
             resume = Some(thread);
             b.initialize();
+            idle.on_wake();
             if saved > 0 {
                 b.usage.context = b.usage.context.saturating_sub(saved as u64 / 4);
                 b.emit_usage();
@@ -655,15 +849,34 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                 b.emit(Ev::TurnStart);
                 b.queued.push(msg);
             }
-            for cmd in held {
-                let _ = me.send(In::Cmd(cmd));
-            }
         }
         // The messages queued while out of usage go one at a time, each once the agent is done.
         if b.limit.is_none() && b.idle() && b.thread.is_some() {
             if let Some(msg) = b.wait.next(&b.events) {
+                if b.proc.is_none() {
+                    if let Err(e) = wake_codex(&mut b, &args, &opts, &me, &mut resume, &mut idle) {
+                        b.emit(Ev::Exited(format!("Codex didn't restart: {e}")));
+                        return;
+                    }
+                }
                 b.emit(Ev::TurnStart);
-                b.start_turn(msg);
+                match b.thread {
+                    Some(_) => b.start_turn(msg),
+                    None => b.queued.push(msg),
+                }
+            }
+        }
+        if held.is_empty() {
+            let now = std::time::Instant::now();
+            idle.sync(b.proc.is_some(), b.can_sleep(respawn), now);
+            if idle.due(now) && b.can_sleep(respawn) {
+                if let Some(mut p) = b.proc.take() {
+                    p.terminate();
+                    let mut cmds = Vec::new();
+                    stale_exits += usize::from(!super::drain_closed(&rx, &mut cmds));
+                    held.extend(cmds);
+                }
+                idle.on_sleep();
             }
         }
     }
@@ -691,6 +904,8 @@ impl Bridge {
     fn idle(&self) -> bool {
         !(self.turn.is_some()
             || !self.queued.is_empty()
+            || self.pending_compact
+            || self.pending_undo.is_some()
             || !self.approvals.is_empty()
             || !self.asks.is_empty()
             || self.awaiting_ask_done
@@ -700,6 +915,23 @@ impl Bridge {
             || self.pending.values().any(|p| !matches!(p, Pending::Skills | Pending::Ignore)))
     }
 
+    /// Whether the `codex app-server` child process can be put to sleep while idle and resumed later.
+    fn can_sleep(&self, respawn: bool) -> bool {
+        self.proc.is_some()
+            && self.idle()
+            && self.thread.is_some()
+            && self.limit.is_none()
+            && !self.wait.waiting()
+            && !respawn
+    }
+
+    fn write(&mut self, value: &Value) -> Result<(), String> {
+        match self.proc.as_mut() {
+            Some(proc) => proc.write(value),
+            None => Err("Codex is sleeping".into()),
+        }
+    }
+
     fn emit(&self, ev: Ev) {
         let _ = self.events.send(ev);
     }
@@ -707,7 +939,7 @@ impl Bridge {
     fn request(&mut self, method: &str, params: Value, kind: Pending) {
         self.next += 1;
         self.pending.insert(self.next, kind);
-        let _ = self.proc.write(&json!({ "id": self.next, "method": method, "params": params }));
+        let _ = self.write(&json!({ "id": self.next, "method": method, "params": params }));
     }
 
     /// Kills a command that outlived its turn: its own terminal when Codex told us its process,
@@ -865,7 +1097,7 @@ impl Bridge {
                 json!({ "id": rpc, "result": { "answers": answers } })
             }
         };
-        let _ = self.proc.write(&msg);
+        let _ = self.write(&msg);
         // If the user switched to a mode with a different sandbox while this question was open
         // (e.g. Plan → Yolo), the running turn is still locked to the old sandboxPolicy. Once
         // Codex commits the answer, interrupt the stale turn and immediately resume in a new turn
@@ -908,7 +1140,7 @@ impl Bridge {
             .collect();
         for (id, rpc, decision) in ready {
             self.approvals.remove(&id);
-            let _ = self.proc.write(&json!({ "id": rpc, "result": { "decision": decision } }));
+            let _ = self.write(&json!({ "id": rpc, "result": { "decision": decision } }));
         }
     }
 
@@ -926,12 +1158,12 @@ impl Bridge {
                     self.emit(Ev::Todos(todos));
                 }
                 let text = if ok { "Plan updated." } else { "The plan needs at least one step." };
-                let _ = self.proc.write(&json!({ "id": id, "result": { "success": ok, "contentItems": [{ "type": "inputText", "text": text }] } }));
+                let _ = self.write(&json!({ "id": id, "result": { "success": ok, "contentItems": [{ "type": "inputText", "text": text }] } }));
                 return;
             }
             if p["tool"].as_str() != Some(tools::ASK_USER) {
                 let text = format!("No tool {} here.", p["tool"].as_str().unwrap_or(""));
-                let _ = self.proc.write(&json!({ "id": id, "result": { "success": false, "contentItems": [{ "type": "inputText", "text": text }] } }));
+                let _ = self.write(&json!({ "id": id, "result": { "success": false, "contentItems": [{ "type": "inputText", "text": text }] } }));
                 return;
             }
             let questions = Question::parse_all(&p["arguments"]);
@@ -1001,7 +1233,7 @@ impl Bridge {
         match approval {
             Some((kind, mut a)) => {
                 if let Some(decision) = Self::auto_decision(self.mode, kind) {
-                    let _ = self.proc.write(&json!({ "id": id, "result": { "decision": decision } }));
+                    let _ = self.write(&json!({ "id": id, "result": { "decision": decision } }));
                     return;
                 }
                 if p["threadId"].as_str().is_some_and(|t| self.children.contains_key(t)) && a.detail.is_empty() {
@@ -1012,7 +1244,7 @@ impl Bridge {
             }
             None => {
                 // Requests we don't support (MCP elicitation, auth refresh): refuse politely.
-                let _ = self.proc.write(&json!({ "id": id, "error": { "code": -32601, "message": format!("winfer code doesn't support {method}") } }));
+                let _ = self.write(&json!({ "id": id, "error": { "code": -32601, "message": format!("winfer code doesn't support {method}") } }));
             }
         }
     }
@@ -1950,7 +2182,7 @@ mod tests {
     fn questions_go_to_the_picker_and_answers_back() {
         let (mut b, rx) = bridge();
         let (me, out) = channel();
-        b.proc = LineProcess::spawn("cat", &[], &[], &std::env::temp_dir(), me).unwrap();
+        b.proc = Some(LineProcess::spawn("cat", &[], &[], &std::env::temp_dir(), me).unwrap());
         let reply = || loop {
             match out.recv_timeout(Duration::from_secs(5)).unwrap() {
                 In::Line(l) => break serde_json::from_str::<Value>(&l).unwrap(),
@@ -1981,18 +2213,20 @@ mod tests {
         assert_eq!(reply()["result"]["success"], json!(false));
     }
 
-    fn bridge() -> (Bridge, Receiver<Ev>) {
+    pub(super) fn bridge() -> (Bridge, Receiver<Ev>) {
         let (events, rx) = channel();
         let (me, _) = channel();
         let proc = LineProcess::spawn("cat", &[], &[], &std::env::temp_dir(), me).unwrap();
         let b = Bridge {
             events,
-            proc,
+            proc: Some(proc),
             next: 0,
             pending: HashMap::new(),
             thread: Some("main".into()),
             turn: Some("t0".into()),
             queued: Vec::new(),
+            pending_compact: false,
+            pending_undo: None,
             mode: Mode::Ask,
             turn_mode: None,
             applied_mode: None,
@@ -2265,12 +2499,14 @@ mod tests {
         let proc = LineProcess::spawn("cat", &[], &[], &std::env::temp_dir(), me).unwrap();
         let mut b = Bridge {
             events,
-            proc,
+            proc: Some(proc),
             next: 0,
             pending: HashMap::new(),
             thread: Some("main".into()),
             turn: None,
             queued: Vec::new(),
+            pending_compact: false,
+            pending_undo: None,
             mode: Mode::Ask,
             turn_mode: None,
             applied_mode: None,
@@ -2383,12 +2619,14 @@ mod tests {
         let proc = LineProcess::spawn("cat", &[], &[], &std::env::temp_dir(), me).unwrap();
         let mut b = Bridge {
             events,
-            proc,
+            proc: Some(proc),
             next: 0,
             pending: HashMap::new(),
             thread: Some("main".into()),
             turn: None,
             queued: Vec::new(),
+            pending_compact: false,
+            pending_undo: None,
             mode: Mode::Plan,
             turn_mode: None,
             applied_mode: Some(Mode::Plan),
@@ -2485,12 +2723,14 @@ mod tests {
         let proc = LineProcess::spawn("cat", &[], &[], &std::env::temp_dir(), me).unwrap();
         let mut b = Bridge {
             events,
-            proc,
+            proc: Some(proc),
             next: 0,
             pending: HashMap::new(),
             thread: Some("main".into()),
             turn: None,
             queued: Vec::new(),
+            pending_compact: false,
+            pending_undo: None,
             mode: Mode::Plan,
             turn_mode: None,
             applied_mode: Some(Mode::Plan),
@@ -2564,12 +2804,14 @@ mod tests {
         let proc = LineProcess::spawn("cat", &[], &[], &std::env::temp_dir(), me).unwrap();
         let mut b = Bridge {
             events,
-            proc,
+            proc: Some(proc),
             next: 0,
             pending: HashMap::new(),
             thread: Some("main".into()),
             turn: Some("t1".into()),
             queued: Vec::new(),
+            pending_compact: false,
+            pending_undo: None,
             mode: Mode::Ask,
             turn_mode: Some(Mode::Ask),
             applied_mode: Some(Mode::Ask),
@@ -2631,5 +2873,166 @@ mod tests {
         let r2 = next_msg(&lines);
         assert_eq!(r2, json!({ "id": 12, "result": { "decision": "accept" } }));
         assert!(ev_rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::tests::bridge;
+    use super::*;
+
+    fn opts() -> Opts {
+        Opts {
+            cwd: std::env::temp_dir(),
+            model: String::new(),
+            effort: None,
+            ultracode: false,
+            mode: Mode::Ask,
+            resume: None,
+            system: None,
+            mcp: Default::default(),
+            allowed_commands: Vec::new(),
+            trim_at: 0,
+            compact_at: 0,
+            lean: false,
+            skills: crate::harness::claude_skills::LeanSkills::All,
+            bg_owner: "codex-sleep-test".into(),
+            sub_model: None,
+            sub_effort: None,
+            account: None,
+        }
+    }
+
+    fn idle_bridge() -> (Bridge, Receiver<Ev>) {
+        let (mut b, rx) = bridge();
+        b.turn = None;
+        b.bg_owner = "codex-sleep-test".into();
+        (b, rx)
+    }
+
+    #[test]
+    fn sleeps_only_when_idle_and_resumable() {
+        let (mut b, _rx) = idle_bridge();
+        assert!(b.can_sleep(false));
+        assert!(!b.can_sleep(true), "a settings respawn is pending");
+        // Fire-and-forget requests don't keep it awake.
+        b.pending.insert(1, Pending::Skills);
+        b.pending.insert(2, Pending::Ignore);
+        assert!(b.can_sleep(false));
+        let blocked: [(&str, fn(&mut Bridge)); 14] = [
+            ("turn running", |b| b.turn = Some("t1".into())),
+            ("messages waiting for the thread", |b| b.queued.push(UserMsg::default())),
+            ("compact waiting for the thread", |b| b.pending_compact = true),
+            ("undo waiting for the thread", |b| b.pending_undo = Some(true)),
+            ("approval open", |b| {
+                b.approvals.insert("a1".into(), (json!(1), "command"));
+            }),
+            ("answer being committed", |b| b.awaiting_ask_done = true),
+            ("turn about to be re-entered", |b| b.reenter_turn = Some((Mode::Ask, None))),
+            ("background terminal running", |b| {
+                b.background.insert("sh1".into());
+            }),
+            ("subagent turn running", |b| {
+                b.children.insert("child".into(), Child { turn: Some("ct".into()), tools: 0, input: 0, output: 0, cached: 0 });
+            }),
+            ("request in flight", |b| {
+                b.pending.insert(9, Pending::Turn);
+            }),
+            ("no thread to resume yet", |b| b.thread = None),
+            ("out of usage", |b| b.limit = Some((String::new(), None))),
+            ("waiting for a usage reset", |b| {
+                let (tx, _rx) = std::sync::mpsc::channel();
+                b.wait.start(Some(super::super::now_ms() + 3_600_000), &tx);
+            }),
+            ("already asleep", |b| b.proc = None),
+        ];
+        for (why, block) in blocked {
+            let (mut b, _rx) = idle_bridge();
+            block(&mut b);
+            assert!(!b.can_sleep(false), "{why}");
+        }
+        // A subagent whose turn ended is no reason to stay up.
+        let (mut b, _rx) = idle_bridge();
+        b.children.insert("child".into(), Child { turn: None, tools: 3, input: 0, output: 0, cached: 0 });
+        assert!(b.can_sleep(false));
+    }
+
+    #[test]
+    fn settings_while_asleep_update_the_resume_without_a_respawn() {
+        let (mut b, _rx) = idle_bridge();
+        b.proc = None;
+        let mut o = opts();
+        let mut args = server_args(&o);
+        let mut thread_params = json!({ "cwd": "/w", "approvalPolicy": approval_policy(Mode::Ask), "sandbox": sandbox(Mode::Ask) });
+        let mut start_params = thread_params.clone();
+        let mut respawn = false;
+        let mut apply = |b: &mut Bridge, o: &mut Opts, args: &mut Vec<String>, cmd: Cmd| apply_settings_cmd(cmd, b, o, args, &mut thread_params, &mut start_params, &mut respawn).is_ok();
+
+        assert!(apply(&mut b, &mut o, &mut args, Cmd::SetModel(format!("gpt-x{FAST_SUFFIX}"))));
+        assert!(apply(&mut b, &mut o, &mut args, Cmd::SetEffort(Some("high".into()))));
+        assert!(apply(&mut b, &mut o, &mut args, Cmd::SetMode(Mode::Yolo)));
+        assert!(apply(&mut b, &mut o, &mut args, Cmd::SetUltracode(true)));
+        assert!(apply(&mut b, &mut o, &mut args, Cmd::SetSubagent { model: Some("gpt-mini".into()), effort: Some("low".into()) }));
+        assert!(apply(&mut b, &mut o, &mut args, Cmd::SetCompaction { trim: 50, compact: 80 }));
+        // Anything else is handed back to the caller.
+        assert!(!apply(&mut b, &mut o, &mut args, Cmd::Compact));
+        drop(apply);
+
+        assert!(!respawn, "asleep: the wake starts a server with them anyway");
+        assert_eq!((b.model.as_deref(), b.effort.as_deref(), b.mode, b.ultracode, b.trim_at, b.compact_at), (Some("gpt-x-fast"), Some("high"), Mode::Yolo, true, 50, 80));
+        assert_eq!((o.model.as_str(), o.mode, o.ultracode, o.sub_model.as_deref()), ("gpt-x-fast", Mode::Yolo, true, Some("gpt-mini")));
+        assert!(args.windows(2).any(|w| w == ["--enable", "multi_agent_v2"]), "{args:?}");
+        assert!(args.iter().any(|a| a.contains("default_subagent_model=\"gpt-mini\"")), "{args:?}");
+        let resume = build_resume_params("main", &thread_params);
+        assert_eq!(resume["threadId"], "main");
+        assert_eq!(resume["excludeTurns"], true);
+        assert_eq!(resume["model"], "gpt-x");
+        assert_eq!(resume["serviceTier"], FAST_TIER);
+        assert_eq!(resume["approvalPolicy"], approval_policy(Mode::Yolo));
+        assert_eq!(resume["sandbox"], sandbox(Mode::Yolo));
+        assert_eq!(start_params["sandbox"], sandbox(Mode::Yolo));
+        assert!(resume["developerInstructions"].as_str().is_some());
+    }
+
+    #[test]
+    fn startup_settings_still_respawn_a_live_server() {
+        let (mut b, _rx) = idle_bridge();
+        let mut o = opts();
+        let mut args = server_args(&o);
+        let (mut tp, mut sp, mut respawn) = (json!({}), json!({}), false);
+        assert!(apply_settings_cmd(Cmd::SetUltracode(true), &mut b, &mut o, &mut args, &mut tp, &mut sp, &mut respawn).is_ok());
+        assert!(respawn);
+    }
+
+    #[test]
+    fn model_params_follow_the_model() {
+        let (mut tp, mut sp, mut fast) = (json!({}), json!({}), false);
+        sync_model_params(Some("gpt-x-fast"), &mut tp, &mut sp, &mut fast);
+        assert!(fast);
+        assert_eq!((tp["model"].as_str(), sp["serviceTier"].as_str()), (Some("gpt-x"), Some(FAST_TIER)));
+        sync_model_params(Some("gpt-y"), &mut tp, &mut sp, &mut fast);
+        assert_eq!(tp["model"], "gpt-y");
+        assert!(tp.get("serviceTier").is_none() && sp.get("serviceTier").is_none());
+        sync_model_params(Some(""), &mut tp, &mut sp, &mut fast);
+        assert!(tp.get("model").is_none() && sp.get("model").is_none(), "empty = Codex's default");
+    }
+
+    #[test]
+    fn a_woken_server_resumes_the_slept_thread() {
+        let (mut b, _rx) = idle_bridge();
+        b.proc = None;
+        b.pending.insert(4, Pending::Ignore);
+        let (me, lines) = channel();
+        let proc = LineProcess::spawn("cat", &[], &[], &std::env::temp_dir(), me).unwrap();
+        let mut resume = None;
+        attach_woken(&mut b, proc, &mut resume);
+        assert_eq!(resume.as_deref(), Some("main"));
+        assert!(b.thread.is_none(), "messages queue until thread/resume answers");
+        assert!(b.pending.values().all(|p| matches!(p, Pending::Init)) && b.pending.len() == 1);
+        match lines.recv_timeout(Duration::from_secs(5)) {
+            Ok(In::Line(l)) => assert_eq!(serde_json::from_str::<Value>(&l).unwrap()["method"], "initialize"),
+            _ => panic!("no initialize sent"),
+        }
+        assert!(!b.can_sleep(false), "not again until the thread is back");
     }
 }
