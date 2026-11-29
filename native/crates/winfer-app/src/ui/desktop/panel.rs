@@ -1,0 +1,165 @@
+//! The panel next to the bubble, a window of its own that is only there while it has something to
+//! show: what was said and answered, expanding to Home's recent turns; who waits for the user;
+//! and the text field (the one time the companion takes the keyboard). Its window is as tall as
+//! its content.
+
+use super::model::{Pick, Speech, Turn};
+use super::{Act, Link};
+use crate::theme::{self, Colors};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+#[derive(Clone, PartialEq)]
+pub(super) struct PanelModel {
+    pub speech: Speech,
+    pub turns: Vec<Turn>,
+    pub expanded: bool,
+    pub typing: bool,
+    /// A voice conversation is going on (it can be stopped).
+    pub talking: bool,
+    pub theme: String,
+}
+
+pub(super) struct PanelView {
+    link: Link,
+    model: PanelModel,
+    input: Option<Entity<InputState>>,
+    /// The window had the keyboard since the field opened: losing it closes the field.
+    had_keyboard: bool,
+    height: f32,
+}
+
+impl PanelView {
+    pub fn new(link: Link, model: PanelModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.had_keyboard = this.model.typing;
+            } else if std::mem::take(&mut this.had_keyboard) && this.model.typing {
+                this.link.send(Act::CloseInput, cx);
+            }
+        })
+        .detach();
+        Self { link, model, input: None, had_keyboard: false, height: 0.0 }
+    }
+
+    pub fn set(&mut self, model: PanelModel, cx: &mut Context<Self>) {
+        if self.model != model {
+            self.model = model;
+            cx.notify();
+        }
+    }
+
+    fn sync_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.model.typing {
+            self.input = None;
+        } else if self.input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Message Jarvis…"));
+            cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let text = input.read(cx).value().trim().to_string();
+                    this.link.send(Act::Say(text), cx);
+                }
+            })
+            .detach();
+            input.read(cx).focus_handle(cx).focus(window, cx);
+            self.input = Some(input);
+        }
+    }
+
+    fn button(&self, c: Colors, id: &'static str, icon: IconName, tip: &str, act: Act, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div().id(id).p_1().rounded_md().cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg))
+            .tooltip(crate::ui::code_view::tip(tip.to_string()))
+            .child(Icon::new(icon).size(px(14.0)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.link.send(act.clone(), cx);
+            }))
+    }
+}
+
+fn line(c: Colors, who: &str, text: &str, color: Hsla, limit: usize) -> Div {
+    let mut shown: String = text.chars().take(limit).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+    div().flex().gap_1p5().text_size(px(12.5))
+        .child(div().flex_shrink_0().text_color(color).child(who.to_string()))
+        .child(div().flex_1().min_w_0().text_color(c.fg).whitespace_normal().child(shown))
+}
+
+impl Render for PanelView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_input(window, cx);
+        let c = theme::colors(&self.model.theme);
+        let m = &self.model;
+        let exchange = |you: &Option<String>, jarvis: &Option<String>, limit: usize| {
+            div().flex().flex_col().gap_1()
+                .children(you.as_deref().map(|t| line(c, "You", t, c.subtle, limit)))
+                .children(jarvis.as_deref().map(|t| line(c, "Jarvis", t, c.accent, limit)))
+        };
+        let body = if m.expanded {
+            let empty = m.turns.is_empty().then(|| div().text_size(px(12.0)).text_color(c.subtle).child("Nothing said yet."));
+            div().id("panel-history").max_h(px(360.0)).overflow_y_scroll().flex().flex_col().gap_2p5().children(empty).children(m.turns.iter().map(|t| exchange(&t.you, &t.jarvis, 600))).into_any_element()
+        } else {
+            // A click expands to the recent turns.
+            div().id("panel-speech").cursor_pointer().child(exchange(&m.speech.you, &m.speech.jarvis, 280))
+                .on_click(cx.listener(|this, _, _, cx| this.link.send(Act::Pick(Pick::History), cx)))
+                .into_any_element()
+        };
+        let header = div().flex().items_center().gap_1()
+            .child(div().flex_1().text_size(px(11.0)).text_color(c.subtle).child(if m.expanded { "Recent turns" } else { "Jarvis" }))
+            .when(m.talking, |d| d.child(self.button(c, "panel-stop", IconName::Square, "Stop", Act::Pick(Pick::Stop), cx)))
+            .child(self.button(c, "panel-history-toggle", if m.expanded { IconName::ChevronDown } else { IconName::ChevronUp }, "Recent turns", Act::Pick(Pick::History), cx))
+            .child(self.button(c, "panel-main", IconName::AppWindow, "Open winfer", Act::Pick(Pick::MainWindow), cx))
+            .child(self.button(c, "panel-close", IconName::X, "Close", Act::Dismiss, cx));
+        let m = &self.model;
+        let question = m.speech.question.as_ref().map(|q| {
+            div().id("panel-question").flex().flex_col().gap_1().rounded_md().border_1().border_color(c.warning).px_2().py_1p5().cursor_pointer()
+                .child(line(c, "Needs you", q, c.warning, 220))
+                .child(div().text_size(px(11.0)).text_color(c.subtle).child("Click to answer in winfer"))
+                .on_click(cx.listener(|this, _, _, cx| this.link.send(Act::Pick(Pick::MainWindow), cx)))
+        });
+        let notice = m.speech.notice.as_ref().map(|n| div().text_size(px(12.0)).text_color(c.muted).whitespace_normal().child(n.clone()));
+        let input = self.input.as_ref().map(Input::new);
+        let (measure, last) = (cx.entity(), self.height);
+        div()
+            .size_full()
+            .font_family(crate::fonts::sans(cx))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    let act = if this.model.typing { Act::CloseInput } else { Act::Dismiss };
+                    this.link.send(act, cx);
+                }
+            }))
+            .child(
+                div().relative().flex_shrink_0().w_full().flex().flex_col().gap_1p5().rounded_xl().border_1().border_color(c.edge).bg(c.raised).px_3().py_2()
+                    .child(header)
+                    .child(body)
+                    .children(notice)
+                    .children(question)
+                    .children(input)
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                let height = bounds.size.height / px(1.0);
+                                if (height - last).abs() > 0.5 {
+                                    measure.update(cx, |this, cx| {
+                                        this.height = height;
+                                        this.link.send(Act::PanelHeight(height), cx);
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
+            )
+    }
+}

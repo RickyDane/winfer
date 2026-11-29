@@ -25,6 +25,17 @@ pub(super) enum Ear {
     Transcribing,
 }
 
+/// What the ears and the conversation are at, for the desktop bubble.
+pub(super) struct VoiceFacts {
+    pub listening: bool,
+    pub transcribing: bool,
+    /// A request's answer is still being written.
+    pub waiting: bool,
+    pub heard: String,
+    pub asked: Option<String>,
+    pub answered: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct VoiceUi {
     ear: Ear,
@@ -95,6 +106,48 @@ impl Root {
         ears::context_terms(&self.wake_phrase(cx), &names)
     }
 
+    pub(super) fn voice_facts(&self) -> VoiceFacts {
+        let v = &self.voice;
+        VoiceFacts {
+            listening: matches!(v.ear, Ear::Listening { .. }),
+            transcribing: v.ear == Ear::Transcribing,
+            waiting: v.talk.open() || self.home.voice_turn,
+            heard: v.heard.clone(),
+            asked: v.asked.clone(),
+            answered: v.answered.clone(),
+        }
+    }
+
+    /// A message typed next to the bubble: to Home's conductor like a spoken one, but its answer
+    /// is only shown, and what Home asks reaches the user.
+    pub(super) fn voice_typed(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let spoken_waiting = self.voice.talk.open();
+        if !spoken_waiting {
+            // Whatever was spoken before is over: this one's answer isn't read aloud.
+            self.voice.talk.cut();
+        }
+        self.orchestrate(text, false, cx)?;
+        self.home.voice_turn = spoken_waiting;
+        self.voice.heard.clear();
+        self.voice.asked = Some(text.trim().to_string());
+        self.voice.answered = None;
+        Ok(())
+    }
+
+    /// The microphone was muted: a request still being heard (or transcribed) is dropped, and no
+    /// follow-up window opens.
+    pub(super) fn voice_mute(&mut self, cx: &mut Context<Self>) {
+        self.voice.follow.disarm();
+        if self.voice.ear != Ear::Off {
+            self.voice.epoch += 1;
+            self.voice_end_capture();
+            self.voice.ear = Ear::Off;
+        }
+        // Also what the wake listener had heard of one.
+        self.voice.heard.clear();
+        cx.notify();
+    }
+
     /// A conversation is going on (the title bar's wave button lights up).
     /// Whether a voice request's answer is still being written or spoken, or anything else Jarvis
     /// has to say.
@@ -121,6 +174,12 @@ impl Root {
         if !follow_up {
             // Talking over Jarvis: it stops at once.
             self.voice_barge_in();
+        }
+        if crate::voice::mic::muted() {
+            if !follow_up {
+                self.toast("The microphone is muted. Unmute it to talk to Jarvis.", cx);
+            }
+            return;
         }
         self.voice_end_capture();
         self.voice.epoch += 1;
@@ -259,6 +318,10 @@ impl Root {
             let mut samples = Vec::new();
             let rate = crate::voice::io::RATE as f32;
             while !stop.load(Ordering::SeqCst) {
+                // Muted: nothing of it is kept or sent.
+                if crate::voice::mic::muted() {
+                    return Ok(None);
+                }
                 let chunk = match rx.try_recv() {
                     Ok(c) => c,
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
@@ -298,13 +361,19 @@ impl Root {
                     return;
                 }
             };
-            let _ = this.update(cx, |this, cx| {
-                if this.voice.epoch == epoch {
+            let current = this.update(cx, |this, cx| {
+                let current = this.voice.epoch == epoch;
+                if current {
                     this.voice.ear = Ear::Transcribing;
                     this.voice.pause = None;
                     cx.notify();
                 }
+                current
             });
+            // Cancelled or muted meanwhile: the recording stays here.
+            if !current.unwrap_or(false) {
+                return;
+            }
             let text = backend::background(move || crate::voice::stt::transcribe(&key, &samples, crate::voice::io::RATE, &terms, language)).await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 if this.voice.epoch != epoch {

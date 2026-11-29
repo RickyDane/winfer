@@ -11672,6 +11672,7 @@ dependencies = [
  "openh264",
  "parking_lot",
  "rand 0.10.3",
+ "raw-window-handle",
  "regex",
  "resvg 0.45.1",
  "serde",

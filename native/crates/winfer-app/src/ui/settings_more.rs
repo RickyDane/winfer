@@ -365,6 +365,8 @@ impl Root {
             .child(self.voice_hero(c, cx))
             .child(section(c, "Listen", Some("your microphone, the wake phrase, the shortcut".into())))
             .child(self.voice_listen(c, cx))
+            .child(section(c, "Desktop companion", Some("Jarvis in a bubble on your desktop".into())))
+            .child(self.voice_desktop(c, cx))
             .child(self.voice_think(c, cx))
             .child(section(c, "Speak", Some("Fish Audio".into())))
             .child(self.voice_speak(c, cx))
@@ -472,6 +474,29 @@ impl Root {
                 Some(k) => super::settings_kit::kbd(c, &mono, &k).into_any_element(),
                 None => div().text_size(px(12.0)).text_color(c.subtle).child("none").into_any_element(),
             }).border_t_1().border_color(c.border))
+    }
+
+    /// Desktop mode, the mute switch and their global shortcuts.
+    fn voice_desktop(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        use super::desktop_ui::{Pick, shortcut};
+        let supported = crate::desktop::platform().supported();
+        let prefs = self.desktop_prefs(cx);
+        let on = supported && prefs.on;
+        let mode = self.toggle("desktop-mode", on, c, cx, move |this, cx| this.set_desktop_mode(!on, cx));
+        let muted = prefs.muted;
+        let mute = self.toggle("mic-mute", muted, c, cx, move |this, cx| this.mute_from_settings(!muted, cx));
+        let mode_hint = if supported {
+            format!("Only a bubble on your desktop and a menu bar item, also at launch; the main window opens from their menus. {} switches from any app; {} types to Jarvis.", shortcut(Pick::ToggleMode), shortcut(Pick::Type))
+        } else {
+            "Not available on this system yet (macOS only).".to_string()
+        };
+        let mut mute_hint = "While muted, winfer doesn't open the microphone: no wake phrase, no dictation.".to_string();
+        if supported {
+            mute_hint = format!("{mute_hint} {} from any app.", shortcut(Pick::ToggleMute));
+        }
+        panel(c).overflow_hidden()
+            .child(card_row(c, "Desktop mode", Some(mode_hint), mode))
+            .child(card_row(c, "Mute microphone", Some(mute_hint), mute).border_t_1().border_color(c.border))
     }
 
     /// Think: Home's orchestrator is the brain; speech to text turns what's said into its message.

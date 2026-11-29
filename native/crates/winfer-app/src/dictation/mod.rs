@@ -53,6 +53,11 @@ pub fn set_language(language: &str) {
 /// microphone's name (`None`, or one that isn't connected: the system's default); Windows'
 /// recognizer always uses the default.
 pub fn start(language: &str, input_device: Option<&str>, tx: async_channel::Sender<Event>) {
+    if crate::voice::mic::muted() {
+        let _ = tx.try_send(Event::Error(crate::voice::mic::MUTED.into()));
+        let _ = tx.try_send(Event::Ended);
+        return;
+    }
     set_language(language);
     #[cfg(any(target_os = "macos", windows))]
     platform::start(input_device, tx);

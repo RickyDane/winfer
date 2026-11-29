@@ -233,6 +233,30 @@ private let renderInput: AURenderCallback = { context, flags, time, bus, frames,
     Unmanaged<RenderContext>.fromOpaque(context).takeUnretainedValue().render(flags, time, bus, frames)
 }
 
+/// How many microphones are open right now (this file's captures and the wake listener's engine):
+/// what the mic indicator shows.
+final class OpenMics {
+    private static let lock = NSLock()
+    private static var count: Int32 = 0
+
+    static func add(_ n: Int32) {
+        lock.lock()
+        defer { lock.unlock() }
+        count += n
+    }
+
+    static var now: Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
+@_cdecl("wf_mic_open_count")
+public func wfMicOpenCount() -> Int32 {
+    OpenMics.now
+}
+
 /// A running capture from one device: mono Float32 at the device's own rate.
 final class InputCapture {
     /// The device's nominal rate from before the start: a change from it calls for a new capture.
@@ -302,6 +326,7 @@ final class InputCapture {
         self.context = context
         self.chunker = chunker
         started = true
+        OpenMics.add(1)
     }
 
     /// The context is released last: until the unit is gone the real-time thread may still use it.
@@ -317,6 +342,7 @@ final class InputCapture {
         guard let unit else { return }
         self.unit = nil
         InputCapture.close(unit, context)
+        OpenMics.add(-1)
         if flush { chunker.emit(chunker.pending.count) }
         chunker.closed = true
     }

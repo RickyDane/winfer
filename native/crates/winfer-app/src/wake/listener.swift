@@ -242,6 +242,7 @@ private final class Listener {
             return "Couldn't start the microphone: \(error.localizedDescription)"
         }
         self.engine = engine
+        OpenMics.add(1)
         started = Date()
         trace("engine started: \(format.sampleRate) Hz × \(format.channelCount), voice processing")
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
@@ -274,6 +275,7 @@ private final class Listener {
         engine.inputNode.removeTap(onBus: 0)
         if engine.isRunning { engine.stop() }
         try? engine.inputNode.setVoiceProcessingEnabled(false)
+        OpenMics.add(-1)
     }
 
     #if WINFER_DEBUG

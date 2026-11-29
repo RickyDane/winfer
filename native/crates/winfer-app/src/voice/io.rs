@@ -26,6 +26,7 @@ impl Drop for Audio {
 
 /// Starts capturing (mono 24 kHz chunks into `capture`).
 pub fn start(input_device: Option<String>, capture: mpsc::UnboundedSender<Vec<f32>>) -> Result<Audio, String> {
+    let open = crate::voice::mic::capture()?;
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let stop_t = stop.clone();
@@ -34,10 +35,12 @@ pub fn start(input_device: Option<String>, capture: mpsc::UnboundedSender<Vec<f3
         .spawn(move || match build(input_device, capture) {
             Ok(streams) => {
                 let _ = ready_tx.send(Ok(()));
-                while !stop_t.load(Ordering::Relaxed) {
+                // Muted: closed here, whoever still holds the `Audio`.
+                while !stop_t.load(Ordering::Relaxed) && !crate::voice::mic::muted() {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 drop(streams);
+                drop(open);
             }
             Err(e) => {
                 let _ = ready_tx.send(Err(e));

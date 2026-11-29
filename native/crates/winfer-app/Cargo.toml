@@ -29,6 +29,8 @@ url.workspace = true
 base64 = "0.23.1"
 wry = "0.57"
 cpal = "0.16"
+# The native window behind a GPUI one (desktop/).
+raw-window-handle = "0.6"
 # Decodes the mp3 that Fish Audio speaks spoken updates in (spoken.rs).
 symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
 openh264 = "0.9"

@@ -643,6 +643,10 @@ impl Root {
     }
 
     pub(super) fn push_toast(&mut self, toast: Toast, cx: &mut Context<Self>) -> u64 {
+        if self.main_window_hidden() && !matches!(toast.kind, ToastKind::Progress) {
+            let title = toast.title.to_string();
+            self.desktop_notice(&title, cx);
+        }
         let id = self.toasts.push(toast);
         self.tick_toasts(cx);
         cx.notify();
