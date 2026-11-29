@@ -20,6 +20,12 @@ fn pane_param() -> Value {
     json!({ "type": "string", "description": "Pane number as listed (1, 2, …) or pane id" })
 }
 
+/// A target for tools that act on one pane.
+fn single_target_param() -> Value {
+    json!({ "type": "string", "description": "Pane number (1, 2, …) or id; focused (default) for the focused pane" })
+}
+
+/// A target for tools that can act on every pane at once.
 fn target_param() -> Value {
     json!({ "type": "string", "description": "Pane number (1, 2, …) or id; focused (default) for the focused pane; all for every pane" })
 }
@@ -58,9 +64,9 @@ pub fn registry_tools(providers: &[(String, String)]) -> Vec<Value> {
             json!({ "counts": { "type": "object", "description": "How many new panes of each provider", "properties": counts }, "total": { "type": "integer", "minimum": 0, "maximum": 9, "description": "How many new panes in total when no provider is named" }, "prompt": { "type": "string", "description": "What the new agents should be told to do, if anything" }, "model": { "type": "string", "description": "A model the user named, e.g. opus" }, "worktree": { "type": "boolean", "description": "Start each new agent in its own git worktree and branch" } }), &[]),
         tool("close_pane", "Close a pane and stop its agent.", json!({ "target": target_param() }), &[]),
         tool("close_all_panes", "Close every pane in the workspace.", json!({}), &[]),
-        tool("focus_pane", "Focus a pane, or move focus left, right, up or down.", json!({ "target": target_param(), "direction": { "type": "string", "enum": ["left", "right", "up", "down"] } }), &[]),
+        tool("focus_pane", "Focus a pane, or move focus left, right, up or down.", json!({ "target": single_target_param(), "direction": { "type": "string", "enum": ["left", "right", "up", "down"] } }), &[]),
         tool("focus_attention", "Focus the next pane that needs the user (asking, finished or failed).", json!({}), &[]),
-        tool("zoom_pane", "Zoom a pane to fill the workspace, or restore it.", json!({ "target": target_param() }), &[]),
+        tool("zoom_pane", "Zoom a pane to fill the workspace, or restore it.", json!({ "target": single_target_param() }), &[]),
         tool("archive_pane", "Archive a pane (keep it running, out of the way), or bring it back with restore: true. Archived panes are numbered after the others, as list_panes shows.", json!({ "target": target_param(), "restore": { "type": "boolean" } }), &[]),
         tool("show_archive", "Show the archived panes.", json!({}), &[]),
         tool("show_overview", "Show every workspace's panes at once, or (called again) go back to the workspace.", json!({}), &[]),
@@ -76,11 +82,11 @@ pub fn registry_tools(providers: &[(String, String)]) -> Vec<Value> {
         tool("show_progress", "Open the sessions overview with each agent's progress (stays open if it is).", json!({}), &[]),
         tool("show_history", "Open the history of finished work (stays open if it is).", json!({}), &[]),
         tool("review_work", "Open the review inbox with finished work to look over and merge (stays open if it is).", json!({}), &[]),
-        tool("show_changes", "Show an agent's uncommitted changes (diff).", json!({ "target": target_param() }), &[]),
-        tool("merge_worktree", "Merge a pane's worktree branch back: opens a dialog where the user confirms; it isn't merged before that.", json!({ "target": target_param() }), &[]),
-        tool("discard_worktree", "Throw a pane's worktree and branch away: opens a dialog where the user confirms.", json!({ "target": target_param() }), &[]),
+        tool("show_changes", "Show an agent's uncommitted changes (diff).", json!({ "target": single_target_param() }), &[]),
+        tool("merge_worktree", "Merge a pane's worktree branch back: opens a dialog where the user confirms; it isn't merged before that.", json!({ "target": single_target_param() }), &[]),
+        tool("discard_worktree", "Throw a pane's worktree and branch away: opens a dialog where the user confirms.", json!({ "target": single_target_param() }), &[]),
         tool("toggle_worktrees", "Set whether new agents in this workspace get their own git worktree (on), or switch it.", json!({ "on": { "type": "boolean", "description": "true: worktrees, false: none; leave out to switch" } }), &[]),
-        tool("open_in_editor", "Open a pane's folder (its worktree if it has one) in the user's code editor; with no pane focused, the workspace folder.", json!({ "target": target_param() }), &[]),
+        tool("open_in_editor", "Open a pane's folder (its worktree if it has one) in the user's code editor; with no pane focused, the workspace folder.", json!({ "target": single_target_param() }), &[]),
         tool("toggle_sidebar", "Show or hide the sidebar.", json!({ "show": { "type": "boolean", "description": "true shows, false hides; leave out to switch" } }), &[]),
         tool("toggle_browser", "Show or hide the side panel (browser, files, terminal, device).", json!({ "show": { "type": "boolean", "description": "true shows, false hides; leave out to switch" } }), &[]),
         tool("show_side_panel", "Show a tab of the side panel.", json!({ "panel": { "type": "string", "enum": ["browser", "android", "terminal", "files"] } }), &["panel"]),
@@ -346,7 +352,10 @@ pub fn registry_commands(name: &str, a: &Value, ctx: &Context) -> Result<Vec<Com
             }
         }
         "create_workspace" => vec![C::WorkspaceCreate],
-        "change_model" => vec![C::SetModel { target, model: Some(text("model").ok_or("Which model?")?) }],
+        "change_model" => {
+            let model = text("model").ok_or("Which model?")?;
+            per_pane(&|t| C::SetModel { target: t, model: Some(model.clone()) })
+        }
         "interrupt_agent" => per_pane(&|t| C::Interrupt(t)),
         "interrupt_all" => vec![C::InterruptAll],
         "approve_agent" => per_pane(&|t| C::Approve(t)),
@@ -489,6 +498,19 @@ mod tests {
     }
 
     #[test]
+    fn only_multi_pane_tools_offer_all() {
+        let c = registry_commands("change_model", &json!({ "target": "all", "model": "haiku" }), &ctx()).unwrap();
+        assert_eq!(c, ["p-a", "p-b"].map(|id| Command::SetModel { target: PaneRef::Id(id.into()), model: Some("haiku".into()) }));
+        let all = |name: &str| registry_tools(&[]).iter().find(|t| t["name"] == name).unwrap()["parameters"]["properties"]["target"]["description"].as_str().unwrap().contains("all for every pane");
+        for name in ["close_pane", "archive_pane", "change_model", "interrupt_agent", "approve_agent"] {
+            assert!(all(name), "{name} acts on every pane with all");
+        }
+        for name in ["focus_pane", "zoom_pane", "show_changes", "merge_worktree", "discard_worktree", "open_in_editor"] {
+            assert!(!all(name), "{name} acts on one pane only");
+        }
+    }
+
+    #[test]
     fn workspaces_by_number_or_name() {
         // Numbers count this machine's workspaces, as ⌘⌃1–9 do; names find any.
         assert_eq!(registry_commands("switch_workspace", &json!({ "workspace": "2" }), &ctx()).unwrap(), [Command::WorkspaceSwitch("w2".into())]);
@@ -570,7 +592,7 @@ mod tests {
             let commands = registry_commands(name, &good(name), &c).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(!commands.is_empty(), "{name} maps to nothing");
             // Pane tools over every pane: one command each, or an error when there are none.
-            if t["parameters"]["properties"]["target"].is_object() {
+            if t["parameters"]["properties"]["target"]["description"].as_str().is_some_and(|d| d.contains("all for every pane")) {
                 let mut a = good(name);
                 a["target"] = json!("all");
                 match registry_commands(name, &a, &empty()) {
