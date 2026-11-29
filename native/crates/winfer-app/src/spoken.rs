@@ -217,7 +217,7 @@ impl Coalescer {
 // ───────────────────────── text ─────────────────────────
 
 static FENCED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)```.*?(```|$)").unwrap());
-static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`]*`").unwrap());
+static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`]*)`").unwrap());
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
 static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(https?://|www\.)\S+").unwrap());
 static SPACE_BEFORE_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+([,.!?;:])").unwrap());
@@ -245,11 +245,68 @@ fn technical(word: &str) -> bool {
     has_digit && has_alpha && w.chars().count() >= 6
 }
 
+/// Files whose name alone can be said for them ("main.rs" → "main").
+const FILE_ENDINGS: &[&str] = &["rs", "md", "toml", "json", "yaml", "yml", "ts", "tsx", "js", "jsx", "py", "go", "sh", "css", "html", "txt", "lock", "swift", "kt", "java", "c", "h", "cpp", "sql", "svelte", "vue"];
+
+/// What's said for inline code: its words ("ask_user" → "ask user", "cargo test"), or for a path
+/// (with `paths`) the name at its end. None for what nobody would say: URLs, ids and hashes,
+/// commands with flags or operators, code expressions.
+fn code_words(code: &str, paths: bool) -> Option<String> {
+    let mut code = code.trim();
+    let tokens = code.split_whitespace().count();
+    if tokens == 0 || tokens > 5 || code.contains("://") || code.starts_with("www.") {
+        return None;
+    }
+    if tokens == 1 {
+        // "src/main.rs:42": the line number isn't part of the name.
+        while let Some((head, line)) = code.rsplit_once(':')
+            && !line.is_empty()
+            && line.chars().all(|c| c.is_ascii_digit())
+        {
+            code = head;
+        }
+        let path = code.contains(['/', '\\']);
+        let name = code.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+        let file = name.rsplit_once('.').filter(|(_, end)| FILE_ENDINGS.contains(end));
+        if path || file.is_some() {
+            if !paths || !code.chars().all(|c| c.is_alphanumeric() || "/\\._-~".contains(c)) {
+                return None;
+            }
+            code = file.map_or(name, |(stem, _)| stem).trim_start_matches('.');
+        }
+    }
+    let mut words = Vec::new();
+    for token in code.split_whitespace() {
+        // A flag, or an operator on its own.
+        if token.starts_with('-') || !token.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        // A version number ("1.2.3") is said; other dots are code.
+        let version = token.chars().all(|c| c.is_ascii_digit() || c == '.');
+        if !token.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '\'') || (version && c == '.')) {
+            return None;
+        }
+        for part in token.split(['_', '-']).filter(|p| !p.is_empty()) {
+            if technical(part) {
+                return None;
+            }
+            words.push(part);
+        }
+    }
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Replaces inline code by what's said for it.
+fn say_code(text: &str, paths: bool) -> std::borrow::Cow<'_, str> {
+    INLINE_CODE.replace_all(text, |c: &regex::Captures| code_words(&c[1], paths).unwrap_or_else(|| " ".to_string()))
+}
+
 /// Makes text fit to be spoken: no markdown, code, links, paths, branch names or ids; at most
 /// three sentences.
 pub fn sanitize(text: &str) -> String {
     let t = FENCED.replace_all(text, " ");
-    let t = INLINE_CODE.replace_all(&t, " ");
+    // Stricter than a live reply: paths aren't even named (updates mustn't leak event details).
+    let t = say_code(&t, false);
     let t = LINK.replace_all(&t, "$1");
     let t = URL.replace_all(&t, " ");
     let words: Vec<&str> = t
@@ -839,11 +896,35 @@ impl Sentences {
     fn cut(&self) -> Option<usize> {
         let chars: Vec<(usize, char)> = self.buf.char_indices().collect();
         let start = chars.iter().position(|(_, c)| !c.is_whitespace())?;
+        // Inside a ``` block nothing is cut (a part of it would be read out), inside `inline code`
+        // only at a line's end or when it runs far too long (a stray backtick).
+        let (mut fenced, mut code, mut ticks) = (false, false, 0);
         for (k, &(i, c)) in chars.iter().enumerate().skip(start) {
             let len = k - start + 1;
             let end = i + c.len_utf8();
+            if c == '`' {
+                ticks += 1;
+                if ticks == 3 {
+                    (fenced, code, ticks) = (!fenced, false, 0);
+                }
+                continue;
+            }
+            // One or two backticks open or close inline code.
+            if ticks == 1 && !fenced {
+                code = !code;
+            }
+            ticks = 0;
+            if fenced {
+                continue;
+            }
             if c == '\n' && len > 1 {
                 return Some(end);
+            }
+            if c == '\n' {
+                code = false;
+            }
+            if code && len < 2 * MAX_PIECE {
+                continue;
             }
             if len >= MAX_PIECE && c.is_whitespace() {
                 return Some(i);
@@ -905,12 +986,12 @@ fn slash_pair(word: &str) -> bool {
     parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && p.chars().count() <= 12 && p.chars().all(char::is_alphabetic))
 }
 
-/// A piece of a reply as it's spoken: no markdown, code, links, paths or ids. Unlike `sanitize`
+/// A piece of a reply as it's spoken: no markdown, code blocks, links, paths or ids. Unlike `sanitize`
 /// (for spoken updates), it keeps the whole piece, numbers ("42.", "9:30"), abbreviations
 /// ("a.m.", "e.g.") and word pairs ("and/or"), and a clause stays a clause.
 pub fn speakable(piece: &str) -> String {
     let t = FENCED.replace_all(piece, " ");
-    let t = INLINE_CODE.replace_all(&t, " ");
+    let t = say_code(&t, true);
     let t = LINK.replace_all(&t, "$1");
     let t = URL.replace_all(&t, " ");
     let mut words: Vec<String> = Vec::new();
@@ -1548,7 +1629,7 @@ mod tests {
     #[test]
     fn a_piece_is_speakable() {
         assert_eq!(speakable("Two agents are running right now,"), "Two agents are running right now,");
-        assert_eq!(speakable("**Done**: see `main.rs`."), "Done: see.");
+        assert_eq!(speakable("**Done**: see `main.rs`."), "Done: see main.");
     }
 
     #[test]
@@ -1629,7 +1710,7 @@ mod tests {
         assert_eq!(speakable("9:30."), "9:30.");
         assert_eq!(speakable("100%"), "100%");
         // Still no code, paths or ids.
-        assert_eq!(speakable("See `cargo test` in src/main.rs, commit a1b2c3d4."), "See in, commit.");
+        assert_eq!(speakable("See `cargo test` in src/main.rs, commit a1b2c3d4."), "See cargo test in, commit.");
     }
 
     #[test]
@@ -1732,14 +1813,46 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_that_reads_as_words_is_said() {
+        for (written, said) in [
+            ("`ask_user` ohne Rückfrage", "ask user ohne Rückfrage"),
+            ("Das soll auf `main` laufen.", "Das soll auf main laufen."),
+            ("Call `answer_agent`, `Sir`.", "Call answer agent, Sir."),
+            ("Run `cargo test` on `main`.", "Run cargo test on main."),
+            ("Das `ask_user`-Tool fragt nach.", "Das ask user-Tool fragt nach."),
+            ("The fix is in `native/src/voice_ui.rs:42`.", "The fix is in voice ui."),
+        ] {
+            assert_eq!(speakable(written), said);
+        }
+        assert_eq!(sanitize("`ask_user` ohne Rückfrage auf `main`."), "ask user ohne Rückfrage auf main.");
+        for unreadable in ["https://example.com/x", "a1b2c3d4", "rev-4f2a9c", "cargo test -p winfer-app", "a && b", "x = 1", "foo.bar()", "Vec<String>", "--force"] {
+            assert_eq!(speakable(&format!("Use `{unreadable}` now.")), "Use now.", "{unreadable}");
+        }
+    }
+
+    #[test]
+    fn code_arriving_in_pieces_stays_whole() {
+        let say = |deltas: &[&str]| {
+            let mut s = Sentences::default();
+            let mut out: Vec<String> = deltas.iter().flat_map(|d| s.push(d)).collect();
+            out.extend(s.finish());
+            out.iter().map(|p| speakable(p)).filter(|p| !p.is_empty()).collect::<Vec<_>>()
+        };
+        assert_eq!(say(&["Ich frage mit `ask", "_user` nach. Dann läuft es auf `", "main", "` weiter."]), ["Ich frage mit ask user nach.", "Dann läuft es auf main weiter."]);
+        assert_eq!(say(&["The message says `done. Next` here."]), ["The message says here."]);
+        assert_eq!(say(&["Here it is:\n``", "`rust\nlet x = 1;\n", "// Done. Really.\n```\nThat's all."]), ["Here it is:", "That's all."]);
+    }
+
+    #[test]
     fn sanitize_strips_markdown_code_paths_and_ids() {
         assert_eq!(sanitize("**Task 4** is merged and pushed. I'm keeping an eye on the build."), "Task 4 is merged and pushed. I'm keeping an eye on the build.");
         assert_eq!(sanitize("Fixed `parse()` in src/ui/home.rs on branch task/fix-login (a1b2c3d4)."), "Fixed in on branch.");
+        assert_eq!(sanitize("Fixed `src/ui/home.rs` on `task/fix-login` with `ask_user`."), "Fixed on with ask user.");
         assert_eq!(sanitize("See [the PR](https://github.com/x/y/pull/3) or https://example.com now"), "See the PR or now.");
         assert_eq!(sanitize("# Done\n- one\n- two\n```rust\nfn main() {}\n```\nAll good"), "Done one two All good.");
         assert_eq!(sanitize("One. Two! Three? Four."), "One. Two! Three?");
         assert_eq!(sanitize("main.rs rev-4f2a9c"), "");
-        assert_eq!(sanitize("`code` only"), "only.");
+        assert_eq!(sanitize("`code` only"), "code only.");
         assert_eq!(sanitize("   "), "");
         assert!(sanitize(&"word ".repeat(200)).chars().count() <= 321);
         // German umlauts and ordinary numbers stay.
@@ -1759,7 +1872,7 @@ mod tests {
         assert_eq!(template(&many, "de"), "Es gibt 5 neue Updates, und eins braucht Sie.");
         let reminder = |d: &str| Event { kind: Kind::Reminder, source: "r".into(), agent: None, pane: None, task: None, detail: Some(d.into()) };
         assert_eq!(template(&[reminder("Check the build of src/main.rs at 5.")], "en"), "Reminder: Check the build of at 5.");
-        assert_eq!(template(&[reminder("`x`")], "de"), "Sie haben eine Erinnerung.");
+        assert_eq!(template(&[reminder("`x()`")], "de"), "Sie haben eine Erinnerung.");
     }
 
     #[test]
