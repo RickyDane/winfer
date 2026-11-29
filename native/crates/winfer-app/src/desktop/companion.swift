@@ -1,0 +1,220 @@
+// The desktop companion's macOS side (`desktop/macos.rs`): how its windows float, the screens,
+// the menu bar item, popup menus and global shortcuts (Carbon's hot keys, which need no
+// permission). Everything is called on the main thread. Changes to windows and menus run right
+// after the caller returns, in order: ordering a window calls back into GPUI at once.
+//
+// Rects are in points with the origin at the top left of the primary screen, y downwards.
+
+import AppKit
+import Carbon.HIToolbox
+
+public typealias WfDeskEventCallback = @convention(c) (Int32, UInt32) -> Void
+public typealias WfDeskScreenCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>, UnsafePointer<Double>, Bool) -> Void
+
+private var deskEvents: WfDeskEventCallback?
+
+private func later(_ work: @escaping () -> Void) {
+    DispatchQueue.main.async(execute: work)
+}
+
+/// The window of a GPUI view, kept alive for the work queued on it.
+private func window(of view: UnsafeMutableRawPointer?) -> NSWindow? {
+    guard let view else { return nil }
+    return Unmanaged<NSView>.fromOpaque(view).takeUnretainedValue().window
+}
+
+/// AppKit's y grows upwards from the primary screen's bottom left; flipping is its own inverse.
+private func flipped(_ r: NSRect) -> NSRect {
+    let top = NSScreen.screens.first?.frame.maxY ?? 0
+    return NSRect(x: r.origin.x, y: top - r.maxY, width: r.width, height: r.height)
+}
+
+@_cdecl("wf_desk_listen")
+public func wfDeskListen(_ cb: WfDeskEventCallback) {
+    deskEvents = cb
+}
+
+@_cdecl("wf_desk_screens")
+public func wfDeskScreens(_ ctx: UnsafeMutableRawPointer?, _ cb: WfDeskScreenCallback) {
+    for (index, screen) in NSScreen.screens.enumerated() {
+        let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+        // The display's UUID outlives restarts; its number doesn't have to.
+        var id = String(number)
+        if let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue(), let text = CFUUIDCreateString(nil, uuid) {
+            id = text as String
+        }
+        let frame = flipped(screen.frame)
+        let visible = flipped(screen.visibleFrame)
+        let rects: [Double] = [frame, visible].flatMap { [Double($0.origin.x), Double($0.origin.y), Double($0.width), Double($0.height)] }
+        id.withCString { name in
+            rects.withUnsafeBufferPointer { cb(ctx, name, $0.baseAddress!, index == 0) }
+        }
+    }
+}
+
+@_cdecl("wf_desk_pointer")
+public func wfDeskPointer(_ out: UnsafeMutablePointer<Double>) {
+    let at = flipped(NSRect(origin: NSEvent.mouseLocation, size: .zero))
+    out[0] = Double(at.origin.x)
+    out[1] = Double(at.origin.y)
+}
+
+/// kind 0: the companion's windows.
+@_cdecl("wf_desk_float")
+public func wfDeskFloat(_ view: UnsafeMutableRawPointer?, _ kind: Int32) {
+    guard let window = window(of: view) else { return }
+    later {
+        let responder = window.firstResponder
+        // Borderless: no frame, corners or shadow of its own around what GPUI paints.
+        window.styleMask = [.borderless, .nonactivatingPanel]
+        window.makeFirstResponder(responder)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        window.hidesOnDeactivate = false
+        window.canHide = false
+        window.isExcludedFromWindowsMenu = true
+        if let panel = window as? NSPanel {
+            // A click on it leaves the keyboard where it is.
+            panel.becomesKeyOnlyIfNeeded = true
+        }
+    }
+}
+
+@_cdecl("wf_desk_click_through")
+public func wfDeskClickThrough(_ view: UnsafeMutableRawPointer?, _ through: Bool) {
+    guard let window = window(of: view) else { return }
+    later { window.ignoresMouseEvents = through }
+}
+
+@_cdecl("wf_desk_frame")
+public func wfDeskFrame(_ view: UnsafeMutableRawPointer?, _ out: UnsafeMutablePointer<Double>) -> Bool {
+    guard let window = window(of: view) else { return false }
+    let r = flipped(window.frame)
+    out[0] = Double(r.origin.x)
+    out[1] = Double(r.origin.y)
+    out[2] = Double(r.width)
+    out[3] = Double(r.height)
+    return true
+}
+
+@_cdecl("wf_desk_set_frame")
+public func wfDeskSetFrame(_ view: UnsafeMutableRawPointer?, _ x: Double, _ y: Double, _ w: Double, _ h: Double) {
+    guard let window = window(of: view) else { return }
+    later { window.setFrame(flipped(NSRect(x: x, y: y, width: w, height: h)), display: true) }
+}
+
+@_cdecl("wf_desk_order")
+public func wfDeskOrder(_ view: UnsafeMutableRawPointer?, _ how: Int32) {
+    guard let window = window(of: view) else { return }
+    later {
+        switch how {
+        case 0: window.orderOut(nil)
+        case 1: window.orderFrontRegardless()
+        default: window.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
+private final class MenuTarget: NSObject {
+    @objc func picked(_ item: NSMenuItem) {
+        deskEvents?(0, UInt32(item.tag))
+    }
+}
+
+private let menuTarget = MenuTarget()
+private var statusItem: NSStatusItem?
+
+private func menu(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt8>, _ count: Int, _ titles: UnsafePointer<CChar>) -> NSMenu {
+    let titles = String(cString: titles).components(separatedBy: "\n")
+    let menu = NSMenu()
+    menu.autoenablesItems = false
+    for i in 0..<count {
+        if flags[i] & 2 != 0 {
+            menu.addItem(.separator())
+            continue
+        }
+        let item = NSMenuItem(title: i < titles.count ? titles[i] : "", action: #selector(MenuTarget.picked(_:)), keyEquivalent: "")
+        item.target = menuTarget
+        item.tag = Int(ids[i])
+        item.state = flags[i] & 1 != 0 ? .on : .off
+        menu.addItem(item)
+    }
+    return menu
+}
+
+@_cdecl("wf_desk_tray")
+public func wfDeskTray(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt8>, _ count: Int, _ titles: UnsafePointer<CChar>) {
+    let built = menu(ids, flags, count, titles)
+    later {
+        if statusItem == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            if #available(macOS 11, *), let image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "winfer") {
+                image.isTemplate = true
+                item.button?.image = image
+            } else {
+                item.button?.title = "winfer"
+            }
+            item.button?.toolTip = "winfer"
+            statusItem = item
+        }
+        statusItem?.menu = built
+    }
+}
+
+@_cdecl("wf_desk_tray_remove")
+public func wfDeskTrayRemove() {
+    later {
+        if let item = statusItem { NSStatusBar.system.removeStatusItem(item) }
+        statusItem = nil
+    }
+}
+
+@_cdecl("wf_desk_popup")
+public func wfDeskPopup(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt8>, _ count: Int, _ titles: UnsafePointer<CChar>) {
+    let built = menu(ids, flags, count, titles)
+    // On the run loop, not the main queue: the menu tracks in a loop of its own, during which
+    // the queue (GPUI's tasks) must go on.
+    RunLoop.main.perform { _ = built.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
+}
+
+private var hotKeys: [EventHotKeyRef] = []
+private var hotKeyHandler: EventHandlerRef?
+/// "wnfr"
+private let hotKeySignature: OSType = 0x776e_6672
+
+private func installHotKeyHandler() {
+    guard hotKeyHandler == nil else { return }
+    var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+    InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+        var id = EventHotKeyID()
+        let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+        guard status == noErr, id.signature == hotKeySignature else { return OSStatus(eventNotHandledErr) }
+        deskEvents?(1, id.id)
+        return noErr
+    }, 1, &spec, nil, &hotKeyHandler)
+}
+
+@_cdecl("wf_desk_hotkeys_clear")
+public func wfDeskHotkeysClear() {
+    for key in hotKeys { UnregisterEventHotKey(key) }
+    hotKeys.removeAll()
+}
+
+/// modifiers: 1 control, 2 option, 4 command, 8 shift.
+@_cdecl("wf_desk_hotkey")
+public func wfDeskHotkey(_ id: UInt32, _ key: UInt32, _ modifiers: UInt8) -> Bool {
+    installHotKeyHandler()
+    var carbon = 0
+    if modifiers & 1 != 0 { carbon |= controlKey }
+    if modifiers & 2 != 0 { carbon |= optionKey }
+    if modifiers & 4 != 0 { carbon |= cmdKey }
+    if modifiers & 8 != 0 { carbon |= shiftKey }
+    var ref: EventHotKeyRef?
+    let status = RegisterEventHotKey(key, UInt32(carbon), EventHotKeyID(signature: hotKeySignature, id: id), GetApplicationEventTarget(), 0, &ref)
+    guard status == noErr, let ref else { return false }
+    hotKeys.append(ref)
+    return true
+}

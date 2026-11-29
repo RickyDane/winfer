@@ -40,6 +40,10 @@ pub fn supported() -> bool {
 /// that is still running. `input_device` is the microphone's name (`None`, or one that isn't
 /// connected: the system's default). `pause`: the quiet that ends a request.
 pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, tx: async_channel::Sender<Event>) {
+    if crate::voice::mic::muted() {
+        let _ = tx.try_send(Event::Ended);
+        return;
+    }
     #[cfg(target_os = "macos")]
     macos::start(phrase, language, input_device, pause, tx);
     #[cfg(not(target_os = "macos"))]

@@ -870,6 +870,11 @@ impl Root {
         Ok(model)
     }
 
+    /// Whether Home has a conversation to resume.
+    pub(super) fn has_saved_conductor(&self, cx: &App) -> bool {
+        saved_conductor(&self.state.read(cx).rest).is_some()
+    }
+
     /// The conductor, started on first use (resuming its last conversation).
     pub(super) fn conductor(&mut self, cx: &mut Context<Self>) -> Result<Entity<CodeModel>, String> {
         if let Some(o) = &self.home.conductor {
@@ -983,7 +988,7 @@ impl Root {
 
     /// Whether the user sees `pane_id`'s chat right now.
     fn home_thread_on_screen(&self, pane_id: &str, cx: &App) -> bool {
-        self.state.read(cx).view() == View::Home && status::window_focused() && self.home_thread_pane() == pane_id
+        !self.main_window_hidden() && self.state.read(cx).view() == View::Home && status::window_focused() && self.home_thread_pane() == pane_id
     }
 
     /// The Home session on screen: the conductor or a fork's orchestrator (a task's agent pane
@@ -1152,6 +1157,9 @@ impl Root {
             _ => None,
         };
         let who = task.as_ref().map_or_else(|| "Home".to_string(), |(title, ws, _)| format!("{title} · {ws}"));
+        if self.main_window_hidden() {
+            self.desktop_notice(&format!("{who}: {text}"), cx);
+        }
         // A voice conversation hears it; no toast on top.
         if self.voice_on() && pane_id == CONDUCTOR {
             return;
@@ -1859,6 +1867,10 @@ impl Root {
         let conductor = orch_pane == CONDUCTOR;
         if NAVIGATION_TOOLS.contains(&tool) && !conductor {
             return Some(Checked::Done(Ok("Not done: task orchestrators don't change the user's view. Tell the user in your reply instead.".into())));
+        }
+        // In desktop mode, showing the user something takes the main window.
+        if navigates(tool, conductor) && !["usage_status", "set_theme", "create_workspace"].contains(&tool) {
+            self.reveal_main(window, cx);
         }
         let mut note = String::new();
         // The conductor shows a pane because the user asked: go to its workspace like before.

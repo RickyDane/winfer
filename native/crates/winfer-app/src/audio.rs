@@ -25,6 +25,7 @@ fn rms(samples: impl Iterator<Item = f32>) -> f32 {
 /// Listens for two seconds: the device's name and how loud it got. `level` follows the RMS live.
 /// Blocks, so call it off the UI thread.
 pub fn test_microphone(wanted: Option<String>, level: Arc<AtomicU32>) -> Result<(String, f32), String> {
+    let _open = crate::voice::mic::capture()?;
     let host = cpal::default_host();
     let found = wanted.as_ref().and_then(|name| host.input_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == *name)));
     let device = found.or_else(|| host.default_input_device()).ok_or("No microphone found")?;
@@ -51,7 +52,7 @@ pub fn test_microphone(wanted: Option<String>, level: Arc<AtomicU32>) -> Result<
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(2) {
+    while started.elapsed() < Duration::from_secs(2) && !crate::voice::mic::muted() {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(stream);

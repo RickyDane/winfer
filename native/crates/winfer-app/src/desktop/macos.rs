@@ -1,0 +1,155 @@
+//! The Rust side of `companion.swift`.
+
+use super::{Event, Float, Hotkey, MenuLine, NativeWindow, Platform, Point, Rect, Screen};
+use std::ffi::{CStr, CString, c_char, c_void};
+
+type EventCallback = extern "C" fn(i32, u32);
+type ScreenCallback = extern "C" fn(*mut c_void, *const c_char, *const f64, bool);
+
+unsafe extern "C" {
+    fn wf_desk_listen(cb: EventCallback);
+    fn wf_desk_screens(ctx: *mut c_void, cb: ScreenCallback);
+    /// `out`: x, y.
+    fn wf_desk_pointer(out: *mut f64);
+    fn wf_desk_float(view: *mut c_void, kind: i32);
+    fn wf_desk_click_through(view: *mut c_void, through: bool);
+    /// `out`: x, y, w, h.
+    fn wf_desk_frame(view: *mut c_void, out: *mut f64) -> bool;
+    fn wf_desk_set_frame(view: *mut c_void, x: f64, y: f64, w: f64, h: f64);
+    /// 0 hide, 1 show, 2 show with the keyboard.
+    fn wf_desk_order(view: *mut c_void, how: i32);
+    /// `titles`: one line per item, in the order of `ids` and `flags` (1 checked, 2 separator).
+    fn wf_desk_tray(ids: *const u32, flags: *const u8, count: usize, titles: *const c_char);
+    fn wf_desk_tray_remove();
+    fn wf_desk_popup(ids: *const u32, flags: *const u8, count: usize, titles: *const c_char);
+    fn wf_desk_hotkeys_clear();
+    fn wf_desk_hotkey(id: u32, key: u32, modifiers: u8) -> bool;
+}
+
+static EVENTS: parking_lot::Mutex<Option<async_channel::Sender<Event>>> = parking_lot::Mutex::new(None);
+
+/// kind: 0 a menu item, 1 a global shortcut.
+extern "C" fn on_event(kind: i32, id: u32) {
+    if let Some(tx) = EVENTS.lock().as_ref() {
+        let _ = tx.try_send(if kind == 0 { Event::Menu(id) } else { Event::Hotkey(id) });
+    }
+}
+
+extern "C" fn on_screen(ctx: *mut c_void, id: *const c_char, rects: *const f64, primary: bool) {
+    // Called back before `wf_desk_screens` returns, with the vector it was given.
+    let screens = unsafe { &mut *(ctx as *mut Vec<Screen>) };
+    let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
+    let r = unsafe { std::slice::from_raw_parts(rects, 8) };
+    let rect = |at: usize| Rect { x: r[at], y: r[at + 1], w: r[at + 2], h: r[at + 3] };
+    screens.push(Screen { id, frame: rect(0), visible: rect(4), primary });
+}
+
+/// A menu as the Swift side takes it.
+fn encode(menu: &[MenuLine]) -> (Vec<u32>, Vec<u8>, CString) {
+    let (mut ids, mut flags, mut titles) = (Vec::new(), Vec::new(), Vec::new());
+    for line in menu {
+        let (id, flag, title) = match line {
+            MenuLine::Item { id, title, checked } => (*id, u8::from(*checked), title.replace(['\n', '\0'], " ")),
+            MenuLine::Separator => (0, 2, String::new()),
+        };
+        ids.push(id);
+        flags.push(flag);
+        titles.push(title);
+    }
+    (ids, flags, CString::new(titles.join("\n")).unwrap_or_default())
+}
+
+pub struct MacOs;
+
+impl Platform for MacOs {
+    fn supported(&self) -> bool {
+        true
+    }
+
+    fn listen(&self, tx: async_channel::Sender<Event>) {
+        *EVENTS.lock() = Some(tx);
+        unsafe { wf_desk_listen(on_event) };
+    }
+
+    fn screens(&self) -> Vec<Screen> {
+        let mut screens: Vec<Screen> = Vec::new();
+        unsafe { wf_desk_screens((&raw mut screens).cast(), on_screen) };
+        screens
+    }
+
+    fn pointer(&self) -> Option<Point> {
+        let mut out = [0.0f64; 2];
+        unsafe { wf_desk_pointer(out.as_mut_ptr()) };
+        Some(Point { x: out[0], y: out[1] })
+    }
+
+    fn float(&self, window: NativeWindow, kind: Float) {
+        let kind = match kind {
+            Float::Companion => 0,
+        };
+        unsafe { wf_desk_float(window.0, kind) };
+    }
+
+    fn set_click_through(&self, window: NativeWindow, through: bool) {
+        unsafe { wf_desk_click_through(window.0, through) };
+    }
+
+    fn frame(&self, window: NativeWindow) -> Option<Rect> {
+        let mut r = [0.0f64; 4];
+        unsafe { wf_desk_frame(window.0, r.as_mut_ptr()) }.then(|| Rect { x: r[0], y: r[1], w: r[2], h: r[3] })
+    }
+
+    fn set_frame(&self, window: NativeWindow, f: Rect) {
+        unsafe { wf_desk_set_frame(window.0, f.x, f.y, f.w, f.h) };
+    }
+
+    fn show(&self, window: NativeWindow) {
+        unsafe { wf_desk_order(window.0, 1) };
+    }
+
+    fn hide(&self, window: NativeWindow) {
+        unsafe { wf_desk_order(window.0, 0) };
+    }
+
+    fn focus(&self, window: NativeWindow) {
+        unsafe { wf_desk_order(window.0, 2) };
+    }
+
+    fn set_tray(&self, menu: Option<&[MenuLine]>) {
+        match menu {
+            Some(menu) => {
+                let (ids, flags, titles) = encode(menu);
+                // Swift copies everything before returning.
+                unsafe { wf_desk_tray(ids.as_ptr(), flags.as_ptr(), ids.len(), titles.as_ptr()) };
+            }
+            None => unsafe { wf_desk_tray_remove() },
+        }
+    }
+
+    fn popup_menu(&self, menu: &[MenuLine]) {
+        let (ids, flags, titles) = encode(menu);
+        unsafe { wf_desk_popup(ids.as_ptr(), flags.as_ptr(), ids.len(), titles.as_ptr()) };
+    }
+
+    fn set_hotkeys(&self, keys: &[Hotkey]) -> Vec<u32> {
+        unsafe { wf_desk_hotkeys_clear() };
+        let refused = |k: &&Hotkey| {
+            let modifiers = u8::from(k.control) | u8::from(k.option) << 1 | u8::from(k.command) << 2 | u8::from(k.shift) << 3;
+            !unsafe { wf_desk_hotkey(k.id, k.key, modifiers) }
+        };
+        keys.iter().filter(refused).map(|k| k.id).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_menu_goes_over_as_one_title_per_line() {
+        let menu = [MenuLine::Item { id: 3, title: "Main\nwindow".into(), checked: true }, MenuLine::Separator, MenuLine::Item { id: 4, title: "Quit".into(), checked: false }];
+        let (ids, flags, titles) = encode(&menu);
+        assert_eq!((ids, flags), (vec![3, 0, 4], vec![1, 2, 0]));
+        assert_eq!(titles.to_str().unwrap(), "Main window\n\nQuit");
+    }
+}

@@ -1,0 +1,135 @@
+//! The bubble: a round button in a window of its own. A click talks (push-to-talk), a drag moves
+//! it, a right click opens its menu, and the small button on it mutes the microphone. A ring
+//! around it shows while the microphone is open.
+
+use super::model::{Look, Pick, shortcut};
+use super::{Act, Link};
+use crate::theme;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct BubbleModel {
+    pub look: Look,
+    pub mic_open: bool,
+    pub muted: bool,
+    pub theme: String,
+}
+
+pub(super) struct BubbleView {
+    link: Link,
+    model: BubbleModel,
+    pressed: bool,
+}
+
+impl BubbleView {
+    pub fn new(link: Link, model: BubbleModel) -> Self {
+        Self { link, model, pressed: false }
+    }
+
+    pub fn set(&mut self, model: BubbleModel, cx: &mut Context<Self>) {
+        if self.model != model {
+            self.model = model;
+            cx.notify();
+        }
+    }
+
+    fn release(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.pressed) {
+            self.link.send(Act::Release, cx);
+        }
+    }
+}
+
+impl Render for BubbleView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(&self.model.theme);
+        let look = self.model.look;
+        let (icon, color) = match look {
+            Look::Ready => (IconName::AudioLines, c.fg),
+            Look::Listening => (IconName::Mic, c.success),
+            Look::Thinking => (IconName::AudioLines, c.accent),
+            Look::Speaking => (IconName::Volume2, c.accent),
+            Look::NeedsYou => (IconName::MessageCircleQuestionMark, c.warning),
+            Look::Muted => (IconName::MicOff, c.subtle),
+        };
+        let center = if look == Look::Thinking {
+            crate::ui::code_view::spinner(color, 28.0, "bubble-thinking").into_any_element()
+        } else {
+            Icon::new(icon).size(px(28.0)).text_color(color).into_any_element()
+        };
+        let muted = self.model.muted;
+        let round = div()
+            .id("bubble")
+            .size(px(68.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(c.raised)
+            .border_1()
+            .border_color(if matches!(look, Look::Ready | Look::Muted) { c.border_strong } else { color })
+            .cursor_pointer()
+            .hover(move |d| d.bg(c.panel))
+            .tooltip(crate::ui::code_view::tip(look.label().to_string()))
+            .child(center)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.pressed = true;
+                this.link.send(Act::Press, cx);
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.link.send(Act::Menu, cx)));
+        let mute = div()
+            .id("bubble-mute")
+            .absolute()
+            .left(px(2.0))
+            .bottom(px(2.0))
+            .size(px(24.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if muted { c.danger } else { c.panel })
+            .border_1()
+            .border_color(c.border_strong)
+            .cursor_pointer()
+            .occlude()
+            .tooltip(crate::ui::code_view::tip(format!("{} ({})", if muted { "Unmute" } else { "Mute" }, shortcut(Pick::ToggleMute))))
+            .child(Icon::new(if muted { IconName::MicOff } else { IconName::Mic }).size(px(13.0)).text_color(if muted { c.on_accent } else { c.muted }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.link.send(Act::Pick(Pick::ToggleMute), cx);
+            }));
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(crate::fonts::sans(cx))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.release(cx);
+                } else if this.pressed {
+                    this.link.send(Act::Drag, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+            .child(
+                // The mic ring.
+                div()
+                    .relative()
+                    .size(px(78.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_3()
+                    .border_color(transparent_black())
+                    .when(self.model.mic_open, |d| d.border_color(c.success))
+                    .child(round)
+                    .child(mute),
+            )
+    }
+}

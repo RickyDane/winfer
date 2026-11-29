@@ -4,6 +4,7 @@
 
 pub mod ears;
 pub mod io;
+pub mod mic;
 pub mod resample;
 pub mod stream;
 pub mod stt;

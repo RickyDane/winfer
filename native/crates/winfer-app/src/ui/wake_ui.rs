@@ -52,7 +52,9 @@ impl Root {
         if !self.state.read(cx).hydrated {
             return;
         }
-        let on = wake::supported() && self.rest_bool("voice", "wakeWord", false, cx);
+        let muted = self.desktop_prefs(cx).muted;
+        crate::voice::mic::set_muted(muted);
+        let on = !muted && wake::supported() && self.rest_bool("voice", "wakeWord", false, cx);
         let input_device = self.state.read(cx).rest.get("voice").and_then(|v| v["inputDevice"].as_str()).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
         let wanted = Wanted { phrase: self.wake_phrase(cx), language: self.speech_language(cx), input_device, pause: self.end_pause(cx) };
         if !on || self.wake.failed.as_ref().is_some_and(|f| *f != wanted) {
@@ -173,8 +175,24 @@ impl Root {
         self.voice_submit(&text, cx);
     }
 
-    /// The title bar's badge: what the listener is doing.
+    /// The phrase was heard and its request is being heard.
+    pub(super) fn wake_hearing(&self) -> bool {
+        self.wake.state == WakeState::Heard
+    }
+
+    /// The title bar's badge: what the listener is doing, or that the microphone is muted.
     pub(super) fn render_wake_badge(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if crate::voice::mic::muted() {
+            return Some(
+                div().id("mute-badge").flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().text_size(px(11.0)).text_color(c.warning).cursor_pointer()
+                    .hover(move |d| d.bg(c.hover))
+                    .tooltip(crate::ui::code_view::tip("winfer doesn't open the microphone. Click to unmute."))
+                    .on_click(cx.listener(|this, _, window, cx| this.set_mic_muted(false, window, cx)))
+                    .child(Icon::new(IconName::MicOff).size(px(12.0)))
+                    .child("Mic muted")
+                    .into_any_element(),
+            );
+        }
         let phrase = self.wake.running.as_ref()?.phrase.clone();
         let (label, tip, color, dot) = match &self.wake.state {
             WakeState::Off => return None,

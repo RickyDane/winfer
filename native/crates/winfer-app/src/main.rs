@@ -14,6 +14,7 @@ mod connect {
 mod connect_term {
     pub use winfer_core::connect_term::*;
 }
+mod desktop;
 mod dictation;
 mod fonts;
 mod mermaid;
@@ -105,10 +106,12 @@ fn main() {
         eprintln!("winfer failed to start: {err}");
         std::process::exit(1);
     }
-    gpui_kit::application().with_assets(assets::AppAssets).run(|cx| {
+    // Desktop mode: only the bubble and the menu bar item.
+    let hidden = ui::root::starts_hidden();
+    gpui_kit::application().with_assets(assets::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         ui::root::bind_keys(cx);
-        ui::root::open_main_window(cx);
+        ui::root::open_main_window(hidden, cx);
         cx.on_app_quit(|_| async { backend::shutdown() }).detach();
     });
 }
