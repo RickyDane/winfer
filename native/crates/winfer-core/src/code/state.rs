@@ -30,6 +30,9 @@ pub struct Attachment {
 /// How long the subagent tree stays after the last subagent finished.
 pub const TREE_LINGER_MS: u64 = 5000;
 
+/// Maximum plausible generation rate (tok/s), matching `harness::event::TurnTokens::MAX_RATE`.
+const MAX_RATE: f32 = 1000.0;
+
 /// Session-local task activity, recorded even while its popover is closed.
 #[derive(Clone, Debug, Default)]
 pub struct CodeTask {
@@ -228,6 +231,8 @@ pub struct CodeState {
     /// The timed turn: when it started and when the first output arrived (unix ms). Only turns
     /// sent from here, so a remote pane's replayed history isn't reported.
     speed: Option<(u64, Option<u64>)>,
+    /// True if the running turn emitted an error, suppressing bogus `turn_speed` telemetry.
+    turn_errored: bool,
 }
 
 impl Default for CodeState {
@@ -238,7 +243,7 @@ impl Default for CodeState {
             sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
             items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
             usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, exited: None, paused_until: None, queued: 0, outbox: Vec::new(),
-            show_plan: None, surface: Default::default(), speed_armed: false, speed: None,
+            show_plan: None, surface: Default::default(), speed_armed: false, speed: None, turn_errored: false,
         }
     }
 }
@@ -416,9 +421,12 @@ impl CodeState {
     }
 
     pub fn apply(&mut self, ev: Ev) {
-        if matches!(ev, Ev::TextDelta { .. } | Ev::Text { .. } | Ev::ReasoningDelta { .. } | Ev::ToolStart { .. })
-            && let Some((_, first @ None)) = &mut self.speed
-        {
+        let has_output = match &ev {
+            Ev::TextDelta { text, .. } | Ev::Text { text, .. } | Ev::ReasoningDelta { text, .. } => !text.is_empty(),
+            Ev::ToolStart { .. } => true,
+            _ => false,
+        };
+        if has_output && let Some((_, first @ None)) = &mut self.speed {
             *first = Some(now_ms());
         }
         match ev {
@@ -589,11 +597,17 @@ impl CodeState {
                 self.last_rate = self.tokens_per_second();
             }
             Ev::Notice { text } | Ev::BgNote { text } => self.items.push(Item::Notice { key: key(), text, error: false }),
-            Ev::Error { text } => self.items.push(Item::Notice { key: key(), text, error: true }),
+            Ev::Error { text } => {
+                if self.busy {
+                    self.turn_errored = true;
+                }
+                self.items.push(Item::Notice { key: key(), text, error: true });
+            }
             Ev::TurnStart => {
                 self.busy = true;
                 self.turn_started = Some(now_ms());
                 self.speed = std::mem::take(&mut self.speed_armed).then(|| (now_ms(), None));
+                self.turn_errored = false;
                 self.rate = None;
                 self.last_rate = None;
                 self.backend_timed = false;
@@ -706,6 +720,7 @@ impl CodeState {
                 self.backend_timed = false;
                 self.turn_out_base = 0;
                 (self.speed, self.speed_armed) = (None, false);
+                self.turn_errored = false;
             }
             Ev::Restore { transcript } => {
                 for e in transcript {
@@ -787,16 +802,19 @@ impl CodeState {
         self.usage.turn.filter(|t| *t > 0).or(self.usage.turn_streamed.filter(|t| *t > 0)).unwrap_or_else(|| self.usage.output.saturating_sub(self.turn_out_base))
     }
 
-    /// The finished turn's speed, when it was sent from here and the model answered at all.
+    /// The finished turn's speed, when it was sent from here, succeeded, and the model answered at all.
     fn take_turn_speed(&mut self) -> Option<crate::hooks::TurnSpeed> {
         let (started, first) = self.speed.take()?;
+        if self.turn_errored {
+            return None;
+        }
         let first = first?;
         Some(crate::hooks::TurnSpeed {
             model: self.model.clone(),
             actual_model: self.actual_model.clone(),
             effort: if self.ultracode { "ultracode".into() } else { self.effort.clone() },
             ttft_ms: first.saturating_sub(started),
-            tokens_per_sec: self.last_rate.filter(|r| r.is_finite() && *r > 0.0),
+            tokens_per_sec: self.last_rate.filter(|r| r.is_finite() && *r > 0.0 && *r <= MAX_RATE),
             output_tokens: self.usage.turn.unwrap_or(0),
             duration_ms: now_ms().saturating_sub(started),
             surface: self.surface,
@@ -805,12 +823,14 @@ impl CodeState {
 
     /// Tokens per second of the running turn (prefers backend-measured active time, else gap-filtered streamed rate).
     pub fn tokens_per_second(&self) -> Option<f32> {
-        if self.backend_timed || self.usage.turn_active_ms.is_some_and(|ms| ms > 0) {
+        let rate = if self.backend_timed || self.usage.turn_active_ms.is_some_and(|ms| ms > 0) {
             let ms = self.usage.turn_active_ms.filter(|ms| *ms >= 500)?;
             let toks = self.usage.turn_streamed.filter(|t| *t > 0)?;
-            return Some(toks as f32 / (ms as f32 / 1000.0));
-        }
-        self.rate.as_ref().and_then(Rate::rate)
+            toks as f32 / (ms as f32 / 1000.0)
+        } else {
+            self.rate.as_ref().and_then(Rate::rate)?
+        };
+        (rate.is_finite() && rate > 0.0 && rate <= MAX_RATE).then_some(rate)
     }
 
     pub fn export_markdown(&self) -> String {
@@ -1320,6 +1340,41 @@ mod tests {
         s.apply(Ev::LimitWait { until: Some(now_ms() + 60_000), queued: 1 });
         s.apply(Ev::TextDelta { id: "c".into(), text: "x".into() });
         assert!(s.take_turn_speed().is_none());
+    }
+
+    #[test]
+    fn error_turn_and_implausible_rate_do_not_emit_bogus_turn_speed() {
+        let mut s = CodeState::default();
+        s.model = "agy/claude-opus-5-5".into();
+        // Error-only turn with an empty placeholder reasoning row (agy's open_thinking) must not emit turn_speed.
+        s.submit("hello", &[], None);
+        s.apply(Ev::TurnStart);
+        s.apply(Ev::ReasoningDelta { id: "r1".into(), text: String::new() });
+        s.apply(Ev::Error { text: "Third-party quota reached".into() });
+        s.apply(Ev::ReasoningEnd { id: "r1".into() });
+        assert!(s.take_turn_speed().is_none());
+        s.apply(Ev::TurnDone);
+
+        // Error turn even after partial text must not emit turn_speed.
+        s.submit("retry", &[], None);
+        s.apply(Ev::TurnStart);
+        s.apply(Ev::TextDelta { id: "t1".into(), text: "partial".into() });
+        s.apply(Ev::Error { text: "stream interrupted".into() });
+        assert!(s.take_turn_speed().is_none());
+        s.apply(Ev::TurnDone);
+
+        // A turn reporting an implausible tok/s (> 1000) drops the rate from both UI and telemetry.
+        s.submit("ok", &[], None);
+        s.apply(Ev::TurnStart);
+        s.apply(Ev::TextDelta { id: "t2".into(), text: "answer".into() });
+        s.apply(ev(json!({
+            "type": "usage", "context": 3_804_111, "window": 200_000, "input": 3_756_677, "cached": 0, "output": 47_434,
+            "turn": 47_434, "turn_streamed": 47_434, "turn_active_ms": 1_279
+        })));
+        assert_eq!(s.tokens_per_second(), None);
+        assert_eq!(s.last_rate, None);
+        let speed = s.take_turn_speed().unwrap();
+        assert_eq!(speed.tokens_per_sec, None);
     }
 
     #[test]
