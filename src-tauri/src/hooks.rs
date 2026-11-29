@@ -319,6 +319,8 @@ pub fn send_hook(hook: &str, token: &str, pane_id: &str, provider: &str, event: 
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(2)))
+        // Loopback traffic must never go through HTTP_PROXY / system proxy settings.
+        .proxy(None)
         .build()
         .into();
     let _ = agent
@@ -779,6 +781,9 @@ mod tests {
             assert_eq!(hook["command"], exe, "{event}");
             assert_eq!(hook["args"], json!(["hook", "claude", event]), "{event}");
         }
+        let statusline = settings["statusLine"]["command"].as_str().unwrap();
+        assert!(!statusline.contains('\\'), "Windows backslashes break Git Bash: {statusline}");
+        assert!(statusline.contains("C:/Program Files/winfer/winfer.exe") && statusline.ends_with(" statusline"), "{statusline}");
     }
 
     #[test]

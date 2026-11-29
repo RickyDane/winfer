@@ -41,6 +41,27 @@ pub fn path_var() -> String {
         .unwrap_or_default()
 }
 
+/// Looks up a non-empty environment variable: process env first, then the login environment
+/// (case-insensitively on Windows).
+pub fn env_var(name: &str) -> Option<String> {
+    if let Ok(value) = std::env::var(name) {
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    login_env()
+        .iter()
+        .find(|(key, value)| {
+            !value.is_empty()
+                && if cfg!(windows) {
+                    key.eq_ignore_ascii_case(name)
+                } else {
+                    key.as_str() == name
+                }
+        })
+        .map(|(_, value)| value.clone())
+}
+
 /// Full path of a program on the login PATH. On Windows this also finds npm shims like
 /// `codex.cmd`, which `Command::new("codex")` would miss.
 pub fn find_command(command: &str) -> Option<PathBuf> {

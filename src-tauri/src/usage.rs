@@ -89,7 +89,14 @@ const CLAUDE_WINDOWS: [(&str, &str, &str); 4] = [
     ("seven_day_sonnet", "week-sonnet", "Weekly (Sonnet)"),
 ];
 
+/// Parses JSON while tolerating a leading UTF-8 BOM (common on Windows).
+fn parse_json(text: &str) -> Option<Value> {
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
 /// The windows in a status line input's `rate_limits` (null for API-key sessions).
+/// Both statusLine (`used_percentage`) and `/api/oauth/usage` / `cachedUsageUtilization`
+/// (`utilization`) report percentages in `0..=100` (e.g. `1.0` means 1%, not 100%).
 pub fn claude_windows(input: &Value) -> Vec<Window> {
     let limits = &input["rate_limits"];
     CLAUDE_WINDOWS
@@ -97,33 +104,79 @@ pub fn claude_windows(input: &Value) -> Vec<Window> {
         .filter_map(|(key, kind, label)| {
             let w = &limits[*key];
             let used = w["used_percentage"].as_f64().or_else(|| w["utilization"].as_f64())?.clamp(0.0, 100.0);
+            let resets_at = seconds_or_date(&w["resets_at"]).or_else(|| seconds_or_date(&w["resetsAt"]));
             Some(Window {
                 kind: kind.to_string(),
                 label: label.to_string(),
                 used_percent: used,
-                resets_at: seconds_or_date(&w["resets_at"]),
+                resets_at,
             })
         })
         .collect()
 }
 
-/// `resets_at` comes as unix seconds or as an ISO date.
-fn seconds_or_date(v: &Value) -> Option<i64> {
-    v.as_f64().map(|s| (s * 1000.0) as i64).or_else(|| v.as_str().and_then(parse_rfc3339))
+/// Parses a single window from Claude Code's `stream-json` `rate_limit_event.rate_limit_info`.
+/// Unlike `/api/oauth/usage`, stream-json `rate_limit_info.utilization` comes from Anthropic's
+/// unified rate-limit headers as a fraction in `0.0..=1.0` (or a percentage `> 1.0` in some
+/// versions), and `status: "rejected"` means the window is exhausted (`100.0%`).
+pub(crate) fn claude_window_from_rate_limit(info: &Value) -> Option<Window> {
+    let rate_type = info["rateLimitType"].as_str().or_else(|| info["rate_limit_type"].as_str())?;
+    let (_, kind, label) = CLAUDE_WINDOWS.iter().find(|(key, _, _)| *key == rate_type)?;
+    let used = if let Some(p) = info["used_percentage"].as_f64() {
+        p
+    } else if let Some(u) = info["utilization"].as_f64() {
+        if u <= 1.0 { u * 100.0 } else { u }
+    } else if info["status"].as_str() == Some("rejected") {
+        100.0
+    } else {
+        return None;
+    };
+    let resets_at = seconds_or_date(&info["resetsAt"]).or_else(|| seconds_or_date(&info["resets_at"]));
+    Some(Window {
+        kind: (*kind).to_string(),
+        label: (*label).to_string(),
+        used_percent: used.clamp(0.0, 100.0),
+        resets_at,
+    })
+}
+
+/// Canonical window ordering for Claude rate-limit windows (5-hour, Weekly, Weekly Opus, Weekly Sonnet).
+pub(crate) fn claude_window_order(kind: &str) -> usize {
+    CLAUDE_WINDOWS.iter().position(|(_, k, _)| *k == kind).unwrap_or(CLAUDE_WINDOWS.len())
+}
+
+/// `resets_at` comes as unix seconds, unix milliseconds, or an ISO date.
+pub(crate) fn seconds_or_date(v: &Value) -> Option<i64> {
+    v.as_f64()
+        .map(|s| if s.abs() >= 100_000_000_000.0 { s as i64 } else { (s * 1000.0) as i64 })
+        .or_else(|| v.as_str().and_then(parse_rfc3339))
+}
+
+/// Parses `claudeAiOauth.expiresAt`: unix ms (int or float), unix seconds (when `now` is unix ms),
+/// or RFC 3339 timestamp.
+fn parse_expires_at_ms(v: &Value, now: i64) -> Option<i64> {
+    if let Some(at) = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)) {
+        return Some(if (1_000_000_000..100_000_000_000).contains(&at) && now >= 100_000_000_000 {
+            at * 1000
+        } else {
+            at
+        });
+    }
+    v.as_str().and_then(parse_rfc3339)
 }
 
 /// Read Claude Code's existing sign-in without rotating or persisting its tokens.
 fn claude_token(auth: &Value, now: i64) -> Option<String> {
     let oauth = &auth["claudeAiOauth"];
-    if oauth["expiresAt"].as_i64().is_some_and(|at| at <= now) {
+    if parse_expires_at_ms(&oauth["expiresAt"], now).is_some_and(|at| at <= now) {
         return None;
     }
-    oauth["accessToken"].as_str().filter(|s| !s.is_empty()).map(String::from)
+    oauth["accessToken"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
 /// The sign-in of a Claude account (see accounts.rs; None = the default one).
-/// Checks macOS Keychain first and falls back to `.credentials.json` if Keychain has no
-/// unexpired token (for example, if credentials were stored in a file instead).
+/// Checks macOS Keychain first, then `.credentials.json`, and finally `CLAUDE_CODE_OAUTH_TOKEN`
+/// for the default account.
 fn claude_access_token(account: Option<&str>, now: i64) -> Option<String> {
     let id = account.map_or_else(|| crate::accounts::default_id("claude"), String::from);
     let config = crate::accounts::dir(&id)?;
@@ -139,7 +192,7 @@ fn claude_access_token(account: Option<&str>, now: i64) -> Option<String> {
                 .args(["find-generic-password", "-s", &service, "-w"])
                 .stdin(Stdio::null()).stderr(Stdio::null()).output().ok();
             if let Some(out) = out.filter(|o| o.status.success()) {
-                if let Ok(auth) = serde_json::from_slice::<Value>(&out.stdout) {
+                if let Some(auth) = parse_json(&String::from_utf8_lossy(&out.stdout)) {
                     if let Some(token) = claude_token(&auth, now) {
                         return Some(token);
                     }
@@ -150,8 +203,22 @@ fn claude_access_token(account: Option<&str>, now: i64) -> Option<String> {
             }
         }
     }
-    let file: Value = serde_json::from_str(&std::fs::read_to_string(config.join(".credentials.json")).ok()?).ok()?;
-    claude_token(&file, now)
+    if let Some(token) = std::fs::read_to_string(config.join(".credentials.json"))
+        .ok()
+        .and_then(|text| parse_json(&text))
+        .and_then(|file| claude_token(&file, now))
+    {
+        return Some(token);
+    }
+    if id == crate::accounts::default_id("claude") {
+        if let Some(token) = crate::env::env_var("CLAUDE_CODE_OAUTH_TOKEN")
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+        {
+            return Some(token);
+        }
+    }
+    None
 }
 
 fn claude_usage_snapshot(body: &Value, at: i64) -> Option<Snapshot> {
@@ -163,7 +230,7 @@ fn claude_usage_snapshot(body: &Value, at: i64) -> Option<Snapshot> {
 /// live usage endpoint is rate-limited, offline, or the account's OAuth token expired while idle.
 fn claude_cached_snapshot(state: &Value) -> Option<Snapshot> {
     let cached = &state["cachedUsageUtilization"];
-    let at = cached["fetchedAtMs"].as_i64().filter(|&t| t > 0)?;
+    let at = cached["fetchedAtMs"].as_i64().or_else(|| cached["fetchedAtMs"].as_f64().map(|f| f as i64)).filter(|&t| t > 0)?;
     if let (Some(cached_uuid), Some(account_uuid)) = (
         cached["accountUuid"].as_str().filter(|s| !s.is_empty()),
         state["oauthAccount"]["accountUuid"].as_str().filter(|s| !s.is_empty()),
@@ -180,14 +247,14 @@ pub fn claude_cached_usage(account: Option<&str>) -> Option<Snapshot> {
     let id = account.map_or_else(|| crate::accounts::default_id("claude"), String::from);
     let dir = crate::accounts::dir(&id)?;
     let mut files = vec![dir.join(".claude.json")];
-    if id == crate::accounts::default_id("claude") {
+    if !crate::accounts::overridden(&id) {
         if let Some(home) = dirs::home_dir() {
             files.insert(0, home.join(".claude.json"));
         }
     }
     files.iter().find_map(|path| {
         let text = std::fs::read_to_string(path).ok()?;
-        let state: Value = serde_json::from_str(&text).ok()?;
+        let state = parse_json(&text)?;
         claude_cached_snapshot(&state)
     })
 }
@@ -196,15 +263,25 @@ const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage?skip_s
 const CLAUDE_FALLBACK_VERSION: &str = "2.1.330";
 
 fn parse_claude_version(output: &str) -> Option<String> {
-    let token = output.split_whitespace().next()?;
-    let mut parts = token.split('.');
-    let major = parts.next()?;
-    let minor = parts.next()?;
-    if major.chars().all(|c| c.is_ascii_digit()) && !major.is_empty() && minor.chars().all(|c| c.is_ascii_digit()) && !minor.is_empty() {
-        Some(token.to_string())
-    } else {
-        None
-    }
+    let cleaned = output.trim_start_matches('\u{feff}');
+    cleaned.split_whitespace().find_map(|raw| {
+        let token = raw.strip_prefix('v').or_else(|| raw.strip_prefix('V')).unwrap_or(raw);
+        if !token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')) {
+            return None;
+        }
+        let mut parts = token.split('.');
+        let major = parts.next()?;
+        let minor = parts.next()?;
+        if !major.is_empty()
+            && major.chars().all(|c| c.is_ascii_digit())
+            && !minor.is_empty()
+            && minor.chars().all(|c| c.is_ascii_digit())
+        {
+            Some(token.to_string())
+        } else {
+            None
+        }
+    })
 }
 
 /// Claude Code's own `User-Agent` (`claude-code/<version>`). Anthropic's gateway immediately
@@ -329,7 +406,7 @@ pub async fn usage_claude(account: Option<String>) -> Result<Snapshot, String> {
 pub fn run_statusline() {
     let mut input = String::new();
     let _ = std::io::stdin().take(1024 * 1024).read_to_string(&mut input);
-    let parsed: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    let parsed: Value = parse_json(&input).unwrap_or(Value::Null);
 
     let windows = claude_windows(&parsed);
     let context = claude_context(&parsed);
@@ -359,32 +436,100 @@ fn user_statusline(cwd: Option<&Path>) -> Option<String> {
         files.push(dir.join(".claude/settings.local.json"));
         files.push(dir.join(".claude/settings.json"));
     }
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".claude")));
-    if let Some(dir) = config {
+    if let Some(dir) = crate::accounts::default_dir("claude") {
         files.push(dir.join("settings.json"));
     }
     files.iter().find_map(|f| {
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()?;
+        let v = parse_json(&std::fs::read_to_string(f).ok()?)?;
         let line = &v["statusLine"];
         (line["type"].as_str() == Some("command")).then(|| line["command"].as_str().map(String::from)).flatten()
     })
 }
 
-fn run_shell(command: &str, input: &str) -> Option<Vec<u8>> {
-    let mut cmd = if cfg!(windows) {
-        match crate::env::find_command("bash") {
-            Some(bash) => {
-                let mut c = Command::new(bash);
-                c.args(["-c", command]);
-                c
-            }
-            None => {
-                let mut c = Command::new("powershell");
-                c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-                c
+/// Windows ships a WSL launcher at `System32\bash.exe` ahead of Git Bash on PATH; running
+/// Claude Code status line commands through WSL breaks Windows paths and tools.
+#[cfg(any(windows, test))]
+fn is_wsl_bash(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm.ends_with("/windows/system32/bash.exe")
+        || norm.ends_with("/windows/syswow64/bash.exe")
+        || norm.ends_with("/windows/sysnative/bash.exe")
+        || norm.ends_with("/microsoft/windowsapps/bash.exe")
+}
+
+#[cfg(windows)]
+fn find_git_bash() -> Option<PathBuf> {
+    if let Some(custom) = crate::env::env_var("CLAUDE_CODE_GIT_BASH_PATH").map(PathBuf::from) {
+        if custom.is_file() {
+            return Some(custom);
+        }
+    }
+    if let Some(bash) = crate::env::find_command("bash") {
+        if !is_wsl_bash(&bash) {
+            return Some(bash);
+        }
+    }
+    if let Some(git) = crate::env::find_command("git") {
+        if let Some(dir) = git.parent() {
+            for candidate in [
+                dir.join("bash.exe"),
+                dir.parent().map(|p| p.join("bin/bash.exe")).unwrap_or_default(),
+                dir.parent().map(|p| p.join("usr/bin/bash.exe")).unwrap_or_default(),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
+    }
+    for root in [
+        crate::env::env_var("ProgramFiles").map(|p| PathBuf::from(p).join("Git")),
+        crate::env::env_var("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("Git")),
+        crate::env::env_var("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs/Git")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for rel in ["bin/bash.exe", "usr/bin/bash.exe"] {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn uses_powershell_on_windows() -> bool {
+    #[cfg(windows)]
+    {
+        let forced = crate::env::env_var("CLAUDE_CODE_USE_POWERSHELL_TOOL")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        forced || find_git_bash().is_none()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn run_shell(command: &str, input: &str) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    let mut cmd = if uses_powershell_on_windows() {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        c
+    } else if let Some(bash) = find_git_bash() {
+        let mut c = Command::new(bash);
+        c.args(["-c", command]);
+        c
     } else {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
         c
@@ -396,11 +541,56 @@ fn run_shell(command: &str, input: &str) -> Option<Vec<u8>> {
     child.wait_with_output().ok().map(|o| o.stdout)
 }
 
+fn is_windows_path(exe: &str) -> bool {
+    exe.contains('\\') || (exe.len() >= 2 && exe.as_bytes()[0].is_ascii_alphabetic() && exe.as_bytes()[1] == b':')
+}
+
+fn normalize_windows_exe(exe: &str) -> String {
+    let stripped = if let Some(rest) = exe.strip_prefix(r"\\?\UNC\") {
+        format!("//{rest}")
+    } else if let Some(rest) = exe.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        exe.to_string()
+    };
+    stripped.replace('\\', "/")
+}
+
+fn needs_shell_quoting(path: &str) -> bool {
+    path.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '$' | '`' | '(' | ')' | '&' | ';' | '|' | '<' | '>' | '!' | '#' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '^' | '%' | ','
+            )
+    })
+}
+
+fn claude_statusline_command(exe: &str, windows: bool, powershell: bool) -> String {
+    if windows || is_windows_path(exe) {
+        // Git Bash strips unquoted backslashes (`C:\Users\...` -> `C:Users...`), while forward
+        // slashes work in Git Bash, PowerShell, and quoted cmd.exe.
+        let path = normalize_windows_exe(exe);
+        if !needs_shell_quoting(&path) {
+            format!("{path} statusline")
+        } else if powershell {
+            // In PowerShell, a quoted path at command position needs `&` to invoke it.
+            format!("& '{}' statusline", path.replace('\'', "''"))
+        } else {
+            let escaped = path.replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`");
+            format!("\"{escaped}\" statusline")
+        }
+    } else if !needs_shell_quoting(exe) {
+        format!("{exe} statusline")
+    } else {
+        format!("'{}' statusline", exe.replace('\'', "'\\''"))
+    }
+}
+
 /// The status line entry for winfer's Claude settings file.
 pub fn claude_statusline_setting(exe: &str) -> Value {
-    // Claude runs it through a shell; quote the path if it has spaces.
-    let program = if exe.contains(' ') { format!("\"{exe}\"") } else { exe.to_string() };
-    json!({ "type": "command", "command": format!("{program} statusline"), "padding": 0 })
+    let command = claude_statusline_command(exe, cfg!(windows), uses_powershell_on_windows());
+    json!({ "type": "command", "command": command, "padding": 0 })
 }
 
 // Codex -----------------------------------------------------------------------------------------
@@ -640,7 +830,7 @@ pub fn claude_transcript(session: &str, cwd: &str) -> Option<PathBuf> {
     if session.is_empty() {
         return None;
     }
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".claude")))?;
+    let config = crate::accounts::default_dir("claude")?;
     let projects = config.join("projects");
     let file = format!("{session}.jsonl");
     let folder: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
@@ -1289,6 +1479,122 @@ mod tests {
             "cachedUsageUtilization": state["cachedUsageUtilization"]
         });
         assert!(claude_cached_snapshot(&mismatched).is_none());
+    }
+
+    #[test]
+    fn claude_statusline_command_handles_windows_and_unix_paths() {
+        // Per-user Windows path (no spaces, backslashes): forward slashes work in Git Bash & PowerShell.
+        assert_eq!(
+            claude_statusline_command(r"C:\Users\Alice\AppData\Local\winfer\winfer.exe", true, false),
+            "C:/Users/Alice/AppData/Local/winfer/winfer.exe statusline"
+        );
+        assert_eq!(
+            claude_statusline_command(r"C:\Users\Alice\AppData\Local\winfer\winfer.exe", true, true),
+            "C:/Users/Alice/AppData/Local/winfer/winfer.exe statusline"
+        );
+        // System-wide Windows path (spaces + backslashes): double quotes for Git Bash, `& '...'` for PowerShell.
+        assert_eq!(
+            claude_statusline_command(r"C:\Program Files\winfer\winfer.exe", true, false),
+            "\"C:/Program Files/winfer/winfer.exe\" statusline"
+        );
+        assert_eq!(
+            claude_statusline_command(r"C:\Program Files\winfer\winfer.exe", true, true),
+            "& 'C:/Program Files/winfer/winfer.exe' statusline"
+        );
+        // Extended-length Windows prefix stripped, and PowerShell single-quote escaping works.
+        assert_eq!(
+            claude_statusline_command(r"\\?\C:\Users\O'Brien\winfer.exe", true, true),
+            "& 'C:/Users/O''Brien/winfer.exe' statusline"
+        );
+        // Git Bash double-quote escaping for `$` and backticks.
+        assert_eq!(
+            claude_statusline_command(r"C:\Users\Alice$1\winfer.exe", true, false),
+            "\"C:/Users/Alice\\$1/winfer.exe\" statusline"
+        );
+        // Unix paths stay clean (and quote safely when needed).
+        assert_eq!(
+            claude_statusline_command("/Applications/Winfer.app/Contents/MacOS/winfer", false, false),
+            "/Applications/Winfer.app/Contents/MacOS/winfer statusline"
+        );
+        assert_eq!(
+            claude_statusline_command("/Users/alice/My Apps/winfer", false, false),
+            "'/Users/alice/My Apps/winfer' statusline"
+        );
+        assert_eq!(
+            claude_statusline_command("/Users/alice/O'Brien/winfer", false, false),
+            "'/Users/alice/O'\\''Brien/winfer' statusline"
+        );
+    }
+
+    #[test]
+    fn identifies_wsl_bash_vs_git_bash() {
+        assert!(is_wsl_bash(Path::new(r"C:\Windows\System32\bash.exe")));
+        assert!(is_wsl_bash(Path::new(r"c:\windows\syswow64\bash.exe")));
+        assert!(is_wsl_bash(Path::new(r"C:\Users\Alice\AppData\Local\Microsoft\WindowsApps\bash.exe")));
+        assert!(!is_wsl_bash(Path::new(r"C:\Program Files\Git\bin\bash.exe")));
+        assert!(!is_wsl_bash(Path::new(r"C:\Program Files\Git\usr\bin\bash.exe")));
+    }
+
+    #[test]
+    fn claude_token_and_json_handle_windows_bom_and_expiry_formats() {
+        // UTF-8 BOM from Windows editors / PowerShell Set-Content.
+        let with_bom = "\u{feff}{\"claudeAiOauth\":{\"accessToken\":\"tok-bom\",\"expiresAt\":1795283895492.0}}";
+        let parsed = parse_json(with_bom).unwrap();
+        assert_eq!(claude_token(&parsed, 1795283895000).as_deref(), Some("tok-bom"));
+        assert!(claude_token(&parsed, 1795283895492).is_none());
+
+        // Unix seconds `expiresAt` compared against unix ms `now`.
+        let secs = json!({ "claudeAiOauth": { "accessToken": "tok-sec", "expiresAt": 1_800_000_000 } });
+        assert_eq!(claude_token(&secs, 1_795_000_000_000).as_deref(), Some("tok-sec"));
+        assert!(claude_token(&secs, 1_800_000_000_000).is_none());
+
+        // RFC 3339 string `expiresAt`.
+        let iso = json!({ "claudeAiOauth": { "accessToken": "tok-iso", "expiresAt": "2026-10-20T00:00:00Z" } });
+        let expiry = parse_rfc3339("2026-10-20T00:00:00Z").unwrap();
+        assert_eq!(claude_token(&iso, expiry - 1).as_deref(), Some("tok-iso"));
+        assert!(claude_token(&iso, expiry).is_none());
+    }
+
+    #[test]
+    fn parses_claude_version_with_windows_bom_crlf_and_preamble() {
+        assert_eq!(parse_claude_version("\u{feff}2.1.330 (Claude Code)\r\n").as_deref(), Some("2.1.330"));
+        assert_eq!(parse_claude_version("v2.1.330 (Claude Code)\r\n").as_deref(), Some("2.1.330"));
+        assert_eq!(parse_claude_version("Warning: something\r\n2.1.330 (Claude Code)\r\n").as_deref(), Some("2.1.330"));
+    }
+
+    #[test]
+    fn preserves_one_percent_in_api_usage_and_scales_fractions_in_rate_limit_events() {
+        // `/api/oauth/usage` sends 1.0 for 1% — must NOT be multiplied by 100.
+        let api = json!({
+            "five_hour": { "utilization": 1.0, "resets_at": "2026-10-14T02:00:29+02:00" },
+            "seven_day": { "utilization": 0.5, "resets_at": 1792500000000_i64 }
+        });
+        let snap = claude_usage_snapshot(&api, 123).unwrap();
+        assert_eq!(snap.windows[0].used_percent, 1.0);
+        assert_eq!(snap.windows[1].used_percent, 0.5);
+        // Unix ms resets_at must not be multiplied by 1000 again.
+        assert_eq!(snap.windows[1].resets_at, Some(1792500000000));
+
+        // `stream-json` `rate_limit_event` sends 0.0..=1.0 fractions (or `status: "rejected"`).
+        let five = claude_window_from_rate_limit(&json!({
+            "rateLimitType": "five_hour",
+            "status": "allowed_warning",
+            "utilization": 0.42,
+            "resetsAt": 1791936000
+        }))
+        .unwrap();
+        assert_eq!((five.kind.as_str(), five.used_percent, five.resets_at), ("session", 42.0, Some(1791936000000)));
+
+        let rejected = claude_window_from_rate_limit(&json!({
+            "rateLimitType": "seven_day",
+            "status": "rejected",
+            "resetsAt": 1792500000000_i64
+        }))
+        .unwrap();
+        assert_eq!((rejected.kind.as_str(), rejected.used_percent, rejected.resets_at), ("week", 100.0, Some(1792500000000)));
+
+        // `allowed` without utilization must not fabricate 0%.
+        assert!(claude_window_from_rate_limit(&json!({ "rateLimitType": "five_hour", "status": "allowed" })).is_none());
     }
 
     /// Read-only integration check; never prints credentials.

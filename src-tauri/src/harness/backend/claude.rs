@@ -312,6 +312,10 @@ struct Bridge {
     plan_file: Option<String>,
     /// Ultracode multi-agent mode (Claude Code's `ultracode` flag setting).
     ultracode: bool,
+    /// The Claude account this process runs on (None = default sign-in).
+    account: Option<String>,
+    /// Rate-limit windows reported by `rate_limit_event` for the active account, keyed by kind.
+    rate_limits: HashMap<String, crate::usage::Window>,
 }
 
 struct Checkpoint {
@@ -476,6 +480,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         plans: plans_dir(opts.account.as_deref()),
         plan_file: None,
         ultracode: opts.ultracode,
+        account: opts.account.clone(),
+        rate_limits: HashMap::new(),
     };
     b.set_model(&opts.model);
     crate::harness::bg::set_mode(&b.bg_owner, b.mode);
@@ -632,6 +638,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
 #[allow(clippy::too_many_arguments)]
 fn switch_account(b: &mut Bridge, proc: &mut LineProcess, opts: &mut Opts, account: String, rx: &Receiver<In>, me: &Sender<In>, stale_exits: &mut usize) -> Result<(), String> {
     opts.account = Some(account.clone());
+    b.account = Some(account.clone());
+    b.rate_limits.clear();
     b.plans = plans_dir(opts.account.as_deref());
     let (held, ended) = micro_compact(b, proc, opts, None, rx, me)?;
     *stale_exits += usize::from(!ended);
@@ -977,11 +985,15 @@ impl Bridge {
             }
             "rate_limit_event" => {
                 let info = &v["rate_limit_info"];
-                let reset = info["resetsAt"].as_i64().map(|t| if t < 100_000_000_000 { t * 1000 } else { t });
+                let reset = crate::usage::seconds_or_date(&info["resetsAt"])
+                    .or_else(|| crate::usage::seconds_or_date(&info["resets_at"]));
                 match info["status"].as_str() {
                     Some("rejected") => self.limit = Some((String::new(), reset)),
                     // A fraction, or a percentage in some versions.
                     _ => self.low = info["utilization"].as_f64().is_some_and(|u| 100.0 - if u <= 1.0 { u * 100.0 } else { u } <= super::LOW_LEFT),
+                }
+                if let Some(windows) = self.record_rate_limit(info) {
+                    report_claude_windows(self.account.as_deref(), windows);
                 }
             }
             "result" => {
@@ -1125,6 +1137,20 @@ impl Bridge {
             }
             _ => {}
         }
+    }
+
+    /// Records a window from a `rate_limit_event` and returns the ordered window list once
+    /// both primary windows (`session` and `week`) are known, so partial events never wipe
+    /// out the other window in winfer's usage snapshot.
+    fn record_rate_limit(&mut self, info: &Value) -> Option<Vec<crate::usage::Window>> {
+        let win = crate::usage::claude_window_from_rate_limit(info)?;
+        self.rate_limits.insert(win.kind.clone(), win);
+        if !(self.rate_limits.contains_key("session") && self.rate_limits.contains_key("week")) {
+            return None;
+        }
+        let mut windows: Vec<crate::usage::Window> = self.rate_limits.values().cloned().collect();
+        windows.sort_by_key(|w| crate::usage::claude_window_order(&w.kind));
+        Some(windows)
     }
 
     /// The plan file an edit tool call writes, if it writes one in the plans folder.
@@ -1507,6 +1533,36 @@ fn edit_diff(name: &str, input: &Value) -> Option<String> {
     }
 }
 
+/// Forwards live Claude rate-limit windows to winfer's hook server (`usage://report`) when
+/// running on the default Claude account inside a winfer pane.
+fn report_claude_windows(account: Option<&str>, windows: Vec<crate::usage::Window>) {
+    if cfg!(test) || windows.is_empty() {
+        return;
+    }
+    if account.is_some_and(|a| a != crate::accounts::default_id("claude")) {
+        return;
+    }
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let (addr, token, pane) = (var("WINFER_HOOK"), var("WINFER_TOKEN"), var("WINFER_PANE_ID"));
+    if addr.is_empty() || pane.is_empty() {
+        return;
+    }
+    let body = json!({ "windows": windows }).to_string();
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<String>>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for body in rx {
+                crate::hooks::send_hook(&addr, &token, &pane, "claude", "usage", body);
+            }
+        });
+        std::sync::Mutex::new(tx)
+    });
+    if let Ok(tx) = queue.lock() {
+        let _ = tx.send(body);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1558,6 +1614,7 @@ mod tests {
             running: Default::default(),
             settled: false, limit: None, low: false, signed_out: None, last_sent: None, answered: false, wait: Default::default(),
             plans: None, plan_file: None, ultracode: false,
+            account: None, rate_limits: HashMap::new(),
         };
         (b, rx)
     }
@@ -2091,5 +2148,31 @@ mod tests {
         b.on_line(&json!({ "type": "result", "is_error": false, "usage": {} }));
         let tail: Vec<Ev> = rx.try_iter().collect();
         assert!(tail.iter().any(|e| matches!(e, Ev::ToolEnd { id, ok: false, .. } if id == "toolu_1")), "{tail:?}");
+    }
+
+    #[test]
+    fn rate_limit_events_accumulate_both_windows_and_handle_reset_formats() {
+        let (mut b, _rx) = bridge();
+        // Single window alone does not emit a partial snapshot (would erase the other window).
+        let five = json!({ "rateLimitType": "five_hour", "status": "allowed_warning", "utilization": 0.42, "resetsAt": 1791936000.0 });
+        assert!(b.record_rate_limit(&five).is_none());
+        assert_eq!(b.rate_limits["session"].used_percent, 42.0);
+        assert_eq!(b.rate_limits["session"].resets_at, Some(1791936000000));
+
+        // Once both session and week are known, returns them in canonical order.
+        let week = json!({ "rateLimitType": "seven_day", "status": "allowed_warning", "utilization": 0.25, "resetsAt": "2026-10-20T00:00:00Z" });
+        let windows = b.record_rate_limit(&week).unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!((windows[0].kind.as_str(), windows[0].used_percent), ("session", 42.0));
+        assert_eq!((windows[1].kind.as_str(), windows[1].used_percent), ("week", 25.0));
+
+        // Full `on_line` path handles rejected status + ISO reset date and updates the window.
+        b.on_line(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": { "rateLimitType": "five_hour", "status": "rejected", "resetsAt": "2026-10-14T00:00:00Z" }
+        }));
+        assert!(b.limit.is_some());
+        assert_eq!(b.limit.as_ref().unwrap().1, crate::usage::parse_rfc3339("2026-10-14T00:00:00Z"));
+        assert_eq!(b.rate_limits["session"].used_percent, 100.0);
     }
 }
