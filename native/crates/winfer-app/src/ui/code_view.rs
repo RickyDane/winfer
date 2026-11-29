@@ -1532,6 +1532,7 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
         cache.entry(key.to_string()).or_insert_with(|| images.iter().filter_map(|u| data_image(u)).collect()).clone()
     };
     let top = if first { 0.0 } else if env.compact { 10.0 } else { 22.0 };
+    let text = display_user_text(text);
     let full = list_wraps(text, 13.0 * env.scale, env.width * 0.82 - 30.0);
     enter(env, key, div().w_full().flex().flex_col().items_end().pt(px(top)).pb(px(6.0)).child(
         div().max_w(relative(0.82)).when(full, |d| d.w(relative(0.82))).flex().flex_col().gap_2().rounded_2xl().bg(alpha(c.accent, 0.13)).border_1().border_color(alpha(c.accent, 0.28)).px_3p5().py_2p5().text_size(env.text()).line_height(relative(1.5)).text_color(c.fg)
@@ -1553,6 +1554,12 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
                 TextView::markdown(SharedString::from(format!("cw-user-{key}")), SharedString::from(text.replace('\n', "  \n"))).selectable(true),
             )),
     ))
+}
+
+/// The text a user bubble shows: the request as typed, without the `User (via voice):` marker that
+/// Home's chat carries for voice requests (the stored text and what the model gets keep it).
+fn display_user_text(text: &str) -> &str {
+    text.strip_prefix(crate::voice::stream::VOICE_PREFIX).map_or(text, str::trim_start)
 }
 
 /// Whether a user message has a markdown list that will wrap in a bubble `inner` px wide (text `font` px).
@@ -3926,8 +3933,20 @@ impl Render for CodeView {
 
 #[cfg(test)]
 mod tests {
-    use super::{attachment_from_clipboard_image, attachment_from_path, composer_layout, welcome_layout};
+    use super::{attachment_from_clipboard_image, attachment_from_path, composer_layout, display_user_text, welcome_layout};
     use gpui_kit::{Image, ImageFormat};
+
+    #[::core::prelude::v1::test]
+    fn voice_marker_is_hidden_from_user_bubbles_only() {
+        use crate::voice::stream::{origin, Origin, VOICE_PREFIX};
+        let voice = format!("{VOICE_PREFIX} Yes, please fix");
+        assert_eq!(display_user_text(&voice), "Yes, please fix");
+        assert_eq!(display_user_text("plain typed message"), "plain typed message");
+        assert_eq!(display_user_text("  leading space kept"), "  leading space kept");
+        assert_eq!(display_user_text(&format!("{VOICE_PREFIX}\nline two")), "line two");
+        // The stored text still says where it came from.
+        assert_eq!(origin(&voice), Origin::Voice);
+    }
 
     #[::core::prelude::v1::test]
     fn attachments_handle_images_documents_and_skip_dirs() {
