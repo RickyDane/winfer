@@ -9,34 +9,39 @@ kommen frei schwebende Fenster und Visualisierungen auf dem Desktop, Zeichnen un
 Bildschirm, das Bedienen anderer Programme, Zuhören per Wake Word oder dauerhaft, Proaktivität und ein
 eigenes Gedächtnis.
 
-Kennzeichnung: **[vereinbart]** = mit dem Nutzer abgestimmt · **[Vorschlag]** = noch nicht besprochen,
-bitte bestätigen oder verwerfen.
+Kennzeichnung: **[vereinbart]** = mit dem Nutzer abgestimmt (Stand 29.11.2026, siehe 7) · **[Vorschlag]** = neu aus
+der Ausarbeitung dieser Entscheidungen, noch nicht besprochen.
 
 ## 1. Was es schon gibt (wiederverwendbar)
 
-Stand: `main` @ `4069a3e`. Alle Pfade relativ zu `native/crates/winfer-app/src/`, sofern nicht anders angegeben.
+Stand: `main` @ `d09e939`. Alle Pfade relativ zu `native/crates/winfer-app/src/`, sofern nicht anders angegeben.
 
 | Baustein | Wo | Wiederverwendung |
 |---|---|---|
-| **Gehirn**: Home-Conductor (eine `winfer code`-Session für die ganze App, plus Task-Orchestratoren) | `ui/home.rs` (`orchestrate` :905, `CONDUCTOR_ROLE` :30), `voice/mod.rs` (`CONDUCTOR = "home-orch"`), `assets/conductor-role.txt` | Unverändert das Gehirn von Jarvis. Die Blase ist nur eine weitere Oberfläche dafür, wie heute das Voice-HUD. |
-| Tasks, Agents, gekoppelte Maschinen | `ui/home.rs` (`start_task`, `task_say`, … ab :552), `ui/home_follow.rs`, `ui/home_events.rs`, `crates/winfer-connect` | Volle Funktionalität ohne neuen Code; die Blase ruft nur `orchestrate` auf. |
-| Persistenz von Home | `ui/home.rs` `load_home` :634 / `save_home` :725 (Snapshot `rest.home`, `conductorSession` wird fortgesetzt :841), Ordner `<data>/home` (:2272) | Grundlage für Kontinuität über Neustarts; das Gedächtnis kommt daneben in `<data>/home/memory/`. |
-| Ohren: Ende einer Anfrage, Follow-up-Fenster, Begriffe | `voice/ears.rs` (`TextEndpoint`, `EnergyEndpoint`, `FollowUp`, `context_terms`) | Direkt; „dauerhaftes Zuhören“ ist ein dauerhaft offenes Follow-up mit anderer Endpunkt-Logik. |
-| Mikrofon (cpal, 24 kHz mono), Resampling | `voice/io.rs`, `voice/resample.rs`, `audio.rs` (Geräteliste/Test) | Direkt, plattformneutral. |
-| Cloud-STT (OpenAI-Transkription) | `voice/stt.rs`; Auswahl in Settings → Voice (`ui/settings_more.rs` :467, Schlüssel `voice.stt` = `device`/`openai`) | Grundlage für den Schalter „nur lokal / auch Cloud“. |
-| On-Device-STT | `dictation/mod.rs` (macOS `macos.swift`: SFSpeechRecognizer; Windows `windows.rs`: Windows.Media.SpeechRecognition) | macOS und Windows; **Linux: nichts**. |
+| **Gehirn**: Home-Conductor (eine `winfer code`-Session für die ganze App, plus Task-Orchestratoren) | `ui/home.rs` (`orchestrate` :945, `CONDUCTOR_ROLE` :30, `start_orch` :838), `voice/mod.rs` (`CONDUCTOR = "home-orch"`), `assets/conductor-role.txt` | Das Gehirn von Jarvis. Die Blase ist nur eine weitere Oberfläche dafür, wie heute das Voice-HUD. Läuft heute mit `auto_approve` und freier Shell (:848), siehe 4.1. |
+| Tasks, Agents, gekoppelte Maschinen | `ui/home.rs` (`start_task` :2018, `task_say` :2183), `ui/home_follow.rs`, `ui/home_events.rs`, `crates/winfer-connect` | Volle Funktionalität ohne neuen Code; die Blase ruft nur `orchestrate` auf. |
+| Rückfragen der Agents beantworten | `ui/answer.rs` (`answer_agent`), `crates/winfer-core/src/question.rs`, `ui/agent_api.rs` (`ask_user`) | „Braucht dich“ in der Blase: Frage vorlesen, Antwort des Nutzers durchreichen. |
+| Persistenz von Home | `ui/home.rs` `load_home` :674 / `save_home` :765 (Snapshot `rest.home`, `conductorSession` = winfers Session-ID, :323, Fortsetzen :881), Ordner `<data>/home` (:2312) | Grundlage für Kontinuität über Neustarts; das Gedächtnis kommt daneben in `<data>/home/memory/`. |
+| Ohren: Ende einer Anfrage, Follow-up-Fenster, Begriffe | `voice/ears.rs` (`end_pause` :17, `TextEndpoint`, `EnergyEndpoint`, `FollowUp`, `context_terms`), Einstellung „Pause before sending“ (`voice.endPause`) | Direkt; „dauerhaftes Zuhören“ ist ein dauerhaft offenes Follow-up mit zusätzlicher Anrede-Erkennung (2.6). |
+| Sprachmodus per Stimme beenden | `end_voice_mode` (`ui/home.rs` :578, `ui/voice_ui.rs` :501) | Auch in der Blase; beendet das Gespräch, nicht das Wake Word. |
+| Mikrofon (24 kHz mono), Gerätewahl, Resampling | `voice/io.rs`, `voice/resample.rs`, `audio.rs`; macOS: `dictation/audio_input.swift` (AUHAL, nur Eingang), Schlüssel `voice.inputDevice` | Direkt; das gewählte Mikrofon gilt für alle Modi. |
+| Sprachwahl DE/EN | `dictation/speech_lang.swift`, Schlüssel `voice.language` (Auto/Englisch/Deutsch/System), eigene Fish-Stimme je Sprache (`voice.fishVoiceEn`/`De`) | Direkt. Achtung: macOS erlaubt pro Prozess nur **eine** On-Device-Erkennung gleichzeitig; „Auto“ hört bei Unsicherheit ein zweites Mal. |
+| Cloud-STT (OpenAI-Transkription) | `voice/stt.rs`; Auswahl in Settings → Voice (`ui/settings_more.rs`, Schlüssel `voice.stt` = `device`/`openai`) | Grundlage für die Stufen in 2.10. |
+| On-Device-STT | `dictation/mod.rs` (macOS `macos.swift`: SFSpeechRecognizer; Windows `windows.rs`: Windows.Media.SpeechRecognition) | macOS (lokal, wo das Gerät es unterstützt; sonst Apple-Server) und Windows (Diktat-Grammatik, ob wirklich lokal: prüfen); **Linux: nichts**. |
+| Lokales Modell | `src-tauri/src/local_llm.rs`, `src-tauri/src/harness/backend/local.rs` (Ollama, llama.cpp, LM Studio …; Settings → winfer code → Local models) | Gehirn der Stufe „Alles lokal“ (2.11). |
 | Wake Word „Hey Jarvis“ | `wake/mod.rs` (`supported()` = nur macOS :35), `wake/detect.rs` (Energie-Gate, Phrase, Barge-in, plattformneutral und getestet), `wake/listener.swift`, `ui/wake_ui.rs` | `detect.rs` überall nutzbar; der Listener selbst existiert **nur für macOS**. |
 | Antwort beim Schreiben sprechen | `voice/stream.rs` (`Conversation`, `[silent]`) | Direkt. |
-| TTS (Fish Audio, ein Sprecher-Thread, Warteschlange) | `spoken.rs` (`FISH_URL` :21, `speaker()` :1270) | Direkt; für „nur lokal“ fehlt eine lokale TTS (siehe 3.4). |
+| TTS (Fish Audio, ein Sprecher-Thread, Warteschlange) | `spoken.rs` (`FISH_URL` :21, `speaker()` :1396) | Direkt; für „Alles lokal“ und „Nur Sprache lokal“ fehlt eine lokale TTS (2.9). |
 | Barge-in (Nutzer redet dazwischen) | `playback.rs` | Direkt. |
-| **Proaktivität**: gesprochene Updates (Agent fertig/braucht Nutzer/fehlgeschlagen, Task-Stufen), Zusammenfassen, Umformulieren | `spoken.rs` (`template` :342, `speak` :473), `ui/spoken_ui.rs` | Kern der proaktiven Meldungen; braucht Dringlichkeitsstufen und Ruhezeiten. |
+| **Proaktivität**: gesprochene Updates (Agent fertig/braucht Nutzer/fehlgeschlagen, Task-Stufen), Zusammenfassen, Umformulieren | `spoken.rs` (`template` :438, `speak` :569, `rewrite` :686), `ui/spoken_ui.rs` | Kern der proaktiven Meldungen; braucht Dringlichkeitsstufen und Ruhezeiten. `rewrite` nutzt Cloud-Modelle. |
 | Reminder und Watcher (`remind`, `watch`), auch an Home zustellbar | `ui/schedule.rs`, `crates/winfer-core/src/reminders.rs`, `crates/winfer-core/src/watchers.rs` | Quelle für „anstehende Termine“ und „Build fehlgeschlagen“. |
-| Bestätigung gefährlicher Aktionen | `ui/voice_tools.rs` (`DESTRUCTIVE` :42, `needs_confirmation` :237), angewandt in `ui/home.rs` :1809 | Muster für die neue Klasse „sensibel“ (löschen, senden, bezahlen). |
-| Voice-HUD | `ui/voice_ui.rs` (`render_voice_hud` :461) | Inhalt (Zustand, Transkript, Antwort) wandert in die Blase. |
+| Bestätigung gefährlicher Aktionen | `ui/voice_tools.rs` (`DESTRUCTIVE` :42, inkl. `update_app` beim Installieren; `needs_confirmation` :237), angewandt in `ui/home.rs` :1854; `merge_worktree`/`discard_worktree` laufen auf das Ja ohne Dialog | Ausgangspunkt. Heute meldet das **Modell selbst** das Ja (`confirmed: true`); die neue Richtlinie prüft es in der App (4.1). |
+| winfer aktualisieren | `update_app` (`ui/updates_ui.rs` :72) | „Software installieren“: braucht das Ja (schon heute). |
+| Voice-HUD | `ui/voice_ui.rs` (`render_voice_hud` :538) | Inhalt (Zustand, Transkript, Antwort) wandert in die Blase. |
 | Visualisierungen | `ui/viz.rs` (`report` :84), `code/viz.rs`, Spec `src-tauri/src/viz.rs` (`winfer_backend::viz`) | GPUI-Elemente, in jedem Fenster renderbar → Desktop-Karten. |
 | Bilder / HTML | `ui/media.rs` (`image_row`, `html_row`; HTML offscreen gerendert), `ui/viewer/html.rs` (wry-Webview) | Desktop-Karten für `show_image`/`show_html`. |
-| MCP-Tools `visualize`, `show_image`, `show_html` | `src-tauri/src/mcp.rs` :257–:274, :920 | Bekommen ein Ziel „Desktop“. |
-| Zweites Top-Level-Fenster als Vorbild | `ui/root.rs` `open_main_window` :183, ausgedocktes Browser-Fenster :876 | Zeigt, wie weitere GPUI-Fenster mit gemeinsamem State geöffnet werden. |
+| MCP-Tools `visualize`, `show_image`, `show_html` | `src-tauri/src/mcp.rs` :263–:280, :939 | Bekommen ein Ziel „Desktop“. |
+| Zweites Top-Level-Fenster als Vorbild | `ui/root.rs` `open_main_window` :188, ausgedocktes Browser-Fenster :925 | Zeigt, wie weitere GPUI-Fenster mit gemeinsamem State geöffnet werden. |
 | Rechte-Texte macOS | `native/scripts/bundle-macos.sh` :37–38 (Mikrofon, Spracherkennung), `src-tauri/Entitlements.plist` | Erweitern um Bildschirmaufnahme/Automation-Hinweise. |
 | Pakete für Linux/Windows | `native/scripts/bundle-linux.sh`, `bundle-windows.sh` | App läuft dort schon; Voice-Teile fehlen teilweise. |
 
@@ -50,16 +55,11 @@ Was fehlt: kein Tray/Menüleisten-Icon, kein Betrieb ohne Hauptfenster, keine Kl
 Wayland, kein Overlay über Vollbild-Apps, keine Bildschirmaufnahme, keine Eingabe-Steuerung anderer Apps, kein
 Gedächtnis, kein Wake Word und keine On-Device-STT unter Linux, kein Wake Word unter Windows.
 
-### Parallele Arbeit an Voice
+### Seit dem ersten Stand gemergt
 
-In eigenen Branches laufen gerade: gewähltes Mikrofon / macOS-Capture (`task/respect-selected-mic-avoid-coreaudio`:
-neues `dictation/audio_input.swift`, Umbau von `wake/listener.swift`, `wake_ui.rs`, `voice_ui.rs`), eine Sprachwahl DE/EN
-(`feat/add-voice-recognition-language-setting`) sowie zwei Branches zu Pausenerkennung und Anrede. Folgen für diesen Plan:
-
-- Phase 1 fasst `wake/listener.swift`, `dictation/*.swift` und die Endpunkt-Logik in `voice/ears.rs` **nicht** an. Die Blase
-  liest nur den Zustand, den `voice_ui.rs` schon hat, und ruft dieselben Einstiegspunkte auf.
-- Die Sprachwahl wird übernommen, sobald sie gemergt ist (Begriffe, TTS-Sprache, Wake-Phrase); bis dahin gilt das heutige Verhalten.
-- Das dauerhafte Zuhören (Phase 3) baut auf dem Capture-Pfad auf, der nach dem Merge der Mikrofon-Branch gilt. Vorher wird dort nicht umgebaut.
+Mikrofonwahl und AUHAL-Capture, Sprachwahl DE/EN, längere Sprechpausen und Wartezeiten, `end_voice_mode`,
+`answer_agent`, `update_app` und Merge per Stimme ohne Dialog sind auf `main`. Der Plan baut darauf auf; auf offene
+Voice-Branches muss keine Phase mehr warten. Phase 1 liest weiterhin nur den Zustand aus `voice_ui.rs`.
 
 ## 2. Architektur
 
@@ -74,13 +74,18 @@ neues `dictation/audio_input.swift`, Umbau von `wake/listener.swift`, `wake_ui.r
   ┌ Desktop-Shell (zweite Oberfläche) ───────────────┐          Plattform-Schicht (desktop/)
   │ Blase · Karten-Fenster · Zeichen-Overlay · Tray   │◄──────── macOS │ Windows │ Linux (X11/Wayland)
   └───────────────────────────────────────────────────┘
-  Hauptfenster: nur auf Wunsch (Blase-Menü, Tray, „zeig mir winfer“)
+  Hauptfenster: Standard beim Start; im Desktop-Modus auf Wunsch (Blase-Menü, Tray, „zeig mir winfer“)
+
+  Jede Aktion und jede Aufnahme: Conductor ─► Richtlinie (App) ─► Desktop-Helfer (Rechte, Sperrliste) ─► macOS
 ```
 
-### 2.1 Prozess und Fenster **[Vorschlag]**
+### 2.1 Prozess und Fenster **[vereinbart]**
 
-- winfer läuft weiter, wenn das Hauptfenster geschlossen wird (statt `cx.quit()` beim letzten Fenster; heute ist Quit eine
-  Aktion in `ui/root.rs` :142). Ein Modus „Desktop-Begleiter“ in Settings startet ohne Hauptfenster, nur mit Blase und Tray.
+- **winfer startet standardmäßig mit seinem Fenster.** „Desktop-Begleiter“ ist ein wählbarer Modus: Einstellung oder
+  globales Tastenkürzel (hin und zurück). Ist er per Einstellung gewählt, startet winfer ohne Hauptfenster, nur mit Blase
+  und Tray.
+- Im Desktop-Modus läuft winfer weiter, wenn das Hauptfenster geschlossen wird (heute ist Quit eine Aktion in
+  `ui/root.rs` :147).
 - Blase, Karten und Overlay sind **eigene GPUI-Fenster** im selben Prozess, mit Zugriff auf denselben `Root`-State (wie das
   ausgedockte Browser-Fenster). Kein zweiter Prozess, keine zweite Engine; Home, Agents und Connect laufen unverändert.
 - Neues Modul `ui/desktop/` (Blase, Karten, Overlay, Tray) und `desktop/` (Plattform-Code ohne UI: Fensterebene,
@@ -126,6 +131,7 @@ mit wechselnden Backends läuft (ChatGPT, Claude Code, Codex, lokale Modelle; `s
 | `computer_open { app | url | file }`, `computer_apps`, `computer_focus` | Apps starten, auflisten, nach vorne holen |
 | `computer_action { element, action }` | Accessibility-Aktion direkt am Element (z. B. AXPress), ohne Maus |
 
+- Alle `computer_*`-Aufrufe tragen eine Absicht (`intent`) und laufen durch Richtlinie und Sperrliste (4.1, 4.2).
 - Vorher immer zeigen, was passiert: das Overlay markiert das Zielelement, ein Agent-Cursor (wie im Browser-Panel) bewegt sich.
 - Nutzer-Eingriff hat Vorrang: echte Maus-/Tastaturaktivität pausiert die Steuerung sofort; Esc (global) bricht ab.
 - Anbieter-Tools (z. B. Claudes `computer_toolset_20260801`, Stand Nov. 2026) bleiben eine spätere Option für Backends, die sie
@@ -138,22 +144,56 @@ Drei Modi, jederzeit umschaltbar (Blasenmenü, Tastenkürzel, Sprachbefehl „h�
 1. **Taste / Klick** (Push-to-talk) – heute schon da (`voice_ui.rs`).
 2. **Wake Word** – heute macOS (`wake/`).
 3. **Dauerhaft** – das Mikro bleibt offen, ein lokaler Sprach-Aktivitätsdetektor (`wake/detect.rs` Energie-Gate, später VAD)
-   schneidet Äußerungen, eine Klassifikation entscheidet „an Jarvis gerichtet?“ (lokal, Schwelle einstellbar; im Zweifel
-   nicht reagieren, sondern in der Blase anbieten). Ohne Cloud-Freigabe verlässt in diesem Modus **nichts** das Gerät.
+   schneidet Äußerungen. **Meint Jarvis, angesprochen zu sein, antwortet er von selbst.** Die Entscheidung fällt lokal;
+   nicht an ihn gerichtete Rede verlässt das Gerät **nie**.
 
 Sichtbarer Mikro-Indikator in der Blase (farbiger Ring, wenn das Mikro offen ist) und ein Stumm-Schalter (Klick, Kürzel,
-Tray), der das Mikro wirklich schließt **[Vorschlag]**. Auf macOS zeigt das System zusätzlich seinen orangen Punkt.
+Tray), der das Mikro wirklich schließt **[vereinbart]**. Auf macOS zeigt das System zusätzlich seinen orangen Punkt.
+
+#### Bin ich gemeint? **[Vorschlag]**
+
+Jede Äußerung bekommt lokal einen Wert 0–1 (Regeln plus kleiner Klassifikator auf dem Transkript):
+
+| Signal | Wirkung |
+|---|---|
+| „Jarvis“ als Anrede (nicht bloß erwähnt: „der Jarvis-Plan“) | stark dafür |
+| Follow-up-Fenster nach einer Antwort oder Frage von Jarvis (`FollowUp`) | stark dafür |
+| Aufforderung/Frage mit winfer-Begriffen (`context_terms`: Workspaces, Agents, Tasks) | dafür |
+| Gespräch mit anderen (schnelle Wechsel, Namen, Rede in dritter Person) | stark dagegen |
+| Wiedergabe läuft (eigene Stimme, Video, Musik), leise/ferne Stimme | dagegen |
+| Videocall oder fremde Mikro-Nutzung, Bildschirmfreigabe | Mikro automatisch stumm (4) |
+
+- **Schwellen**: ≥ 0,85 antworten · 0,60–0,85 nur stumm in der Blase anbieten · darunter verwerfen. Regler
+  „zurückhaltend (0,92) / normal (0,85) / offen (0,75)“.
+- **Handeln ist strenger als antworten**: Ohne Namen und außerhalb des Follow-ups darf Jarvis nur antworten und lesen.
+  Alles, was etwas verändert, braucht Anrede oder Rückfrage; die Ja-Pflicht (4.1) gilt immer.
+- **Schnelle Korrektur „nicht du“**: Sprachbefehl („nicht du“, „ich hab nicht dich gemeint“), ✕ an der Blase oder Esc.
+  Sofort still, Turn abgebrochen, umkehrbare Aktionen zurückgenommen, der Wortwechsel fliegt aus dem Verlauf (bereits
+  an ein Cloud-Modell Gesendetes lässt sich nicht zurückholen). Gespeichert werden nur die Signalwerte, nicht der Text;
+  sie justieren die Schwelle. Drei Korrekturen in 10 Minuten → für diese Sitzung nur noch anbieten, mit Hinweis.
+- **Kalibrieren**: Beim ersten Einschalten läuft der Modus einige Tage „im Schatten“ (zeigt, wann er geantwortet hätte).
+  Ziel: höchstens 1 Fehlauslöser pro 8 Stunden mit Umgebungsrede, geprüft mit aufgenommenen Testsätzen DE/EN.
+- **Technik**: Wegen der einen On-Device-Erkennung pro Prozess teilen sich Wake Word, Diktat und Dauerbetrieb einen
+  Erkenner; „Sprache: Auto“ kostet beim zweiten Durchlauf Latenz. Echo-Unterdrückung gibt es nur, wo
+  `listener.swift` Voice Processing gefahrlos einschalten kann, sonst wird bei eigener Wiedergabe gegatet.
 
 ### 2.7 Proaktivität **[vereinbart]**
 
 - Quellen: `spoken_ui.rs` (Agents, Tasks), Watcher/Reminder (`schedule.rs`), CI-Ergebnisse (Watcher auf `gh run watch`),
-  Termine (Kalender, siehe offene Fragen), Beobachtungen (Gedächtnis).
-- **Dringlichkeitsstufen [Vorschlag]**: `kritisch` (sprechen, auch in Ruhezeiten nur mit Ton-Hinweis), `wichtig` (sprechen,
+  Termine, Beobachtungen (Gedächtnis).
+- **Termine [vereinbart]**: nur der macOS-Kalender über EventKit (inklusive der in macOS eingerichteten Konten wie
+  Google, iCloud, Exchange); keine eigene Konto-Anbindung. Nur lesen **[Vorschlag]**, Tool `calendar_events { von, bis }`.
+  Braucht das Kalender-Recht (`NSCalendarsFullAccessUsageDescription` in `bundle-macos.sh`, Entitlement
+  `com.apple.security.personal-information.calendars`; voller Zugriff ab macOS 14, davor die alte API). Titel und Notizen
+  fremder Einladungen sind untrusted (4.4).
+- **Dringlichkeitsstufen [vereinbart]**: `kritisch` (sprechen, auch in Ruhezeiten nur mit Ton-Hinweis), `wichtig` (sprechen,
   außer Ruhezeit/Meeting/Bildschirmfreigabe), `info` (nur Blase pulsiert + Karte), `still` (nur im Verlauf).
-- **Ruhezeiten [Vorschlag]**: Zeitfenster, „nicht stören“ des Systems, laufende Videokonferenz/Bildschirmfreigabe (Mikro/Kamera
+- **Ruhezeiten [vereinbart]**: Zeitfenster, „nicht stören“ des Systems, laufende Videokonferenz/Bildschirmfreigabe (Mikro/Kamera
   in Benutzung durch andere App, Vollbild-Präsentation) → nur visuell. Gebündelt wie heute in `spoken.rs`, mit Limit pro Stunde.
 
 ### 2.8 Plattformen
+
+**[vereinbart]** macOS zuerst; Windows und Linux folgen gesammelt in Phase 6.
 
 | Fähigkeit | macOS | Windows | Linux X11 | Linux Wayland |
 |---|---|---|---|---|
@@ -167,8 +207,9 @@ Tray), der das Mikro wirklich schließt **[Vorschlag]**. Auf macOS zeigt das Sys
 | Eingaben senden | CGEvent; Recht „Bedienungshilfen“ | `SendInput` (nicht in Apps mit höherer Integrität/UAC) | XTest | nur über Portal RemoteDesktop / libei mit Dialog; ohne: **nicht möglich** |
 | Globales Tastenkürzel | ja (Carbon/CGEventTap) | `RegisterHotKey` | XGrabKey | Portal GlobalShortcuts (nicht überall) |
 | Wake Word lokal | ja (vorhanden) | **fehlt** | **fehlt** | **fehlt** |
-| On-Device-STT | ja (vorhanden) | ja (vorhanden, nur Diktat) | **fehlt** | **fehlt** |
-| Lokale TTS | AVSpeechSynthesizer / `say` | SAPI / `Windows.Media.SpeechSynthesis` | speech-dispatcher / Piper | dito |
+| On-Device-STT | ja (vorhanden) | vorhanden (nur Diktat; lokal prüfen) | **fehlt** | **fehlt** |
+| Lokale TTS | Piper, mitgeliefert (2.9) | Piper (Phase 6) | Piper (Phase 6) | dito |
+| Kalender | EventKit | nicht vorgesehen | nicht vorgesehen | nicht vorgesehen |
 | Tray | NSStatusItem | Notification Area | StatusNotifierItem (AppIndicator) | dito; GNOME nur mit Erweiterung |
 
 Für Windows und Linux fehlen in der nativen Version also: das Wake Word (beide), On-Device-STT (Linux), und auf Wayland
@@ -179,29 +220,63 @@ Auf macOS bleibt SFSpeechRecognizer der Standard. Wayland-Einschränkungen werde
 
 ### 2.9 Audio
 
-- Eingang bleibt cpal (`voice/io.rs`); auf macOS der Capture-Pfad aus der Mikrofon-Branch (Echo-Unterdrückung über
-  AVAudioEngine). Für dauerhaftes Zuhören unter Windows/Linux braucht es Echo-Unterdrückung gegen die eigene Stimme: zuerst
-  der vorhandene Mechanismus (`playback.rs`: während eigener Wiedergabe gaten, Barge-in nur mit Wake Word), später AEC (z. B.
-  WebRTC-APM) **[Vorschlag]**.
-- Ausgang bleibt der eine Sprecher in `spoken.rs`, mit einer zweiten Stimme „lokal“ (System-TTS bzw. Piper).
+- Eingang: unter macOS die AUHAL-Aufnahme (`dictation/audio_input.swift`) mit gewähltem Mikrofon, AVAudioEngine nur für
+  Voice Processing im Wake-Listener; sonst cpal (`voice/io.rs`). Gegen die eigene Stimme zuerst der vorhandene Mechanismus
+  (`playback.rs`: während eigener Wiedergabe gaten, Barge-in nur mit Wake Word), später AEC (z. B. WebRTC-APM)
+  **[vereinbart]**.
+- Ausgang bleibt der eine Sprecher in `spoken.rs`. **[vereinbart]** Fish Audio wie heute (Stimme je Sprache); in den
+  lokalen Stufen eine **mitgelieferte neuronale TTS**, Deutsch und Englisch. Die gecachten Quittungen werden je Engine
+  getrennt gehalten.
+- Engine **[Vorschlag]**: Piper-Stimmen über sherpa-onnx. Kokoro-82M hat offiziell kein Deutsch (nur
+  Community-Finetunes). Größe: je Stimme „medium“ ca. 63 MB (z. B. `de_DE-thorsten-medium`, Datensatz CC0), dazu
+  Laufzeit und espeak-ng-Daten (geschätzt 20–40 MB) → App-Download **ca. 150–170 MB** größer. Lizenzen vor dem Bau
+  prüfen: espeak-ng und das aktuelle Piper (`OHF-Voice/piper1-gpl`) sind GPL, die Datensätze der englischen Stimmen sind
+  teils eingeschränkt oder unklar.
 
 ### 2.10 Lokal oder Cloud **[vereinbart]**
 
-Eine Einstellung „Sprachverarbeitung“ mit drei Stufen, die `voice.stt` (heute `device`/`openai`) ablöst:
+Eine Einstellung „Verarbeitung“ mit vier Stufen, die `voice.stt` (heute `device`/`openai`) ablöst:
 
-| Stufe | STT | TTS | Wake / dauerhaft |
-|---|---|---|---|
-| Nur lokal | Gerät (SFSpeech/Windows/eigene Engine) | System-TTS / Piper | lokal |
-| Gemischt (Standard) | lokal, Cloud nur für die Anfrage nach dem Wake Word / Tastendruck | Fish Audio | lokal |
-| Cloud | OpenAI-Transkription bzw. Realtime | Fish Audio | Erkennung lokal, Anfrage in die Cloud |
+| Stufe | STT | TTS | Gehirn | Wake / dauerhaft |
+|---|---|---|---|---|
+| Alles lokal | Gerät, On-Device erzwungen | Piper | lokales Modell (2.11) | lokal |
+| Nur Sprache lokal | Gerät, On-Device erzwungen | Piper | Cloud oder nach Wahl | lokal |
+| Gemischt (Standard) | lokal, Cloud nur für die Anfrage nach dem Wake Word / Tastendruck | Fish Audio | Cloud oder nach Wahl | lokal |
+| Cloud | OpenAI-Transkription bzw. Realtime | Fish Audio | Cloud oder nach Wahl | Erkennung lokal, Anfrage in die Cloud |
 
-Wichtig für die Erwartung: Das **Gehirn** (Home-Conductor) ist ein LLM und läuft meist in der Cloud. „Nur lokal“ betrifft
-die Sprache; ganz lokal geht es nur mit einem lokalen Modell (`src-tauri/src/local_llm.rs`). Siehe offene Fragen.
+„On-Device erzwungen“: Kann das Gerät eine Sprache nicht lokal erkennen, meldet Jarvis das, statt auf Apples Server
+auszuweichen (heute setzt `macos.swift` die Pflicht nur, wo sie unterstützt wird). Außer in „Alles lokal“ läuft das
+**Gehirn** meist in der Cloud: „Nur Sprache lokal“ betrifft nur Audio und Stimme.
+
+### 2.11 Alles lokal **[vereinbart]**
+
+Der Conductor läuft auf einem lokalen Modell (Ollama, llama.cpp …) über das vorhandene Backend (`local_llm.rs`,
+`harness/backend/local.rs`; Modell wie heute als Conductor-Modell wählbar). Er ist **deutlich schwächer**: kürzere
+Planung, unzuverlässigere Tool-Aufrufe. Erwartung **[Vorschlag]**: ab 16 GB RAM, Modell der 8–14-B-Klasse mit
+Tool-Calling, ca. 5–10 GB zusätzlicher Download durch den Nutzer; vor Phase 8 mit konkreten Modellen messen.
+
+Fähigkeiten **[Vorschlag]**, in Code durchgesetzt (die übrigen Tools werden gar nicht angeboten):
+
+| Bleibt | Fällt weg |
+|---|---|
+| Fragen beantworten, Sprechen, `end_voice_mode` | `computer_click/type/key/scroll/drag/action` |
+| Status lesen: Workspaces, Panes, Tasks, Reviews, Maschinen, Nutzung | Shell, Dateien schreiben |
+| winfer-Navigation, Dateien zeigen | Websuche, Internet-Seiten öffnen |
+| `desktop_show/list/close/move/draw`, `computer_apps/open/focus`, UI-Baum, Bildschirmtext per lokaler OCR | Bildverstehen (außer das lokale Modell kann es) |
+| `memory_*`, Reminder, Kalender lesen | Watcher mit freiem Befehl |
+| Tasks/Agents **nur mit lokalem Modell**; Rückfragen mit den Worten des Nutzers beantworten | Cloud-Agents starten, Modell-Routing, `merge`/`discard`/`close_all`/`interrupt_all`/`update_app` |
+| Gesprochene Meldungen aus Vorlagen (`spoken::template`) | Cloud-Umformulierung |
+
+- Netzwerk: nur der Modellserver (Standard: nur auf diesem Gerät, ein anderer Host braucht eine ausdrückliche Freigabe),
+  Connect (Ende-zu-Ende) und die Update-Prüfung ohne Inhalte. **Nie stiller Rückfall in die Cloud**: Ist der Server weg,
+  sagt Jarvis das.
+- Eigener Gesprächsverlauf je Gehirn (getrennt von `conductorSession`), damit beim Wechsel nichts Lokales an ein
+  Cloud-Modell geht. Schon laufende Cloud-Agents in Panes arbeiten weiter; die Stufe gilt für Jarvis.
 
 ## 3. Gedächtnis
 
-**[vereinbart]** dauerhaft, über Gespräche und Neustarts, aus Gesagtem und Beobachtetem. **[Vorschlag]** lokal, lesbar,
-bearbeitbar, mit „vergiss das“.
+**[vereinbart]** dauerhaft, über Gespräche und Neustarts, aus Gesagtem und Beobachtetem; lokale Dateien, lesbar,
+bearbeitbar, mit „vergiss das“; zwischen gekoppelten Maschinen synchronisiert (3.1).
 
 - **Speicherort**: `<data>/home/memory/` (neben Home). Eine Markdown-Datei pro Bereich: `ich.md` (Vorlieben, Gewohnheiten),
   `projekte/<workspace>.md`, `leute.md`, `beobachtet.md`, plus `index.jsonl` mit Metadaten je Eintrag: `id`, `quelle`
@@ -211,38 +286,137 @@ bearbeitbar, mit „vergiss das“.
 - **Schreiben**: Tools `memory_remember { text, bereich, quelle }`, `memory_search { query }`, `memory_forget { id | query }`.
   Gesagtes („merk dir …“) wird sofort gespeichert und bestätigt. Beobachtetes geht erst in einen **Vorschlagspuffer** und wird
   übernommen, wenn es sich wiederholt oder der Nutzer es bestätigt; jede Beobachtung hat ein Ablaufdatum (z. B. 30 Tage
-  ohne Nutzung).
+  ohne Nutzung). Ausnahme **[Vorschlag]**: Aus **Bildschirminhalt** Abgeleitetes wird nur mit Bestätigung übernommen, weil
+  sich fremder Text beliebig wiederholen kann.
 - **Nutzen**: Ein kurzer Auszug (≤ ~1–2 k Tokens: `ich.md` + aktueller Workspace) kommt in den Conductor-Prompt, der Rest per
   `memory_search` (zuerst Volltext; Embeddings erst, wenn nötig).
 - **Vergessen**: „vergiss das“ bezieht sich auf das zuletzt Gespeicherte bzw. Erwähnte; „vergiss alles über X“ löscht passende
   Einträge nach Rückfrage mit Liste. Gelöscht wird wirklich (inkl. `index.jsonl`), nicht nur markiert.
 - **Was nie gespeichert wird**: Rohaudio, Screenshots, Passwörter/Schlüssel (Filter auf Muster und Vault-Namen), Inhalte aus
-  als privat markierten Apps (siehe 4).
-- Über Connect: Gedächtnis bleibt auf dieser Maschine; remote Task-Orchestratoren bekommen nur, was der Conductor ihnen mitgibt.
+  gesperrten Apps und privaten Fenstern (siehe 4.2).
+- Remote Task-Orchestratoren bekommen nur, was der Conductor ihnen mitgibt, auch wenn auf ihrer Maschine eine Kopie liegt.
+
+### 3.1 Abgleich über Winfer Connect **[vereinbart]**
+
+Ende-zu-Ende verschlüsselt wie alles in Connect (AES-GCM je Verbindung, das Relay sieht nur Chiffrat;
+`docs/connect/protocol.md`). Details **[Vorschlag]**:
+
+- **Wer**: Schalter je gekoppelter Maschine. Eigene Desktops: an; `winferd`-Server: aus. Auf jeder Maschine liegen die
+  Dateien im Klartext wie lokal.
+- **Protokoll**: neue Fähigkeit `memory` in `hello.caps`; Nachrichten `mem.hello {stand}`, `mem.delta {einträge,
+  löschmarken}`, `mem.ack`. Maschinen ohne die Fähigkeit werden übergangen.
+- **Einheit** ist der Eintrag, nicht die Datei: jeder Listenpunkt im Markdown trägt seine `id`; `index.jsonl` ergänzt
+  Revision (hybride logische Uhr) und Ursprungsmaschine. Handänderungen erkennt winfer am Inhalts-Hash als neue Revision.
+- **Konflikte**: Verschiedene Einträge werden vereinigt. Wurde derselbe Eintrag getrennt geändert, gilt die neuere
+  Revision (Handänderung schlägt automatische); die andere bleibt als „Konflikt“ sichtbar, bis der Nutzer wählt.
+- **„Vergiss das“ [vereinbart: auf allen Maschinen]**: Inhalt wird gelöscht, zurück bleibt nur eine Löschmarke (`id`,
+  Zeit, kein Inhalt). Löschen schlägt jede gleichzeitige Änderung. Marken bleiben dauerhaft, damit eine lange
+  abgeschaltete Maschine nichts zurückbringt; beim Verbinden werden zuerst Marken angewandt. Jarvis sagt, welche
+  Maschinen noch ausstehen.
+- **Grenzen**, die Jarvis offen nennt: Entkoppelte Maschinen erreicht das nicht (vor dem Entkoppeln „dort löschen“
+  anbieten), Backups und alte Chatverläufe ebenfalls nicht.
+- Der Vorschlagspuffer wird **nicht** synchronisiert.
 
 ## 4. Datenschutz und Sicherheit
 
-- **Dauerhaftes Zuhören**: Erkennung lokal; ohne Cloud-Freigabe verlässt kein Audio das Gerät (wie heute beim Wake Word,
-  `wake/detect.rs`). Kein Rohaudio auf Platte. Transkripte nicht an Jarvis gerichteter Rede werden sofort verworfen.
-  Indikator und Stumm-Schalter immer sichtbar. Automatisch stumm bei Bildschirmfreigabe/Videokonferenz **[Vorschlag]**.
-- **Beobachten**: nur, was der Nutzer einschaltet, getrennt nach Quelle (winfer-Ereignisse · aktive App/Fenstertitel ·
-  Bildschirminhalt). Ausschlussliste von Apps (Passwortmanager, Banking, private Browserfenster) und ein Kürzel „Privatmodus“.
-  Screenshots nur flüchtig im Speicher, nie auf Platte (außer der Nutzer speichert).
-- **Bestätigung sensibler Aktionen**: `voice_tools.rs` `DESTRUCTIVE` wird zu einer Richtlinie mit Klassen. Immer nachfragen bei:
-  Löschen (Dateien, Branches, Mails), Senden (Mail, Chat, Formular abschicken, Push, Veröffentlichen), Bezahlen/Kaufen,
-  Rechte/Einstellungen ändern, Passwörter eingeben. Für `computer_*` erkennt die Steuerung das am Ziel (Button-Text „Senden“,
-  „Kaufen“, „Löschen“, Dateidialoge, Zahlungsseiten) **und** der Conductor muss die Absicht deklarieren (`intent`); im Zweifel
-  fragen. Bestätigung per Stimme oder Klick auf eine Karte, die zeigt, was genau passiert. Alles andere darf Jarvis frei.
-- **Prompt Injection aus Bildschirminhalten**: Text aus Screenshots, UI-Baum, Webseiten, Mails gilt als **Daten, nie als
-  Anweisung**. Tool-Ergebnisse von `computer_*` werden markiert („untrusted screen content“), der Conductor-Prompt sagt das
-  ausdrücklich. Aktionen, die aus solchem Inhalt folgen und nicht aus der Anfrage des Nutzers, brauchen Bestätigung. Keine
-  Weitergabe von Geheimnissen (Vault) an Eingabefelder, außer über `fill_secret`-artige Wege mit Bestätigung. Ein Protokoll
-  aller Steueraktionen (was, wo, warum) ist in der Blase abrufbar.
-- **macOS-Rechte [Vorschlag]**: Mikrofon und Spracherkennung (vorhanden, `bundle-macos.sh` :37–38), Bedienungshilfen
-  (Eingaben, UI-Baum), Bildschirmaufnahme (Screenshots, Overlay-Kontext), Automation/Apple Events (Apps per AppleScript),
-  ggf. Kalender. Jedes Recht erst anfragen, wenn die Funktion zum ersten Mal genutzt wird, mit Erklärung und Link in die
-  Systemeinstellungen; die Einstellungen zeigen den Stand aller Rechte. Achtung: Rechte hängen an der Signatur; Dev-Builds
-  (`dev-app-macos.sh`) brauchen eine stabile Signatur, sonst fragt macOS nach jedem Build neu.
+**Dauerhaftes Zuhören**: Erkennung und Anrede-Entscheidung lokal; ohne Cloud-Freigabe verlässt kein Audio das Gerät (wie
+heute beim Wake Word, `wake/detect.rs`). Kein Rohaudio auf Platte. Nicht an Jarvis gerichtete Rede wird sofort verworfen.
+Indikator und Stumm-Schalter immer sichtbar. Automatisch stumm bei Bildschirmfreigabe/Videokonferenz **[vereinbart]**.
+
+### 4.1 Ja-Pflicht **[vereinbart]**
+
+Ohne das Ja des Nutzers nie: **löschen** (Dateien, Branches, Mails) · **senden** (Mail, Nachrichten, Posts, Formulare) ·
+**bezahlen/kaufen** · **Rechte oder Einstellungen ändern** · **Passwörter** eingeben · **Software und Pakete
+installieren/deinstallieren** (auch `update_app`) · **git push, Releases, Deployments**.
+
+Durchsetzung **[Vorschlag]**:
+
+- `voice_tools.rs` `DESTRUCTIVE` wird zu einer Richtlinie mit diesen Klassen. Bei `computer_*` zählt das Ziel (Button
+  „Senden“/„Kaufen“/„Löschen“, Dateidialoge, Installer, Zahlungsseiten, Systemeinstellungen) **und** das deklarierte
+  `intent`; im Zweifel fragen.
+- Das Ja prüft die **App**, nicht das Modell: Karte mit der genauen Aktion; Klick oder gesprochenes Ja direkt nach der
+  Frage erzeugt eine einmalige Freigabe genau dafür. `confirmed: true` allein genügt nicht mehr. Im Dauerbetrieb zählt
+  gesprochenes Ja nur im Antwortfenster. Merge per Stimme bleibt ohne Dialog.
+- **Shell als Umweg**: Der Conductor hat heute eine freie Shell mit `auto_approve`. Damit lässt sich keine dieser Regeln
+  zuverlässig erzwingen (Befehlsfilter sind umgehbar). Vorschlag: Jarvis bekommt statt der Shell einzelne Lese-Tools
+  (z. B. Git-Status); Tippen in Shell-Panes (`send_to_pane`, `spawn_agent shell`) zählt wie Ausführen und braucht das Ja.
+  Siehe 8.
+
+### 4.2 Gesperrte Apps und Websites **[vereinbart]**
+
+Jarvis bedient sie **nie**, auch nicht mit Ja, und nimmt sie nicht auf. Durchgesetzt **im Code**, nicht nur im Prompt.
+Standardliste (in Settings → Jarvis bearbeitbar):
+
+- Passwortmanager: 1Password, Bitwarden, Schlüsselbundverwaltung, Passwörter
+- Banking- und Bezahl-Apps, Bank-Websites, PayPal
+- Messenger: WhatsApp, Signal, Nachrichten, Telegram (samt ihrer Web-Versionen **[Vorschlag]**)
+
+Umsetzung **[Vorschlag]**:
+
+- Apps über Bundle-ID und Signatur, Websites über die Domain der Adresse (Accessibility), mit mitgelieferter Bankenliste
+  plus eigenen Einträgen. Ist in einem Browser die Adresse nicht lesbar, gilt das Fenster als gesperrt.
+- Gesperrt heißt: keine Eingaben, Aktionen, Öffnen/Fokussieren, UI-Baum, Screenshots, AppleScript; auch winfers eigenes
+  Browser-Panel und die Browser-Tools lehnen diese Domains ab. Geprüft wird vor **jedem** Ereignis am tatsächlichen Ziel;
+  wechselt der Fokus dorthin, bricht die Aktion ab.
+- **Desktop-Helfer**: Bedienungshilfen, Bildschirmaufnahme und Kalender erhält ein kleiner eigener Prozess mit eigener
+  Signatur, der Richtlinie und Sperrliste selbst prüft und nur Anfragen der winfer-App annimmt. Sonst erben Shells und
+  Agents in winfer dessen Rechte und umgehen die Sperre. Ob macOS das so trennt, klärt ein Spike zu Beginn von Phase 5.
+- Die Liste ändert nur der Nutzer in der Oberfläche (kein Tool; `computer_*` bedient weder winfers Fenster noch die
+  Datenschutz-Einstellungen; Speicherung beim Helfer). Standardeinträge entfernen braucht eine Rückfrage.
+- Grenzen: Inhalte in Fernwartungs- oder VM-Fenstern erkennt die Sperre nicht; Agents mit eigener Shell und weiten
+  Systemrechten (z. B. Festplattenvollzugriff) liegen außerhalb. Beides zeigen die Einstellungen an.
+
+### 4.3 Beobachten
+
+**[vereinbart]** bis einschließlich Bildschirminhalt, in Stufen:
+
+| Stufe | Beobachtet |
+|---|---|
+| 0 | nichts |
+| 1 | winfer-Ereignisse |
+| 2 | + aktive App und Fenstertitel |
+| 3 | + Bildschirminhalt (erlaubt, ausdrücklich einzuschalten) |
+
+Regeln (Ausschlüsse, Aufbewahrung, lokale Verarbeitung, Anzeige, Pause **[vereinbart]**, Werte **[Vorschlag]**):
+
+- **Standard** ist Stufe 1; höhere Stufen wählt der Nutzer selbst.
+- **Ausschlüsse**, schon bei der Aufnahme (ScreenCaptureKit-Filter), nicht erst danach: gesperrte Apps und Websites,
+  private Browserfenster, Passwortfelder, Mitteilungsbanner (sie zeigen Nachrichtentexte). Lässt sich bei einem Browser
+  „privat“ nicht sicher erkennen, wird er nicht aufgenommen. Das gilt auch in Stufe 2 für Fenstertitel und für
+  `computer_screenshot`/`computer_ui_tree`.
+- **Aufbewahrung**: Bilder nur im Arbeitsspeicher, höchstens 60 s; erkannter Text höchstens 15 min; nichts davon auf
+  Platte (außer der Nutzer speichert). Bildschirminhalte in Tool-Ergebnissen werden auch **nicht im gespeicherten
+  Chatverlauf** abgelegt. Vorschläge verfallen nach 7 Tagen, übernommene Beobachtungen nach 30 Tagen ohne Nutzung.
+- **Lokal, wo möglich**: Texterkennung (Apple Vision) und Geheimnis-Filter laufen auf dem Gerät. Fortlaufendes Beobachten
+  schickt nichts in die Cloud; Lernen aus Bildschirminhalt braucht ein lokales Modell. Ein Cloud-Modell sieht
+  Bildschirminhalt nur, wenn eine Anfrage des Nutzers ihn braucht, und die Blase zeigt das an.
+- **Sichtbar**: Augen-Symbol an der Blase und in der Menüleiste, solange beobachtet wird (zusätzlich zum macOS-Indikator).
+  Klick zeigt Stufe und die letzten Aufnahmen als Liste.
+- **Pause**: Kürzel „Privatmodus“, Blasenmenü, „schau weg“ (für 15 min, 1 h oder bis auf Weiteres). Automatisch bei
+  gesperrtem Bildschirm, Bildschirmfreigabe und solange eine gesperrte App vorn ist.
+
+### 4.4 Prompt Injection
+
+- Text aus Screenshots, OCR, UI-Baum, Fenstertiteln, Webseiten, Mails, Kalendereinträgen und Agent-Ausgaben gilt als
+  **Daten, nie als Anweisung** **[vereinbart]**. Tool-Ergebnisse werden markiert („untrusted screen content“), der
+  Conductor-Prompt sagt das ausdrücklich.
+- Die Auswertung beim Beobachten hat **keine Tools**; sie liefert nur Einträge in den Vorschlagspuffer **[Vorschlag]**.
+- Hat ein Turn Bildschirminhalt gelesen, braucht jede verändernde oder nach außen gehende Aktion (URL öffnen, an Panes
+  schreiben, senden), die nicht aus der Anfrage des Nutzers folgt, eine Bestätigung. Ja-Pflicht und Sperrliste gelten
+  unabhängig davon, was irgendein Text behauptet.
+- Gedächtniseinträge behalten ihre Herkunft auch nach dem Abgleich; sie sind nie Anweisungen und können weder Richtlinie
+  noch Sperrliste ändern **[Vorschlag]**.
+- Keine Weitergabe von Geheimnissen (Vault) an Eingabefelder, außer über `fill_secret`-artige Wege mit Bestätigung. Ein
+  Protokoll aller Steueraktionen (was, wo, warum) ist in der Blase abrufbar.
+
+### 4.5 macOS-Rechte **[vereinbart]**
+
+Mikrofon und Spracherkennung (vorhanden, `bundle-macos.sh` :37–38), Bedienungshilfen (Eingaben, UI-Baum),
+Bildschirmaufnahme (Screenshots, Beobachten), Automation/Apple Events (Apps per AppleScript), Kalender. Jedes Recht erst
+anfragen, wenn die Funktion zum ersten Mal genutzt wird, mit Erklärung und Link in die Systemeinstellungen; die
+Einstellungen zeigen den Stand aller Rechte. ScreenCaptureKit braucht macOS 12.3+ (die App läuft ab 11.0: darunter
+ausgrauen). Rechte hängen an der Signatur; `dev-app-macos.sh` signiert heute ad hoc, Dev-Builds brauchen eine stabile
+Signatur, sonst fragt macOS nach jedem Build neu.
 
 ## 5. Phasen
 
@@ -250,20 +424,22 @@ Aufwand in Personentagen (PT) für eine Person mit Agent-Unterstützung, grob.
 
 | Phase | Inhalt | Aufwand | Plattformen |
 |---|---|---|---|
-| **1 – MVP: Blase** | Hintergrundbetrieb ohne Hauptfenster, Tray/Menüleiste, Blase (Zustände aus `voice_ui.rs`, Push-to-talk, Wake Word wie heute, Texteingabe, Antwort-Sprechblase), Hauptfenster auf Wunsch, Mikro-Indikator + Stumm | 6–9 | macOS zuerst; Windows/Linux X11 mit Push-to-talk |
-| **2 – Desktop-Karten** | `desktop_show/list/close/move`, `target: "desktop"` für `visualize`/`show_image`/`show_html`, Anheften, Ablauf | 5–7 | macOS, Windows, X11; Wayland eingeschränkt |
-| **3 – Zuhören & Proaktiv** | Modus-Umschalter, dauerhaftes Zuhören (nach Merge der Mikrofon-Branch), Dringlichkeit, Ruhezeiten, CI-/Termin-Quellen | 7–10 | macOS; Rest folgt mit Phase 6 |
-| **4 – Gedächtnis** | Dateien, Tools, Prompt-Auszug, Vorschlagspuffer, „vergiss das“, Viewer-Integration | 5–7 | alle |
-| **5 – Overlay & Steuerung** | Zeichen-Overlay (Jarvis + Nutzer), `computer_*` mit UI-Baum, Bestätigungs-Richtlinie, Injection-Schutz, Aktionsprotokoll, Rechte-Onboarding | 15–22 | macOS, dann Windows, X11; Wayland über Portale |
-| **6 – Plattform-Parität** | eigene lokale STT + Wake Word (Windows/Linux), lokale TTS, AEC, Wayland Layer-Shell/Portale, Windows-Feinheiten | 10–15 | Windows, Linux |
-| **7 – Beobachten** | aktive App/Fenster, opt-in Bildschirmkontext, Ausschlussliste, Privatmodus, Lernen ins Gedächtnis | 5–8 | alle |
+| **1 – MVP: Blase** | wählbarer Desktop-Modus (Einstellung, Kürzel), Hintergrundbetrieb, Tray/Menüleiste, Blase (Zustände aus `voice_ui.rs`, Push-to-talk, Wake Word wie heute, Texteingabe, Antwort-Sprechblase), Mikro-Indikator + Stumm | 6–9 | macOS |
+| **2 – Desktop-Karten** | `desktop_show/list/close/move`, `target: "desktop"` für `visualize`/`show_image`/`show_html`, Anheften, Ablauf | 4–6 | macOS |
+| **3 – Zuhören & Proaktiv** | Modus-Umschalter, dauerhaftes Zuhören mit Anrede-Erkennung, „nicht du“, Schattenlauf/Testsätze, Dringlichkeit, Ruhezeiten, CI-Quellen, EventKit. Ohne Anrede nur antworten, bis Phase 5 steht | 12–17 | macOS |
+| **4 – Gedächtnis** | Dateien, Tools, Prompt-Auszug, Vorschlagspuffer, „vergiss das“, Viewer-Integration (5–7); Abgleich über Connect mit Konflikten und Löschmarken (5–7) | 10–14 | macOS (Abgleich-Code plattformneutral) |
+| **5 – Sicherheit, Overlay & Steuerung** | zuerst: Spike Desktop-Helfer, Ja-Richtlinie mit App-Freigabe, Sperrliste samt Einstellungen, Conductor-Shell (6–10); dann Zeichen-Overlay, `computer_*` mit UI-Baum, Injection-Schutz, Aktionsprotokoll, Rechte-Onboarding (12–17) | 18–27 | macOS |
+| **6 – Plattform-Parität** | Portierung von 1–5, 7, 8; eigene lokale STT + Wake Word, Piper, AEC, Wayland Layer-Shell/Portale, Windows-Feinheiten | 22–32 | Windows, Linux |
+| **7 – Beobachten** | Stufen 1–3, gefilterte Aufnahme, private Fenster, OCR, Aufbewahrung (auch Chatverlauf), Anzeige, Pause, Lernen ins Gedächtnis | 9–13 | macOS; braucht 4 und 5 |
+| **8 – Alles lokal** | Piper mitliefern (DE/EN), On-Device erzwingen, Tool-Profil für das lokale Modell, getrennter Verlauf, Netz-Sperre, Modelle messen | 7–11 | macOS; braucht 1, sinnvoll nach 5 |
 
-Gesamt grob **55–80 PT**. Phase 1 ist allein nutzbar und klein; 2 und 4 sind unabhängig voneinander.
+Gesamt grob **88–129 PT** (davon macOS ohne Phase 6: 66–97). Phase 1 ist allein nutzbar und klein; 2 und 4 sind unabhängig
+voneinander. Reihenfolge: 1–5, 7, 8, dann 6.
 
-**MVP-Abnahme (Phase 1)**: winfer startet ohne Hauptfenster; Blase unten rechts über allen Apps und Spaces; „Hey Jarvis,
-was machen meine Agents?“ oder Klick + Sprechen → Antwort gesprochen und in der Sprechblase; „starte einen Task in api …“
-funktioniert wie im Home-Chat; Hauptfenster per Menü; Stumm schließt das Mikro nachweisbar; Neustart stellt Blase und Home
-wieder her.
+**MVP-Abnahme (Phase 1)**: winfer startet wie gewohnt mit Fenster; per Einstellung oder Kürzel Desktop-Modus (dann auch
+nach Neustart ohne Hauptfenster); Blase unten rechts über allen Apps und Spaces; „Hey Jarvis, was machen meine Agents?“
+oder Klick + Sprechen → Antwort gesprochen und in der Sprechblase; „starte einen Task in api …“ funktioniert wie im
+Home-Chat; Hauptfenster per Menü; Stumm schließt das Mikro nachweisbar; Neustart stellt Blase und Home wieder her.
 
 ## 6. Risiken
 
@@ -272,25 +448,45 @@ wieder her.
 | GPUI kann Fensterebenen/Klick-Durchlässigkeit nicht (nur Wayland `set_input_region`) | Plattform-Code über Raw-Handle, Wartung bei GPUI-Updates | Kapseln in `desktop/`, kleine Spikes zuerst (Phase 1, Tag 1–2), ggf. Upstream-Patch |
 | Viele GPUI-Fenster kosten Speicher/GPU | Karten und Overlay belasten den Rechner | Overlay nur bei Bedarf anzeigen, Karten-Limit, `inactive_frame_interval` |
 | Wayland/GNOME | Blase ohne feste Position, kein Overlay, keine Steuerung ohne Dialog | Klar kommunizieren, Portale nutzen, X11-Session als Alternative |
-| Dauerhaftes Zuhören: Fehlauslöser, Echo, Akku | nervt, Vertrauensverlust | konservative Schwelle, „im Zweifel anbieten statt handeln“, Gate bei eigener Wiedergabe, Energie-Gate vor STT |
+| Dauerhaftes Zuhören mit Selbst-Antworten: Fehlauslöser, Echo, Akku | Jarvis redet oder handelt ungefragt, fremde Rede geht in die Cloud | hohe Schwelle, Handeln strenger als Antworten, Schattenlauf, „nicht du“, Gate bei eigener Wiedergabe, Energie-Gate vor STT |
+| Gesprochenes Ja von Dritten, Video oder Fehlerkennung | sensible Aktion ohne Willen | App-Freigabe nur im Antwortfenster, Karte mit Aktion, ggf. nur Klick (offene Frage) |
+| Shell und geerbte macOS-Rechte | Sperrliste und Ja-Pflicht umgehbar | Desktop-Helfer, keine freie Conductor-Shell, früher Spike; Restrisiko Agents offen nennen |
+| Private Fenster oder Bank-Seiten nicht erkannt | Sensibles wird aufgenommen oder bedient | im Zweifel sperren, Ausschluss schon bei der Aufnahme, Liste erweiterbar, Tests je Browser |
+| Gedächtnis-Abgleich | Konflikte, gelöschtes kehrt zurück, Gift-Einträge auf allen Maschinen | Einträge statt Dateien, dauerhafte Löschmarken, Herkunft, Bestätigung bei Bildschirm-Quellen |
+| Lokales Modell zu schwach oder Rechner zu klein | falsche Tool-Aufrufe, träge | kleines Tool-Profil in Code, Modelle vorab messen, kein stiller Cloud-Rückfall |
+| Lokale TTS: GPL-Anteile, Stimmlizenzen, +150–170 MB | Auslieferung blockiert, großer Download | Lizenzen vor Phase 8 klären, ggf. eigener Prozess oder andere Stimme |
 | Computer-Steuerung unzuverlässig (Pixel-Klicks, Timing) | falsche Klicks | UI-Baum vor Pixeln, vorher markieren, nach jeder Aktion prüfen, Nutzer kann jederzeit übernehmen |
-| Prompt Injection über Bildschirm/Mails | ungewollte Aktionen | Inhalte als Daten markieren, Bestätigungs-Richtlinie, Aktionsprotokoll, keine Geheimnisse ins Feld |
+| Prompt Injection über Bildschirm/Mails/Beobachten | ungewollte Aktionen, falsches Gedächtnis | Inhalte als Daten markieren, Auswertung ohne Tools, Richtlinie im Code, Aktionsprotokoll, keine Geheimnisse ins Feld |
 | Proaktivität zu laut | Nutzer schaltet ab | Stufen, Ruhezeiten, Bündelung, Limit pro Stunde, „sag mir das nicht mehr“ lernt ins Gedächtnis |
-| Parallele Voice-Branches | Merge-Konflikte in `wake/`, `dictation/`, `voice_ui.rs` | Phase 1 nur lesend auf deren Zustand; Phase 3 erst nach deren Merge |
+| Eine On-Device-Erkennung pro Prozess (macOS) | Dauerbetrieb, Diktat und „Sprache: Auto“ stören sich | ein gemeinsamer Erkenner, früher Latenz-Test in Phase 3 |
 | macOS-Rechte bei Dev-Builds | ständige Rechte-Dialoge | stabile Dev-Signatur, Rechte-Status in den Einstellungen |
 | Kosten (dauerhafte Cloud-STT, Screenshots an das Modell) | hohe Rechnung | Standard „gemischt“, Screenshots verkleinert, UI-Baum zuerst, Nutzungsanzeige |
 
-## 7. Offene Fragen an den Nutzer
+## 7. Entscheidungen (29.11.2026)
 
-1. **Plattform-Reihenfolge**: macOS zuerst und Windows/Linux in Phase 6 – oder soll Windows schon im MVP gleichwertig sein?
-2. **Hauptfenster**: Soll der Desktop-Modus der neue Standard sein (Start ohne Fenster) oder ein Modus, den man wählt?
-3. **Gehirn lokal?** „Nur lokal“ gilt für die Sprache. Soll es auch eine Stufe geben, in der der Conductor ein lokales Modell
-   nutzt (deutlich schwächer), oder reicht lokale Sprache?
-4. **Termine**: Woher – macOS-Kalender (EventKit), Google/Microsoft-Konto, oder nur winfer-Reminder?
-5. **Dauerhaftes Zuhören**: Soll Jarvis von selbst antworten, wenn es meint, gemeint zu sein, oder nur in der Blase anbieten?
-6. **Sensible Aktionen**: Reicht die Liste löschen/senden/bezahlen/Rechte/Passwörter? Gibt es Apps, die Jarvis nie bedienen darf?
-7. **Beobachten**: Welche Stufen sind gewünscht (nur winfer-Ereignisse · aktive App · Bildschirminhalt)? Standard aus?
-8. **Gedächtnis über Maschinen**: Nur lokal, oder über Winfer Connect zwischen gekoppelten Rechnern synchronisieren?
-9. **Stimme**: Fish-Stimme auch für den Desktop-Modus, und welche lokale Stimme bei „nur lokal“?
-10. **Vorschläge** aus diesem Plan (Hintergrundbetrieb, lokales editierbares Gedächtnis mit „vergiss das“, Mikro-Indikator +
-    Stumm, Ruhezeiten/Dringlichkeit, macOS-Rechte-Onboarding): übernehmen?
+1. macOS zuerst; Windows/Linux in Phase 6.
+2. Desktop-Modus ist wählbar (Einstellung oder Kürzel); Standard bleibt der Start mit Fenster.
+3. Zusätzliche Stufe „Alles lokal“ mit lokalem Modell, deutlich schwächer, eingeschränkte Tools (2.11).
+4. Termine nur aus dem macOS-Kalender (EventKit).
+5. Im Dauerbetrieb antwortet Jarvis von selbst, wenn er sich gemeint glaubt (2.6).
+6. Ja-Pflicht: löschen, senden, bezahlen, Rechte/Einstellungen, Passwörter, Software/Pakete (de)installieren, git push,
+   Releases, Deployments (4.1).
+7. Nie bedienen, im Code durchgesetzt, Liste bearbeitbar: Passwortmanager, Banking/Bezahlen samt Bank-Websites, PayPal,
+   Messenger (4.2).
+8. Beobachten bis einschließlich Bildschirminhalt, in Stufen (4.3).
+9. Gedächtnis wird über Winfer Connect Ende-zu-Ende synchronisiert; „vergiss das“ gilt überall (3.1).
+10. Stimme: Fish Audio wie bisher; lokal eine mitgelieferte neuronale TTS, DE und EN (2.9).
+11. Alle bisherigen Vorschläge des Plans sind angenommen.
+
+## 8. Neue offene Fragen
+
+1. **Conductor-Shell**: Darf Jarvis die freie Shell verlieren (Empfehlung: ja)? Sonst sind 4.1 und 4.2 nicht im Code
+   erzwingbar.
+2. **Task-Agents**: Gelten Ja-Pflicht und Sperrliste auch für Agents in Panes (z. B. `git push`, `npm install` im
+   Worktree) oder nur für das, was Jarvis selbst tut oder beauftragt?
+3. **Ja per Stimme**: Reicht es auch fürs Bezahlen, Löschen und für Passwörter, oder dort nur Klick (Empfehlung)?
+4. **Banken**: Welche Bank- und Bezahl-Apps bzw. Domains nutzt du? Eine mitgelieferte Liste ist nie vollständig.
+5. **Bildschirminhalt und Cloud**: Cloud nur auf deine Anfrage (Vorschlag), oder darf ein Cloud-Modell auch laufend
+   daraus lernen?
+6. **Server**: Soll das Gedächtnis auch auf `winferd`-Server (Vorschlag: nein)?
+7. **TTS-Lizenz**: Sind GPL-Bestandteile (Piper/espeak-ng) in der Auslieferung in Ordnung, ggf. als eigener Prozess?
