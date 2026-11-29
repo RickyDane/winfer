@@ -516,12 +516,22 @@
  },
  {
   "page": "voice",
-  "label": "Realtime model",
-  "words": "gpt-realtime model api key"
+  "label": "Brain",
+  "words": "home orchestrator conductor model think understands"
  },
  {
   "page": "voice",
-  "label": "Orchestrator",
-  "words": "home conductor background"
+  "label": "Speech to text",
+  "words": "stt transcription on-device dictation recognizer openai whisper"
+ },
+ {
+  "page": "voice",
+  "label": "OpenAI transcription",
+  "words": "gpt-4o-mini-transcribe stt api key"
+ },
+ {
+  "page": "voice",
+  "label": "Home's orchestrator",
+  "words": "brain conductor orchestrator home model"
  }
 ]

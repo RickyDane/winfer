@@ -5,16 +5,12 @@
 use super::settings_kit::{alpha, badge, icon_tile, panel, radio, section};
 use super::*;
 use crate::audio;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use winfer_backend::{chatgpt, chatgpt_voice, llm, realtime};
+use winfer_backend::{chatgpt, llm, realtime};
 
-pub const LIVE_ROLE: &str = include_str!("../../assets/live-role.txt");
-const DEFAULT_LIVE_MODEL: &str = "gpt-realtime";
-const DEFAULT_CHATGPT_VOICE: &str = "cove";
-const CHATGPT_VOICES: [&str; 9] = ["cove", "juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol"];
 /// The providers the AI can run on, in the order the automatic choice tries them.
 const LLM_PROVIDERS: [(&str, &str); 3] = [("chatgpt", "ChatGPT"), ("codex", "Codex"), ("claude", "Claude Code")];
 /// The input-level history the microphone test draws (one bar per sample).
@@ -26,14 +22,9 @@ fn title_case(v: &str) -> String {
 }
 
 /// What a live conversation would use with the current choice.
-pub fn live_connection(auth: &str, has_key: bool, codex_ready: bool) -> Option<&'static str> {
-    match auth {
-        "apikey" => Some("api"),
-        "chatgpt" => Some("chatgpt"),
-        _ if has_key => Some("api"),
-        _ if codex_ready => Some("chatgpt"),
-        _ => None,
-    }
+/// The speech to text in use: "openai" when chosen, else the device's.
+pub fn speech_to_text(setting: &str) -> &'static str {
+    if setting == "openai" { "openai" } else { "device" }
 }
 
 /// The assistant's name on the Voice page, from the wake phrase: its last word ("Hey Jarvis" →
@@ -111,8 +102,6 @@ pub(super) fn agent_mark(c: Colors, provider: &str, size: f32) -> Div {
 
 struct Inputs {
     api_key: Entity<InputState>,
-    live_model: Entity<InputState>,
-    live_prompt: Entity<TextareaState>,
     writer_model: Entity<InputState>,
     /// Spoken updates' (and live voice's) Fish Audio voice (reference_id), and API key.
     fish_voice: Entity<InputState>,
@@ -129,15 +118,12 @@ struct Inputs {
 pub(super) struct MoreSettings {
     inputs: Option<Inputs>,
     has_key: Option<bool>,
-    codex_ready: Option<bool>,
     voice_result: Option<Result<String, String>>,
     /// A Fish Audio API key is saved; what saving it or the Test did; the Test is running.
     has_fish_key: Option<bool>,
     fish_result: Option<Result<String, String>>,
     fish_test: Option<Result<String, String>>,
     fish_testing: bool,
-    /// The system prompt's editor is open.
-    prompt_open: bool,
     devices: Vec<String>,
     level: Arc<AtomicU32>,
     /// The input levels of the running (or last) microphone test, oldest first.
@@ -161,12 +147,8 @@ impl Root {
         if self.more.inputs.is_some() {
             return;
         }
-        let live_model_value = self.voice_str("liveModel", cx).unwrap_or_default();
-        let prompt_value = self.voice_str("livePrompt", cx).unwrap_or_else(|| LIVE_ROLE.to_string());
         let writer_value = self.voice_str("writerModel", cx).unwrap_or_default();
         let api_key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("sk-…"));
-        let live_model = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_LIVE_MODEL).default_value(live_model_value));
-        let live_prompt = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true).default_value(prompt_value));
         let writer_model = cx.new(|cx| InputState::new(window, cx).placeholder("CLI default").default_value(writer_value));
         let fish_voice_value = self.voice_str("fishVoice", cx).unwrap_or_default();
         let fish_voice = cx.new(|cx| InputState::new(window, cx).placeholder(crate::spoken::DEFAULT_VOICE).default_value(fish_voice_value));
@@ -209,43 +191,29 @@ impl Root {
         })
         .detach();
         cx.subscribe(&api_key, |_, _, _: &InputEvent, cx| cx.notify()).detach();
-        cx.subscribe(&live_model, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                this.set_rest("voice", "liveModel", json!(input.read(cx).value().trim()), cx);
-            }
-        })
-        .detach();
-        cx.subscribe(&live_prompt, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Blur) {
-                let text = input.read(cx).value().trim().to_string();
-                this.set_rest("voice", "livePrompt", if text.is_empty() || text == LIVE_ROLE.trim() { Value::Null } else { json!(text) }, cx);
-            }
-        })
-        .detach();
         cx.subscribe(&writer_model, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                 this.set_rest("voice", "writerModel", json!(input.read(cx).value().trim()), cx);
             }
         })
         .detach();
-        self.more.inputs = Some(Inputs { api_key, live_model, live_prompt, writer_model, fish_voice, fish_key, fish_model, conductor_model, task_model, wake_phrase });
+        self.more.inputs = Some(Inputs { api_key, writer_model, fish_voice, fish_key, fish_model, conductor_model, task_model, wake_phrase });
         self.refresh_more(cx);
     }
 
     fn refresh_more(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let (key, ready, status, devices, fish) = backend::background(|| {
+            let (key, status, devices, fish) = backend::background(|| {
                 let status = serde_json::to_value(chatgpt::chatgpt_status()).unwrap_or_default();
-                (realtime::realtime_has_api_key(), chatgpt_voice::chatgpt_voice_ready(), status, audio::input_devices(), crate::spoken::has_api_key())
+                (realtime::realtime_has_api_key(), status, audio::input_devices(), crate::spoken::has_api_key())
             })
             .await
-            .unwrap_or((false, false, Value::Null, Vec::new(), false));
+            .unwrap_or((false, Value::Null, Vec::new(), false));
             let signed = status["signedIn"] == true;
             let models = if signed { tauri::async_runtime::spawn(chatgpt::chatgpt_models()).await.ok().and_then(Result::ok).unwrap_or_default() } else { Vec::new() };
             let _ = this.update(cx, |this, cx| {
                 this.more.has_key = Some(key);
                 this.more.has_fish_key = Some(fish);
-                this.more.codex_ready = Some(ready);
                 this.more.signed_in = Some((signed, status["email"].as_str().map(str::to_string)));
                 this.more.models = models;
                 this.more.devices = devices;
@@ -363,13 +331,12 @@ impl Root {
 
     // ───────────────────────── Voice ─────────────────────────
 
-    fn voice_ready(&self, cx: &App) -> bool {
-        let auth = self.voice_str("liveAuth", cx).unwrap_or_else(|| "auto".into());
-        let (has_key, ready) = (self.more.has_key.unwrap_or(false), self.more.codex_ready.unwrap_or(false));
-        match live_connection(&auth, has_key, ready) {
-            Some("api") => has_key,
-            Some(_) => ready,
-            None => false,
+    /// Jarvis can hear a request (the device's recognizer, or OpenAI's with a key saved). None until
+    /// the keychain has been asked.
+    fn voice_ready(&self, cx: &App) -> Option<bool> {
+        match speech_to_text(&self.voice_str("stt", cx).unwrap_or_default()) {
+            "openai" => self.more.has_key,
+            _ => Some(crate::dictation::supported()),
         }
     }
 
@@ -385,11 +352,6 @@ impl Root {
             .child(self.voice_speak(c, cx))
             .child(section(c, "Speak up on its own", None))
             .child(self.voice_updates(c, cx))
-            .child(section(c, "Orchestrator", Some("works for you in the background".into())))
-            .child(panel(c).overflow_hidden()
-                .child(card_row(c, "Home's orchestrator", Some("Voice hands it everything that needs looking into or several steps, in any workspace or on any machine. Its models and conversation are in Settings → Home.".into()), btn(c, "voice-home-settings", Some(IconName::LayoutDashboard), "Home settings", Btn::Plain, true).on_click(cx.listener(|this, _, window, cx| {
-                    this.execute(super::commands::Command::Settings(Some("home".into())), window, cx);
-                })))))
     }
 
     /// The wake phrase in use, and whether listening for it is on.
@@ -401,10 +363,12 @@ impl Root {
     fn voice_hero(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let mono = crate::fonts::mono(cx);
         // Unknown until the keychain and Codex have been asked.
-        let ready = self.more.has_key.map(|_| self.voice_ready(cx));
+        let ready = self.voice_ready(cx);
+        let text_only = self.more.has_fish_key == Some(false);
         let (phrase, wake) = self.wake_phrase_on(cx);
         let keys = commands::keys_for(&Command::LiveVoice, self.state.read(cx));
         let (dot, state) = match ready {
+            Some(true) if text_only => (c.warning, "ready · text only, no Fish Audio key"),
             Some(true) => (c.success, "ready"),
             Some(false) => (c.warning, "not set up yet"),
             None => (c.muted, "checking…"),
@@ -486,40 +450,31 @@ impl Root {
             }).border_t_1().border_color(c.border))
     }
 
-    /// Think: how it understands you (the connection), its key and model, and its system prompt.
+    /// Think: Home's orchestrator is the brain; speech to text turns what's said into its message.
     fn voice_think(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mono = crate::fonts::mono(cx);
-        let (api_key, live_model, live_prompt) = {
-            let i = self.more.inputs.as_ref().unwrap();
-            (i.api_key.clone(), i.live_model.clone(), i.live_prompt.clone())
-        };
+        let api_key = self.more.inputs.as_ref().unwrap().api_key.clone();
         let has_key = self.more.has_key.unwrap_or(false);
-        let ready = self.more.codex_ready.unwrap_or(false);
-        let auth = self.voice_str("liveAuth", cx).unwrap_or_else(|| "auto".into());
-        let uses = live_connection(&auth, has_key, ready);
-        let (status, ok) = match uses {
-            Some("api") => (if has_key { "OpenAI API key · Fish voice" } else { "OpenAI API key · none saved" }, has_key),
-            Some(_) => (if ready { "ChatGPT plan · OpenAI's voice" } else { "ChatGPT plan · Codex isn't logged in" }, ready),
-            None => ("Not set up yet", false),
-        };
-        let set_auth = |v: &'static str| move |this: &mut Self, cx: &mut Context<Self>| this.set_rest("voice", "liveAuth", json!(v), cx);
-        let now_badge = match uses {
-            Some("api") => badge(c.accent, "Now: API key"),
-            Some(_) => badge(c.accent, "Now: ChatGPT plan"),
-            None => badge(c.warning, "Needs a key or Codex login"),
-        };
+        let stt = speech_to_text(&self.voice_str("stt", cx).unwrap_or_default());
+        let model = super::home::home_settings(self.state.read(cx)).conductor_model.unwrap_or_else(|| "its default model".into());
+        let brain = panel(c).overflow_hidden().child(card_row(
+            c,
+            "Brain: Home's orchestrator",
+            Some(format!("Everything you say goes to Home's chat as your message; Home answers, runs winfer's tools and works across workspaces. Model: {model}.")),
+            btn(c, "voice-home-settings", Some(IconName::LayoutDashboard), "Home settings", Btn::Plain, true).on_click(cx.listener(|this, _, window, cx| {
+                this.execute(super::commands::Command::Settings(Some("home".into())), window, cx);
+            })),
+        ));
+        let set_stt = |v: &'static str| move |this: &mut Self, cx: &mut Context<Self>| this.set_rest("voice", "stt", if v == "device" { Value::Null } else { json!(v) }, cx);
+        let device_note = if crate::dictation::supported() { "Recognized on this computer, in its language; private and free." } else { "Not available on this system." };
         let cards = div().flex().gap_3()
-            .child(self.choice_card(c, "live-auth-auto".into(), auth == "auto", true, icon_tile(c.accent, IconName::WandSparkles, 26.0), "Automatic", "The API key when one is saved, else your ChatGPT plan.", vec![now_badge.into_any_element()], cx, set_auth("auto")))
-            .child(self.choice_card(c, "live-auth-api".into(), auth == "apikey", true, icon_tile(c.muted, IconName::KeyRound, 26.0), "OpenAI API key", "OpenAI's realtime model understands you and runs winfer; it answers in your Fish voice.", vec![badge(c.success, "Fish voice").into_any_element(), badge(c.success, "Fastest").into_any_element(), badge(c.muted, "Billed to the API account").into_any_element()], cx, set_auth("apikey")))
-            .child(self.choice_card(c, "live-auth-chatgpt".into(), auth == "chatgpt", true, agent_mark(c, "chatgpt", 26.0), "ChatGPT plan", "Its voice model hands each request to a model that runs winfer's tools. It answers in OpenAI's own voice, not your Fish voice.", vec![badge(c.warning, "OpenAI's voice, not Fish").into_any_element(), badge(c.muted, "Actions take a few seconds longer").into_any_element()], cx, set_auth("chatgpt")));
-
+            .child(self.choice_card(c, "stt-device".into(), stt == "device", true, icon_tile(c.accent, IconName::Laptop, 26.0), "On this device", device_note, vec![badge(c.success, "Default").into_any_element(), badge(c.muted, "No audio leaves the machine").into_any_element()], cx, set_stt("device")))
+            .child(self.choice_card(c, "stt-openai".into(), stt == "openai", true, icon_tile(c.muted, IconName::KeyRound, 26.0), "OpenAI transcription", "Your recording goes to OpenAI (gpt-4o-mini-transcribe); better with mixed languages and noise.", vec![badge(c.muted, "Needs an OpenAI API key").into_any_element(), badge(c.muted, "Billed to the API account").into_any_element()], cx, set_stt("openai")));
         let mut page = div().flex().flex_col().gap_3()
-            .child(section(c, "Think", Some("understands you and runs winfer's tools".into())).child(div().flex().items_center().gap_1p5().font_weight(FontWeight::NORMAL).text_color(if ok { c.success } else { c.warning })
-                .child(div().size(px(6.0)).rounded_full().bg(if ok { c.success } else { c.warning }))
-                .child(format!("Uses: {status}"))))
+            .child(section(c, "Think", Some("understands you and runs winfer's tools".into())))
+            .child(brain)
+            .child(section(c, "Speech to text", None).children(self.reset_mark("voice.stt", c, cx)))
             .child(cards);
-
-        if auth != "chatgpt" {
+        if stt == "openai" {
             let can_save = !api_key.read(cx).value().trim().is_empty();
             let key_input = api_key.clone();
             let key_control = div().flex().items_center().gap_2()
@@ -533,48 +488,9 @@ impl Root {
                     }
                 })))
                 .when(has_key, |d| d.child(btn(c, "key-remove", None, "Remove", Btn::Ghost, true).on_click(cx.listener(|this, _, window, cx| this.save_api_key(None, window, cx)))));
-            page = page.child(panel(c).overflow_hidden()
-                .child(card_row(c, "OpenAI API key", Some("Create one at platform.openai.com → API keys. Stored in the keychain.".into()), key_control))
-                .child(card_row(c, "Realtime model", Some(format!("Empty uses {DEFAULT_LIVE_MODEL}. Only the API key route uses it.")), div().w(px(190.0)).child(Input::new(&live_model))).border_t_1().border_color(c.border)));
+            page = page.child(panel(c).overflow_hidden().child(card_row(c, "OpenAI API key", Some("Create one at platform.openai.com → API keys. Stored in the keychain.".into()), key_control)));
         }
-        if auth != "apikey" {
-            let chosen = self.voice_str("liveChatgptVoice", cx).unwrap_or_else(|| DEFAULT_CHATGPT_VOICE.into());
-            let options: Vec<(String, String)> = CHATGPT_VOICES.iter().map(|n| ((*n).to_string(), if *n == DEFAULT_CHATGPT_VOICE { format!("{} (default)", title_case(n)) } else { title_case(n) })).collect();
-            let current_label = options.iter().find(|o| o.0 == chosen).map_or_else(|| title_case(&chosen), |o| o.1.clone());
-            let voice_select = self.select_button("chatgpt-voice", current_label, options, c, cx, |this, v, cx| this.set_rest("voice", "liveChatgptVoice", json!(v), cx));
-            page = page.child(panel(c).overflow_hidden()
-                .child(card_row(c, "ChatGPT plan", Some("Uses the Codex CLI's login (codex login).".into()), if ready { badge(c.success, "Codex is logged in") } else { badge(c.warning, "Codex isn't logged in yet") }))
-                .child(card_row(c, "ChatGPT plan voice", Some("OpenAI's voice, only on this route. The API key route speaks in your Fish voice.".into()), voice_select).border_t_1().border_color(c.border)));
-        }
-
-        let custom = self.voice_str("livePrompt", cx).is_some();
-        let open = self.more.prompt_open;
-        let reset_input = live_prompt.clone();
-        let chip = |t: &str| div().px_1p5().rounded_md().bg(c.hover).text_size(px(10.5)).text_color(c.muted).child(t.to_string());
-        let prompt = panel(c).overflow_hidden()
-            .child(div().flex().items_center().gap_2().px_4().py(px(11.0))
-                .child(Icon::new(IconName::MessageSquareText).size(px(14.0)).text_color(c.muted))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("System prompt").child(if custom { badge(c.accent, "Custom") } else { badge(c.muted, "Default") }))
-                    .child(div().text_size(px(12.0)).text_color(c.subtle).child("How it behaves and talks.")))
-                .when(custom, |d| d.child(btn(c, "prompt-reset", Some(IconName::Undo2), "Reset to default", Btn::Ghost, true).on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_rest("voice", "livePrompt", Value::Null, cx);
-                    reset_input.update(cx, |s, cx| s.set_value(LIVE_ROLE, window, cx));
-                }))))
-                .child(btn(c, "prompt-open", None, if open { "Hide" } else { "Edit" }, Btn::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
-                    this.more.prompt_open = !open;
-                    cx.notify();
-                }))))
-            .when(open, |d| d
-                .child(div().p_2p5().bg(c.app).border_t_1().border_color(c.border).font_family(mono.clone()).child(Textarea::new(&live_prompt).h(px(310.0)).appearance(false).text_size(px(12.5))))
-                .child(div().flex().flex_wrap().items_center().gap_1p5().px_3().py_2().border_t_1().border_color(c.border).text_size(px(11.0)).text_color(c.subtle)
-                    .child(Icon::new(IconName::Plus).size(px(11.0)))
-                    .child("winfer adds after it:")
-                    .child(chip("current panes")).child(chip("workspaces")).child(chip("browser tabs"))
-                    .child(div().flex_1())
-                    .child(Icon::new(IconName::Zap).size(px(11.0)))
-                    .child("applies right away")));
-        page.child(prompt)
+        page
     }
 
     /// Speak: Fish Audio's key, voice and model, and a test.
@@ -822,15 +738,14 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{assistant_name, live_connection};
+    use super::{assistant_name, speech_to_text};
 
     #[test]
-    fn live_connection_follows_the_choice() {
-        assert_eq!(live_connection("auto", true, true), Some("api"));
-        assert_eq!(live_connection("auto", false, true), Some("chatgpt"));
-        assert_eq!(live_connection("auto", false, false), None);
-        assert_eq!(live_connection("chatgpt", true, false), Some("chatgpt"));
-        assert_eq!(live_connection("apikey", false, false), Some("api"));
+    fn speech_to_text_is_the_device_s_unless_openai_is_chosen() {
+        assert_eq!(speech_to_text(""), "device");
+        assert_eq!(speech_to_text("device"), "device");
+        assert_eq!(speech_to_text("openai"), "openai");
+        assert_eq!(speech_to_text("chatgpt"), "device");
     }
 
     #[test]

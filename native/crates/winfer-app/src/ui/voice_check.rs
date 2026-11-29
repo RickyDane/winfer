@@ -127,7 +127,7 @@ impl Root {
                 ("close_all_panes", json!({ "confirmed": true }), Expect::Err("no panes to close")),
             ];
             for (name, args, expect) in steps {
-                let outcome = cx.update_window(window, |_, window, cx| this.update(cx, |this, cx| this.voice_sync_call(name, &args, window, cx)));
+                let outcome = cx.update_window(window, |_, window, cx| this.update(cx, |this, cx| call_tool(this, name, &args, window, cx)));
                 let result = match outcome {
                     Ok(Ok(Checked::Done(r))) => r,
                     Ok(Ok(Checked::Later(task))) => task.await,
@@ -183,4 +183,21 @@ impl Root {
     fn running_session_of(id: &str) -> Option<std::sync::Arc<terminal::Session>> {
         SESSIONS.get(id).filter(|s| s.spawned.load(Ordering::Relaxed) && !s.exited.load(Ordering::Relaxed))
     }
+}
+
+/// Drives one tool through the same paths Home's conductor uses.
+fn call_tool(root: &mut Root, name: &str, args: &Value, window: &mut Window, cx: &mut Context<Root>) -> Checked {
+    let ws = root.state.read(cx).active().cloned();
+    let ws_id = ws.as_ref().map(|w| w.id.clone()).unwrap_or_default();
+    if let Some(checked) = root.orchestrator_action(crate::voice::CONDUCTOR, &ws_id, name, args, window, cx) {
+        return checked;
+    }
+    if name == "open_file" {
+        return root.open_file_checked(args["path"].as_str().unwrap_or_default(), args["line"].as_u64().map(|l| l as usize), cx);
+    }
+    let Some(ws) = ws else {
+        return Checked::Done(Err("There's no workspace open.".into()));
+    };
+    let me = Pane { id: "voice".into(), cwd: ws.root_dir.clone(), ..Default::default() };
+    Checked::Done(root.run_sync_tool(name, &ws, &me, args, "Voice", cx))
 }

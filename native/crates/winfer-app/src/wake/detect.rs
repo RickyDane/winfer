@@ -7,7 +7,7 @@
 //! Talking over winfer without it ([`Action::BargeIn`]) stops the playback and listens locally for
 //! the phrase; if it doesn't come, that ends in [`Action::Released`] and nothing goes anywhere.
 
-use std::time::{Duration, Instant};
+
 
 pub const DEFAULT_PHRASE: &str = "Hey Jarvis";
 /// Below this RMS nothing counts as speech, however quiet the room.
@@ -332,32 +332,6 @@ impl Detector {
     }
 }
 
-/// When a live conversation started by the wake phrase has gone quiet long enough to end.
-#[derive(Debug)]
-pub struct Idle {
-    last: Instant,
-    after: Duration,
-}
-
-impl Idle {
-    pub fn new(now: Instant, after: Duration) -> Self {
-        Self { last: now, after }
-    }
-
-    /// Something happened (the user spoke, the model answered).
-    pub fn touch(&mut self, now: Instant) {
-        self.last = now;
-    }
-
-    /// Whether it's over: nothing for `after` while nothing is `busy`.
-    pub fn expired(&mut self, now: Instant, busy: bool) -> bool {
-        if busy {
-            self.last = now;
-        }
-        now.duration_since(self.last) >= self.after
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,16 +531,4 @@ mod tests {
         assert_eq!(d.text(5, "hey jarvis open the browser", true), Some(Action::Request("open the browser".into())));
     }
 
-    #[test]
-    fn idle_conversations_end() {
-        let t0 = Instant::now();
-        let mut idle = Idle::new(t0, Duration::from_secs(25));
-        assert!(!idle.expired(t0 + Duration::from_secs(10), false));
-        idle.touch(t0 + Duration::from_secs(20));
-        assert!(!idle.expired(t0 + Duration::from_secs(40), false));
-        // Busy (answering, a tool running) keeps it alive.
-        assert!(!idle.expired(t0 + Duration::from_secs(50), true));
-        assert!(!idle.expired(t0 + Duration::from_secs(70), false));
-        assert!(idle.expired(t0 + Duration::from_secs(75), false));
-    }
 }

@@ -13,6 +13,16 @@ public typealias WfDictationCallback = @convention(c) (UnsafeMutableRawPointer?,
 /// off before the other's starts (the app pauses the listener before it starts dictating).
 let audioQueue = DispatchQueue(label: "dev.winfer.audio")
 private let queue = audioQueue
+
+/// Words the recognizers should expect (Jarvis, winfer's and git's terms, workspaces): set from
+/// Rust, used by dictation's and the wake listener's recognition requests. Only on `audioQueue`.
+var speechContext: [String] = []
+
+@_cdecl("wf_speech_context")
+public func wfSpeechContext(_ terms: UnsafePointer<CChar>?) {
+    let list = terms.map { String(cString: $0) }?.split(separator: "\n").map(String.init) ?? []
+    audioQueue.async { speechContext = list }
+}
 private var current: Session?
 
 private final class Session {
@@ -39,7 +49,12 @@ private final class Session {
     /// Runs on `queue`.
     func begin() {
         if stopping { return finish() }
-        guard let rec = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(), rec.isAvailable else {
+        // The Mac's language, on the device; English on the device only when that can't be; else
+        // the Mac's language as Apple offers it.
+        let local = SFSpeechRecognizer(locale: Locale.current)
+        let english = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        let picked = [local, english].compactMap { $0 }.first { $0.supportsOnDeviceRecognition && $0.isAvailable } ?? local ?? SFSpeechRecognizer()
+        guard let rec = picked, rec.isAvailable else {
             emit(2, "Speech recognition isn't available for this language right now.")
             return finish()
         }
@@ -47,6 +62,7 @@ private final class Session {
         request.shouldReportPartialResults = true
         if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
         if #available(macOS 13, *) { request.addsPunctuation = true }
+        request.contextualStrings = speechContext
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {

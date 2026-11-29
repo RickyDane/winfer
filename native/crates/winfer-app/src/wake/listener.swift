@@ -270,6 +270,7 @@ private final class Listener {
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         req.requiresOnDeviceRecognition = true
+        req.contextualStrings = speechContext
         req.contextualStrings = [phrase]
         request = req
         taskStarted = Date()

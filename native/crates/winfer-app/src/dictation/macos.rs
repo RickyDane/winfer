@@ -10,6 +10,7 @@ unsafe extern "C" {
     fn wf_dictation_start(ctx: *mut c_void, cb: Callback);
     fn wf_dictation_stop();
     fn wf_dictation_cancel();
+    fn wf_speech_context(terms: *const c_char);
 }
 
 extern "C" fn on_event(ctx: *mut c_void, kind: i32, text: *const c_char) {
@@ -35,6 +36,13 @@ extern "C" fn on_event(ctx: *mut c_void, kind: i32, text: *const c_char) {
 pub fn start(tx: async_channel::Sender<Event>) {
     let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
     unsafe { wf_dictation_start(ctx, on_event) };
+}
+
+pub fn set_context(terms: &[String]) {
+    let joined: String = terms.iter().map(|t| t.replace('\n', " ")).collect::<Vec<_>>().join("\n");
+    if let Ok(c) = std::ffi::CString::new(joined) {
+        unsafe { wf_speech_context(c.as_ptr()) };
+    }
 }
 
 pub fn stop() {

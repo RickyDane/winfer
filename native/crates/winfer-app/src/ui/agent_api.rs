@@ -384,29 +384,12 @@ impl Root {
         a
     }
 
-    /// The agent tools for live voice: no calling pane, so the user's workspace stands in.
-    pub(super) fn run_voice_agent_tool(&mut self, tool: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
-        let (ws, me) = {
-            let s = self.state.read(cx);
-            let ws = s.active().cloned().ok_or("There's no workspace open.")?;
-            // The pane asked about, else the focused one, else the first agent's.
-            let named = match a["pane"].is_null() || a["pane"] == "" || a["pane"] == "focused" {
-                true => None,
-                false => Some(resolve_any(s, &ws, &a["pane"])?.1),
-            };
-            let focused = named.as_ref().or_else(|| ws.panes.iter().find(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str()))).or_else(|| ws.panes.iter().find(|p| p.provider != "shell"));
-            let me = Pane { id: "voice".into(), provider: focused.map_or_else(String::new, |p| p.provider.clone()), account_id: focused.and_then(|p| p.account_id.clone()), cwd: ws.root_dir.clone(), ..Default::default() };
-            (ws, me)
-        };
-        self.run_sync_tool(tool, &ws, &me, a, "Voice", cx)
-    }
-
     /// A paired machine's agent running a tool here (see `connect_ui::on_tool_call`).
     pub(super) fn run_remote_sync_tool(&mut self, tool: &str, ws: &Workspace, me: &Pane, a: &Value, who: &str, cx: &mut Context<Self>) -> Result<String, String> {
         self.run_sync_tool(tool, ws, me, a, who, cx)
     }
 
-    fn run_sync_tool(&mut self, tool: &str, ws: &Workspace, me: &Pane, a: &Value, who: &str, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(super) fn run_sync_tool(&mut self, tool: &str, ws: &Workspace, me: &Pane, a: &Value, who: &str, cx: &mut Context<Self>) -> Result<String, String> {
         match tool {
             "list_panes" => {
                 let s = self.state.read(cx);
@@ -469,11 +452,11 @@ impl Root {
                 if text.is_empty() {
                     return Err("text is empty".to_string());
                 }
-                let sent = self.send_text(&pane.id, text, a["submit"] != false, cx)?;
+                self.type_into(&pane.id, text, a["submit"] != false, cx);
                 let target = describe(self.state.read(cx), ws, &pane);
                 let line: String = text.lines().next().unwrap_or("").chars().take(80).collect();
                 self.update_state(cx, |s| s.log_activity(&ws.id, format!("{who} → {target}: {line}"), Some(me.provider.clone())));
-                Ok(sent)
+                Ok(format!("Sent to {target}."))
             }
             "spawn_agent" => {
                 let wanted = a["provider"].as_str().unwrap_or_default();
@@ -494,11 +477,7 @@ impl Root {
                     workspace_id: Some(ws.id.clone()),
                     prompt: a["prompt"].as_str().map(str::to_string),
                     worktree: a["worktree"].as_bool(),
-                    model: match a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "default") {
-                        // A model as said ("haiku") becomes the spec or id the agent takes.
-                        Some(m) => self.resolve_model_for(&provider.id, None, m, false, cx)?.spec,
-                        None => None,
-                    },
+                    model: a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "default").map(str::to_string),
                     effort: a["effort"].as_str().map(str::trim).filter(|e| !e.is_empty() && *e != "default").map(str::to_string),
                     split_from: Some(me.id.clone()).filter(|id| ws.panes.iter().any(|p| p.id == *id)),
                     ..Default::default()

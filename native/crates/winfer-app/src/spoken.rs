@@ -743,7 +743,7 @@ fn play(mp3: &[u8], mark: u64) -> Result<(), String> {
         return Ok(());
     }
     let (done_tx, done) = mpsc::channel::<()>();
-    speaker().push_update(Clip { samples: mono, rate, epoch: 0, done: Some(done_tx) }, mark);
+    speaker().push_update(Clip { samples: mono, rate, epoch: 0, done: Some(done_tx), ack: false }, mark);
     // The speaker drops the sender when the clip ended (played, cut off or dropped as stale).
     let _ = done.recv();
     Ok(())
@@ -816,7 +816,18 @@ impl Sentences {
                     let Some(&(_, word)) = chars[k + 1..].iter().find(|(_, c)| !c.is_whitespace()) else { break };
                     !word.is_lowercase() && !abbreviation(&self.buf[..i], &self.buf[end..])
                 }
-                ',' | ';' | ':' | '—' | '–' => self.pieces == 0 && len >= FIRST_CLAUSE,
+                // Not before a "sir": "Two agents are running right now, sir." stays whole.
+                ',' | ';' | ':' | '—' | '–' => {
+                    self.pieces == 0 && len >= FIRST_CLAUSE && {
+                        let rest = self.buf[end..].trim_start();
+                        let word: String = rest.chars().take_while(|c| c.is_alphabetic()).collect::<String>().to_lowercase();
+                        // Wait for the word to be complete before deciding.
+                        if word.len() == rest.len() && "sir".starts_with(&word) {
+                            break;
+                        }
+                        word != "sir"
+                    }
+                }
                 _ => false,
             };
             if ends {
@@ -952,7 +963,7 @@ fn fetch_piece(agent: &ureq::Agent, job: &Job) -> Option<Clip> {
     }
     let (samples, rate) = decode_mp3(&mp3).map_err(|e| eprintln!("live voice: {e}")).ok()?;
     trace(|| format!("live piece in {} ms ({:.1} s): {}", started.elapsed().as_millis(), samples.len() as f64 / rate.max(1) as f64, job.text));
-    Some(Clip { samples, rate, epoch: job.epoch, done: None })
+    Some(Clip { samples, rate, epoch: job.epoch, done: None, ack: false })
 }
 
 /// Whether live replies can be spoken (there's a Fish Audio key).
@@ -1004,11 +1015,79 @@ pub fn live_cut() {
     speaker().wake.notify_all();
 }
 
-/// [`live_cut`], if `session` is still the current one.
-pub fn live_cut_for(session: u64) {
-    if session == LIVE_SESSION.load(Ordering::SeqCst) {
-        live_cut();
+// ───────────────────────── instant acknowledgements ─────────────────────────
+
+/// What Jarvis says the moment it has a request, before Home answers (rendered once in the Fish
+/// voice and kept on disk).
+const ACKS_EN: &[&str] = &["On it, sir.", "One moment.", "Right away, sir."];
+const ACKS_DE: &[&str] = &["Einen Moment, Sir.", "Bin dran, Sir.", "Sofort, Sir."];
+
+fn acks(lang: &str) -> &'static [&'static str] {
+    if lang == "de" { ACKS_DE } else { ACKS_EN }
+}
+
+/// Where an acknowledgement is kept: one file per voice, model, language and phrase.
+fn ack_file(dir: &std::path::Path, voice: &str, model: &str, lang: &str, phrase: &str) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (voice, model, lang, phrase).hash(&mut h);
+    dir.join(format!("{lang}-{:016x}.mp3", h.finish()))
+}
+
+fn ack_dir() -> std::path::PathBuf {
+    crate::backend::data_dir().join("voice-acks")
+}
+
+/// Plays an acknowledgement in `lang` at once, on the live lane (it gives way to the answer and
+/// to a barge-in). False when none is rendered yet (they're rendered meanwhile, in the background).
+pub fn ack(lang: &str, voice: &str, model: &str) -> bool {
+    let (voice, model) = (voice_or_default(voice).to_string(), model_or_default(model).to_string());
+    let dir = ack_dir();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let phrases = acks(lang);
+    let phrase = phrases[NEXT.fetch_add(1, Ordering::Relaxed) as usize % phrases.len()];
+    let cached = std::fs::read(ack_file(&dir, &voice, &model, lang, phrase)).ok().and_then(|mp3| decode_mp3(&mp3).ok());
+    let Some((samples, rate)) = cached else {
+        warm_acks(dir, voice, model, lang.to_string());
+        return false;
+    };
+    let epoch = LIVE_EPOCH.load(Ordering::SeqCst);
+    let s = speaker();
+    if let Ok(mut q) = s.queue.lock() {
+        let slot = q.reserve(crate::playback::stops(), epoch, Instant::now());
+        q.fill(slot, Some(Clip { samples, rate, epoch, done: None, ack: true }));
     }
+    s.wake.notify_all();
+    true
+}
+
+/// Renders the acknowledgements not on disk yet (once at a time; nothing without a key).
+fn warm_acks(dir: std::path::PathBuf, voice: String, model: String, lang: String) {
+    static WARMING: AtomicBool = AtomicBool::new(false);
+    if WARMING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        if let Some(key) = api_key() {
+            let _ = std::fs::create_dir_all(&dir);
+            for phrase in acks(&lang) {
+                let path = ack_file(&dir, &voice, &model, &lang, phrase);
+                if path.exists() {
+                    continue;
+                }
+                match fish_tts(&key, &voice, &model, phrase) {
+                    Ok(mp3) => {
+                        let _ = std::fs::write(&path, mp3);
+                    }
+                    Err(e) => {
+                        eprintln!("voice: couldn't render an acknowledgement: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        WARMING.store(false, Ordering::SeqCst);
+    });
 }
 
 // ───────────────────────── the speaker ─────────────────────────
@@ -1122,6 +1201,8 @@ struct Clip {
     epoch: u64,
     /// Dropped when the clip is over (a spoken update waits on it).
     done: Option<Sender<()>>,
+    /// An instant acknowledgement: it gives way once the answer is ready to play.
+    ack: bool,
 }
 
 struct Speaker {
@@ -1283,6 +1364,8 @@ fn speak_loop() {
                 why = " (stopped: barge-in)";
             } else if lane == Lane::Live && clip.epoch != LIVE_EPOCH.load(Ordering::SeqCst) {
                 why = " (stopped: live voice ended)";
+            } else if clip.ack && s.queue.lock().is_ok_and(|q| q.live_ready(stale)) {
+                why = " (stopped: the answer is here)";
             } else if lane == Lane::Update && s.queue.lock().is_ok_and(|q| q.live_ready(stale)) {
                 // A live reply is an answer to the user: it doesn't wait for an update.
                 why = " (stopped: a live reply)";
@@ -1438,17 +1521,14 @@ mod tests {
     }
 
     #[test]
-    fn only_an_old_session_s_late_cut_is_ignored() {
+    fn only_the_current_session_may_end_its_reply() {
         let old = live_session();
         let new = live_session();
-        let epoch = LIVE_EPOCH.load(Ordering::SeqCst);
-        live_cut_for(old);
-        assert_eq!(LIVE_EPOCH.load(Ordering::SeqCst), epoch, "an old session can't cut the new one's speech");
         live_hold_for(new, true);
         live_hold_for(old, false);
-        assert!(LIVE_OPEN.load(Ordering::SeqCst), "nor end its reply");
-        live_cut_for(new);
-        assert!(LIVE_EPOCH.load(Ordering::SeqCst) > epoch && !LIVE_OPEN.load(Ordering::SeqCst));
+        assert!(LIVE_OPEN.load(Ordering::SeqCst), "an old session can't end the new one's reply");
+        live_hold_for(new, false);
+        assert!(!LIVE_OPEN.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1609,16 +1689,16 @@ mod tests {
         assert_eq!(key_store::get(KEY_SERVICE, KEY_NAME), Err("not found".into()));
     }
 
-    /// Both prompts are the same character, and the live one keeps its working rules.
+    /// Spoken updates and Home's voice are the same character; each keeps its working rules.
     #[test]
     fn both_voices_are_jarvis_and_keep_their_rules() {
-        let live = include_str!("../assets/live-role.txt");
-        for role in [ROLE, live] {
+        let home = include_str!("../assets/conductor-role.txt");
+        for role in [ROLE, home] {
             assert!(role.contains("JARVIS") && role.to_lowercase().contains("\"sir\"") && role.contains("Sie"), "{role}");
             assert!(role.contains("Aufgabe 4 ist gemergt, Sir."));
         }
-        for rule in ["orchestrate", "remind", "confirmed: true", "\"cloud\" means Claude", "[winfer] Reminder", "no markdown", "Never joke about real trouble"] {
-            assert!(live.contains(rule), "live role lost: {rule}");
+        for rule in ["User (via voice)", "Never joke about real trouble", "no markdown, lists, links", "reply exactly [silent]", "Never [silent] for a reminder", "confirmed: true", "1–3 short lines of markdown"] {
+            assert!(home.contains(rule), "Home's role lost: {rule}");
         }
         for rule in ["no questions back", "ids, hashes", "Put what needs the user first"] {
             assert!(ROLE.contains(rule), "spoken role lost: {rule}");
@@ -1645,8 +1725,8 @@ mod tests {
                 Err(e) => println!("SPOKEN [{lang}] failed: {e}"),
             }
         }
-        let live = include_str!("../assets/live-role.txt");
-        for user in ["[winfer] Orchestrator: The nightly build on main failed again, in the integration tests, for the second time today. Task 4 was merged an hour ago after three attempts.", "Is Claude in pane 3 still waiting for me?\n[winfer] read_pane result: pane 3 (Claude Code) is waiting: \"Would you like me to proceed with deleting the old migration files? (y/n)\""] {
+        let live = include_str!("../assets/conductor-role.txt");
+        for user in ["User (via voice): did the nightly build pass? (It failed again in the integration tests, the second time today; Task 4 was merged an hour ago after three attempts.)", "User (via voice): Wartet Claude in Pane 3 noch auf mich? (Pane 3, Claude Code, fragt: \"Would you like me to proceed with deleting the old migration files? (y/n)\")"] {
             for p in &providers {
                 let req = serde_json::from_value(json!({ "provider": p, "model": "", "system": live, "user": user, "fast": true })).unwrap();
                 match tauri::async_runtime::block_on(winfer_backend::llm::llm_compose(req)) {
@@ -1658,6 +1738,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn acknowledgements_are_kept_per_voice_model_and_language() {
+        let dir = std::path::Path::new("/tmp/acks");
+        let a = ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it, sir.");
+        assert_eq!(a, ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "en", "On it, sir."));
+        assert_ne!(a, ack_file(dir, "other", FISH_MODEL, "en", "On it, sir."));
+        assert_ne!(a, ack_file(dir, DEFAULT_VOICE, "s1", "en", "On it, sir."));
+        assert!(ack_file(dir, DEFAULT_VOICE, FISH_MODEL, "de", "Bin dran, Sir.").to_string_lossy().contains("/de-"));
+        assert!(acks("de").iter().all(|a| a.contains("Sir") || a.contains("Moment")));
+        assert!(acks("en").iter().all(|a| speakable(a) == *a));
+    }
+
+    #[test]
+    fn links_keep_their_label() {
+        assert_eq!(speakable("[Task 3](winfer://task/3) is merged."), "Task 3 is merged.");
+        assert_eq!(speakable("See [the review](https://example.com/r/1), sir."), "See the review, sir.");
     }
 
     #[test]

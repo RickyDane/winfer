@@ -37,6 +37,15 @@ pub fn start(tx: async_channel::Sender<Event>) {
     }
 }
 
+/// The words the recognizers should expect (SFSpeechRecognizer's contextualStrings), for
+/// dictation and the wake listener alike; set before a session starts.
+pub fn set_context(terms: &[String]) {
+    #[cfg(target_os = "macos")]
+    macos::set_context(terms);
+    #[cfg(not(target_os = "macos"))]
+    let _ = terms;
+}
+
 /// Stops listening; the final text follows, then `Ended`.
 pub fn stop() {
     #[cfg(any(target_os = "macos", windows))]

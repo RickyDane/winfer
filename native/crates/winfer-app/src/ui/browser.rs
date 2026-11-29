@@ -1184,10 +1184,6 @@ impl BrowserPanel {
         self.picking
     }
 
-    /// Titles of a workspace's tabs, for voice.
-    pub fn tab_labels(&self, workspace: &str) -> Vec<String> {
-        self.tabs.get(workspace).map(|t| t.iter().map(tab_label).collect()).unwrap_or_default()
-    }
 
     #[cfg(debug_assertions)]
     fn dev_input(&mut self, text: &str, cx: &mut Context<Self>) {

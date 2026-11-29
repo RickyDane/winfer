@@ -44,6 +44,7 @@ pub fn downmix(samples: &[f32], channels: usize) -> Vec<f32> {
     samples.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect()
 }
 
+#[cfg(test)]
 pub fn to_pcm16(samples: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(samples.len() * 2);
     for s in samples {

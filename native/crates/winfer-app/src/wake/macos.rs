@@ -109,6 +109,10 @@ pub fn stop() {
     unsafe { wf_wake_stop() };
 }
 
+pub fn cue() {
+    unsafe { wf_wake_cue() };
+}
+
 pub fn settle() {
     unsafe { wf_wake_settle() };
 }

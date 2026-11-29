@@ -98,6 +98,8 @@ mod mobile;
 mod mobile_panel;
 #[path = "updates_ui.rs"]
 mod updates_ui;
+// Home's tools (Task 1 audits the file on its own branch): what voice used of it alone is unused.
+#[allow(dead_code)]
 #[path = "voice_tools.rs"]
 pub mod voice_tools;
 #[path = "voice_ui.rs"]
@@ -474,7 +476,7 @@ impl Root {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let tick = this.update_in(cx, |this, window, cx| {
                     this.tick_connect(window, cx);
-                    this.tick_wake(cx);
+                    this.tick_voice(cx);
                 });
                 if tick.is_err() {
                     break;
@@ -1399,7 +1401,7 @@ impl Root {
         let s = self.state.read(cx);
         let name: SharedString = s.active().map_or(String::new(), |w| w.name.clone()).into();
         let view = s.view();
-        let live_on = self.live_voice_on();
+        let live_on = self.voice_on();
         let all: Vec<&Pane> = s.all_panes().collect();
         let sessions = all.iter().filter(|p| !p.archived).count();
         let archived = all.iter().filter(|p| p.archived).count();
@@ -1997,7 +1999,6 @@ impl Render for Root {
         let whats_new = self.render_whats_new(&c, cx);
         let usage_info = self.render_usage_info(&c, cx);
         let voice_hud = self.render_voice_hud(&c, cx);
-        let wake_hud = self.render_wake_hud(&c, cx);
         let toasts = self.render_toasts(&c, cx);
         let drag_shield = match &self.drag {
             Some(Drag::Pane { active: true, .. }) => Some(CursorStyle::ClosedHand),
@@ -2057,7 +2058,7 @@ impl Render for Root {
                     cx.stop_propagation();
                 } else if this.handle_shortcut(event, window, cx) {
                     cx.stop_propagation();
-                } else if event.keystroke.key == "escape" && this.close_top_layer(window, cx) {
+                } else if event.keystroke.key == "escape" && (this.close_top_layer(window, cx) || this.voice_escape(cx)) {
                     cx.stop_propagation();
                 } else if this.home_back_key(event, cx) {
                     cx.stop_propagation();
@@ -2154,7 +2155,7 @@ impl Render for Root {
             .children(whats_new)
             .children(usage_info)
             .children(voice_hud)
-            .children(wake_hud)
+            
             .children(toasts)
             .children(drag_shield)
     }

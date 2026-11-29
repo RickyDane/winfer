@@ -12,8 +12,6 @@ use crate::voice::{CONDUCTOR, home_pane};
 
 /// How long an agent that's just starting gets before something is typed into it.
 const BOOT_MS: i64 = 15_000;
-/// Live voice's owner id (as its background tasks have).
-const VOICE: &str = winfer_backend::realtime::VOICE_OWNER;
 /// The title bar's chip for watchers whose owner is gone, in place of a pane id.
 pub(super) const ORPHANS: &str = "watch-orphans";
 
@@ -187,11 +185,6 @@ impl Root {
             if let Some(session) = SESSIONS.get(&pane.id) {
                 session.send("\r");
             }
-            return true;
-        }
-        if d.owner == VOICE && self.live_voice_on() {
-            // Voice puts "[winfer] " in front of its notes itself.
-            self.voice_note(d.text.trim_start_matches("[winfer] ").to_string());
             return true;
         }
         // Home: the owning task's orchestrator while it runs, else the conductor.

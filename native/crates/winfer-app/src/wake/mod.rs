@@ -55,6 +55,12 @@ pub fn settle() {
     macos::settle();
 }
 
+/// The short sound for "heard you".
+pub fn cue() {
+    #[cfg(target_os = "macos")]
+    macos::cue();
+}
+
 pub fn stop() {
     #[cfg(target_os = "macos")]
     macos::stop();

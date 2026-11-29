@@ -467,41 +467,6 @@ fn report_commands() {
     }
 }
 
-/// A random id for AI Observability sessions, traces and spans.
-pub fn new_ai_id() -> String {
-    let n = rand::random::<u128>();
-    let h = format!("{n:032x}");
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
-}
-
-/// One live-voice model response, without its input or output.
-pub struct AiGeneration<'a> {
-    pub session_id: &'a str,
-    pub trace_id: &'a str,
-    pub model: &'a str,
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub latency_secs: f64,
-    pub error: bool,
-}
-
-pub fn ai_generation(g: AiGeneration) {
-    track("$ai_generation", json!({
-        "$ai_session_id": g.session_id, "$ai_trace_id": g.trace_id, "$ai_span_id": new_ai_id(),
-        "$ai_provider": "openai", "$ai_model": g.model,
-        "$ai_input_tokens": g.input_tokens, "$ai_output_tokens": g.output_tokens,
-        "$ai_latency": g.latency_secs, "$ai_is_error": g.error, "feature": "live_voice",
-    }));
-}
-
-/// A tool the live-voice model ran (winfer's own tools, by name).
-pub fn ai_span(session_id: &str, trace_id: &str, name: &str, latency_secs: f64) {
-    track("$ai_span", json!({
-        "$ai_session_id": session_id, "$ai_trace_id": trace_id, "$ai_span_id": new_ai_id(),
-        "$ai_span_name": name, "$ai_latency": latency_secs, "feature": "live_voice",
-    }));
-}
-
 /// The UI is up: reports the startup time and how the last run ended.
 pub fn app_ready() {
     if !active() {
@@ -776,13 +741,6 @@ mod tests {
         assert_eq!(short_path("/Users/someone/.cargo/registry/src/index/gpui-0.2/src/window.rs"), "gpui-0.2/src/window.rs");
         assert_eq!(short_path("../src-tauri/src/pty.rs"), "src-tauri/src/pty.rs");
         assert_eq!(short_path("src\\ui\\root.rs"), "src/ui/root.rs");
-    }
-
-    #[test]
-    fn ai_ids_look_like_uuids() {
-        let id = new_ai_id();
-        assert_eq!(id.len(), 36);
-        assert_eq!(id.matches('-').count(), 4);
     }
 
     #[test]

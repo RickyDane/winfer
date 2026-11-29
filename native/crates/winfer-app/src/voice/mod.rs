@@ -1,11 +1,12 @@
-//! Live voice: a spoken conversation with an OpenAI realtime model that operates winfer
-//! (port of `features/voice/live`). The model's tools live in `ui/voice_tools.rs`; this side is
-//! the audio and the connection, with no UI.
+//! Jarvis's ears and mouth, with no UI: deciding when a spoken request is over (`ears`), the
+//! microphone for OpenAI's transcription (`io`, `stt`), and following Home's reply as it's
+//! written (`stream`). The brain is Home's orchestrator (`ui/home.rs`); the UI is `ui/voice_ui.rs`.
 
-pub mod client;
+pub mod ears;
 pub mod io;
-pub mod protocol;
 pub mod resample;
+pub mod stream;
+pub mod stt;
 
 use winfer_core::hooks::Surface;
 

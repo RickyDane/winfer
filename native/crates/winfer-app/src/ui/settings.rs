@@ -920,9 +920,9 @@ mod settings_search_tests {
 
     #[test]
     fn the_voice_page_is_found_by_what_it_holds() {
-        for q in ["Jarvis", "Listen", "Think", "Speak", "Fish model", "Fish Audio API key", "Spoken updates", "Wake phrase", "System prompt", "Microphone", "OpenAI API key", "Realtime model", "Orchestrator"] {
+        for q in ["Jarvis", "Listen", "Think", "Brain", "Speech to text", "OpenAI transcription", "Speak", "Fish model", "Fish Audio API key", "Spoken updates", "Wake phrase", "Microphone", "OpenAI API key", "Orchestrator"] {
             let hits = search_settings(q);
-            // Among the first hits ("System prompt" is also a label on Agents).
+            // Among the first hits ("Orchestrator" is also on Home).
             assert!(hits.iter().take(3).any(|h| h.0 == "voice"), "{q}: {hits:?}");
         }
     }

@@ -22,7 +22,7 @@ pub(super) struct SpokenUi {
 
 impl Root {
     fn spoken_on(&self, cx: &App) -> bool {
-        self.rest_bool("voice", "spokenUpdates", false, cx) && !self.live_voice_on()
+        self.rest_bool("voice", "spokenUpdates", false, cx)
     }
 
     fn spoken_config(&self, cx: &App) -> Config {
