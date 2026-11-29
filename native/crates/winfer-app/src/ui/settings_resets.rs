@@ -60,7 +60,10 @@ pub const RESETS: &[Reset] = &[
         reset: |s| rest_set(s, "progress", "intervalSec", json!(DEFAULT_PROGRESS_INTERVAL)),
     },
     Reset { id: "voice.spokenUpdates", page: "voice", label: "Spoken updates", changed: |s| rest_get(s, "voice", "spokenUpdates") == Some(&Value::Bool(true)), reset: |s| rest_set(s, "voice", "spokenUpdates", Value::Bool(false)) },
-    Reset { id: "voice.fishVoice", page: "voice", label: "Spoken updates voice", changed: |s| rest_get(s, "voice", "fishVoice").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "fishVoice", Value::Null) },
+    Reset { id: "voice.fishVoice", page: "voice", label: "Fish Audio voice", changed: |s| rest_get(s, "voice", "fishVoice").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "fishVoice", Value::Null) },
+    Reset { id: "voice.fishModel", page: "voice", label: "Fish Audio model", changed: |s| rest_get(s, "voice", "fishModel").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "fishModel", Value::Null) },
+    Reset { id: "voice.stt", page: "voice", label: "Speech to text", changed: |s| rest_get(s, "voice", "stt").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "stt", Value::Null) },
+    Reset { id: "voice.wakeWord", page: "voice", label: "Listen for the wake phrase", changed: |s| rest_get(s, "voice", "wakeWord") == Some(&Value::Bool(true)), reset: |s| rest_set(s, "voice", "wakeWord", Value::Bool(false)) },
     Reset { id: "usage.cost", page: "usage", label: "Show task cost on panes", changed: |s| s.show_pane_cost, reset: |s| s.show_pane_cost = false },
     Reset { id: "plugins.icons", page: "plugins", label: "Hide names on plugin tabs", changed: |s| s.page_tab_icons_only, reset: |s| s.page_tab_icons_only = false },
 ];

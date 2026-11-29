@@ -9,7 +9,20 @@ import Speech
 /// kind: 0 text so far, 1 final text, 2 error message, 3 ended (the context can be freed).
 public typealias WfDictationCallback = @convention(c) (UnsafeMutableRawPointer?, Int32, UnsafePointer<CChar>?) -> Void
 
-private let queue = DispatchQueue(label: "dev.winfer.dictation")
+/// Dictation's and the wake listener's (`wake/listener.swift`) serial queue: one's microphone is
+/// off before the other's starts (the app pauses the listener before it starts dictating).
+let audioQueue = DispatchQueue(label: "dev.winfer.audio")
+private let queue = audioQueue
+
+/// Words the recognizers should expect (Jarvis, winfer's and git's terms, workspaces): set from
+/// Rust, used by dictation's and the wake listener's recognition requests. Only on `audioQueue`.
+var speechContext: [String] = []
+
+@_cdecl("wf_speech_context")
+public func wfSpeechContext(_ terms: UnsafePointer<CChar>?) {
+    let list = terms.map { String(cString: $0) }?.split(separator: "\n").map(String.init) ?? []
+    audioQueue.async { speechContext = list }
+}
 private var current: Session?
 
 private final class Session {
@@ -36,7 +49,12 @@ private final class Session {
     /// Runs on `queue`.
     func begin() {
         if stopping { return finish() }
-        guard let rec = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(), rec.isAvailable else {
+        // The Mac's language, on the device; English on the device only when that can't be; else
+        // the Mac's language as Apple offers it.
+        let local = SFSpeechRecognizer(locale: Locale.current)
+        let english = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+        let picked = [local, english].compactMap { $0 }.first { $0.supportsOnDeviceRecognition && $0.isAvailable } ?? local ?? SFSpeechRecognizer()
+        guard let rec = picked, rec.isAvailable else {
             emit(2, "Speech recognition isn't available for this language right now.")
             return finish()
         }
@@ -44,6 +62,7 @@ private final class Session {
         request.shouldReportPartialResults = true
         if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
         if #available(macOS 13, *) { request.addsPunctuation = true }
+        request.contextualStrings = speechContext
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
@@ -127,7 +146,7 @@ private final class Session {
 /// attributes requests from anything started by another app (Terminal, an editor, a winfer pane
 /// running a dev build) to that app. So only ask when winfer was opened as an app by macOS itself
 /// (a .app whose parent is launchd) and its own Info.plist has the texts.
-private func cantAsk() -> String? {
+func cantAsk() -> String? {
     let opened = Bundle.main.bundleURL.pathExtension == "app" && getppid() == 1
     guard opened else {
         return "macOS only asks for speech recognition and microphone access when winfer is opened as an app. Open it from Finder or the Dock; for a dev build run native/scripts/dev-app-macos.sh."
@@ -137,11 +156,12 @@ private func cantAsk() -> String? {
     return "This build of winfer can't ask for speech recognition: its Info.plist has no usage text for it. Install a newer build."
 }
 
-private let speechDenied = "Allow winfer under System Settings → Privacy & Security → Speech Recognition."
-private let micDenied = "Allow winfer under System Settings → Privacy & Security → Microphone."
+let speechDenied = "Allow winfer under System Settings → Privacy & Security → Speech Recognition."
+let micDenied = "Allow winfer under System Settings → Privacy & Security → Microphone."
 
 /// Checks the permissions, asking only for those not decided yet (and only where that's safe).
-private func authorize(_ done: @escaping (String?) -> Void) {
+/// Also the wake listener's (`wake/listener.swift`, built into the same library).
+func authorize(_ done: @escaping (String?) -> Void) {
     let speech = SFSpeechRecognizer.authorizationStatus()
     let mic = AVCaptureDevice.authorizationStatus(for: .audio)
     switch speech {

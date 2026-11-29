@@ -25,7 +25,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>winfer uses the microphone for voice input and live voice.</string>
-  <key>NSSpeechRecognitionUsageDescription</key><string>winfer turns what you say into text when you dictate a message.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>winfer turns what you say into text, on this Mac, when you dictate a message or listen for the wake phrase.</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$APP"

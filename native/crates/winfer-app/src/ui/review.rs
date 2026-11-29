@@ -200,7 +200,6 @@ impl Root {
         if crate::voice::is_orchestrator(pane) {
             return;
         }
-        self.voice_agent_note(pane, "finished", cx);
         if self.state.read(cx).pane(pane).is_some_and(|p| p.status != AgentStatus::Done) {
             self.estimate_now(pane, cx);
         }

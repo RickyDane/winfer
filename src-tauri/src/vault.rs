@@ -48,7 +48,7 @@ pub(crate) fn service(plugin: &str) -> String {
 }
 
 #[cfg(not(test))]
-pub(crate) mod values {
+pub mod values {
     /// `WINFER_VAULT_FILE=path` keeps values in a JSON file instead of the OS keychain, so a second,
     /// throwaway winfer (a test run, a recording) can't touch the real pairings and keys.
     fn file() -> Option<std::path::PathBuf> {
@@ -154,7 +154,7 @@ pub(crate) mod values {
 
 /// Tests keep values in memory instead of the developer's keychain.
 #[cfg(test)]
-pub(crate) mod values {
+pub mod values {
     use std::collections::HashMap;
     use std::sync::Mutex;
     static VALUES: Mutex<Option<HashMap<(String, String), String>>> = Mutex::new(None);

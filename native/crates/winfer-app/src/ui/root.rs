@@ -98,10 +98,14 @@ mod mobile;
 mod mobile_panel;
 #[path = "updates_ui.rs"]
 mod updates_ui;
+// Home's tools (Task 1 audits the file on its own branch): what voice used of it alone is unused.
+#[allow(dead_code)]
 #[path = "voice_tools.rs"]
 pub mod voice_tools;
 #[path = "voice_ui.rs"]
 mod voice_ui;
+#[path = "wake_ui.rs"]
+mod wake_ui;
 #[path = "home.rs"]
 mod home;
 #[path = "spoken_ui.rs"]
@@ -368,6 +372,7 @@ pub struct Root {
     /// Settings → Diagnostics: the list of usage data sent (telemetry.rs).
     pub(super) usage_info_open: bool,
     voice: voice_ui::VoiceUi,
+    wake: wake_ui::WakeUi,
     /// Live voice's orchestrators, one per workspace that has used one.
     home: home::Home,
     spoken: spoken_ui::SpokenUi,
@@ -469,7 +474,11 @@ impl Root {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update_in(cx, |this, window, cx| this.tick_connect(window, cx)).is_err() {
+                let tick = this.update_in(cx, |this, window, cx| {
+                    this.tick_connect(window, cx);
+                    this.tick_voice(cx);
+                });
+                if tick.is_err() {
                     break;
                 }
             }
@@ -587,7 +596,7 @@ impl Root {
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), bg_popover: None, bg_ticking: false, applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), home: Default::default(), spoken: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), bg_popover: None, bg_ticking: false, applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), home: Default::default(), spoken: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -1392,7 +1401,7 @@ impl Root {
         let s = self.state.read(cx);
         let name: SharedString = s.active().map_or(String::new(), |w| w.name.clone()).into();
         let view = s.view();
-        let live_on = self.live_voice_on();
+        let live_on = self.voice_on();
         let all: Vec<&Pane> = s.all_panes().collect();
         let sessions = all.iter().filter(|p| !p.archived).count();
         let archived = all.iter().filter(|p| p.archived).count();
@@ -1460,6 +1469,7 @@ impl Root {
                     // Persistent watchers whose pane is gone.
                     .children(self.render_bg_chip(schedule::ORPHANS, c, cx))
                     .child(self.render_usage_meter(c, cx))
+                    .children(self.render_wake_badge(c, cx))
                     .child(
                         div().id("live-voice").rounded_md().border_1().px_1p5().py_1().cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
                             .text_color(if live_on { c.accent } else { c.subtle })
@@ -1760,6 +1770,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_theme(window, cx);
+        self.sync_wake(window, cx);
         // A dialog that closed takes its focused field with it: without this the keyboard would
         // belong to nothing and shortcuts would stop until the next click. A field that was just
         // focused isn't on screen until it has rendered once, so only a second frame with focus
@@ -1790,6 +1801,11 @@ impl Render for Root {
                 if let Err(e) = result {
                     self.toast(e, cx);
                 }
+            }
+            if let Ok(request) = std::env::var("WINFER_NATIVE_VOICE_SAY")
+                && !SENT.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                self.voice_submit(&request, cx);
             }
         }
         #[cfg(debug_assertions)]
@@ -1824,10 +1840,19 @@ impl Render for Root {
                     self.update_state(cx, |s| s.theme = "light".into());
                     self.execute(Command::Settings(Some("general".into())), window, cx);
                 }
-                // Development aid: a settings page open at launch (`settings:connect`).
+                // Development aid: a settings page open at launch (`settings:connect`, or with a tab: `settings:voice:mic`).
                 Ok(layer) if layer.starts_with("settings:") => {
-                    let page = layer.trim_start_matches("settings:").to_string();
-                    self.execute(Command::Settings(Some(page)), window, cx);
+                    let leak = |s: &str| &*Box::leak(s.to_string().into_boxed_str());
+                    let mut parts = layer.trim_start_matches("settings:").splitn(2, ':');
+                    let page = leak(parts.next().unwrap_or_default());
+                    self.execute(Command::Settings(Some(page.to_string())), window, cx);
+                    if let Some(tab) = parts.next().map(leak) {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_millis(500)).await;
+                            let _ = this.update(cx, |this, cx| this.set_page_tab(page, tab, cx));
+                        })
+                        .detach();
+                    }
                 }
                 Ok("new-menu") => {
                     self.new_menu.open = true;
@@ -2038,7 +2063,7 @@ impl Render for Root {
                     cx.stop_propagation();
                 } else if this.handle_shortcut(event, window, cx) {
                     cx.stop_propagation();
-                } else if event.keystroke.key == "escape" && this.close_top_layer(window, cx) {
+                } else if event.keystroke.key == "escape" && (this.close_top_layer(window, cx) || this.voice_escape(cx)) {
                     cx.stop_propagation();
                 } else if this.home_back_key(event, cx) {
                     cx.stop_propagation();
@@ -2135,6 +2160,7 @@ impl Render for Root {
             .children(whats_new)
             .children(usage_info)
             .children(voice_hud)
+            
             .children(toasts)
             .children(drag_shield)
     }

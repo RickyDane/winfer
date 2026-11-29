@@ -83,6 +83,8 @@ struct Dictating {
     stopping: bool,
     /// Something was heard or went wrong; else a held press that ends says it heard nothing.
     heard: bool,
+    /// The wake phrase listener lets go of the microphone meanwhile.
+    _wake: crate::wake::Pause,
 }
 
 pub struct CodeView {
@@ -1102,7 +1104,7 @@ impl CodeView {
         }
         let base = self.draft(cx);
         let at = base.chars().count();
-        self.dictation = Some(Dictating { base, at, started: now_ms(), stopping: false, heard: false });
+        self.dictation = Some(Dictating { base, at, started: now_ms(), stopping: false, heard: false, _wake: crate::wake::pause() });
         let (tx, rx) = async_channel::unbounded();
         crate::dictation::start(tx);
         self.tick(cx);

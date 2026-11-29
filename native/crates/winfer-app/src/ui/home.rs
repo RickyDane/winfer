@@ -19,6 +19,7 @@ use crate::code::session::{CodeEvent, CodeModel};
 use crate::code::mentions::{Mention, slug};
 use crate::code::state::Item;
 use crate::model::{Pane, Workspace};
+use crate::voice::stream::{Origin, VOICE_PREFIX};
 use crate::voice::{CONDUCTOR, HomePane, home_pane, task_pane};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -270,7 +271,7 @@ pub(super) struct Home {
     pub seen: usize,
     pub views: HashMap<String, Entity<CodeView>>,
     /// The conductor's latest request came by voice: its answer is spoken.
-    voice_turn: bool,
+    pub(super) voice_turn: bool,
     /// Remote tasks' orchestrators, by task id.
     remote_watch: HashMap<String, Watch>,
     last_brief: Option<Instant>,
@@ -369,6 +370,20 @@ pub fn answer_of(items: &[Item]) -> Option<String> {
     let text = said.join(" ");
     let bare = text.trim().trim_end_matches('.').trim();
     (!bare.is_empty() && !bare.eq_ignore_ascii_case(SILENT)).then(|| text.chars().take(MAX_SPOKEN).collect())
+}
+
+/// The turn that just ended: who the message it answered is from, and its answer.
+pub fn ended_answer(items: &[Item]) -> (Option<Origin>, Option<String>) {
+    match crate::voice::stream::ended_turn(items) {
+        Some((user, end)) => (crate::voice::stream::origin_at(items, user), answer_of(&items[..end])),
+        None => (None, answer_of(items)),
+    }
+}
+
+/// Whether Home's reply to a turn is read aloud as an event's: only for app events, never for a
+/// message typed in its chat (nor a voice request, spoken as it streamed).
+pub fn speaks_reply(origin: Option<Origin>) -> bool {
+    origin == Some(Origin::Event)
 }
 
 /// The tool an orchestrator is running.
@@ -765,7 +780,7 @@ impl Root {
         let model = self.conductor(cx)?;
         let busy = model.read(cx).state.busy;
         self.home.voice_turn = true;
-        model.update(cx, |m, cx| m.submit(&format!("User (via voice): {request}"), None, cx));
+        model.update(cx, |m, cx| m.submit(&format!("{VOICE_PREFIX} {request}"), None, cx));
         cx.notify();
         Ok(if busy {
             "Passed on to Home's orchestrator while it works; it answers in an [winfer] Orchestrator message.".into()
@@ -810,6 +825,10 @@ impl Root {
 
     /// Answers what the session asks when nobody can, and follows its step.
     fn on_orch_changed(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        if pane_id == CONDUCTOR {
+            // Jarvis speaks a voice turn's reply while it's written.
+            self.voice_reply_changed(cx);
+        }
         // Orchestrators' questions wait for the user (on Home and their phone), unless the
         // conductor works for voice.
         let user_answers = pane_id != CONDUCTOR || !self.home.voice_turn;
@@ -887,10 +906,20 @@ impl Root {
         let answer = answer_of(&o.model.read(cx).state.items);
         match home_pane(pane_id) {
             Some(HomePane::Conductor) => {
-                if let Some(text) = answer {
+                // The turn answered the latest message with something after it (one sent while
+                // Home worked waits for the next turn).
+                let (origin, answer) = self.home.conductor.as_ref().map_or((None, answer), |o| ended_answer(&o.model.read(cx).state.items));
+                // A voice request's answer was spoken as it was written; an event's is spoken as
+                // Home said it (no second rewrite); a typed message's is only shown.
+                let origin = self.voice_turn_ended(answer.as_deref(), cx).or(origin);
+                if origin != Some(Origin::Voice)
+                    && let Some(text) = answer
+                {
+                    if speaks_reply(origin) {
+                        self.voice_event_reply(&text, cx);
+                    }
                     self.orchestrator_says(CONDUCTOR, &text, cx);
                 }
-                self.home.voice_turn = false;
             }
             Some(HomePane::Task(t)) => {
                 let t = t.to_string();
@@ -912,7 +941,12 @@ impl Root {
         let first: String = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("Stage:")).unwrap_or_default().chars().take(200).collect();
         self.set_task(task_id, stage, (!first.is_empty()).then_some(first.as_str()), cx);
         let note = HomeEvent::report(&task.title(), &task.workspace, &text.chars().take(MAX_SPOKEN).collect::<String>()).raw;
-        self.spoken_task_report(&task, text, cx);
+        // Home's conductor answers it (and that is spoken); the rewrite only when it can't.
+        let home_answers = self.home.conductor.is_some() || self.conductor(cx).is_ok();
+        if crate::voice::ears::narration(home_answers, false, true) == crate::voice::ears::Narration::Rewrite {
+            self.spoken_task_report(&task, text, cx);
+            return;
+        }
         self.queue_for(CONDUCTOR, note, cx);
     }
 
@@ -920,9 +954,10 @@ impl Root {
     /// once it's free.
     pub(super) fn queue_for(&mut self, pane_id: &str, text: String, cx: &mut Context<Self>) {
         if pane_id == CONDUCTOR && self.home.conductor.is_none() && self.conductor(cx).is_err() {
+            // Nobody answers it: said as an update (reminders), the one time.
+            self.spoken_home_event(&text, cx);
             return;
         }
-        self.spoken_home_event(&text, cx);
         if let Some(o) = self.orch_mut(pane_id) {
             o.queue.push(text);
         }
@@ -946,9 +981,8 @@ impl Root {
             _ => None,
         };
         let who = task.as_ref().map_or_else(|| "Home".to_string(), |(title, ws, _)| format!("{title} · {ws}"));
-        // While live voice runs, it speaks what the user isn't reading on Home.
-        if self.live_voice_on() && (self.home.voice_turn || !self.home_thread_on_screen(pane_id, cx)) {
-            self.voice_note(format!("Orchestrator: {text}"));
+        // A voice conversation hears it; no toast on top.
+        if self.voice_on() && pane_id == CONDUCTOR {
             return;
         }
         if self.home_thread_on_screen(pane_id, cx) {
@@ -998,7 +1032,6 @@ impl Root {
         if home_pane(pane_id).is_none() {
             return false;
         }
-        self.spoken_home_event(&text, cx);
         if let Some(o) = self.orch_mut(pane_id) {
             o.queue.push(text);
         }
@@ -2040,7 +2073,11 @@ pub(super) fn home_dir() -> String {
 
 /// UI tools that change where the user is looking. Only the Home conductor may run them
 /// (because the user asked); everything else an orchestrator runs stays in the background.
-const NAVIGATION_TOOLS: &[&str] = &["switch_workspace", "create_workspace", "open_settings", "set_theme", "show_shortcuts", "toggle_sidebar", "toggle_browser", "show_side_panel", "show_overview", "show_history", "open_url", "usage_status"];
+/// Tools the conductor runs to show the user something: the view stays where it took them.
+const NAVIGATION_TOOLS: &[&str] = &[
+    "switch_workspace", "create_workspace", "open_settings", "set_theme", "show_shortcuts", "toggle_sidebar", "toggle_browser", "show_side_panel", "show_overview", "show_history", "open_url", "usage_status",
+    "zoom_pane", "set_layout", "equalize_panes", "focus_attention", "show_progress", "review_work", "show_changes", "archive_pane", "show_archive", "open_file", "browser_close_tab", "pick_element",
+];
 
 /// Whether an orchestrator's `tool` may change what the user sees: the navigation tools, and
 /// `focus_pane` from the conductor (it only calls it when the user wants to see a pane).
@@ -2077,7 +2114,7 @@ pub(super) fn scope_to_workspace(s: &mut AppState, ws_id: &str) -> UserFocus {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, HomeTask, Item, Mirror, Stage, TaskMode, Watch, all_merged, answer_of, finished, free_number, new_task_id, remote_pane_open, reopen, current_step, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
+    use super::{AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, remote_pane_open, reopen, current_step, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
     use serde_json::json;
 
     fn user(text: &str) -> Item {
@@ -2089,6 +2126,24 @@ mod tests {
     fn tool(title: &str, ended: Option<u64>) -> Item {
         Item::Tool { key: String::new(), name: "Bash".into(), title: title.into(), input: json!({}), output: String::new(), ok: None, diff: None, started: 0, ended }
     }
+    #[test]
+    fn only_an_event_s_answer_is_read_aloud() {
+        // A message typed in Home's chat: its answer is shown, never spoken.
+        let (origin, answer) = ended_answer(&[user("what's running?"), said("Two agents, both on Opus.")]);
+        assert_eq!((origin, answer.as_deref()), (Some(Origin::Typed), Some("Two agents, both on Opus.")));
+        assert!(!speaks_reply(origin));
+        // An app event: Home's answer is what's said.
+        let (origin, answer) = ended_answer(&[user("[winfer] Task 3 · api/1 (Codex) finished."), said("Task 3 is done, sir.")]);
+        assert_eq!((origin, answer.as_deref()), (Some(Origin::Event), Some("Task 3 is done, sir.")));
+        assert!(speaks_reply(origin));
+        // A voice request was spoken as it streamed.
+        assert!(!speaks_reply(Some(Origin::Voice)));
+        // A typed message sent while an event's turn ran waits for the next turn: the turn that
+        // ended was the event's, with its own answer.
+        let (origin, answer) = ended_answer(&[user("[winfer] Pane 2 finished."), said("Pane 2 is done."), user("typed meanwhile")]);
+        assert_eq!((origin, answer.as_deref()), (Some(Origin::Event), Some("Pane 2 is done.")));
+    }
+
     fn task(n: u32) -> HomeTask {
         HomeTask { id: format!("t{n}"), number: n, goal: "Fix it".into(), workspace: "api".into(), ..Default::default() }
     }
@@ -2379,11 +2434,13 @@ mod tests {
         for t in ["focus_pane", "zoom_pane", "set_layout", "spawn_agent", "spawn_panes"] {
             assert!(!navigates(t, false), "{t}");
         }
-        for t in ["zoom_pane", "set_layout", "spawn_agent", "spawn_panes"] {
+        for t in ["spawn_agent", "spawn_panes"] {
             assert!(!navigates(t, true), "{t}");
         }
-        // The conductor's focus_pane and navigation tools do navigate.
-        assert!(navigates("focus_pane", true) && navigates("switch_workspace", true));
+        // The conductor's focus_pane and navigation tools do navigate: it shows the user things.
+        for t in ["focus_pane", "switch_workspace", "zoom_pane", "set_layout", "show_changes", "open_file", "review_work"] {
+            assert!(navigates(t, true), "{t}");
+        }
         assert!(!navigates("switch_workspace", false));
     }
 }

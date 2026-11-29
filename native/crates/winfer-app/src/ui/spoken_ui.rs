@@ -20,9 +20,14 @@ pub(super) struct SpokenUi {
     demo_started: bool,
 }
 
+/// Whether a task's stage change (`before` → `now`) is said by spoken updates themselves.
+fn stage_spoken(before: Option<Stage>, now: Stage, home_answers: bool) -> bool {
+    !home_answers && before.is_some_and(|b| b != now)
+}
+
 impl Root {
     fn spoken_on(&self, cx: &App) -> bool {
-        self.rest_bool("voice", "spokenUpdates", false, cx) && !self.live_voice_on()
+        self.rest_bool("voice", "spokenUpdates", false, cx)
     }
 
     fn spoken_config(&self, cx: &App) -> Config {
@@ -33,6 +38,7 @@ impl Root {
         let prompts = s.all_panes().filter_map(|p| p.prompt.as_deref()).take(10);
         Config {
             voice: voice.and_then(|v| v["fishVoice"].as_str()).unwrap_or_default().trim().to_string(),
+            model: voice.and_then(|v| v["fishModel"].as_str()).unwrap_or_default().trim().to_string(),
             llm: self.llm_providers(cx),
             llm_off: voice.and_then(|v| v["writer"].as_str()) == Some("off"),
             lang: spoken::language(goals.chain(prompts)),
@@ -88,9 +94,12 @@ impl Root {
             }
         }
         self.spoken.stages.retain(|id, _| self.home.tasks.iter().any(|t| t.id == *id));
+        // Home's conductor hears its tasks' reports and answers them (that answer is what's
+        // spoken): a stage change is said here only when no conductor runs.
+        let home_answers = self.has_orchestrator(cx);
         for t in &self.home.tasks {
             let before = self.spoken.stages.insert(t.id.clone(), t.stage);
-            if before.is_none_or(|b| b == t.stage) {
+            if !stage_spoken(before, t.stage, home_answers) {
                 continue;
             }
             let kind = match t.stage {
@@ -199,5 +208,20 @@ impl Root {
             eprintln!("[spoken demo] done");
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Stage, stage_spoken};
+
+    #[test]
+    fn a_stage_change_is_said_once() {
+        // Home's conductor answers the task's report (and that's spoken): no second sentence here.
+        assert!(!stage_spoken(Some(Stage::Running), Stage::Merged, true));
+        // No conductor: spoken updates say it.
+        assert!(stage_spoken(Some(Stage::Running), Stage::Merged, false));
+        assert!(!stage_spoken(Some(Stage::Merged), Stage::Merged, false), "unchanged");
+        assert!(!stage_spoken(None, Stage::Failed, false), "first seen");
     }
 }

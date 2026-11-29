@@ -102,6 +102,11 @@ fn resolve<'a>(ws: &'a Workspace, reference: &Value) -> Result<&'a Pane, String>
 }
 
 /// A pane by number or id in `ws`, or anywhere here as "workspace/N".
+#[cfg(debug_assertions)]
+pub(super) fn resolve_pane_for_check(s: &AppState, ws: &Workspace, reference: &Value) -> Result<Pane, String> {
+    resolve_any(s, ws, reference).map(|(_, p)| p)
+}
+
 fn resolve_any(s: &AppState, ws: &Workspace, reference: &Value) -> Result<(Workspace, Pane), String> {
     if let Some((name, n)) = reference.as_str().and_then(|r| r.rsplit_once('/'))
         && n.trim().parse::<usize>().is_ok()
@@ -384,29 +389,12 @@ impl Root {
         a
     }
 
-    /// The agent tools for live voice: no calling pane, so the user's workspace stands in.
-    pub(super) fn run_voice_agent_tool(&mut self, tool: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
-        let (ws, me) = {
-            let s = self.state.read(cx);
-            let ws = s.active().cloned().ok_or("There's no workspace open.")?;
-            // The pane asked about, else the focused one, else the first agent's.
-            let named = match a["pane"].is_null() || a["pane"] == "" || a["pane"] == "focused" {
-                true => None,
-                false => Some(resolve_any(s, &ws, &a["pane"])?.1),
-            };
-            let focused = named.as_ref().or_else(|| ws.panes.iter().find(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str()))).or_else(|| ws.panes.iter().find(|p| p.provider != "shell"));
-            let me = Pane { id: "voice".into(), provider: focused.map_or_else(String::new, |p| p.provider.clone()), account_id: focused.and_then(|p| p.account_id.clone()), cwd: ws.root_dir.clone(), ..Default::default() };
-            (ws, me)
-        };
-        self.run_sync_tool(tool, &ws, &me, a, "Voice", cx)
-    }
-
     /// A paired machine's agent running a tool here (see `connect_ui::on_tool_call`).
     pub(super) fn run_remote_sync_tool(&mut self, tool: &str, ws: &Workspace, me: &Pane, a: &Value, who: &str, cx: &mut Context<Self>) -> Result<String, String> {
         self.run_sync_tool(tool, ws, me, a, who, cx)
     }
 
-    fn run_sync_tool(&mut self, tool: &str, ws: &Workspace, me: &Pane, a: &Value, who: &str, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(super) fn run_sync_tool(&mut self, tool: &str, ws: &Workspace, me: &Pane, a: &Value, who: &str, cx: &mut Context<Self>) -> Result<String, String> {
         match tool {
             "list_panes" => {
                 let s = self.state.read(cx);

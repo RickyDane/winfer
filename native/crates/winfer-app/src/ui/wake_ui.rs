@@ -1,0 +1,184 @@
+//! The wake phrase in the app: runs the listener (`crate::wake`) while Settings → Voice has it on,
+//! hands the request after "Hey Jarvis" to Jarvis (`voice_ui`: Home's conductor hears it), and
+//! shows what it's doing in the title bar.
+
+use super::*;
+use crate::wake::{self, Event, detect};
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) enum WakeState {
+    #[default]
+    Off,
+    Starting,
+    Waiting,
+    /// Heard the phrase; hearing the request.
+    Heard,
+    /// Not listening for now, and why ("" when winfer has the microphone itself).
+    Paused(String),
+}
+
+#[derive(Default)]
+pub(super) struct WakeUi {
+    state: WakeState,
+    /// The phrase the running listener listens for.
+    running: Option<String>,
+    epoch: u64,
+    /// It failed: off until the setting is switched off and on (or the phrase changes).
+    failed: Option<String>,
+    /// The phrase was heard and its request is still coming.
+    woke: bool,
+    heard: String,
+}
+
+impl Root {
+    pub(super) fn wake_phrase(&self, cx: &App) -> String {
+        self.state.read(cx).rest.get("voice").and_then(|v| v["wakeWordText"].as_str()).map(str::trim).filter(|p| !p.is_empty()).unwrap_or(detect::DEFAULT_PHRASE).to_string()
+    }
+
+    /// Starts or stops the listener to match the settings (cheap; called on every render).
+    pub(super) fn sync_wake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.read(cx).hydrated {
+            return;
+        }
+        let on = wake::supported() && self.rest_bool("voice", "wakeWord", false, cx);
+        let phrase = self.wake_phrase(cx);
+        if !on || self.wake.failed.as_ref().is_some_and(|p| *p != phrase) {
+            self.wake.failed = None;
+        }
+        let want = (on && self.wake.failed.is_none()).then_some(phrase);
+        if want == self.wake.running {
+            return;
+        }
+        self.wake.epoch += 1;
+        self.wake.woke = false;
+        self.wake.heard.clear();
+        match want {
+            Some(phrase) => self.start_wake(phrase, window, cx),
+            None => {
+                wake::stop();
+                self.wake.running = None;
+                self.wake.state = WakeState::Off;
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_wake(&mut self, phrase: String, window: &mut Window, cx: &mut Context<Self>) {
+        let epoch = self.wake.epoch;
+        let (tx, rx) = async_channel::unbounded();
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
+            eprintln!("[wake] listening for {phrase:?}");
+        }
+        crate::dictation::set_context(&self.speech_terms(cx));
+        wake::start(&phrase, tx);
+        self.wake.running = Some(phrase);
+        self.wake.state = WakeState::Starting;
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let ended = ev == Event::Ended;
+                if this.update_in(cx, |this, window, cx| this.on_wake(epoch, ev, window, cx)).is_err() {
+                    wake::stop();
+                    break;
+                }
+                if ended {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_wake(&mut self, epoch: u64, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
+        if epoch != self.wake.epoch {
+            return;
+        }
+        // Development aid: follow the listener in the terminal.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
+            eprintln!("[wake] {ev:?}");
+        }
+        match ev {
+            Event::Waiting => {
+                // Back from a pause in the middle of a request: what was heard of it counts.
+                self.wake_request(None, window, cx);
+                self.wake.state = WakeState::Waiting;
+            }
+            Event::Paused(why) => {
+                self.wake_request(None, window, cx);
+                self.wake.state = WakeState::Paused(why);
+            }
+            // Playback stopped; nothing is handed on unless the phrase follows (then `Woke`).
+            Event::BargeIn => self.wake.state = WakeState::Heard,
+            Event::Released => {
+                if !self.wake.woke {
+                    self.wake.state = WakeState::Waiting;
+                }
+            }
+            Event::Woke { request } => {
+                self.wake.state = WakeState::Heard;
+                self.wake.woke = true;
+                self.voice_woke(&request, cx);
+                self.wake.heard = request;
+            }
+            Event::Heard(text) => {
+                self.voice_hearing(&text, cx);
+                self.wake.heard = text;
+            }
+            Event::Request(text) => self.wake_request(Some(text), window, cx),
+            Event::Error(text) => {
+                self.wake.failed = self.wake.running.clone();
+                self.toast_action(format!("Wake phrase: {text}"), "Open settings", Command::Settings(Some("voice".into())), cx);
+            }
+            Event::Ended => {
+                // Not stopped by us (that changes the epoch first): it gave up.
+                self.wake.failed = self.wake.failed.take().or_else(|| self.wake.running.clone());
+                self.wake.running = None;
+                self.wake.state = WakeState::Off;
+                self.wake.woke = false;
+            }
+        }
+        cx.notify();
+    }
+
+    /// The request after the phrase is over (`None`: cut short, with what was heard so far): to
+    /// Jarvis, which hands it to Home.
+    fn wake_request(&mut self, text: Option<String>, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.wake.state == WakeState::Heard {
+            self.wake.state = WakeState::Waiting;
+        }
+        let heard = std::mem::take(&mut self.wake.heard);
+        // A barge-in without the phrase is never handed on.
+        if !std::mem::take(&mut self.wake.woke) {
+            return;
+        }
+        let text = text.unwrap_or(heard);
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
+            eprintln!("[wake] request: {text:?}");
+        }
+        self.voice_submit(&text, cx);
+    }
+
+    /// The title bar's badge: what the listener is doing.
+    pub(super) fn render_wake_badge(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let phrase = self.wake.running.clone()?;
+        let (label, tip, color, dot) = match &self.wake.state {
+            WakeState::Off => return None,
+            WakeState::Starting => ("Starting…".to_string(), "Starting the wake phrase listener".to_string(), c.subtle, c.subtle),
+            WakeState::Waiting => (format!("“{phrase}”"), format!("Listening for “{phrase}” on this Mac (nothing leaves it until you say it)"), c.subtle, c.success),
+            WakeState::Heard => ("Listening…".to_string(), "Heard the wake phrase: say what you need".to_string(), c.accent, c.accent),
+            WakeState::Paused(why) if why.is_empty() => ("Paused".to_string(), "Not listening for the wake phrase while winfer uses the microphone".to_string(), c.subtle, c.border_strong),
+            WakeState::Paused(why) => ("Paused".to_string(), format!("Not listening for the wake phrase: {why}"), c.subtle, c.warning),
+        };
+        Some(
+            div().id("wake-badge").flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().text_size(px(11.0)).text_color(color).cursor_pointer()
+                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                .tooltip(crate::ui::code_view::tip(tip))
+                .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(Some("voice".into())), window, cx)))
+                .child(div().size_1p5().rounded_full().bg(dot))
+                .child(label)
+                .into_any_element(),
+        )
+    }
+}
