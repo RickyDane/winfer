@@ -150,9 +150,11 @@ pub enum Pick {
     Type,
     History,
     Stop,
+    /// Closes the unpinned desktop cards.
+    Tidy,
 }
 
-const PICKS: [Pick; 8] = [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop];
+const PICKS: [Pick; 9] = [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy];
 
 impl Pick {
     pub fn id(self) -> u32 {
@@ -186,6 +188,7 @@ pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool) -> Vec<
     if talking {
         menu.push(Pick::Stop.line("Stop", false));
     }
+    menu.push(Pick::Tidy.line("Tidy up cards", false));
     menu.push(MenuLine::Separator);
     menu.extend(tray_menu(on, muted));
     menu
@@ -273,6 +276,7 @@ mod tests {
         let picks = |menu: Vec<MenuLine>| menu.iter().filter_map(|l| if let MenuLine::Item { id, .. } = l { Pick::of(*id) } else { None }).collect::<Vec<_>>();
         assert_eq!(picks(tray_menu(true, false)), [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit]);
         assert!(picks(bubble_menu(true, false, false, true)).contains(&Pick::Stop));
+        assert!(picks(bubble_menu(true, false, false, false)).contains(&Pick::Tidy));
         assert!(!picks(bubble_menu(true, false, false, false)).contains(&Pick::Stop));
         assert!(tray_menu(true, true).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::ToggleMute.id())));
     }

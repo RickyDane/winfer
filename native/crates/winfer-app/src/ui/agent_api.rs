@@ -165,6 +165,7 @@ impl Root {
                 }
                 if home == Some(HomePane::Conductor) {
                     tools.extend(super::memory_ui::agent_tools());
+                    tools.extend(super::desktop_ui::agent_tools());
                 }
             }
             return Outcome::Done(Ok(list.to_string()));
@@ -176,6 +177,9 @@ impl Root {
         if home.is_some() && tool == "list_models" && self.known_models(pane_id, cx).is_empty() {
             self.wait_for_models(call, pane_id);
             return Outcome::Later;
+        }
+        if home == Some(HomePane::Conductor) && super::desktop_ui::is_desktop_tool(tool) {
+            return self.desktop_tool(call, tool, a, cx).map_or(Outcome::Later, Outcome::Done);
         }
         if home.is_some()
             && let Some(result) = self.home_task_tool(pane_id, tool, a, cx)

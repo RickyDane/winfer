@@ -1012,6 +1012,7 @@ impl Root {
         if pane_id == CONDUCTOR {
             // Jarvis speaks a voice turn's reply while it's written.
             self.voice_reply_changed(cx);
+            self.cards_from_chat(cx);
         }
         // Orchestrators' questions wait for the user (on Home and their phone), unless the
         // conductor works for voice.

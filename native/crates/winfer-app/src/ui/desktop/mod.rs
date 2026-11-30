@@ -1,10 +1,14 @@
-//! The desktop companion (Settings → Voice, or ⌃⌥⌘J): the bubble, its panel and the menu bar
-//! item, another surface of the same `Root` as the main window. In desktop mode the main window
+//! The desktop companion (Settings → Voice, or ⌃⌥⌘J): the bubble, its panel, the menu bar item
+//! and the desktop cards (see `deck`, there in either mode), another surface of the same `Root` as the main window. In desktop mode the main window
 //! is only hidden, never dropped, so everything keeps running in it; closing it hides it again.
 //! The platform work is in `crate::desktop`, what's shown is decided in `model`.
 
 #[path = "bubble.rs"]
 mod bubble;
+#[path = "card.rs"]
+mod card;
+#[path = "deck.rs"]
+mod deck;
 #[path = "model.rs"]
 mod model;
 #[path = "panel.rs"]
@@ -17,7 +21,8 @@ use bubble::{BubbleModel, BubbleView};
 pub(super) use model::{Pick, shortcut};
 use model::{Facts, PanelFacts, Speech};
 use panel::{PanelModel, PanelView};
-use std::collections::HashSet;
+pub(super) use deck::{agent_tools, is_desktop_tool};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 /// The bubble's window; the round part is a little smaller, leaving room for the mic ring.
@@ -42,6 +47,7 @@ pub(super) enum Act {
     CloseInput,
     Dismiss,
     PanelHeight(f32),
+    Card(u32, card::CardAct),
 }
 
 /// The way from a companion window back to `Root`, which lives in the main window.
@@ -102,6 +108,7 @@ pub(super) struct Desktop {
     /// (no tile draws it).
     seen: Option<HashSet<String>>,
     ticks: u32,
+    deck: deck::Deck,
 }
 
 /// Whether winfer starts without its window: desktop mode was chosen, and this system can.
@@ -160,6 +167,7 @@ impl Root {
             return;
         }
         self.desktop.link = Some(Link { main: window.window_handle(), root: cx.entity().downgrade() });
+        self.desktop.deck.since = deck::now();
         if hidden {
             self.desktop.main_hidden = true;
             self.desktop.hidden_at = Some(Instant::now());
@@ -220,6 +228,7 @@ impl Root {
             platform.set_hotkeys(&[]);
             platform.set_tray(None);
             this.close_companions(cx);
+            this.close_card_windows(cx);
         })
         .detach();
     }
@@ -271,6 +280,10 @@ impl Root {
         } else {
             self.desktop.seen = Some(self.state.read(cx).all_panes().map(|p| p.id.clone()).collect());
         }
+        self.cards_tick(second, cx);
+        if (self.desktop.active || self.has_cards()) && (second || self.desktop.screens.is_empty()) {
+            self.refresh_screens(cx);
+        }
         if !self.desktop.active {
             return;
         }
@@ -279,28 +292,35 @@ impl Root {
             platform.set_tray(Some(&menu));
             self.desktop.tray = Some(menu);
         }
-        if second || self.desktop.screens.is_empty() {
-            let screens = platform.screens();
-            if screens != self.desktop.screens {
-                self.desktop.screens = screens;
-                // A screen came, went or changed: back to its saved place.
-                if let (Some(frame), Some(bubble)) = (prefs.bubble(&self.desktop.screens, BUBBLE), self.desktop.bubble.as_mut()) {
-                    bubble.frame = frame;
-                    if let Some(native) = bubble.native {
-                        platform.set_frame(native, frame);
-                    }
-                }
-                self.place_panel();
-            }
-        }
         if self.desktop.bubble.is_none() {
             self.open_bubble(&prefs, cx);
         }
         self.refresh_companions(cx);
     }
 
-    /// Development aid: `WINFER_NATIVE_DESKTOP=history,type,mute,mode,main` does these from the
-    /// bubble's menu, one every two seconds (without a mouse or the permission to drive one).
+    /// Looks at the screens again: when one came, went or changed, the windows go back to their
+    /// saved places.
+    fn refresh_screens(&mut self, cx: &mut Context<Self>) {
+        let platform = desktop::platform();
+        let screens = platform.screens();
+        if screens == self.desktop.screens {
+            return;
+        }
+        self.desktop.screens = screens;
+        let prefs = self.desktop_prefs(cx);
+        if let (Some(frame), Some(bubble)) = (prefs.bubble(&self.desktop.screens, BUBBLE), self.desktop.bubble.as_mut()) {
+            bubble.frame = frame;
+            if let Some(native) = bubble.native {
+                platform.set_frame(native, frame);
+            }
+        }
+        self.place_panel();
+        self.sync_cards(cx);
+    }
+
+    /// Development aid: `WINFER_NATIVE_DESKTOP=history,type,mute,mode,main,tidy` does these from
+    /// the bubble's menu, one every two seconds (without a mouse or the permission to drive one);
+    /// `cards` shows sample cards, `list` prints them.
     #[cfg(debug_assertions)]
     fn desktop_dev_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let every = (2000 / TICK.as_millis()) as u32;
@@ -308,12 +328,19 @@ impl Root {
             return;
         }
         let Ok(list) = std::env::var("WINFER_NATIVE_DESKTOP") else { return };
-        let pick = list.split(',').nth((self.desktop.ticks / every) as usize - 1).and_then(|name| match name {
+        let name = list.split(',').nth((self.desktop.ticks / every) as usize - 1);
+        match name {
+            Some("cards") => return self.desktop_demo_cards(cx),
+            Some("list") => return eprintln!("[desktop] {:?}", self.desktop_tool("demo", "desktop_list", &Value::Null, cx)),
+            _ => {}
+        }
+        let pick = name.and_then(|name| match name {
             "history" => Some(Pick::History),
             "type" => Some(Pick::Type),
             "mute" => Some(Pick::ToggleMute),
             "mode" => Some(Pick::ToggleMode),
             "main" => Some(Pick::MainWindow),
+            "tidy" => Some(Pick::Tidy),
             _ => None,
         });
         if let Some(pick) = pick {
@@ -411,6 +438,9 @@ impl Root {
                 self.refresh_companions(cx);
             }
             Pick::Stop => self.stop_voice(cx),
+            Pick::Tidy => {
+                self.tidy_cards(cx);
+            }
         }
     }
 
@@ -474,6 +504,7 @@ impl Root {
                 self.desktop.notice = None;
                 self.refresh_companions(cx);
             }
+            Act::Card(id, act) => self.card_act(id, act, window, cx),
             Act::PanelHeight(h) => {
                 self.desktop.panel_height = f64::from(h).ceil();
                 self.place_panel();
@@ -512,7 +543,7 @@ impl Root {
         let Some(link) = self.desktop.link.clone() else { return };
         let Some(frame) = prefs.bubble(&self.desktop.screens, BUBBLE) else { return };
         let model = self.bubble_model(cx);
-        self.desktop.bubble = open_companion(frame, cx, move |_, cx| cx.new(|_| BubbleView::new(link, model)), false);
+        self.desktop.bubble = open_companion(frame, desktop::Float::Companion, cx, move |_, cx| cx.new(|_| BubbleView::new(link, model)), false);
     }
 
     fn close_companions(&mut self, cx: &mut App) {
@@ -521,10 +552,7 @@ impl Root {
         self.desktop.expanded = false;
         self.desktop.drag = None;
         for handle in handles.into_iter().flatten() {
-            // Deferred: this may run from an event of that very window.
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            });
+            close_window(handle, cx);
         }
     }
 
@@ -600,9 +628,7 @@ impl Root {
         let give_back = self.desktop.panel.as_ref().is_some_and(|(_, keyboard)| *keyboard && !typing);
         if !open || give_back {
             if let Some((panel, _)) = self.desktop.panel.take() {
-                cx.defer(move |cx| {
-                    let _ = panel.handle.update(cx, |_, window, _| window.remove_window());
-                });
+                close_window(panel.handle, cx);
             }
             if !open {
                 return;
@@ -627,7 +653,7 @@ impl Root {
             None => {
                 let (Some(link), Some(bubble)) = (self.desktop.link.clone(), self.desktop.bubble.as_ref().map(|b| b.frame)) else { return };
                 let frame = self.panel_frame(bubble);
-                self.desktop.panel = open_companion(frame, cx, move |window, cx| cx.new(|cx| PanelView::new(link, model, window, cx)), typing).map(|p| (p, typing));
+                self.desktop.panel = open_companion(frame, desktop::Float::Companion, cx, move |window, cx| cx.new(|cx| PanelView::new(link, model, window, cx)), typing).map(|p| (p, typing));
             }
         }
     }
@@ -653,9 +679,16 @@ impl Root {
     }
 }
 
+/// Removes a companion's window; deferred, as this may run from an event of that very window.
+fn close_window(handle: AnyWindowHandle, cx: &mut App) {
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    });
+}
+
 /// A borderless window of the companion's at `frame`, floating over other apps; `keyboard`: it
 /// takes it.
-fn open_companion<V: Render>(frame: Rect, cx: &mut App, view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static, keyboard: bool) -> Option<Companion<V>> {
+fn open_companion<V: Render>(frame: Rect, float: desktop::Float, cx: &mut App, view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static, keyboard: bool) -> Option<Companion<V>> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.0), px(0.0)), size(px(frame.w as f32), px(frame.h as f32))))),
         titlebar: None,
@@ -680,7 +713,7 @@ fn open_companion<V: Render>(frame: Rect, cx: &mut App, view: impl FnOnce(&mut W
     let handle: AnyWindowHandle = handle.ok()?.into();
     if let Some(native) = native {
         let platform = desktop::platform();
-        platform.float(native, desktop::Float::Companion);
+        platform.float(native, float);
         platform.set_frame(native, frame);
         if keyboard {
             platform.focus(native);

@@ -86,6 +86,7 @@ impl Platform for MacOs {
     fn float(&self, window: NativeWindow, kind: Float) {
         let kind = match kind {
             Float::Companion => 0,
+            Float::Card => 1,
         };
         unsafe { wf_desk_float(window.0, kind) };
     }
