@@ -16,6 +16,7 @@ pub mod selftest;
 pub mod macos;
 #[cfg(target_os = "macos")]
 pub mod macos_computer;
+pub mod observe;
 pub mod peer;
 pub mod proto;
 pub mod sealed;

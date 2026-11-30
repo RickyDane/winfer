@@ -9,6 +9,7 @@
 
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -696,5 +697,98 @@ public func wfCuCapture(_ request: UnsafePointer<CChar>, _ ctx: UnsafeMutableRaw
         out["width"] = small.width
         out["height"] = small.height
     }
+    reply(ctx, cb, out)
+}
+
+// MARK: Observation
+//
+// What Rust needs to decide whether the front window may be looked at at all (observe.rs); the
+// text itself comes from `wf_cu_capture` of that one window, without an image.
+
+/// Zoom runs this helper only while it shares the screen.
+private let SHARING_PROCESSES = ["CptHost"]
+
+/// Locked, screensaver or sleeping display, secure keyboard input, screen sharing, the interface
+/// language and the front app.
+@_cdecl("wf_ob_state")
+public func wfObState(_ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    let shared = session?["CGSSessionScreenIsShared"] as? Bool == true
+        || list.contains { SHARING_PROCESSES.contains($0[kCGWindowOwnerName as String] as? String ?? "") }
+    var out: [String: Any]? = onMain(APPKIT_WAIT) { () -> [String: Any] in
+        let front = NSWorkspace.shared.frontmostApplication
+        let saver = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.apple.ScreenSaver.Engine" }
+        return [
+            "screensaver": saver || CGDisplayIsAsleep(CGMainDisplayID()) != 0,
+            "front_pid": front?.processIdentifier ?? 0,
+            "front_bundle": front?.bundleIdentifier ?? NSNull(),
+            "front_app": front?.localizedName ?? NSNull(),
+        ]
+    }
+    // Without an answer, or without a login session to ask, it counts as locked.
+    let locked = out == nil || session == nil
+        || session?["CGSSessionScreenIsLocked"] as? Bool == true
+        || session?["kCGSSessionOnConsoleKey"] as? Bool == false
+        || out?["front_bundle"] as? String == "com.apple.loginwindow"
+    out = out ?? [:]
+    out?["locked"] = locked
+    out?["shared"] = shared
+    out?["secure_input"] = IsSecureEventInputEnabled()
+    out?["language"] = Locale.preferredLanguages.first ?? ""
+    reply(ctx, cb, out ?? [:])
+}
+
+/// Roles whose labels are a browser's own controls (not tab titles).
+private let CONTROL_ROLES: Set<String> = ["AXButton", "AXStaticText", "AXPopUpButton", "AXMenuButton", "AXGroup", "AXImage", "AXToolbar"]
+
+/// The focused window of an app: id, frame, title, address, the labels of its controls (not of a
+/// web page) and whether it has a password field. `maxNodes`: how far it is searched for one.
+@_cdecl("wf_ob_front")
+public func wfObFront(_ pid: Int32, _ maxNodes: Int32, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
+    let out: Any = onMain(AX_WAIT) { () -> Any in
+        let app = appElement(pid)
+        guard let win = element(attr(app, kAXFocusedWindowAttribute)) ?? element(attr(app, kAXMainWindowAttribute)) else { return [String: Any]() }
+        var d: [String: Any] = [:]
+        var id: CGWindowID = 0
+        if axWindowID(win, &id) == .success { d["window_id"] = id }
+        if let f = frameOf(win) { d["frame"] = rectJSON(f) }
+        d["title"] = str(win, kAXTitleAttribute) ?? NSNull()
+        d["url"] = windowURL(win) ?? NSNull()
+        var password = false
+        if let focused = element(attr(app, kAXFocusedUIElementAttribute)) {
+            password = isSecure(str(focused, kAXRoleAttribute), str(focused, kAXSubroleAttribute))
+        }
+        var controls: [String] = []
+        var seen = 0
+        var cut = false
+        let deadline = Date().addingTimeInterval(2.0)
+        // Breadth first, so the controls near the top are read even in a huge window.
+        var queue: [(AXUIElement, Int, Bool)] = [(win, 0, false)]
+        var next = 0
+        while next < queue.count && !password {
+            if seen >= Int(maxNodes) || Date() > deadline { cut = true; break }
+            let (el, depth, inPage) = queue[next]
+            next += 1
+            seen += 1
+            let role = str(el, kAXRoleAttribute)
+            if isSecure(role, str(el, kAXSubroleAttribute)) { password = true; break }
+            let page = inPage || role == "AXWebArea"
+            if !page && depth <= 8 && controls.count < 200 && CONTROL_ROLES.contains(role ?? "") {
+                for name in [kAXTitleAttribute, kAXDescriptionAttribute] {
+                    if let s = str(el, name), s.count <= 60 { controls.append(s) }
+                }
+                if role == "AXStaticText", let s = str(el, kAXValueAttribute), s.count <= 60 { controls.append(s) }
+            }
+            if depth >= 40 { cut = true; continue }
+            let kids = children(el, max: 150)
+            if kids.count == 150 { cut = true }
+            queue.append(contentsOf: kids.map { ($0, depth + 1, page) })
+        }
+        d["controls"] = controls
+        d["password_field"] = password
+        d["unsearched"] = cut
+        return d
+    } ?? [String: Any]()
     reply(ctx, cb, out)
 }

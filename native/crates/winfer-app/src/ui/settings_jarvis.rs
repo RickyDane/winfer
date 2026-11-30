@@ -283,9 +283,11 @@ impl Root {
         let error = p.error.clone().map(|e| banner(c.danger, IconName::ShieldQuestionMark, e));
         // The saved list was changed outside these settings: refused, the defaults apply.
         let tampered = info.status.as_ref().and_then(|s| s.list_warning.clone()).map(|w| banner(c.warning, IconName::ShieldQuestionMark, w));
+        let watching = self.observe_page(c, cx);
         div().flex().flex_col().gap_3()
             .children(error)
             .children(tampered)
+            .child(watching)
             .child(section(c, "Never touch", Some("apps and sites Jarvis never operates, also not with your yes".into())))
             .child(list)
             .child(section(c, "Permissions", Some("held by the desktop helper, not by winfer".into())))

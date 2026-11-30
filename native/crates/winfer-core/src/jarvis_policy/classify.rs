@@ -51,7 +51,7 @@ pub fn reads_untrusted(tool: &str) -> bool {
             | "memory_list"
             | "memory_recall"
             | "memory_get"
-    ) || ["web_", "calendar_", "mail_"].iter().any(|p| tool.starts_with(p))
+    ) || ["web_", "calendar_", "mail_", "observation_"].iter().any(|p| tool.starts_with(p))
 }
 
 /// Read-only winfer tools.
@@ -81,6 +81,7 @@ const READ_TOOLS: &[&str] = &[
     "computer_screen_text",
     "computer_apps",
     "calendar_events",
+    "observation_recent",
 ];
 
 /// Tools that only move around winfer or show things.
@@ -851,7 +852,7 @@ mod tests {
 
     #[test]
     fn untrusted_reads() {
-        for t in ["computer_screenshot", "computer_ui_tree", "read_pane", "browser_snapshot", "web_fetch", "calendar_events", "mail_read", "desktop_marked_picture"] {
+        for t in ["computer_screenshot", "computer_ui_tree", "read_pane", "browser_snapshot", "web_fetch", "calendar_events", "mail_read", "desktop_marked_picture", "observation_recent"] {
             assert!(reads_untrusted(t), "{t}");
         }
         let a = classify(&ProposedAction::Tool(ToolCall { name: "desktop_marked_picture".into(), args: json!({}), context: ToolContext::default() }));

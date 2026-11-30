@@ -5,6 +5,7 @@ use crate::code::state::Item;
 use crate::desktop::{Hotkey, MenuLine};
 use crate::listen::Mode;
 use crate::voice::stream::{Origin, VOICE_PREFIX, origin};
+use winfer_core::observe::{Level, PauseFor};
 use std::time::Duration;
 
 /// The states the bubble shows.
@@ -171,13 +172,41 @@ pub enum Pick {
     StopControl,
     /// Switches "Alles lokal".
     AllLocal,
+    /// The level and the latest observations.
+    ShowWatching,
+    PauseWatching(PauseFor),
+    ResumeWatching,
+    /// The privacy shortcut: pauses watching until resumed, or resumes it.
+    Privacy,
 }
 
-const PICKS: [Pick; 21] = [
+const PICKS: [Pick; 27] = [
     Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy,
     Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::NextMode, Pick::NotYou, Pick::EndShadow, Pick::SendOffer, Pick::DismissOffer,
     Pick::Draw, Pick::StopDrawing, Pick::StopControl, Pick::AllLocal,
+    Pick::ShowWatching, Pick::PauseWatching(PauseFor::Quarter), Pick::PauseWatching(PauseFor::Hour), Pick::PauseWatching(PauseFor::UntilResumed), Pick::ResumeWatching, Pick::Privacy,
 ];
+
+/// What the menus show about observing; `None` at level 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watching {
+    pub level: Level,
+    pub paused: bool,
+}
+
+/// The menus' lines about observing: the level (opens the list), and pausing or resuming.
+fn watching_lines(w: Watching) -> Vec<MenuLine> {
+    let state = if w.paused { "Watching Paused".to_string() } else { format!("Watching: Level {} ({})", w.level.number(), w.level.name()) };
+    let mut lines = vec![MenuLine::Separator, Pick::ShowWatching.line(&state, false)];
+    if w.paused {
+        lines.push(Pick::ResumeWatching.line("Resume Watching", false));
+    } else {
+        for (how, title) in [(PauseFor::Quarter, "Pause Watching for 15 Minutes"), (PauseFor::Hour, "Pause Watching for 1 Hour"), (PauseFor::UntilResumed, "Pause Watching Until I Resume")] {
+            lines.push(Pick::PauseWatching(how).line(title, false));
+        }
+    }
+    lines
+}
 
 /// What the menus show about listening; `None` where nothing listens on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,8 +244,9 @@ pub fn control_menu(rest: Vec<MenuLine>) -> Vec<MenuLine> {
 }
 
 /// The menu bar item's menu: main window, mode, mute, listening, settings, quit.
-pub fn tray_menu(on: bool, muted: bool, listening: Option<Listening>) -> Vec<MenuLine> {
+pub fn tray_menu(on: bool, muted: bool, listening: Option<Listening>, watching: Option<Watching>) -> Vec<MenuLine> {
     let mut menu = vec![Pick::MainWindow.line("Open Main Window", false), Pick::ToggleMode.line("Desktop Mode", on), Pick::ToggleMute.line("Mute Microphone", muted), Pick::AllLocal.line("Alles lokal", crate::local_tier::on())];
+    menu.extend(watching.map(watching_lines).unwrap_or_default());
     if let Some(l) = listening {
         menu.push(MenuLine::Separator);
         for (mode, title) in [(Mode::Push, "Listen: Push to Talk"), (Mode::Wake, "Listen: Wake Phrase"), (Mode::Continuous, "Listen: Continuously")] {
@@ -226,13 +256,16 @@ pub fn tray_menu(on: bool, muted: bool, listening: Option<Listening>) -> Vec<Men
             menu.push(Pick::EndShadow.line("End Shadow Run", false));
         }
         menu.push(MenuLine::Separator);
+    } else if watching.is_some() {
+        menu.push(MenuLine::Separator);
     }
     menu.extend([Pick::Settings.line("Settings…", false), MenuLine::Separator, Pick::Quit.line("Quit winfer", false)]);
     menu
 }
 
 /// The bubble's right-click menu; `drawing`: the user draws on the screen.
-pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correctable: bool, drawing: bool, listening: Option<Listening>) -> Vec<MenuLine> {
+#[allow(clippy::too_many_arguments)]
+pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correctable: bool, drawing: bool, listening: Option<Listening>, watching: Option<Watching>) -> Vec<MenuLine> {
     let mut menu = vec![Pick::Type.line("Type to Jarvis…", false), Pick::History.line("Recent Turns", expanded), Pick::Draw.line("Draw on Screen", drawing)];
     if talking {
         menu.push(Pick::Stop.line("Stop", false));
@@ -242,12 +275,12 @@ pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correct
     }
     menu.push(Pick::Tidy.line("Tidy up cards", false));
     menu.push(MenuLine::Separator);
-    menu.extend(tray_menu(on, muted, listening));
+    menu.extend(tray_menu(on, muted, listening, watching));
     menu
 }
 
 /// A global shortcut: what it does, its macOS key code and how it's written. All are ⌃⌥⌘.
-pub const SHORTCUTS: [(Pick, u32, &str); 5] = [(Pick::ToggleMode, 38, "⌃⌥⌘J"), (Pick::ToggleMute, 46, "⌃⌥⌘M"), (Pick::Type, 40, "⌃⌥⌘K"), (Pick::NextMode, 37, "⌃⌥⌘L"), (Pick::Draw, 2, "⌃⌥⌘D")];
+pub const SHORTCUTS: [(Pick, u32, &str); 6] = [(Pick::ToggleMode, 38, "⌃⌥⌘J"), (Pick::ToggleMute, 46, "⌃⌥⌘M"), (Pick::Type, 40, "⌃⌥⌘K"), (Pick::NextMode, 37, "⌃⌥⌘L"), (Pick::Draw, 2, "⌃⌥⌘D"), (Pick::Privacy, 35, "⌃⌥⌘P")];
 
 pub fn shortcut(pick: Pick) -> &'static str {
     SHORTCUTS.iter().find(|s| s.0 == pick).map_or("", |s| s.2)
@@ -327,30 +360,44 @@ mod tests {
         }
         assert_eq!((Pick::of(0), Pick::of(99)), (None, None));
         let picks = |menu: Vec<MenuLine>| menu.iter().filter_map(|l| if let MenuLine::Item { id, .. } = l { Pick::of(*id) } else { None }).collect::<Vec<_>>();
-        assert_eq!(picks(tray_menu(true, false, None)), [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::AllLocal, Pick::Settings, Pick::Quit]);
+        assert_eq!(picks(tray_menu(true, false, None, None)), [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::AllLocal, Pick::Settings, Pick::Quit]);
         let shadow = Some(Listening { mode: Mode::Continuous, shadow: true });
-        let menu = tray_menu(true, false, shadow);
+        let menu = tray_menu(true, false, shadow, None);
         for p in [Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::EndShadow] {
             assert!(picks(menu.clone()).contains(&p), "{p:?}");
         }
         assert!(menu.iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Listen(Mode::Continuous).id())));
-        assert!(picks(bubble_menu(true, false, false, true, true, false, None)).contains(&Pick::Stop));
-        assert!(picks(bubble_menu(true, false, false, true, true, false, None)).contains(&Pick::NotYou));
-        assert!(picks(bubble_menu(true, false, false, false, false, false, None)).contains(&Pick::Tidy));
-        assert!(!picks(bubble_menu(true, false, false, false, false, false, None)).contains(&Pick::Stop));
-        assert!(picks(bubble_menu(true, false, false, false, false, false, None)).contains(&Pick::Draw));
-        assert!(bubble_menu(true, false, false, false, false, true, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Draw.id())));
-        let marking = marking_menu(tray_menu(true, false, None));
+        assert!(picks(bubble_menu(true, false, false, true, true, false, None, None)).contains(&Pick::Stop));
+        assert!(picks(bubble_menu(true, false, false, true, true, false, None, None)).contains(&Pick::NotYou));
+        assert!(picks(bubble_menu(true, false, false, false, false, false, None, None)).contains(&Pick::Tidy));
+        assert!(!picks(bubble_menu(true, false, false, false, false, false, None, None)).contains(&Pick::Stop));
+        assert!(picks(bubble_menu(true, false, false, false, false, false, None, None)).contains(&Pick::Draw));
+        assert!(bubble_menu(true, false, false, false, false, true, None, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Draw.id())));
+        let marking = marking_menu(tray_menu(true, false, None, None));
         assert_eq!(picks(marking)[..2], [Pick::StopDrawing, Pick::MainWindow]);
-        assert!(!picks(tray_menu(true, false, None)).contains(&Pick::StopDrawing));
-        assert!(tray_menu(true, true, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::ToggleMute.id())));
+        assert!(!picks(tray_menu(true, false, None, None)).contains(&Pick::StopDrawing));
+        assert!(tray_menu(true, true, None, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::ToggleMute.id())));
+    }
+
+    #[test]
+    fn menus_show_the_level_and_offer_to_pause_or_resume() {
+        let picks = |w: Option<Watching>| tray_menu(true, false, None, w).iter().filter_map(|l| if let MenuLine::Item { id, .. } = l { Pick::of(*id) } else { None }).collect::<Vec<_>>();
+        let on = picks(Some(Watching { level: Level::Screen, paused: false }));
+        for p in [Pick::ShowWatching, Pick::PauseWatching(PauseFor::Quarter), Pick::PauseWatching(PauseFor::Hour), Pick::PauseWatching(PauseFor::UntilResumed)] {
+            assert!(on.contains(&p), "{p:?}");
+        }
+        assert!(!on.contains(&Pick::ResumeWatching));
+        let paused = picks(Some(Watching { level: Level::Screen, paused: true }));
+        assert!(paused.contains(&Pick::ResumeWatching) && !paused.contains(&Pick::PauseWatching(PauseFor::Hour)));
+        assert!(!picks(None).contains(&Pick::ShowWatching));
+        assert!(bubble_menu(true, false, false, false, false, false, None, Some(Watching { level: Level::Apps, paused: false })).iter().any(|l| matches!(l, MenuLine::Item { title, .. } if title == "Watching: Level 2 (Apps)")));
     }
 
     #[test]
     fn typing_has_a_shortcut_only_in_desktop_mode() {
         let ids = |on| hotkeys(on).iter().map(|k| Pick::of(k.id).unwrap()).collect::<Vec<_>>();
-        assert_eq!(ids(false), [Pick::ToggleMode, Pick::ToggleMute, Pick::NextMode, Pick::Draw]);
-        assert_eq!(ids(true), [Pick::ToggleMode, Pick::ToggleMute, Pick::Type, Pick::NextMode, Pick::Draw]);
+        assert_eq!(ids(false), [Pick::ToggleMode, Pick::ToggleMute, Pick::NextMode, Pick::Draw, Pick::Privacy]);
+        assert_eq!(ids(true), [Pick::ToggleMode, Pick::ToggleMute, Pick::Type, Pick::NextMode, Pick::Draw, Pick::Privacy]);
     }
 
     #[test]

@@ -26,5 +26,5 @@ pub use sync::{MemAck, MemDelta, MemHello, Stand, apply_delta, compute_delta};
 pub use types::{
     Area, Conflict, ConflictResolution, DAY_MS, DEFAULT_PROMPT_MAX_TOKENS, Entry, ForgetCandidate,
     ForgetPlan, MemoryError, OBSERVATION_TTL_MS, RememberRequest, SUGGESTION_TTL_MS, Scope, SearchHit,
-    Source, Tombstone, content_hash, sanitize_workspace_slug,
+    Source, Tombstone, content_hash, generate_id, sanitize_workspace_slug,
 };

@@ -208,6 +208,10 @@ impl Root {
                     crate::wake::cue();
                 }
             }
+            Heard::Command(Spoken::Unwatch(how)) => {
+                self.pause_watching(how, cx);
+                crate::wake::cue();
+            }
             Heard::Command(Spoken::NotYou) => {
                 if self.listen_correctable() || self.listen.session.offer.is_some() {
                     self.listen_not_you(cx);
@@ -224,6 +228,14 @@ impl Root {
             }
             Heard::Answer { text, score, signals } => {
                 let authority = Authority::of(&signals);
+                // Resuming and forgetting only when addressed; done here, never sent on.
+                if authority == Authority::Full
+                    && let Some(command) = winfer_core::observe::command::command(&text)
+                {
+                    self.observe_command(command, cx);
+                    crate::wake::cue();
+                    return cx.notify();
+                }
                 // Something overheard never joins (or narrows) work already running: offered.
                 if authority == Authority::AnswerOnly && self.orchestrator_step(cx).is_some() {
                     self.listen.session.offer = Some(Offer { text, score, signals, shadow: false, at: Instant::now() });

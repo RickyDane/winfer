@@ -2,7 +2,7 @@
 //! it, a right click opens its menu, and the small button on it mutes the microphone. A ring
 //! around it shows while the microphone is open.
 
-use super::model::{Look, Pick, shortcut};
+use super::model::{Look, Pick, Watching, shortcut};
 use super::{Act, Link};
 use crate::theme;
 use gpui_kit::assets::IconName;
@@ -26,6 +26,8 @@ pub(super) struct BubbleModel {
     pub drawing: bool,
     /// Jarvis controls the computer: the badge says so and stops it.
     pub controlling: bool,
+    /// Observing outside winfer (or paused): the eye says so and shows what was seen.
+    pub eye: Option<Watching>,
 }
 
 pub(super) struct BubbleView {
@@ -193,6 +195,33 @@ impl Render for BubbleView {
                     this.link.send(Act::Pick(Pick::StopControl), cx);
                 }))
         });
+        let eye = self.model.eye.map(|w| {
+            let tip = if w.paused { format!("Watching paused ({} resumes)", shortcut(Pick::Privacy)) } else { format!("Watching: level {} ({}). {} pauses", w.level.number(), w.level.name(), shortcut(Pick::Privacy)) };
+            div()
+                .id("bubble-eye")
+                .absolute()
+                .left(px(24.0))
+                .top(px(0.0))
+                .h(px(20.0))
+                .px(px(5.0))
+                .gap(px(2.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(c.panel)
+                .border_1()
+                .border_color(if w.paused { c.border_strong } else { c.accent })
+                .cursor_pointer()
+                .occlude()
+                .tooltip(crate::ui::code_view::tip(tip))
+                .child(Icon::new(if w.paused { IconName::EyeOff } else { IconName::Eye }).size(px(12.0)).text_color(if w.paused { c.subtle } else { c.accent }))
+                .child(div().text_size(px(10.0)).text_color(c.muted).child(w.level.number().to_string()))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.link.send(Act::Pick(Pick::ShowWatching), cx);
+                }))
+        });
         div()
             .size_full()
             .flex()
@@ -226,6 +255,7 @@ impl Render for BubbleView {
                     .children(not_you)
                     .children(drawing)
                     .children(controlling)
+                    .children(eye)
                     .children(local),
             )
     }

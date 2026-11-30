@@ -77,6 +77,11 @@ pub fn signals() -> winfer_core::proactive::Signals {
     System.signals()
 }
 
+/// Minutes since local midnight at `ms`.
+pub fn minute_of_day_local(ms: i64) -> u32 {
+    minute_of_day(ms, &local_offset)
+}
+
 /// Which of these messages, said together now, are heard; plays the cue when that's due. What's
 /// quiet is asked of the system now.
 pub fn admit(levels: &[Level]) -> Plan {

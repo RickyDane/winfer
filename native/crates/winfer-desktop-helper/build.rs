@@ -41,7 +41,7 @@ fn main() {
     assert!(status.success(), "swiftc failed to build {srcs:?}");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=winfer_helper_swift");
-    for framework in ["Foundation", "EventKit", "AppKit", "ApplicationServices", "CoreGraphics", "ImageIO", "Vision"] {
+    for framework in ["Foundation", "EventKit", "AppKit", "ApplicationServices", "Carbon", "CoreGraphics", "ImageIO", "Vision"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
     // macOS 12.3+; the helper runs from 11.0 (pictures then come from the window server).

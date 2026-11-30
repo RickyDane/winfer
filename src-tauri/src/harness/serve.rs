@@ -259,7 +259,7 @@ impl Serve {
     }
 
     fn fresh_session(&mut self) {
-        self.saved = Saved { id: session::new_id(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), ..Default::default() };
+        self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), ..Default::default() };
         self.assistant.clear();
         self.tools.clear();
         self.todos.clear();

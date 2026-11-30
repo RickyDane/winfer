@@ -186,6 +186,7 @@ impl Root {
                     tools.extend(super::memory_ui::agent_tools());
                     tools.extend(super::desktop_ui::agent_tools());
                     tools.extend(super::proactive_ui::agent_tools());
+                    tools.extend(super::observe_ui::agent_tools());
                     // "Alles lokal": the rest isn't offered at all.
                     if crate::local_tier::on() {
                         winfer_core::jarvis_policy::CapabilityProfile::local(false).retain_offered(tools);
@@ -220,6 +221,9 @@ impl Root {
         };
         if super::memory_ui::is_tool(tool) {
             return Outcome::Done(self.memory_tool(pane_id, tool, a, cx));
+        }
+        if super::observe_ui::is_tool(tool) {
+            return Outcome::Done(self.observe_tool(pane_id, a, cx));
         }
         if super::proactive_ui::is_tool(tool) {
             return self.proactive_tool(call, pane_id, tool, a, cx).map_or(Outcome::Later, Outcome::Done);

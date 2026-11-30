@@ -11,6 +11,8 @@ use winfer_core::jarvis_policy::{
     CapabilityProfile, ComputerAction, Denial, NeverTouchList, Policy, ProposedAction, RequestId, Verdict,
 };
 
+use winfer_core::observe::{Outcome, Skip};
+
 use crate::computer::{Frame, required};
 use crate::proto::{Access, Permission, Request, Response, Status, UiRequest};
 use winfer_core::proactive::calendar::CalEvent;
@@ -40,6 +42,10 @@ pub trait Capabilities: Send {
     fn resolve(&self, action: &mut ComputerAction);
     /// Runs an authorized action. `list`: the never-touch list (what pictures leave out).
     fn perform(&mut self, action: &ComputerAction, list: &NeverTouchList) -> Result<Value, CapError>;
+    /// Observation's filtered look at the front window; `list`: what it must leave alone.
+    fn observe(&mut self, _list: &NeverTouchList, _text: bool) -> Result<Outcome, CapError> {
+        Err(CapError::Failed("Watching the screen is only available on macOS.".into()))
+    }
     /// Where `action` (resolved) will land, for the overlay.
     fn locate(&self, _action: &ComputerAction) -> Option<Frame> {
         None
@@ -194,7 +200,26 @@ impl<C: Capabilities> Service<C> {
                 }
                 Response::Located { frame: self.caps.locate(&c) }
             }
+            Request::Observe { text, sharing } => self.observe(text, sharing),
             Request::Ui(ui) => self.ui(ui, now),
+        }
+    }
+
+    /// Telling private windows and password fields apart needs Accessibility; the text also
+    /// Screen Recording. Without them nothing is looked at.
+    fn observe(&mut self, text: bool, sharing: bool) -> Response {
+        if sharing {
+            return Response::Observed { outcome: Outcome::Skipped { why: Skip::ScreenSharing } };
+        }
+        let have = self.caps.permissions();
+        let needed: &[Permission] = if text { &[Permission::Accessibility, Permission::ScreenRecording] } else { &[Permission::Accessibility] };
+        if let Some(p) = needed.iter().find(|p| !have.iter().any(|(q, a)| q == *p && *a == Access::Granted)) {
+            return Self::missing_response(*p);
+        }
+        match self.caps.observe(&self.policy.never_touch, text) {
+            Ok(outcome) => Response::Observed { outcome },
+            Err(CapError::Missing(p)) => Self::missing_response(p),
+            Err(CapError::Failed(reason)) => Response::Unavailable { reason },
         }
     }
 
@@ -307,6 +332,11 @@ mod tests {
             self.done.push(action.kind.tool_name().into());
             self.lists += usize::from(list.check_app(Some("com.1password.1password"), None).is_some());
             Ok(json!({ "ok": true }))
+        }
+        fn observe(&mut self, list: &NeverTouchList, text: bool) -> Result<Outcome, CapError> {
+            self.done.push(format!("observe {text}"));
+            self.lists += usize::from(list.check_app(Some("com.1password.1password"), None).is_some());
+            Ok(Outcome::Seen(Default::default()))
         }
         fn locate(&self, _: &ComputerAction) -> Option<Frame> {
             Some(Frame { x: 1.0, y: 2.0, w: 3.0, h: 4.0 })
@@ -491,6 +521,23 @@ mod tests {
         assert!(entries.iter().any(|e| matches!(e.decision, LogDecision::Blocked { .. }) && e.tool == "computer_open_app"));
         // An allowed action says where it lands.
         assert!(matches!(s.handle(Request::Locate { action: computer(ComputerKind::Click, "com.apple.TextEdit") }), Response::Located { frame: Some(_) }));
+    }
+
+    #[test]
+    fn observing_needs_the_permissions_and_takes_nothing_while_shared() {
+        let (mut s, _) = service(None);
+        let look = |s: &mut Service<Fake>, text, sharing| s.handle(Request::Observe { text, sharing });
+        // Accessibility only: titles, no text.
+        assert!(matches!(look(&mut s, false, false), Response::Observed { outcome: Outcome::Seen(_) }));
+        assert!(matches!(look(&mut s, true, false), Response::Missing { permission: Permission::ScreenRecording, .. }));
+        s.caps.permissions = vec![(Permission::Accessibility, Access::Denied), (Permission::ScreenRecording, Access::Granted)];
+        assert!(matches!(look(&mut s, false, false), Response::Missing { permission: Permission::Accessibility, .. }));
+        s.caps.permissions = vec![(Permission::Accessibility, Access::Granted), (Permission::ScreenRecording, Access::Granted)];
+        assert!(matches!(look(&mut s, true, true), Response::Observed { outcome: Outcome::Skipped { why: Skip::ScreenSharing } }));
+        assert!(matches!(look(&mut s, true, false), Response::Observed { outcome: Outcome::Seen(_) }));
+        // The never-touch list goes along, and only what was allowed ran.
+        assert_eq!(s.caps.done, ["observe false", "observe true"]);
+        assert_eq!(s.caps.lists, 2);
     }
 
     #[test]

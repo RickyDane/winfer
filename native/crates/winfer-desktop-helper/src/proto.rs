@@ -16,7 +16,7 @@ use winfer_core::jarvis_policy::{
 };
 
 /// The protocol's version; the app and the helper come from the same build, so they must match.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 /// The largest frame either side accepts (screenshots come later and are scaled down).
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 
@@ -156,6 +156,10 @@ pub enum Request {
     /// Where an allowed computer action will land (its element's frame), so the overlay can show
     /// it first. Acts on nothing.
     Locate { action: ProposedAction },
+    /// Observation (the level the user chose): one filtered look at the front window — its app
+    /// and title, with `text` also the text on it. `sharing`: the app sees the screen being
+    /// shared or presented.
+    Observe { text: bool, sharing: bool },
     /// What only winfer's UI produces.
     Ui(UiRequest),
 }
@@ -207,6 +211,8 @@ pub enum Response {
     Pending { requests: Vec<ConfirmRequest> },
     Ok,
     Error { message: String },
+    /// What [`Request::Observe`] saw (never a picture), or why it took nothing.
+    Observed { outcome: winfer_core::observe::Outcome },
     /// The calendar's events, as [`Request::CalendarEvents`] asked.
     CalendarEvents { events: Vec<winfer_core::proactive::calendar::CalEvent> },
 }

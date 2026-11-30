@@ -69,6 +69,8 @@ pub(super) enum Act {
     Dismiss,
     PanelHeight(f32),
     Card(u32, card::CardAct),
+    /// "Should I remember …?": keep (`Some(true)`), discard, or later (`None`).
+    Remember(String, Option<bool>),
     /// Allow (`true`) or Don't on one of Jarvis's questions.
     Approve(winfer_core::jarvis_policy::RequestId, bool),
     /// The permission card: open System Settings (true) or not now.
@@ -350,18 +352,23 @@ impl Root {
     /// The menu bar item: there in desktop mode, and in any mode while the user draws or Jarvis
     /// controls the computer.
     fn sync_tray(&mut self, cx: &mut Context<Self>) {
+        let watching = self.menu_watching(cx);
+        let settings = self.observe_settings(cx);
+        // Watched, or paused at a level that watches: the menu bar says so and can change it.
+        let eye = settings.level >= winfer_core::observe::Level::Apps;
         let prefs = self.desktop_prefs(cx);
         let marking = self.desktop.overlays.drawing();
         let controlling = self.desktop.computer.active();
-        let menu = (self.desktop.active || marking || controlling).then(|| {
-            let mut menu = model::tray_menu(prefs.on, prefs.muted, self.menu_listening(cx));
+        let menu = (self.desktop.active || marking || controlling || eye).then(|| {
+            let mut menu = model::tray_menu(prefs.on, prefs.muted, self.menu_listening(cx), watching);
             if marking {
                 menu = model::marking_menu(menu);
             }
             if controlling { model::control_menu(menu) } else { menu }
         });
-        let mark = if controlling { desktop::TrayMark::Control } else if marking { desktop::TrayMark::Drawing } else { desktop::TrayMark::None };
-        // The mark goes with the menu's first lines, so this catches the icon too.
+        let seeing = eye && watching.is_some_and(|w| !w.paused);
+        let mark = if controlling { desktop::TrayMark::Control } else if marking { desktop::TrayMark::Drawing } else if seeing { desktop::TrayMark::Watching } else { desktop::TrayMark::None };
+        // The mark goes with the menu's lines, so this catches the icon too.
         if self.desktop.tray != menu {
             desktop::platform().set_tray(menu.as_deref(), mark);
             self.desktop.tray = menu;
@@ -538,6 +545,19 @@ impl Root {
             Pick::AllLocal => self.set_all_local(!crate::local_tier::on(), cx),
             Pick::StopDrawing => self.stop_drawing(cx),
             Pick::StopControl => self.computer_stop(cx),
+            Pick::ShowWatching => {
+                if self.desktop.active {
+                    self.observing.listing = !self.observing.listing;
+                    self.desktop.dismissed = false;
+                    self.refresh_companions(cx);
+                } else {
+                    self.show_main(window, cx);
+                    self.execute(Command::Settings(Some("jarvis".into())), window, cx);
+                }
+            }
+            Pick::PauseWatching(how) => self.pause_watching(how, cx),
+            Pick::ResumeWatching => self.resume_watching(cx),
+            Pick::Privacy => self.toggle_privacy(cx),
         }
     }
 
@@ -575,7 +595,7 @@ impl Root {
             }
             Act::Menu => {
                 let prefs = self.desktop_prefs(cx);
-                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on(), self.listen_correctable(), self.desktop.overlays.drawing(), self.menu_listening(cx)));
+                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on(), self.listen_correctable(), self.desktop.overlays.drawing(), self.menu_listening(cx), self.menu_watching(cx)));
             }
             Act::Pick(pick) => self.desktop_pick(pick, window, cx),
             Act::Say(text) => {
@@ -599,6 +619,17 @@ impl Root {
                 self.desktop.expanded = false;
                 self.desktop.typing = false;
                 self.desktop.notice = None;
+                self.observing.listing = false;
+                if let Some((id, _)) = self.remember_question() {
+                    self.postpone_suggestion(&id, cx);
+                }
+                self.refresh_companions(cx);
+            }
+            Act::Remember(id, answer) => {
+                match answer {
+                    Some(keep) => self.answer_suggestion(&id, keep, cx),
+                    None => self.postpone_suggestion(&id, cx),
+                }
                 self.refresh_companions(cx);
             }
             Act::Card(id, act) => self.card_act(id, act, window, cx),
@@ -664,6 +695,18 @@ impl Root {
         crate::wake::supported().then(|| model::Listening { mode: self.listen_mode(cx), shadow })
     }
 
+    fn menu_watching(&self, cx: &App) -> Option<model::Watching> {
+        let s = self.observe_settings(cx);
+        let now = winfer_core::memory::types::now_ms();
+        (s.level > winfer_core::observe::Level::Off).then(|| model::Watching { level: s.level, paused: s.pause.active(now) })
+    }
+
+    /// The bubble's eye: shown while something outside winfer is observed, or paused at such a
+    /// level.
+    fn eye(&self, cx: &App) -> Option<model::Watching> {
+        self.menu_watching(cx).filter(|w| w.level >= winfer_core::observe::Level::Apps)
+    }
+
     fn desktop_facts(&self, cx: &App) -> Facts {
         let voice = self.voice_facts();
         Facts {
@@ -692,7 +735,7 @@ impl Root {
 
     fn bubble_model(&self, cx: &App) -> BubbleModel {
         let pulse = self.desktop.pulse_until.is_some_and(|until| Instant::now() < until);
-        BubbleModel { pulse, local: crate::local_tier::on(), drawing: self.desktop.overlays.drawing(), controlling: self.desktop.computer.active(), look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
+        BubbleModel { eye: self.eye(cx), pulse, local: crate::local_tier::on(), drawing: self.desktop.overlays.drawing(), controlling: self.desktop.computer.active(), look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
     }
 
     /// What the panel says now.
@@ -737,7 +780,10 @@ impl Root {
         }
         let control = self.computer_status();
         let permission = self.desktop.computer.missing.map(|p| p.label().to_string());
-        let extra = control.is_some() || permission.is_some();
+        let remember = self.remember_question();
+        // The list is only read while it's open.
+        let watching = self.watching_list(cx);
+        let extra = control.is_some() || permission.is_some() || remember.is_some() || watching.is_some();
         let open = model::panel_open(PanelFacts {
             typing: self.desktop.typing,
             expanded: self.desktop.expanded,
@@ -766,7 +812,7 @@ impl Root {
         } else {
             Vec::new()
         };
-        let model = PanelModel { speech, turns, expanded: self.desktop.expanded, typing, talking: self.voice_on(), theme: self.state.read(cx).theme.clone(), confirms, control, permission };
+        let model = PanelModel { speech, turns, expanded: self.desktop.expanded, typing, talking: self.voice_on(), theme: self.state.read(cx).theme.clone(), confirms, control, permission, remember, watching };
         match self.desktop.panel.as_mut() {
             Some((panel, keyboard)) => {
                 if typing && !*keyboard {

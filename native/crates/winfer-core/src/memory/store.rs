@@ -645,6 +645,12 @@ impl MemoryStore {
         Ok(self.suggestions.take(suggestion_id)?.is_some())
     }
 
+    /// Discards every pending suggestion that came from the screen ("forget everything you
+    /// saw"); how many there were.
+    pub fn dismiss_screen_suggestions(&mut self) -> Result<usize, MemoryError> {
+        self.suggestions.take_screen()
+    }
+
     /// Returns all non-expired pending suggestions in the local buffer.
     pub fn pending_suggestions(&mut self) -> Result<Vec<Suggestion>, MemoryError> {
         self.pending_suggestions_at(now_ms())

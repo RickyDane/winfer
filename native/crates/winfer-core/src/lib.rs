@@ -16,6 +16,7 @@ pub mod layout;
 pub mod machine;
 pub mod memory;
 pub mod model;
+pub mod observe;
 pub mod proactive;
 pub mod question;
 pub mod quota;

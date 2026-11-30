@@ -164,6 +164,17 @@ impl SuggestionBuffer {
         Ok(Some(item))
     }
 
+    /// Removes every suggestion derived from the screen. Returns the number removed.
+    pub fn take_screen(&mut self) -> Result<usize, MemoryError> {
+        let before = self.items.len();
+        self.items.retain(|s| !s.from_screen);
+        let removed = before - self.items.len();
+        if removed > 0 {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
     fn save(&self) -> Result<(), MemoryError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
