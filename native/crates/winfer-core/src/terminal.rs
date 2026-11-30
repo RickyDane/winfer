@@ -598,7 +598,15 @@ pub fn file_from_uri(uri: &str) -> Option<(String, Option<usize>)> {
     let rest = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("vscode://file"))?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     let decoded = url::Url::parse(&format!("file://{rest}")).ok().and_then(|u| u.to_file_path().ok()).map_or(rest.to_string(), |p| p.display().to_string());
-    Some(split_position(&decoded))
+    Some(split_position(&crate::folders::strip_drive_slash(&decoded)))
+}
+
+/// A tool's `path` argument as a path: a `file://` URI or `/C:/x` made plain.
+pub fn tool_path(path: &str) -> String {
+    match path.strip_prefix("file://") {
+        Some(_) => file_from_uri(path).map_or_else(|| path.to_string(), |(p, _)| p),
+        None => crate::folders::strip_drive_slash(path).into_owned(),
+    }
 }
 
 /// Takes `:line`, `:line:col`, `:from-to` or `#L12` off the end of a path.
@@ -715,7 +723,8 @@ pub fn spawn(session: Arc<Session>, pane: Pane, settings: SpawnSettings, events:
         if pane.wants_worktree && pane.worktree.is_none() {
             let required = pane.race_id.is_some();
             // Named after its task, else its first prompt, else its workspace (the pane's title).
-            let work = pane.task_goal.clone().or_else(|| pane.prompt.clone());
+            // A local-only pane's branch (any agent can list it) isn't named after its prompt.
+            let work = pane.task_goal.clone().or_else(|| pane.prompt.clone()).filter(|_| !pane.local_only);
             let created = winfer_backend::worktree::worktree_create_named(backend::app().clone(), pane.cwd.clone(), work, pane.title.clone()).await;
             let info = created.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())).map(|v| serde_json::from_value::<Option<crate::model::WorktreeInfo>>(v).unwrap_or(None));
             match info {
@@ -867,6 +876,11 @@ mod tests {
     #[test]
     fn file_uris_parse() {
         assert_eq!(file_from_uri("file:///a/b.md"), Some(("/a/b.md".to_string(), None)));
+        // Windows drive paths, wherever the link is clicked.
+        for (uri, want) in [("file:///C:/a/b.png", "C:/a/b.png"), ("file:///c%3A/a", "c:/a"), ("file://localhost/C:/a", "C:/a")] {
+            let (path, line) = file_from_uri(uri).unwrap();
+            assert_eq!((path.replace('\\', "/"), line), (want.to_string(), None), "{uri}");
+        }
         assert_eq!(file_from_uri("vscode://file/a/b.md:7:2"), Some(("/a/b.md".to_string(), Some(7))));
     }
 

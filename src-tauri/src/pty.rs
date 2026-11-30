@@ -472,12 +472,32 @@ fn console_host(cmd: &CommandBuilder) -> (CommandBuilder, String) {
     (host, serde_json::to_string(&args).unwrap_or_default())
 }
 
+/// Home's conductor.
+const CONDUCTOR_PANE: &str = "home-orch";
+
+/// How a winfer code pane is narrowed while "Alles lokal" is on: Home's conductor, and the
+/// agents it starts on a local model. `None`: not at all (the user's own cloud agents go on).
+fn local_pane(provider_id: &str, pane_id: &str, model: Option<&str>) -> Result<Option<&'static [&'static str]>, String> {
+    if provider_id != "winfer" || !crate::net_lock::locked() {
+        return Ok(None);
+    }
+    let local = model.is_some_and(|m| m == "local" || m.starts_with("local/"));
+    if pane_id == CONDUCTOR_PANE {
+        if !local {
+            return Err("“Alles lokal” is on: Home only runs on a local model.".into());
+        }
+        return Ok(Some(&[crate::net_lock::LOCAL_ENV, crate::net_lock::CONDUCTOR_ENV]));
+    }
+    Ok(local.then_some(&[crate::net_lock::LOCAL_ENV]))
+}
+
 /// The command for a pane, and whether its start prompt has to be typed in rather than passed
 /// as an argument.
 fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBuilder, bool), String> {
     let mut provider = providers::find(&req.provider_id)
         .ok_or_else(|| format!("unknown provider: {}", req.provider_id))?;
 
+    let local = local_pane(&req.provider_id, &req.pane_id, req.model.as_deref())?;
     let mut type_prompt = false;
     // Set after the login environment, which they'd otherwise be overwritten by.
     let mut agent_env = Vec::new();
@@ -487,7 +507,7 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
                 Vec::new()
             } else {
                 // In a project indexed with codegraph, its own server replaces the kb_* tools it covers.
-                let codegraph = mcp::codegraph_server(&resolve_cwd(req.cwd.as_deref()));
+                let codegraph = mcp::codegraph_server(&resolve_cwd(req.cwd.as_deref())).filter(|_| local.is_none());
                 let mut hidden = req.hidden_tools.clone();
                 if codegraph.is_some() {
                     hidden.extend(mcp::CODEGRAPH_COVERS.map(String::from));
@@ -500,7 +520,7 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
                 mcp::winfer_server(&req.pane_id, &hidden)
                     .into_iter()
                     .chain(codegraph)
-                    .chain(cdp_url.map(|url| mcp::browser_server(browser::playwright_server(url), &req.hidden_tools, &req.pane_id)))
+                    .chain(cdp_url.filter(|_| local.is_none()).map(|url| mcp::browser_server(browser::playwright_server(url), &req.hidden_tools, &req.pane_id)))
                     .collect()
             };
             let launcher = crate::env::launcher(command)
@@ -617,6 +637,13 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
     }
     for (key, value) in agent_env {
         cmd.env(key, value);
+    }
+    // Never inherited, only set for the panes they're meant for.
+    for key in [crate::net_lock::LOCAL_ENV, crate::net_lock::CONDUCTOR_ENV] {
+        cmd.env_remove(key);
+    }
+    for key in local.unwrap_or_default() {
+        cmd.env(key, "1");
     }
     for (key, value) in crate::accounts::env_for(req.account.as_deref()) {
         cmd.env(key, value);

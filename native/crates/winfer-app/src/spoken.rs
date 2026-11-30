@@ -1,15 +1,17 @@
-//! Spoken updates: a short sentence through Fish Audio when something important happens (an agent
+//! Spoken updates: a short sentence through Fish Audio or the local voice (`local_voice` says
+//! which) when something important happens (an agent
 //! finished, needs the user or failed; a Home task is ready, needs the user, failed or reported).
 //! Events coalesce for a few seconds, an LLM rewrites the batch into one or two human sentences
 //! (a template when it can't), and one worker thread speaks them, one at a time. The UI side is
 //! `ui/spoken_ui.rs`.
 //!
 //! Everything winfer says goes through the one speaker here: spoken updates and live voice's
-//! replies (text from the Realtime model, spoken sentence by sentence in the same Fish voice). Live
+//! replies (text from the Realtime model, spoken sentence by sentence in the same voice). Live
 //! replies come first; a spoken update waits for them, or is dropped once stale.
 
 use winfer_core::proactive::Source;
 use winfer_core::reminders::{PREFIX, is_reminder_event};
+use crate::local_voice::{self, Plan};
 use crate::voice::resample::{Resampler, downmix};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -662,13 +664,13 @@ fn speak(batch: &[Event], config: &Config) {
         let events: Vec<String> = batch.iter().map(|e| format!("{:?}({})", e.kind, e.task.clone().or(e.pane.map(|n| format!("pane {n}"))).unwrap_or_else(|| e.source.chars().take(16).collect()))).collect();
         format!("batch of {}: {}", batch.len(), events.join(", "))
     });
-    let Some(key) = api_key() else {
+    if local_voice::plan_for(config.lang, has_api_key()) == Plan::Silent {
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
-            eprintln!("spoken updates: no Fish Audio API key saved (Settings → Voice → Spoken updates); staying quiet");
+            eprintln!("spoken updates: no voice to say them with (Settings → Voice: a Fish Audio API key or the local voice); staying quiet");
         }
         return;
-    };
+    }
     let started = Instant::now();
     let (text, by) = words(batch, config);
     trace(|| format!("text by {by} ({} ms, {}): {text}", started.elapsed().as_millis(), config.lang));
@@ -678,14 +680,32 @@ fn speak(batch: &[Event], config: &Config) {
     if crate::playback::stopped_since(mark) {
         return;
     }
-    let voice = voice_or_default(&config.voice);
-    let tts = Instant::now();
-    match fish_tts(&key, voice, model_or_default(&config.model), &text).and_then(|mp3| {
-        trace(|| format!("fish: {} bytes in {} ms", mp3.len(), tts.elapsed().as_millis()));
-        play(&mp3, mark)
-    }) {
-        Ok(()) => {}
-        Err(e) => eprintln!("spoken updates: {e}"),
+    let key = api_key();
+    // Asked again: writing the text took a moment.
+    let said = match (local_voice::plan_for(config.lang, key.is_some()), key) {
+        (Plan::Fish { or_local }, Some(key)) => {
+            let tts = Instant::now();
+            match fish_tts(&key, voice_or_default(&config.voice), model_or_default(&config.model), &text) {
+                Ok(mp3) => {
+                    trace(|| format!("fish: {} bytes in {} ms", mp3.len(), tts.elapsed().as_millis()));
+                    play(&mp3, mark)
+                }
+                Err(e) => {
+                    local_voice::fish_failed();
+                    if or_local {
+                        eprintln!("spoken updates: {e}; using the local voice");
+                        play_local(config.lang, &text, mark)
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+        (Plan::Local, _) => play_local(config.lang, &text, mark),
+        _ => Ok(()),
+    };
+    if let Err(e) = said {
+        eprintln!("spoken updates: {e}");
     }
 }
 
@@ -759,6 +779,11 @@ pub fn speak_test(key: Option<String>, voice: &str, model: &str, lang: &str) -> 
     play(&mp3, crate::playback::stops())
 }
 
+/// Settings' test of the local voice: speaks `lang`'s test sentence with it. Blocks until heard.
+pub fn speak_local_test(lang: &str) -> Result<(), String> {
+    play_local(lang, test_sentence(lang), crate::playback::stops())
+}
+
 pub fn test_sentence(lang: &str) -> &'static str {
     if lang == "de" { TEST_SENTENCE_DE } else { TEST_SENTENCE }
 }
@@ -815,6 +840,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
 
 /// One answer from OpenAI's Responses API with an API key.
 fn openai_respond(key: &str, instructions: &str, input: &str) -> Result<String, String> {
+    winfer_backend::net_lock::check("https://api.openai.com/v1/responses", "OpenAI")?;
     let body = json!({ "model": API_MODEL, "instructions": instructions, "input": input, "store": false });
     let mut res = agent(Duration::from_secs(25))
         .post("https://api.openai.com/v1/responses")
@@ -859,6 +885,7 @@ fn fish_tts_with(agent: &ureq::Agent, key: &str, reference_id: &str, model: &str
         body["latency"] = json!(l);
     }
     let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    winfer_backend::net_lock::check(FISH_URL, "Fish Audio")?;
     let mut res = agent
         .post(FISH_URL)
         .header("Authorization", &format!("Bearer {key}"))
@@ -926,11 +953,43 @@ fn play(mp3: &[u8], mark: u64) -> Result<(), String> {
     if crate::playback::stopped_since(mark) {
         return Ok(());
     }
-    let (done_tx, done) = mpsc::channel::<()>();
-    speaker().push_update(Clip { samples: mono, rate, epoch: 0, done: Some(done_tx), ack: false }, mark);
-    // The speaker drops the sender when the clip ended (played, cut off or dropped as stale).
-    let _ = done.recv();
+    // Over once the speaker drops the sender (played, cut off or dropped as stale).
+    let _ = queue_update(mono, rate, mark).recv();
     Ok(())
+}
+
+/// Queues a spoken update's audio. The receiver hears `()` if it was cut off while playing, and
+/// is disconnected once it's over.
+fn queue_update(samples: Vec<f32>, rate: u32, mark: u64) -> mpsc::Receiver<()> {
+    let (done_tx, done) = mpsc::channel::<()>();
+    speaker().push_update(Clip { samples, rate, epoch: 0, done: Some(done_tx), ack: false }, mark);
+    done
+}
+
+/// Speaks `text` as a spoken update in the local voice, a sentence at a time: the next one is made
+/// while one plays. The rest isn't said after a barge-in or once a live reply cut in.
+fn play_local(lang: &str, text: &str, mark: u64) -> Result<(), String> {
+    let mut playing: Option<mpsc::Receiver<()>> = None;
+    let mut failed = None;
+    for piece in local_voice::chunks(text) {
+        let started = Instant::now();
+        let (samples, rate) = match local_voice::synthesize(lang, &piece) {
+            Ok(audio) => audio,
+            Err(e) => {
+                failed = Some(e);
+                continue;
+            }
+        };
+        trace(|| format!("local voice: {:.1} s of audio in {} ms", samples.len() as f64 / rate.max(1) as f64, started.elapsed().as_millis()));
+        if playing.take().is_some_and(|before| before.recv().is_ok()) || crate::playback::stopped_since(mark) {
+            return Ok(());
+        }
+        playing = Some(queue_update(samples, rate, mark));
+    }
+    if let Some(last) = playing {
+        let _ = last.recv();
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 // ───────────────────────── live replies ─────────────────────────
@@ -1120,6 +1179,8 @@ const PIECE_TIMEOUT: Duration = Duration::from_secs(15);
 struct Job {
     slot: u64,
     text: String,
+    /// "de" or "en": the local voice that would say it.
+    lang: &'static str,
     mark: u64,
     epoch: u64,
     voice: String,
@@ -1158,25 +1219,37 @@ fn jobs() -> &'static Mutex<Sender<Job>> {
 }
 
 /// The piece's audio; none once it's stale (checked again after the slow call, so a cut-off reply
-/// isn't decoded or queued).
+/// isn't queued).
 fn fetch_piece(agent: &ureq::Agent, job: &Job) -> Option<Clip> {
     if stale(job.mark, job.epoch) {
         return None;
     }
-    let key = api_key()?;
     let started = Instant::now();
-    let mp3 = fish_tts_with(agent, &key, voice_or_default(&job.voice), model_or_default(&job.model), &job.text, Some("balanced")).map_err(|e| eprintln!("live voice: {e}")).ok()?;
+    let (samples, rate) = piece_audio(agent, job).map_err(|e| eprintln!("live voice: {e}")).ok()?;
     if stale(job.mark, job.epoch) {
         return None;
     }
-    let (samples, rate) = decode_mp3(&mp3).map_err(|e| eprintln!("live voice: {e}")).ok()?;
     trace(|| format!("live piece in {} ms ({:.1} s): {}", started.elapsed().as_millis(), samples.len() as f64 / rate.max(1) as f64, job.text));
     Some(Clip { samples, rate, epoch: job.epoch, done: None, ack: false })
 }
 
-/// Whether live replies can be spoken (there's a Fish Audio key).
-pub fn live_can_speak() -> bool {
-    api_key().is_some()
+/// The piece from whoever is to say it: Fish Audio, with the local voice behind it, or that alone.
+fn piece_audio(agent: &ureq::Agent, job: &Job) -> Result<(Vec<f32>, u32), String> {
+    let key = api_key();
+    match (local_voice::plan_for(job.lang, key.is_some()), key) {
+        (Plan::Fish { or_local }, Some(key)) => fish_tts_with(agent, &key, voice_or_default(&job.voice), model_or_default(&job.model), &job.text, Some("balanced"))
+            .and_then(|mp3| decode_mp3(&mp3))
+            .or_else(|e| {
+                local_voice::fish_failed();
+                if !or_local || stale(job.mark, job.epoch) {
+                    return Err(e);
+                }
+                eprintln!("live voice: {e}; using the local voice");
+                local_voice::synthesize(job.lang, &job.text)
+            }),
+        (Plan::Local, _) => local_voice::synthesize(job.lang, &job.text),
+        _ => Err("no voice to speak with".into()),
+    }
 }
 
 /// A new live voice session: only it may [`live_cut_for`] and [`live_hold_for`] from now on.
@@ -1184,17 +1257,18 @@ pub fn live_session() -> u64 {
     LIVE_SESSION.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-/// Speaks a piece of a live reply (from [`Sentences`]) in `voice`, after the pieces before it;
-/// dropped if the user talks over winfer after `mark`. Nothing without a Fish key.
-pub fn live_say(piece: &str, mark: u64, voice: &str, model: &str) {
+/// Speaks a piece of a live reply (from [`Sentences`]) in `lang`, after the pieces before it: in
+/// the Fish voice `voice` or in the local one; dropped if the user talks over winfer after `mark`.
+/// Nothing when there's no voice for it.
+pub fn live_say(piece: &str, lang: &'static str, mark: u64, voice: &str, model: &str) {
     let text = speakable(piece);
-    if text.is_empty() || !live_can_speak() {
+    if text.is_empty() || local_voice::plan_for(lang, has_api_key()) == Plan::Silent {
         return;
     }
     let epoch = LIVE_EPOCH.load(Ordering::SeqCst);
-    // Its place in the queue now; filled when Fish answers (in any order).
+    // Its place in the queue now; filled when its audio is there (in any order).
     let Some(slot) = speaker().queue.lock().ok().map(|mut q| q.reserve(mark, epoch, Instant::now())) else { return };
-    let sent = jobs().lock().ok().is_some_and(|tx| tx.send(Job { slot, text, mark, epoch, voice: voice.to_string(), model: model.to_string() }).is_ok());
+    let sent = jobs().lock().ok().is_some_and(|tx| tx.send(Job { slot, text, lang, mark, epoch, voice: voice.to_string(), model: model.to_string() }).is_ok());
     if !sent && let Ok(mut q) = speaker().queue.lock() {
         q.fill(slot, None);
     }
@@ -1242,6 +1316,12 @@ fn ack_file(dir: &std::path::Path, voice: &str, model: &str, lang: &str, phrase:
     dir.join(format!("{lang}-{:016x}.mp3", h.finish()))
 }
 
+/// The local voice's acknowledgements are kept apart from Fish's, in memory only (made in no
+/// time): this names one.
+fn local_ack(lang: &str, phrase: &str) -> std::path::PathBuf {
+    ["local-voice", local_voice::voices::for_language(lang).id, phrase].iter().collect()
+}
+
 fn ack_dir() -> std::path::PathBuf {
     crate::backend::data_dir().join("voice-acks")
 }
@@ -1276,7 +1356,12 @@ pub fn ack(lang: &str, voice: &str, model: &str) -> bool {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let phrases = acks(lang);
     let phrase = phrases[NEXT.fetch_add(1, Ordering::Relaxed) as usize % phrases.len()];
-    let Some((samples, rate)) = ack_clip(&ack_file(&dir, &voice, &model, lang, phrase)) else {
+    let path = match local_voice::plan_for(lang, has_api_key()) {
+        Plan::Local => local_ack(lang, phrase),
+        Plan::Fish { .. } => ack_file(&dir, &voice, &model, lang, phrase),
+        Plan::Silent => return false,
+    };
+    let Some((samples, rate)) = ack_clip(&path) else {
         warm_acks(dir, model, vec![(lang.to_string(), voice)]);
         return false;
     };
@@ -1297,8 +1382,8 @@ pub fn warm_acks_for(voice_en: &str, voice_de: &str, model: &str) {
     warm_acks(ack_dir(), model_or_default(model).to_string(), langs);
 }
 
-/// Loads the acknowledgements into memory, rendering those not on disk yet (once at a time; none
-/// rendered without a key).
+/// Loads the acknowledgements into memory, rendering those not there yet (once at a time; Fish's
+/// none without a key). With the local voice this also loads it, ahead of the first reply.
 fn warm_acks(dir: std::path::PathBuf, model: String, langs: Vec<(String, String)>) {
     static WARMING: AtomicBool = AtomicBool::new(false);
     if WARMING.swap(true, Ordering::SeqCst) {
@@ -1307,6 +1392,24 @@ fn warm_acks(dir: std::path::PathBuf, model: String, langs: Vec<(String, String)
     std::thread::spawn(move || {
         let mut key = None;
         for (lang, voice, phrase) in langs.iter().flat_map(|(l, v)| acks(l).iter().map(move |p| (l.as_str(), v.as_str(), *p))) {
+            let plan = local_voice::plan_for(lang, has_api_key());
+            if plan == Plan::Local {
+                let path = local_ack(lang, phrase);
+                if ack_clip(&path).is_none() {
+                    match local_voice::synthesize(lang, phrase) {
+                        Ok((samples, rate)) => {
+                            if let Ok(mut clips) = ack_clips().lock() {
+                                clips.insert(path, (Arc::new(samples), rate));
+                            }
+                        }
+                        Err(e) => eprintln!("voice: couldn't render an acknowledgement: {e}"),
+                    }
+                }
+                continue;
+            }
+            if plan == Plan::Silent {
+                continue;
+            }
             let path = ack_file(&dir, voice, &model, lang, phrase);
             if ack_clip(&path).is_some() {
                 continue;
@@ -1456,7 +1559,8 @@ struct Clip {
     rate: u32,
     /// Live clips: the [`LIVE_EPOCH`] they belong to.
     epoch: u64,
-    /// Dropped when the clip is over (a spoken update waits on it).
+    /// Told when the clip is cut off while playing, dropped when it's over (a spoken update waits
+    /// on it).
     done: Option<Sender<()>>,
     /// An instant acknowledgement: it gives way once the answer is ready to play.
     ack: bool,
@@ -1630,6 +1734,9 @@ fn speak_loop() {
                 why = STALLED;
             }
             if !why.is_empty() {
+                if let Some(done) = &clip.done {
+                    let _ = done.send(());
+                }
                 out.cut();
                 break;
             }
@@ -2126,11 +2233,11 @@ mod tests {
         live_hold_for(session, true);
         for delta in ["Two agents are ", "running right now, one is building ", "the app. The other waits for you. Want me to open it?"] {
             for piece in sentences.push(delta) {
-                live_say(&piece, mark, "", "");
+                live_say(&piece, "en", mark, "", "");
             }
             std::thread::sleep(Duration::from_millis(80));
         }
-        live_say(&sentences.finish().unwrap_or_default(), mark, "", "");
+        live_say(&sentences.finish().unwrap_or_default(), "en", mark, "", "");
         live_hold_for(session, false);
         while !crate::playback::is_playing() {
             assert!(started.elapsed() < Duration::from_secs(15), "nothing played");

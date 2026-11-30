@@ -535,6 +535,7 @@ impl Root {
                 self.tidy_cards(cx);
             }
             Pick::Draw => self.toggle_drawing(cx),
+            Pick::AllLocal => self.set_all_local(!crate::local_tier::on(), cx),
             Pick::StopDrawing => self.stop_drawing(cx),
             Pick::StopControl => self.computer_stop(cx),
         }
@@ -691,7 +692,7 @@ impl Root {
 
     fn bubble_model(&self, cx: &App) -> BubbleModel {
         let pulse = self.desktop.pulse_until.is_some_and(|until| Instant::now() < until);
-        BubbleModel { pulse, drawing: self.desktop.overlays.drawing(), controlling: self.desktop.computer.active(), look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
+        BubbleModel { pulse, local: crate::local_tier::on(), drawing: self.desktop.overlays.drawing(), controlling: self.desktop.computer.active(), look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
     }
 
     /// What the panel says now.

@@ -312,5 +312,6 @@ pub(super) fn markdown_image(uri: &SharedUri, cwd: Option<&str>) -> ImageSource 
         return ImageSource::from(uri.clone());
     }
     let path = super::viewer::percent_decode(u.trim_start_matches("file://"));
+    let path = winfer_core::folders::strip_drive_slash(&path);
     ImageSource::from(media::resolve(&path, Path::new(cwd.filter(|c| !c.is_empty()).unwrap_or("/"))))
 }

@@ -120,6 +120,7 @@ fn run(cmd: &mut Command) -> Result<String, String> {
 /// which ship with macOS and Windows 10+.
 pub fn install(managed_dir: &Path) -> Result<Executable, String> {
     const FEED: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+    crate::net_lock::check(FEED, "the Chrome download")?;
     let feed: serde_json::Value =
         serde_json::from_str(&run(Command::new("curl").args(["-fsSL", FEED]))?)
             .map_err(|e| format!("bad Chrome for Testing feed: {e}"))?;

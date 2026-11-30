@@ -265,6 +265,16 @@ pub fn switched_notice(from: Option<&str>, to: &str, reset_at: Option<i64>, prov
     format!("Account \"{from}\" is out of usage{until}; continuing on \"{}\".", crate::accounts::label(to))
 }
 
+/// The account an agent is on: `current`, else the default sign-in.
+pub fn account_id(provider: &str, current: Option<&str>) -> String {
+    current.map_or_else(|| crate::accounts::default_id(provider), String::from)
+}
+
+/// The event for a move to `to` off `from`, which is out of usage.
+pub fn ran_out(provider: &str, from: Option<&str>, to: &str) -> Ev {
+    Ev::Account { id: to.to_string(), from: Some(account_id(provider, from)) }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -290,15 +300,22 @@ const RESUME_MARGIN_MS: i64 = 60_000;
 /// When the CLI doesn't say when its limit resets: try again after this long.
 const UNKNOWN_RESET_WAIT_MS: i64 = 30 * 60_000;
 
+/// While waiting, how often to look for another account with usage left again: one may have
+/// reset (or been added) long before the one the session is on.
+pub const RECHECK_MS: i64 = 30_000;
+
 /// Every account is out of usage (Settings → WinferCode → Resume after usage limits): the session
 /// waits for the limit to reset, holding the messages sent meanwhile, then continues and sends
-/// them one at a time, each once the agent is done with the one before.
+/// them one at a time, each once the agent is done with the one before. It stops waiting as soon
+/// as another account has usage (see [`RECHECK_MS`]).
 #[derive(Default)]
 pub struct LimitWait {
     /// When to continue (unix ms), while waiting.
     until: Option<i64>,
     /// Messages to send, oldest first.
     held: std::collections::VecDeque<UserMsg>,
+    /// When the other accounts were last looked at (unix ms).
+    checked: i64,
 }
 
 impl LimitWait {
@@ -317,6 +334,7 @@ impl LimitWait {
         let known = reset.filter(|&r| r > now);
         let until = known.map_or(now + UNKNOWN_RESET_WAIT_MS, |r| r + RESUME_MARGIN_MS);
         self.until = Some(until);
+        self.checked = now;
         let when = match known {
             Some(_) => format!("the limit resets in {}", in_time(until)),
             None => format!("the limit's reset time isn't known, so winfer tries again in {}", in_time(until)),
@@ -331,7 +349,24 @@ impl LimitWait {
 
     /// How long the bridge may wait for its next message before it's time to continue.
     pub fn timeout(&self) -> Option<std::time::Duration> {
-        self.until.map(|u| std::time::Duration::from_millis((u - now_ms()).max(0) as u64))
+        let now = now_ms();
+        self.until.map(|u| std::time::Duration::from_millis((u.min(self.checked + RECHECK_MS) - now).max(0) as u64))
+    }
+
+    /// Whether it's time to look for another account again (true once per [`RECHECK_MS`]).
+    pub fn recheck(&mut self, now: i64) -> bool {
+        let due = self.waiting() && now - self.checked >= RECHECK_MS;
+        if due {
+            self.checked = now;
+        }
+        due
+    }
+
+    /// Stops waiting because the session moves to another account; held messages still follow.
+    pub fn cancel(&mut self, events: &Events) {
+        if self.until.take().is_some() {
+            self.emit(events);
+        }
     }
 
     /// Whether it's time to continue.
@@ -537,6 +572,11 @@ pub fn start(kind: Kind, mut opts: Opts, events: Events) -> Handle {
             if !preloaded.is_empty() {
                 let _ = events.send(super::event::Ev::Skills(preloaded));
             }
+        }
+        // The one place every backend starts: while "Alles lokal" is on, only the local one.
+        if kind != Kind::Local && crate::net_lock::locked() {
+            let _ = events.send(super::event::Ev::Exited(format!("“Alles lokal” is on: {} isn't started, only a local model (local/…).", kind.id())));
+            return;
         }
         match kind {
         Kind::ChatGpt => chatgpt::run(opts, rx, events),
@@ -937,6 +977,29 @@ mod limit_wait_tests {
     }
 
     #[test]
+    fn a_wait_looks_for_another_account_and_can_be_cancelled() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut w = LimitWait::default();
+        assert!(!w.recheck(now_ms() + 3_600_000), "nothing to look for while not waiting");
+        w.start(Some(now_ms() + 3_600_000), &tx);
+        // The bridge wakes for the next look long before the reset.
+        assert!(w.timeout().unwrap() <= std::time::Duration::from_millis(super::RECHECK_MS as u64));
+        let now = now_ms();
+        assert!(!w.recheck(now));
+        assert!(w.recheck(now + super::RECHECK_MS));
+        assert!(!w.recheck(now + super::RECHECK_MS + 1), "once per interval");
+        // A move away keeps the queued messages for after it.
+        assert!(w.intercept(Cmd::Send(msg("later")), &tx).is_none());
+        // A move asked for reaches the bridge even while waiting.
+        assert!(matches!(w.intercept(Cmd::Failover("claude:default".into()), &tx), Some(Cmd::Failover(_))));
+        states(&rx);
+        w.cancel(&tx);
+        assert!(!w.waiting() && !w.due());
+        assert_eq!(states(&rx), vec![(None, 1)]);
+        assert_eq!(w.next(&tx).map(|m| m.text), Some("later".to_string()));
+    }
+
+    #[test]
     fn holds_messages_until_the_reset_then_sends_them_in_order() {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut w = LimitWait::default();
@@ -969,7 +1032,7 @@ mod limit_wait_tests {
         let mut w = LimitWait::default();
         w.start(None, &tx);
         // An unknown reset tries again in a while.
-        assert!(w.timeout().is_some_and(|t| t.as_secs() > 25 * 60));
+        assert!(w.until.is_some_and(|u| u - now_ms() > 25 * 60_000));
         let _ = w.intercept(Cmd::Send(msg("a")), &tx);
         assert!(w.intercept(Cmd::Interrupt, &tx).is_none(), "nothing runs to interrupt");
         assert!(!w.waiting() && w.next(&tx).is_none());

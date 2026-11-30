@@ -78,7 +78,7 @@ impl ImageSpec {
         } else if raw.contains("://") && !raw.starts_with("file://") {
             return Err(format!("`{raw}` isn't a file or an http(s) URL"));
         } else {
-            Source::Path(raw.trim_start_matches("file://").to_string())
+            Source::Path(crate::files::strip_drive_slash(raw.trim_start_matches("file://")).into_owned())
         };
         Ok(Self { source, caption: text(v, "caption"), alt: text(v, "alt") })
     }
@@ -130,6 +130,7 @@ fn fetch(spec: &ImageSpec, cwd: &Path) -> Result<Vec<u8>, String> {
             std::fs::read(&file).map_err(|e| format!("can't read {}: {e}", file.display()))
         }
         Source::Url(url) => {
+            crate::net_lock::check(url, "an image download")?;
             let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).http_status_as_error(false).build().into();
             let mut res = agent.get(url).call().map_err(|e| format!("couldn't download {url}: {e}"))?;
             if !res.status().is_success() {

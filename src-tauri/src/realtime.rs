@@ -45,6 +45,7 @@ fn parse_secret(body: &Value) -> Option<(String, u64)> {
 
 /// (status, body) of one client_secrets request with `token`.
 fn request(token: &str, body: &Value) -> Result<(u16, Value), String> {
+    crate::net_lock::check(CLIENT_SECRETS_URL, "OpenAI Realtime")?;
     let mut res = crate::chatgpt::http()
         .post(CLIENT_SECRETS_URL)
         .header("Authorization", &format!("Bearer {token}"))

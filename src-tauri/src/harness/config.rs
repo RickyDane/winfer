@@ -209,6 +209,14 @@ pub fn mcp_servers(config: &Config) -> serde_json::Map<String, Value> {
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
         .unwrap_or_default();
+    // "Alles lokal": none of the user's own servers (they may reach anywhere); the conductor
+    // only winfer's.
+    if crate::net_lock::locked() {
+        if crate::net_lock::conductor() {
+            servers.retain(|name, _| name == "winfer");
+        }
+        return servers;
+    }
     for (k, v) in &config.mcp_servers {
         servers.insert(k.clone(), v.clone());
     }

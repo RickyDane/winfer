@@ -78,7 +78,13 @@ impl Root {
         crate::spoken::Voices::from_settings(self.state.read(cx).rest.get("voice"))
     }
 
+    /// Who speaks (Settings → Voice), told to the speaker before it's asked to.
+    pub(super) fn apply_voice_engine(&self, cx: &App) {
+        crate::local_voice::apply_settings(self.state.read(cx).rest.get("voice"));
+    }
+
     fn warm_acks(&self, cx: &App) {
+        self.apply_voice_engine(cx);
         let voices = self.fish_voices(cx);
         crate::spoken::warm_acks_for(voices.for_language("en"), voices.for_language("de"), &self.voice_setting("fishModel", cx));
     }
@@ -126,6 +132,10 @@ impl Root {
         if !spoken_waiting {
             // Whatever was spoken before is over: this one's answer isn't read aloud.
             self.voice.talk.cut();
+        }
+        if let Some(on) = crate::local_tier::command(text) {
+            self.set_all_local(on, cx);
+            return Ok(());
         }
         self.listen_addressed();
         // Typed to Jarvis is addressed: a yes or no answers his open question (jarvis_ui.rs).
@@ -194,7 +204,7 @@ impl Root {
         self.warm_acks(cx);
         let wait = if follow_up { ears::FOLLOW_UP } else { ears::WAIT_SPEECH };
         let terms = self.speech_terms(cx);
-        if self.voice_setting("stt", cx) == "openai" {
+        if self.voice_setting("stt", cx) == "openai" && !crate::local_tier::on() {
             self.voice_record(wait, terms, cx);
         } else {
             self.voice_dictate(wait, terms, cx);
@@ -204,6 +214,12 @@ impl Root {
 
     /// On the device (SFSpeechRecognizer, Windows.Media.SpeechRecognition).
     fn voice_dictate(&mut self, wait: Duration, terms: Vec<String>, cx: &mut Context<Self>) {
+        // Windows' recognizer may use Microsoft's service.
+        if crate::local_tier::on() && !cfg!(target_os = "macos") {
+            self.voice.ear = Ear::Off;
+            self.toast("“Alles lokal” has no on-device speech recognition on this system yet.", cx);
+            return;
+        }
         if !crate::dictation::supported() {
             self.voice.ear = Ear::Off;
             self.toast("Speech recognition isn't available on this system.", cx);
@@ -455,6 +471,12 @@ impl Root {
     /// Home works it's passed on the way a typed message is), acknowledged aloud unless Home is
     /// already on a voice request.
     pub(super) fn voice_submit(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(on) = crate::local_tier::command(text) {
+            self.voice.heard.clear();
+            self.set_all_local(on, cx);
+            crate::wake::cue();
+            return;
+        }
         // About listening itself: done here, never sent on.
         match crate::listen::command(text, &self.wake_phrase(cx)) {
             Some(crate::listen::Command::Switch(mode)) => {
@@ -511,6 +533,7 @@ impl Root {
         // Once while Home is on voice requests, never again for one sent meanwhile.
         if asked.ack {
             let lang = crate::spoken::language([text.as_str()]);
+            self.apply_voice_engine(cx);
             if !crate::spoken::ack(lang, self.fish_voices(cx).for_language(lang), &self.voice_setting("fishModel", cx)) {
                 crate::wake::cue();
             }
@@ -526,14 +549,15 @@ impl Root {
         self.voice.talk.cut();
     }
 
-    /// Speaks `pieces` of a reply in their language's Fish voice (dropped once the user talks
-    /// over them).
+    /// Speaks `pieces` of a reply in their language's voice (dropped once the user talks over
+    /// them).
     fn voice_say(&mut self, pieces: Vec<String>, mark: u64, cx: &App) {
         let lang = crate::spoken::language_of(&pieces.join(" "), self.voice.asked.as_deref());
         let (voices, model) = (self.fish_voices(cx), self.voice_setting("fishModel", cx));
         let voice = voices.for_language(lang);
+        self.apply_voice_engine(cx);
         for p in pieces {
-            crate::spoken::live_say(&p, mark, voice, &model);
+            crate::spoken::live_say(&p, lang, mark, voice, &model);
         }
     }
 

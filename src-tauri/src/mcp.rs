@@ -372,6 +372,11 @@ fn all_tools(env: &(String, String, String)) -> Value {
         let extra = extra.into_iter().filter(|t| t["name"].is_string() && !builtin.contains(&t["name"]));
         list.as_array_mut().unwrap().extend(extra);
     }
+    if let Ok(only) = std::env::var(crate::net_lock::TOOLS_ENV)
+        && let Some(list) = list.as_array_mut()
+    {
+        list.retain(|t| t["name"].as_str().is_some_and(|n| crate::net_lock::listed(&only, n)));
+    }
     list
 }
 
@@ -413,7 +418,14 @@ fn handle(message: &Value, env: &(String, String, String)) -> Option<Value> {
     } else {
         None
     };
+    // "Alles lokal": a tool that isn't offered isn't run either.
+    let refused = (method == "tools/call")
+        .then(|| message["params"]["name"].as_str().unwrap_or_default())
+        .zip(std::env::var(crate::net_lock::TOOLS_ENV).ok())
+        .filter(|(name, only)| !crate::net_lock::listed(only, name))
+        .map(|(name, _)| format!("{name} isn't available when everything runs locally."));
     let result = match method {
+        "tools/call" if refused.is_some() => json!({ "content": [{ "type": "text", "text": refused }], "isError": true }),
         "initialize" => json!({
             "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": { "tools": { "listChanged": false } },
@@ -535,6 +547,9 @@ pub fn winfer_server(pane_id: &str, hidden: &[String]) -> Option<Server> {
     ];
     if !hidden.is_empty() {
         env.push((HIDE_ENV, hidden.join(",")));
+    }
+    if GATED_PANES.contains(&pane_id) && crate::net_lock::locked() {
+        env.push((crate::net_lock::TOOLS_ENV, crate::net_lock::conductor_tools()));
     }
     Some(Server { name: "winfer", command: exe.to_string_lossy().into_owned(), args: vec!["mcp-stdio".into()], env })
 }

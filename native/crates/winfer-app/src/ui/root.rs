@@ -1,7 +1,7 @@
 //! The main window (port of `src/app/AppShell.tsx`): title bar, sidebar, tiled panes, side panel.
 
 use crate::backend;
-use crate::code::session::CodeModel;
+use crate::code::session::{CodeEvent, CodeModel};
 use crate::ui::code_view::{CodeView, OpenLink};
 use crate::model::layout::{self, DropSide, LayoutNode, SplitDir, leaves};
 use crate::model::{AddPane, AgentStatus, AppState, Pane, SidePanel, View};
@@ -69,10 +69,16 @@ mod cleanup;
 mod landing;
 #[path = "accounts.rs"]
 mod accounts;
+#[path = "failover.rs"]
+mod failover;
 #[path = "usage_page.rs"]
 mod usage_page;
 #[path = "settings_more.rs"]
 mod settings_more;
+#[path = "local_tier_ui.rs"]
+mod local_tier_ui;
+#[path = "local_voice_ui.rs"]
+mod local_voice_ui;
 #[path = "settings_resets.rs"]
 pub mod settings_resets;
 #[path = "settings_plugins.rs"]
@@ -562,6 +568,7 @@ impl Root {
                     this.deliver_bg_notes(cx);
                     this.tick_home(cx);
                     this.tick_memory(cx);
+                    this.mark_local_chats(cx);
                     this.tick_proactive(cx);
                     this.tick_spoken(cx);
                     this.expire_questions(cx);
@@ -888,6 +895,13 @@ impl Root {
         self.code_models.insert(id.to_string(), model.clone());
         let pane_id = id.to_string();
         cx.observe(&model, move |this, _, cx| this.on_code_changed(&pane_id, cx)).detach();
+        let pane_id = id.to_string();
+        cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| {
+            if let CodeEvent::Switched { from, to } = event {
+                this.on_code_switched(&pane_id, from, to, cx);
+            }
+        })
+        .detach();
         Some(model)
     }
 
@@ -906,6 +920,7 @@ impl Root {
                 let (name, line) = crate::code::links::split_line(href);
                 // Agents write spaces in link targets as %20: look up the real path.
                 let path = crate::ui::viewer::percent_decode(name.trim_start_matches("file://"));
+                let path = winfer_core::folders::strip_drive_slash(&path).into_owned();
                 let is_remote = this.state.read(cx).pane(&pane).is_some_and(|p| p.remote.is_some());
                 // A local file the chat named: straight into the viewer.
                 if !is_remote && std::path::Path::new(&path).is_absolute() && std::path::Path::new(&path).is_file() {
@@ -1094,7 +1109,8 @@ impl Root {
                         None => (None, self.side_terminal_pane(&pane_id, cx).map_or_else(|| "~".to_string(), |p| p.cwd), None),
                     }
                 };
-                let is_absolute = path.starts_with('/') || path.starts_with('~');
+                let path = winfer_core::folders::strip_drive_slash(&path).into_owned();
+                let is_absolute = winfer_core::folders::is_absolute_anywhere(&path);
                 if let Some(remote) = remote {
                     cx.spawn(async move |this, cx| {
                         let query = path.clone();

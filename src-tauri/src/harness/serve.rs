@@ -111,6 +111,9 @@ impl Serve {
             account: backend::account_for(self.kind, self.saved.account.as_deref()),
         };
         self.saved.account = opts.account.clone();
+        // Which account it runs on, if its agent has accounts (empty: not an account's agent).
+        let account = opts.account.as_deref().unwrap_or_default();
+        out(&json!({ "type": "account", "id": account, "label": if account.is_empty() { String::new() } else { crate::accounts::label(account) } }));
         self.handle = Some(backend::start(self.kind, opts, etx));
         self.busy = false;
     }
@@ -133,6 +136,7 @@ impl Serve {
         }
         self.saved.updated = session::now();
         self.saved.model = self.spec();
+        self.saved.local_only |= crate::net_lock::locked();
         session::save(&self.saved);
     }
 
@@ -169,7 +173,10 @@ impl Serve {
 
     /// Picks up a saved session: the web UI gets its transcript, the backend its conversation.
     fn restore(&mut self, saved: Saved) {
-        let (kind, model) = backend::parse_spec(&saved.model);
+        let (mut kind, mut model) = backend::parse_spec(&saved.model);
+        if session::is_local(&saved) && kind != Kind::Local {
+            (kind, model) = (Kind::Local, String::new());
+        }
         self.kind = kind;
         self.model = model;
         self.actual_model.clear();
@@ -276,7 +283,7 @@ impl Serve {
             }
             Ev::Mode(mode) => self.mode = mode,
             Ev::Model(model) => self.actual_model = model,
-            Ev::Account(id) => {
+            Ev::Account { id, .. } => {
                 self.saved.account = Some(id);
                 self.save();
             }
@@ -411,6 +418,10 @@ impl Serve {
 
     fn switch_model(&mut self, spec: &str) {
         let (kind, model) = backend::parse_spec(spec);
+        if kind != backend::Kind::Local && (crate::net_lock::locked() || session::is_local(&self.saved)) {
+            out(&json!({ "type": "notice", "text": "This chat stays on local models (“Alles lokal”). Start a new chat for a cloud model." }));
+            return;
+        }
         let spec = format!("{}/{}", kind.id(), model);
         Config::update(|c| c.model = spec.clone());
         if kind == self.kind {
@@ -575,6 +586,7 @@ impl Serve {
                 let cwd = self.cwd.clone();
                 std::thread::spawn(move || out(&json!({ "type": "files", "files": project_files(&cwd) })));
             }
+            "failover" => self.send(Cmd::Failover(s("account"))),
             "interrupt" => {
                 self.send(Cmd::Interrupt);
                 hook("interrupted", json!({ "session_id": self.saved.id }));

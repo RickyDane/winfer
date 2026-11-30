@@ -48,6 +48,17 @@ mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 libc = "0.2.190"
 # Checks an update's signature against the Tauri app's updater key (see updates.rs).
 minisign-verify = "0.2"
+# Checks a downloaded local voice against its pinned hashes (local_voice/voices.rs).
+sha2 = "0.10"
+
+# Jarvis's local voice. Apache-2.0 and, from 2.0 on, without espeak-ng/piper-phonemize (both GPL):
+# nothing GPL is linked. Its build script downloads the static libraries from the sherpa-onnx release.
+[target.'cfg(target_os = "macos")'.dependencies]
+sherpa-onnx = { version = "=2.0.3", optional = true }
+
+[features]
+default = ["local-tts"]
+local-tts = ["dep:sherpa-onnx"]
 
 [target.'cfg(windows)'.dependencies]
 # The Win32 ones are for the updater's UAC prompt (updates.rs).

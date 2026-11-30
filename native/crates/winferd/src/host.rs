@@ -1234,7 +1234,7 @@ impl Host {
                 }
             }
             "open_file" => {
-                let path = a["path"].as_str().unwrap_or_default().trim().to_string();
+                let path = winfer_core::terminal::tool_path(a["path"].as_str().unwrap_or_default().trim());
                 if path.is_empty() {
                     Err("path is empty".into())
                 } else {

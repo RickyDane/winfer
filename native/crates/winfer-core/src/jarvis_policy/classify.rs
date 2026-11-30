@@ -133,6 +133,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "mute_updates",
     "approve_agent",
     "interrupt_agent",
+    "failover_agent",
     "change_model",
     "load_recipe",
     "toggle_worktrees",

@@ -108,6 +108,10 @@ pub struct Pane {
     /// Another machine's pane shown here (Winfer Connect); its process runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteRef>,
+    /// Started or written to by "Alles lokal" (Jarvis's local conductor, or such an agent): no
+    /// cloud model gets what's in it. The user sees it like any other pane.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
     #[serde(skip)]
     pub workspace_id: String,
     #[serde(skip)]
@@ -275,6 +279,8 @@ pub struct ViewerDocs {
 /// Saved settings. Settings this build doesn't use yet stay in `rest`, so saving never drops them.
 #[derive(Clone, Debug, Default)]
 pub struct AppState {
+    /// Set while a call of "Alles lokal" runs: the panes it adds are local-only.
+    pub adding_local_only: bool,
     pub hydrated: bool,
     pub providers: Vec<AgentProvider>,
     pub workspaces: Vec<Workspace>,
@@ -332,12 +338,12 @@ pub struct AppState {
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 27] = [
+const OWNED_UI: [&str; 28] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
-    "recentSessions", "paneTasks", "sessionTitles", "activeView", "remoteTiles",
+    "recentSessions", "paneTasks", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
 ];
 
 #[derive(Clone, Debug)]
@@ -517,6 +523,11 @@ impl AppState {
                 p.remote = Some(r.clone());
             }
         }
+        // Also not a column of the panes table.
+        let local: Vec<String> = ui.get("localOnlyPanes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        for p in workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()) {
+            p.local_only |= local.contains(&p.id);
+        }
         let remote: HashMap<String, RemoteWorkspace> = ui.get("remoteWorkspaces").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         for w in &mut workspaces {
             if let Some(r) = remote.get(&w.id) {
@@ -524,6 +535,8 @@ impl AppState {
             }
         }
         self.rest = ui.into_iter().filter(|(k, _)| !OWNED_UI.contains(&k.as_str())).collect();
+        // "Alles lokal" holds before anything asks the network.
+        winfer_backend::net_lock::set_locked(self.rest.get("voice").is_some_and(|v| v["allesLokal"] == true));
         self.workspaces = workspaces;
         self.sync_overview();
         self.restore_tasks();
@@ -555,6 +568,7 @@ impl AppState {
             "pageTabIconsOnly": self.page_tab_icons_only, "recentSessions": recent, "paneTasks": tasks,
             "sessionTitles": self.session_titles,
             "remoteTiles": self.all_panes().filter_map(|p| Some((p.id.clone(), p.remote.clone()?))).collect::<HashMap<_, _>>(),
+            "localOnlyPanes": self.all_panes().filter(|p| p.local_only).map(|p| p.id.clone()).collect::<Vec<_>>(),
             "remoteWorkspaces": self.workspaces.iter().filter_map(|w| Some((w.id.clone(), w.remote.clone()?))).collect::<HashMap<_, _>>(),
         });
         ui.extend(owned.as_object().unwrap().clone());
@@ -633,6 +647,12 @@ impl AppState {
     }
 
     /// What to call a pane in lists.
+    /// [`Self::pane_label`] for an agent on a cloud model: a local-only pane's title (it may
+    /// quote its prompt) is only its provider.
+    pub fn cloud_label(&self, pane: &Pane) -> String {
+        if pane.local_only { self.provider_name(&pane.provider) } else { self.pane_label(pane) }
+    }
+
     pub fn pane_label(&self, pane: &Pane) -> String {
         let task = self.pane_tasks.get(&pane.id);
         let session = pane.session_id.as_ref().and_then(|s| self.session_titles.get(s));
@@ -802,6 +822,7 @@ impl AppState {
                 attachments: opts.attachments,
                 model,
                 effort: opts.effort,
+                local_only: self.adding_local_only,
                 ..Default::default()
             });
             let target = opts.split_from.or(if background { None } else { focused });
@@ -1045,6 +1066,29 @@ mod tests {
         let mut back = AppState::new();
         back.hydrate(out);
         assert_eq!(back.pane(&id).unwrap().remote.as_ref().map(|r| r.pane.as_str()), Some("p-1"));
+    }
+
+    #[test]
+    fn local_only_panes_survive_the_store_and_hide_their_prompt_from_cloud_agents() {
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        let cloud = s.add_pane("claude", AddPane { prompt: Some("fix the login".into()), ..Default::default() });
+        s.adding_local_only = true;
+        let local = s.add_pane("winfer", AddPane { prompt: Some("my diagnosis".into()), ..Default::default() });
+        s.adding_local_only = false;
+        let of = |s: &AppState, id: &str| s.pane(id).unwrap().clone();
+        assert!(of(&s, &local).local_only && !of(&s, &cloud).local_only);
+        assert!(!s.cloud_label(&of(&s, &local)).contains("diagnosis"));
+        assert!(s.pane_label(&of(&s, &local)).contains("diagnosis"), "the user still sees it");
+        assert!(s.cloud_label(&of(&s, &cloud)).contains("login"));
+        let mut out = s.snapshot();
+        // The store's panes table keeps no `localOnly`.
+        for p in out["workspaces"][0]["panes"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove("localOnly");
+        }
+        let mut back = AppState::new();
+        back.hydrate(out);
+        assert!(of(&back, &local).local_only && !of(&back, &cloud).local_only);
     }
 
     #[test]

@@ -372,6 +372,23 @@ mod tests {
     }
 
     #[test]
+    fn alles_lokal_offers_no_input_and_no_pictures() {
+        use winfer_core::jarvis_policy::CapabilityProfile;
+        let mut tools = agent_tools();
+        tools.extend(super::super::sketch::agent_tools());
+        CapabilityProfile::local(false).retain_offered(&mut tools);
+        let mut left: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).filter(|n| n.starts_with("computer_") || *n == "desktop_marked_picture").collect();
+        left.sort_unstable();
+        // Reading the UI and opening apps only: no clicks, typing, keys, scrolling or pictures.
+        assert_eq!(left, ["computer_open_app", "computer_screen_text", "computer_ui_tree"]);
+        // A local model that sees images gets screenshots too.
+        let mut vision = agent_tools();
+        CapabilityProfile::local(true).retain_offered(&mut vision);
+        assert!(vision.iter().any(|t| t["name"] == "computer_screenshot"));
+        assert!(!vision.iter().any(|t| t["name"] == "computer_click"));
+    }
+
+    #[test]
     fn tree_results_give_refs_and_open_drops_them() {
         let mut refs = Refs::default();
         let result = json!({ "app": "Mail", "bundle_id": "com.apple.mail", "window": "Inbox", "nodes": [{ "id": "3.1", "depth": 0, "role": "AXButton", "label": "Send", "actions": ["AXPress"] }], "truncated": false });
