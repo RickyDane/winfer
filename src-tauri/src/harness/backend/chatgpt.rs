@@ -161,6 +161,56 @@ struct Shared {
     bg_owner: String,
     /// Talks to the local model server (local.rs), not OpenAI.
     local: Option<super::local::Local>,
+    /// Pictures MCP tools returned (a `computer_screenshot`), by call id, until their output is
+    /// built; then when each output got its picture, so it goes after [`PICTURE_TTL`].
+    pictures: Mutex<HashMap<String, Vec<mcp_client::Image>>>,
+    picture_times: Mutex<Vec<(String, std::time::Instant)>>,
+}
+
+/// How long a picture from a tool stays in the conversation (plan 4.3: screen pictures live in
+/// memory only, at most 60 s). It is never saved with the session.
+const PICTURE_TTL: Duration = Duration::from_secs(60);
+const PICTURE_GONE: &str = "[The picture was here; screen pictures are dropped after 60 s and never saved. Take a new one if needed.]";
+
+/// A tool call's output item: text, or with pictures (Responses API `input_image` parts) when
+/// the model takes them.
+fn call_output(call_id: &Value, text: String, images: &[mcp_client::Image], pictures: bool) -> Value {
+    if images.is_empty() {
+        return json!({ "type": "function_call_output", "call_id": call_id, "output": text });
+    }
+    if !pictures {
+        let note = format!("{text}\n[{} picture(s) left out: this model takes text only.]", images.len());
+        return json!({ "type": "function_call_output", "call_id": call_id, "output": note });
+    }
+    let mut parts = vec![json!({ "type": "input_text", "text": text })];
+    parts.extend(images.iter().map(|i| json!({ "type": "input_image", "image_url": format!("data:{};base64,{}", i.mime, i.data) })));
+    json!({ "type": "function_call_output", "call_id": call_id, "output": parts })
+}
+
+/// Drops the pictures of tool outputs (`only`: of these call ids; else all), leaving a note.
+fn drop_pictures(items: &mut [Value], only: Option<&HashSet<String>>) {
+    for item in items.iter_mut().filter(|i| i["type"] == "function_call_output") {
+        if only.is_some_and(|ids| !ids.contains(item["call_id"].as_str().unwrap_or_default())) {
+            continue;
+        }
+        if let Some(parts) = item["output"].as_array_mut()
+            && parts.iter().any(|p| p["type"] == "input_image")
+        {
+            parts.retain(|p| p["type"] != "input_image");
+            parts.push(json!({ "type": "input_text", "text": PICTURE_GONE }));
+        }
+    }
+}
+
+/// Pictures older than [`PICTURE_TTL`] leave the conversation (and their time entries go).
+fn expire_pictures(shared: &Shared, items: &mut [Value]) {
+    let now = std::time::Instant::now();
+    let mut times = shared.picture_times.lock().unwrap();
+    let old: HashSet<String> = times.iter().filter(|(_, t)| now.duration_since(*t) >= PICTURE_TTL).map(|(id, _)| id.clone()).collect();
+    if !old.is_empty() {
+        drop_pictures(items, Some(&old));
+        times.retain(|(id, _)| !old.contains(id));
+    }
 }
 
 /// A subagent's own conversation.
@@ -248,6 +298,8 @@ pub(super) fn run_with(opts: Opts, rx: Receiver<In>, events: Events, local: Opti
         steer: Mutex::new(Vec::new()),
         bg_owner: format!("code-{}", new_id()),
         local,
+        pictures: Mutex::new(HashMap::new()),
+        picture_times: Mutex::new(Vec::new()),
     });
     let _ = events.send(Ev::Session(session));
     let _ = events.send(Ev::Model(shared.state.lock().unwrap().model.clone()));
@@ -459,7 +511,10 @@ fn save_setup(id: &str, instructions: &str, tools: &[Value], mcp: Option<&Value>
 fn save_items(id: &str, items: &[Value]) {
     let path = session_path(id);
     let _ = std::fs::create_dir_all(path.parent().unwrap());
-    if let Ok(text) = serde_json::to_string(items) {
+    // Pictures from tools stay in memory (plan 4.3).
+    let mut kept = items.to_vec();
+    drop_pictures(&mut kept, None);
+    if let Ok(text) = serde_json::to_string(&kept) {
         let _ = std::fs::write(path, text);
     }
 }
@@ -718,7 +773,7 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
         let _ = start.join();
     }
     let (body, model) = {
-        let st = shared.state.lock().unwrap();
+        let mut st = shared.state.lock().unwrap();
         let mut tools = match (tools_on, sub) {
             (false, _) => Vec::new(),
             (true, Some(_)) => tools::definitions(),
@@ -734,8 +789,15 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
         tools.extend(meta);
         let (instructions, input, cache_key) = match sub {
             // Subagents on one model share a cache key: their instructions and tools are the same.
-            Some(s) => (s.instructions.as_str(), json!(*s.items.lock().unwrap()), format!("{}-agents-{}", shared.session, s.model)),
-            None => (shared.instructions.as_str(), json!(st.items), shared.session.clone()),
+            Some(s) => {
+                let mut items = s.items.lock().unwrap();
+                expire_pictures(shared, &mut items);
+                (s.instructions.as_str(), json!(*items), format!("{}-agents-{}", shared.session, s.model))
+            }
+            None => {
+                expire_pictures(shared, &mut st.items);
+                (shared.instructions.as_str(), json!(st.items), shared.session.clone())
+            }
         };
         let (model, effort) = match sub {
             Some(s) => (&s.model, &s.effort),
@@ -1141,7 +1203,14 @@ fn run_calls(shared: &Arc<Shared>, calls: &[Value], sub: Option<&Sub>) {
         } else {
             vec![run_call(shared, &calls[i], sub)]
         };
-        let items = calls[i..j].iter().zip(outputs).map(|(call, output)| json!({ "type": "function_call_output", "call_id": call["call_id"], "output": output }));
+        let items = calls[i..j].iter().zip(outputs).map(|(call, output)| {
+            let id = call["call_id"].as_str().unwrap_or_default().to_string();
+            let images = shared.pictures.lock().unwrap().remove(&id).unwrap_or_default();
+            if !images.is_empty() && shared.local.is_none() {
+                shared.picture_times.lock().unwrap().push((id, std::time::Instant::now()));
+            }
+            call_output(&call["call_id"], output, &images, shared.local.is_none())
+        });
         push_items(shared, sub, items.collect::<Vec<_>>());
         i = j;
     }
@@ -1267,11 +1336,14 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
 
     if let Some((server, tool)) = mcp {
         let mut servers = shared.mcp.lock().unwrap();
-        let (ok, text) = match servers.iter_mut().find(|s| s.name == server) {
-            Some(s) if tool.is_empty() => (true, s.schemas()),
-            Some(s) => s.call_tool(&tool, args["args"].clone()),
-            None => (false, format!("no MCP server {server}")),
+        let (ok, text, images) = match servers.iter_mut().find(|s| s.name == server) {
+            Some(s) if tool.is_empty() => (true, s.schemas(), Vec::new()),
+            Some(s) => s.call_tool_content(&tool, args["args"].clone()),
+            None => (false, format!("no MCP server {server}"), Vec::new()),
         };
+        if !images.is_empty() {
+            shared.pictures.lock().unwrap().insert(id.clone(), images);
+        }
         let text = tools::clip(&text, 10_000);
         card(Ev::ToolEnd { id, ok, output: text.clone(), diff: None });
         return text;
@@ -1784,6 +1856,34 @@ mod tests {
         assert_eq!(trim_stale(&mut items, 6), 0);
     }
 
+    #[test]
+    fn screenshots_reach_gpt_models_as_pictures_and_never_the_session_file() {
+        let shot = vec![mcp_client::Image { mime: "image/jpeg".into(), data: "QUJD".into() }];
+        let out = call_output(&json!("c1"), "Screenshot, 2×2 pixels.".into(), &shot, true);
+        assert_eq!(out["output"][0], json!({ "type": "input_text", "text": "Screenshot, 2×2 pixels." }));
+        assert_eq!(out["output"][1], json!({ "type": "input_image", "image_url": "data:image/jpeg;base64,QUJD" }));
+        // A local model: text only, with a note.
+        let local = call_output(&json!("c1"), "x".into(), &shot, false);
+        assert!(local["output"].as_str().unwrap().contains("1 picture(s) left out"));
+        assert_eq!(call_output(&json!("c2"), "ok".into(), &[], true)["output"], "ok");
+        // The request's input carries it while it's fresh; after 60 s it's dropped.
+        let (s, _rx, _dir) = shared(Mode::Yolo);
+        let mut items = vec![out.clone(), call_output(&json!("c3"), "y".into(), &shot, true)];
+        s.picture_times.lock().unwrap().push(("c1".into(), std::time::Instant::now() - PICTURE_TTL));
+        s.picture_times.lock().unwrap().push(("c3".into(), std::time::Instant::now()));
+        expire_pictures(&s, &mut items);
+        assert!(!items[0].to_string().contains("input_image") && items[0].to_string().contains("dropped after 60 s"));
+        assert!(items[1].to_string().contains("input_image"));
+        assert_eq!(s.picture_times.lock().unwrap().len(), 1);
+        // Saving never writes a picture.
+        let id = format!("pictures-{}", new_id());
+        save_items(&id, &items);
+        let saved = std::fs::read_to_string(session_path(&id)).unwrap();
+        let _ = std::fs::remove_file(session_path(&id));
+        assert!(!saved.contains("QUJD") && !saved.contains("input_image"));
+        assert!(items[1].to_string().contains("input_image"), "the conversation in memory keeps it");
+    }
+
     fn shared(mode: Mode) -> (Arc<Shared>, Receiver<Ev>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("winfer-agent-test-{}", new_id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1828,6 +1928,8 @@ mod tests {
         steer: Mutex::new(Vec::new()),
             bg_owner: String::new(),
             local: None,
+            pictures: Mutex::new(HashMap::new()),
+            picture_times: Mutex::new(Vec::new()),
         });
         (shared, rx, dir)
     }

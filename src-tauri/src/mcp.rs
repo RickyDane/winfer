@@ -1054,6 +1054,46 @@ pub fn agent_env(provider_id: &str, servers: &[Server], plugin: Option<&str>, au
 #[cfg(test)]
 mod tests {
 
+    /// What Claude models (`claude -p --mcp-config`) and Gemini models (`agy`, `.agents/mcp_config.json`)
+    /// under WinferCode talk to: winfer's MCP stdio server. A screenshot the app answers with
+    /// leaves it as an MCP image block, which both CLIs hand to their model as a picture.
+    #[test]
+    fn a_computer_screenshot_leaves_the_stdio_server_as_an_image_block() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hook = listener.local_addr().unwrap().to_string();
+        let app = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Headers, then the body by Content-Length.
+            let body_at = loop {
+                let n = conn.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..body_at]).to_ascii_lowercase();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
+            while buf.len() < body_at + len {
+                let n = conn.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let call: Value = serde_json::from_slice(&buf[body_at..body_at + len]).unwrap();
+            assert_eq!(call["tool"], "computer_screenshot");
+            let reply = json!({ "ok": true, "text": format!("Screenshot, 2×2 pixels.\n{IMAGE_MARKER}image/png;base64,iVBORw0K]") }).to_string();
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        });
+        let message = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "computer_screenshot", "arguments": { "intent": "look" } } });
+        let out = handle(&message, &(hook, "token".into(), "conductor".into())).unwrap();
+        app.join().unwrap();
+        let content = &out["result"]["content"];
+        assert_eq!(content[0], json!({ "type": "text", "text": "Screenshot, 2×2 pixels." }));
+        assert_eq!(content[1], json!({ "type": "image", "data": "iVBORw0K", "mimeType": "image/png" }));
+        assert_eq!(out["result"]["isError"], false);
+    }
+
     #[test]
     fn screenshots_reach_the_agent_as_images() {
         let text = format!("Screenshot, 2×2 pixels.\n{IMAGE_MARKER}image/jpeg;base64,QUJD]");
