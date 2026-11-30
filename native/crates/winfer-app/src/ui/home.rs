@@ -1264,7 +1264,11 @@ impl Root {
 
     /// An orchestrator follows `pane_id`: it hears when that agent finishes or needs something.
     pub(super) fn home_owns(&mut self, orch_pane: &str, pane_id: &str, cx: &App) {
-        let status = self.state.read(cx).pane(pane_id).map_or(AgentStatus::Idle, |p| p.status);
+        let (status, hidden) = self.state.read(cx).pane(pane_id).map_or((AgentStatus::Idle, false), |p| (p.status, p.local_only));
+        // Its answers would go into a cloud orchestrator's chat.
+        if hidden && !self.orch(orch_pane).is_some_and(|o| o.local) {
+            return;
+        }
         if let Some(o) = self.orch_mut(orch_pane) {
             o.owned.entry(pane_id.to_string()).or_insert_with(|| Watch::new(status));
         }
@@ -2792,7 +2796,7 @@ mod tests {
         assert!(remote_pane_open(&t, None, false), "offline: unknown");
         let mut mirror = Mirror { loaded: true, ..Default::default() };
         assert!(!remote_pane_open(&t, Some(&mirror), false));
-        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None };
+        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false };
         mirror.panes.push(pane);
         assert!(remote_pane_open(&t, Some(&mirror), false));
         // Not seen yet: found by its title, or still starting.

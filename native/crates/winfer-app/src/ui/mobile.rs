@@ -385,7 +385,7 @@ impl Root {
         let config = self.chat(&pane.id).map(|m| chat_config(&m.read(cx).state));
         let background = self.mobile_bg_items(&pane.id, cx);
         json!({
-            "id": pane.id, "title": s.pane_label(pane),
+            "id": pane.id, "title": s.pane_label(pane), "localOnly": pane.local_only,
             "workspace": s.workspaces.iter().find(|w| w.id == pane.workspace_id).map_or("", |w| w.name.as_str()),
             "workspaceId": pane.workspace_id, "archived": pane.archived, "cwd": pane.cwd,
             "provider": if pane.provider == "shell" { None } else { Some(pane.provider.clone()) },

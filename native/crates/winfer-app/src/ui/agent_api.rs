@@ -155,7 +155,15 @@ impl Root {
             let ok = result.is_ok();
             return respond(&id, ok, result.unwrap_or_else(|e| e));
         }
-        match self.run_tool(&id, &tool, &pane_id, &args, window, cx) {
+        // Panes added by a call of "Alles lokal" are local-only from their start.
+        let local = self.caller_local(&pane_id, cx);
+        self.state.update(cx, |s, _| s.adding_local_only = local);
+        let outcome = self.run_tool(&id, &tool, &pane_id, &args, window, cx);
+        self.state.update(cx, |s, _| s.adding_local_only = false);
+        if !matches!(outcome, Outcome::Done(Err(_))) {
+            self.mark_written(&pane_id, &tool, &args, cx);
+        }
+        match outcome {
             Outcome::Done(Ok(text)) => respond(&id, true, text),
             Outcome::Done(Err(text)) => respond(&id, false, text),
             Outcome::Later => {}
@@ -197,6 +205,9 @@ impl Root {
         } else {
             a
         };
+        if let Err(why) = self.privacy_gate(pane_id, tool, a, cx) {
+            return Outcome::Done(Err(why));
+        }
         // Jarvis (desktop mode, and computer control): the app checks the call first (jarvis_ui.rs).
         let gated;
         let a = match self.jarvis_gate(pane_id, tool, a, window, cx) {
@@ -462,13 +473,16 @@ impl Root {
                 let s = self.state.read(cx);
                 let home = crate::voice::home_pane(&me.id) == Some(HomePane::Conductor);
                 let named = a["workspace"].as_str().map(str::trim).filter(|w| !w.is_empty());
+                let local_caller = self.caller_local(&me.id, cx);
                 let list = |ws: &Workspace| -> String {
                     let rows: Vec<String> = order(ws)
                         .iter()
                         .enumerate()
                         .map(|(i, p)| {
                             let mut parts = vec![format!("{}. {}", i + 1, s.provider_name(&p.provider)), status_name(p.status).to_string()];
-                            if let Some(t) = &p.worktree {
+                            if p.local_only && !local_caller {
+                                parts.push("local only (hidden from cloud agents)".to_string());
+                            } else if let Some(t) = &p.worktree {
                                 parts.push(format!("branch {}", t.branch));
                             }
                             if p.archived {

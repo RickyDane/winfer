@@ -171,7 +171,7 @@ impl Serve {
     /// Picks up a saved session: the web UI gets its transcript, the backend its conversation.
     fn restore(&mut self, saved: Saved) {
         let (mut kind, mut model) = backend::parse_spec(&saved.model);
-        if saved.local_only && kind != Kind::Local {
+        if session::is_local(&saved) && kind != Kind::Local {
             (kind, model) = (Kind::Local, String::new());
         }
         self.kind = kind;
@@ -415,7 +415,7 @@ impl Serve {
 
     fn switch_model(&mut self, spec: &str) {
         let (kind, model) = backend::parse_spec(spec);
-        if kind != backend::Kind::Local && (crate::net_lock::locked() || self.saved.local_only) {
+        if kind != backend::Kind::Local && (crate::net_lock::locked() || session::is_local(&self.saved)) {
             out(&json!({ "type": "notice", "text": "This chat stays on local models (“Alles lokal”). Start a new chat for a cloud model." }));
             return;
         }

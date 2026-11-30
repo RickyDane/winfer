@@ -51,6 +51,45 @@ impl Root {
         .detach();
     }
 
+    /// Whether the caller of a tool is "Alles lokal": the local conductor, or a local-only agent.
+    pub(super) fn caller_local(&self, pane_id: &str, cx: &App) -> bool {
+        pane_id == CONDUCTOR && crate::local_tier::on() || self.state.read(cx).pane(pane_id).is_some_and(|p| p.local_only)
+    }
+
+    /// Local-only panes: closed to cloud callers, and a local-only agent stays among them.
+    pub(super) fn privacy_gate(&self, pane_id: &str, tool: &str, a: &Value, cx: &App) -> Result<(), String> {
+        let local = self.caller_local(pane_id, cx);
+        let target = (!a["pane"].is_null()).then(|| self.pane_for(pane_id, a, cx)).flatten().map(|p| p.local_only);
+        crate::local_tier::pane_visible(tool, local, target == Some(true))?;
+        if local && pane_id != CONDUCTOR {
+            crate::local_tier::local_agent_admits(tool, a, target)?;
+        }
+        Ok(())
+    }
+
+    /// What the local conductor writes to is local-only from then on.
+    pub(super) fn mark_written(&mut self, pane_id: &str, tool: &str, a: &Value, cx: &mut Context<Self>) {
+        if matches!(tool, "send_to_pane" | "answer_agent")
+            && self.caller_local(pane_id, cx)
+            && let Some(target) = self.pane_for(pane_id, a, cx).map(|p| p.id)
+        {
+            self.update_state(cx, |s| {
+                if let Some(p) = s.pane_mut(&target) {
+                    p.local_only = true;
+                }
+            });
+            self.mark_local_chats(cx);
+        }
+    }
+
+    /// The saved chats of local-only panes are kept from `list_chats` and cloud models.
+    pub(super) fn mark_local_chats(&mut self, cx: &mut Context<Self>) {
+        let chats: Vec<String> = self.state.read(cx).all_panes().filter(|p| p.local_only && p.provider == "winfer" && p.remote.is_none()).filter_map(|p| p.session_id.clone()).collect();
+        for id in chats {
+            winfer_backend::harness::session::mark_local(&id);
+        }
+    }
+
     /// The local conductor's call, checked against the tier: `Ok` with the arguments to run it with.
     pub(super) fn local_gate(&self, pane_id: &str, tool: &str, a: &Value, cx: &App) -> Result<Value, String> {
         let mut a = a.clone();

@@ -104,6 +104,27 @@ pub fn admits(tool: &str, args: &Value, panes: &[bool]) -> Result<(), String> {
     Ok(())
 }
 
+pub const HIDDEN_PANE: &str = "That pane belongs to “Alles lokal”: what's in it stays on local models. The user can open it.";
+
+/// Whether a caller may use `tool` on a pane. `caller_local`: the local conductor or a
+/// local-only agent; `target_local`: the pane's `local_only`.
+pub fn pane_visible(tool: &str, caller_local: bool, target_local: bool) -> Result<(), String> {
+    // What reads a pane, or leads to hearing from it.
+    let reads = matches!(tool, "read_pane" | "send_to_pane" | "answer_agent" | "pane_action" | "show_changes");
+    if reads && target_local && !caller_local { Err(HIDDEN_PANE.into()) } else { Ok(()) }
+}
+
+/// What a local-only agent may not do: hand what it knows to a cloud model. `target_local`:
+/// the pane it writes to, `None` when there is none here.
+pub fn local_agent_admits(tool: &str, args: &Value, target_local: Option<bool>) -> Result<(), String> {
+    match tool {
+        "spawn_agent" | "spawn_panes" => admits(tool, args, &[]),
+        "send_to_pane" | "answer_agent" if target_local != Some(true) => Err("This is a local-only agent: messages only to other local-only panes.".into()),
+        "broadcast" | "spawn_remote_agent" | "review_action" => Err(format!("This is a local-only agent: {tool} could pass its work to a cloud model.")),
+        _ => Ok(()),
+    }
+}
+
 /// A spoken command switching the tier, if that's all `text` says.
 pub fn command(text: &str) -> Option<bool> {
     const ON: &[&str] = &["alles lokal", "alles lokal an", "alles lokal einschalten", "schalte alles lokal ein", "bleib lokal", "ab jetzt alles lokal", "go local", "go fully local", "everything local", "turn on everything local", "switch to everything local"];
@@ -165,6 +186,31 @@ mod tests {
         set_session(&mut rest, false, None);
         assert_eq!(saved_session(&rest, false), None);
         assert_eq!(saved_session(&rest, true).as_deref(), Some("local-1"));
+    }
+
+    #[test]
+    fn cloud_callers_dont_reach_local_only_panes() {
+        for tool in ["read_pane", "send_to_pane", "answer_agent", "pane_action"] {
+            assert!(pane_visible(tool, false, true).is_err(), "{tool}");
+            assert!(pane_visible(tool, true, true).is_ok(), "{tool}");
+            assert!(pane_visible(tool, false, false).is_ok(), "{tool}");
+        }
+        assert!(pane_visible("focus_pane", false, true).is_ok());
+    }
+
+    #[test]
+    fn a_local_only_agent_stays_among_local_ones() {
+        let local = json!({ "provider": "winfer", "model": "local/x" });
+        assert!(local_agent_admits("spawn_agent", &local, None).is_ok());
+        assert!(local_agent_admits("spawn_agent", &json!({ "provider": "claude" }), None).is_err());
+        assert!(local_agent_admits("send_to_pane", &json!({}), Some(true)).is_ok());
+        for target in [Some(false), None] {
+            assert!(local_agent_admits("send_to_pane", &json!({}), target).is_err());
+        }
+        for tool in ["broadcast", "spawn_remote_agent", "review_action"] {
+            assert!(local_agent_admits(tool, &json!({}), None).is_err(), "{tool}");
+        }
+        assert!(local_agent_admits("list_panes", &json!({}), None).is_ok());
     }
 
     #[test]

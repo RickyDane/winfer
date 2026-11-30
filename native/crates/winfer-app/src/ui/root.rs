@@ -566,6 +566,7 @@ impl Root {
                     this.deliver_bg_notes(cx);
                     this.tick_home(cx);
                     this.tick_memory(cx);
+                    this.mark_local_chats(cx);
                     this.tick_proactive(cx);
                     this.tick_spoken(cx);
                     this.expire_questions(cx);
