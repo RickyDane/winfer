@@ -605,7 +605,7 @@ impl Root {
             .child(row("Observe", explain, levels.into_any_element()))
             .child(row("Pause", pause_hint, pause.into_any_element()).border_t_1().border_color(c.border))
             .child(row("Keep observations", "What was seen (apps, titles, projects, sites) stays on this Mac, then is deleted. Pictures and screen text are never saved.".into(), retention.into_any_element()).border_t_1().border_color(c.border))
-            .child(row("Keep Home's chats", "Older chats of Home's orchestrator are deleted. Screen content in tool results isn't saved in winfer's chats at any setting; Claude Code keeps its own session files until then.".into(), chats.into_any_element()).border_t_1().border_color(c.border))
+            .child(row("Keep Home's chats", "Older chats of Home's orchestrator are deleted. Screen content in tool results isn't saved in winfer's chats at any setting; Claude Code's session files are cleaned after each turn where its version allows, else when the session ends.".into(), chats.into_any_element()).border_t_1().border_color(c.border))
             .child(row("Forget", "Everything seen so far.".into(), forget.into_any_element()).border_t_1().border_color(c.border));
 
         let mut suggestions = panel(c).overflow_hidden();

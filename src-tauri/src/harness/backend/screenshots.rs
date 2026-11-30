@@ -1,7 +1,8 @@
 //! Jarvis screenshots are kept at most 60 s (docs/plans/jarvis-desktop.md 4.3). Claude Code writes
 //! every tool result, pictures included, into its session file, so after each turn winfer swaps
-//! the pictures of the Jarvis screenshot tools for a short note. Only sessions winfer started are
-//! touched, and only those pictures: other tool results and user-attached images stay.
+//! the pictures of the Jarvis screenshot tools, and the results of the tools that return screen
+//! content as text, for a short note. Only sessions winfer started are touched, and only those
+//! results: other tool results and user-attached images stay.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -25,6 +26,25 @@ fn is_screenshot_tool(name: &str) -> bool {
     name.strip_prefix("mcp__winfer__").is_some_and(|tool| TOOLS.contains(&tool))
 }
 
+/// The Jarvis tools whose result is screen content as text: it isn't kept at all (plan 4.3).
+const TEXT_TOOLS: [&str; 3] = ["computer_ui_tree", "computer_screen_text", "observation_recent"];
+const TEXT_NOTE: &str = "[screen content: not kept in the saved chat]";
+
+fn is_screen_text_tool(name: &str) -> bool {
+    name.strip_prefix("mcp__winfer__").is_some_and(|tool| TEXT_TOOLS.contains(&tool))
+}
+
+/// The ids of the calls of tools `is` accepts.
+fn calls(parsed: &[Option<Value>], is: fn(&str) -> bool) -> HashSet<String> {
+    parsed
+        .iter()
+        .flatten()
+        .flat_map(blocks)
+        .filter(|b| b["type"] == "tool_use" && b["name"].as_str().is_some_and(is))
+        .filter_map(|b| b["id"].as_str().map(str::to_string))
+        .collect()
+}
+
 /// The content blocks of a message line.
 fn blocks(v: &Value) -> &[Value] {
     match v["message"]["content"].as_array() {
@@ -33,18 +53,14 @@ fn blocks(v: &Value) -> &[Value] {
     }
 }
 
-/// The lines with the Jarvis screenshot pictures replaced by a note, and how many were replaced.
+/// The lines with the Jarvis screenshot pictures and screen text replaced by a note, and how
+/// many were replaced.
 /// Every other line, and every line that isn't JSON, stays byte for byte.
 pub fn strip_lines(text: &str) -> (String, usize) {
     let raw: Vec<&str> = text.split_inclusive('\n').collect();
     let parsed: Vec<Option<Value>> = raw.iter().map(|l| serde_json::from_str(l.trim_end_matches(&['\r', '\n'][..])).ok()).collect();
-    let shots: HashSet<String> = parsed
-        .iter()
-        .flatten()
-        .flat_map(blocks)
-        .filter(|b| b["type"] == "tool_use" && b["name"].as_str().is_some_and(is_screenshot_tool))
-        .filter_map(|b| b["id"].as_str().map(str::to_string))
-        .collect();
+    let shots = calls(&parsed, is_screenshot_tool);
+    let texts = calls(&parsed, is_screen_text_tool);
     let mut removed = 0;
     let mut out = String::with_capacity(text.len());
     for (line, value) in raw.iter().copied().zip(parsed) {
@@ -55,7 +71,7 @@ pub fn strip_lines(text: &str) -> (String, usize) {
                 continue;
             }
         };
-        let n = strip_results(&mut value, &shots);
+        let n = strip_results(&mut value, &shots, &texts);
         if n == 0 {
             out.push_str(line);
             continue;
@@ -67,16 +83,45 @@ pub fn strip_lines(text: &str) -> (String, usize) {
     (out, removed)
 }
 
-/// Replaces the pictures in the results of the `shots` calls with the note. Returns how many.
-fn strip_results(v: &mut Value, shots: &HashSet<String>) -> usize {
+/// Replaces the pictures in the results of the `shots` calls, and the whole results of the
+/// `texts` calls, with a note — in the message and in the copy Claude Code keeps beside it
+/// (`toolUseResult`). Returns how many.
+fn strip_results(v: &mut Value, shots: &HashSet<String>, texts: &HashSet<String>) -> usize {
     let mut n = 0;
     let Some(content) = v["message"]["content"].as_array_mut() else { return 0 };
-    for result in content.iter_mut().filter(|b| b["type"] == "tool_result" && b["tool_use_id"].as_str().is_some_and(|id| shots.contains(id))) {
-        let Some(parts) = result["content"].as_array_mut() else { continue };
-        for part in parts.iter_mut().filter(|p| p["type"] == "image") {
-            *part = json!({ "type": "text", "text": NOTE });
+    let of = |b: &Value, ids: &HashSet<String>| b["type"] == "tool_result" && b["tool_use_id"].as_str().is_some_and(|id| ids.contains(id));
+    let gone = json!([{ "type": "text", "text": TEXT_NOTE }]);
+    let (mut text_line, mut shot_line) = (false, false);
+    for result in content.iter_mut().filter(|b| of(b, texts)) {
+        text_line = true;
+        if result["content"] != gone {
+            result["content"] = gone.clone();
             n += 1;
         }
+    }
+    for result in content.iter_mut().filter(|b| of(b, shots)) {
+        shot_line = true;
+        if let Some(parts) = result["content"].as_array_mut() {
+            n += strip_pictures(parts);
+        }
+    }
+    match v.get_mut("toolUseResult") {
+        Some(copy) if text_line && *copy != gone => {
+            *copy = gone;
+            n += 1;
+        }
+        Some(Value::Array(parts)) if shot_line => n += strip_pictures(parts),
+        _ => {}
+    }
+    n
+}
+
+/// Replaces the pictures among content blocks with the note. Returns how many.
+fn strip_pictures(parts: &mut [Value]) -> usize {
+    let mut n = 0;
+    for part in parts.iter_mut().filter(|p| p["type"] == "image") {
+        *part = json!({ "type": "text", "text": NOTE });
+        n += 1;
     }
     n
 }
@@ -282,6 +327,34 @@ mod tests {
         assert_eq!(parts(6)[0]["type"], "image");
         assert_eq!(v[7]["message"]["content"][1]["type"], "image");
         assert_eq!(v[7]["message"]["content"][0]["text"], "what is this?");
+    }
+
+    #[test]
+    fn the_copy_beside_the_message_goes_too() {
+        let text = [
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"mcp__winfer__computer_screenshot","input":{}}]}}"#.to_string(),
+            format!(r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"a","content":[{PICTURE}]}}]}},"toolUseResult":[{PICTURE}]}}"#),
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"mcp__winfer__computer_ui_tree","input":{}}]}}"#.to_string(),
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"tree secret"}]},"toolUseResult":"tree secret"}"#.to_string(),
+        ]
+        .join("\n");
+        let (out, removed) = strip_lines(&text);
+        assert_eq!(removed, 4);
+        assert!(!out.contains("AAAA") && !out.contains("tree secret"), "{out}");
+        assert_eq!(strip_lines(&out), (out.clone(), 0));
+    }
+
+    #[test]
+    fn screen_text_is_not_kept() {
+        let text = [
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"mcp__winfer__computer_screen_text","input":{}},{"type":"tool_use","id":"b","name":"mcp__winfer__observation_recent","input":{}},{"type":"tool_use","id":"c","name":"mcp__winfer__list_panes","input":{}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"on screen: secret"},{"type":"tool_result","tool_use_id":"b","content":[{"type":"text","text":"Mail: private subject"}]},{"type":"tool_result","tool_use_id":"c","content":"2 panes"}]}}"#,
+        ]
+        .join("\n");
+        let (out, removed) = strip_lines(&text);
+        assert_eq!(removed, 2);
+        assert!(!out.contains("secret") && !out.contains("private subject") && out.contains("2 panes"), "{out}");
+        assert_eq!(strip_lines(&out), (out.clone(), 0));
     }
 
     #[test]
