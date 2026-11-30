@@ -103,9 +103,144 @@ pub fn beside(bubble: Rect, (w, h): (f64, f64), screen: &Screen) -> Rect {
     Rect { x, y, w, h }.within(v)
 }
 
+/// A card's distance from the screen's edges and from what's already there.
+const MARGIN: f64 = 16.0;
+const GAP: f64 = 10.0;
+
+/// A named place on a screen: -1 left or top, 0 the middle, 1 right or bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    pub x: i8,
+    pub y: i8,
+}
+
+impl Anchor {
+    /// "top-left", "bottom", "center", … (also with spaces or underscores, in either order).
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        let mut at = Anchor { x: 0, y: 0 };
+        for word in name.split(['-', '_', ' ']).filter(|w| !w.is_empty()) {
+            match word {
+                "left" if at.x == 0 => at.x = -1,
+                "right" if at.x == 0 => at.x = 1,
+                "top" if at.y == 0 => at.y = -1,
+                "bottom" if at.y == 0 => at.y = 1,
+                "center" | "centre" | "middle" => {}
+                _ => return None,
+            }
+        }
+        (!name.is_empty()).then_some(at)
+    }
+}
+
+/// A window of `size` at a named place on `screen`.
+pub fn anchored(screen: &Screen, (w, h): (f64, f64), at: Anchor) -> Rect {
+    let v = screen.visible;
+    let along = |side: i8, from: f64, room: f64, len: f64| match side {
+        -1 => from + MARGIN,
+        0 => from + (room - len) / 2.0,
+        _ => from + room - MARGIN - len,
+    };
+    Rect { x: along(at.x, v.x, v.w, w), y: along(at.y, v.y, v.h, h), w, h }.within(v)
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// Where a new card goes: stacked from the `corner` (the bubble's) without covering anything in
+/// `taken`, column by column towards the middle. With no room left, cascading over the others.
+pub fn free_spot(screen: &Screen, (w, h): (f64, f64), corner: Anchor, taken: &[Rect]) -> Rect {
+    let v = screen.visible;
+    let (right, bottom) = (corner.x >= 0, corner.y >= 0);
+    let first = anchored(screen, (w, h), Anchor { x: if right { 1 } else { -1 }, y: if bottom { 1 } else { -1 } });
+    let mut xs: Vec<f64> = std::iter::once(first.x).chain(taken.iter().map(|t| if right { t.x - GAP - w } else { t.right() + GAP })).collect();
+    let mut ys: Vec<f64> = std::iter::once(first.y).chain(taken.iter().map(|t| if bottom { t.y - GAP - h } else { t.bottom() + GAP })).collect();
+    xs.retain(|x| *x >= v.x && *x + w <= v.right());
+    ys.retain(|y| *y >= v.y && *y + h <= v.bottom());
+    // Nearest to the corner first.
+    xs.sort_by(|a, b| (a - first.x).abs().total_cmp(&(b - first.x).abs()));
+    ys.sort_by(|a, b| (a - first.y).abs().total_cmp(&(b - first.y).abs()));
+    let free = xs.iter().flat_map(|&x| ys.iter().map(move |&y| Rect { x, y, w, h })).find(|r| !taken.iter().any(|t| overlaps(*r, *t)));
+    free.unwrap_or_else(|| {
+        let step = 28.0 * (taken.len() % 10) as f64;
+        let x = if right { first.x - step } else { first.x + step };
+        let y = if bottom { first.y - step } else { first.y + step };
+        Rect { x, y, w, h }.within(v)
+    })
+}
+
+/// The corner of `screen` a window (the bubble) is nearest to.
+pub fn corner_of(screen: &Screen, window: Rect) -> Anchor {
+    let (c, mid) = (window.center(), screen.visible.center());
+    Anchor { x: if c.x >= mid.x { 1 } else { -1 }, y: if c.y >= mid.y { 1 } else { -1 } }
+}
+
+/// A window taken to another screen, at the same place relative to it.
+pub fn carried(window: Rect, from: &Screen, to: &Screen) -> Rect {
+    let share = |at: f64, from: f64, room: f64| if room > 0.0 { ((at - from) / room).clamp(0.0, 1.0) } else { 0.0 };
+    let (a, b) = (from.visible, to.visible);
+    let (w, h) = (window.w.min(b.w), window.h.min(b.h));
+    Rect { x: b.x + share(window.x, a.x, a.w - window.w) * (b.w - w), y: b.y + share(window.y, a.y, a.h - window.h) * (b.h - h), w, h }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_have_names() {
+        assert_eq!(Anchor::parse("Top-Left"), Some(Anchor { x: -1, y: -1 }));
+        assert_eq!(Anchor::parse("right_bottom"), Some(Anchor { x: 1, y: 1 }));
+        assert_eq!(Anchor::parse("center"), Some(Anchor { x: 0, y: 0 }));
+        assert_eq!(Anchor::parse("top"), Some(Anchor { x: 0, y: -1 }));
+        assert_eq!((Anchor::parse(""), Anchor::parse("left-right"), Anchor::parse("up")), (None, None, None));
+        let s = screen("a", 0.0, 0.0, 1000.0, 825.0, true);
+        assert_eq!(anchored(&s, (200.0, 100.0), Anchor { x: 0, y: 0 }), Rect { x: 400.0, y: 375.0, w: 200.0, h: 100.0 });
+        assert_eq!(anchored(&s, (200.0, 100.0), Anchor { x: -1, y: -1 }), Rect { x: 16.0, y: 41.0, w: 200.0, h: 100.0 });
+    }
+
+    #[test]
+    fn cards_stack_from_the_bubbles_corner_without_overlapping() {
+        let s = screen("a", 0.0, 0.0, 1440.0, 900.0, true);
+        let bubble = at(&s, DEFAULT_INSET, 80.0);
+        let corner = corner_of(&s, bubble);
+        assert_eq!(corner, Anchor { x: 1, y: 1 });
+        let mut taken = vec![bubble];
+        let first = free_spot(&s, (400.0, 300.0), corner, &taken);
+        assert_eq!((first.right(), first.bottom()), (1424.0, bubble.y - GAP), "above the bubble");
+        for _ in 0..5 {
+            let next = free_spot(&s, (400.0, 300.0), corner, &taken);
+            assert!(!taken.iter().any(|t| overlaps(next, *t)), "{next:?} over {taken:?}");
+            assert_eq!(next.within(s.visible), next);
+            taken.push(next);
+        }
+        // The top left corner fills downwards and to the right.
+        let corner = Anchor { x: -1, y: -1 };
+        let a = free_spot(&s, (400.0, 300.0), corner, &[]);
+        let b = free_spot(&s, (400.0, 300.0), corner, &[a]);
+        assert_eq!((a.x, a.y, b.x, b.y), (16.0, 41.0, 16.0, a.bottom() + GAP));
+    }
+
+    #[test]
+    fn a_full_screen_cascades() {
+        let s = screen("a", 0.0, 0.0, 800.0, 600.0, true);
+        let full = s.visible;
+        let r = free_spot(&s, (400.0, 300.0), Anchor { x: 1, y: 1 }, &[full]);
+        assert_eq!(r.within(s.visible), r);
+        let again = free_spot(&s, (400.0, 300.0), Anchor { x: 1, y: 1 }, &[full, r]);
+        assert_ne!(r, again);
+    }
+
+    #[test]
+    fn another_screen_keeps_the_relative_place() {
+        let s = two();
+        let corner = anchored(&s[0], (400.0, 300.0), Anchor { x: 1, y: 1 });
+        let there = carried(Rect { x: 1040.0, y: 600.0, ..corner }, &s[0], &s[1]);
+        assert_eq!((there.right(), there.bottom()), (s[1].visible.right(), s[1].visible.bottom()));
+        let big = carried(Rect { x: 0.0, y: 25.0, w: 2000.0, h: 400.0 }, &s[1], &s[0]);
+        assert_eq!(big.w, 1440.0);
+    }
 
     fn screen(id: &str, x: f64, y: f64, w: f64, h: f64, primary: bool) -> Screen {
         // A menu bar of 25 points.

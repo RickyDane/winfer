@@ -1,0 +1,452 @@
+//! The desktop cards in the app: the conductor's `desktop_*` tools and its visual calls with
+//! `target: "desktop"`, a window per card, and the pinned ones kept across restarts. The logic is
+//! in `crate::desktop::cards`.
+
+use super::card::{CardAct, CardModel, CardView};
+use super::*;
+use crate::desktop::cards::{self, Board, Close, Content, Kind, Options, Placing, Spot, Wanted, id_text};
+use serde_json::json;
+use std::path::PathBuf;
+use winfer_backend::media::{self, ImageSpec, Source};
+use winfer_core::reminders::{now_ms, read_json, write_json};
+
+const UNAVAILABLE: &str = "Desktop cards are not available here (macOS only so far).";
+/// The room kept free next to the bubble for its panel.
+const PANEL_ROOM: f64 = 240.0;
+
+/// The conductor's desktop tools.
+pub(in crate::ui) fn agent_tools() -> Vec<Value> {
+    let position = json!({ "type": "string", "description": "top-left, top, top-right, left, center, right, bottom-left, bottom, bottom-right, or \"x,y\" in points from the screen's top left. Default: stacked next to the bubble" });
+    let screen = json!({ "type": "string", "description": "Screen number from desktop_list (1 = primary), or \"primary\"" });
+    let id = json!({ "type": "string", "description": "Card id from desktop_list (c1, …)" });
+    vec![
+        json!({ "name": "desktop_show", "description": format!("Show a card on the user's desktop: a small window floating over their apps, movable, with pin and close. Use it when they want something on their screen or desktop rather than in the chat. kind and spec: chart (visualize's input: title, blocks), card (title, text as markdown), text (text), image (path or url, caption), html (html, title, height; as show_html). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, pin, ttl) to make a card from that call. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
+            "kind": { "type": "string", "enum": ["chart", "card", "image", "html", "text"] },
+            "spec": { "type": "object", "description": "The content, by kind" },
+            "position": position.clone(),
+            "screen": screen.clone(),
+            "size": { "type": "object", "properties": { "w": { "type": "number" }, "h": { "type": "number" } }, "description": "In points; default: fits the content" },
+            "pin": { "type": "boolean", "description": "Keep it until closed, also after a restart" },
+            "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) }
+        }, "required": ["kind", "spec"] } }),
+        json!({ "name": "desktop_list", "description": "List the cards on the user's desktop (id, kind, title, pinned, screen, position) and their screens.", "inputSchema": { "type": "object", "properties": {} } }),
+        json!({ "name": "desktop_close", "description": "Close desktop cards: one by id, or all that aren't pinned (\"clean up\", \"räum auf\").", "inputSchema": { "type": "object", "properties": {
+            "id": id.clone(),
+            "all_unpinned": { "type": "boolean" }
+        } } }),
+        json!({ "name": "desktop_move", "description": "Move a desktop card to a position, another screen (\"put the chart on the second screen\") or both.", "inputSchema": { "type": "object", "properties": {
+            "id": id, "position": position, "screen": screen
+        }, "required": ["id"] } }),
+    ]
+}
+
+pub(in crate::ui) fn is_desktop_tool(name: &str) -> bool {
+    matches!(name, "desktop_show" | "desktop_list" | "desktop_close" | "desktop_move")
+}
+
+#[derive(Default)]
+pub(super) struct Deck {
+    /// `None` until read from disk.
+    board: Option<Board>,
+    windows: HashMap<u32, Companion<CardView>>,
+    drag: Option<(u32, Dragging)>,
+    /// What the file holds.
+    saved: Option<Value>,
+    /// Chat calls from before this (unix ms) are history.
+    pub since: u64,
+    /// The chat calls already made into cards.
+    seen: HashSet<(String, u64)>,
+}
+
+fn file() -> PathBuf {
+    winfer_core::backend::data_dir().join(cards::FILE)
+}
+
+pub(super) fn now() -> u64 {
+    u64::try_from(now_ms()).unwrap_or_default()
+}
+
+/// Reads (or downloads) an image and keeps the app's copy of it: slow, off the UI thread.
+fn fetch(spec: &ImageSpec) -> Result<Content, String> {
+    let (key, source) = match &spec.source {
+        Source::Path(p) => ("path", p),
+        Source::Url(u) => ("url", u),
+    };
+    let cwd = PathBuf::from(super::super::home::home_dir());
+    let (ok, reply) = media::show_image(&json!({ key: source }), &cwd, &winfer_core::backend::data_dir());
+    match media::stored_of(&reply).filter(|_| ok) {
+        Some(file) => Content::new(Kind::Image, &json!({ "file": file, "caption": spec.caption, "alt": spec.alt })),
+        None => Err(reply),
+    }
+}
+
+impl Root {
+    /// A `desktop_*` call of the conductor's; `None`: it answers `call` later (an image is read
+    /// first).
+    pub(in crate::ui) fn desktop_tool(&mut self, call: &str, tool: &str, a: &Value, cx: &mut Context<Self>) -> Option<Result<String, String>> {
+        if !desktop::platform().supported() {
+            return Some(Err(UNAVAILABLE.into()));
+        }
+        self.load_cards();
+        Some(match tool {
+            "desktop_show" => match cards::parse_show(a) {
+                Ok((Wanted::Content(content), options)) => self.add_card(content, &options, cx),
+                Ok((Wanted::Image(spec), options)) => {
+                    let call = call.to_string();
+                    self.add_image(spec, options, cx, move |_, result, _| {
+                        let ok = result.is_ok();
+                        crate::ui::root::agent_api::respond(&call, ok, result.unwrap_or_else(|e| e));
+                    });
+                    return None;
+                }
+                Err(e) => Err(e),
+            },
+            "desktop_list" => Ok(self.cards_text(cx)),
+            "desktop_close" => cards::parse_close(a).and_then(|what| match what {
+                Close::Unpinned => Ok(format!("Closed {} unpinned card(s).", self.tidy_cards(cx))),
+                Close::One(id) => {
+                    if self.close_card(id, cx) {
+                        Ok(format!("Closed card {}.", id_text(id)))
+                    } else {
+                        Err(format!("No card {}. desktop_list shows them.", id_text(id)))
+                    }
+                }
+            }),
+            "desktop_move" => cards::parse_move(a).and_then(|(id, placing)| self.move_card(id, &placing, cx)),
+            other => Err(format!("Unknown tool {other}.")),
+        })
+    }
+
+    /// Makes cards of the conductor's new visual calls with `target: "desktop"`.
+    pub(in crate::ui) fn cards_from_chat(&mut self, cx: &mut Context<Self>) {
+        if !desktop::platform().supported() {
+            return;
+        }
+        let Some(model) = self.home_model(CONDUCTOR) else { return };
+        let since = self.desktop.deck.since;
+        let new: Vec<_> = cards::chat_calls(&model.read(cx).state.items, since)
+            .filter(|(key, _)| !self.desktop.deck.seen.contains(key))
+            .filter_map(|(key, item)| Some((key, cards::of_chat(item)?)))
+            .collect();
+        for (key, (wanted, options)) in new {
+            self.desktop.deck.seen.insert(key);
+            self.load_cards();
+            let failed = |this: &mut Self, result: Result<String, String>, cx: &mut Context<Self>| {
+                if let Err(e) = result {
+                    this.toast(format!("Couldn't put that on the desktop: {e}"), cx);
+                }
+            };
+            match wanted {
+                Ok(Wanted::Content(content)) => {
+                    let result = self.add_card(content, &options, cx);
+                    failed(self, result, cx);
+                }
+                Ok(Wanted::Image(spec)) => self.add_image(spec, options, cx, failed),
+                Err(e) => failed(self, Err(e), cx),
+            }
+        }
+    }
+
+    fn add_image(&mut self, spec: ImageSpec, options: Options, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Result<String, String>, &mut Context<Self>) + 'static) {
+        let task = cx.background_executor().spawn(async move { fetch(&spec) });
+        cx.spawn(async move |this, cx| {
+            let content = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let result = content.and_then(|c| this.add_card(c, &options, cx));
+                done(this, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn load_cards(&mut self) {
+        if self.desktop.deck.board.is_none() {
+            let saved: Value = read_json(&file());
+            let board = Board::load(&saved);
+            self.desktop.deck.saved = Some(board.saved());
+            self.desktop.deck.board = Some(board);
+        }
+    }
+
+    fn save_cards(&mut self, cx: &mut Context<Self>) {
+        let Some(board) = &self.desktop.deck.board else { return };
+        let now = board.saved();
+        if self.desktop.deck.saved.as_ref() == Some(&now) {
+            return;
+        }
+        match write_json(&file(), &now) {
+            Ok(()) => self.desktop.deck.saved = Some(now),
+            Err(e) => self.toast(format!("Couldn't save the desktop cards: {e}"), cx),
+        }
+    }
+
+    pub(super) fn has_cards(&self) -> bool {
+        self.desktop.deck.board.as_ref().is_some_and(|b| !b.cards.is_empty())
+    }
+
+    fn add_card(&mut self, content: Content, options: &Options, cx: &mut Context<Self>) -> Result<String, String> {
+        self.refresh_screens(cx);
+        let screens = self.desktop.screens.clone();
+        let prefs = self.desktop_prefs(cx);
+        let bubble = self.desktop.bubble.as_ref().map(|b| b.frame);
+        let placing = &options.placing;
+        let screen = match &placing.screen {
+            Some(wanted) => cards::screen(&screens, wanted)?,
+            None => bubble
+                .and_then(|b| place::screen_of(&screens, b))
+                .or_else(|| place::home_screen(&screens, prefs.screen.as_deref()))
+                .ok_or("There's no screen to show it on.")?,
+        };
+        let image = content.spec["file"].as_str().and_then(|f| image::image_dimensions(f).ok());
+        let (w, h) = cards::default_size(&content, image);
+        let size = (placing.width.unwrap_or(w).min(screen.visible.w), placing.height.unwrap_or(h).min(screen.visible.h));
+        let board = self.desktop.deck.board.as_mut().ok_or("The cards aren't loaded yet.")?;
+        let id = board.add(content, options.pin, options.ttl, now())?;
+        let frame = match placing.spot {
+            Some(spot) => spot_on(screen, size, spot),
+            None => {
+                let mut taken: Vec<Rect> = board.cards.iter().filter(|c| c.id != id).filter_map(|c| c.frame(&screens)).collect();
+                let corner = match bubble {
+                    Some(b) => {
+                        taken.extend([b, place::beside(b, (PANEL_WIDTH, PANEL_ROOM), screen)]);
+                        place::corner_of(screen, b)
+                    }
+                    None => place::Anchor { x: 1, y: 1 },
+                };
+                place::free_spot(screen, size, corner, &taken)
+            }
+        };
+        if let Some(card) = board.get_mut(id) {
+            card.put(&screens, frame);
+        }
+        self.save_cards(cx);
+        self.sync_cards(cx);
+        let stays = if options.pin { "pinned".to_string() } else { format!("closes in {} unless pinned", duration(options.ttl)) };
+        Ok(format!("Shown on the desktop as card {} ({stays}). Don't repeat what it shows.", id_text(id)))
+    }
+
+    fn move_card(&mut self, id: u32, placing: &Placing, cx: &mut Context<Self>) -> Result<String, String> {
+        self.refresh_screens(cx);
+        let screens = self.desktop.screens.clone();
+        let board = self.desktop.deck.board.as_mut().ok_or("The cards aren't loaded yet.")?;
+        let card = board.get_mut(id).ok_or_else(|| format!("No card {}. desktop_list shows them.", id_text(id)))?;
+        let old = card.frame(&screens).ok_or("There's no screen.")?;
+        let from = place::screen_of(&screens, old).ok_or("There's no screen.")?;
+        let to = match &placing.screen {
+            Some(wanted) => cards::screen(&screens, wanted)?,
+            None => from,
+        };
+        let size = (placing.width.unwrap_or(old.w).min(to.visible.w), placing.height.unwrap_or(old.h).min(to.visible.h));
+        let frame = match placing.spot {
+            Some(spot) => spot_on(to, size, spot),
+            None => place::carried(Rect { w: size.0, h: size.1, ..old }, from, to),
+        };
+        card.put(&screens, frame);
+        self.save_cards(cx);
+        self.sync_cards(cx);
+        Ok(format!("Moved card {}.", id_text(id)))
+    }
+
+    fn cards_text(&mut self, cx: &mut Context<Self>) -> String {
+        self.refresh_screens(cx);
+        let screens = &self.desktop.screens;
+        let number = |id: &str| screens.iter().position(|s| s.id == id).map_or(0, |n| n + 1);
+        let mut out: Vec<String> = screens
+            .iter()
+            .enumerate()
+            .map(|(n, s)| format!("Screen {}{}: {}×{} points", n + 1, if s.primary { " (primary)" } else { "" }, s.visible.w, s.visible.h))
+            .collect();
+        let cards = self.desktop.deck.board.as_ref().map(|b| b.cards.as_slice()).unwrap_or_default();
+        if cards.is_empty() {
+            out.push("No cards on the desktop.".into());
+        }
+        let now = now();
+        for card in cards {
+            let Some(f) = card.frame(screens) else { continue };
+            let Some(screen) = place::screen_of(screens, f) else { continue };
+            let stays = match card.expires {
+                Some(t) => format!("closes in {}", duration(t.saturating_sub(now) / 1000)),
+                None => "pinned".into(),
+            };
+            out.push(format!("{} {} \"{}\": screen {} at {},{}, {}×{}, {stays}", id_text(card.id), card.content.kind.name(), card.content.title(), number(&screen.id), f.x - screen.visible.x, f.y - screen.visible.y, f.w, f.h));
+        }
+        out.join("\n")
+    }
+
+    fn close_card(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
+        let closed = self.desktop.deck.board.as_mut().is_some_and(|b| b.close(id));
+        if closed {
+            self.save_cards(cx);
+            self.sync_cards(cx);
+        }
+        closed
+    }
+
+    /// "Karten aufräumen": closes the unpinned cards; how many.
+    pub(super) fn tidy_cards(&mut self, cx: &mut Context<Self>) -> usize {
+        self.load_cards();
+        let closed = self.desktop.deck.board.as_mut().map_or(0, Board::close_unpinned);
+        self.sync_cards(cx);
+        closed
+    }
+
+    /// The cards' part of the companion's clock: restores them once, closes the expired ones and
+    /// keeps the windows current (theme).
+    pub(super) fn cards_tick(&mut self, second: bool, cx: &mut Context<Self>) {
+        let first = self.desktop.deck.board.is_none();
+        self.load_cards();
+        if first && self.has_cards() {
+            self.refresh_screens(cx);
+        }
+        if !first && !second {
+            return;
+        }
+        // A card being dragged or under the pointer stays while it is.
+        let pointer = desktop::platform().pointer();
+        let under = self.desktop.deck.windows.iter().filter(|(_, w)| pointer.is_some_and(|p| w.frame.contains(p))).map(|(id, _)| *id);
+        let held: Vec<u32> = under.chain(self.desktop.deck.drag.as_ref().map(|d| d.0)).collect();
+        if let Some(board) = self.desktop.deck.board.as_mut() {
+            board.expire(now(), &held);
+        }
+        self.sync_cards(cx);
+    }
+
+    /// Opens, updates, moves and closes windows to match the cards.
+    pub(super) fn sync_cards(&mut self, cx: &mut Context<Self>) {
+        let Some(link) = self.desktop.link.clone() else { return };
+        let Some(board) = &self.desktop.deck.board else { return };
+        let theme = self.state.read(cx).theme.clone();
+        let screens = &self.desktop.screens;
+        let wanted: Vec<(u32, Rect, CardModel)> = board
+            .cards
+            .iter()
+            .filter_map(|c| {
+                let frame = c.frame(screens)?;
+                Some((c.id, frame, CardModel { content: c.content.clone(), pinned: c.pinned, width: frame.w as f32, theme: theme.clone() }))
+            })
+            .collect();
+        let gone: Vec<u32> = self.desktop.deck.windows.keys().copied().filter(|id| board.get(*id).is_none()).collect();
+        for id in gone {
+            if let Some(window) = self.desktop.deck.windows.remove(&id) {
+                close_window(window.handle, cx);
+            }
+            self.desktop.deck.drag.take_if(|d| d.0 == id);
+        }
+        let dragged = self.desktop.deck.drag.as_ref().map(|d| d.0);
+        for (id, frame, model) in wanted {
+            match self.desktop.deck.windows.get_mut(&id) {
+                Some(window) => {
+                    if window.frame != frame && dragged != Some(id) {
+                        window.frame = frame;
+                        if let Some(native) = window.native {
+                            desktop::platform().set_frame(native, frame);
+                        }
+                    }
+                    window.view.update(cx, |v, cx| v.set(model, cx));
+                }
+                None => {
+                    let link = link.clone();
+                    if let Some(window) = open_companion(frame, desktop::Float::Card, cx, move |_, cx| cx.new(|_| CardView::new(link, id, model)), false) {
+                        self.desktop.deck.windows.insert(id, window);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn card_act(&mut self, id: u32, act: CardAct, window: &mut Window, cx: &mut Context<Self>) {
+        let platform = desktop::platform();
+        match act {
+            CardAct::Press => {
+                let native = self.desktop.deck.windows.get(&id).and_then(|w| w.native);
+                if let (Some(from), Some(start)) = (platform.pointer(), native.and_then(|n| platform.frame(n))) {
+                    self.desktop.deck.drag = Some((id, Dragging { from, start, moved: false }));
+                }
+            }
+            CardAct::Drag => {
+                let Some(now) = platform.pointer() else { return };
+                let Some((_, drag)) = self.desktop.deck.drag.as_mut().filter(|d| d.0 == id) else { return };
+                drag.moved |= (now.x - drag.from.x).hypot(now.y - drag.from.y) > CLICK;
+                if !drag.moved {
+                    return;
+                }
+                let frame = place::dragged(drag.start, drag.from, now);
+                if let Some(card) = self.desktop.deck.windows.get_mut(&id) {
+                    card.frame = frame;
+                    if let Some(native) = card.native {
+                        platform.set_frame(native, frame);
+                    }
+                }
+            }
+            CardAct::Release => {
+                let Some((id, drag)) = self.desktop.deck.drag.take() else { return };
+                let Some(now) = platform.pointer().filter(|_| drag.moved) else { return };
+                let screens = &self.desktop.screens;
+                if let Some(card) = self.desktop.deck.board.as_mut().and_then(|b| b.get_mut(id)) {
+                    card.put(screens, place::dragged(drag.start, drag.from, now));
+                }
+                self.save_cards(cx);
+                self.sync_cards(cx);
+            }
+            CardAct::Close => {
+                self.close_card(id, cx);
+            }
+            CardAct::Pin => {
+                if let Some(board) = self.desktop.deck.board.as_mut()
+                    && let Some(pinned) = board.get(id).map(|c| c.pinned)
+                {
+                    board.pin(id, !pinned, self::now());
+                }
+                self.save_cards(cx);
+                self.sync_cards(cx);
+            }
+            CardAct::Open(target) => {
+                if target.starts_with("http://") || target.starts_with("https://") {
+                    cx.open_url(&target);
+                } else {
+                    self.show_main(window, cx);
+                    self.viewer.update(cx, |v, cx| v.open(target, None, false, cx));
+                }
+            }
+        }
+    }
+
+    /// The windows go, the cards stay (winfer's main window closed for good).
+    pub(super) fn close_card_windows(&mut self, cx: &mut App) {
+        self.desktop.deck.drag = None;
+        for (_, window) in self.desktop.deck.windows.drain() {
+            close_window(window.handle, cx);
+        }
+    }
+}
+
+/// Where an asked-for spot puts a card of `size` on `screen`.
+fn spot_on(screen: &Screen, size: (f64, f64), spot: Spot) -> Rect {
+    match spot {
+        Spot::At(p) => Rect { x: screen.visible.x + p.x, y: screen.visible.y + p.y, w: size.0, h: size.1 }.within(screen.visible),
+        Spot::Anchor(anchor) => place::anchored(screen, size, anchor),
+    }
+}
+
+fn duration(seconds: u64) -> String {
+    if seconds >= 120 { format!("{} min", (seconds + 30) / 60) } else { format!("{seconds} s") }
+}
+
+/// Development aid (see `desktop_dev_pick`): one sample card of each kind that needs no files.
+#[cfg(debug_assertions)]
+impl Root {
+    pub(super) fn desktop_demo_cards(&mut self, cx: &mut Context<Self>) {
+        let shot = winfer_core::backend::data_dir().join("demo-card.png");
+        let _ = image::RgbaImage::from_fn(480, 240, |x, y| image::Rgba([(x / 2) as u8, y as u8, 180, 255])).save(&shot);
+        let calls = [
+            json!({ "kind": "chart", "spec": { "title": "Build times", "blocks": [{ "type": "bar", "labels": ["core", "app", "daemon"], "series": [{ "name": "s", "values": [12, 41, 9] }] }] }, "pin": true }),
+            json!({ "kind": "card", "spec": { "title": "Reminder", "text": "**Standup** at 10:00\n\n- merge the cards\n- check the Spaces" } }),
+            json!({ "kind": "html", "spec": { "title": "Page", "html": "<h3 style=\"color:var(--accent)\">Hello from a page</h3><p>Rendered offscreen.</p>", "height": 140 } }),
+            json!({ "kind": "image", "spec": { "path": shot.display().to_string(), "caption": "A picture" }, "ttl": 5 }),
+        ];
+        for call in calls {
+            let result = self.desktop_tool("demo", "desktop_show", &call, cx);
+            eprintln!("[desktop] show: {result:?}");
+        }
+    }
+}

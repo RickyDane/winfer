@@ -3,7 +3,7 @@
 //! Chromium, sandboxed) to an image; clicking it opens the page interactive in the file viewer.
 //! See docs/plans/inline-images-html.md.
 
-use super::code_view::{CodeView, Env, OpenLink, alpha, enter, spinner, tip};
+use super::code_view::{CodeView, Env, OpenLink, OpenWith, alpha, enter, spinner, tip};
 use crate::code::media::{self as calc, Shown};
 use crate::code::state::Item;
 use crate::theme::Colors;
@@ -114,6 +114,14 @@ fn caption(c: Colors, text: Option<&str>) -> Option<Div> {
     text.map(|t| div().text_size(px(12.0)).line_height(relative(1.45)).text_color(c.muted).child(t.to_string()))
 }
 
+/// Where a clicked picture or page of `env`'s goes: its own way, else the chat's viewer.
+fn opener(env: &Env) -> OpenWith {
+    env.open.clone().unwrap_or_else(|| {
+        let view = env.view.clone();
+        std::rc::Rc::new(move |link, cx| open_link(&view, link, cx))
+    })
+}
+
 /// A `show_image` call: the picture sized to the column, click to enlarge.
 pub(super) fn image_row(env: &Env, key: &str, s: &Shown) -> AnyElement {
     let c = env.c;
@@ -123,20 +131,23 @@ pub(super) fn image_row(env: &Env, key: &str, s: &Shown) -> AnyElement {
     let body = match (&s.file, s.file.as_deref().and_then(dims), &s.url) {
         (Some(file), Some((w, h)), _) => {
             let (w, h) = calc::fit((w as f32, h as f32), max);
-            let (view, view2, big, open) = (env.view.clone(), env.view.clone(), file.clone(), file.display().to_string());
+            let (view, outside, big, open, open_file) = (env.view.clone(), env.open.clone(), file.clone(), file.display().to_string(), opener(env));
             frame("cw-img", w, h)
                 .when_some(s.alt.clone(), |d, alt| d.tooltip(tip(alt)))
-                .on_click(move |_, _, cx| enlarge(&view, &big, cx))
+                .on_click(move |_, _, cx| match &outside {
+                    Some(open) => open(big.display().to_string(), cx),
+                    None => enlarge(&view, &big, cx),
+                })
                 .child(img(file.clone()).size_full().object_fit(ObjectFit::Contain))
-                .child(corner_button(c, SharedString::from(format!("cw-img-open-{key}")), IconName::PanelRight, "Open in the file viewer", group.clone(), move |cx| open_link(&view2, open.clone(), cx)))
+                .child(corner_button(c, SharedString::from(format!("cw-img-open-{key}")), IconName::PanelRight, "Open in the file viewer", group.clone(), move |cx| open_file(open.clone(), cx)))
                 .into_any_element()
         }
         (None, _, Some(url)) => {
             let (w, h) = (max.0, (max.0 * 0.5625).min(max.1));
-            let (view, link) = (env.view.clone(), url.clone());
+            let (open, link) = (opener(env), url.clone());
             frame("cw-img", w, h)
                 .tooltip(tip(s.alt.clone().unwrap_or_else(|| url.clone())))
-                .on_click(move |_, _, cx| open_link(&view, link.clone(), cx))
+                .on_click(move |_, _, cx| open(link.clone(), cx))
                 .child(img(SharedUri::from(url.clone())).size_full().object_fit(ObjectFit::Contain))
                 .into_any_element()
         }
@@ -174,9 +185,9 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
     let max_w = env.width.min(calc::MAX_WIDTH);
     let group = SharedString::from(format!("cw-html-g-{key}"));
     let placeholder_h = spec.height.unwrap_or(160) as f32;
-    let (view, page) = (env.view.clone(), spec.clone());
+    let (view, page, show) = (env.view.clone(), spec.clone(), opener(env));
     let open = move |cx: &mut App| match write_page(&page) {
-        Ok(file) => open_link(&view, file.display().to_string(), cx),
+        Ok(file) => show(file.display().to_string(), cx),
         Err(e) => {
             let _ = view.update(cx, |v, cx| v.notice(format!("Couldn't open the page: {e}"), cx));
         }
@@ -230,48 +241,54 @@ impl CodeView {
     /// Starts the snapshots the chat's finished pages need at `width` in `theme` (from disk when
     /// rendered before).
     pub(super) fn request_snapshots(&mut self, items: &[Item], width: f32, theme: (String, bool), cx: &mut Context<Self>) {
-        THEME.with(|t| *t.borrow_mut() = theme.clone());
-        let (css, dark) = theme;
         for item in items {
             let Item::Tool { key, name, input, ok: Some(true), .. } = item else { continue };
             let Some(spec) = calc::html_of(name, input, Some(true)) else { continue };
-            let id = page_id(key, &spec);
-            let render_w = calc::render_width(width);
-            let want = calc::snapshot_key(&id, &css, render_w);
-            if SNAPS.with(|s| s.borrow().contains_key(&want)) {
-                continue;
-            }
-            let cache = data_dir().join("chat-html-cache").join(format!("{want}.png"));
-            if let Some((pw, ph)) = image::image_dimensions(&cache).ok() {
-                ready(&id, &want, Snap::Ready { file: cache, w: pw / 2, h: ph / 2 });
-                continue;
-            }
-            SNAPS.with(|s| s.borrow_mut().insert(want.clone(), Snap::Loading));
-            let page = media::page(&spec.html, &css, dark);
-            let height = spec.height;
-            cx.spawn(async move |this, cx| {
-                let result = tauri::async_runtime::spawn(async move {
-                    use tauri::Manager as _;
-                    let app = crate::backend::app();
-                    let manager = app.state::<winfer_backend::browser::BrowserManager>();
-                    let (png, w, h) = winfer_backend::browser::render_html(app, &manager, &page, render_w, height, calc::MAX_HTML_HEIGHT, dark).await?;
-                    std::fs::create_dir_all(cache.parent().unwrap()).map_err(|e| e.to_string())?;
-                    std::fs::write(&cache, png).map_err(|e| e.to_string())?;
-                    Ok::<_, String>((cache, w, h))
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-                let snap = match result {
-                    Ok((file, w, h)) => Snap::Ready { file, w, h },
-                    Err(e) => Snap::Failed(short_error(&e)),
-                };
-                ready(&id, &want, snap);
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
+            request_snapshot(key, &spec, width, theme.clone(), cx);
         }
     }
+}
+
+/// Starts the snapshot a page (`key` names where it's shown) needs at `width` in `theme`, unless
+/// it's there or on its way; `cx`'s view is redrawn once it is.
+pub(super) fn request_snapshot<T: 'static>(key: &str, spec: &HtmlSpec, width: f32, theme: (String, bool), cx: &mut Context<T>) {
+    THEME.with(|t| *t.borrow_mut() = theme.clone());
+    let (css, dark) = theme;
+    let id = page_id(key, spec);
+    let render_w = calc::render_width(width);
+    let want = calc::snapshot_key(&id, &css, render_w);
+    if SNAPS.with(|s| s.borrow().contains_key(&want)) {
+        return;
+    }
+    let cache = data_dir().join("chat-html-cache").join(format!("{want}.png"));
+    if let Ok((pw, ph)) = image::image_dimensions(&cache) {
+        ready(&id, &want, Snap::Ready { file: cache, w: pw / 2, h: ph / 2 });
+        return;
+    }
+    SNAPS.with(|s| s.borrow_mut().insert(want.clone(), Snap::Loading));
+    let page = media::page(&spec.html, &css, dark);
+    let height = spec.height;
+    cx.spawn(async move |this, cx| {
+        let result = tauri::async_runtime::spawn(async move {
+            use tauri::Manager as _;
+            let app = crate::backend::app();
+            let manager = app.state::<winfer_backend::browser::BrowserManager>();
+            let (png, w, h) = winfer_backend::browser::render_html(app, &manager, &page, render_w, height, calc::MAX_HTML_HEIGHT, dark).await?;
+            std::fs::create_dir_all(cache.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::write(&cache, png).map_err(|e| e.to_string())?;
+            Ok::<_, String>((cache, w, h))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        let snap = match result {
+            Ok((file, w, h)) => Snap::Ready { file, w, h },
+            Err(e) => Snap::Failed(short_error(&e)),
+        };
+        ready(&id, &want, snap);
+        let _ = this.update(cx, |_, cx| cx.notify());
+    })
+    .detach();
 }
 
 fn ready(id: &str, want: &str, snap: Snap) {

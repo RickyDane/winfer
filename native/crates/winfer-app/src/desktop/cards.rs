@@ -1,0 +1,686 @@
+//! Desktop cards without their windows: what's asked for (the `desktop_*` tools' arguments and
+//! `target: "desktop"` on the chat's visual tools), which cards there are (ids, expiry, the
+//! limit), what's kept across restarts, and how large they start.
+
+use super::place::{Anchor, Point, Rect, Screen, screen_of};
+use crate::code::state::Item;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use winfer_backend::media::{HtmlSpec, ImageSpec, args_of};
+use winfer_backend::viz::{self, Block, Report};
+
+/// Where pinned cards are kept, in the app's data folder.
+pub const FILE: &str = "desktop-cards.json";
+/// How many cards there are at most; the oldest unpinned one makes room.
+pub const LIMIT: usize = 8;
+/// How long an unpinned card stays, in seconds.
+pub const DEFAULT_TTL: u64 = 600;
+const TTL_RANGE: (u64, u64) = (5, 24 * 3600);
+const WIDTHS: (f64, f64) = (200.0, 1200.0);
+const HEIGHTS: (f64, f64) = (100.0, 1000.0);
+/// The most characters a text card holds.
+const MAX_TEXT: usize = 20_000;
+/// A card's title bar, and the space around its content.
+pub const HEADER: f64 = 30.0;
+pub const PADDING: f64 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Chart,
+    Card,
+    Image,
+    Html,
+    Text,
+}
+
+impl Kind {
+    const ALL: [Kind; 5] = [Kind::Chart, Kind::Card, Kind::Image, Kind::Html, Kind::Text];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Chart => "chart",
+            Kind::Card => "card",
+            Kind::Image => "image",
+            Kind::Html => "html",
+            Kind::Text => "text",
+        }
+    }
+
+    fn of(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+/// What a card shows: a spec that passed its kind's check. An image's names the app's copy of it
+/// (`file`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Content {
+    pub kind: Kind,
+    pub spec: Value,
+}
+
+fn text_of(v: &Value, key: &str) -> Option<String> {
+    v.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// A spec as the kind reads it: models also send it as a JSON string, or as just the text, page
+/// or path itself.
+fn spec_value(kind: Kind, spec: &Value) -> Value {
+    let Some(s) = spec.as_str() else { return spec.clone() };
+    if s.trim_start().starts_with('{')
+        && let Ok(v @ Value::Object(_)) = serde_json::from_str(s)
+    {
+        return v;
+    }
+    match kind {
+        Kind::Html => json!({ "html": s }),
+        Kind::Image => json!({ "path": s }),
+        Kind::Card | Kind::Text => json!({ "text": s }),
+        Kind::Chart => spec.clone(),
+    }
+}
+
+impl Content {
+    pub fn new(kind: Kind, spec: &Value) -> Result<Self, String> {
+        let spec = spec_value(kind, spec);
+        let spec = match kind {
+            Kind::Chart => {
+                let spec = viz::spec_of(&spec);
+                Report::parse(spec)?;
+                spec.clone()
+            }
+            Kind::Html => {
+                let page = HtmlSpec::parse(&spec)?;
+                json!({ "html": page.html, "title": page.title, "height": page.height })
+            }
+            Kind::Image => {
+                let file = text_of(&spec, "file").ok_or("an image card needs its `file`")?;
+                json!({ "file": file, "caption": text_of(&spec, "caption"), "alt": text_of(&spec, "alt") })
+            }
+            Kind::Card | Kind::Text => {
+                let title = text_of(&spec, "title");
+                let body = ["text", "markdown", "body"].iter().find_map(|k| text_of(&spec, k)).unwrap_or_default();
+                if title.is_none() && body.is_empty() {
+                    return Err("`spec` needs `text` (markdown), a card also takes `title`".into());
+                }
+                if body.chars().count() > MAX_TEXT {
+                    return Err(format!("`text` is longer than {MAX_TEXT} characters"));
+                }
+                json!({ "title": title, "text": body })
+            }
+        };
+        Ok(Self { kind, spec })
+    }
+
+    /// What the card is called, in its title bar and in `desktop_list`.
+    pub fn title(&self) -> String {
+        let named = text_of(&self.spec, "title").or_else(|| text_of(&self.spec, "caption")).or_else(|| text_of(&self.spec, "alt"));
+        let title = named.unwrap_or_else(|| match self.kind {
+            Kind::Chart => "Report".into(),
+            Kind::Image => "Image".into(),
+            Kind::Html => "Page".into(),
+            Kind::Card | Kind::Text => text_of(&self.spec, "text").and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default(),
+        });
+        title.chars().take(60).collect()
+    }
+}
+
+/// A position asked for: points from the top left of the screen's usable area, or a named place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot {
+    At(Point),
+    Anchor(Anchor),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScreenRef {
+    /// As `desktop_list` numbers them, from 1 (the primary one).
+    Number(usize),
+    Primary,
+    Id(String),
+}
+
+/// The screen a call names.
+pub fn screen<'a>(screens: &'a [Screen], wanted: &ScreenRef) -> Result<&'a Screen, String> {
+    match wanted {
+        ScreenRef::Number(n) => screens.get(n.wrapping_sub(1)),
+        ScreenRef::Primary => screens.iter().find(|s| s.primary),
+        ScreenRef::Id(id) => screens.iter().find(|s| s.id == *id),
+    }
+    .ok_or_else(|| format!("No such screen: there are {} (numbered from 1; desktop_list shows them).", screens.len()))
+}
+
+/// Where and how large a call wants a card; all optional.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Placing {
+    pub spot: Option<Spot>,
+    pub screen: Option<ScreenRef>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    pub placing: Placing,
+    pub pin: bool,
+    /// Seconds an unpinned card stays.
+    pub ttl: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Wanted {
+    Content(Content),
+    /// An image still to be read (or downloaded) and copied.
+    Image(ImageSpec),
+}
+
+fn given(v: &Value) -> bool {
+    !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+}
+
+fn number(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n| n.is_finite())
+}
+
+fn flag(v: &Value) -> bool {
+    v.as_bool().unwrap_or_else(|| v.as_str() == Some("true"))
+}
+
+fn spot(v: &Value) -> Result<Spot, String> {
+    const HELP: &str = "`position` is a place (top-left, top, top-right, left, center, right, bottom-left, bottom, bottom-right) or \"x,y\" in points from the screen's top left";
+    let point = |x: Option<f64>, y: Option<f64>| x.zip(y).map(|(x, y)| Spot::At(Point { x, y }));
+    if v.is_object() {
+        return point(number(&v["x"]), number(&v["y"])).ok_or_else(|| HELP.into());
+    }
+    let s = v.as_str().ok_or(HELP)?.trim();
+    if s.starts_with('{') {
+        return serde_json::from_str::<Value>(s).ok().filter(Value::is_object).map_or(Err(HELP.into()), |v| spot(&v));
+    }
+    if let Some((x, y)) = s.split_once(',') {
+        return point(x.trim().parse().ok(), y.trim().parse().ok()).ok_or_else(|| HELP.into());
+    }
+    Anchor::parse(s).map(Spot::Anchor).ok_or_else(|| HELP.into())
+}
+
+fn screen_ref(v: &Value) -> Result<ScreenRef, String> {
+    if let Some(n) = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())) {
+        return Ok(ScreenRef::Number(n as usize));
+    }
+    match v.as_str().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("primary") || s.eq_ignore_ascii_case("main") => Ok(ScreenRef::Primary),
+        Some(s) => Ok(ScreenRef::Id(s.to_string())),
+        None => Err("`screen` is a number from desktop_list, or \"primary\"".into()),
+    }
+}
+
+pub fn parse_placing(a: &Value) -> Result<Placing, String> {
+    let size = match &a["size"] {
+        Value::String(s) if s.trim_start().starts_with('{') => serde_json::from_str(s).unwrap_or(Value::Null),
+        v => v.clone(),
+    };
+    let side = |short: &str, long: &str, (min, max): (f64, f64)| -> Result<Option<f64>, String> {
+        let v = if given(&size[short]) { &size[short] } else { &size[long] };
+        if !given(v) {
+            return Ok(None);
+        }
+        number(v).map(|n| Some(n.round().clamp(min, max))).ok_or_else(|| format!("`size.{short}` is a number of points"))
+    };
+    if given(&size) && !size.is_object() {
+        return Err("`size` is { w, h } in points".into());
+    }
+    Ok(Placing {
+        spot: Some(&a["position"]).filter(|v| given(v)).map(spot).transpose()?,
+        screen: Some(&a["screen"]).filter(|v| given(v)).map(screen_ref).transpose()?,
+        width: side("w", "width", WIDTHS)?,
+        height: side("h", "height", HEIGHTS)?,
+    })
+}
+
+pub fn parse_options(a: &Value) -> Result<Options, String> {
+    let ttl = match Some(&a["ttl"]).filter(|v| given(v)) {
+        Some(v) => (number(v).filter(|n| *n > 0.0).ok_or("`ttl` is a number of seconds above 0")?.round() as u64).clamp(TTL_RANGE.0, TTL_RANGE.1),
+        None => DEFAULT_TTL,
+    };
+    Ok(Options { placing: parse_placing(a)?, pin: flag(&a["pin"]), ttl })
+}
+
+/// A `desktop_show` call.
+pub fn parse_show(a: &Value) -> Result<(Wanted, Options), String> {
+    let kind = a["kind"].as_str().and_then(|k| Kind::of(k.trim())).ok_or("`kind` is chart, card, image, html or text")?;
+    let spec = &a["spec"];
+    if !given(spec) {
+        return Err("`spec` is missing".into());
+    }
+    let wanted = match kind {
+        Kind::Image => Wanted::Image(ImageSpec::parse(&spec_value(kind, spec))?),
+        _ => Wanted::Content(Content::new(kind, spec)?),
+    };
+    Ok((wanted, parse_options(a)?))
+}
+
+/// "c3", "3" or 3.
+pub fn parse_id(v: &Value) -> Option<u32> {
+    v.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(|| v.as_str()?.trim().trim_start_matches(['c', 'C']).parse().ok())
+}
+
+pub fn id_text(id: u32) -> String {
+    format!("c{id}")
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Close {
+    One(u32),
+    Unpinned,
+}
+
+pub fn parse_close(a: &Value) -> Result<Close, String> {
+    match (parse_id(&a["id"]), flag(&a["all_unpinned"])) {
+        (Some(id), false) => Ok(Close::One(id)),
+        (None, true) if !given(&a["id"]) => Ok(Close::Unpinned),
+        _ => Err("Give either `id` (from desktop_list) or all_unpinned: true.".into()),
+    }
+}
+
+pub fn parse_move(a: &Value) -> Result<(u32, Placing), String> {
+    let id = parse_id(&a["id"]).ok_or("`id` is a card from desktop_list")?;
+    let placing = parse_placing(a)?;
+    if placing.spot.is_none() && placing.screen.is_none() {
+        return Err("Give `position`, `screen` or both.".into());
+    }
+    Ok((id, placing))
+}
+
+/// The arguments of a chat's tool call that asked for the desktop.
+fn desktop_args(input: &Value) -> Option<&Value> {
+    Some(args_of(input, &["target"])).filter(|a| a["target"] == "desktop")
+}
+
+/// The successful `visualize`, `show_image` and `show_html` calls with `target: "desktop"` that
+/// started at `since` (ms) or later, so a restored transcript shows nothing again: each with a
+/// key that names it once.
+pub fn chat_calls(items: &[Item], since: u64) -> impl Iterator<Item = ((String, u64), &Item)> {
+    items.iter().filter_map(move |item| {
+        let Item::Tool { key, name, input, ok: Some(true), started, .. } = item else { return None };
+        let visual = viz::is_visualize(name) || winfer_backend::media::is_show_image(name) || winfer_backend::media::is_show_html(name);
+        (visual && *started >= since && desktop_args(input).is_some()).then(|| ((key.clone(), *started), item))
+    })
+}
+
+/// The card such a call asks for; placement it got wrong is left to the defaults.
+pub fn of_chat(item: &Item) -> Option<(Result<Wanted, String>, Options)> {
+    let Item::Tool { name, input, output, ok, .. } = item else { return None };
+    let args = desktop_args(input)?;
+    let options = parse_options(args).unwrap_or(Options { placing: Placing::default(), pin: flag(&args["pin"]), ttl: DEFAULT_TTL });
+    let wanted = if viz::is_visualize(name) {
+        Content::new(Kind::Chart, input).map(Wanted::Content)
+    } else if let Some(shown) = crate::code::media::image_of(name, input, output, *ok, None) {
+        match winfer_backend::media::stored_of(output) {
+            Some(file) => Content::new(Kind::Image, &json!({ "file": file, "caption": shown.caption, "alt": shown.alt })).map(Wanted::Content),
+            None => ImageSpec::parse(input).map(Wanted::Image),
+        }
+    } else if winfer_backend::media::is_show_html(name) {
+        Content::new(Kind::Html, args).map(Wanted::Content)
+    } else {
+        return None;
+    };
+    Some((wanted, options))
+}
+
+/// A chart block's height, roughly: the card scrolls what doesn't fit.
+fn block_height(b: &Block) -> f64 {
+    use viz::Kind as K;
+    let body = match &b.kind {
+        K::Stats(items) => 76.0 * items.len().div_ceil(2) as f64,
+        K::Bar { labels, series, horizontal: true, stacked, .. } => 24.0 + labels.len() as f64 * if *stacked { 26.0 } else { 8.0 + 18.0 * series.len() as f64 },
+        K::Bar { .. } | K::Line { .. } => 240.0,
+        K::Pie { slices, .. } => 200.0 + 20.0 * slices.len() as f64,
+        K::Table { rows, .. } => 34.0 + 26.0 * rows.len() as f64,
+        K::Progress(items) => 34.0 * items.len() as f64,
+        K::Text(md) => 20.0 * lines(md, 60) as f64,
+    };
+    body + 46.0
+}
+
+fn lines(text: &str, per_line: usize) -> usize {
+    text.lines().map(|l| l.chars().count().div_ceil(per_line).max(1)).sum()
+}
+
+/// A new card's size (title bar included); `image`: an image card's pixels.
+pub fn default_size(content: &Content, image: Option<(u32, u32)>) -> (f64, f64) {
+    let frame = HEADER + PADDING;
+    match content.kind {
+        Kind::Chart => {
+            let body = Report::parse(&content.spec).map_or(0.0, |r| r.blocks.iter().map(block_height).sum::<f64>() + if r.title.is_some() { 60.0 } else { 0.0 });
+            (460.0, (body + frame + 12.0).clamp(180.0, 640.0).round())
+        }
+        Kind::Card | Kind::Text => {
+            let body = text_of(&content.spec, "text").map_or(0, |t| lines(&t, 44));
+            (340.0, (frame + 12.0 + 20.0 * body as f64).clamp(110.0, 520.0).round())
+        }
+        Kind::Image => {
+            let (w, h) = image.map_or((480.0, 300.0), |(w, h)| crate::code::media::fit((w as f32, h as f32), (520.0, 420.0)));
+            let caption = if text_of(&content.spec, "caption").is_some() { 30.0 } else { 0.0 };
+            ((f64::from(w) + 2.0 * PADDING + 2.0).clamp(WIDTHS.0, WIDTHS.1).round(), (f64::from(h) + frame + 16.0 + caption).max(HEIGHTS.0).round())
+        }
+        Kind::Html => {
+            let page = content.spec["height"].as_f64().unwrap_or(340.0);
+            (520.0, (page + frame + 40.0).clamp(180.0, 720.0).round())
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub id: u32,
+    #[serde(flatten)]
+    pub content: Content,
+    #[serde(default)]
+    pub pinned: bool,
+    /// The screen it was put on, and where from the top left of that screen's usable area.
+    pub screen: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// Unix ms.
+    #[serde(default)]
+    pub created: u64,
+    /// Seconds it stays once unpinned, and when that is over (unix ms; `None` while pinned).
+    #[serde(default = "default_ttl")]
+    pub ttl: u64,
+    #[serde(skip)]
+    pub expires: Option<u64>,
+}
+
+fn default_ttl() -> u64 {
+    DEFAULT_TTL
+}
+
+impl Card {
+    /// Where it is with the screens as they are: on its own, else (until that one is back) on the
+    /// primary one; always fully on it.
+    pub fn frame(&self, screens: &[Screen]) -> Option<Rect> {
+        let screen = super::place::home_screen(screens, Some(&self.screen))?;
+        let v = screen.visible;
+        Some(Rect { x: v.x + self.x, y: v.y + self.y, w: self.w.min(v.w), h: self.h.min(v.h) }.within(v))
+    }
+
+    /// Put at `frame`: remembered for the screen that's on.
+    pub fn put(&mut self, screens: &[Screen], frame: Rect) {
+        let Some(screen) = screen_of(screens, frame) else { return };
+        let frame = frame.within(screen.visible);
+        self.screen = screen.id.clone();
+        (self.x, self.y) = (frame.x - screen.visible.x, frame.y - screen.visible.y);
+        (self.w, self.h) = (frame.w, frame.h);
+    }
+}
+
+/// The cards there are.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Board {
+    /// The highest id given out: ids aren't used twice, also after a restart.
+    last: u32,
+    pub cards: Vec<Card>,
+}
+
+impl Board {
+    /// Adds a card (not yet placed), closing the oldest unpinned one when full. Its id.
+    pub fn add(&mut self, content: Content, pin: bool, ttl: u64, now: u64) -> Result<u32, String> {
+        while self.cards.len() >= LIMIT {
+            let oldest = self.cards.iter().enumerate().filter(|(_, c)| !c.pinned).min_by_key(|(_, c)| (c.created, c.id)).map(|(at, _)| at);
+            let at = oldest.ok_or_else(|| format!("All {LIMIT} desktop cards are pinned: close one first (desktop_close)."))?;
+            self.cards.remove(at);
+        }
+        self.last += 1;
+        let expires = (!pin).then(|| now + ttl * 1000);
+        self.cards.push(Card { id: self.last, content, pinned: pin, screen: String::new(), x: 0.0, y: 0.0, w: 0.0, h: 0.0, created: now, ttl, expires });
+        Ok(self.last)
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Card> {
+        self.cards.iter().find(|c| c.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut Card> {
+        self.cards.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn close(&mut self, id: u32) -> bool {
+        let before = self.cards.len();
+        self.cards.retain(|c| c.id != id);
+        self.cards.len() < before
+    }
+
+    /// "Räum auf": closes all that aren't pinned; how many.
+    pub fn close_unpinned(&mut self) -> usize {
+        let before = self.cards.len();
+        self.cards.retain(|c| c.pinned);
+        before - self.cards.len()
+    }
+
+    /// Pinned cards stay; an unpinned one gets its time anew.
+    pub fn pin(&mut self, id: u32, pinned: bool, now: u64) {
+        if let Some(c) = self.get_mut(id) {
+            c.pinned = pinned;
+            c.expires = (!pinned).then(|| now + c.ttl * 1000);
+        }
+    }
+
+    /// Closes the cards whose time is over, but not the ones in the user's hands (`held`);
+    /// whether any went.
+    pub fn expire(&mut self, now: u64, held: &[u32]) -> bool {
+        let before = self.cards.len();
+        self.cards.retain(|c| held.contains(&c.id) || c.expires.is_none_or(|t| t > now));
+        self.cards.len() < before
+    }
+
+    /// What's kept across restarts: the pinned cards.
+    pub fn saved(&self) -> Value {
+        json!({ "last": self.last, "cards": self.cards.iter().filter(|c| c.pinned).collect::<Vec<_>>() })
+    }
+
+    /// From [`Self::saved`]; a card that doesn't read (or no longer passes its check) is left out.
+    pub fn load(saved: &Value) -> Self {
+        let cards: Vec<Card> = saved["cards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| serde_json::from_value::<Card>(v.clone()).ok())
+            .filter(|c| c.pinned && Content::new(c.content.kind, &c.content.spec).is_ok())
+            .take(LIMIT)
+            .collect();
+        let last = saved["last"].as_u64().unwrap_or(0) as u32;
+        let last = cards.iter().map(|c| c.id).fold(last, u32::max);
+        Self { last, cards }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(t: &str) -> Content {
+        Content::new(Kind::Text, &json!(t)).unwrap()
+    }
+
+    fn chart() -> Value {
+        json!({ "title": "Build", "blocks": [{ "type": "bar", "labels": ["a", "b"], "series": [{ "name": "s", "values": [1, 2] }] }] })
+    }
+
+    fn screens() -> Vec<Screen> {
+        let screen = |id: &str, x: f64, primary| {
+            let r = Rect { x, y: 0.0, w: 1000.0, h: 800.0 };
+            Screen { id: id.into(), frame: r, visible: r, primary }
+        };
+        vec![screen("a", 0.0, true), screen("b", 1000.0, false)]
+    }
+
+    #[test]
+    fn every_kind_checks_its_spec() {
+        assert_eq!(Content::new(Kind::Chart, &chart()).unwrap().title(), "Build");
+        assert_eq!(Content::new(Kind::Chart, &json!(chart().to_string())).unwrap().spec, chart());
+        assert!(Content::new(Kind::Chart, &json!({ "blocks": [] })).is_err());
+        assert_eq!(Content::new(Kind::Html, &json!("<b>x</b>")).unwrap().spec["html"], "<b>x</b>");
+        assert!(Content::new(Kind::Html, &json!({ "html": " " })).is_err());
+        assert_eq!(Content::new(Kind::Card, &json!({ "title": "T", "markdown": "**b**" })).unwrap().spec, json!({ "title": "T", "text": "**b**" }));
+        assert_eq!(text("first\nsecond").title(), "first");
+        assert!(Content::new(Kind::Text, &json!({})).is_err());
+        assert!(Content::new(Kind::Text, &json!("x".repeat(MAX_TEXT + 1))).is_err());
+        assert!(Content::new(Kind::Image, &json!({ "path": "a.png" })).is_err(), "not copied yet");
+    }
+
+    #[test]
+    fn a_show_call_is_parsed_with_its_options() {
+        let (wanted, o) = parse_show(&json!({ "kind": "text", "spec": { "text": "hi" } })).unwrap();
+        assert_eq!(wanted, Wanted::Content(text("hi")));
+        assert_eq!(o, Options { placing: Placing::default(), pin: false, ttl: DEFAULT_TTL });
+        let (wanted, o) = parse_show(&json!({ "kind": "image", "spec": "shot.png", "position": "top-right", "screen": "2", "size": { "w": 9000, "height": "300" }, "pin": true, "ttl": 1 })).unwrap();
+        assert!(matches!(wanted, Wanted::Image(i) if i.shown() == "shot.png"));
+        assert_eq!(o.placing, Placing { spot: Some(Spot::Anchor(Anchor { x: 1, y: -1 })), screen: Some(ScreenRef::Number(2)), width: Some(1200.0), height: Some(300.0) });
+        assert_eq!((o.pin, o.ttl), (true, TTL_RANGE.0));
+        for bad in [json!({}), json!({ "kind": "movie", "spec": "x" }), json!({ "kind": "text" }), json!({ "kind": "text", "spec": "x", "ttl": -3 }), json!({ "kind": "text", "spec": "x", "position": "middle-ish" }), json!({ "kind": "text", "spec": "x", "size": "big" })] {
+            assert!(parse_show(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn positions_and_screens_come_in_several_shapes() {
+        let at = Some(Spot::At(Point { x: 10.0, y: 20.0 }));
+        for p in [json!("10, 20"), json!({ "x": 10, "y": "20" }), json!(r#"{"x":10,"y":20}"#)] {
+            assert_eq!(parse_placing(&json!({ "position": p })).unwrap().spot, at, "{p}");
+        }
+        assert_eq!(parse_placing(&json!({ "screen": "primary", "position": "" })).unwrap(), Placing { screen: Some(ScreenRef::Primary), ..Default::default() });
+        let s = screens();
+        assert_eq!(screen(&s, &ScreenRef::Number(2)).unwrap().id, "b");
+        assert_eq!(screen(&s, &ScreenRef::Primary).unwrap().id, "a");
+        assert_eq!(screen(&s, &ScreenRef::Id("b".into())).unwrap().id, "b");
+        assert!(screen(&s, &ScreenRef::Number(0)).is_err() && screen(&s, &ScreenRef::Number(3)).is_err());
+    }
+
+    #[test]
+    fn close_and_move_say_what_they_mean() {
+        assert_eq!(parse_close(&json!({ "id": "c3" })), Ok(Close::One(3)));
+        assert_eq!(parse_close(&json!({ "all_unpinned": true })), Ok(Close::Unpinned));
+        for bad in [json!({}), json!({ "id": "c1", "all_unpinned": true }), json!({ "id": "x", "all_unpinned": true })] {
+            assert!(parse_close(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_move(&json!({ "id": 2, "screen": 2 })).unwrap().0, 2);
+        assert!(parse_move(&json!({ "id": 2 })).is_err() && parse_move(&json!({ "screen": 2 })).is_err());
+    }
+
+    #[test]
+    fn the_oldest_unpinned_card_makes_room() {
+        let mut b = Board::default();
+        b.add(text("pinned"), true, 60, 0).unwrap();
+        for n in 1..LIMIT as u64 {
+            b.add(text("x"), false, 60, n).unwrap();
+        }
+        let id = b.add(text("new"), false, 60, 100).unwrap();
+        assert_eq!((b.cards.len(), id), (LIMIT, LIMIT as u32 + 1));
+        assert!(b.get(1).is_some() && b.get(2).is_none(), "the pinned one is older, but stays");
+        for c in b.cards.clone() {
+            b.pin(c.id, true, 100);
+        }
+        assert!(b.add(text("no room"), false, 60, 101).is_err());
+        assert_eq!(b.cards.len(), LIMIT);
+    }
+
+    #[test]
+    fn unpinned_cards_expire_unless_held() {
+        let mut b = Board::default();
+        let (a, p, h) = (b.add(text("a"), false, 10, 0).unwrap(), b.add(text("p"), true, 10, 0).unwrap(), b.add(text("h"), false, 10, 0).unwrap());
+        assert!(!b.expire(9_999, &[]));
+        assert!(b.expire(10_000, &[h]));
+        assert!(b.get(a).is_none() && b.get(p).is_some() && b.get(h).is_some());
+        // Unpinning starts the time anew.
+        b.pin(p, false, 50_000);
+        assert!(b.expire(55_000, &[]) && b.get(p).is_some() && b.get(h).is_none());
+        assert!(b.expire(60_000, &[]) && b.cards.is_empty());
+    }
+
+    #[test]
+    fn tidying_up_and_closing_one() {
+        let mut b = Board::default();
+        let a = b.add(text("a"), false, 60, 0).unwrap();
+        b.add(text("b"), true, 60, 0).unwrap();
+        b.add(text("c"), false, 60, 0).unwrap();
+        assert!(b.close(a) && !b.close(a));
+        assert_eq!((b.close_unpinned(), b.cards.len()), (1, 1));
+    }
+
+    #[test]
+    fn pinned_cards_come_back_where_they_were() {
+        let s = screens();
+        let mut b = Board::default();
+        let pinned = b.add(Content::new(Kind::Chart, &chart()).unwrap(), true, 60, 5).unwrap();
+        let place = Rect { x: 1300.0, y: 200.0, w: 400.0, h: 300.0 };
+        b.get_mut(pinned).unwrap().put(&s, place);
+        let gone = b.add(text("unpinned"), false, 60, 6).unwrap();
+        let back = Board::load(&serde_json::from_str(&b.saved().to_string()).unwrap());
+        assert_eq!(back.cards, [b.get(pinned).unwrap().clone()]);
+        assert_eq!(back.cards[0].frame(&s), Some(place));
+        // Without its screen: on the other one, and back once it returns.
+        assert_eq!(back.cards[0].frame(&s[..1]), Some(Rect { x: 300.0, ..place }));
+        assert_eq!(back.cards[0].screen, "b");
+        let mut back = back;
+        assert!(back.add(text("next"), false, 60, 7).unwrap() > gone, "ids aren't reused");
+    }
+
+    #[test]
+    fn a_damaged_file_loses_only_what_is_damaged() {
+        assert_eq!(Board::load(&Value::Null), Board::default());
+        let good = json!({ "id": 4, "kind": "text", "spec": { "text": "x" }, "pinned": true, "screen": "a", "x": 1, "y": 2, "w": 300, "h": 200 });
+        let mut bad = good.clone();
+        bad["kind"] = json!("chart");
+        let b = Board::load(&json!({ "cards": [good, bad, { "id": 9 }] }));
+        assert_eq!((b.cards.len(), b.cards[0].ttl, b.last), (1, DEFAULT_TTL, 4));
+    }
+
+    fn tool(key: &str, name: &str, input: Value, output: &str, ok: Option<bool>, started: u64) -> Item {
+        Item::Tool { key: key.into(), name: name.into(), title: String::new(), input, output: output.into(), ok, diff: None, started, ended: ok.map(|_| started) }
+    }
+
+    #[test]
+    fn only_new_successful_calls_for_the_desktop_become_cards() {
+        let mut desktop = chart();
+        desktop["target"] = json!("desktop");
+        let items = [
+            tool("old", "winfer · visualize", desktop.clone(), "", Some(true), 0),
+            tool("chat", "winfer · visualize", chart(), "", Some(true), 20),
+            tool("failed", "winfer · visualize", desktop.clone(), "", Some(false), 20),
+            tool("running", "winfer · visualize", desktop.clone(), "", None, 20),
+            tool("other", "Bash", json!({ "target": "desktop" }), "", Some(true), 20),
+            tool("new", "mcp__winfer__visualize", json!({ "arguments": desktop }), "", Some(true), 20),
+        ];
+        let found: Vec<_> = chat_calls(&items, 10).collect();
+        assert_eq!(found.iter().map(|(k, _)| k.0.as_str()).collect::<Vec<_>>(), ["new"]);
+        let (wanted, _) = of_chat(found[0].1).unwrap();
+        assert!(matches!(wanted, Ok(Wanted::Content(Content { kind: Kind::Chart, .. }))));
+    }
+
+    #[test]
+    fn the_chats_images_and_pages_become_cards() {
+        let image = tool("i", "winfer · show_image", json!({ "path": "a.png", "caption": "A", "target": "desktop", "pin": true, "position": "nowhere" }), "Shown.\nStored at: /data/chat-media/ab.png", Some(true), 1);
+        let (wanted, options) = of_chat(&image).unwrap();
+        assert!(matches!(wanted, Ok(Wanted::Content(c)) if c.spec["file"] == "/data/chat-media/ab.png" && c.title() == "A"));
+        assert!(options.pin && options.placing == Placing::default(), "a bad position falls back");
+        let page = tool("h", "winfer · show_html", json!({ "html": "<b>x</b>", "target": "desktop", "ttl": 30 }), "", Some(true), 1);
+        let (wanted, options) = of_chat(&page).unwrap();
+        assert!(matches!(wanted, Ok(Wanted::Content(Content { kind: Kind::Html, .. }))));
+        assert_eq!(options.ttl, 30);
+    }
+
+    #[test]
+    fn cards_start_in_a_size_that_fits_their_content() {
+        let (w, short) = default_size(&text("x"), None);
+        assert_eq!(w, 340.0);
+        assert!(default_size(&text(&"line\n".repeat(10)), None).1 > short);
+        assert_eq!(default_size(&text(&"line\n".repeat(500)), None).1, 520.0);
+        let image = Content::new(Kind::Image, &json!({ "file": "/a.png" })).unwrap();
+        let (w, h) = default_size(&image, Some((2000, 1000)));
+        assert_eq!((w, h), (546.0, 318.0));
+        let chart = Content::new(Kind::Chart, &chart()).unwrap();
+        assert!((180.0..=640.0).contains(&default_size(&chart, None).1));
+    }
+}
