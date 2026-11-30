@@ -268,9 +268,12 @@ fn find_last(items: &[Item], f: impl Fn(&Item) -> bool) -> Option<usize> {
 /// How the note `submit_noted` adds starts; a restored transcript shows the text without it.
 pub const MENTION_NOTE: &str = "\n\n[winfer] The user mentioned these workspaces";
 
-/// A user message as the transcript shows it: without a mention note.
+/// How the note carrying Jarvis's memory excerpt starts (see `memory::tools::prompt_note`).
+pub const MEMORY_NOTE: &str = "\n\n[winfer] Memory";
+
+/// A user message as the transcript shows it: without the notes added for the model.
 pub fn without_note(text: String) -> String {
-    match text.find(MENTION_NOTE) {
+    match [MENTION_NOTE, MEMORY_NOTE].iter().filter_map(|n| text.find(n)).min() {
         Some(i) => text[..i].to_string(),
         None => text,
     }

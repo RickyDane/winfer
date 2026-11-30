@@ -97,6 +97,22 @@ fn hand_edits_always_win_edit_add_and_delete() {
 }
 
 #[test]
+fn a_copied_line_and_a_deleted_file_are_hand_edits_too() {
+    let dir = TempDir::new("hand-copy");
+    let mut store = MemoryStore::open(&dir.path, "mac-1").unwrap();
+    let e = store.remember_with_at(RememberRequest::new("Likes tea", Area::Me, Source::Said), 1_000).unwrap();
+    fs::write(dir.path.join("ich.md"), format!("- Likes tea <!-- id:{id} -->\n- Likes mate <!-- id:{id} -->\n", id = e.id)).unwrap();
+    store.reload_at(2_000).unwrap();
+    assert_eq!(store.entries().len(), 2);
+    assert_eq!(store.get(&e.id).unwrap().text, "Likes tea");
+
+    fs::remove_file(dir.path.join("ich.md")).unwrap();
+    store.reload_at(3_000).unwrap();
+    assert!(store.entries().is_empty());
+    assert!(store.tombstones().contains_key(&e.id));
+}
+
+#[test]
 fn search_ranks_results_and_updates_last_used_and_slides_observation_expiry() {
     let dir = TempDir::new("search");
     let mut store = MemoryStore::open(&dir.path, "mac-1").unwrap();

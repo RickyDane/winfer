@@ -836,6 +836,7 @@ impl Root {
     /// Starts a hidden winfer code session for an orchestrator.
     #[allow(clippy::too_many_arguments)]
     fn start_orch(&mut self, pane_id: &str, cwd: String, workspace_id: String, model: Option<String>, role: &str, resume: Option<String>, cx: &mut Context<Self>) -> Result<Entity<CodeModel>, String> {
+        let excerpt = (pane_id == CONDUCTOR).then(|| self.memory_excerpt(cx));
         let (pane, settings) = {
             let s = self.state.read(cx);
             if !s.providers.iter().any(|p| p.id == "winfer" && p.installed) {
@@ -847,13 +848,17 @@ impl Root {
             // Autonomous: merges, discards and closing still need the user's yes (see `orchestrator_action`).
             settings.auto_approve = true;
             let guide = routing_guide();
-            settings.system_prompt = [role.trim(), guide.trim(), settings.system_prompt.trim()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+            let memory = excerpt.as_deref().map(super::memory_ui::system_part).unwrap_or_default();
+            settings.system_prompt = [role.trim(), guide.trim(), settings.system_prompt.trim(), memory.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
             (pane, settings)
         };
         let session = SESSIONS.get_or_create(&pane.id, &self.events);
         session.resize(200, 50);
         let (events, app) = (self.events.clone(), self.state.clone());
         let model = cx.new(|cx| CodeModel::new(pane, settings, session, events, app, cx));
+        if let Some(excerpt) = excerpt {
+            self.memory_given(model.entity_id(), excerpt);
+        }
         let (changed, turn) = (pane_id.to_string(), pane_id.to_string());
         let subscriptions = vec![
             cx.observe(&model, move |this, _, cx| this.on_orch_changed(&changed, cx)),
@@ -956,6 +961,7 @@ impl Root {
             return if fresh { Ok("Home's orchestrator starts fresh with the next request.".into()) } else { Err("What should the orchestrator do?".into()) };
         }
         let model = self.conductor(cx)?;
+        self.memory_context(cx);
         let busy = model.read(cx).state.busy;
         self.home.voice_turn = true;
         model.update(cx, |m, cx| m.submit(&format!("{VOICE_PREFIX} {request}"), None, cx));

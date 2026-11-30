@@ -119,6 +119,24 @@ chat model on the replayed and live bytes and writes its commands as `term.in`. 
 its own view, the replay and the other clients (not the sender), and from its own composer to the replay and the
 clients.
 
+### Capabilities and Jarvis's memory
+
+After a link comes up, a desktop sends each paired **desktop** `hello {caps}`; `caps` holds `memory` when memory sync is
+switched on for that machine (Settings → Connect, on by default). A peer that sends no `hello`, or one without `memory`,
+is skipped. Switching it sends `hello` again. `winferd` servers are never offered memory and send no `hello`.
+
+| t | from | fields |
+|---|---|---|
+| `hello` | desktop | `caps: ["memory"]` or `[]` |
+| `mem.hello` | either | `stand {clocks: {machineId: {wallMs, counter, machineId}}}`: the newest revision seen from each origin; sent on receiving a `hello` with `memory` |
+| `mem.delta` | either | `entries`, `tombstones`: what the receiver's stand lacks; answers `mem.hello`, and follows later changes |
+| `mem.ack` | either | `stand`, `appliedEntries`, `appliedTombstones`, `conflicts` |
+
+The receiver applies tombstones first; a deletion beats any change and tombstones are kept for good. The same entry
+changed on both sides: a hand edit beats an automatic one, else the newer revision wins, and the other text is kept as a
+conflict until the user picks one (Settings → Connect). The suggestion buffer never leaves its machine. Messages are
+sealed like all others. Code: `winfer-connect/src/caps.rs`, `winfer-core/src/memory/{sync,wire}.rs`.
+
 ### Agent tools
 
 `tool.call {id, name, args, caller}` → `tool.result {id, ok, text}`. Hosts (desktops and servers alike) run

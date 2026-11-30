@@ -163,8 +163,14 @@ impl Root {
                     tools.push(winfer_core::question::tool());
                     tools.extend(self.orchestrator_mcp_tools(pane_id, cx));
                 }
+                if home == Some(HomePane::Conductor) {
+                    tools.extend(super::memory_ui::agent_tools());
+                }
             }
             return Outcome::Done(Ok(list.to_string()));
+        }
+        if super::memory_ui::is_tool(tool) {
+            return Outcome::Done(self.memory_tool(pane_id, tool, a, cx));
         }
         // WinferCode reports its models a few seconds after it starts: answer once they're in.
         if home.is_some() && tool == "list_models" && self.known_models(pane_id, cx).is_empty() {

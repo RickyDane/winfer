@@ -36,6 +36,7 @@ pub struct PeerView {
     pub created_at: u64,
     pub last_seen: Option<u64>,
     pub notify: bool,
+    pub memory: bool,
     pub link: LinkState,
 }
 
@@ -249,6 +250,7 @@ impl Connect {
                 created_at: p.created_at,
                 last_seen: p.last_seen,
                 notify: p.notify,
+                memory: p.memory,
                 link: links.get(&p.peer_id).map(Link::state).unwrap_or_default(),
             })
             .collect();
@@ -377,6 +379,15 @@ impl Connect {
     pub fn set_notify(&self, peer_id: &str, notify: bool) {
         if let Some(p) = self.0.peers.lock().unwrap().iter_mut().find(|p| p.peer_id == peer_id) {
             p.notify = notify;
+        }
+        self.save();
+        self.changed();
+    }
+
+    /// Whether Jarvis's memory syncs with this peer.
+    pub fn set_memory(&self, peer_id: &str, memory: bool) {
+        if let Some(p) = self.0.peers.lock().unwrap().iter_mut().find(|p| p.peer_id == peer_id) {
+            p.memory = memory;
         }
         self.save();
         self.changed();

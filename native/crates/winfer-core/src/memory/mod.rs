@@ -11,6 +11,8 @@ pub mod secrets;
 pub mod store;
 pub mod suggestions;
 pub mod sync;
+pub mod tools;
+pub mod wire;
 pub mod types;
 
 #[cfg(test)]

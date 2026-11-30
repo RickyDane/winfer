@@ -34,6 +34,8 @@ pub struct CodeModel {
     screen_at: u64,
     /// Workspaces the user can @mention here (Home's chat); empty: `@` mentions files.
     pub mentions: Vec<super::mentions::Mention>,
+    /// A note for the model with the next message, not shown (Home: its memory excerpt).
+    pub context_note: Option<String>,
 }
 
 /// Text typed into a winfer code pane from outside it (the agent bar's broadcast, send_to_pane,
@@ -96,6 +98,7 @@ impl CodeModel {
             plan_sidebar: false,
             screen_at: 0,
             mentions: Vec::new(),
+            context_note: None,
         }
     }
 
@@ -114,7 +117,7 @@ impl CodeModel {
         let plan_sidebar = false;
         let mut state = CodeState::default();
         state.surface = crate::voice::surface(&pane_id);
-        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new() };
+        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new(), context_note: None };
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -282,7 +285,14 @@ impl CodeModel {
     pub fn submit(&mut self, text: &str, skill: Option<&str>, cx: &mut Context<Self>) {
         let items = self.state.items.len();
         let attachments = std::mem::take(&mut self.attachments);
-        let note = super::mentions::note_for(text, &self.mentions);
+        let mut note = super::mentions::note_for(text, &self.mentions);
+        // Slash commands take no notes.
+        if !text.trim_start().starts_with('/') && let Some(context) = self.context_note.take() {
+            note = Some(match note {
+                Some(n) => format!("{}\n\n{context}", n.trim_end()),
+                None => context,
+            });
+        }
         self.state.submit_noted(text, note.as_deref(), &attachments, skill);
         self.note_new_user_messages(items, cx);
         self.flush(cx);

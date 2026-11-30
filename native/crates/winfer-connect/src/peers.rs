@@ -87,6 +87,9 @@ pub struct Peer {
     /// Notify about this peer's sessions.
     #[serde(default = "yes")]
     pub notify: bool,
+    /// Sync Jarvis's memory with it (desktops only, see [`crate::caps::syncs_memory`]).
+    #[serde(default = "yes")]
+    pub memory: bool,
     /// Where it last answered on the LAN (`ip:port`).
     #[serde(default)]
     pub last_addr: Option<String>,
@@ -97,7 +100,7 @@ pub struct Peer {
 
 impl Peer {
     pub fn from_paired(p: &Paired, now: u64) -> Peer {
-        Peer { peer_id: p.peer_id.clone(), name: p.name.clone(), kind: p.kind, pair_key: b64(&p.pair_key), created_at: now, last_seen: Some(now), notify: true, last_addr: None, relay_url: None }
+        Peer { peer_id: p.peer_id.clone(), name: p.name.clone(), kind: p.kind, pair_key: b64(&p.pair_key), created_at: now, last_seen: Some(now), notify: true, memory: true, last_addr: None, relay_url: None }
     }
 
     pub fn keys(&self) -> Option<PairKeys> {
