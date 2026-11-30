@@ -174,10 +174,13 @@ pub fn live_verified(version_output: &str) -> bool {
 /// Whether the installed `claude` may be rewritten while a session of it is running. Checked at
 /// each sweep, since the CLI can update underneath.
 fn live_sweep_allowed() -> bool {
-    let verified = std::process::Command::new("claude")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| live_verified(&String::from_utf8_lossy(&o.stdout)));
+    // The same binary the harness spawns (the app's PATH, not the process's).
+    let verified = crate::env::find_command("claude").is_some_and(|bin| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| live_verified(&String::from_utf8_lossy(&o.stdout)))
+    });
     if !verified {
         crate::diagnostics::breadcrumb("Jarvis screenshots kept: this Claude Code version isn't verified for live rewrites; they're cleaned when the session ends.");
     }
