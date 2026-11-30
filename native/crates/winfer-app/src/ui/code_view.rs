@@ -106,7 +106,7 @@ pub struct CodeView {
     toggle_seq: u64,
     /// A card was opened at the bottom: scroll to the end once it is laid out so the whole body shows.
     scroll_end_pending: bool,
-    pane_size: Size<Pixels>,
+    pub(super) pane_size: Size<Pixels>,
     /// Ctrl/⌘ + wheel distance not yet turned into a text size step.
     zoom_accum: Pixels,
     images: Rc<RefCell<HashMap<String, Vec<Arc<Image>>>>>,
@@ -3786,8 +3786,11 @@ impl Render for CodeView {
                     let has_open_wg = this.rows.iter().any(|r| {
                         matches!(r, DisplayRow::WorkGroup { key, .. } if this.flipped.contains(key) || this.toggled.contains_key(key))
                     });
+                    let task_log_open = this.model.read(cx).state.sheet == Some(Sheet::TaskLog);
+                    let size_changed = (this.pane_size.width - bounds.size.width).abs() > px(0.5)
+                        || (this.pane_size.height - bounds.size.height).abs() > px(0.5);
                     this.pane_size = bounds.size;
-                    if prev != next || (prev_wg_h != next_wg_h && has_open_wg) {
+                    if prev != next || (prev_wg_h != next_wg_h && has_open_wg) || (task_log_open && size_changed) {
                         cx.notify();
                     }
                 });
@@ -5230,6 +5233,30 @@ mod tests {
         let (y_reopen, max_reopen) = scroll_state(vcx);
         assert!((y_reopen + max_reopen).abs() <= 1.0, "reopening task log must start at bottom: offset_y={y_reopen}, max_y={max_reopen}");
         assert!(vcx.debug_bounds("cw-task-log-jump").is_none(), "jump button must be hidden on reopen");
+
+        // 7. Enough height: the header stays put above the log. Short window: it scrolls with the log.
+        assert!(vcx.debug_bounds("cw-task-log-header").is_none());
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.model.update(cx, |m, cx| {
+                    m.state.apply(Ev::TaskLog { id: "bg-1".into(), text: Some(make_log(230)), file: Some("/tmp/bg-1.log".into()) });
+                    cx.notify();
+                });
+            });
+        });
+        vcx.simulate_resize(gpui_kit::size(px(900.0), px(800.0)));
+        draw(vcx);
+        draw(vcx);
+        let fixed = vcx.debug_bounds("cw-task-log-header-fixed").expect("header pinned in a tall window");
+        let body = vcx.debug_bounds("cw-task-log-body").expect("task log body rendered");
+        assert!(fixed.bottom() <= body.top() + px(1.0), "pinned header sits above the log: header={fixed:?}, body={body:?}");
+
+        vcx.simulate_resize(gpui_kit::size(px(900.0), px(280.0)));
+        draw(vcx);
+        draw(vcx);
+        assert!(vcx.debug_bounds("cw-task-log-header-scroll").is_some(), "header scrolls with the log in a short window");
+        let (y_short, max_short) = scroll_state(vcx);
+        assert!((y_short + max_short).abs() <= 1.0, "log keeps following in a short window: offset_y={y_short}, max_y={max_short}");
     }
 
     #[gpui_kit::test]
