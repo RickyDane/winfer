@@ -51,6 +51,7 @@ fn winfer_summary(tool: &str, input: &Value) -> Option<String> {
             if stage.is_empty() { task(" · ", s("summary")) } else { task(" → ", stage) }
         }
         "task_say" => task(": ", s("text")),
+        "failover_agent" => s("target"),
         "fork_task" => task(" · ", s("context")),
         "set_task_model" => task(" → ", s("model")),
         "start_task" => s("goal"),

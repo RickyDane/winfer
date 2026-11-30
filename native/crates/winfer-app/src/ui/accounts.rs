@@ -3,7 +3,7 @@
 //! its agent stops, resumes its session and is told to continue.
 
 use super::commands::Command;
-use super::usage::{Account, left_now, overall_left, tightest, usage_key};
+use super::usage::{Account, Wake, left_now, overall_left, tightest, usage_key};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -16,6 +16,11 @@ use winfer_backend::accounts as backend_accounts;
 pub const ACCOUNT_PROVIDERS: [&str; 2] = ["claude", "codex"];
 
 pub const CONTINUE_PROMPT: &str = "The previous request stopped because the account ran out of usage. winfer switched to another account: continue where you left off.";
+
+/// The wake-up of a pane that stopped at a limit while every account was out.
+const AFTER_RESET_PROMPT: &str = "The previous request stopped because the account ran out of usage. The usage limit has reset now: continue where you left off.";
+/// How long such a pane waits when the reset time isn't known.
+const UNKNOWN_RESET_MS: f64 = 30.0 * 60_000.0;
 
 /// What Claude Code and Codex print when the plan's limit is reached.
 static LIMIT_TEXT: LazyLock<Regex> = LazyLock::new(|| {
@@ -41,12 +46,14 @@ fn now_ms() -> f64 {
 #[derive(Default)]
 pub(super) struct Failover {
     /// Panes waiting to move: pane id → when the account resets (if known).
-    waiting: HashMap<String, Option<f64>>,
-    moving: HashSet<String>,
+    pub(super) waiting: HashMap<String, Option<f64>>,
+    pub(super) moving: HashSet<String>,
     /// When a pane's limit message was last checked: matching output is checked once a minute.
     checked_at: HashMap<String, Instant>,
     /// Accounts already reported out, so panes are queued once per run-out.
     exhausted: HashSet<String>,
+    /// Accounts marked out from a reading, once per run-out.
+    pub(super) marked: HashSet<String>,
     /// Label editors on the Accounts page.
     labels: HashMap<String, Entity<InputState>>,
     /// The account whose label is being edited on the Accounts page.
@@ -56,12 +63,12 @@ pub(super) struct Failover {
 }
 
 impl Root {
-    fn account_label(&self, id: &str) -> String {
+    pub(super) fn account_label(&self, id: &str) -> String {
         self.usage.accounts.iter().find(|a| a.id == id).map_or_else(|| if is_default(id) { "Default".into() } else { id.to_string() }, |a| a.label.clone())
     }
 
     /// Whether an agent has more than its default account to fall back on.
-    fn has_alternatives(&self, provider: &str) -> bool {
+    pub(super) fn has_alternatives(&self, provider: &str) -> bool {
         self.usage.accounts.iter().filter(|a| a.provider == provider && a.enabled).count() > 1
     }
 
@@ -134,6 +141,9 @@ impl Root {
                 self.try_move(&id, cx);
             }
         }
+        if self.failover.seconds.is_multiple_of(10) {
+            self.end_waits(cx);
+        }
         // The Accounts page picks up a sign-in made in a terminal.
         let open = { let s = self.state.read(cx); s.settings_open && s.settings_page == "accounts" };
         if open && self.failover.seconds % 5 == 0 {
@@ -151,10 +161,38 @@ impl Root {
             return;
         }
         let reset_at = self.failover.waiting.remove(id).flatten();
-        self.move_pane(pane, reset_at, cx);
+        self.move_pane(pane, reset_at, None, true, cx);
     }
 
-    fn move_pane(&mut self, pane: Pane, reset_at: Option<f64>, cx: &mut Context<Self>) {
+    /// Moves a terminal pane to the account `to` now (Home's `failover_agent`, or a wait that
+    /// ended); `limited`: its own account just ran out.
+    pub(super) fn move_terminal(&mut self, id: &str, to: String, limited: bool, cx: &mut Context<Self>) {
+        let Some(pane) = self.state.read(cx).pane(id).cloned() else { return };
+        if self.failover.moving.contains(id) {
+            return;
+        }
+        self.failover.waiting.remove(id);
+        let from = Self::pane_account(&pane);
+        // A mark with its own reset time stays as it is.
+        let mark = limited && self.usage.accounts.iter().any(|a| a.id == from && a.exhausted_until.is_none());
+        let now = now_ms();
+        let reset_at = tightest(self.usage.snapshots.get(&usage_key(&from)), now).filter(|w| left_now(w, now) <= 1.0).and_then(|w| w.resets_at);
+        self.move_pane(pane, reset_at, Some(to), mark, cx);
+    }
+
+    /// Every account is out: the pane is woken when its own resets (or earlier, once another
+    /// has usage again: see `end_waits`).
+    fn wait_for_reset(&mut self, id: &str, reset_at: Option<f64>, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let at = reset_at.filter(|r| *r > now).map_or(now + UNKNOWN_RESET_MS, |r| r + super::usage::MARGIN_MS);
+        self.cancel_wake(id, false, cx);
+        self.usage.wakes.push(Wake { pane_id: id.to_string(), at, message: AFTER_RESET_PROMPT.to_string(), reset: true });
+        self.save_wakes(cx);
+    }
+
+    /// Restarts the pane on `to` (None: the next account with usage left); `mark`: its account
+    /// is out until `reset_at`.
+    fn move_pane(&mut self, pane: Pane, reset_at: Option<f64>, to: Option<String>, mark: bool, cx: &mut Context<Self>) {
         self.failover.moving.insert(pane.id.clone());
         let from = Self::pane_account(&pane);
         let name = self.state.read(cx).provider_name(&pane.provider);
@@ -162,8 +200,10 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let (f, p) = (from.clone(), provider.clone());
             let next = backend::background(move || {
-                backend_accounts::accounts_mark_exhausted(f.clone(), reset_at.map(|r| r as i64));
-                backend_accounts::accounts_pick(p, vec![f])
+                if mark {
+                    backend_accounts::accounts_mark_exhausted(f.clone(), reset_at.map(|r| r as i64));
+                }
+                to.or_else(|| backend_accounts::accounts_pick(p, vec![f]))
             })
             .await
             .ok()
@@ -175,6 +215,7 @@ impl Root {
                     let text = format!("{name}: every account is out of usage{}", resets(this));
                     this.toast(text, cx);
                     this.failover.moving.remove(&pane.id);
+                    this.wait_for_reset(&pane.id, reset_at, cx);
                     return None;
                 };
                 let id = pane.id.clone();
@@ -317,6 +358,7 @@ impl Root {
                             let prefix = format!("{key}:");
                             this.usage.warned.retain(|id| !id.starts_with(&prefix));
                             this.failover.exhausted.retain(|id| !id.starts_with(&prefix));
+                            this.failover.marked.retain(|id| !id.starts_with(&prefix));
                             let id = account.clone().unwrap_or_else(|| default_account("codex"));
                             let _ = backend::background(move || backend_accounts::accounts_clear_exhausted(id));
                             this.reload_accounts(cx);

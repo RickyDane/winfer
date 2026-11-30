@@ -18,6 +18,7 @@ pub mod memory;
 pub mod model;
 pub mod proactive;
 pub mod question;
+pub mod quota;
 pub mod reminders;
 pub mod request;
 pub mod review;

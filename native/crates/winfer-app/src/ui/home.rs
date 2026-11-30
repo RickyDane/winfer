@@ -24,6 +24,7 @@ use crate::listen::Authority;
 use crate::voice::stream::{Origin, VOICE_PREFIX};
 use crate::voice::{CONDUCTOR, HomePane, home_pane, task_pane};
 use winfer_core::proactive::Level;
+use winfer_core::quota::is_quota_stop;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -56,6 +57,10 @@ const STARTUP_GRACE: Duration = Duration::from_secs(10);
 const LIMIT_QUIET_MS: u64 = 5000;
 /// A reply longer than this that mentions a usage limit is about one, not stopped by it.
 const MAX_LIMIT_REPLY: usize = 300;
+/// What an agent stopped at a limit is told once it runs on another model.
+const SWITCHED_PROMPT: &str = "[winfer] The previous request stopped because the model ran out of usage. This session now runs on another model: continue where you left off.";
+/// Ticks (seconds) a quota stop holds before it's reported: long enough for a failover.
+const STOP_TICKS: u8 = 5;
 
 // ---------------------------------------------------------------------------------------------
 // Tasks
@@ -256,7 +261,23 @@ pub fn pane_activity(status: AgentStatus, chat: Option<Activity>, limited: bool)
 }
 
 fn limit_reply(text: &str) -> bool {
-    text.chars().count() <= MAX_LIMIT_REPLY && is_limit_message(text)
+    text.chars().count() <= MAX_LIMIT_REPLY && (is_limit_message(text) || is_quota_stop(text))
+}
+
+/// What a session stopped at a usage limit or quota says about it; None when none holds it.
+pub(super) fn chat_stop_text(st: &CodeState) -> Option<String> {
+    if st.busy && st.paused_until.is_none() {
+        return None;
+    }
+    let last = st.items.iter().rev().take_while(|i| !matches!(i, Item::User { .. })).find_map(|i| match i {
+        Item::Text { text, .. } if limit_reply(text) => Some(Some(text.clone())),
+        Item::Notice { text, error: true, .. } => Some(is_quota_stop(text).then(|| text.clone())),
+        Item::Text { .. } | Item::Tool { .. } => Some(None),
+        _ => None,
+    });
+    last.flatten()
+        .or_else(|| st.exited.clone().filter(|e| is_quota_stop(e)))
+        .or_else(|| st.paused_until.map(|_| "You've hit your usage limit.".to_string()))
 }
 
 /// How a chat's last turn ended: on a usage limit, on an error, or normally.
@@ -267,7 +288,7 @@ pub fn ended_activity(items: &[Item]) -> Activity {
         .take_while(|i| !matches!(i, Item::User { .. }))
         .find(|i| matches!(i, Item::Text { .. } | Item::Tool { .. } | Item::Notice { error: true, .. }));
     match last {
-        Some(Item::Notice { text, .. }) if is_limit_message(text) => Activity::Limited,
+        Some(Item::Notice { text, .. }) if is_limit_message(text) || is_quota_stop(text) => Activity::Limited,
         Some(Item::Notice { .. }) => Activity::Failed,
         Some(Item::Text { text, .. }) if limit_reply(text) => Activity::Limited,
         _ => Activity::Quiet,
@@ -285,6 +306,8 @@ fn chat_activity(st: &CodeState, orchestrator: bool) -> Activity {
         Activity::Working
     } else {
         match ended_activity(&st.items) {
+            // A process that ended on its quota (Antigravity's does) is stopped by it.
+            _ if st.exited.as_deref().is_some_and(is_quota_stop) => Activity::Limited,
             Activity::Quiet if st.exited.is_some() => Activity::Failed,
             ended => ended,
         }
@@ -451,6 +474,8 @@ pub(super) struct Home {
     poked: HashMap<String, Instant>,
     /// Forked tasks whose orchestrator stopped with an error, until it starts again.
     failed_forks: HashSet<String>,
+    /// Agents stopped at a quota: for how many ticks (told to their orchestrator once).
+    stops: HashMap<String, u8>,
     /// What the cards showed at the last tick, to repaint when it changes.
     statuses: HashMap<String, Shown>,
 }
@@ -609,7 +634,7 @@ pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
             json!({ "name": "set_task_model", "description": "Switch a task's agents to another model (any provider's, for WinferCode agents) mid-run: from their next turn, WinferCode hands their conversation over, so nothing is lost. For a remote task, its orchestrator there switches them.", "inputSchema": { "type": "object", "properties": {
                 "task": task.clone(), "model": model.clone(), "effort": effort.clone(),
                 "pane": { "type": "string", "description": "Only this agent of the task (\"workspace/N\"); default: all of them" },
-                "reason": { "type": "string", "description": "One line: why (shown on the task)" }
+                "continue": { "type": "boolean", "description": "Also tell each switched agent that was stopped at a usage limit or quota to continue where it left off" }, "reason": { "type": "string", "description": "One line: why (shown on the task)" }
             }, "required": ["task", "reason"] } }),
             json!({ "name": "fork_task", "description": "Promote a light task to a forked one: a task orchestrator takes over its agent(s) and history. Use when it grows: the agent failed twice, asks design questions, or the user added scope.", "inputSchema": { "type": "object", "properties": { "task": task, "context": { "type": "string", "description": "What happened so far and what's next" } }, "required": ["task", "context"] } }),
             json!({ "name": "task_say", "description": "Send a message to a forked or remote task's orchestrator (instructions, answers, the user's wishes).", "inputSchema": { "type": "object", "properties": { "task": task, "text": { "type": "string" } }, "required": ["task", "text"] } }),
@@ -621,9 +646,10 @@ pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
         tools.push(json!({ "name": "set_task_model", "description": "Switch your task's agents to another model mid-run (any provider's, for WinferCode agents): from their next turn, WinferCode hands their conversation over. New agents: pass model to spawn_agent.", "inputSchema": { "type": "object", "properties": {
             "model": model, "effort": effort,
             "pane": { "type": "string", "description": "Only this agent (its number in list_panes); default: all of the task's" },
-            "reason": { "type": "string", "description": "One line: why (shown on the task)" }
+            "continue": { "type": "boolean", "description": "Also tell each switched agent that was stopped at a usage limit or quota to continue where it left off" }, "reason": { "type": "string", "description": "One line: why (shown on the task)" }
         }, "required": ["reason"] } }));
     }
+    tools.push(json!({ "name": "failover_agent", "description": "Move an agent stopped at a usage limit to another signed-in account of the same provider that has usage left, now: cancels its wait for the reset and tells it to continue. For a task: its orchestrator and its agents that are stopped at a limit. Answers with the account it moved to, or why it couldn't. Claude Code and Codex only (also as WinferCode's model).", "inputSchema": { "type": "object", "properties": { "target": { "type": "string", "description": if conductor { "A pane (\"workspace/N\") or a task (\"task 3\")" } else { "A pane (its number in list_panes) or your task (\"task 3\")" } } }, "required": ["target"] } }));
     tools
 }
 
@@ -864,7 +890,10 @@ impl Root {
         let (changed, turn) = (pane_id.to_string(), pane_id.to_string());
         let subscriptions = vec![
             cx.observe(&model, move |this, _, cx| this.on_orch_changed(&changed, cx)),
-            cx.subscribe(&model, move |this, _, _: &CodeEvent, cx| this.on_orch_turn(&turn, cx)),
+            cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
+                CodeEvent::TurnDone => this.on_orch_turn(&turn, cx),
+                CodeEvent::Switched { from, to } => this.on_code_switched(&turn, from, to, cx),
+            }),
         ];
         let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, session: None, _subscriptions: subscriptions };
         match home_pane(pane_id) {
@@ -1140,7 +1169,8 @@ impl Root {
             }
             Some(HomePane::Task(t)) => {
                 let t = t.to_string();
-                if let Some(text) = answer {
+                // A limit message isn't a report: `report_stops` tells Home, unless it moves on.
+                if let Some(text) = answer.filter(|a| !limit_reply(a)) {
                     self.task_reports(&t, &text, cx);
                 }
             }
@@ -1259,6 +1289,21 @@ impl Root {
         true
     }
 
+    /// Wakes an orchestrator whose wait is over, starting it first if it isn't running.
+    pub(super) fn wake_orchestrator(&mut self, pane_id: &str, text: String, cx: &mut Context<Self>) {
+        self.load_home(cx);
+        let started = match home_pane(pane_id) {
+            Some(HomePane::Conductor) => self.conductor(cx).is_ok(),
+            Some(HomePane::Task(t)) => {
+                self.task(t).is_some_and(|x| x.stage.open()) && self.open_fork(t, cx).is_ok()
+            }
+            None => false,
+        };
+        if started {
+            self.orchestrator_note(pane_id, text, cx);
+        }
+    }
+
     /// A Home orchestrator's process exited; false when `pane_id` isn't one.
     pub(super) fn orchestrator_exited(&mut self, pane_id: &str, code: u32, cx: &mut Context<Self>) -> bool {
         let Some(which) = home_pane(pane_id) else { return false };
@@ -1330,6 +1375,7 @@ impl Root {
             }
             self.deliver_home_events(&pane, cx);
         }
+        self.report_stops(cx);
         self.tick_light_stages(cx);
         self.tick_remote_tasks(cx);
         let statuses: HashMap<String, Shown> = self.home.tasks.iter().filter(|t| t.stage.open()).map(|t| (t.id.clone(), self.task_status(t, cx))).collect();
@@ -1370,6 +1416,17 @@ impl Root {
         shown_stage(t.stage, &units, starting || poked)
     }
 
+    /// What the agent in `pane_id` (a pane here, or a Home orchestrator) is doing; None when
+    /// there's no such agent, or its orchestrator isn't running.
+    pub(super) fn unit_activity(&self, pane_id: &str, cx: &App) -> Option<Activity> {
+        if home_pane(pane_id).is_none() {
+            return self.state.read(cx).pane(pane_id).filter(|p| p.remote.is_none()).map(|p| self.agent_activity(p, cx));
+        }
+        let activity = chat_activity(&self.home_model(pane_id)?.read(cx).state, true);
+        let waits = self.usage.wakes.iter().any(|w| w.pane_id == pane_id);
+        Some(if waits && activity != Activity::Working { Activity::Limited } else { activity })
+    }
+
     fn agent_activity(&self, pane: &Pane, cx: &App) -> Activity {
         if self.state.read(cx).starting.contains_key(&pane.id) {
             return Activity::Working;
@@ -1377,10 +1434,12 @@ impl Root {
         let chat = self.code_models.get(&pane.id).map(|m| chat_activity(&m.read(cx).state, false));
         let mut status = pane.status;
         let mut limited = self.usage.wakes.iter().any(|w| w.pane_id == pane.id);
+        let agy = pane.provider == "agy";
         if chat.is_none()
-            && ACCOUNT_PROVIDERS.contains(&pane.provider.as_str())
+            && (agy || ACCOUNT_PROVIDERS.contains(&pane.provider.as_str()))
             && let Some(session) = SESSIONS.get(&pane.id)
-            && is_limit_message(&session.read_text(6))
+            && let tail = session.read_text(6)
+            && if agy { is_quota_stop(&tail) } else { is_limit_message(&tail) }
         {
             if status != AgentStatus::Working {
                 limited = true;
@@ -1397,6 +1456,7 @@ impl Root {
         let tasks = self.home.tasks.clone();
         // What its agents ask, for their "needs input" events (read before `o` borrows Home).
         let owned: Vec<String> = self.orch(orch_pane).map(|o| o.owned.keys().cloned().collect()).unwrap_or_default();
+        let stopped: HashSet<String> = owned.iter().filter(|id| self.moving_off(id) || self.quota_stop_of(id, cx).is_some()).cloned().collect();
         let questions: HashMap<String, String> = owned
             .into_iter()
             .filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.status == AgentStatus::NeedsInput))
@@ -1415,6 +1475,10 @@ impl Root {
         for (id, watch) in o.owned.iter_mut() {
             let Some(pane) = s.pane(id) else { continue };
             let Some(what) = watch.tick(pane.status) else { continue };
+            // A quota stop has its own event (`report_stops`), as does a move off it.
+            if what != "needs input" && stopped.contains(id) {
+                continue;
+            }
             let Some(ws) = s.workspaces.iter().find(|w| w.id == pane.workspace_id) else { continue };
             let place = if conductor { address(ws, id) } else { format!("pane {}", numbered(ws).iter().position(|p| p == id).map_or(0, |n| n + 1)) };
             let task = conductor.then(|| tasks.iter().find(|t| t.panes.contains(id))).flatten();
@@ -1422,6 +1486,61 @@ impl Root {
             events.push(pane_event(task, &place, &s.provider_name(&pane.provider), pane.worktree.as_ref().map(|t| t.branch.as_str()), what, message));
         }
         events
+    }
+
+    /// Agents stopped at a usage limit or quota, once the stop has held (a failover would have
+    /// moved them by then): their orchestrators hear it as its own event. Home also hears of a
+    /// forked task's agents and of the task's own orchestrator.
+    fn report_stops(&mut self, cx: &mut Context<Self>) {
+        // (the stopped agent, the orchestrator following it)
+        let mut units: Vec<(String, String)> = Vec::new();
+        if let Some(o) = &self.home.conductor {
+            units.extend(o.owned.keys().map(|id| (id.clone(), CONDUCTOR.to_string())));
+        }
+        for (task, o) in &self.home.forks {
+            units.push((task_pane(task), CONDUCTOR.to_string()));
+            units.extend(o.owned.keys().map(|id| (id.clone(), task_pane(task))));
+        }
+        self.home.stops.retain(|id, _| units.iter().any(|(u, _)| u == id));
+        for (id, owner) in units {
+            let Some(what) = self.quota_stop_of(&id, cx) else {
+                self.home.stops.remove(&id);
+                continue;
+            };
+            let held = self.home.stops.entry(id.clone()).or_default();
+            *held = held.saturating_add(1);
+            if *held != STOP_TICKS {
+                continue;
+            }
+            if let Some(HomePane::Task(t)) = home_pane(&id) {
+                let title = self.task(t).map(HomeTask::title);
+                let event = HomeEvent::quota(title.as_deref(), "its orchestrator", &what).raw;
+                self.queue_for(CONDUCTOR, event, cx);
+                continue;
+            }
+            let s = self.state.read(cx);
+            let Some(ws) = s.pane(&id).and_then(|p| s.workspaces.iter().find(|w| w.id == p.workspace_id)) else { continue };
+            let (global, local) = (address(ws, &id), format!("pane {}", numbered(ws).iter().position(|p| *p == id).map_or(0, |n| n + 1)));
+            let fork = match home_pane(&owner) {
+                Some(HomePane::Task(t)) => Some(t.to_string()),
+                _ => None,
+            };
+            let task = match &fork {
+                Some(t) => self.task(t),
+                None => self.home.tasks.iter().find(|t| t.panes.contains(&id)),
+            }
+            .map(HomeTask::title);
+            let Some(fork) = fork else {
+                let event = HomeEvent::quota(task.as_deref(), &global, &what).raw;
+                self.queue_for(CONDUCTOR, event, cx);
+                continue;
+            };
+            let note = if self.quota_stop_of(&owner, cx).is_some() { "Its task orchestrator is stopped too." } else { "Its task orchestrator was told too and handles it." };
+            let mine = HomeEvent::quota(None, &local, &what).raw;
+            let home = HomeEvent::quota(task.as_deref(), &global, &format!("{what} {note}")).raw;
+            self.queue_for(&task_pane(&fork), mine, cx);
+            self.queue_for(CONDUCTOR, home, cx);
+        }
     }
 
     /// Light tasks' cards follow their agent: running while it works, needs-you when it asks.
@@ -1696,7 +1815,7 @@ impl Root {
         if task.mode == TaskMode::Remote {
             // Its orchestrator runs on the other machine: it switches them there (set_model).
             let spec = model.clone().unwrap_or_default();
-            let ask = format!("[Home] Switch this task's agents to {}{}: {reason}. Use set_model for each (their context carries over).", if spec.is_empty() { String::new() } else { format!("model {spec}") }, effort.as_ref().map(|e| format!(" effort {e}")).unwrap_or_default());
+            let ask = format!("[Home] Switch this task's agents to {}{}: {reason}. Use set_model for each (their context carries over).{}", if spec.is_empty() { String::new() } else { format!("model {spec}") }, effort.as_ref().map(|e| format!(" effort {e}")).unwrap_or_default(), if a["continue"] == true { " Tell those stopped at a usage limit to continue where they left off." } else { "" });
             self.task_say(task, &ask, cx)?;
             self.note_model(&task.id, model.as_deref(), effort.as_deref(), &reason, cx);
             return Ok(format!("Asked {}'s orchestrator to switch its agents to {target}.", task.title()));
@@ -1720,11 +1839,18 @@ impl Root {
         }
         let mut done = Vec::new();
         let mut errors = Vec::new();
+        let mut told = Vec::new();
         for id in &panes {
             let at = ws.as_ref().map_or_else(|| id.clone(), |w| address(w, id));
             match self.code_models.get(id).cloned() {
                 Some(chat) => {
+                    let stopped = a["continue"] == true && self.unit_activity(id, cx) == Some(Activity::Limited);
+                    // A session waiting for the reset would only queue the message.
+                    let waiting = stopped && chat.read(cx).state.paused_until.is_some();
                     chat.update(cx, |c, cx| {
+                        if waiting {
+                            c.send(Cmd::Interrupt, cx);
+                        }
                         if let Some(m) = &spec {
                             c.send(Cmd::SetModel(m.clone()), cx);
                         }
@@ -1738,6 +1864,11 @@ impl Root {
                                 p.model = Some(m.clone());
                             }
                         });
+                    }
+                    if stopped {
+                        self.cancel_wake(id, false, cx);
+                        chat.update(cx, |c, cx| c.submit(SWITCHED_PROMPT, None, cx));
+                        told.push(at.clone());
                     }
                     done.push(at);
                 }
@@ -1759,6 +1890,11 @@ impl Root {
             self.queue_for(&task_pane(&task.id), format!("[winfer] Home switched your agents ({}) to {target}: {reason}", done.join(", ")), cx);
         }
         let mut reply = format!("{} switches to {target} from its next turn; WinferCode hands its conversation over.", done.join(", "));
+        if !told.is_empty() {
+            reply.push_str(&format!(" Told {} to continue.", told.join(", ")));
+        } else if a["continue"] == true {
+            reply.push_str(" None of them is stopped at a limit, so no message was sent.");
+        }
         if !errors.is_empty() {
             reply.push_str(&format!(" Not switched: {}.", errors.join("; ")));
         }
@@ -2000,6 +2136,7 @@ impl Root {
             }),
             "start_task" if conductor => self.start_task(a, cx),
             "list_models" => Ok(self.models_text(pane_id, cx)),
+            "failover_agent" => self.tool_failover(pane_id, a, cx),
             "set_task_model" => pick(self).and_then(|t| self.set_task_model(&t, a, conductor, cx)),
             "fork_task" if conductor => pick(self).and_then(|t| self.fork_task(&t.id, a["context"].as_str().unwrap_or_default(), cx)),
             "task_say" if conductor => pick(self).and_then(|t| self.task_say(&t, a["text"].as_str().unwrap_or_default(), cx)),
@@ -2048,7 +2185,8 @@ impl Root {
                     .filter_map(|p| {
                         let pane = s.pane(p)?;
                         let ws = s.workspaces.iter().find(|w| w.id == pane.workspace_id)?;
-                        Some(format!("{} {} ({})", address(ws, p), s.provider_name(&pane.provider), super::agent_api::status_name(pane.status)))
+                        let account = self.account_note(p, cx).map(|a| format!(", {a}")).unwrap_or_default();
+                        Some(format!("{} {} ({}{account})", address(ws, p), s.provider_name(&pane.provider), super::agent_api::status_name(pane.status)))
                     })
                     .collect();
                 let mut line = format!("{} · {} · {} · {how} · {}", t.title(), self.task_status(t, cx).label(), t.workspace, t.goal);
@@ -2057,6 +2195,9 @@ impl Root {
                 }
                 if !agents.is_empty() {
                     line.push_str(&format!(" · agents: {}", agents.join(", ")));
+                }
+                if let Some(account) = self.account_note(&task_pane(&t.id), cx) {
+                    line.push_str(&format!(" · orchestrator on {account}"));
                 }
                 if let Some(step) = self.fork_step(&t.id, cx) {
                     line.push_str(&format!(" · now: {step}"));

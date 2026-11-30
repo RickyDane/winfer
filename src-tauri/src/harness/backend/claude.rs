@@ -567,6 +567,20 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                 return;
             }
             Some(In::Cmd(cmd)) => {
+                // Sent to another account: stop waiting, move there and carry on.
+                if let Cmd::Failover(next) = cmd {
+                    if b.busy || !b.pending.is_empty() || b.undoing.is_some() {
+                        b.emit(Ev::Notice("Not moved to another account: the agent is working.".into()));
+                    } else if next != super::account_id("claude", opts.account.as_deref()) {
+                        (b.limit, b.low) = (None, false);
+                        b.wait.cancel(&b.events);
+                        if let Err(e) = continue_on(&mut b, &mut proc, &mut opts, next, None, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
+                            let _ = b.events.send(Ev::Exited(e));
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 // Out of usage: messages wait for the reset.
                 let Some(cmd) = b.wait.intercept(cmd, &b.events) else { continue };
                 let cmd = if proc.is_none() {
@@ -584,11 +598,15 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     b.low = false;
                     if let Some(next) = super::next_account("claude", opts.account.as_deref(), None) {
                         let notice = super::switched_notice(opts.account.as_deref(), &next, None, "claude");
-                        if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
+                        let moved = super::ran_out("claude", opts.account.as_deref(), &next);
+                        if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, moved, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
                             let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
                             return;
                         }
                         b.emit(Ev::Notice(notice));
+                    } else {
+                        // No other account: this one is only low, so it isn't out yet.
+                        crate::accounts::clear_exhausted(&super::account_id("claude", opts.account.as_deref()));
                     }
                 }
                 if proc.is_none() {
@@ -622,14 +640,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             let (text, reset) = b.limit.take().unwrap();
             match super::next_account("claude", opts.account.as_deref(), reset).filter(|_| b.session.is_some()) {
                 Some(next) => {
-                    let notice = super::switched_notice(opts.account.as_deref(), &next, reset, "claude");
-                    if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
-                        let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
-                        return;
-                    }
-                    b.emit(Ev::Notice(notice));
-                    let msg = crate::harness::event::UserMsg { text: super::CONTINUE_PROMPT.into(), ..Default::default() };
-                    if !b.on_cmd(Cmd::Send(msg), proc.as_mut().unwrap()) {
+                    if let Err(e) = continue_on(&mut b, &mut proc, &mut opts, next, reset, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
+                        let _ = b.events.send(Ev::Exited(e));
                         return;
                     }
                 }
@@ -638,6 +650,18 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                 // Without the CLI's own message (a rate limit event), it has already reported the error.
                 None if text.is_empty() => {}
                 None => b.emit(Ev::Error(text)),
+            }
+        }
+        // Another account has usage again: no need to wait out this one's limit.
+        if b.wait.recheck(super::now_ms())
+            && b.idle()
+            && b.session.is_some()
+            && let Some(next) = super::resume_account("claude", opts.account.as_deref())
+        {
+            b.wait.cancel(&b.events);
+            if let Err(e) = continue_on(&mut b, &mut proc, &mut opts, next, None, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
+                let _ = b.events.send(Ev::Exited(e));
+                return;
             }
         }
         // Not signed in: on to the next signed-in account, like running out of usage.
@@ -652,7 +676,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     if again.is_some() {
                         b.session = None;
                     }
-                    if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
+                    let moved = Ev::Account { id: next, from: None };
+                    if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, moved, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
                         let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
                         return;
                     }
@@ -670,7 +695,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             let next = super::resume_account("claude", opts.account.as_deref()).filter(|_| b.idle() && b.session.is_some());
             if let Some(next) = next {
                 let notice = format!("Continuing on \"{}\".", crate::accounts::label(&next));
-                if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, next, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
+                let moved = super::ran_out("claude", opts.account.as_deref(), &next);
+                if let Err(e) = switch_account(&mut b, &mut proc, &mut opts, moved, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
                     let _ = b.events.send(Ev::Exited(format!("Claude Code didn't restart: {e}")));
                     return;
                 }
@@ -731,26 +757,53 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     }
 }
 
-/// Restarts Claude Code on the session signed in to another account.
+/// Moves off the current account, which is out of usage (until `reset`, if known), to `next`,
+/// and asks Claude Code to carry on there.
 #[allow(clippy::too_many_arguments)]
-fn switch_account(
+fn continue_on(
     b: &mut Bridge,
     proc: &mut Option<LineProcess>,
     opts: &mut Opts,
-    account: String,
+    next: String,
+    reset: Option<i64>,
     rx: &Receiver<In>,
     me: &Sender<In>,
     stale_exits: &mut usize,
     held: &mut VecDeque<Cmd>,
     idle: &mut super::IdleSleep,
 ) -> Result<(), String> {
-    opts.account = Some(account.clone());
-    b.account = Some(account.clone());
+    let notice = super::switched_notice(opts.account.as_deref(), &next, reset, "claude");
+    let moved = super::ran_out("claude", opts.account.as_deref(), &next);
+    switch_account(b, proc, opts, moved, rx, me, stale_exits, held, idle).map_err(|e| format!("Claude Code didn't restart: {e}"))?;
+    b.emit(Ev::Notice(notice));
+    let msg = crate::harness::event::UserMsg { text: super::CONTINUE_PROMPT.into(), ..Default::default() };
+    let sent = proc.as_mut().is_some_and(|p| b.on_cmd(Cmd::Send(msg), p));
+    sent.then_some(()).ok_or_else(|| "Claude Code stopped while switching accounts".into())
+}
+
+/// Restarts Claude Code on the session signed in to another account (`moved`: an
+/// [`Ev::Account`]).
+#[allow(clippy::too_many_arguments)]
+fn switch_account(
+    b: &mut Bridge,
+    proc: &mut Option<LineProcess>,
+    opts: &mut Opts,
+    moved: Ev,
+    rx: &Receiver<In>,
+    me: &Sender<In>,
+    stale_exits: &mut usize,
+    held: &mut VecDeque<Cmd>,
+    idle: &mut super::IdleSleep,
+) -> Result<(), String> {
+    if let Ev::Account { id, .. } = &moved {
+        opts.account = Some(id.clone());
+        b.account = Some(id.clone());
+    }
     b.rate_limits.clear();
     b.plans = plans_dir(opts.account.as_deref());
     let (cmds, ended) = micro_compact(b, proc, opts, None, rx, me, idle)?;
     *stale_exits += usize::from(!ended);
-    b.emit(Ev::Account(account));
+    b.emit(moved);
     held.extend(cmds);
     Ok(())
 }
@@ -903,6 +956,8 @@ impl Bridge {
                 let _ = crate::harness::bg::stop(&id);
                 SleepCmd::Handled
             }
+            // Only Claude Code and Codex have accounts to move between.
+            Cmd::Failover(_) => SleepCmd::Handled,
             Cmd::Shutdown => SleepCmd::Shutdown,
             cmd @ (Cmd::Send(_) | Cmd::Steer(_) | Cmd::Compact | Cmd::Undo { .. }) => SleepCmd::Wake(cmd),
         }
@@ -1015,6 +1070,8 @@ impl Bridge {
             // Its `bg` tasks (through winfer's MCP server) run in winfer code, not in Claude Code.
             Cmd::StopTask(id) if crate::harness::bg::stop(&id) => {}
             Cmd::StopTask(id) => self.control(proc, json!({ "subtype": "stop_task", "task_id": id })),
+            // Only Claude Code and Codex have accounts to move between.
+            Cmd::Failover(_) => {}
             Cmd::Shutdown => return false,
         }
         true

@@ -110,6 +110,10 @@ pub struct Wake {
     pub pane_id: String,
     pub at: f64,
     pub message: String,
+    /// Waits for a usage limit to reset (not a set time): ends early when another account of the
+    /// agent has usage left.
+    #[serde(default)]
+    pub reset: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,6 +432,26 @@ pub fn usage_key(id: &str) -> String {
 
 pub fn usable(a: &Account, now: f64) -> bool {
     a.enabled && a.signed_in && a.exhausted_until.is_none_or(|u| u > 0.0 && u <= now)
+}
+
+/// Usage left (%) at or under which an account counts as out.
+pub const OUT_LEFT: f64 = 2.0;
+
+/// Whether the account still has usage by what's known: not marked out, and its last reading (if
+/// any) leaves some.
+pub fn has_usage_left(a: &Account, snapshots: &HashMap<String, Snapshot>, now: f64) -> bool {
+    a.exhausted_until.is_none_or(|u| u > 0.0 && u <= now) && tightest(snapshots.get(&usage_key(&a.id)), now).is_none_or(|w| left_now(w, now) > OUT_LEFT)
+}
+
+/// The account an agent on `current` moves to: the first other one of its provider that's
+/// signed in and has usage left. None: every account is out, so it waits for a reset.
+pub fn failover_target<'a>(provider: &str, current: &str, list: &'a [Account], snapshots: &HashMap<String, Snapshot>, now: f64) -> Option<&'a Account> {
+    list.iter().find(|a| a.provider == provider && a.id != current && usable(a, now) && has_usage_left(a, snapshots, now))
+}
+
+/// The provider whose accounts a WinferCode model runs on ("claude/opus"): None for the others.
+pub fn model_provider(model: &str) -> Option<&'static str> {
+    ["claude", "codex"].into_iter().find(|p| model.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
 
 /// The account new agents start on: the first with usage left (`None` = the default sign-in).
@@ -1429,5 +1453,52 @@ mod stale_snapshot_tests {
         let (p, multi) = pooled("claude", &both, &[acc("claude:default"), acc("claude:a2")], NOW).unwrap();
         assert!(!multi);
         assert!((left_now(&p.windows[0], NOW) - 40.0).abs() < 1e-9);
+    }
+
+    fn account(id: &str, exhausted_until: Option<f64>) -> Account {
+        let provider = id.split(':').next().unwrap().to_string();
+        Account { id: id.into(), provider, label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until, dir: String::new() }
+    }
+
+    fn reading(used: f64) -> Snapshot {
+        snap(vec![win("session", used, Some(NOW + HOUR)), win("week", 10.0, Some(NOW + 48.0 * HOUR))], NOW)
+    }
+
+    #[test]
+    fn fails_over_to_an_account_with_usage_and_waits_when_all_are_out() {
+        let list = [account("claude:default", None), account("claude:two", Some(NOW + HOUR)), account("codex:default", None)];
+        let mut snapshots = HashMap::from([("claude".to_string(), reading(65.0))]);
+        let target = |list: &[Account], snapshots: &HashMap<String, Snapshot>| failover_target("claude", "claude:two", list, snapshots, NOW).map(|a| a.id.clone());
+        assert_eq!(target(&list, &snapshots), Some("claude:default".into()));
+        // Its last reading leaves nothing: everything is out, so it waits.
+        snapshots.insert("claude".into(), reading(99.0));
+        assert_eq!(target(&list, &snapshots), None);
+        // Marked out, disabled or signed out accounts don't count either; other providers never.
+        snapshots.clear();
+        assert_eq!(target(&list, &snapshots), Some("claude:default".into()));
+        for change in [(|a: &mut Account| a.exhausted_until = Some(NOW + HOUR)) as fn(&mut Account), |a| a.enabled = false, |a| a.signed_in = false] {
+            let mut list = list.clone();
+            change(&mut list[0]);
+            assert_eq!(target(&list, &snapshots), None);
+        }
+        // A mark whose reset passed no longer counts, nor does a reading from before a reset.
+        let list = [account("claude:default", Some(NOW - 1.0)), account("claude:two", Some(NOW + HOUR))];
+        let old = snap(vec![win("session", 100.0, Some(NOW - 1.0))], NOW - HOUR);
+        assert_eq!(target(&list, &HashMap::from([("claude".to_string(), old)])), Some("claude:default".into()));
+    }
+
+    #[test]
+    fn only_claude_and_codex_models_have_accounts() {
+        assert_eq!(model_provider("claude/opus"), Some("claude"));
+        assert_eq!(model_provider("codex/gpt-6"), Some("codex"));
+        assert_eq!(model_provider("claudex/a"), None);
+        assert_eq!(model_provider("agy/gemini"), None);
+        assert_eq!(model_provider("gpt-6"), None);
+    }
+
+    #[test]
+    fn saved_wakes_without_a_kind_are_timed_ones() {
+        let wake: Wake = serde_json::from_value(serde_json::json!({ "paneId": "p", "at": 1.0, "message": "m" })).unwrap();
+        assert!(!wake.reset);
     }
 }

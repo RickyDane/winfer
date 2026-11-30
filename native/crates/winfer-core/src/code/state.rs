@@ -220,6 +220,9 @@ pub struct CodeState {
     pub paused_until: Option<u64>,
     /// Messages sent while out of usage that wait to go.
     pub queued: usize,
+    /// The Claude Code / Codex account the session runs on, and its label.
+    pub account: Option<String>,
+    pub account_label: String,
     /// Commands queued for the transport (drained by the view).
     pub outbox: Vec<Cmd>,
     /// A plan handed over for approval, to open in the file viewer (taken by the app).
@@ -242,7 +245,9 @@ impl Default for CodeState {
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
             sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
             items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
-            usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, exited: None, paused_until: None, queued: 0, outbox: Vec::new(),
+            usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, exited: None, paused_until: None, queued: 0,
+            account: None,
+            account_label: String::new(), outbox: Vec::new(),
             show_plan: None, surface: Default::default(), speed_armed: false, speed: None, turn_errored: false,
         }
     }
@@ -784,7 +789,11 @@ impl CodeState {
                     }
                 }
             }
-            Ev::Account { .. } | Ev::Unknown => {}
+            Ev::Account { id, label, .. } => {
+                self.account = (!id.is_empty()).then_some(id);
+                self.account_label = label;
+            }
+            Ev::Unknown => {}
         }
     }
 
@@ -902,7 +911,10 @@ mod tests {
     #[test]
     fn unknown_events_keep_the_state() {
         let mut s = CodeState::default();
-        s.apply(ev(json!({ "type": "account", "id": "work", "label": "work@example.com" })));
+        s.apply(ev(json!({ "type": "account", "id": "claude:work", "label": "Work", "from": "Default" })));
+        assert_eq!((s.account.as_deref(), s.account_label.as_str()), (Some("claude:work"), "Work"));
+        s.apply(ev(json!({ "type": "account", "id": "", "label": "" })));
+        assert_eq!(s.account, None);
         s.apply(ev(json!({ "type": "from_a_newer_harness" })));
         assert!(s.tasks.is_empty() && s.items.is_empty());
     }

@@ -452,7 +452,7 @@ pub(crate) fn event_json(ev: &Ev) -> serde_json::Value {
         Ev::Exited(e) => json!({ "type": "exited", "text": e }),
         Ev::Undone(r) => json!({ "type": "undone", "files": r.as_ref().ok(), "error": r.as_ref().err() }),
         Ev::BgNote(n) => json!({ "type": "bg_note", "text": n }),
-        Ev::Account(id) => json!({ "type": "account", "id": id, "label": crate::accounts::label(id) }),
+        Ev::Account { id, from } => json!({ "type": "account", "id": id, "label": crate::accounts::label(id), "from": from.as_deref().map(crate::accounts::label) }),
         Ev::LimitWait { until, queued } => json!({ "type": "limit_wait", "until": until, "queued": queued }),
     }
 }

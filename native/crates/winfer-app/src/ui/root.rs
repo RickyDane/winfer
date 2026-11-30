@@ -1,7 +1,7 @@
 //! The main window (port of `src/app/AppShell.tsx`): title bar, sidebar, tiled panes, side panel.
 
 use crate::backend;
-use crate::code::session::CodeModel;
+use crate::code::session::{CodeEvent, CodeModel};
 use crate::ui::code_view::{CodeView, OpenLink};
 use crate::model::layout::{self, DropSide, LayoutNode, SplitDir, leaves};
 use crate::model::{AddPane, AgentStatus, AppState, Pane, SidePanel, View};
@@ -69,6 +69,8 @@ mod cleanup;
 mod landing;
 #[path = "accounts.rs"]
 mod accounts;
+#[path = "failover.rs"]
+mod failover;
 #[path = "usage_page.rs"]
 mod usage_page;
 #[path = "settings_more.rs"]
@@ -890,6 +892,13 @@ impl Root {
         self.code_models.insert(id.to_string(), model.clone());
         let pane_id = id.to_string();
         cx.observe(&model, move |this, _, cx| this.on_code_changed(&pane_id, cx)).detach();
+        let pane_id = id.to_string();
+        cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| {
+            if let CodeEvent::Switched { from, to } = event {
+                this.on_code_switched(&pane_id, from, to, cx);
+            }
+        })
+        .detach();
         Some(model)
     }
 
