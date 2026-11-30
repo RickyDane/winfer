@@ -39,9 +39,10 @@ extern "C" fn on_screen(ctx: *mut c_void, id: *const c_char, rects: *const f64, 
     // Called back before `wf_desk_screens` returns, with the vector it was given.
     let screens = unsafe { &mut *(ctx as *mut Vec<Screen>) };
     let id = unsafe { CStr::from_ptr(id) }.to_string_lossy().into_owned();
-    let r = unsafe { std::slice::from_raw_parts(rects, 8) };
+    // The frame, the visible frame and the scale.
+    let r = unsafe { std::slice::from_raw_parts(rects, 9) };
     let rect = |at: usize| Rect { x: r[at], y: r[at + 1], w: r[at + 2], h: r[at + 3] };
-    screens.push(Screen { id, frame: rect(0), visible: rect(4), primary });
+    screens.push(Screen { id, frame: rect(0), visible: rect(4), primary, scale: if r[8] > 0.0 { r[8] } else { 1.0 } });
 }
 
 /// A menu as the Swift side takes it.
@@ -87,6 +88,7 @@ impl Platform for MacOs {
         let kind = match kind {
             Float::Companion => 0,
             Float::Card => 1,
+            Float::Overlay => 2,
         };
         unsafe { wf_desk_float(window.0, kind) };
     }

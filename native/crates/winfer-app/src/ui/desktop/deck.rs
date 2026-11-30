@@ -84,6 +84,9 @@ impl Root {
     /// A `desktop_*` call of the conductor's; `None`: it answers `call` later (an image is read
     /// first).
     pub(in crate::ui) fn desktop_tool(&mut self, call: &str, tool: &str, a: &Value, cx: &mut Context<Self>) -> Option<Result<String, String>> {
+        if super::sketch::is_tool(tool) {
+            return Some(self.sketch_tool(tool, a, cx));
+        }
         if !desktop::platform().supported() {
             return Some(Err(UNAVAILABLE.into()));
         }
@@ -254,7 +257,7 @@ impl Root {
         let mut out: Vec<String> = screens
             .iter()
             .enumerate()
-            .map(|(n, s)| format!("Screen {}{}: {}×{} points", n + 1, if s.primary { " (primary)" } else { "" }, s.visible.w, s.visible.h))
+            .map(|(n, s)| format!("Screen {}{}: {}×{} points usable (whole screen {}×{}, scale {})", n + 1, if s.primary { " (primary)" } else { "" }, s.visible.w, s.visible.h, s.frame.w, s.frame.h, s.scale))
             .collect();
         let cards = self.desktop.deck.board.as_ref().map(|b| b.cards.as_slice()).unwrap_or_default();
         if cards.is_empty() {
@@ -435,6 +438,36 @@ fn duration(seconds: u64) -> String {
 /// Development aid (see `desktop_dev_pick`): one sample card of each kind that needs no files.
 #[cfg(debug_assertions)]
 impl Root {
+    /// `draw`: a sample of each shape on the pointer's screen; `point`: the agent cursor to a
+    /// sample target; `clear`: everything goes.
+    pub(super) fn desktop_demo_sketch(&mut self, what: &str, cx: &mut Context<Self>) {
+        let result = match what {
+            "draw" => {
+                let call = json!({ "shapes": [
+                    { "kind": "arrow", "from": [200, 160], "to": [420, 300], "text": "Here" },
+                    { "kind": "box", "x": 440, "y": 300, "w": 180, "h": 60, "color": "blue" },
+                    { "kind": "circle", "x": 760, "y": 330, "r": 50, "color": "green" },
+                    { "kind": "highlight", "x": 200, "y": 420, "w": 420, "h": 40 },
+                    { "kind": "freehand", "points": [[200, 520], [260, 500], [320, 540], [380, 500], [440, 540]], "color": "purple" },
+                    { "kind": "label", "x": 660, "y": 430, "text": "A label" }
+                ], "ttl_ms": 30000 });
+                self.sketch_tool("desktop_draw", &call, cx)
+            }
+            "point" => {
+                let screen = self.desktop.screens.iter().find(|s| s.primary).cloned();
+                match screen {
+                    Some(s) => {
+                        let target = s.rect_to_global(Rect { x: 500.0, y: 300.0, w: 160.0, h: 32.0 });
+                        self.desktop_point_at(target.center(), Some(target), cx).map(|d| format!("there in {d:?}"))
+                    }
+                    None => Err("no screens".into()),
+                }
+            }
+            _ => self.sketch_tool("desktop_draw_clear", &json!({}), cx),
+        };
+        eprintln!("[desktop] {what}: {result:?}");
+    }
+
     pub(super) fn desktop_demo_cards(&mut self, cx: &mut Context<Self>) {
         let shot = winfer_core::backend::data_dir().join("demo-card.png");
         let _ = image::RgbaImage::from_fn(480, 240, |x, y| image::Rgba([(x / 2) as u8, y as u8, 180, 255])).save(&shot);

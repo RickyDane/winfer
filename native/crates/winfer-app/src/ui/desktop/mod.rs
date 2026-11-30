@@ -13,6 +13,8 @@ mod deck;
 mod model;
 #[path = "panel.rs"]
 mod panel;
+#[path = "sketch.rs"]
+mod sketch;
 
 use super::*;
 use crate::desktop::{self, Event, NativeWindow, Point as At, Rect, Screen, place, prefs, prefs::Prefs};
@@ -21,9 +23,19 @@ use bubble::{BubbleModel, BubbleView};
 pub(super) use model::{Pick, shortcut};
 use model::{Facts, PanelFacts, Speech};
 use panel::{PanelModel, PanelView};
-pub(super) use deck::{agent_tools, is_desktop_tool};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
+
+/// The conductor's desktop tools: cards and drawing on the screen.
+pub(super) fn agent_tools() -> Vec<Value> {
+    let mut tools = deck::agent_tools();
+    tools.extend(sketch::agent_tools());
+    tools
+}
+
+pub(super) fn is_desktop_tool(name: &str) -> bool {
+    deck::is_desktop_tool(name) || sketch::is_tool(name)
+}
 
 /// The bubble's window; the round part is a little smaller, leaving room for the mic ring.
 const BUBBLE: f64 = 80.0;
@@ -51,6 +63,7 @@ pub(super) enum Act {
     Card(u32, card::CardAct),
     /// Allow (`true`) or Don't on one of Jarvis's questions.
     Approve(winfer_core::jarvis_policy::RequestId, bool),
+    Sketch(sketch::SketchAct),
 }
 
 /// The way from a companion window back to `Root`, which lives in the main window.
@@ -118,6 +131,7 @@ pub(super) struct Desktop {
     pub(super) jarvis: super::jarvis_ui::Approvals,
     /// Settings → Jarvis (`settings_jarvis`).
     pub(super) jarvis_page: super::settings_jarvis::JarvisPage,
+    overlays: sketch::Overlays,
 }
 
 /// Whether winfer starts without its window: desktop mode was chosen, and this system can.
@@ -239,6 +253,7 @@ impl Root {
             this.close_companions(cx);
             this.close_card_windows(cx);
             crate::desktop::helper::stop();
+            this.close_overlay_windows(cx);
         })
         .detach();
     }
@@ -304,7 +319,8 @@ impl Root {
                 });
             }
         }
-        if (self.desktop.active || self.has_cards()) && (second || self.desktop.screens.is_empty()) {
+        self.overlays_tick(cx);
+        if (self.desktop.active || self.has_cards() || self.desktop.overlays.busy()) && (second || self.desktop.screens.is_empty()) {
             self.refresh_screens(cx);
         }
         if !self.desktop.active {
@@ -339,11 +355,13 @@ impl Root {
         }
         self.place_panel();
         self.sync_cards(cx);
+        self.sync_overlays(cx);
     }
 
-    /// Development aid: `WINFER_NATIVE_DESKTOP=history,type,mute,mode,main,tidy` does these from
-    /// the bubble's menu, one every two seconds (without a mouse or the permission to drive one);
-    /// `cards` shows sample cards, `list` prints them.
+    /// Development aid: `WINFER_NATIVE_DESKTOP=history,type,mute,mode,main,tidy,sketch` does these
+    /// from the bubble's menu, one every two seconds (without a mouse or the permission to drive
+    /// one); `cards` shows sample cards, `list` prints them; `draw` draws sample shapes, `point`
+    /// moves the agent cursor to a sample target, `clear` clears the drawing.
     #[cfg(debug_assertions)]
     fn desktop_dev_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let every = (2000 / TICK.as_millis()) as u32;
@@ -355,6 +373,7 @@ impl Root {
         match name {
             Some("cards") => return self.desktop_demo_cards(cx),
             Some("list") => return eprintln!("[desktop] {:?}", self.desktop_tool("demo", "desktop_list", &Value::Null, cx)),
+            Some("draw" | "point" | "clear") => return self.desktop_demo_sketch(name.unwrap_or_default(), cx),
             _ => {}
         }
         let pick = name.and_then(|name| match name {
@@ -364,6 +383,7 @@ impl Root {
             "mode" => Some(Pick::ToggleMode),
             "main" => Some(Pick::MainWindow),
             "tidy" => Some(Pick::Tidy),
+            "sketch" => Some(Pick::Draw),
             _ => None,
         });
         if let Some(pick) = pick {
@@ -481,6 +501,7 @@ impl Root {
             Pick::Tidy => {
                 self.tidy_cards(cx);
             }
+            Pick::Draw => self.toggle_drawing(cx),
         }
     }
 
@@ -518,7 +539,7 @@ impl Root {
             }
             Act::Menu => {
                 let prefs = self.desktop_prefs(cx);
-                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on(), self.listen_correctable(), self.menu_listening(cx)));
+                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on(), self.listen_correctable(), self.desktop.overlays.drawing(), self.menu_listening(cx)));
             }
             Act::Pick(pick) => self.desktop_pick(pick, window, cx),
             Act::Say(text) => {
@@ -549,6 +570,7 @@ impl Root {
                 self.jarvis_answer_card(&id, yes, cx);
                 self.refresh_companions(cx);
             }
+            Act::Sketch(act) => self.sketch_act(act, cx),
             Act::PanelHeight(h) => {
                 self.desktop.panel_height = f64::from(h).ceil();
                 self.place_panel();
