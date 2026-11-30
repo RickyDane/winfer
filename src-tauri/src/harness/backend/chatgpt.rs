@@ -382,6 +382,8 @@ pub(super) fn run_with(opts: Opts, rx: Receiver<In>, events: Events, local: Opti
                     let _ = shared.events.send(Ev::Notice("That task isn't running.".into()));
                 }
             },
+            // Only Claude Code and Codex have accounts to move between.
+            Cmd::Failover(_) => {}
             Cmd::Shutdown => {
                 shared.stop.store(true, Ordering::Relaxed);
                 for stop in shared.agents.lock().unwrap().values() {

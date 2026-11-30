@@ -624,6 +624,7 @@ pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
             "reason": { "type": "string", "description": "One line: why (shown on the task)" }
         }, "required": ["reason"] } }));
     }
+    tools.push(json!({ "name": "failover_agent", "description": "Move an agent stopped at a usage limit to another signed-in account of the same provider that has usage left, now: cancels its wait for the reset and tells it to continue. For a task: its orchestrator and its agents that are stopped at a limit. Answers with the account it moved to, or why it couldn't. Claude Code and Codex only (also as WinferCode's model).", "inputSchema": { "type": "object", "properties": { "target": { "type": "string", "description": if conductor { "A pane (\"workspace/N\") or a task (\"task 3\")" } else { "A pane (its number in list_panes) or your task (\"task 3\")" } } }, "required": ["target"] } }));
     tools
 }
 
@@ -864,7 +865,10 @@ impl Root {
         let (changed, turn) = (pane_id.to_string(), pane_id.to_string());
         let subscriptions = vec![
             cx.observe(&model, move |this, _, cx| this.on_orch_changed(&changed, cx)),
-            cx.subscribe(&model, move |this, _, _: &CodeEvent, cx| this.on_orch_turn(&turn, cx)),
+            cx.subscribe(&model, move |this, _, event: &CodeEvent, cx| match event {
+                CodeEvent::TurnDone => this.on_orch_turn(&turn, cx),
+                CodeEvent::Switched { from, to } => this.on_code_switched(&turn, from, to, cx),
+            }),
         ];
         let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, session: None, _subscriptions: subscriptions };
         match home_pane(pane_id) {
@@ -1259,6 +1263,21 @@ impl Root {
         true
     }
 
+    /// Wakes an orchestrator whose wait is over, starting it first if it isn't running.
+    pub(super) fn wake_orchestrator(&mut self, pane_id: &str, text: String, cx: &mut Context<Self>) {
+        self.load_home(cx);
+        let started = match home_pane(pane_id) {
+            Some(HomePane::Conductor) => self.conductor(cx).is_ok(),
+            Some(HomePane::Task(t)) => {
+                self.task(t).is_some_and(|x| x.stage.open()) && self.open_fork(t, cx).is_ok()
+            }
+            None => false,
+        };
+        if started {
+            self.orchestrator_note(pane_id, text, cx);
+        }
+    }
+
     /// A Home orchestrator's process exited; false when `pane_id` isn't one.
     pub(super) fn orchestrator_exited(&mut self, pane_id: &str, code: u32, cx: &mut Context<Self>) -> bool {
         let Some(which) = home_pane(pane_id) else { return false };
@@ -1368,6 +1387,17 @@ impl Root {
         let starting = self.home.pending_remote.get(&t.id).is_some_and(|at| at.elapsed() <= Duration::from_secs(120));
         let poked = self.home.poked.get(&t.id).is_some_and(|at| at.elapsed() < STARTUP_GRACE);
         shown_stage(t.stage, &units, starting || poked)
+    }
+
+    /// What the agent in `pane_id` (a pane here, or a Home orchestrator) is doing; None when
+    /// there's no such agent, or its orchestrator isn't running.
+    pub(super) fn unit_activity(&self, pane_id: &str, cx: &App) -> Option<Activity> {
+        if home_pane(pane_id).is_none() {
+            return self.state.read(cx).pane(pane_id).filter(|p| p.remote.is_none()).map(|p| self.agent_activity(p, cx));
+        }
+        let activity = chat_activity(&self.home_model(pane_id)?.read(cx).state, true);
+        let waits = self.usage.wakes.iter().any(|w| w.pane_id == pane_id);
+        Some(if waits && activity != Activity::Working { Activity::Limited } else { activity })
     }
 
     fn agent_activity(&self, pane: &Pane, cx: &App) -> Activity {
@@ -2000,6 +2030,7 @@ impl Root {
             }),
             "start_task" if conductor => self.start_task(a, cx),
             "list_models" => Ok(self.models_text(pane_id, cx)),
+            "failover_agent" => self.tool_failover(pane_id, a, cx),
             "set_task_model" => pick(self).and_then(|t| self.set_task_model(&t, a, conductor, cx)),
             "fork_task" if conductor => pick(self).and_then(|t| self.fork_task(&t.id, a["context"].as_str().unwrap_or_default(), cx)),
             "task_say" if conductor => pick(self).and_then(|t| self.task_say(&t, a["text"].as_str().unwrap_or_default(), cx)),
@@ -2048,7 +2079,8 @@ impl Root {
                     .filter_map(|p| {
                         let pane = s.pane(p)?;
                         let ws = s.workspaces.iter().find(|w| w.id == pane.workspace_id)?;
-                        Some(format!("{} {} ({})", address(ws, p), s.provider_name(&pane.provider), super::agent_api::status_name(pane.status)))
+                        let account = self.account_note(p, cx).map(|a| format!(", {a}")).unwrap_or_default();
+                        Some(format!("{} {} ({}{account})", address(ws, p), s.provider_name(&pane.provider), super::agent_api::status_name(pane.status)))
                     })
                     .collect();
                 let mut line = format!("{} · {} · {} · {how} · {}", t.title(), self.task_status(t, cx).label(), t.workspace, t.goal);
@@ -2057,6 +2089,9 @@ impl Root {
                 }
                 if !agents.is_empty() {
                     line.push_str(&format!(" · agents: {}", agents.join(", ")));
+                }
+                if let Some(account) = self.account_note(&task_pane(&t.id), cx) {
+                    line.push_str(&format!(" · orchestrator on {account}"));
                 }
                 if let Some(step) = self.fork_step(&t.id, cx) {
                     line.push_str(&format!(" · now: {step}"));

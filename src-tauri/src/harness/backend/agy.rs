@@ -974,6 +974,8 @@ impl Bridge {
                     self.emit(Ev::Notice("Antigravity can't stop that task from here.".into()));
                 }
             }
+            // Only Claude Code and Codex have accounts to move between.
+            Cmd::Failover(_) => {}
             Cmd::Shutdown => {
                 self.asks.decline_all();
                 return Next::Stop;
@@ -1065,6 +1067,8 @@ impl Bridge {
                 }
                 SleepCmd::Handled
             }
+            // Only Claude Code and Codex have accounts to move between.
+            Cmd::Failover(_) => SleepCmd::Handled,
             Cmd::Shutdown => {
                 self.asks.decline_all();
                 SleepCmd::Shutdown

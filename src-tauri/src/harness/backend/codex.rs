@@ -501,6 +501,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let mut respawn = false;
     // A message held back while the bridge moves to another account first.
     let mut switch_send: Option<crate::harness::event::UserMsg> = None;
+    // The account the app sent the session to ([`Cmd::Failover`]).
+    let mut failover: Option<String> = None;
     // Commands received while terminating/restarting the child process.
     let mut held: VecDeque<Cmd> = VecDeque::new();
     let mut idle = super::IdleSleep::from_env();
@@ -641,6 +643,14 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     Err(cmd) => cmd,
                 };
                 match cmd {
+                    // Sent to another account: moved below, after a restart.
+                    Cmd::Failover(next) => {
+                        if !b.idle() || b.thread.is_none() {
+                            b.emit(Ev::Notice("Not moved to another account: the agent is working.".into()));
+                        } else if next != super::account_id("codex", opts.account.as_deref()) {
+                            failover = Some(next);
+                        }
+                    }
                     // The account is nearly out: the turn starts on the next one, after a restart.
                     Cmd::Send(msg) if b.low && b.idle() && b.thread.is_some() && crate::accounts::has_alternatives("codex") => {
                         b.low = false;
@@ -767,8 +777,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             match super::next_account("codex", opts.account.as_deref(), if proactive { None } else { reset }).filter(|_| b.thread.is_some()) {
                 Some(next) => {
                     b.emit(Ev::Notice(super::switched_notice(opts.account.as_deref(), &next, reset, "codex")));
-                    opts.account = Some(next.clone());
-                    b.emit(Ev::Account(next));
+                    b.emit(super::ran_out("codex", opts.account.as_deref(), &next));
+                    opts.account = Some(next);
                     let msg = switch_send.take().unwrap_or_else(|| crate::harness::event::UserMsg { text: super::CONTINUE_PROMPT.into(), ..Default::default() });
                     switched = Some(msg);
                 }
@@ -784,14 +794,28 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                 None => b.emit(Ev::Error(text)),
             }
         }
+        // Another account has usage again (or the app sent the session to one): no need to wait
+        // out this one's limit.
+        let free = failover.take().or_else(|| {
+            let look = switched.is_none() && b.wait.recheck(super::now_ms()) && b.idle() && b.thread.is_some();
+            look.then(|| super::resume_account("codex", opts.account.as_deref())).flatten()
+        });
+        if let Some(next) = free {
+            (b.limit, b.low) = (None, false);
+            b.wait.cancel(&b.events);
+            b.emit(Ev::Notice(super::switched_notice(opts.account.as_deref(), &next, None, "codex")));
+            b.emit(super::ran_out("codex", opts.account.as_deref(), &next));
+            opts.account = Some(next);
+            switched = Some(crate::harness::event::UserMsg { text: super::CONTINUE_PROMPT.into(), ..Default::default() });
+        }
         if b.wait.due() {
             let msg = b.wait.resume(&b.events);
             match super::resume_account("codex", opts.account.as_deref()).filter(|_| b.idle() && b.thread.is_some()) {
                 // Resumes the thread on that account (the restart below), then continues.
                 Some(next) => {
                     b.emit(Ev::Notice(format!("Continuing on \"{}\".", crate::accounts::label(&next))));
-                    opts.account = Some(next.clone());
-                    b.emit(Ev::Account(next));
+                    b.emit(super::ran_out("codex", opts.account.as_deref(), &next));
+                    opts.account = Some(next);
                     switched = Some(msg);
                 }
                 None => {

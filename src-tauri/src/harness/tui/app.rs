@@ -782,7 +782,7 @@ impl App {
             Ev::TurnDone => self.turn_done(),
             Ev::Undone(result) => self.undone(result),
             Ev::BgNote(note) => self.bg_note(note),
-            Ev::Account(id) => self.saved.account = Some(id),
+            Ev::Account { id, .. } => self.saved.account = Some(id),
             // The bridge says what it holds and when it continues in notices.
             Ev::LimitWait { .. } => {}
             Ev::Exited(reason) => {

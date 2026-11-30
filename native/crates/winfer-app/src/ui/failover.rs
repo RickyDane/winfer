@@ -1,0 +1,341 @@
+//! Agents moving to another account instead of waiting for theirs to reset: WinferCode sessions
+//! (code panes and Home's orchestrators; their harness switches by itself on a limit), pending
+//! waits for a reset, and Home's `failover_agent` tool. Terminal panes move in `accounts`.
+
+use super::accounts::{ACCOUNT_PROVIDERS, default_account};
+use super::home::{Activity, TaskMode, address, find_task};
+use super::usage::{Account, Snapshot, UsageWindow, failover_target, has_usage_left, left_now, model_provider, tightest, usage_key};
+use super::*;
+use crate::code::protocol::Cmd;
+use crate::voice::{HomePane, home_pane, task_pane};
+use serde_json::json;
+use std::collections::HashMap;
+use winfer_backend::accounts as backend_accounts;
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
+}
+
+/// What `failover_agent` is asked to move.
+#[derive(Debug, PartialEq)]
+pub(super) enum Target {
+    Task(String),
+    /// A pane's number, "workspace/N" or id.
+    Pane(Value),
+}
+
+pub(super) fn parse_target(raw: &Value) -> Option<Target> {
+    if raw.is_u64() {
+        return Some(Target::Pane(raw.clone()));
+    }
+    let text = raw.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    // "task 3", "Task 3", "task:3"; not a workspace called "tasks" ("tasks/2").
+    match lower.strip_prefix("task").filter(|rest| rest.starts_with([' ', ':', '#']) && !rest.contains('/')) {
+        Some(rest) => Some(Target::Task(rest.trim_start_matches([' ', ':', '#']).to_string())),
+        None => Some(Target::Pane(json!(text))),
+    }
+}
+
+/// Why an agent can't be moved.
+#[derive(Debug, PartialEq)]
+pub(super) enum Blocked {
+    Unsupported,
+    NotRunning,
+    Working,
+    /// No other account of this agent (its name) has usage left.
+    NoAccount(String),
+}
+
+impl Blocked {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Unsupported => "unsupported agent: only Claude Code and Codex (also as WinferCode's model) on this machine have accounts to switch between".into(),
+            Self::NotRunning => "it isn't running (a message to it starts it on an account with usage left)".into(),
+            Self::Working => "it's working".into(),
+            Self::NoAccount(name) => format!("no other {name} account has usage left: wait for the reset (usage_status shows each account)"),
+        }
+    }
+}
+
+/// The account an agent on `account` (provider, id; None: it has no accounts) moves to.
+pub(super) fn choose<'a>(account: Option<(&str, &str)>, name: &str, working: bool, accounts: &'a [Account], snapshots: &HashMap<String, Snapshot>, now: f64) -> Result<&'a Account, Blocked> {
+    let (provider, current) = account.ok_or(Blocked::Unsupported)?;
+    if working {
+        return Err(Blocked::Working);
+    }
+    failover_target(provider, current, accounts, snapshots, now).ok_or_else(|| Blocked::NoAccount(name.to_string()))
+}
+
+/// The account that ends a pending wait for a reset: one with usage left, and more of it than
+/// the agent's own. None: keep waiting.
+pub(super) fn ends_wait<'a>(provider: &str, current: &str, accounts: &'a [Account], snapshots: &HashMap<String, Snapshot>, now: f64) -> Option<&'a Account> {
+    let left = |a: &Account| {
+        if !has_usage_left(a, snapshots, now) {
+            return 0.0;
+        }
+        tightest(snapshots.get(&usage_key(&a.id)), now).map_or(100.0, |w| left_now(w, now))
+    };
+    let own = accounts.iter().find(|a| a.id == current).map_or(0.0, left);
+    failover_target(provider, current, accounts, snapshots, now).filter(|to| left(to) > own)
+}
+
+/// Until when a reading puts its whole account out of usage: a session or weekly limit at 0
+/// (not one model group's).
+pub(super) fn out_until(windows: &[UsageWindow], now: f64) -> Option<f64> {
+    windows.iter().filter(|w| matches!(w.kind.as_str(), "session" | "week") && left_now(w, now) <= 0.0).filter_map(|w| w.resets_at.filter(|r| *r > now)).reduce(f64::max)
+}
+
+impl Root {
+    /// The Claude Code / Codex account an agent runs on: (provider, account id). `pane_id`: a
+    /// pane here or a Home orchestrator.
+    pub(super) fn agent_account(&self, pane_id: &str, cx: &App) -> Option<(&'static str, String)> {
+        if let Some(model) = self.code_models.get(pane_id).cloned().or_else(|| self.home_model(pane_id)) {
+            let st = &model.read(cx).state;
+            let provider = model_provider(&st.model)?;
+            let account = st.account.clone().filter(|a| a.split(':').next() == Some(provider));
+            return Some((provider, account.unwrap_or_else(|| default_account(provider))));
+        }
+        let pane = self.state.read(cx).pane(pane_id).filter(|p| p.remote.is_none())?;
+        let provider = ACCOUNT_PROVIDERS.into_iter().find(|p| *p == pane.provider)?;
+        Some((provider, pane.account_id.clone().unwrap_or_else(|| default_account(provider))))
+    }
+
+    /// "account Work", for the agent lists, when there's more than one to be on.
+    pub(super) fn account_note(&self, pane_id: &str, cx: &App) -> Option<String> {
+        let (provider, id) = self.agent_account(pane_id, cx)?;
+        self.has_alternatives(provider).then(|| format!("account {}", self.account_label(&id)))
+    }
+
+    /// The accounts as they are now: agents mark them out from their own processes.
+    fn read_accounts(&mut self) {
+        let list = serde_json::to_value(backend_accounts::accounts_list()).unwrap_or_default();
+        if let Ok(list) = serde_json::from_value(list) {
+            self.usage.accounts = list;
+        }
+    }
+
+    /// Moves an agent to `to` and has it carry on there; its wait for a reset is over.
+    /// `limited`: it stopped at its account's limit.
+    fn move_agent(&mut self, pane_id: &str, to: &Account, limited: bool, cx: &mut Context<Self>) {
+        if let Some(model) = self.code_models.get(pane_id).cloned().or_else(|| self.home_model(pane_id)) {
+            // Its harness reports the switch (see `on_code_switched`).
+            let id = to.id.clone();
+            model.update(cx, |m, cx| m.send(Cmd::Failover(id), cx));
+        } else {
+            self.move_terminal(pane_id, to.id.clone(), limited, cx);
+        }
+        self.cancel_wake(pane_id, false, cx);
+    }
+
+    /// Drops an agent's pending wake-up (`resets_only`: only a wait for a reset).
+    pub(super) fn cancel_wake(&mut self, pane_id: &str, resets_only: bool, cx: &mut Context<Self>) {
+        let before = self.usage.wakes.len();
+        self.usage.wakes.retain(|w| w.pane_id != pane_id || resets_only && !w.reset);
+        if self.usage.wakes.len() != before {
+            self.save_wakes(cx);
+        }
+    }
+
+    /// Agents waiting for a reset move on as soon as another account has usage left.
+    pub(super) fn end_waits(&mut self, cx: &mut Context<Self>) {
+        let waiting: Vec<String> = self.usage.wakes.iter().filter(|w| w.reset).map(|w| w.pane_id.clone()).collect();
+        if waiting.is_empty() {
+            return;
+        }
+        self.read_accounts();
+        for id in waiting {
+            // Not while it works (it just asked to wait), nor before it runs again.
+            if self.unit_activity(&id, cx).is_none_or(|a| a == Activity::Working) {
+                continue;
+            }
+            let Some((provider, current)) = self.agent_account(&id, cx) else { continue };
+            if let Some(to) = ends_wait(provider, &current, &self.usage.accounts, &self.usage.snapshots, now_ms()).cloned() {
+                self.move_agent(&id, &to, false, cx);
+            }
+        }
+    }
+
+    /// A reading that leaves an account nothing marks it out, so new agents start on another.
+    pub(super) fn mark_out(&mut self, key: &str, windows: &[UsageWindow], cx: &mut Context<Self>) {
+        let provider = key.split(':').next().unwrap_or(key);
+        let Some(until) = out_until(windows, now_ms()) else { return };
+        if !self.has_alternatives(provider) || !self.failover.marked.insert(format!("{key}:{until}")) {
+            return;
+        }
+        let id = if key.contains(':') { key.to_string() } else { default_account(key) };
+        cx.spawn(async move |this, cx| {
+            let _ = backend::background(move || backend_accounts::accounts_mark_exhausted(id, Some(until as i64))).await;
+            let _ = this.update(cx, |this, cx| this.reload_accounts(cx));
+        })
+        .detach();
+    }
+
+    /// A WinferCode session left an account that ran out and continues on another.
+    pub(super) fn on_code_switched(&mut self, pane_id: &str, from: &str, to: &str, cx: &mut Context<Self>) {
+        let provider = self.agent_account(pane_id, cx).map_or("winfer", |(p, _)| p);
+        let s = self.state.read(cx);
+        let name = s.provider_name(provider);
+        let task = match home_pane(pane_id) {
+            Some(HomePane::Task(t)) => self.task(t).and_then(|t| t.workspace_id.clone()),
+            _ => None,
+        };
+        let workspace = s.pane(pane_id).map(|p| p.workspace_id.clone()).or(task).unwrap_or_else(|| s.active_workspace_id.clone());
+        let text = format!("{name}: \"{from}\" is out of usage — continuing on \"{to}\"");
+        self.cancel_wake(pane_id, true, cx);
+        self.toast(text.clone(), cx);
+        self.update_state(cx, |s| s.log_activity(&workspace, text, Some(provider.to_string())));
+        self.reload_accounts(cx);
+    }
+
+    /// `failover_agent`: an orchestrator moves a stopped agent (or a task's) to the next account.
+    pub(super) fn tool_failover(&mut self, orch: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+        let target = parse_target(&a["target"]).ok_or("target is empty: a pane (\"workspace/N\") or a task (\"task 3\").")?;
+        self.read_accounts();
+        match target {
+            Target::Pane(reference) => {
+                let (id, name) = match reference.as_str().filter(|r| home_pane(r).is_some()) {
+                    Some(id) => (id.to_string(), "the orchestrator".to_string()),
+                    None => {
+                        let (ws, _) = self.caller(orch, a, cx)?;
+                        let s = self.state.read(cx);
+                        let (ws, pane) = super::agent_api::resolve_any(s, &ws, &reference)?;
+                        (pane.id.clone(), format!("pane {}", address(&ws, &pane.id)))
+                    }
+                };
+                self.fail_over(&id, &name, cx).map_err(|why| format!("Couldn't move {name}: {}.", why.text()))
+            }
+            Target::Task(key) => {
+                let task = match home_pane(orch) {
+                    Some(HomePane::Task(t)) => self.task(t).filter(|t| find_task(std::slice::from_ref(*t), &json!(key)).is_some()).ok_or("You can only move your own task's agents.")?,
+                    _ => find_task(&self.home.tasks, &json!(key)).ok_or_else(|| format!("No task {key}. list_tasks shows them."))?,
+                }
+                .clone();
+                if task.mode == TaskMode::Remote {
+                    return Err(format!("{} runs on another machine: tell its orchestrator there (task_say) to use failover_agent.", task.title()));
+                }
+                let mut units: Vec<(String, String)> = Vec::new();
+                if task.mode == TaskMode::Fork {
+                    units.push((task_pane(&task.id), "the orchestrator".into()));
+                }
+                let s = self.state.read(cx);
+                units.extend(task.panes.iter().filter_map(|p| {
+                    let ws = s.pane(p).and_then(|x| s.workspaces.iter().find(|w| w.id == x.workspace_id))?;
+                    Some((p.clone(), format!("pane {}", address(ws, p))))
+                }));
+                units.retain(|(id, _)| self.unit_activity(id, cx) == Some(Activity::Limited));
+                if units.is_empty() {
+                    return Err(format!("Nothing of {} is stopped at a usage limit.", task.title()));
+                }
+                let (mut lines, mut moved) = (Vec::new(), false);
+                for (id, name) in units {
+                    match self.fail_over(&id, &name, cx) {
+                        Ok(line) => {
+                            moved = true;
+                            lines.push(line);
+                        }
+                        Err(why) => lines.push(format!("Couldn't move {name}: {}.", why.text())),
+                    }
+                }
+                let text = lines.join("\n");
+                if moved { Ok(text) } else { Err(text) }
+            }
+        }
+    }
+
+    fn fail_over(&mut self, id: &str, name: &str, cx: &mut Context<Self>) -> Result<String, Blocked> {
+        // A WinferCode session (or orchestrator) takes the order only while its process runs.
+        let model = self.code_models.get(id).cloned().or_else(|| self.home_model(id));
+        let pane = self.state.read(cx).pane(id).filter(|p| p.remote.is_none());
+        let chat = home_pane(id).is_some() || pane.is_some_and(|p| self.is_code_pane(p, cx));
+        if chat && model.as_ref().is_none_or(|m| m.read(cx).state.exited.is_some()) {
+            return Err(Blocked::NotRunning);
+        }
+        let account = self.agent_account(id, cx);
+        let agent = account.as_ref().map_or_else(String::new, |(p, _)| self.state.read(cx).provider_name(p));
+        let activity = self.unit_activity(id, cx);
+        let to = choose(account.as_ref().map(|(p, a)| (*p, a.as_str())), &agent, activity == Some(Activity::Working), &self.usage.accounts, &self.usage.snapshots, now_ms())?.clone();
+        if activity.is_none() {
+            return Err(Blocked::NotRunning);
+        }
+        let from = account.map(|(_, a)| self.account_label(&a)).unwrap_or_default();
+        self.move_agent(id, &to, activity == Some(Activity::Limited), cx);
+        Ok(format!("Moved {name} from \"{from}\" to \"{}\"; it's told to continue.", to.label))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Named, not `*`: gpui's `test` macro would shadow `#[test]`.
+    use super::{Account, Blocked, HashMap, Snapshot, Target, UsageWindow, Value, choose, ends_wait, json, out_until, parse_target};
+
+    const NOW: f64 = 1_800_000_000_000.0;
+    const HOUR: f64 = 3_600_000.0;
+
+    fn account(id: &str, exhausted_until: Option<f64>) -> Account {
+        Account { id: id.into(), provider: "claude".into(), label: id.into(), enabled: true, signed_in: true, email: None, exhausted_until, dir: String::new() }
+    }
+
+    fn window(kind: &str, used: f64) -> UsageWindow {
+        UsageWindow { kind: kind.into(), label: kind.into(), used_percent: used, resets_at: Some(NOW + HOUR) }
+    }
+
+    fn reading(key: &str, used: f64) -> (String, Snapshot) {
+        (key.into(), Snapshot { provider: key.into(), windows: vec![window("session", used)], at: NOW, reset_credits: None, resets: Vec::new() })
+    }
+
+    #[test]
+    fn targets_are_panes_or_tasks() {
+        assert_eq!(parse_target(&json!("task 3")), Some(Target::Task("3".into())));
+        assert_eq!(parse_target(&json!("Task #12")), Some(Target::Task("12".into())));
+        assert_eq!(parse_target(&json!(2)), Some(Target::Pane(json!(2))));
+        for pane in ["api/2", "tasks/1", "task runner/1", "p-1a2b", "home-task-t1-ab"] {
+            assert_eq!(parse_target(&json!(pane)), Some(Target::Pane(json!(pane))), "{pane}");
+        }
+        assert_eq!(parse_target(&json!(" ")), None);
+        assert_eq!(parse_target(&Value::Null), None);
+    }
+
+    #[test]
+    fn the_tool_says_why_it_cannot_move_an_agent() {
+        let list = [account("claude:default", None), account("claude:two", Some(NOW + HOUR))];
+        let none = HashMap::new();
+        let run = |account, working, snapshots| choose(account, "Claude Code", working, &list, snapshots, NOW).map(|a| a.id.clone());
+        let two = Some(("claude", "claude:two"));
+        assert_eq!(run(two, false, &none), Ok("claude:default".into()));
+        assert_eq!(run(None, false, &none), Err(Blocked::Unsupported));
+        assert_eq!(run(two, true, &none), Err(Blocked::Working));
+        // The only other account is the one that's out.
+        assert_eq!(run(Some(("claude", "claude:default")), false, &none), Err(Blocked::NoAccount("Claude Code".into())));
+        let out = HashMap::from([reading("claude", 100.0)]);
+        assert_eq!(run(two, false, &out), Err(Blocked::NoAccount("Claude Code".into())));
+        assert!(Blocked::NoAccount("Codex".into()).text().contains("no other Codex account has usage left"));
+        assert!(Blocked::Working.text().contains("working"));
+        assert!(Blocked::Unsupported.text().contains("unsupported"));
+    }
+
+    #[test]
+    fn a_pending_wait_ends_once_another_account_has_usage() {
+        let to = |list: &[Account], snapshots: &HashMap<String, Snapshot>| ends_wait("claude", "claude:two", list, snapshots, NOW).map(|a| a.id.clone());
+        let mut list = [account("claude:default", Some(NOW + HOUR)), account("claude:two", Some(NOW + 2.0 * HOUR))];
+        // All out: it waits.
+        assert_eq!(to(&list, &HashMap::new()), None);
+        // The other one reset long before this one does.
+        list[0].exhausted_until = Some(NOW - 1.0);
+        assert_eq!(to(&list, &HashMap::from([reading("claude", 65.0)])), Some("claude:default".into()));
+        // A voluntary pause with some left doesn't move to an account with even less.
+        list[1].exhausted_until = None;
+        let snapshots = HashMap::from([reading("claude", 95.0), reading("claude:two", 85.0)]);
+        assert_eq!(to(&list, &snapshots), None);
+    }
+
+    #[test]
+    fn only_a_whole_limit_puts_an_account_out() {
+        assert_eq!(out_until(&[window("session", 100.0), window("week", 40.0)], NOW), Some(NOW + HOUR));
+        assert_eq!(out_until(&[window("session", 90.0), window("week-opus", 100.0)], NOW), None);
+        assert_eq!(out_until(&[window("week", 100.0)], NOW + 2.0 * HOUR), None);
+    }
+}

@@ -321,6 +321,8 @@ impl Bridge {
                     self.emit(Ev::Notice("Cursor runs no background tasks winfer can stop.".into()));
                 }
             }
+            // Only Claude Code and Codex have accounts to move between.
+            Cmd::Failover(_) => {}
             Cmd::Shutdown => return false,
         }
         true

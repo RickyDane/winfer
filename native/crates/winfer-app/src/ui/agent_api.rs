@@ -107,7 +107,7 @@ pub(super) fn resolve_pane_for_check(s: &AppState, ws: &Workspace, reference: &V
     resolve_any(s, ws, reference).map(|(_, p)| p)
 }
 
-fn resolve_any(s: &AppState, ws: &Workspace, reference: &Value) -> Result<(Workspace, Pane), String> {
+pub(super) fn resolve_any(s: &AppState, ws: &Workspace, reference: &Value) -> Result<(Workspace, Pane), String> {
     if let Some((name, n)) = reference.as_str().and_then(|r| r.rsplit_once('/'))
         && n.trim().parse::<usize>().is_ok()
     {
@@ -369,7 +369,7 @@ impl Root {
     /// The calling pane and the workspace its tools work on. Home's orchestrators aren't panes of
     /// any workspace: the conductor works on the workspace it names (`workspace`), else the one
     /// the user is in; a task's orchestrator on its task's workspace.
-    fn caller(&self, pane_id: &str, a: &Value, cx: &App) -> Result<(Workspace, Pane), String> {
+    pub(super) fn caller(&self, pane_id: &str, a: &Value, cx: &App) -> Result<(Workspace, Pane), String> {
         let s = self.state.read(cx);
         let stand_in = |ws: &Workspace, cwd: String| Pane { id: pane_id.to_string(), provider: "winfer".into(), cwd, workspace_id: ws.id.clone(), ..Default::default() };
         match crate::voice::home_pane(pane_id) {
@@ -430,6 +430,7 @@ impl Root {
                         .enumerate()
                         .map(|(i, p)| {
                             let mut parts = vec![format!("{}. {}", i + 1, s.provider_name(&p.provider)), status_name(p.status).to_string()];
+                            parts.extend(self.account_note(&p.id, cx));
                             if let Some(t) = &p.worktree {
                                 parts.push(format!("branch {}", t.branch));
                             }
