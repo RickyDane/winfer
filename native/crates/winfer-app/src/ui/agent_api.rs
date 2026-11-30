@@ -308,7 +308,7 @@ impl Root {
                 Outcome::Later
             }
             "open_file" => {
-                let path = a["path"].as_str().unwrap_or_default().trim().to_string();
+                let path = winfer_core::terminal::tool_path(a["path"].as_str().unwrap_or_default().trim());
                 if path.is_empty() {
                     return Outcome::Done(Err("path is empty".to_string()));
                 }

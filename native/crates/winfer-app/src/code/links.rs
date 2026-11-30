@@ -32,6 +32,7 @@ pub fn resolve(token: &str, cwd: Option<&str>) -> Option<(PathBuf, Option<usize>
         return None;
     }
     let (name, line) = split_line(token);
+    let name = &*winfer_core::folders::strip_drive_slash(name);
     if name.contains("://") || name.contains(['*', '<', '>', '|', '?']) {
         return None;
     }
