@@ -110,6 +110,7 @@ impl Root {
             }
             let (name, line) = crate::code::links::split_line(href);
             let path = crate::ui::viewer::percent_decode(name.trim_start_matches("file://"));
+            let path = winfer_core::folders::strip_drive_slash(&path).into_owned();
             this.viewer.update(cx, |v, cx| v.open(path, line, false, cx));
         })
         .detach();

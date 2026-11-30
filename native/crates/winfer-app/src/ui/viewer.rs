@@ -442,7 +442,7 @@ fn link_target(href: &str, doc: &str) -> Option<(String, Option<usize>)> {
         Some((p, n)) if n.parse::<usize>().is_ok() => (p, n.parse().ok()),
         _ => (raw.split('#').next().unwrap_or_default(), None),
     };
-    let decoded = percent_decode(raw);
+    let decoded = winfer_core::folders::strip_drive_slash(&percent_decode(raw)).into_owned();
     if decoded.is_empty() { return None; }
     if let (Some(peer), rdoc) = connect_files::split_doc(doc) {
         let resolved = connect_files::resolve_remote_link(rdoc, &decoded)?;
@@ -634,7 +634,7 @@ impl ViewerPanel {
 
     /// Opens a file located on a paired remote machine in the right side panel.
     pub fn open_remote(&mut self, peer: &str, path: String, line: Option<usize>, background: bool, cx: &mut Context<Self>) {
-        self.open(connect_files::remote_doc(peer, &path), line, background, cx);
+        self.open(connect_files::remote_doc(peer, &winfer_core::folders::strip_drive_slash(&path)), line, background, cx);
     }
 
     /// A paired machine came back online: retry if we're currently showing a failed doc from it.
@@ -1944,6 +1944,11 @@ mod link_tests {
         assert_eq!(link("src/x.rs:12"), path("/d/src/x.rs", Some(12)));
         assert_eq!(link("/e/x.rs#L3"), path("/e/x.rs", Some(3)));
         assert_eq!(link("file:///e/x.rs"), path("/e/x.rs", None));
+        let win = winfer_core::connect_files::remote_doc("peer1", "C:/Users/u/a.md");
+        for (href, want) in [("file:///C:/a/b.png", "C:/a/b.png"), ("/C:/a", "C:/a"), ("file:///c%3A/a", "c:/a"), ("C:\\a\\b", "C:/a/b")] {
+            let (got, _) = link_target(href, &win).unwrap();
+            assert_eq!(got.replace('\\', "/"), winfer_core::connect_files::remote_doc("peer1", want), "{href}");
+        }
 
         // Remote markdown links stay on the same remote machine.
         let rdoc = winfer_core::connect_files::remote_doc("peer1", "/srv/app/docs/PLAN.md");

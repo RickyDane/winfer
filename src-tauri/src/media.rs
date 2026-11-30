@@ -78,7 +78,7 @@ impl ImageSpec {
         } else if raw.contains("://") && !raw.starts_with("file://") {
             return Err(format!("`{raw}` isn't a file or an http(s) URL"));
         } else {
-            Source::Path(raw.trim_start_matches("file://").to_string())
+            Source::Path(crate::files::strip_drive_slash(raw.trim_start_matches("file://")).into_owned())
         };
         Ok(Self { source, caption: text(v, "caption"), alt: text(v, "alt") })
     }

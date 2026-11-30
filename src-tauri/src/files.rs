@@ -1,5 +1,6 @@
 //! Local files winfer shows itself: the markdown viewer, and file paths made clickable in terminals.
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -10,9 +11,30 @@ const MAX_TEXT: u64 = 8 * 1024 * 1024;
 /// Biggest binary file (image or PDF) the viewer opens.
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
+/// A Windows drive path as a file URI or link spells it (`/C:/x`, `/c%3A/x`) without the leading
+/// slash and with a literal colon: `C:/x`. Any other path comes back as it is. Not tied to the OS
+/// it runs on: the path may be another machine's.
+pub fn strip_drive_slash(path: &str) -> Cow<'_, str> {
+    let rest = path.strip_prefix('/').unwrap_or(path);
+    let Some((drive, after)) = rest.split_at_checked(1).filter(|(d, _)| d.as_bytes()[0].is_ascii_alphabetic()) else {
+        return path.into();
+    };
+    let (encoded, tail) = match after.get(..3) {
+        Some(c) if c.eq_ignore_ascii_case("%3a") => (true, &after[3..]),
+        _ => match after.strip_prefix(':') {
+            Some(tail) => (false, tail),
+            None => return path.into(),
+        },
+    };
+    if !tail.starts_with(['/', '\\']) {
+        return path.into();
+    }
+    if encoded { format!("{drive}:{tail}").into() } else { rest.into() }
+}
+
 /// `path` (absolute, `~/…`, or relative to `cwd`) as a clean absolute path, without touching the disk.
 fn resolve(cwd: &str, path: &str) -> PathBuf {
-    let path = crate::editors::expand_home(path);
+    let path = crate::editors::expand_home(&strip_drive_slash(path));
     let full = if path.is_absolute() { path } else { crate::editors::expand_home(cwd).join(path) };
     let mut out = PathBuf::new();
     for part in full.components() {
@@ -93,6 +115,7 @@ fn search_root(cwd: &Path) -> PathBuf {
 /// checkout (agents print repo-relative paths from subfolders), from one of `roots`, and lastly
 /// any file under the checkout whose path ends with it (agents often print just `index.html`).
 fn find(cwd: &str, path: &str, roots: &[String]) -> Option<PathBuf> {
+    let path = &*strip_drive_slash(path);
     let direct = resolve(cwd, path);
     if direct.is_file() {
         return Some(direct);

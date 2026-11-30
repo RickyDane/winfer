@@ -908,6 +908,7 @@ impl Root {
                 let (name, line) = crate::code::links::split_line(href);
                 // Agents write spaces in link targets as %20: look up the real path.
                 let path = crate::ui::viewer::percent_decode(name.trim_start_matches("file://"));
+                let path = winfer_core::folders::strip_drive_slash(&path).into_owned();
                 let is_remote = this.state.read(cx).pane(&pane).is_some_and(|p| p.remote.is_some());
                 // A local file the chat named: straight into the viewer.
                 if !is_remote && std::path::Path::new(&path).is_absolute() && std::path::Path::new(&path).is_file() {
@@ -1096,7 +1097,8 @@ impl Root {
                         None => (None, self.side_terminal_pane(&pane_id, cx).map_or_else(|| "~".to_string(), |p| p.cwd), None),
                     }
                 };
-                let is_absolute = path.starts_with('/') || path.starts_with('~');
+                let path = winfer_core::folders::strip_drive_slash(&path).into_owned();
+                let is_absolute = winfer_core::folders::is_absolute_anywhere(&path);
                 if let Some(remote) = remote {
                     cx.spawn(async move |this, cx| {
                         let query = path.clone();
