@@ -512,10 +512,10 @@ Ursprüngliche Fragen:
 | Phase | Stand | Abweichungen |
 |---|---|---|
 | 1 – Blase | **fertig** (gemergt; Code: `desktop/` Plattform-Schicht mit `companion.swift`, `ui/desktop/` Blase + Panel, `voice/mic.rs` Mikro-Sperre) | Einstellung unter Settings → Voice → Desktop companion (keine eigene Jarvis-Seite). Kürzel fest: ⌃⌥⌘J Modus, ⌃⌥⌘M stumm, ⌃⌥⌘K Texteingabe (nicht änderbar). Hauptfenster wird im Desktop-Modus versteckt, nicht geschlossen. Getippte Anfragen laufen über `orchestrate` (Präfix „via voice“), Antwort nur angezeigt, nicht gesprochen. Debug: `WINFER_NATIVE_DESKTOP=type,history,mute,mode,main`. |
-| 2 – Desktop-Karten | offen | |
-| 3 – Zuhören & Proaktiv | offen | |
-| 4 – Gedächtnis | Kern gemergt (`winfer-core/src/memory`: Dateien, index.jsonl, Vorschlagspuffer, Geheimnis-Filter, Löschmarken, Abgleich-Logik); App-Anbindung und Connect offen | |
-| 5 – Sicherheit, Overlay & Steuerung | Richtlinien-Kern (winfer-core) in Arbeit | |
+| 2 – Desktop-Karten | in Arbeit | |
+| 3 – Zuhören & Proaktiv | in Arbeit | |
+| 4 – Gedächtnis | **fertig** (gemergt; Kern `winfer-core/src/memory`, App `ui/memory_ui.rs`, Connect-Fähigkeit `memory` in `winfer-connect/src/caps.rs`, Protokoll in `docs/connect/protocol.md`) | `memory_forget` mit `id`/`last` löscht sofort; nur das Löschen per Suchanfrage verlangt die zuvor gezeigte Liste. Eine ganz gelöschte Datei gilt als „vergessen“ (auf allen Maschinen). Handänderungen erreichen Conductor und Peers nach ≤ 15 s. „Open memory“ unter Settings → Home, Konflikte unter Settings → Connect (UI englisch). |
+| 5 – Sicherheit, Overlay & Steuerung | Richtlinien-Kern gemergt (`winfer-core/src/jarvis_policy`: Klassen, Freigaben, Sperrliste, Shell-Klassifizierung, Aktionsprotokoll, Fähigkeitsprofil „Alles lokal“); Helfer, Overlay, `computer_*` offen | Nur Löschen eigener Dateien braucht Klick; Worktree verwerfen, Branches, Mails, Gedächtnis: gesprochenes Ja genügt. Delete-Buttons in Apps außer Mail und `>`-Umleitungen gelten als Dateien löschen (Klick). Browser-Tools ohne lesbare URL sind gesperrt. Shell-Befehle, die gesperrte Ziele öffnen (`open -a 1Password`), werden abgelehnt. Lokale Agents: Provider winfer/winfercode/opencode mit Modell `ollama/`, `llamacpp/`, `lmstudio/`, `local/`, `mlx/`. OCR-Tool heißt `computer_screen_text`. Banking-Apps teils nur per App-Name (Bundle-IDs unsicher). |
 | 7 – Beobachten | offen | |
 | 8 – Alles lokal | Lizenzprüfung TTS fertig (`jarvis-tts-lizenzen.md`: sherpa-onnx ≥ 2.0 ohne espeak-ng, thorsten-medium + ljspeech-medium, Download bei Bedarf) | |
 | 6 – Plattform-Parität | offen | |
@@ -542,3 +542,16 @@ Wird je Phase ergänzt.
 - [ ] Letzte Turns zeigen Homes Verlauf nach Neustart
 - [ ] Rechte-Dialoge (Mikrofon, Sprache) beim Start im Desktop-Modus bedienbar
 - [ ] Browser-Panel-Nutzung durch Agents bei verstecktem Hauptfenster
+
+### Phase 4 – Gedächtnis (zwei gekoppelte Macs A und B)
+
+- [ ] „Merk dir, ich trinke Tee“ auf A: Bestätigung, Zeile in `ich.md`, kurz danach auf B
+- [ ] Neuer Home-Chat: „Was trinke ich?“ wird aus dem Auszug beantwortet
+- [ ] „Vergiss das“ auf A: Zeile auf beiden weg
+- [ ] Zwei Fakten über „Anna“, dann „vergiss alles über Anna“: erst Liste, gelöscht auf beiden erst nach Ja
+- [ ] B beenden, auf A vergessen (Antwort nennt B als ausstehend), B starten: Eintrag bleibt weg
+- [ ] Settings → Home → Open memory: Zeile ändern, hinzufügen, löschen; alles kommt auf B an
+- [ ] B trennen, dieselbe Zeile auf beiden verschieden ändern, verbinden: Konflikt in Settings → Connect, „Keep this“/„Keep other“
+- [ ] „Memory synced“ für B aus: neue Fakten bleiben lokal; wieder an: holt nach
+- [ ] Gekoppelter `winferd`-Server: kein Schalter, kein Memory-Ordner dort
+- [ ] API-Key oder Vault-Namen merken lassen: wird abgelehnt
