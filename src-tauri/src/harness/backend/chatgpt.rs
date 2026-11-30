@@ -1220,6 +1220,7 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
             title,
             detail: sub.map(|s| format!("Asked by subagent “{}”.", s.title)).unwrap_or_default(),
             diff: tools::preview(&shared.cwd, name, &args),
+            input: Some(if mcp.is_some() { args["args"].clone() } else { args.clone() }),
             ..Default::default()
         }));
         shared.asking.lock().unwrap().insert(approval_id.clone());

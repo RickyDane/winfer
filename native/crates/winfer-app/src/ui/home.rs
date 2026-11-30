@@ -1029,6 +1029,11 @@ impl Root {
     }
 
     /// Answers what the session asks when nobody can, and follows its step.
+    /// The app's answers to an orchestrator's prompts changed (Jarvis's held browser calls).
+    pub(super) fn orch_prompts_changed(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        self.on_orch_changed(pane_id, cx);
+    }
+
     fn on_orch_changed(&mut self, pane_id: &str, cx: &mut Context<Self>) {
         if pane_id == CONDUCTOR {
             // Jarvis speaks a voice turn's reply while it's written.
@@ -1041,7 +1046,20 @@ impl Root {
         let user_answers = pane_id != CONDUCTOR || !self.home.voice_turn;
         let on_screen = self.home_thread_on_screen(pane_id, cx);
         // A turn that only answers: what it asks to run is decided here.
-        let denied: HashSet<String> = self.home_model(pane_id).map(|m| m.read(cx).state.approvals.iter().filter(|a| a.questions.is_empty() && self.listen_decides(pane_id, &a.tool) == Some(false)).map(|a| a.id.clone()).collect()).unwrap_or_default();
+        let mut denied: HashSet<String> = self.home_model(pane_id).map(|m| m.read(cx).state.approvals.iter().filter(|a| a.questions.is_empty() && self.listen_decides(pane_id, &a.tool) == Some(false)).map(|a| a.id.clone()).collect()).unwrap_or_default();
+        // Jarvis (desktop mode): browser tools pass the policy; one needing a yes waits (jarvis_ui.rs).
+        let mut held: HashSet<String> = HashSet::new();
+        for a in self.home_model(pane_id).map(|m| m.read(cx).state.approvals.clone()).unwrap_or_default() {
+            match self.jarvis_prompt(pane_id, &a, cx) {
+                Some(super::jarvis_ui::Prompt::Deny) => {
+                    denied.insert(a.id);
+                }
+                Some(super::jarvis_ui::Prompt::Hold) => {
+                    held.insert(a.id);
+                }
+                _ => {}
+            }
+        }
         let Some(o) = self.orch_mut(pane_id) else { return };
         let (asks, step, session) = {
             let st = &o.model.read(cx).state;
@@ -1051,6 +1069,9 @@ impl Root {
         };
         let mut asked = false;
         for (id, questions) in asks {
+            if held.contains(&id) {
+                continue;
+            }
             if questions > 0 && user_answers {
                 asked = true;
                 o.handled.insert(id);

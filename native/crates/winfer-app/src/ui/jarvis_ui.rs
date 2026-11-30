@@ -15,6 +15,7 @@
 
 use super::*;
 use serde_json::json;
+use std::collections::VecDeque;
 use winfer_core::jarvis_policy::{
     ApprovalError, Channel, ComputerAction, ConfirmReason, ConfirmRequest, Denial, Fingerprint, GrantId, LogEntry, NeverTouchList, PaneKind, Policy,
     ProposedAction, RequestId, Requirement, ToolCall, ToolContext, Turn, Verdict, parse_spoken_answer,
@@ -69,6 +70,25 @@ pub(super) trait HelperTool {
     fn perform(&mut self, action: &ProposedAction, turn: &TurnInfo, grant: Option<GrantId>) -> Result<Response, String>;
 }
 
+/// What the app answers a permission prompt of the conductor's session (its browser tools).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Prompt {
+    Allow,
+    Deny,
+    /// The user is asked: the call waits for the card.
+    Hold,
+}
+
+/// A prompt waiting for its card.
+struct Hold {
+    approval: String,
+    request: RequestId,
+    action: ProposedAction,
+}
+
+/// Prompts decided, kept while the session may still list them.
+const SETTLED: usize = 32;
+
 /// Questions and grants, plus the app's policy (never-touch list mirrored from the helper).
 #[derive(Default)]
 pub(super) struct Approvals {
@@ -81,6 +101,10 @@ pub(super) struct Approvals {
     list_loaded: bool,
     /// Cards the dialog in the main window already asked about.
     prompted: Vec<RequestId>,
+    holds: Vec<Hold>,
+    settled: VecDeque<(String, bool)>,
+    /// The conductor was put into Ask mode for desktop mode.
+    pub(super) asks: bool,
 }
 
 /// Grants waiting for the model's retry at once.
@@ -217,6 +241,61 @@ impl Approvals {
         }
     }
 
+    /// A permission prompt of the conductor's session for `action` (a browser tool, which runs
+    /// outside the app): decided now, or held until the user answered its card.
+    pub fn decide_prompt(&mut self, approval: &str, action: &ProposedAction, now: u64) -> Prompt {
+        if let Some((_, yes)) = self.settled.iter().find(|(a, _)| a == approval) {
+            return if *yes { Prompt::Allow } else { Prompt::Deny };
+        }
+        if self.holds.iter().any(|h| h.approval == approval) {
+            return Prompt::Hold;
+        }
+        let decided = match self.gate(action, now) {
+            Gate::Run => Prompt::Allow,
+            Gate::Reply(_) => match self.cards.iter().rev().find(|c| c.request.fingerprint == action.fingerprint()) {
+                Some(c) => {
+                    self.holds.push(Hold { approval: approval.to_string(), request: c.request.id.clone(), action: action.clone() });
+                    return Prompt::Hold;
+                }
+                None => Prompt::Deny,
+            },
+        };
+        self.settle(approval, decided == Prompt::Allow);
+        decided
+    }
+
+    fn settle(&mut self, approval: &str, yes: bool) {
+        if self.settled.len() >= SETTLED {
+            self.settled.pop_front();
+        }
+        self.settled.push_back((approval.to_string(), yes));
+    }
+
+    /// Whether question `id` holds a waiting permission prompt (no retry needed).
+    pub fn is_held(&self, id: &RequestId) -> bool {
+        self.holds.iter().any(|h| &h.request == id)
+    }
+
+    /// Held prompts whose card was answered or ran out get their answer. True if any did.
+    pub fn settle_holds(&mut self, now: u64) -> bool {
+        self.prune(now);
+        let mut changed = false;
+        for h in std::mem::take(&mut self.holds) {
+            let open = self.cards.iter().any(|c| c.request.id == h.request);
+            if let Some(g) = self.take_grant(&h.action.fingerprint(), Origin::App) {
+                let ok = self.policy.authorize(&h.action, &self.turn, Some(&g), now).is_ok();
+                self.settle(&h.approval, ok);
+                changed = true;
+            } else if !open {
+                self.settle(&h.approval, false);
+                changed = true;
+            } else {
+                self.holds.push(h);
+            }
+        }
+        changed
+    }
+
     /// The user clicked Allow (`yes`) or Don't on a card. The note is for the conductor.
     pub fn click(&mut self, id: &RequestId, yes: bool, now: u64, helper: &mut dyn HelperBroker) -> Option<String> {
         let i = self.cards.iter().position(|c| &c.request.id == id)?;
@@ -226,7 +305,9 @@ impl Approvals {
             self.decline(&card, now, helper);
             return Some(format!("The user declined on the card: {}. Don't do it; acknowledge it briefly.", r.what));
         }
+        let waiting = self.is_held(&r.id);
         match self.confirm(&card, Channel::Click, now, helper) {
+            Ok(()) if waiting => Some(format!("The user allowed on the card: {}; the waiting call goes ahead.", r.what)),
             Ok(()) => Some(format!("The user allowed on the card: {}. Call {} again with exactly the same arguments now.", r.what, r.tool)),
             Err(e) => Some(format!("The user clicked Allow too late ({e}); ask again if it's still wanted.")),
         }
@@ -279,7 +360,9 @@ impl Approvals {
             return Some(Answer::NeedsClick(format!("The user said yes, but {} needs a click on the card's Allow button; a spoken or typed yes isn't enough. Tell them.", card.request.what)));
         }
         self.cards.retain(|c| c.request.id != card.request.id);
+        let waiting = self.is_held(&card.request.id);
         Some(match self.confirm(&card, channel, now, helper) {
+            Ok(()) if waiting => Answer::Confirmed(format!("The app recorded the user's yes for: {}; the waiting call goes ahead, don't call it again.", card.request.what)),
             Ok(()) => Answer::Confirmed(format!("The app recorded the user's yes for: {}. Call {} again with exactly the same arguments now.", card.request.what, card.request.tool)),
             Err(ApprovalError::WrongChannel { .. }) => Answer::NeedsClick(format!("{} needs a click on the card.", card.request.what)),
             Err(e) => Answer::NeedsClick(format!("The user's yes didn't count ({e}); ask again if it's still wanted.")),
@@ -367,7 +450,72 @@ impl Root {
             };
             context.panes = vec![kind];
         }
+        if tool.starts_with("browser_") {
+            self.browser_context(&mut context, a, cx);
+        }
         ProposedAction::Tool(ToolCall { name: tool.to_string(), args: a.clone(), context })
+    }
+
+    /// The page a browser tool acts on: the tab the conductor's browser (workspace "") last
+    /// drove, read by the app, not taken from the model; and the element as the call names it.
+    fn browser_context(&self, context: &mut ToolContext, a: &Value, cx: &App) {
+        context.page_url = self.browser.read(cx).agent_url("");
+        context.element_label = a["element"].as_str().map(str::to_string);
+    }
+
+    /// A permission prompt of the conductor's session (desktop mode keeps it asking): its
+    /// browser tools run in their own MCP server, outside the app, so the app decides here.
+    /// `None`: not one of them, answered as usual.
+    pub(super) fn jarvis_prompt(&mut self, pane_id: &str, approval: &crate::code::protocol::Approval, cx: &mut Context<Self>) -> Option<Prompt> {
+        if pane_id != CONDUCTOR || !self.desktop_prefs(cx).on || !approval.questions.is_empty() {
+            return None;
+        }
+        let (server, tool) = approval.tool.split_once(" · ")?;
+        if server != "winfer-browser" {
+            return None;
+        }
+        self.jarvis_list();
+        let args = approval.input.clone().unwrap_or_else(|| json!({}));
+        let mut context = ToolContext::default();
+        self.browser_context(&mut context, &args, cx);
+        let action = ProposedAction::Tool(ToolCall { name: tool.to_string(), args, context });
+        let p = self.desktop.jarvis.decide_prompt(&approval.id, &action, now_ms());
+        match p {
+            Prompt::Allow => self.desktop.jarvis.note_tool(tool),
+            Prompt::Hold => cx.notify(),
+            Prompt::Deny => {}
+        }
+        Some(p)
+    }
+
+    /// Every second in desktop mode: the conductor keeps asking before it runs things (so its
+    /// browser tools reach [`Self::jarvis_prompt`]); held prompts get their answer.
+    pub(super) fn jarvis_tick(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::code::protocol::{Cmd, Mode};
+        if let Some(model) = self.home_model(CONDUCTOR) {
+            let st = &model.read(cx).state;
+            // Phase 3a's answer-only turns set and restore the mode themselves.
+            let restricted = self.listen_decides(CONDUCTOR, "").is_some();
+            if st.session.is_some() && !restricted {
+                if on && st.mode != Mode::Ask {
+                    self.desktop.jarvis.asks = true;
+                    model.update(cx, |m, cx| m.send(Cmd::SetModeOnce(Mode::Ask), cx));
+                } else if !on && self.desktop.jarvis.asks {
+                    self.desktop.jarvis.asks = false;
+                    model.update(cx, |m, cx| m.send(Cmd::SetModeOnce(Mode::Yolo), cx));
+                }
+            }
+        }
+        if self.desktop.jarvis.settle_holds(now_ms()) {
+            self.jarvis_prompts_changed(cx);
+        }
+        if on {
+            self.jarvis_show_cards(window, cx);
+        }
+    }
+
+    fn jarvis_prompts_changed(&mut self, cx: &mut Context<Self>) {
+        self.orch_prompts_changed(CONDUCTOR, cx);
     }
 
     /// The gate for Home's conductor (see the module docs). `Ok(None)`: run the call as it came;
@@ -443,7 +591,13 @@ impl Root {
     /// A click on a card's Allow or Don't (the bubble's card or the dialog).
     pub(super) fn jarvis_answer_card(&mut self, id: &RequestId, yes: bool, cx: &mut Context<Self>) {
         self.desktop.jarvis.prompted.retain(|p| p != id);
-        if let Some(note) = self.desktop.jarvis.click(id, yes, now_ms(), &mut HelperPort) {
+        let held = self.desktop.jarvis.is_held(id);
+        let note = self.desktop.jarvis.click(id, yes, now_ms(), &mut HelperPort);
+        if held {
+            // The call waits in the session: it goes on (or is refused) now.
+            self.desktop.jarvis.settle_holds(now_ms());
+            self.jarvis_prompts_changed(cx);
+        } else if let Some(note) = note {
             self.queue_for(CONDUCTOR, format!("[winfer] {note}"), cx);
         }
         cx.notify();
@@ -460,6 +614,9 @@ impl Root {
                 text.to_string()
             }
             Some(Answer::Confirmed(note) | Answer::NeedsClick(note) | Answer::Declined(note)) => {
+                if self.desktop.jarvis.settle_holds(now_ms()) {
+                    self.jarvis_prompts_changed(cx);
+                }
                 cx.notify();
                 format!("{text}\n\n[winfer] {note}")
             }
@@ -484,7 +641,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, Approvals, Gate, HelperBroker, HelperTool, Origin, computer_action};
+    use super::{Answer, Approvals, Gate, HelperBroker, HelperTool, Origin, Prompt, computer_action};
     use serde_json::{Value, json};
     use winfer_core::jarvis_policy::{
         ANSWER_WINDOW_MS, ActionClass, ApprovalError, Channel, Denial, Fingerprint, GrantId, LogDecision, NeverTouchList, PaneKind, Policy, ProposedAction, RequestId,
@@ -682,6 +839,49 @@ mod tests {
         // Reading the screen taints the turn.
         a.note_tool("computer_screenshot");
         assert!(a.turn_info().tainted);
+    }
+
+    fn browser(name: &str, args: Value, page: &str) -> ProposedAction {
+        ProposedAction::Tool(ToolCall { name: name.into(), args: args.clone(), context: ToolContext { page_url: Some(page.into()), element_label: args["element"].as_str().map(str::to_string), ..Default::default() } })
+    }
+
+    #[test]
+    fn browser_prompts_wait_for_the_card() {
+        let mut a = Approvals::default();
+        let mut h = FakeHelper::default();
+        a.set_never_touch(NeverTouchList::with_defaults());
+        // Reading a page and clicking a link just run.
+        assert_eq!(a.decide_prompt("p1", &browser("browser_snapshot", json!({}), "https://github.com/"), 0), Prompt::Allow);
+        assert_eq!(a.decide_prompt("p2", &browser("browser_click", json!({ "element": "Issues tab", "ref": "e3" }), "https://github.com/"), 0), Prompt::Allow);
+        // Sending waits; the answer settles it, once.
+        let send = browser("browser_click", json!({ "element": "Send button", "ref": "e9" }), "https://mail.example.com/compose");
+        assert_eq!(a.decide_prompt("p3", &send, 10), Prompt::Hold);
+        assert_eq!(a.decide_prompt("p3", &send, 20), Prompt::Hold);
+        let id = a.cards(20)[0].request.id.clone();
+        assert!(a.is_held(&id));
+        assert!(a.click(&id, true, 30, &mut h).unwrap().contains("goes ahead"));
+        assert!(a.settle_holds(40));
+        assert_eq!(a.decide_prompt("p3", &send, 50), Prompt::Allow);
+        // A declined or expired card refuses the waiting call.
+        let pay = browser("browser_click", json!({ "element": "Buy now", "ref": "e1" }), "https://shop.example/cart");
+        assert_eq!(a.decide_prompt("p4", &pay, 100), Prompt::Hold);
+        assert!(a.settle_holds(100 + ANSWER_WINDOW_MS + 1));
+        assert_eq!(a.decide_prompt("p4", &pay, 100 + ANSWER_WINDOW_MS + 2), Prompt::Deny);
+        // Script on the page asks.
+        assert_eq!(a.decide_prompt("p5", &browser("browser_evaluate", json!({ "function": "() => 1" }), "https://github.com/"), 200), Prompt::Hold);
+    }
+
+    #[test]
+    fn browser_tools_never_touch_blocked_pages() {
+        let mut a = Approvals::default();
+        a.set_never_touch(NeverTouchList::with_defaults());
+        // The page the app sees counts, whatever the call says.
+        assert_eq!(a.decide_prompt("p1", &browser("browser_snapshot", json!({}), "https://www.paypal.com/myaccount"), 0), Prompt::Deny);
+        assert_eq!(a.decide_prompt("p2", &browser("browser_navigate", json!({ "url": "https://web.whatsapp.com/" }), "https://github.com/"), 0), Prompt::Deny);
+        // No known page: refused as unreadable.
+        let unknown = ProposedAction::Tool(ToolCall { name: "browser_click".into(), args: json!({ "element": "OK" }), context: ToolContext::default() });
+        assert_eq!(a.decide_prompt("p3", &unknown, 0), Prompt::Deny);
+        assert!(a.cards(0).is_empty());
     }
 
     /// Every tool the conductor has, as the model gets them.

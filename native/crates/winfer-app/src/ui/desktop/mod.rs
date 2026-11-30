@@ -291,6 +291,9 @@ impl Root {
             self.desktop.seen = Some(self.state.read(cx).all_panes().map(|p| p.id.clone()).collect());
         }
         self.cards_tick(second, cx);
+        if second {
+            self.jarvis_tick(prefs.on, window, cx);
+        }
         // A desktop helper that crashed comes back (if it ran before).
         if prefs.on && self.desktop.ticks.is_multiple_of(5 * (1000 / TICK.as_millis()) as u32) {
             static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
