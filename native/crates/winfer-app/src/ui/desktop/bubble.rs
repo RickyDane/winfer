@@ -20,6 +20,8 @@ pub(super) struct BubbleModel {
     pub theme: String,
     /// A proactive message just came in.
     pub pulse: bool,
+    /// An overlay takes the mouse: the badge says so and ends it.
+    pub drawing: bool,
 }
 
 pub(super) struct BubbleView {
@@ -132,6 +134,27 @@ impl Render for BubbleView {
                     this.link.send(Act::Pick(Pick::NotYou), cx);
                 }))
         });
+        let drawing = self.model.drawing.then(|| {
+            div()
+                .id("bubble-drawing")
+                .absolute()
+                .left(px(2.0))
+                .top(px(2.0))
+                .size(px(24.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(c.warning)
+                .cursor_pointer()
+                .occlude()
+                .tooltip(crate::ui::code_view::tip("Drawing on the screen: stop (Esc)".to_string()))
+                .child(Icon::new(IconName::Pencil).size(px(13.0)).text_color(c.on_accent))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.link.send(Act::Pick(Pick::StopDrawing), cx);
+                }))
+        });
         div()
             .size_full()
             .flex()
@@ -162,7 +185,8 @@ impl Render for BubbleView {
                     .child(round)
                     .children(pulse)
                     .child(mute)
-                    .children(not_you),
+                    .children(not_you)
+                    .children(drawing),
             )
     }
 }
