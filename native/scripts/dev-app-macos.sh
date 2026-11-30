@@ -33,8 +33,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>winfer uses the microphone for voice input and live voice.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>winfer turns what you say into text, on this Mac, when you dictate a message or listen for the wake phrase.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start.</string>
-  <key>NSCalendarsUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start.</string>
 </dict></plist>
 PLIST
 HELPER="$APP/Contents/Helpers/WinferDesktopHelper.app"
@@ -50,8 +48,8 @@ cat > "$HELPER/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Jarvis controls other apps with AppleScript when you ask it to, and never touches the apps on its never-touch list.</string>
-  <key>NSCalendarsUsageDescription</key><string>Jarvis reads your calendar to remind you of meetings and to plan your day.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>Jarvis reads your calendar to remind you of meetings and to plan your day.</string>
+  <key>NSCalendarsUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start, and to plan your day.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start, and to plan your day.</string>
 </dict></plist>
 PLIST
 IDENTITY="${WINFER_DEV_SIGN_IDENTITY:-}"

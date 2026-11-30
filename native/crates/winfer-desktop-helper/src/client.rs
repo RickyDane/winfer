@@ -439,6 +439,10 @@ impl ToolPort<'_> {
     pub fn status(&mut self) -> io::Result<Response> {
         self.0.call(&Request::Status)
     }
+    /// The calendar's events overlapping `from`…`to` (Unix milliseconds).
+    pub fn calendar_events(&mut self, from: i64, to: i64) -> io::Result<Response> {
+        self.0.call(&Request::CalendarEvents { from, to })
+    }
     pub fn never_touch(&mut self) -> io::Result<Response> {
         self.0.call(&Request::NeverTouch)
     }

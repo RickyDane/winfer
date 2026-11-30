@@ -44,6 +44,7 @@ fn access_badge(c: Colors, a: Option<Access>) -> Div {
         Some(Access::NotDetermined) => badge(c.warning, "Not asked yet"),
         Some(Access::Restricted) => badge(c.danger, "Restricted"),
         Some(Access::Unknown) => badge(c.subtle, "Asked per app"),
+        Some(Access::Unavailable) => badge(c.subtle, "Needs the app bundle"),
         None => badge(c.subtle, "Unknown"),
     }
 }
@@ -234,10 +235,15 @@ impl Root {
             let hint = match perm {
                 Permission::Accessibility => "Reading the UI tree and controlling other apps.",
                 Permission::ScreenRecording => "Screenshots and, if you turn it on, watching the screen.",
-                Permission::Calendar => "Reading your calendar for reminders and the day's brief.",
+                Permission::Calendar => "Reading your calendar: Home's calendar_events and the reminders before events. Only the helper holds it, not winfer.",
                 Permission::Automation => "AppleScript for other apps; macOS asks per app on first use.",
             };
-            let ask = matches!(perm, Permission::Accessibility | Permission::ScreenRecording) && info.running && access(perm) != Some(Access::Granted);
+            let ask = match perm {
+                Permission::Accessibility | Permission::ScreenRecording => access(perm) != Some(Access::Granted),
+                // macOS shows its prompt only once; after that System Settings decides.
+                Permission::Calendar => access(perm) == Some(Access::NotDetermined),
+                Permission::Automation => false,
+            } && info.running;
             let controls = div().flex().items_center().gap_2()
                 .child(access_badge(c, access(perm).filter(|_| info.running)))
                 .when(ask, |d| d.child(btn(c, ("jarvis-ask", i), None, "Ask", Btn::Plain, true).on_click(cx.listener(move |_, _, _, cx| {

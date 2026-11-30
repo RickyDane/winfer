@@ -5,8 +5,6 @@
   <!-- Bundles are signed with the hardened runtime, which silences the microphone without this. -->
   <key>com.apple.security.device.audio-input</key>
   <true/>
-  <!-- Reading the calendar (calendar_events, reminders before events). -->
-  <key>com.apple.security.personal-information.calendars</key>
-  <true/>
+  <!-- No calendar: the desktop helper reads it (its own entitlements, scripts/bundle-macos.sh). -->
 </dict>
 </plist>

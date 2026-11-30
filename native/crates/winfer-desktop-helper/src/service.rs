@@ -12,6 +12,7 @@ use winfer_core::jarvis_policy::{
 };
 
 use crate::proto::{Access, Permission, Request, Response, Status, UiRequest};
+use winfer_core::proactive::calendar::CalEvent;
 
 /// What only the helper's permissions can do. Phase 5a fills in the permission queries; the
 /// actions answer "not yet" until later phases bring screenshots, the UI tree, input and the
@@ -24,12 +25,18 @@ pub trait Capabilities: Send {
     /// the policy checks what really is there and not what the model claimed.
     fn resolve(&self, action: &mut ComputerAction);
     fn perform(&mut self, action: &ComputerAction) -> Result<Value, String>;
+    /// The calendar's events overlapping `from`…`to` (Unix milliseconds). Blocks.
+    fn calendar_events(&self, _from: i64, _to: i64) -> Result<Vec<CalEvent>, String> {
+        Err("The calendar is only available on macOS.".into())
+    }
 }
 
 /// The capabilities before later phases implement them.
 #[derive(Default)]
 pub struct Stubs {
     pub permissions: Vec<(Permission, Access)>,
+    /// What the calendar holds (tests).
+    pub events: Vec<CalEvent>,
 }
 
 impl Capabilities for Stubs {
@@ -42,6 +49,9 @@ impl Capabilities for Stubs {
     fn resolve(&self, _: &mut ComputerAction) {}
     fn perform(&mut self, action: &ComputerAction) -> Result<Value, String> {
         Err(format!("{} isn't available yet", action.kind.tool_name()))
+    }
+    fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalEvent>, String> {
+        Ok(self.events.iter().filter(|e| e.end > from && e.start < to).cloned().collect())
     }
 }
 
@@ -112,6 +122,10 @@ impl<C: Capabilities> Service<C> {
                 list_warning: self.list_warning.clone(),
             }),
             Request::NeverTouch => self.list(),
+            Request::CalendarEvents { from, to } => match self.caps.calendar_events(from, to) {
+                Ok(events) => Response::CalendarEvents { events },
+                Err(message) => Response::Error { message },
+            },
             Request::Log { limit } => Response::Log { entries: self.policy.log.recent(limit.min(500)).into_iter().cloned().collect() },
             Request::Check { mut action, turn } => {
                 if let ProposedAction::Computer(c) = &mut action {
@@ -356,6 +370,21 @@ mod tests {
         let mut s3 = s2;
         assert!(matches!(s3.handle(Request::Ui(UiRequest::RestoreDefault { id: "1password".into() })), Response::NeverTouch { .. }));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn calendar_events_are_read_in_the_range() {
+        use winfer_core::proactive::calendar::CalEvent;
+        let ev = |title: &str, start: i64, end: i64| CalEvent { title: title.into(), start, end, ..Default::default() };
+        let caps = Stubs { events: vec![ev("Standup", 100, 200), ev("Lunch", 500, 600)], ..Default::default() };
+        let mut s = Service::new(caps, None, true);
+        let Response::CalendarEvents { events } = s.handle(Request::CalendarEvents { from: 150, to: 550 }) else { panic!() };
+        assert_eq!(events.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Standup", "Lunch"]);
+        let Response::CalendarEvents { events } = s.handle(Request::CalendarEvents { from: 300, to: 400 }) else { panic!() };
+        assert!(events.is_empty());
+        // Capabilities without a calendar say so.
+        let (mut none, _) = service(None);
+        assert!(matches!(none.handle(Request::CalendarEvents { from: 0, to: 1 }), Response::Error { .. }));
     }
 
     #[test]

@@ -74,16 +74,6 @@ unsafe extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
 }
 
-#[link(name = "EventKit", kind = "framework")]
-unsafe extern "C" {}
-
-#[link(name = "objc")]
-unsafe extern "C" {
-    fn objc_getClass(name: *const c_char) -> *const c_void;
-    fn sel_registerName(name: *const c_char) -> *const c_void;
-    fn objc_msgSend();
-}
-
 /// An owned CoreFoundation object.
 struct Cf(CFTypeRef);
 
@@ -170,24 +160,31 @@ fn check_peer(fd: RawFd, req: &AppRequirement) -> Signature {
 /// The permissions as macOS reports them for this process.
 pub struct MacCaps;
 
+unsafe extern "C" {
+    // src/calendar.swift
+    fn wf_cal_status() -> i32;
+    fn wf_cal_request(ctx: *mut c_void, cb: extern "C" fn(*mut c_void, bool));
+    fn wf_cal_events(from: i64, to: i64, ctx: *mut c_void, cb: extern "C" fn(*mut c_void, *const c_char));
+}
+
 fn calendar_access() -> Access {
-    // +[EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent]
-    unsafe {
-        let class = objc_getClass(c"EKEventStore".as_ptr());
-        if class.is_null() {
-            return Access::Unknown;
-        }
-        let sel = sel_registerName(c"authorizationStatusForEntityType:".as_ptr());
-        let send: unsafe extern "C" fn(*const c_void, *const c_void, usize) -> isize = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-        match send(class, sel, 0) {
-            0 => Access::NotDetermined,
-            1 => Access::Restricted,
-            2 => Access::Denied,
-            3 => Access::Granted,
-            // Write-only: events can be added, not read.
-            _ => Access::Denied,
-        }
+    match unsafe { wf_cal_status() } {
+        0 => Access::NotDetermined,
+        1 => Access::Granted,
+        2 => Access::Denied,
+        // No usage text in this helper's Info.plist (not bundled): asking would end it.
+        _ => Access::Unavailable,
     }
+}
+
+extern "C" fn on_calendar_answer(_: *mut c_void, _granted: bool) {
+    // The answer shows in the next status (the app polls it).
+}
+
+extern "C" fn on_events(ctx: *mut c_void, json: *const c_char) {
+    // Called back before `wf_cal_events` returns, with the string it was given.
+    let out = unsafe { &mut *(ctx as *mut String) };
+    *out = unsafe { std::ffi::CStr::from_ptr(json) }.to_string_lossy().into_owned();
 }
 
 impl Capabilities for MacCaps {
@@ -215,10 +212,26 @@ impl Capabilities for MacCaps {
                 unsafe { CGRequestScreenCaptureAccess() };
                 Ok(())
             }
-            // EventKit asks through a completion handler on a run loop; later phases ask when
-            // the calendar is first used. System Settings works meanwhile.
-            Permission::Calendar | Permission::Automation => Err(format!("{} is asked for when first used; open System Settings to allow it", permission.label())),
+            Permission::Calendar => match calendar_access() {
+                Access::Unavailable => Err("this helper build has no calendar usage text (it isn't bundled); run the bundled app".into()),
+                _ => {
+                    unsafe { wf_cal_request(std::ptr::null_mut(), on_calendar_answer) };
+                    Ok(())
+                }
+            },
+            Permission::Automation => Err(format!("{} is asked for when first used; open System Settings to allow it", permission.label())),
         }
+    }
+
+    fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<winfer_core::proactive::calendar::CalEvent>, String> {
+        match calendar_access() {
+            Access::Granted => {}
+            Access::Unavailable => return Err("The calendar isn't available in this build of the desktop helper (it isn't bundled).".into()),
+            _ => return Err("The desktop helper may not read the calendar.".into()),
+        }
+        let mut json = String::new();
+        unsafe { wf_cal_events(from, to, (&raw mut json).cast(), on_events) };
+        serde_json::from_str(&json).map_err(|e| format!("Couldn't read the calendar: {e}"))
     }
 
     fn resolve(&self, _: &mut winfer_core::jarvis_policy::ComputerAction) {

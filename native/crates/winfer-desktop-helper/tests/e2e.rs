@@ -27,6 +27,15 @@ fn the_app_starts_and_talks_to_the_helper() {
     let close = ProposedAction::Tool(ToolCall { name: "close_all_panes".into(), args: json!({}), context: Default::default() });
     let Response::Verdict(Verdict::Ask(q)) = c.tool().check(close, TurnInfo { request: "close everything".into(), tainted: false }).unwrap() else { panic!() };
     assert!(matches!(c.ui().send(UiRequest::Confirm { request: q.id, channel: winfer_core::jarvis_policy::Channel::Voice }).unwrap(), Response::Grant(_)));
+    // The calendar: this unbundled helper has no usage text, so it neither asks nor reads.
+    #[cfg(target_os = "macos")]
+    {
+        use winfer_desktop_helper::proto::{Access, Permission};
+        let Response::Status(st) = c.tool().status().unwrap() else { panic!() };
+        assert!(st.permissions.contains(&(Permission::Calendar, Access::Unavailable)), "{:?}", st.permissions);
+        assert!(matches!(c.tool().calendar_events(0, 1).unwrap(), Response::Error { message } if message.contains("isn't available")));
+        assert!(matches!(c.ui().send(UiRequest::RequestPermission { permission: Permission::Calendar }).unwrap(), Response::Error { .. }));
+    }
     assert!(matches!(c.ui().send(UiRequest::AddApp { label: "Bank".into(), bundle_id: "com.example.bank".into() }).unwrap(), Response::NeverTouch { .. }));
     assert!(root.join("data/never-touch.json").exists());
 

@@ -1,8 +1,10 @@
 //! Proactive messages in the app: the one gate everything winfer says on its own goes through
 //! (levels, quiet times, the hourly limit; the logic is `winfer_core::proactive`) and what it
 //! asks the system. macOS only so far (`macos.rs`); elsewhere nothing is detected and there's no
-//! calendar. The UI side is `ui/proactive_ui.rs`.
+//! calendar. The calendar is read by the desktop helper (`calendar.rs`), which holds its
+//! permission. The UI side is `ui/proactive_ui.rs`.
 
+pub mod calendar;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -40,18 +42,6 @@ mod other {
     }
 
     pub fn cue() {}
-
-    pub fn calendar_access() -> Access {
-        Access::Unavailable
-    }
-
-    pub fn request_calendar(tx: async_channel::Sender<bool>) {
-        let _ = tx.try_send(false);
-    }
-
-    pub fn calendar_events(_: i64, _: i64) -> Result<Vec<CalEvent>, String> {
-        Err("The calendar is only available on macOS.".into())
-    }
 }
 #[cfg(not(target_os = "macos"))]
 use other::System;
@@ -102,20 +92,38 @@ pub fn admit(levels: &[Level]) -> Plan {
     plan
 }
 
+/// The desktop helper's calendar access, as it last said (never blocks; a helper that hasn't
+/// said yet is asked in the background).
 pub fn calendar_access() -> Access {
-    macos::calendar_access()
+    let info = crate::desktop::helper::info();
+    let said = calendar::said(&info);
+    if info.present && said.is_none() {
+        static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !ASKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::thread::spawn(|| {
+                crate::desktop::helper::refresh();
+                ASKING.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    }
+    calendar::access_of(info.present, said)
 }
 
-/// Asks for calendar access; the answer comes once.
+/// How long asking waits for the user to answer the system's prompt.
+const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Asks for calendar access (the helper's prompt); the answer comes once.
 pub fn request_calendar() -> async_channel::Receiver<bool> {
     let (tx, rx) = async_channel::bounded(1);
-    macos::request_calendar(tx);
+    std::thread::spawn(move || {
+        let _ = tx.try_send(calendar::request(&mut calendar::Helper, ASK_WAIT, std::time::Duration::from_millis(500)));
+    });
     rx
 }
 
-/// The events overlapping `from`…`to` (Unix milliseconds). Blocks.
+/// The events overlapping `from`…`to` (Unix milliseconds), read by the desktop helper. Blocks.
 pub fn calendar_events(from: i64, to: i64) -> Result<Vec<CalEvent>, String> {
-    macos::calendar_events(from, to)
+    calendar::events(&mut calendar::Helper, from, to)
 }
 
 /// System services that keep audio input open without anyone being in a call (Siri, dictation,

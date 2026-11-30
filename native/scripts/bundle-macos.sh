@@ -37,8 +37,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>winfer uses the microphone for voice input and live voice.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>winfer turns what you say into text, on this Mac, when you dictate a message or listen for the wake phrase.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start.</string>
-  <key>NSCalendarsUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start.</string>
 </dict></plist>
 PLIST
 
@@ -66,8 +64,8 @@ write_helper_plist() { # <bundle id> <version>
   <!-- Accessibility and Screen Recording have no usage text of their own: winfer's
        Settings → Jarvis explains them and opens the right System Settings pane. -->
   <key>NSAppleEventsUsageDescription</key><string>Jarvis controls other apps with AppleScript when you ask it to, and never touches the apps on its never-touch list.</string>
-  <key>NSCalendarsUsageDescription</key><string>Jarvis reads your calendar to remind you of meetings and to plan your day.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>Jarvis reads your calendar to remind you of meetings and to plan your day.</string>
+  <key>NSCalendarsUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start, and to plan your day.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start, and to plan your day.</string>
 </dict></plist>
 HPLIST
 }
@@ -92,7 +90,8 @@ if [ "$IDENTITY" = "-" ]; then
   codesign --force --sign - "$APP"
 else
   # Developer ID: the hardened runtime and a secure timestamp, which notarization requires; the
-  # entitlements keep the microphone and the calendar working under the hardened runtime.
+  # entitlements keep the microphone (the app) and the calendar (the helper, which alone reads it)
+  # working under the hardened runtime.
   codesign --force --options runtime --timestamp --entitlements "$HELPER_ENTITLEMENTS" --sign "$IDENTITY" "$HELPER"
   codesign --force --options runtime --timestamp --entitlements scripts/Entitlements.plist --sign "$IDENTITY" "$APP"
 fi

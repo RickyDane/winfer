@@ -116,6 +116,8 @@ pub enum Access {
     Restricted,
     /// Can't be read here (other platforms, or only known per target app).
     Unknown,
+    /// Can't be asked for by this build (the helper isn't bundled, so it has no usage text).
+    Unavailable,
 }
 
 /// What the helper reports about itself.
@@ -149,6 +151,8 @@ pub enum Request {
     /// Runs a permission-gated action. The helper authorizes it itself (never-touch list,
     /// tier, yes-rule with the grant) right before running it.
     Perform { action: ProposedAction, turn: TurnInfo, grant: Option<GrantId> },
+    /// The calendar's events overlapping `from`…`to` (Unix milliseconds); read only.
+    CalendarEvents { from: i64, to: i64 },
     /// What only winfer's UI produces.
     Ui(UiRequest),
 }
@@ -196,6 +200,8 @@ pub enum Response {
     Pending { requests: Vec<ConfirmRequest> },
     Ok,
     Error { message: String },
+    /// The calendar's events, as [`Request::CalendarEvents`] asked.
+    CalendarEvents { events: Vec<winfer_core::proactive::calendar::CalEvent> },
 }
 
 #[cfg(test)]
@@ -204,6 +210,20 @@ mod tests {
     use serde_json::json;
     use std::io::Cursor;
     use winfer_core::jarvis_policy::{ProposedAction, ToolCall};
+
+    #[test]
+    fn calendar_requests_and_answers_round_trip() {
+        use winfer_core::proactive::calendar::CalEvent;
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &Request::CalendarEvents { from: 1, to: 2 }).unwrap();
+        let ev = CalEvent { title: "Standup".into(), start: 1, end: 2, all_day: false, ..Default::default() };
+        write_frame(&mut buf, &Response::CalendarEvents { events: vec![ev.clone()] }).unwrap();
+        write_frame(&mut buf, &Request::Ui(UiRequest::RequestPermission { permission: Permission::Calendar })).unwrap();
+        let mut r = Cursor::new(buf);
+        assert_eq!(read_frame::<Request>(&mut r).unwrap(), Some(Request::CalendarEvents { from: 1, to: 2 }));
+        assert_eq!(read_frame::<Response>(&mut r).unwrap(), Some(Response::CalendarEvents { events: vec![ev] }));
+        assert_eq!(read_frame::<Request>(&mut r).unwrap(), Some(Request::Ui(UiRequest::RequestPermission { permission: Permission::Calendar })));
+    }
 
     #[test]
     fn frames_round_trip() {
