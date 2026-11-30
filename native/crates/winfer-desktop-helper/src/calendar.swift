@@ -1,5 +1,6 @@
-// The macOS calendar through EventKit, read only (`proactive/macos.rs`). Access is asked for
-// only on first use.
+// The macOS calendar through EventKit, read only, in the desktop helper (`macos.rs`), so the
+// Calendars permission is the helper's and not winfer's (whose shells and agents would inherit
+// it). Access is asked for only on first use.
 
 import EventKit
 import Foundation

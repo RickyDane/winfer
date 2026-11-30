@@ -1301,6 +1301,7 @@ impl Bridge {
                         diff: edit_diff(name, &input),
                         questions: if name == "AskUserQuestion" { Question::parse_all(&input) } else { Vec::new() },
                         plan_file,
+                        input: Some(input.clone()),
                     }));
                 }
             }

@@ -717,6 +717,8 @@ pub struct BrowserPanel {
     cursors: HashMap<String, AgentCursor>,
     /// Tabs an agent used lately, by tab id.
     agent_tabs: HashMap<String, Instant>,
+    /// The tab an agent last acted on, per workspace (Jarvis checks the page it acts on).
+    agent_tab: HashMap<String, String>,
     favicons: HashMap<(String, usize, bool), Option<Arc<Image>>>,
     /// Where the page was last painted, and the panel around it.
     panel_bounds: Bounds<Pixels>,
@@ -815,6 +817,7 @@ impl BrowserPanel {
             size_drag: None,
             cursors: HashMap::new(),
             agent_tabs: HashMap::new(),
+            agent_tab: HashMap::new(),
             favicons: HashMap::new(),
             panel_bounds: Bounds::default(),
             #[cfg(debug_assertions)]
@@ -874,6 +877,9 @@ impl BrowserPanel {
             "browser://agent" => {
                 if let Some(tab) = payload["targetId"].as_str() {
                     self.agent_tabs.insert(tab.to_string(), Instant::now());
+                    if let Some(ws) = payload["workspaceId"].as_str() {
+                        self.agent_tab.insert(ws.to_string(), tab.to_string());
+                    }
                     self.later(AGENT_LINGER, cx);
                 }
                 if let Some(ws) = payload["workspaceId"].as_str()
@@ -1929,6 +1935,12 @@ impl BrowserPanel {
         if self.needs_install && !self.installing {
             self.install(cx);
         }
+    }
+
+    /// The page agents of a workspace act on: the tab one last drove, else the active tab.
+    pub fn agent_url(&self, workspace: &str) -> Option<String> {
+        let tabs = self.tabs.get(workspace)?;
+        self.agent_tab.get(workspace).and_then(|id| tabs.iter().find(|t| t.id == *id)).map(|t| t.url.clone()).or_else(|| self.active_url(workspace))
     }
 
     /// The URL shown in a workspace's active tab.

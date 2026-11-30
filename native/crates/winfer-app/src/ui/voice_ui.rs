@@ -128,7 +128,9 @@ impl Root {
             self.voice.talk.cut();
         }
         self.listen_addressed();
-        self.orchestrate(text, false, Authority::Full, cx)?;
+        // Typed to Jarvis is addressed: a yes or no answers his open question (jarvis_ui.rs).
+        let handed = self.jarvis_heard(text.trim(), true, cx);
+        self.orchestrate(&handed, false, Authority::Full, cx)?;
         self.home.voice_turn = spoken_waiting;
         self.voice.heard.clear();
         self.voice.asked = Some(text.trim().to_string());
@@ -484,7 +486,10 @@ impl Root {
         if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
             eprintln!("[voice] to Home: {text:?}");
         }
-        if let Err(e) = self.orchestrate(&text, false, authority, cx) {
+        // A yes or no to Jarvis's open question counts only when he was addressed (or in the
+        // follow-up window); the app checks it (jarvis_ui.rs). Overheard speech never confirms.
+        let handed = if authority == Authority::Full { self.jarvis_heard(&text, false, cx) } else { text.clone() };
+        if let Err(e) = self.orchestrate(&handed, false, authority, cx) {
             self.toast(format!("Couldn't hand that to Home: {e}"), cx);
             return false;
         }

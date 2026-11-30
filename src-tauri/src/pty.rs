@@ -500,7 +500,7 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
                 mcp::winfer_server(&req.pane_id, &hidden)
                     .into_iter()
                     .chain(codegraph)
-                    .chain(cdp_url.map(|url| mcp::filtered(browser::playwright_server(url), &req.hidden_tools)))
+                    .chain(cdp_url.map(|url| mcp::browser_server(browser::playwright_server(url), &req.hidden_tools, &req.pane_id)))
                     .collect()
             };
             let launcher = crate::env::launcher(command)

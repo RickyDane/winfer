@@ -1,16 +1,13 @@
-//! The macOS side of proactive messages: `quiet.swift` and `calendar.swift`, and the Focus
-//! state the system keeps in a file.
+//! The macOS side of proactive messages: `quiet.swift` and the Focus state the system keeps in a
+//! file. (The calendar is the desktop helper's.)
 
 use std::ffi::{CStr, c_char, c_void};
 
-use winfer_core::proactive::calendar::CalEvent;
 use winfer_core::proactive::{Environment, Signals};
 
-use super::{Access, focus_active, other_app_listens};
+use super::{focus_active, other_app_listens};
 
 type MicUserCallback = extern "C" fn(*mut c_void, i32, *const c_char);
-type AccessCallback = extern "C" fn(*mut c_void, bool);
-type EventsCallback = extern "C" fn(*mut c_void, *const c_char);
 
 unsafe extern "C" {
     fn wf_pro_mic_users(ctx: *mut c_void, cb: MicUserCallback) -> bool;
@@ -18,9 +15,6 @@ unsafe extern "C" {
     /// Bits: 1 camera, 2 screen shared, 4 presenting.
     fn wf_pro_signals() -> u32;
     fn wf_pro_cue();
-    fn wf_cal_status() -> i32;
-    fn wf_cal_request(ctx: *mut c_void, cb: AccessCallback);
-    fn wf_cal_events(from: i64, to: i64, ctx: *mut c_void, cb: EventsCallback);
 }
 
 extern "C" fn on_mic_user(ctx: *mut c_void, pid: i32, bundle: *const c_char) {
@@ -58,35 +52,4 @@ impl Environment for System {
 
 pub fn cue() {
     unsafe { wf_pro_cue() };
-}
-
-pub fn calendar_access() -> Access {
-    match unsafe { wf_cal_status() } {
-        0 => Access::NotAsked,
-        1 => Access::Granted,
-        2 => Access::Denied,
-        _ => Access::Unavailable,
-    }
-}
-
-extern "C" fn on_access(ctx: *mut c_void, granted: bool) {
-    // The sender boxed by `request_calendar`; Swift calls back exactly once.
-    let tx = unsafe { Box::from_raw(ctx as *mut async_channel::Sender<bool>) };
-    let _ = tx.try_send(granted);
-}
-
-pub fn request_calendar(tx: async_channel::Sender<bool>) {
-    unsafe { wf_cal_request(Box::into_raw(Box::new(tx)).cast(), on_access) };
-}
-
-extern "C" fn on_events(ctx: *mut c_void, json: *const c_char) {
-    // Called back before `wf_cal_events` returns, with the string it was given.
-    let out = unsafe { &mut *(ctx as *mut String) };
-    *out = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
-}
-
-pub fn calendar_events(from: i64, to: i64) -> Result<Vec<CalEvent>, String> {
-    let mut json = String::new();
-    unsafe { wf_cal_events(from, to, (&raw mut json).cast(), on_events) };
-    serde_json::from_str(&json).map_err(|e| format!("Couldn't read the calendar: {e}"))
 }

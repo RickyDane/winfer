@@ -79,6 +79,7 @@ const READ_TOOLS: &[&str] = &[
     "computer_ui_tree",
     "computer_screen_text",
     "computer_apps",
+    "calendar_events",
 ];
 
 /// Tools that only move around winfer or show things.
@@ -138,6 +139,12 @@ const CHANGE_TOOLS: &[&str] = &[
     "new_remote_workspace",
     "recording_start",
     "recording_stop",
+    // Home's task tools: they start and steer work on the user's request.
+    "start_task",
+    "fork_task",
+    "set_task_model",
+    "task_say",
+    "answer_agent",
 ];
 
 fn classify_tool(t: &ToolCall) -> Assessment {
@@ -147,6 +154,7 @@ fn classify_tool(t: &ToolCall) -> Assessment {
     match name {
         // The old voice `DESTRUCTIVE` list (voice_tools.rs), now classes.
         "close_pane" => Assessment::new(A::Safe, Change).with(A::Disruptive, "closes a pane and stops its agent"),
+        "close_task" => Assessment::new(A::Safe, Change).with(A::Disruptive, "closes a task and stops its agents"),
         "close_all_panes" => Assessment::new(A::Safe, Change).with(A::Disruptive, "closes every pane"),
         "interrupt_all" => Assessment::new(A::Safe, Change).with(A::Disruptive, "interrupts every agent"),
         "merge_worktree" => Assessment::new(A::Safe, Change).with(A::Disruptive, "merges a worktree into its base"),

@@ -21,6 +21,17 @@ pub(super) struct PanelModel {
     /// A voice conversation is going on (it can be stopped).
     pub talking: bool,
     pub theme: String,
+    /// Jarvis's open questions, each with Allow and Don't.
+    pub confirms: Vec<Confirm>,
+}
+
+/// A confirmation card: the exact action, where, why, and how it may be answered.
+#[derive(Clone, PartialEq)]
+pub(super) struct Confirm {
+    pub id: winfer_core::jarvis_policy::RequestId,
+    pub what: String,
+    pub detail: String,
+    pub click_only: bool,
 }
 
 pub(super) struct PanelView {
@@ -122,6 +133,21 @@ impl Render for PanelView {
                 .child(div().text_size(px(11.0)).text_color(c.subtle).child("Click to answer in winfer"))
                 .on_click(cx.listener(|this, _, _, cx| this.link.send(Act::Pick(Pick::MainWindow), cx)))
         });
+        let confirms: Vec<AnyElement> = m.confirms.iter().enumerate().map(|(i, q)| {
+            let (yes, no) = (Act::Approve(q.id.clone(), true), Act::Approve(q.id.clone(), false));
+            let hint = if q.click_only { "Only a click counts for this." } else { "Click, or say yes or no." };
+            div().id(("panel-confirm", i)).flex().flex_col().gap_1().rounded_md().border_1().border_color(c.warning).px_2().py_1p5()
+                .child(line(c, "Allow?", &q.what, c.warning, 300))
+                .child(div().text_size(px(11.0)).text_color(c.subtle).whitespace_normal().child(format!("{} · {hint}", q.detail)))
+                .child(div().flex().gap_1p5().justify_end()
+                    .child(div().id(("panel-confirm-no", i)).px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.fg).bg(c.hover)
+                        .child("Don't")
+                        .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.link.send(no.clone(), cx); })))
+                    .child(div().id(("panel-confirm-yes", i)).px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.on_accent).bg(c.accent)
+                        .child("Allow")
+                        .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.link.send(yes.clone(), cx); }))))
+                .into_any_element()
+        }).collect();
         let notice = m.speech.notice.as_ref().map(|n| div().text_size(px(12.0)).text_color(c.muted).whitespace_normal().child(n.clone()));
         let offer = m.speech.offer.as_ref().map(|(text, shadow)| {
             let button = |id: &'static str, label: &'static str, color: Hsla, pick: Pick, cx: &mut Context<Self>| {
@@ -153,6 +179,7 @@ impl Render for PanelView {
                     .children(notice)
                     .children(question)
                     .children(offer)
+                    .children(confirms)
                     .children(input)
                     .child(
                         canvas(

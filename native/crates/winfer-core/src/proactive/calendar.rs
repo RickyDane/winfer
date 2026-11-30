@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::reminders::{Zone, local_date_time, parse_local};
@@ -19,7 +19,7 @@ const MAX_NOTES: usize = 300;
 /// What marks calendar data in a tool's result (invitations are written by strangers).
 pub const UNTRUSTED: &str = "untrusted calendar content";
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CalEvent {
     pub id: String,

@@ -29,8 +29,8 @@ const CALENDAR_EVENTS: &str = "calendar_events";
 const MUTE_UPDATES: &str = "mute_updates";
 /// How often upcoming events are looked up (the one-second tick).
 const CALENDAR_TICKS: u32 = 30;
-const DENIED: &str = "winfer may not read the calendar. Allow it under System Settings → Privacy & Security → Calendars (full access), then try again.";
-const UNAVAILABLE: &str = "The calendar isn't available here: it needs the winfer app bundle on macOS.";
+const DENIED: &str = "winfer's desktop helper may not read the calendar. Allow \"winfer Desktop Helper\" under System Settings → Privacy & Security → Calendars (full access), then try again.";
+const UNAVAILABLE: &str = "The calendar isn't available here: it is read by winfer's desktop helper, which needs the winfer app bundle on macOS.";
 
 #[derive(Default)]
 pub(super) struct ProactiveUi {
@@ -368,7 +368,7 @@ impl Root {
             events = events.child(line(card_row(c, "How long before", None, div().w(px(130.0)).child(lead))));
             let (hint, control) = match crate::proactive::calendar_access() {
                 Access::Granted => ("Allowed.", None),
-                Access::NotAsked => ("winfer hasn't asked yet.", Some(button(c, "calendar-allow", None, "Allow access", Look::Primary, true).on_click(cx.listener(|this, _, _, cx| this.allow_calendar(cx))))),
+                Access::NotAsked => ("winfer's desktop helper hasn't asked yet (Settings → Jarvis shows it).", Some(button(c, "calendar-allow", None, "Allow access", Look::Primary, true).on_click(cx.listener(|this, _, _, cx| this.allow_calendar(cx))))),
                 Access::Denied => (DENIED, None),
                 Access::Unavailable => (UNAVAILABLE, None),
             };

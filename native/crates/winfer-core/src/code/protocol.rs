@@ -79,6 +79,9 @@ pub struct Question {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Approval {
     pub id: String,
+    /// The call's arguments (an MCP tool's own), when the agent sends them.
+    #[serde(default)]
+    pub input: Option<serde_json::Value>,
     #[serde(default)]
     pub tool: String,
     #[serde(default)]
