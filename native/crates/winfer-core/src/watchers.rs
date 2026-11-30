@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use winfer_backend::harness::bg;
 use winfer_backend::harness::tools::{kill_group, kill_tree, shell_command, strip_ansi};
 
+use crate::proactive::ci;
 use crate::reminders::{now_ms, read_json, write_json};
 
 /// Times winfer starts a watcher again after its first run, so one that never finishes (or takes
@@ -85,9 +86,11 @@ impl Spec {
         bg::label(&self.name, &self.cmd)
     }
 
-    fn report(&self, what: &str, tail: &str) -> String {
+    /// `exit`: the code it ended with, unless its marker ended it.
+    fn report(&self, what: &str, exit: Option<i32>, tail: &str) -> String {
+        let ci = ci::mark(ci::passed(&self.cmd, exit, tail));
         let out = if tail.is_empty() { String::new() } else { format!(" Last output:\n{tail}") };
-        format!("[winfer] Watcher {} {what}.{out}", bg::mention(&self.id, &self.name, &self.cmd))
+        format!("[winfer] Watcher {ci}{} {what}.{out}", bg::mention(&self.id, &self.name, &self.cmd))
     }
 }
 
@@ -273,7 +276,7 @@ impl Supervisor {
             // After a crash the old processes still run: end them, or they'd run twice.
             inner.registry.watchers.iter().filter_map(|w| w.process.as_ref()).for_each(kill_leftover);
             for spec in inner.registry.count_restarts() {
-                ended.push((spec.clone(), spec.report(&format!("was dropped after {MAX_RESTARTS} restarts"), "")));
+                ended.push((spec.clone(), spec.report(&format!("was dropped after {MAX_RESTARTS} restarts"), None, "")));
             }
             // Saved before they run, so a restart counts even if winfer dies right after.
             let _ = self.save(&inner.registry);
@@ -287,7 +290,7 @@ impl Supervisor {
                     }
                     Err(e) => {
                         inner.registry.remove(&spec.id);
-                        ended.push((spec.clone(), spec.report(&format!("couldn't be restarted: {e}"), "")));
+                        ended.push((spec.clone(), spec.report(&format!("couldn't be restarted: {e}"), None, "")));
                     }
                 }
             }
@@ -366,13 +369,13 @@ impl Supervisor {
                     }
                     (None, None) => continue,
                 };
-                done.push((id.clone(), what));
+                done.push((id.clone(), what, exit));
             }
-            for (id, what) in done {
+            for (id, what, exit) in done {
                 let Some(mut running) = inner.running.remove(&id) else { continue };
                 running.kill();
                 if let Some(spec) = inner.registry.remove(&id) {
-                    let text = spec.report(&what, &tail(&running.log));
+                    let text = spec.report(&what, exit, &tail(&running.log));
                     ended.push((spec, text));
                 }
             }
