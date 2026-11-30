@@ -692,6 +692,7 @@ mod tests {
         tools.extend(super::super::schedule::agent_tools());
         tools.extend(super::super::memory_ui::agent_tools());
         tools.extend(super::super::desktop_ui::agent_tools());
+        tools.extend(super::super::proactive_ui::agent_tools());
         tools.extend(super::super::voice_tools::agent_tools());
         tools.push(winfer_core::question::tool());
         tools.push(super::super::updates_ui::update_app_tool());

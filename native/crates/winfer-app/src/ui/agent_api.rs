@@ -134,6 +134,10 @@ impl Root {
         let tool = payload["tool"].as_str().unwrap_or_default().to_string();
         let pane_id = payload["paneId"].as_str().unwrap_or_default().to_string();
         let args = payload["args"].clone();
+        // Overheard, not asked: Home may only answer and read (`listen`).
+        if let Some(why) = self.listen_refuses(&pane_id, &tool, &args) {
+            return respond(&id, false, why);
+        }
         // The caller's own: they need no workspace, and another machine's agent can't reach them.
         let scheduled = match tool.as_str() {
             "remind" => Some(self.tool_remind(&pane_id, &args, cx)),
@@ -166,6 +170,7 @@ impl Root {
                 if home == Some(HomePane::Conductor) {
                     tools.extend(super::memory_ui::agent_tools());
                     tools.extend(super::desktop_ui::agent_tools());
+                    tools.extend(super::proactive_ui::agent_tools());
                 }
             }
             return Outcome::Done(Ok(list.to_string()));
@@ -182,6 +187,9 @@ impl Root {
         };
         if super::memory_ui::is_tool(tool) {
             return Outcome::Done(self.memory_tool(pane_id, tool, a, cx));
+        }
+        if super::proactive_ui::is_tool(tool) {
+            return self.proactive_tool(call, pane_id, tool, a, cx).map_or(Outcome::Later, Outcome::Done);
         }
         // WinferCode reports its models a few seconds after it starts: answer once they're in.
         if home.is_some() && tool == "list_models" && self.known_models(pane_id, cx).is_empty() {

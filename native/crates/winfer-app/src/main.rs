@@ -17,6 +17,7 @@ mod connect_term {
 mod desktop;
 mod dictation;
 mod fonts;
+mod listen;
 mod mermaid;
 mod model {
     pub use winfer_core::model::*;
@@ -25,6 +26,7 @@ mod pdf;
 // Read by the wake listener (`wake`), which is macOS only so far.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod playback;
+mod proactive;
 mod request {
     pub use winfer_core::request::*;
 }

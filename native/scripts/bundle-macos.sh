@@ -37,6 +37,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>winfer uses the microphone for voice input and live voice.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>winfer turns what you say into text, on this Mac, when you dictate a message or listen for the wake phrase.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start.</string>
+  <key>NSCalendarsUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start.</string>
 </dict></plist>
 PLIST
 
@@ -77,6 +79,8 @@ cat > "$HELPER_ENTITLEMENTS" <<ENT
 <plist version="1.0"><dict>
   <!-- Apple Events under the hardened runtime. -->
   <key>com.apple.security.automation.apple-events</key><true/>
+  <!-- EventKit under the hardened runtime. -->
+  <key>com.apple.security.personal-information.calendars</key><true/>
 </dict></plist>
 ENT
 
@@ -88,9 +92,9 @@ if [ "$IDENTITY" = "-" ]; then
   codesign --force --sign - "$APP"
 else
   # Developer ID: the hardened runtime and a secure timestamp, which notarization requires; the
-  # Tauri app's entitlements keep the microphone working under the hardened runtime.
+  # entitlements keep the microphone and the calendar working under the hardened runtime.
   codesign --force --options runtime --timestamp --entitlements "$HELPER_ENTITLEMENTS" --sign "$IDENTITY" "$HELPER"
-  codesign --force --options runtime --timestamp --entitlements ../src-tauri/Entitlements.plist --sign "$IDENTITY" "$APP"
+  codesign --force --options runtime --timestamp --entitlements scripts/Entitlements.plist --sign "$IDENTITY" "$APP"
 fi
 rm -f "$HELPER_ENTITLEMENTS"
 

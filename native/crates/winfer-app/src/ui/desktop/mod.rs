@@ -33,6 +33,7 @@ const PANEL_HEIGHT: f64 = 100.0;
 /// A press that moves less is a click.
 const CLICK: f64 = 4.0;
 const HISTORY: usize = 6;
+const PULSE: Duration = Duration::from_secs(8);
 const TICK: Duration = Duration::from_millis(200);
 
 /// What the bubble and the panel ask of the app.
@@ -103,6 +104,8 @@ pub(super) struct Desktop {
     speech: Speech,
     changed: Option<Instant>,
     notice: Option<String>,
+    /// The bubble pulses until then (a proactive message).
+    pulse_until: Option<Instant>,
     tray: Option<Vec<desktop::MenuLine>>,
     /// Which mode's global shortcuts are held.
     hotkeys: Option<bool>,
@@ -304,7 +307,7 @@ impl Root {
         if !self.desktop.active {
             return;
         }
-        let menu = model::tray_menu(prefs.on, prefs.muted);
+        let menu = model::tray_menu(prefs.on, prefs.muted, self.menu_listening(cx));
         if self.desktop.tray.as_ref() != Some(&menu) {
             platform.set_tray(Some(&menu));
             self.desktop.tray = Some(menu);
@@ -459,6 +462,19 @@ impl Root {
                 // Stop also takes back what Jarvis asked to do.
                 self.jarvis_decline_all();
             }
+            Pick::Listen(mode) => {
+                self.set_listen_mode(mode, cx);
+                self.sync_wake(window, cx);
+            }
+            Pick::NextMode => {
+                let next = self.listen_mode(cx).next();
+                self.set_listen_mode(next, cx);
+                self.sync_wake(window, cx);
+            }
+            Pick::NotYou => self.listen_not_you(cx),
+            Pick::EndShadow => self.end_shadow(cx),
+            Pick::SendOffer => self.listen_send_offer(cx),
+            Pick::DismissOffer => self.listen_dismiss_offer(cx),
             Pick::Tidy => {
                 self.tidy_cards(cx);
             }
@@ -499,7 +515,7 @@ impl Root {
             }
             Act::Menu => {
                 let prefs = self.desktop_prefs(cx);
-                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on()));
+                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on(), self.listen_correctable(), self.menu_listening(cx)));
             }
             Act::Pick(pick) => self.desktop_pick(pick, window, cx),
             Act::Say(text) => {
@@ -581,6 +597,11 @@ impl Root {
         }
     }
 
+    fn menu_listening(&self, cx: &App) -> Option<model::Listening> {
+        let shadow = self.listen_prefs(cx).shadowing(super::home::now_secs());
+        crate::wake::supported().then(|| model::Listening { mode: self.listen_mode(cx), shadow })
+    }
+
     fn desktop_facts(&self, cx: &App) -> Facts {
         let voice = self.voice_facts();
         Facts {
@@ -608,7 +629,8 @@ impl Root {
     }
 
     fn bubble_model(&self, cx: &App) -> BubbleModel {
-        BubbleModel { look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), theme: self.state.read(cx).theme.clone() }
+        let pulse = self.desktop.pulse_until.is_some_and(|until| Instant::now() < until);
+        BubbleModel { pulse, look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
     }
 
     /// What the panel says now.
@@ -617,7 +639,7 @@ impl Root {
         let items = self.home_model(CONDUCTOR).map(|m| &m.read(cx).state.items);
         let partial = || voice.waiting.then(|| items.and_then(|i| super::home::answer_of(i))).flatten();
         let you = Some(voice.heard).filter(|h| !h.is_empty()).or(voice.asked);
-        Speech { you, jarvis: partial().or(voice.answered), notice: self.desktop.notice.clone(), question: self.waiting_for_user(cx) }
+        Speech { you, jarvis: partial().or(voice.answered), notice: self.desktop.notice.clone(), question: self.waiting_for_user(cx), offer: self.listen_offer() }
     }
 
     /// Brings the bubble and the panel up to date.
@@ -654,8 +676,8 @@ impl Root {
         let open = model::panel_open(PanelFacts {
             typing: self.desktop.typing,
             expanded: self.desktop.expanded,
-            content: !speech.is_empty() || !confirms.is_empty(),
-            active: talking || speech.question.is_some() || !confirms.is_empty(),
+            content: !speech.is_empty() || speech.offer.is_some() || !confirms.is_empty(),
+            active: talking || speech.question.is_some() || speech.offer.is_some() || !confirms.is_empty(),
             dismissed: self.desktop.dismissed,
             since_change: self.desktop.changed.map_or(model::LINGER, |t| t.elapsed()),
         });
@@ -702,6 +724,14 @@ impl Root {
     pub(super) fn desktop_notice(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.desktop.active {
             self.desktop.notice = Some(text.chars().take(400).collect());
+            cx.notify();
+        }
+    }
+
+    /// Draws the eye to the bubble for a moment.
+    pub(super) fn desktop_pulse(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.active {
+            self.desktop.pulse_until = Some(Instant::now() + PULSE);
             cx.notify();
         }
     }

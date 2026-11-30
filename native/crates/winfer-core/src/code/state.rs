@@ -271,9 +271,12 @@ pub const MENTION_NOTE: &str = "\n\n[winfer] The user mentioned these workspaces
 /// How the note carrying Jarvis's memory excerpt starts (see `memory::tools::prompt_note`).
 pub const MEMORY_NOTE: &str = "\n\n[winfer] Memory";
 
+/// How the note on a request overheard in continuous listening starts (`listen::gate::NOTE`).
+pub const LISTEN_NOTE: &str = "\n\n[winfer] Overheard";
+
 /// A user message as the transcript shows it: without the notes added for the model.
 pub fn without_note(text: String) -> String {
-    match [MENTION_NOTE, MEMORY_NOTE].iter().filter_map(|n| text.find(n)).min() {
+    match [MENTION_NOTE, MEMORY_NOTE, LISTEN_NOTE].iter().filter_map(|n| text.find(n)).min() {
         Some(i) => text[..i].to_string(),
         None => text,
     }
@@ -369,7 +372,7 @@ impl CodeState {
                     h.turn_sent(&self.model, &self.effort, self.ultracode, self.surface, *steer);
                 }
             }
-            Cmd::SetMode(m) => self.mode = *m,
+            Cmd::SetMode(m) | Cmd::SetModeOnce(m) => self.mode = *m,
             Cmd::SetModel(m) => {
                 self.model = m.clone();
                 self.actual_model = None;

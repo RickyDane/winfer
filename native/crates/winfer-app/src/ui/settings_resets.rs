@@ -67,7 +67,16 @@ pub const RESETS: &[Reset] = &[
     Reset { id: "voice.language", page: "voice", label: "Speech language", changed: |s| rest_get(s, "voice", "language").and_then(Value::as_str).is_some_and(|l| crate::dictation::language(l) != crate::dictation::AUTO), reset: |s| rest_set(s, "voice", "language", Value::Null) },
     Reset { id: "voice.fishModel", page: "voice", label: "Fish Audio model", changed: |s| rest_get(s, "voice", "fishModel").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "fishModel", Value::Null) },
     Reset { id: "voice.stt", page: "voice", label: "Speech to text", changed: |s| rest_get(s, "voice", "stt").is_some_and(|v| !v.is_null()), reset: |s| rest_set(s, "voice", "stt", Value::Null) },
-    Reset { id: "voice.wakeWord", page: "voice", label: "Listen for the wake phrase", changed: |s| rest_get(s, "voice", "wakeWord") == Some(&Value::Bool(true)), reset: |s| rest_set(s, "voice", "wakeWord", Value::Bool(false)) },
+    Reset {
+        id: "voice.listening",
+        page: "voice",
+        label: "Listening",
+        changed: |s| crate::listen::Prefs::read(s.rest.get(crate::listen::GROUP)).mode(rest_get(s, "voice", "wakeWord") == Some(&Value::Bool(true)), true) != crate::listen::Mode::Push,
+        reset: |s| {
+            rest_set(s, crate::listen::GROUP, "mode", json!("push"));
+            rest_set(s, "voice", "wakeWord", Value::Bool(false));
+        },
+    },
     Reset { id: "usage.cost", page: "usage", label: "Show task cost on panes", changed: |s| s.show_pane_cost, reset: |s| s.show_pane_cost = false },
     Reset { id: "plugins.icons", page: "plugins", label: "Hide names on plugin tabs", changed: |s| s.page_tab_icons_only, reset: |s| s.page_tab_icons_only = false },
 ];

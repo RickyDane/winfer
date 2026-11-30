@@ -20,8 +20,10 @@ use crate::code::session::{CodeEvent, CodeModel};
 use crate::code::mentions::{Mention, slug};
 use crate::code::state::{CodeState, Item};
 use crate::model::{Pane, Workspace};
+use crate::listen::Authority;
 use crate::voice::stream::{Origin, VOICE_PREFIX};
 use crate::voice::{CONDUCTOR, HomePane, home_pane, task_pane};
+use winfer_core::proactive::Level;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -924,6 +926,7 @@ impl Root {
 
     /// Ends the conductor; the next request starts a new conversation.
     pub(super) fn stop_conductor(&mut self, cx: &mut Context<Self>) {
+        self.listen_forget();
         if self.home.conductor.take().is_some() {
             terminal::close(CONDUCTOR);
             SESSIONS.remove(CONDUCTOR);
@@ -951,8 +954,9 @@ impl Root {
         cx.notify();
     }
 
-    /// Hands a request the user made by voice to the conductor.
-    pub(super) fn orchestrate(&mut self, request: &str, fresh: bool, cx: &mut Context<Self>) -> Result<String, String> {
+    /// Hands a request the user made by voice to the conductor. `authority`: what its turn may
+    /// do (one overheard in continuous listening only answers and reads).
+    pub(super) fn orchestrate(&mut self, request: &str, fresh: bool, authority: Authority, cx: &mut Context<Self>) -> Result<String, String> {
         if fresh {
             self.stop_conductor(cx);
         }
@@ -963,8 +967,25 @@ impl Root {
         let model = self.conductor(cx)?;
         self.memory_context(cx);
         let busy = model.read(cx).state.busy;
+        match authority {
+            // Asked in the user's own right: a narrowed turn it joins may act again.
+            Authority::Full => self.listen_unrestrict(cx),
+            Authority::AnswerOnly if busy => return Err("Home is busy.".into()),
+            Authority::AnswerOnly => {
+                self.listen_restrict(&model, cx);
+                model.update(cx, |m, _| {
+                    m.context_note = Some(match m.context_note.take() {
+                        Some(note) => format!("{note}\n\n{}", crate::listen::gate::NOTE),
+                        None => crate::listen::gate::NOTE.to_string(),
+                    });
+                });
+            }
+        }
         self.home.voice_turn = true;
         model.update(cx, |m, cx| m.submit(&format!("{VOICE_PREFIX} {request}"), None, cx));
+        if authority == Authority::AnswerOnly {
+            self.listen_restricted_sent(cx);
+        }
         cx.notify();
         Ok(if busy {
             "Passed on to Home's orchestrator while it works; it answers in an [winfer] Orchestrator message.".into()
@@ -1013,11 +1034,14 @@ impl Root {
             // Jarvis speaks a voice turn's reply while it's written.
             self.voice_reply_changed(cx);
             self.cards_from_chat(cx);
+            self.listen_tidy(cx);
         }
         // Orchestrators' questions wait for the user (on Home and their phone), unless the
         // conductor works for voice.
         let user_answers = pane_id != CONDUCTOR || !self.home.voice_turn;
         let on_screen = self.home_thread_on_screen(pane_id, cx);
+        // A turn that only answers: what it asks to run is decided here.
+        let denied: HashSet<String> = self.home_model(pane_id).map(|m| m.read(cx).state.approvals.iter().filter(|a| a.questions.is_empty() && self.listen_decides(pane_id, &a.tool) == Some(false)).map(|a| a.id.clone()).collect()).unwrap_or_default();
         let Some(o) = self.orch_mut(pane_id) else { return };
         let (asks, step, session) = {
             let st = &o.model.read(cx).state;
@@ -1033,7 +1057,8 @@ impl Root {
                 continue;
             }
             o.handled.insert(id.clone());
-            let cmd = if questions == 0 { Cmd::Approve { id, decision: Decision::Allow } } else { Cmd::Answer { id, answers: vec![NO_PICKER.to_string(); questions] } };
+            let decision = if denied.contains(&id) { Decision::Deny } else { Decision::Allow };
+            let cmd = if questions == 0 { Cmd::Approve { id, decision } } else { Cmd::Answer { id, answers: vec![NO_PICKER.to_string(); questions] } };
             o.model.update(cx, |m, cx| m.send(cmd, cx));
         }
         let step_changed = o.step != step;
@@ -1084,6 +1109,14 @@ impl Root {
 
     /// An orchestrator ended a turn: pass its answer on, then hand it what happened meanwhile.
     fn on_orch_turn(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        // Taken back ("not you"): nothing of it is said or shown.
+        if pane_id == CONDUCTOR && self.listen_turn_ended(cx) {
+            if let Some(o) = self.orch_mut(pane_id) {
+                o.step = None;
+            }
+            self.deliver_home_events(pane_id, cx);
+            return cx.notify();
+        }
         let Some(o) = self.orch_mut(pane_id) else { return };
         o.step = None;
         let answer = answer_of(&o.model.read(cx).state.items);
@@ -1098,10 +1131,11 @@ impl Root {
                 if origin != Some(Origin::Voice)
                     && let Some(text) = answer
                 {
-                    if speaks_reply(origin) {
-                        self.voice_event_reply(&text, cx);
+                    // What Home says on its own goes by what it's about: heard, shown or only
+                    // kept in the history.
+                    if !speaks_reply(origin) || self.proactive_reply(&text, cx) > Level::Still {
+                        self.orchestrator_says(CONDUCTOR, &text, cx);
                     }
-                    self.orchestrator_says(CONDUCTOR, &text, cx);
                 }
             }
             Some(HomePane::Task(t)) => {
@@ -1228,6 +1262,9 @@ impl Root {
     /// A Home orchestrator's process exited; false when `pane_id` isn't one.
     pub(super) fn orchestrator_exited(&mut self, pane_id: &str, code: u32, cx: &mut Context<Self>) -> bool {
         let Some(which) = home_pane(pane_id) else { return false };
+        if which == HomePane::Conductor {
+            self.listen_forget();
+        }
         let gone = match which {
             HomePane::Conductor => self.home.conductor.take(),
             HomePane::Task(t) => {

@@ -79,6 +79,7 @@ const READ_TOOLS: &[&str] = &[
     "computer_ui_tree",
     "computer_screen_text",
     "computer_apps",
+    "calendar_events",
 ];
 
 /// Tools that only move around winfer or show things.
@@ -128,6 +129,7 @@ const NAVIGATE_TOOLS: &[&str] = &[
 const CHANGE_TOOLS: &[&str] = &[
     "orchestrate",
     "remind",
+    "mute_updates",
     "approve_agent",
     "interrupt_agent",
     "change_model",

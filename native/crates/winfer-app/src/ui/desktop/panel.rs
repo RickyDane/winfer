@@ -149,6 +149,17 @@ impl Render for PanelView {
                 .into_any_element()
         }).collect();
         let notice = m.speech.notice.as_ref().map(|n| div().text_size(px(12.0)).text_color(c.muted).whitespace_normal().child(n.clone()));
+        let offer = m.speech.offer.as_ref().map(|(text, shadow)| {
+            let button = |id: &'static str, label: &'static str, color: Hsla, pick: Pick, cx: &mut Context<Self>| {
+                div().id(id).px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(color).hover(move |d| d.bg(c.hover)).child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.link.send(Act::Pick(pick), cx)))
+            };
+            div().flex().flex_col().gap_1().rounded_md().border_1().border_color(c.border_strong).px_2().py_1p5()
+                .child(line(c, super::super::listen_ui::offer_title(*shadow), text, c.subtle, 220).flex_col())
+                .child(div().flex().justify_end().gap_1()
+                    .child(button("panel-offer-no", "Not for you", c.muted, Pick::DismissOffer, cx))
+                    .child(button("panel-offer-send", "Send", c.accent, Pick::SendOffer, cx)))
+        });
         let input = self.input.as_ref().map(Input::new);
         let (measure, last) = (cx.entity(), self.height);
         div()
@@ -167,6 +178,7 @@ impl Render for PanelView {
                     .child(body)
                     .children(notice)
                     .children(question)
+                    .children(offer)
                     .children(confirms)
                     .children(input)
                     .child(

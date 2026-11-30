@@ -15,7 +15,11 @@ pub(super) struct BubbleModel {
     pub look: Look,
     pub mic_open: bool,
     pub muted: bool,
+    /// Jarvis took up something he overheard: the ✕ takes it back.
+    pub correctable: bool,
     pub theme: String,
+    /// A proactive message just came in.
+    pub pulse: bool,
 }
 
 pub(super) struct BubbleView {
@@ -61,6 +65,10 @@ impl Render for BubbleView {
             Icon::new(icon).size(px(28.0)).text_color(color).into_any_element()
         };
         let muted = self.model.muted;
+        let pulse = self.model.pulse.then(|| {
+            div().absolute().top(px(2.0)).left(px(2.0)).size(px(68.0)).rounded_full().border_3().border_color(c.accent)
+                .with_animation("bubble-pulse", Animation::new(std::time::Duration::from_millis(1200)).repeat(), |d, t| d.opacity(1.0 - t))
+        });
         let round = div()
             .id("bubble")
             .size(px(68.0))
@@ -101,6 +109,29 @@ impl Render for BubbleView {
                 cx.stop_propagation();
                 this.link.send(Act::Pick(Pick::ToggleMute), cx);
             }));
+        let not_you = self.model.correctable.then(|| {
+            div()
+                .id("bubble-not-you")
+                .absolute()
+                .right(px(2.0))
+                .top(px(2.0))
+                .size(px(24.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(c.panel)
+                .border_1()
+                .border_color(c.border_strong)
+                .cursor_pointer()
+                .occlude()
+                .tooltip(crate::ui::code_view::tip("Not you: stop and forget that".to_string()))
+                .child(Icon::new(IconName::X).size(px(13.0)).text_color(c.muted))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.link.send(Act::Pick(Pick::NotYou), cx);
+                }))
+        });
         div()
             .size_full()
             .flex()
@@ -129,7 +160,9 @@ impl Render for BubbleView {
                     .border_color(transparent_black())
                     .when(self.model.mic_open, |d| d.border_color(c.success))
                     .child(round)
-                    .child(mute),
+                    .children(pulse)
+                    .child(mute)
+                    .children(not_you),
             )
     }
 }

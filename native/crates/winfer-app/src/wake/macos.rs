@@ -3,6 +3,7 @@
 
 use super::Event;
 use super::detect::{Action, Detector, Feed};
+use super::segment::Segmenter;
 use std::ffi::{CStr, CString, c_char, c_void};
 
 type EventCallback = extern "C" fn(*mut c_void, i32, u64, *const c_char);
@@ -22,7 +23,39 @@ struct Listener {
     /// In auto: the final transcript can come from a second hearing.
     twice: bool,
     pause: std::time::Duration,
-    detector: parking_lot::Mutex<Detector>,
+    continuous: bool,
+    ears: parking_lot::Mutex<Ears>,
+}
+
+/// What decides about the buffers and transcripts: waiting for the phrase, or cutting utterances.
+enum Ears {
+    Wake(Detector),
+    Continuous(Segmenter),
+}
+
+impl Ears {
+    fn new(phrase: &str, pause: std::time::Duration, twice: bool, continuous: bool) -> Self {
+        if continuous { Ears::Continuous(Segmenter::new(pause, twice)) } else { Ears::Wake(Detector::new(phrase).with_pause(pause).hearing_twice(twice)) }
+    }
+
+    fn level(&mut self, rms: f32, secs: f32, playing: bool) -> (Feed, Option<Action>) {
+        match self {
+            Ears::Wake(d) => d.level(rms, secs, playing),
+            Ears::Continuous(s) => s.level(rms, secs, playing),
+        }
+    }
+
+    fn text(&mut self, task: u64, text: &str, last: bool) -> Option<Action> {
+        match self {
+            Ears::Wake(d) => d.text(task, text, last),
+            Ears::Continuous(s) => s.text(task, text, last),
+        }
+    }
+
+    /// A request to winfer is being heard.
+    fn capturing(&self) -> bool {
+        matches!(self, Ears::Wake(d) if d.capturing())
+    }
 }
 
 impl Listener {
@@ -36,8 +69,13 @@ impl Listener {
             // No cue: the sound means "heard the phrase".
             Action::BargeIn => {
                 crate::playback::stop_all();
+                // Listening continuously, what follows arrives as an utterance like any other.
+                if self.continuous {
+                    return;
+                }
                 Event::BargeIn
             }
+            Action::Utterance(u) => Event::Utterance(u),
             Action::Heard(t) => Event::Heard(t),
             Action::Request(t) => Event::Request(t),
             Action::Released => Event::Released,
@@ -55,13 +93,13 @@ extern "C" fn on_event(ctx: *mut c_void, kind: i32, task: u64, text: *const c_ch
     let l = unsafe { &*(ctx as *const Listener) };
     match kind {
         0 | 5 => {
-            let action = l.detector.lock().text(task, &text, kind == 5);
+            let action = l.ears.lock().text(task, &text, kind == 5);
             if let Some(a) = action {
                 l.act(a);
             }
         }
         1 => {
-            *l.detector.lock() = Detector::new(&l.phrase).with_pause(l.pause).hearing_twice(l.twice);
+            *l.ears.lock() = Ears::new(&l.phrase, l.pause, l.twice, l.continuous);
             let _ = l.tx.try_send(Event::Waiting);
         }
         2 => {
@@ -85,13 +123,13 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
     }
     let l = unsafe { &*(ctx as *const Listener) };
     let playing = crate::playback::is_playing();
-    let mut detector = l.detector.lock();
-    let (feed, action) = detector.level(rms, secs, playing);
+    let mut ears = l.ears.lock();
+    let (feed, action) = ears.level(rms, secs, playing);
     // The user is saying what they need: whatever starts playing now (a spoken update) waits.
-    if playing && detector.capturing() {
+    if playing && ears.capturing() {
         crate::playback::stop_all();
     }
-    drop(detector);
+    drop(ears);
     if let Some(a) = action {
         l.act(a);
     }
@@ -102,13 +140,13 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
     }
 }
 
-pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, tx: async_channel::Sender<Event>) {
+pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, continuous: bool, tx: async_channel::Sender<Event>) {
     crate::dictation::set_language(language);
     let c_phrase = CString::new(phrase.replace('\0', "")).unwrap_or_default();
     let device = input_device.and_then(|d| CString::new(d).ok());
     let twice = language == crate::dictation::AUTO;
-    let detector = parking_lot::Mutex::new(Detector::new(phrase).with_pause(pause).hearing_twice(twice));
-    let ctx = Box::into_raw(Box::new(Listener { tx, phrase: phrase.to_string(), twice, pause, detector })) as *mut c_void;
+    let ears = parking_lot::Mutex::new(Ears::new(phrase, pause, twice, continuous));
+    let ctx = Box::into_raw(Box::new(Listener { tx, phrase: phrase.to_string(), twice, pause, continuous, ears })) as *mut c_void;
     // Swift copies the strings before returning.
     unsafe { wf_wake_start(ctx, on_event, on_level, c_phrase.as_ptr(), device.as_ref().map_or(std::ptr::null(), |d| d.as_ptr())) };
 }
