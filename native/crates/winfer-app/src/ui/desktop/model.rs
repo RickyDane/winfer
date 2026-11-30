@@ -3,6 +3,7 @@
 
 use crate::code::state::Item;
 use crate::desktop::{Hotkey, MenuLine};
+use crate::listen::Mode;
 use crate::voice::stream::{Origin, VOICE_PREFIX, origin};
 use std::time::Duration;
 
@@ -104,6 +105,8 @@ pub struct Speech {
     pub notice: Option<String>,
     /// Who waits for the user.
     pub question: Option<String>,
+    /// Something overheard, offered to send; true: the shadow run's.
+    pub offer: Option<(String, bool)>,
 }
 
 impl Speech {
@@ -116,7 +119,8 @@ impl Speech {
 /// away (a report that was shown, a question answered) is no news.
 pub fn news(before: &Speech, now: &Speech) -> bool {
     let new = |a: &Option<String>, b: &Option<String>| b.is_some() && a != b;
-    new(&before.you, &now.you) || new(&before.jarvis, &now.jarvis) || new(&before.notice, &now.notice) || new(&before.question, &now.question)
+    let offered = now.offer.is_some() && before.offer != now.offer;
+    offered || new(&before.you, &now.you) || new(&before.jarvis, &now.jarvis) || new(&before.notice, &now.notice) || new(&before.question, &now.question)
 }
 
 /// How long the speech part stays after the conversation is over.
@@ -150,11 +154,28 @@ pub enum Pick {
     Type,
     History,
     Stop,
+    /// The listening mode.
+    Listen(Mode),
+    NextMode,
+    NotYou,
+    EndShadow,
+    SendOffer,
+    DismissOffer,
     /// Closes the unpinned desktop cards.
     Tidy,
 }
 
-const PICKS: [Pick; 9] = [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy];
+const PICKS: [Pick; 17] = [
+    Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy,
+    Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::NextMode, Pick::NotYou, Pick::EndShadow, Pick::SendOffer, Pick::DismissOffer,
+];
+
+/// What the menus show about listening; `None` where nothing listens on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listening {
+    pub mode: Mode,
+    pub shadow: bool,
+}
 
 impl Pick {
     pub fn id(self) -> u32 {
@@ -170,39 +191,47 @@ impl Pick {
     }
 }
 
-/// The menu bar item's menu: main window, mode, mute, settings, quit.
-pub fn tray_menu(on: bool, muted: bool) -> Vec<MenuLine> {
-    vec![
-        Pick::MainWindow.line("Open Main Window", false),
-        Pick::ToggleMode.line("Desktop Mode", on),
-        Pick::ToggleMute.line("Mute Microphone", muted),
-        Pick::Settings.line("Settings…", false),
-        MenuLine::Separator,
-        Pick::Quit.line("Quit winfer", false),
-    ]
+/// The menu bar item's menu: main window, mode, mute, listening, settings, quit.
+pub fn tray_menu(on: bool, muted: bool, listening: Option<Listening>) -> Vec<MenuLine> {
+    let mut menu = vec![Pick::MainWindow.line("Open Main Window", false), Pick::ToggleMode.line("Desktop Mode", on), Pick::ToggleMute.line("Mute Microphone", muted)];
+    if let Some(l) = listening {
+        menu.push(MenuLine::Separator);
+        for (mode, title) in [(Mode::Push, "Listen: Push to Talk"), (Mode::Wake, "Listen: Wake Phrase"), (Mode::Continuous, "Listen: Continuously")] {
+            menu.push(Pick::Listen(mode).line(title, l.mode == mode));
+        }
+        if l.shadow && l.mode == Mode::Continuous {
+            menu.push(Pick::EndShadow.line("End Shadow Run", false));
+        }
+        menu.push(MenuLine::Separator);
+    }
+    menu.extend([Pick::Settings.line("Settings…", false), MenuLine::Separator, Pick::Quit.line("Quit winfer", false)]);
+    menu
 }
 
 /// The bubble's right-click menu.
-pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool) -> Vec<MenuLine> {
+pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correctable: bool, listening: Option<Listening>) -> Vec<MenuLine> {
     let mut menu = vec![Pick::Type.line("Type to Jarvis…", false), Pick::History.line("Recent Turns", expanded)];
     if talking {
         menu.push(Pick::Stop.line("Stop", false));
     }
+    if correctable {
+        menu.push(Pick::NotYou.line("Not You", false));
+    }
     menu.push(Pick::Tidy.line("Tidy up cards", false));
     menu.push(MenuLine::Separator);
-    menu.extend(tray_menu(on, muted));
+    menu.extend(tray_menu(on, muted, listening));
     menu
 }
 
 /// A global shortcut: what it does, its macOS key code and how it's written. All are ⌃⌥⌘.
-pub const SHORTCUTS: [(Pick, u32, &str); 3] = [(Pick::ToggleMode, 38, "⌃⌥⌘J"), (Pick::ToggleMute, 46, "⌃⌥⌘M"), (Pick::Type, 40, "⌃⌥⌘K")];
+pub const SHORTCUTS: [(Pick, u32, &str); 4] = [(Pick::ToggleMode, 38, "⌃⌥⌘J"), (Pick::ToggleMute, 46, "⌃⌥⌘M"), (Pick::Type, 40, "⌃⌥⌘K"), (Pick::NextMode, 37, "⌃⌥⌘L")];
 
 pub fn shortcut(pick: Pick) -> &'static str {
     SHORTCUTS.iter().find(|s| s.0 == pick).map_or("", |s| s.2)
 }
 
-/// The shortcuts to hold in this mode: the mode and the mute switch always, typing to Jarvis
-/// only while the bubble is there.
+/// The shortcuts to hold in this mode: the mode, the mute switch and the listening mode always,
+/// typing to Jarvis only while the bubble is there.
 pub fn hotkeys(on: bool) -> Vec<Hotkey> {
     SHORTCUTS
         .iter()
@@ -274,17 +303,24 @@ mod tests {
         }
         assert_eq!((Pick::of(0), Pick::of(99)), (None, None));
         let picks = |menu: Vec<MenuLine>| menu.iter().filter_map(|l| if let MenuLine::Item { id, .. } = l { Pick::of(*id) } else { None }).collect::<Vec<_>>();
-        assert_eq!(picks(tray_menu(true, false)), [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit]);
-        assert!(picks(bubble_menu(true, false, false, true)).contains(&Pick::Stop));
-        assert!(picks(bubble_menu(true, false, false, false)).contains(&Pick::Tidy));
-        assert!(!picks(bubble_menu(true, false, false, false)).contains(&Pick::Stop));
-        assert!(tray_menu(true, true).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::ToggleMute.id())));
+        assert_eq!(picks(tray_menu(true, false, None)), [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit]);
+        let shadow = Some(Listening { mode: Mode::Continuous, shadow: true });
+        let menu = tray_menu(true, false, shadow);
+        for p in [Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::EndShadow] {
+            assert!(picks(menu.clone()).contains(&p), "{p:?}");
+        }
+        assert!(menu.iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Listen(Mode::Continuous).id())));
+        assert!(picks(bubble_menu(true, false, false, true, true, None)).contains(&Pick::Stop));
+        assert!(picks(bubble_menu(true, false, false, true, true, None)).contains(&Pick::NotYou));
+        assert!(picks(bubble_menu(true, false, false, false, false, None)).contains(&Pick::Tidy));
+        assert!(!picks(bubble_menu(true, false, false, false, false, None)).contains(&Pick::Stop));
+        assert!(tray_menu(true, true, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::ToggleMute.id())));
     }
 
     #[test]
     fn typing_has_a_shortcut_only_in_desktop_mode() {
         let ids = |on| hotkeys(on).iter().map(|k| Pick::of(k.id).unwrap()).collect::<Vec<_>>();
-        assert_eq!(ids(false), [Pick::ToggleMode, Pick::ToggleMute]);
-        assert_eq!(ids(true), [Pick::ToggleMode, Pick::ToggleMute, Pick::Type]);
+        assert_eq!(ids(false), [Pick::ToggleMode, Pick::ToggleMute, Pick::NextMode]);
+        assert_eq!(ids(true), [Pick::ToggleMode, Pick::ToggleMute, Pick::Type, Pick::NextMode]);
     }
 }

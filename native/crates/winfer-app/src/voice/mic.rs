@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(crate::dictation::Event::Error(MUTED.into())));
         assert_eq!(rx.try_recv(), Ok(crate::dictation::Event::Ended));
         let (tx, rx) = async_channel::unbounded();
-        crate::wake::start("Hey Jarvis", "en-US", None, std::time::Duration::from_secs(1), tx);
+        crate::wake::start("Hey Jarvis", "en-US", None, std::time::Duration::from_secs(1), true, tx);
         assert_eq!(rx.try_recv(), Ok(crate::wake::Event::Ended));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         assert_eq!(crate::voice::io::start(None, tx).err().as_deref(), Some(MUTED));

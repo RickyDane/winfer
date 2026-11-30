@@ -30,7 +30,7 @@ const BARGE_FOR: f32 = 0.3;
 const BARGE_WARMUP: f32 = 0.6;
 
 /// A transcript's words: lowercased without punctuation, with their byte range in it.
-fn words(text: &str) -> Vec<(String, usize, usize)> {
+pub(crate) fn words(text: &str) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
     let mut start = None;
     for (i, ch) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
@@ -67,7 +67,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 
 /// Whether a heard word passes for the wanted one: the same, a near-homophone the recognizer
 /// tends to write, or (for longer words) one letter off.
-fn sounds_like(heard: &str, want: &str) -> bool {
+pub(crate) fn sounds_like(heard: &str, want: &str) -> bool {
     const ALIASES: &[(&str, &[&str])] = &[("hey", &["hay", "hei", "hej", "heh"]), ("jarvis", &["jervis", "jarvys", "jarviss", "javis", "jarvas", "jarves", "garvis"])];
     heard == want || ALIASES.iter().any(|(w, alts)| *w == want && alts.contains(&heard)) || (want.chars().count() >= 5 && edit_distance(heard, want) <= 1)
 }
@@ -218,6 +218,9 @@ pub enum Action {
     Request(String),
     /// A barge-in ended without the phrase: nothing was asked.
     Released,
+    /// Continuous listening ([`super::segment`]): something was said. It stays on this machine
+    /// unless `crate::listen` takes it as meant for Jarvis.
+    Utterance(super::segment::Utterance),
 }
 
 /// What the recognizer should do with the buffer.

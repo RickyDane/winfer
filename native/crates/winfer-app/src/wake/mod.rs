@@ -4,12 +4,18 @@
 //! that's safe, into SFSpeechRecognizer, on the device only, so no audio leaves the machine before the wake);
 //! elsewhere `supported()` is false. The decisions are in `detect`.
 //!
+//! Continuous listening (plan 2.6) runs the same listener and recognizer without a phrase:
+//! `segment` cuts utterances, `crate::listen` decides about them.
+//!
 //! One listener at a time; every one ends with exactly one `Event::Ended`. While anything holds a
 //! [`Pause`] (live voice, dictation), it lets go of the microphone.
 
 pub mod detect;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod segment;
+
+pub use segment::Utterance;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -26,6 +32,8 @@ pub enum Event {
     Heard(String),
     /// The request is over (empty when nothing followed the phrase).
     Request(String),
+    /// Continuous listening: something was said.
+    Utterance(Utterance),
     /// Not listening for now: `why` ("" when winfer paused it itself).
     Paused(String),
     Error(String),
@@ -38,17 +46,18 @@ pub fn supported() -> bool {
 
 /// Starts listening for `phrase` in `language` (see `dictation::language`), ending a listener
 /// that is still running. `input_device` is the microphone's name (`None`, or one that isn't
-/// connected: the system's default). `pause`: the quiet that ends a request.
-pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, tx: async_channel::Sender<Event>) {
+/// connected: the system's default). `pause`: the quiet that ends a request. `continuous`: no
+/// phrase to wait for, every utterance is reported.
+pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, continuous: bool, tx: async_channel::Sender<Event>) {
     if crate::voice::mic::muted() {
         let _ = tx.try_send(Event::Ended);
         return;
     }
     #[cfg(target_os = "macos")]
-    macos::start(phrase, language, input_device, pause, tx);
+    macos::start(phrase, language, input_device, pause, continuous, tx);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (phrase, language, input_device, pause);
+        let _ = (phrase, language, input_device, pause, continuous);
         let _ = tx.try_send(Event::Error("Listening for a wake phrase isn't available on this system.".into()));
         let _ = tx.try_send(Event::Ended);
     }

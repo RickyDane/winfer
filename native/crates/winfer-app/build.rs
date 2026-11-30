@@ -5,8 +5,8 @@
 //! `src/wake/listener.swift` (the wake phrase listener), the microphone capture they share
 //! (`src/dictation/audio_input.swift`) and the speech language and recognition both use
 //! (`src/dictation/speech_lang.swift`), and the desktop companion's windows, menu bar item and
-//! global shortcuts (`src/desktop/companion.swift`), and what proactive messages ask the system
-//! (`src/proactive/*.swift`: busy detectors, the calendar), into a static library
+//! global shortcuts (`src/desktop/companion.swift`), and what proactive messages and continuous
+//! listening ask the system (`src/proactive/*.swift`: busy detectors, the calendar), into a static library
 //! and links it with the Swift runtime. The privacy usage texts it needs are in the bundle's
 //! Info.plist (`scripts/bundle-macos.sh`, or `scripts/dev-app-macos.sh` for debug builds).
 

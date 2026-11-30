@@ -134,6 +134,10 @@ impl Root {
         let tool = payload["tool"].as_str().unwrap_or_default().to_string();
         let pane_id = payload["paneId"].as_str().unwrap_or_default().to_string();
         let args = payload["args"].clone();
+        // Overheard, not asked: Home may only answer and read (`listen`).
+        if let Some(why) = self.listen_refuses(&pane_id, &tool, &args) {
+            return respond(&id, false, why);
+        }
         // The caller's own: they need no workspace, and another machine's agent can't reach them.
         let scheduled = match tool.as_str() {
             "remind" => Some(self.tool_remind(&pane_id, &args, cx)),

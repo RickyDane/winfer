@@ -1,8 +1,10 @@
 //! The wake phrase in the app: runs the listener (`crate::wake`) while Settings → Voice has it on,
 //! hands the request after "Hey Jarvis" to Jarvis (`voice_ui`: Home's conductor hears it), and
-//! shows what it's doing in the title bar.
+//! shows what it's doing in the title bar. Listening continuously uses the same listener
+//! (`listen_ui` decides about what it hears).
 
 use super::*;
+use crate::listen::Mode;
 use crate::wake::{self, Event, detect};
 
 #[derive(Clone, Default, PartialEq)]
@@ -26,6 +28,7 @@ struct Wanted {
     input_device: Option<String>,
     /// The quiet that ends a request.
     pause: std::time::Duration,
+    continuous: bool,
 }
 
 #[derive(Default)]
@@ -54,9 +57,11 @@ impl Root {
         }
         let muted = self.desktop_prefs(cx).muted;
         crate::voice::mic::set_muted(muted);
-        let on = !muted && wake::supported() && self.rest_bool("voice", "wakeWord", false, cx);
+        let mode = self.listen_mode(cx);
+        // Muted always wins; a call or screen sharing holds it back too.
+        let on = !muted && wake::supported() && mode != Mode::Push && self.listen_held().is_none();
         let input_device = self.state.read(cx).rest.get("voice").and_then(|v| v["inputDevice"].as_str()).map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
-        let wanted = Wanted { phrase: self.wake_phrase(cx), language: self.speech_language(cx), input_device, pause: self.end_pause(cx) };
+        let wanted = Wanted { phrase: self.wake_phrase(cx), language: self.speech_language(cx), input_device, pause: self.end_pause(cx), continuous: mode == Mode::Continuous };
         if !on || self.wake.failed.as_ref().is_some_and(|f| *f != wanted) {
             self.wake.failed = None;
         }
@@ -86,7 +91,7 @@ impl Root {
             eprintln!("[wake] listening for {:?} ({}) on {:?}", wanted.phrase, wanted.language, wanted.input_device);
         }
         crate::dictation::set_context(&self.speech_terms(cx));
-        wake::start(&wanted.phrase, wanted.language, wanted.input_device.as_deref(), wanted.pause, tx);
+        wake::start(&wanted.phrase, wanted.language, wanted.input_device.as_deref(), wanted.pause, wanted.continuous, tx);
         self.wake.running = Some(wanted);
         self.wake.state = WakeState::Starting;
         cx.spawn_in(window, async move |this, cx| {
@@ -110,7 +115,7 @@ impl Root {
         }
         // Development aid: follow the listener in the terminal.
         #[cfg(debug_assertions)]
-        if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
+        if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() && !matches!(ev, Event::Utterance(_)) {
             eprintln!("[wake] {ev:?}");
         }
         match ev {
@@ -141,9 +146,10 @@ impl Root {
                 self.wake.heard = text;
             }
             Event::Request(text) => self.wake_request(Some(text), window, cx),
+            Event::Utterance(u) => self.listen_heard(u, cx),
             Event::Error(text) => {
                 self.wake.failed = self.wake.running.clone();
-                self.toast_action(format!("Wake phrase: {text}"), "Open settings", Command::Settings(Some("voice".into())), cx);
+                self.toast_action(format!("Listening: {text}"), "Open settings", Command::Settings(Some("voice".into())), cx);
             }
             Event::Ended => {
                 // Not stopped by us (that changes the epoch first): it gave up.
@@ -193,23 +199,40 @@ impl Root {
                     .into_any_element(),
             );
         }
-        let phrase = self.wake.running.as_ref()?.phrase.clone();
+        if let Some(why) = self.listen_held() {
+            let tip = format!("Not listening on its own: {why}");
+            return Some(badge(c, "Paused".into(), tip, c.subtle, c.warning, cx));
+        }
+        let running = self.wake.running.as_ref()?;
+        let (phrase, continuous) = (running.phrase.clone(), running.continuous);
         let (label, tip, color, dot) = match &self.wake.state {
             WakeState::Off => return None,
             WakeState::Starting => ("Starting…".to_string(), "Starting the wake phrase listener".to_string(), c.subtle, c.subtle),
+            WakeState::Waiting if continuous => {
+                let (label, tip) = if self.listen_prefs(cx).shadowing(super::home::now_secs()) {
+                    ("Shadow run", "Listening continuously, in the shadow: Jarvis only shows when he would have answered")
+                } else if self.listen_offer_only() {
+                    ("Offers only", "Listening continuously; after several corrections Jarvis only offers what he hears")
+                } else {
+                    ("Listening", "Listening continuously on this Mac; nothing leaves it unless it's meant for Jarvis")
+                };
+                (label.to_string(), tip.to_string(), c.subtle, c.success)
+            }
             WakeState::Waiting => (format!("“{phrase}”"), format!("Listening for “{phrase}” on this Mac (nothing leaves it until you say it)"), c.subtle, c.success),
             WakeState::Heard => ("Listening…".to_string(), "Heard the wake phrase: say what you need".to_string(), c.accent, c.accent),
             WakeState::Paused(why) if why.is_empty() => ("Paused".to_string(), "Not listening for the wake phrase while winfer uses the microphone".to_string(), c.subtle, c.border_strong),
             WakeState::Paused(why) => ("Paused".to_string(), format!("Not listening for the wake phrase: {why}"), c.subtle, c.warning),
         };
-        Some(
-            div().id("wake-badge").flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().text_size(px(11.0)).text_color(color).cursor_pointer()
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .tooltip(crate::ui::code_view::tip(tip))
-                .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(Some("voice".into())), window, cx)))
-                .child(div().size_1p5().rounded_full().bg(dot))
-                .child(label)
-                .into_any_element(),
-        )
+        Some(badge(c, label, tip, color, dot, cx))
     }
+}
+
+fn badge(c: Colors, label: String, tip: String, color: Hsla, dot: Hsla, cx: &mut Context<Root>) -> AnyElement {
+    div().id("wake-badge").flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().text_size(px(11.0)).text_color(color).cursor_pointer()
+        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+        .tooltip(crate::ui::code_view::tip(tip))
+        .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(Some("voice".into())), window, cx)))
+        .child(div().size_1p5().rounded_full().bg(dot))
+        .child(label)
+        .into_any_element()
 }

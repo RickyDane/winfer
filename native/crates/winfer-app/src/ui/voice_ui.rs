@@ -7,6 +7,7 @@
 use super::voice_tools;
 use super::*;
 use crate::backend;
+use crate::listen::Authority;
 use crate::voice::ears::{self, End, EnergyEndpoint, FollowUp, TextEndpoint};
 use crate::voice::CONDUCTOR;
 use crate::voice::stream::{Conversation, Origin};
@@ -126,7 +127,8 @@ impl Root {
             // Whatever was spoken before is over: this one's answer isn't read aloud.
             self.voice.talk.cut();
         }
-        self.orchestrate(text, false, cx)?;
+        self.listen_addressed();
+        self.orchestrate(text, false, Authority::Full, cx)?;
         self.home.voice_turn = spoken_waiting;
         self.voice.heard.clear();
         self.voice.asked = Some(text.trim().to_string());
@@ -451,20 +453,40 @@ impl Root {
     /// Home works it's passed on the way a typed message is), acknowledged aloud unless Home is
     /// already on a voice request.
     pub(super) fn voice_submit(&mut self, text: &str, cx: &mut Context<Self>) {
+        // About listening itself: done here, never sent on.
+        match crate::listen::command(text, &self.wake_phrase(cx)) {
+            Some(crate::listen::Command::Switch(mode)) => {
+                self.voice.heard.clear();
+                self.set_listen_mode(mode, cx);
+                crate::wake::cue();
+                return;
+            }
+            Some(crate::listen::Command::NotYou) => {
+                self.voice.heard.clear();
+                return if self.listen_correctable() { self.listen_not_you(cx) } else { self.stop_voice(cx) };
+            }
+            None => {}
+        }
+        self.listen_addressed();
+        self.voice_request(text, Authority::Full, cx);
+    }
+
+    /// [`Self::voice_submit`] with what the turn may do; whether it reached Home.
+    pub(super) fn voice_request(&mut self, text: &str, authority: Authority, cx: &mut Context<Self>) -> bool {
         let text = text.trim().to_string();
         self.voice.heard.clear();
         // "Hey Jarvis, stop": the playback stopped already; that was all.
         if text.is_empty() || crate::wake::detect::dismissal(&text) {
             cx.notify();
-            return;
+            return false;
         }
         #[cfg(debug_assertions)]
         if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
             eprintln!("[voice] to Home: {text:?}");
         }
-        if let Err(e) = self.orchestrate(&text, false, cx) {
+        if let Err(e) = self.orchestrate(&text, false, authority, cx) {
             self.toast(format!("Couldn't hand that to Home: {e}"), cx);
-            return;
+            return false;
         }
         self.voice.active = true;
         self.voice.asked = Some(text.clone());
@@ -472,7 +494,7 @@ impl Root {
         let cut = crate::playback::stopped_since(self.voice.mark);
         let asked = match self.home_model(CONDUCTOR) {
             Some(model) => self.voice.talk.asked(&model.read(cx).state.items, cut),
-            None => return,
+            None => return false,
         };
         self.home.voice_turn = true;
         if asked.fresh {
@@ -489,6 +511,7 @@ impl Root {
             }
         }
         cx.notify();
+        true
     }
 
     /// Stops Jarvis's voice and whatever of its reply is still to come.
@@ -555,8 +578,15 @@ impl Root {
     pub(super) fn tick_voice(&mut self, cx: &mut Context<Self>) {
         let audible = crate::spoken::live_active() || crate::playback::is_playing();
         let busy = self.orchestrator_step(cx).is_some();
+        self.tick_listen(cx);
         if self.voice.follow.due(busy, audible) {
-            self.voice_start_listening(true, cx);
+            // A call or screen sharing: winfer doesn't open the microphone on its own. Listening
+            // continuously, it's open already and what begins now counts as a follow-up.
+            if self.listen_mode(cx) == crate::listen::Mode::Continuous {
+                self.listen_follow();
+            } else if self.listen_held().is_none() {
+                self.voice_start_listening(true, cx);
+            }
         } else if self.voice.active && self.voice.ear == Ear::Off && !self.voice.talk.open() && !audible && !busy && !self.voice.follow.armed() {
             self.voice.active = false;
             cx.notify();
@@ -597,6 +627,9 @@ impl Root {
 
     /// Escape: cancels while Jarvis listens or speaks.
     pub(super) fn voice_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.listen_escape(cx) {
+            return true;
+        }
         if !self.voice_on() {
             return false;
         }

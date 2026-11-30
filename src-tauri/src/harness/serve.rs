@@ -629,7 +629,10 @@ impl Serve {
             "set_mode" => {
                 if let Ok(mode) = serde_json::from_value::<Mode>(v["mode"].clone()) {
                     self.mode = mode;
-                    Config::update(|c| c.mode = mode);
+                    // `persist: false`: for this session only (an app narrowing one turn).
+                    if v["persist"] != false {
+                        Config::update(|c| c.mode = mode);
+                    }
                     self.send(Cmd::SetMode(mode));
                 }
             }

@@ -80,6 +80,13 @@ pub fn level(source: Source) -> Level {
     shared().settings.level(source)
 }
 
+/// What the system says about the microphone, camera and screen right now (also what mutes
+/// continuous listening, `listen/calls.rs`). Blocks briefly: not on the UI thread.
+pub fn signals() -> winfer_core::proactive::Signals {
+    use winfer_core::proactive::Environment;
+    System.signals()
+}
+
 /// Which of these messages, said together now, are heard; plays the cue when that's due. What's
 /// quiet is asked of the system now.
 pub fn admit(levels: &[Level]) -> Plan {
