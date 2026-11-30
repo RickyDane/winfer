@@ -659,11 +659,14 @@ impl Root {
             }
             "readPane" => {
                 let lines = a["lines"].as_u64().unwrap_or(40) as usize;
-                let text = SESSIONS.get(&s("paneId")).map(|session| Value::String(session.read_text(lines)));
+                // Plugins may hand what they read to any model: local-only panes read as nothing.
+                let hidden = self.state.read(cx).pane(&s("paneId")).is_some_and(|p| p.local_only);
+                let text = SESSIONS.get(&s("paneId")).filter(|_| !hidden).map(|session| Value::String(session.read_text(lines)));
                 self.reply_to_host(id, Ok(text.unwrap_or(Value::Null)));
             }
             "paneRequest" => {
-                let request = SESSIONS.get(&s("paneId")).map(|session| serde_json::to_value(describe_request(&session.read_text(40), None)).unwrap_or_default());
+                let hidden = self.state.read(cx).pane(&s("paneId")).is_some_and(|p| p.local_only);
+                let request = SESSIONS.get(&s("paneId")).filter(|_| !hidden).map(|session| serde_json::to_value(describe_request(&session.read_text(40), None)).unwrap_or_default());
                 self.reply_to_host(id, Ok(request.unwrap_or(Value::Null)));
             }
             "readFile" => {

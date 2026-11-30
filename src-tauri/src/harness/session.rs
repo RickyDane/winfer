@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Saved {
+    /// Written while "Alles lokal" was on: only ever continued on a local model, and not listed
+    /// for agents, so nothing of it reaches a cloud model.
+    #[serde(default)]
+    pub local_only: bool,
     pub id: String,
     /// `backend/model`
     pub model: String,
@@ -123,6 +127,28 @@ pub fn save(s: &Saved) {
     }
 }
 
+fn marker(id: &str) -> PathBuf {
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    dir().join(format!("{id}.local"))
+}
+
+/// Marks chat `id` as local-only from outside its process: a file beside it, which the
+/// process's own saves don't overwrite.
+// Only the native app has local-only panes.
+#[allow(dead_code)]
+pub fn mark_local(id: &str) {
+    let path = marker(id);
+    if !path.exists() {
+        let _ = std::fs::create_dir_all(dir());
+        let _ = std::fs::write(path, "");
+    }
+}
+
+/// Whether a chat only ever reaches local models.
+pub fn is_local(s: &Saved) -> bool {
+    s.local_only || marker(&s.id).exists()
+}
+
 pub fn load(id: &str) -> Option<Saved> {
     let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     serde_json::from_str(&std::fs::read_to_string(dir().join(format!("{id}.json"))).ok()?).ok()
@@ -157,7 +183,7 @@ pub fn list() -> Vec<Saved> {
 pub fn chats_text(cwd: &str, all: bool, limit: usize) -> String {
     let cwd = cwd.trim_end_matches('/');
     let mine = |s: &Saved| s.cwd == cwd || s.cwd.starts_with(&format!("{cwd}/"));
-    let list: Vec<Saved> = list().into_iter().filter(|s| all || cwd.is_empty() || mine(s)).take(limit.clamp(1, 100)).collect();
+    let list: Vec<Saved> = list().into_iter().filter(|s| !is_local(s)).filter(|s| all || cwd.is_empty() || mine(s)).take(limit.clamp(1, 100)).collect();
     if list.is_empty() {
         return if all { "No saved winfer code chats.".into() } else { "No saved winfer code chats in this folder. Pass all: true to list chats from every folder.".into() };
     }
@@ -179,11 +205,11 @@ const READ_MAX_CHARS: usize = 60_000;
 pub fn chat_text(id: &str, cwd: &str, tools: bool) -> Result<String, String> {
     let id = if id.is_empty() || id == "latest" {
         let cwd = cwd.trim_end_matches('/');
-        list().into_iter().find(|s| s.cwd == cwd).or_else(|| list().into_iter().next()).map(|s| s.id).ok_or("No saved winfer code chats.")?
+        list().into_iter().filter(|s| !is_local(s)).find(|s| s.cwd == cwd).or_else(|| list().into_iter().find(|s| !is_local(s))).map(|s| s.id).ok_or("No saved winfer code chats.")?
     } else {
         id.to_string()
     };
-    let s = load(&id).ok_or_else(|| format!("No chat {id}. Use list_chats to see them."))?;
+    let s = load(&id).filter(|s| !is_local(s)).ok_or_else(|| format!("No chat {id}. Use list_chats to see them."))?;
     let mut parts: Vec<String> = s
         .transcript
         .iter()
@@ -300,5 +326,23 @@ mod tests {
         assert!(text.contains("[user]\nfix the login") && text.contains("[assistant]\nDone.") && text.contains('…'));
         assert!(!chat_text(&id, "", false).unwrap().contains("[tool]"));
         assert!(chat_text("nope", "", true).is_err());
+    }
+
+    #[test]
+    fn local_only_chats_are_neither_listed_nor_read() {
+        let chat = |id: &str, local_only: bool| Saved { id: id.into(), local_only, cwd: "/local-test".into(), title: format!("title-{id}"), updated: now(), transcript: vec![Entry { role: "user".into(), text: format!("secret-{id}"), ..Default::default() }], ..Default::default() };
+        save(&chat("aaaa11", false));
+        save(&chat("bbbb22", true));
+        save(&chat("cccc33", false));
+        mark_local("cccc33");
+        let list = chats_text("/local-test", false, 100);
+        assert!(list.contains("title-aaaa11") && !list.contains("title-bbbb22") && !list.contains("title-cccc33"), "{list}");
+        for id in ["bbbb22", "cccc33"] {
+            assert!(chat_text(id, "/local-test", true).is_err());
+        }
+        // The process saving again doesn't lift the mark.
+        save(&chat("cccc33", false));
+        assert!(chat_text("cccc33", "/local-test", true).is_err());
+        assert!(chat_text("latest", "/local-test", true).unwrap().contains("secret-aaaa11"));
     }
 }

@@ -371,6 +371,7 @@ fn fetch_claude_usage_once(agent: &ureq::Agent, token: &str) -> Result<Snapshot,
 /// Account-wide limits with structured error info for callers that implement per-account backoff.
 pub async fn usage_claude_detailed(account: Option<String>) -> Result<Snapshot, ClaudeUsageError> {
     tauri::async_runtime::spawn_blocking(move || {
+        crate::net_lock::check_cloud("the usage meters").map_err(ClaudeUsageError::Transient)?;
         let token = claude_access_token(account.as_deref(), now_ms())
             .ok_or_else(|| ClaudeUsageError::AuthExpired("Claude sign-in unavailable or expired. Sign in through Claude Code, then refresh.".into()))?;
         let agent = claude_agent();
@@ -611,6 +612,7 @@ const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 /// (Codex refreshes it on its next run).
 /// Falls back to OpenCode's ChatGPT sign-in: the same plan limits, used through OpenCode.
 fn codex_live(account: Option<&str>) -> Option<Snapshot> {
+    crate::net_lock::check_cloud("the usage meters").ok()?;
     let (token, account) = codex_auth(account)?;
     let req = with_codex_auth(codex_agent().get(CODEX_USAGE_URL), &token, account.as_deref());
     let body: Value = req.call().ok()?.body_mut().read_json().ok()?;
@@ -917,6 +919,7 @@ pub struct ResetOutcome {
 }
 
 fn codex_call(url: &str, body: Option<Value>, account: Option<&str>) -> Result<Value, String> {
+    crate::net_lock::check_cloud("the usage meters")?;
     let (token, account) = codex_auth(account).ok_or("Sign in to Codex with ChatGPT to use rate limit resets.")?;
     let agent = codex_agent();
     let result = match body {
@@ -1198,6 +1201,7 @@ fn agy_error_message(e: ureq::Error) -> String {
 #[tauri::command]
 pub async fn usage_agy() -> Result<Snapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        crate::net_lock::check_cloud("the usage meters")?;
         let token = agy_credentials().and_then(|a| agy_token(&a, now_ms()))
             .ok_or("Antigravity sign-in unavailable or expired. Run agy once to renew it, then refresh.")?;
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(10))).build().into();

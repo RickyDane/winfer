@@ -12,6 +12,8 @@ use gpui_kit::*;
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct BubbleModel {
+    /// "Alles lokal" is on.
+    pub local: bool,
     pub look: Look,
     pub mic_open: bool,
     pub muted: bool,
@@ -134,6 +136,19 @@ impl Render for BubbleView {
                     this.link.send(Act::Pick(Pick::NotYou), cx);
                 }))
         });
+        let local = self.model.local.then(|| {
+            div()
+                .absolute()
+                .bottom(px(0.0))
+                .right(px(0.0))
+                .px(px(5.0))
+                .rounded_full()
+                .bg(c.success)
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.on_accent)
+                .child("lokal")
+        });
         let drawing = self.model.drawing.then(|| {
             div()
                 .id("bubble-drawing")
@@ -186,7 +201,8 @@ impl Render for BubbleView {
                     .children(pulse)
                     .child(mute)
                     .children(not_you)
-                    .children(drawing),
+                    .children(drawing)
+                    .children(local),
             )
     }
 }

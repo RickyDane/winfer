@@ -155,7 +155,15 @@ impl Root {
             let ok = result.is_ok();
             return respond(&id, ok, result.unwrap_or_else(|e| e));
         }
-        match self.run_tool(&id, &tool, &pane_id, &args, window, cx) {
+        // Panes added by a call of "Alles lokal" are local-only from their start.
+        let local = self.caller_local(&pane_id, cx);
+        self.state.update(cx, |s, _| s.adding_local_only = local);
+        let outcome = self.run_tool(&id, &tool, &pane_id, &args, window, cx);
+        self.state.update(cx, |s, _| s.adding_local_only = false);
+        if !matches!(outcome, Outcome::Done(Err(_))) {
+            self.mark_written(&pane_id, &tool, &args, cx);
+        }
+        match outcome {
             Outcome::Done(Ok(text)) => respond(&id, true, text),
             Outcome::Done(Err(text)) => respond(&id, false, text),
             Outcome::Later => {}
@@ -178,9 +186,27 @@ impl Root {
                     tools.extend(super::memory_ui::agent_tools());
                     tools.extend(super::desktop_ui::agent_tools());
                     tools.extend(super::proactive_ui::agent_tools());
+                    // "Alles lokal": the rest isn't offered at all.
+                    if crate::local_tier::on() {
+                        winfer_core::jarvis_policy::CapabilityProfile::local(false).retain_offered(tools);
+                    }
                 }
             }
             return Outcome::Done(Ok(list.to_string()));
+        }
+        // "Alles lokal": what isn't offered isn't run either.
+        let narrowed;
+        let a = if home == Some(HomePane::Conductor) && crate::local_tier::on() {
+            narrowed = match self.local_gate(pane_id, tool, a, cx) {
+                Ok(a) => a,
+                Err(why) => return Outcome::Done(Err(why)),
+            };
+            &narrowed
+        } else {
+            a
+        };
+        if let Err(why) = self.privacy_gate(pane_id, tool, a, cx) {
+            return Outcome::Done(Err(why));
         }
         // Jarvis (desktop mode, and computer control): the app checks the call first (jarvis_ui.rs).
         let gated;
@@ -447,6 +473,7 @@ impl Root {
                 let s = self.state.read(cx);
                 let home = crate::voice::home_pane(&me.id) == Some(HomePane::Conductor);
                 let named = a["workspace"].as_str().map(str::trim).filter(|w| !w.is_empty());
+                let local_caller = self.caller_local(&me.id, cx);
                 let list = |ws: &Workspace| -> String {
                     let rows: Vec<String> = order(ws)
                         .iter()
@@ -454,7 +481,9 @@ impl Root {
                         .map(|(i, p)| {
                             let mut parts = vec![format!("{}. {}", i + 1, s.provider_name(&p.provider)), status_name(p.status).to_string()];
                             parts.extend(self.account_note(&p.id, cx));
-                            if let Some(t) = &p.worktree {
+                            if p.local_only && !local_caller {
+                                parts.push("local only (hidden from cloud agents)".to_string());
+                            } else if let Some(t) = &p.worktree {
                                 parts.push(format!("branch {}", t.branch));
                             }
                             if p.archived {

@@ -13,6 +13,9 @@ mod llm;
 mod local_llm;
 mod mcp;
 mod mobile;
+// Only the native app locks; the shared modules ask it.
+#[allow(dead_code)]
+mod net_lock;
 mod notify;
 mod plugins;
 mod skills;

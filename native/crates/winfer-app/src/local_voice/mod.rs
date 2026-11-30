@@ -24,17 +24,14 @@ pub const SUPPORTED: bool = cfg!(all(feature = "local-tts", target_os = "macos")
 
 /// Settings → Voice: "local" is the chosen engine.
 static CHOSEN: AtomicBool = AtomicBool::new(false);
-/// Settings → Voice: everything stays on this machine (Phase 8b builds on it).
-static ALL_LOCAL: AtomicBool = AtomicBool::new(false);
-
 /// From the settings' `voice` group (`tts`, `allesLokal`).
 pub fn apply_settings(voice: Option<&serde_json::Value>) {
     CHOSEN.store(voice.is_some_and(|v| v["tts"] == "local"), Ordering::Relaxed);
-    ALL_LOCAL.store(voice.is_some_and(|v| v["allesLokal"] == true), Ordering::Relaxed);
+    crate::local_tier::apply(voice);
 }
 
 pub fn all_local() -> bool {
-    ALL_LOCAL.load(Ordering::Relaxed)
+    crate::local_tier::on()
 }
 
 /// How long Fish Audio is left alone after it failed.

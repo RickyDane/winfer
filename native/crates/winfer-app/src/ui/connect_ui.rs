@@ -39,6 +39,8 @@ pub struct RemotePane {
     pub reply: Option<String>,
     /// The branch of its worktree there; None in the project folder (or from an older server).
     pub branch: Option<String>,
+    /// Local-only there: its content stays from cloud agents here too.
+    pub local_only: bool,
 }
 
 impl Mirror {
@@ -64,6 +66,7 @@ impl RemotePane {
             request_text: v["request"]["text"].as_str().map(str::to_string),
             reply: v["reply"].as_str().map(str::to_string),
             branch: v["branch"].as_str().map(str::to_string),
+            local_only: v["localOnly"] == true,
         })
     }
 }
@@ -470,6 +473,7 @@ impl Root {
             let id = s.add_pane(&remote.provider, crate::model::AddPane { workspace_id: Some(ws), worktree: Some(false), custom_title: Some(title), cwd: Some(String::new()), ..Default::default() });
             if let Some(p) = s.workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()).find(|p| p.id == id) {
                 p.remote = Some(reference);
+                p.local_only = remote.local_only;
                 p.status = remote.status;
                 p.model = None;
             }
@@ -1100,7 +1104,7 @@ impl Root {
                 let m = self.connect.mirrors.get(&peer).cloned().unwrap_or_default();
                 let rows: Vec<String> = self.remote_order(&peer).iter().enumerate().map(|(i, p)| {
                     let ws = m.workspaces.iter().find(|w| w.0 == p.workspace_id).map_or("", |w| w.1.as_str());
-                    format!("{name}:{} · {} · {} · workspace {ws} · {}", i + 1, p.provider, super::agent_api::status_name(p.status), p.title)
+                    format!("{name}:{} · {} · {} · workspace {ws} · {}", i + 1, p.provider, super::agent_api::status_name(p.status), if p.local_only { "local only" } else { &p.title })
                 }).collect();
                 let spaces = m.workspaces.iter().map(|w| w.1.clone()).collect::<Vec<_>>().join(", ");
                 let head = format!("{name} ({}) · workspaces: {}:", if up { "online" } else { "offline, last known" }, if spaces.is_empty() { "none" } else { &spaces });
@@ -1137,6 +1141,8 @@ impl Root {
                 if matches!(tool, "send_to_pane" | "answer_agent")
                     && pane == crate::voice::CONDUCTOR
                     && let Some(target) = number.parse::<usize>().ok().and_then(|n| self.remote_order(&peer).into_iter().nth(n.checked_sub(1)?))
+                    // Refused there, so nothing of it is followed either.
+                    && !target.local_only
                 {
                     args["pane"] = json!(target.id);
                     self.home.follows.sending(call, &peer, &target);
@@ -1458,12 +1464,18 @@ impl Root {
                 None => return answer(false, format!("No pane {n} here. list_remote_panes shows them.")),
             }
         }
+        // Another machine's agents may run on any model: local-only panes stay closed to them.
+        if let Some(target) = a["pane"].as_str().and_then(|p| self.state.read(cx).pane(p))
+            && let Err(why) = crate::local_tier::pane_visible(&tool, false, target.local_only)
+        {
+            return answer(false, why);
+        }
         if tool == "list_panes_all" {
             let s = self.state.read(cx);
             let me = crate::connect::get().map(|c| c.status().name).unwrap_or_default();
             let spaces = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
             let rows: Vec<String> = s.workspaces.iter().flat_map(|w| super::mobile::ordered(w).into_iter().filter(|p| !p.archived).map(move |p| (w, p))).enumerate()
-                .map(|(i, (w, p))| format!("{me}:{} · {} · {} · workspace {} · {}", i + 1, p.provider, super::agent_api::status_name(p.status), w.name, s.pane_label(p)))
+                .map(|(i, (w, p))| format!("{me}:{} · {} · {} · workspace {} · {}", i + 1, p.provider, super::agent_api::status_name(p.status), w.name, s.cloud_label(p)))
                 .collect();
             return answer(true, format!("{me} (online) · workspaces: {spaces}:\n{}", if rows.is_empty() { "(no panes)".into() } else { rows.join("\n") }));
         }

@@ -76,7 +76,8 @@ impl Root {
                     agent: Some(s.provider_name(&p.provider)),
                     pane: order.iter().position(|id| *id == p.id).map(|n| n + 1),
                     task: None,
-                    detail: s.status_messages.get(&p.id).cloned().or_else(|| p.prompt.clone()),
+                    // What a local-only pane says isn't given to the writing model.
+                    detail: s.status_messages.get(&p.id).cloned().or_else(|| p.prompt.clone()).filter(|_| !p.local_only),
                 });
             }
         }

@@ -63,7 +63,10 @@ impl Root {
             Some(store) => store.reload().map_err(|e| e.to_string())?,
             None => self.memory.store = Some(MemoryStore::open(dir(), machine_id()).map_err(|e| e.to_string())?),
         }
-        self.memory.store.as_mut().ok_or_else(|| "Memory isn't available.".to_string())
+        let store = self.memory.store.as_mut().ok_or_else(|| "Memory isn't available.".to_string())?;
+        // What's saved now is local-only while the tier is on, and only then readable.
+        store.set_local_tier(crate::local_tier::on());
+        Ok(store)
     }
 
     /// Passes local changes on to the peers that sync.

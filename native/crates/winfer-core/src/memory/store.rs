@@ -54,6 +54,8 @@ struct IndexEntryMeta {
     content_hash: String,
     #[serde(default)]
     manual: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_only: bool,
 }
 
 impl From<&Entry> for IndexEntryMeta {
@@ -74,6 +76,7 @@ impl From<&Entry> for IndexEntryMeta {
             origin_machine: e.origin_machine.clone(),
             content_hash: e.content_hash.clone(),
             manual: e.manual,
+            local_only: e.local_only,
         }
     }
 }
@@ -97,6 +100,7 @@ impl IndexEntryMeta {
             origin_machine: self.origin_machine,
             content_hash: self.content_hash,
             manual: self.manual,
+            local_only: self.local_only,
         }
     }
 }
@@ -117,6 +121,9 @@ pub struct MemoryStore {
     stand: Stand,
     suggestions: SuggestionBuffer,
     last_entry_id: Option<String>,
+    /// The turn using the store runs locally ("Alles lokal"); else local-only entries are
+    /// left out of the excerpt, search and forget.
+    local_tier: bool,
 }
 
 impl MemoryStore {
@@ -145,9 +152,20 @@ impl MemoryStore {
             stand: Stand::new(),
             suggestions,
             last_entry_id: None,
+            local_tier: false,
         };
         store.reload_at(now_ms())?;
         Ok(store)
+    }
+
+    /// Whether what's saved and read now stays on the user's machines. Off by default: a
+    /// caller that doesn't say gets nothing local-only.
+    pub fn set_local_tier(&mut self, on: bool) {
+        self.local_tier = on;
+    }
+
+    fn visible(&self, entry: &Entry) -> bool {
+        self.local_tier || !entry.local_only
     }
 
     pub fn root(&self) -> &Path {
@@ -274,6 +292,7 @@ impl MemoryStore {
                                 origin_machine: self.clock.machine_id().to_string(),
                                 content_hash: hash,
                                 manual: true,
+                                local_only: false,
                             };
                             new_entries.insert(id, entry);
                             index_dirty = true;
@@ -302,6 +321,7 @@ impl MemoryStore {
                             origin_machine: self.clock.machine_id().to_string(),
                             content_hash: hash,
                             manual: true,
+                            local_only: false,
                         };
                         new_entries.insert(id, entry);
                         dirty_areas.insert(area.clone());
@@ -393,6 +413,7 @@ impl MemoryStore {
             origin_machine: self.clock.machine_id().to_string(),
             content_hash: content_hash(&normalized),
             manual: req.manual,
+            local_only: self.local_tier || req.local_only,
         };
 
         self.entries.insert(id.clone(), entry.clone());
@@ -478,12 +499,12 @@ impl MemoryStore {
     /// Returns a preview of the entry targeted by "forget last" (most recently saved or mentioned).
     pub fn preview_forget_last(&self) -> Option<ForgetCandidate> {
         let id = self.last_entry_id.as_deref()?;
-        self.entries.get(id).map(ForgetCandidate::from)
+        self.entries.get(id).filter(|e| self.visible(e)).map(ForgetCandidate::from)
     }
 
     /// Returns a preview of a single entry before forgetting it.
     pub fn preview_forget_id(&self, id: &str) -> Option<ForgetCandidate> {
-        self.entries.get(id).map(ForgetCandidate::from)
+        self.entries.get(id).filter(|e| self.visible(e)).map(ForgetCandidate::from)
     }
 
     /// Finds entries matching `query` and returns them as a [`ForgetPlan`] for caller confirmation
@@ -595,7 +616,7 @@ impl MemoryStore {
         let area = area.canonicalize();
         let scope = area.default_scope();
         let confidence = Source::Observed.default_confidence();
-        match self.suggestions.record(&normalized, area, scope, from_screen, confidence, ts)? {
+        match self.suggestions.record(&normalized, area, scope, from_screen, confidence, self.local_tier, ts)? {
             RecordResult::Buffered(sug) => Ok(ObserveOutcome::Buffered(sug)),
             RecordResult::AutoPromote(sug) => {
                 let entry = self.promote_suggestion(sug, ts)?;
@@ -665,14 +686,16 @@ impl MemoryStore {
         }
 
         let mut sections: Vec<(String, Vec<&Entry>)> = Vec::new();
-        let me_entries = self.entries_in(&Area::Me);
+        let mut me_entries = self.entries_in(&Area::Me);
+        me_entries.retain(|e| self.visible(e));
         if !me_entries.is_empty() {
             sections.push((Area::Me.heading(), me_entries));
         }
         if let Some(ws) = workspace {
             let slug = sanitize_workspace_slug(ws);
             let proj_area = Area::Project(slug);
-            let proj_entries = self.entries_in(&proj_area);
+            let mut proj_entries = self.entries_in(&proj_area);
+            proj_entries.retain(|e| self.visible(e));
             if !proj_entries.is_empty() {
                 sections.push((proj_area.heading(), proj_entries));
             }
@@ -833,6 +856,7 @@ impl MemoryStore {
         }
         entry.revision = self.clock.tick(ts);
         entry.manual = true;
+        entry.local_only |= conflict.loser_local_only;
         entry.last_used_at = entry.last_used_at.max(ts);
         self.stand.observe(&entry.revision);
 
@@ -847,6 +871,7 @@ impl MemoryStore {
         req.scope = Some(sug.scope);
         req.confidence = Some(sug.confidence);
         req.expires_at = Some(ts.saturating_add(OBSERVATION_TTL_MS));
+        req.local_only = sug.local_only;
         self.remember_with_at(req, ts)
     }
 
@@ -879,7 +904,7 @@ impl MemoryStore {
         }
 
         let mut scored: Vec<(String, f32, u64)> = Vec::new();
-        for entry in self.entries.values() {
+        for entry in self.entries.values().filter(|e| self.visible(e)) {
             let haystack = entry.text.to_lowercase();
             let mut score = 0.0f32;
 

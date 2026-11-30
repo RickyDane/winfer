@@ -556,7 +556,7 @@ impl Root {
         self.updates.channel = saved_channel.unwrap_or_else(|| Channel::of_version(&version));
         self.set_rest("updates", "lastVersion", json!(version), cx);
         backend::background(updates::cleanup);
-        if let Some(last) = last.filter(|l| *l != version) {
+        if let Some(last) = last.filter(|l| *l != version && !crate::local_tier::on()) {
             cx.spawn(async move |this, cx| {
                 let current = version.clone();
                 let notes = backend::background(move || updates::fetch_releases().map(|r| updates::releases_between(&r, Some(&last), &current))).await.ok().and_then(Result::ok).unwrap_or_default();
@@ -574,7 +574,8 @@ impl Root {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(FIRST_CHECK).await;
                 loop {
-                    if this.update(cx, |this, cx| this.check_updates(true, cx)).is_err() {
+                    // No automatic checks while "Alles lokal" is on; "Check now" still asks.
+                    if this.update(cx, |this, cx| if !crate::local_tier::on() { this.check_updates(true, cx) }).is_err() {
                         break;
                     }
                     cx.background_executor().timer(CHECK_EVERY).await;

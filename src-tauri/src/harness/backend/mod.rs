@@ -573,6 +573,11 @@ pub fn start(kind: Kind, mut opts: Opts, events: Events) -> Handle {
                 let _ = events.send(super::event::Ev::Skills(preloaded));
             }
         }
+        // The one place every backend starts: while "Alles lokal" is on, only the local one.
+        if kind != Kind::Local && crate::net_lock::locked() {
+            let _ = events.send(super::event::Ev::Exited(format!("“Alles lokal” is on: {} isn't started, only a local model (local/…).", kind.id())));
+            return;
+        }
         match kind {
         Kind::ChatGpt => chatgpt::run(opts, rx, events),
         Kind::Local => local::run(opts, rx, events),

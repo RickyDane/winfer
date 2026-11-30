@@ -92,7 +92,8 @@ private final class Session {
         if stopping { return finish() }
         let recognizers = speechRecognizers(wake: false)
         guard !recognizers.isEmpty else {
-            emit(2, "Speech recognition isn't available for \(speechLanguageName()) right now.")
+            let why = speechRequireLocal ? " on this Mac, and “Alles lokal” doesn't use Apple's servers. Add the language under System Settings → Keyboard → Dictation" : " right now"
+            emit(2, "Speech recognition isn't available for \(speechLanguageName())\(why).")
             return finish()
         }
         prepareRequest(recognizers)
@@ -108,7 +109,7 @@ private final class Session {
         request.prepare(recognizers) { rec in
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
-            if rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
+            if speechRequireLocal || rec.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
             if #available(macOS 13, *) { request.addsPunctuation = true }
             request.contextualStrings = context
             return request

@@ -459,3 +459,51 @@ fn sync_concurrent_edits_manual_beats_automatic_and_conflict_resolves_cleanly() 
     assert_eq!(ack_b.conflicts, 0);
     assert_eq!(b.get(&base.id).unwrap().text, "Merged manual + auto");
 }
+
+#[test]
+fn what_was_saved_locally_never_reaches_a_cloud_turn() {
+    let dir = |n: &str| std::env::temp_dir().join(format!("wc-memlocal-{n}-{}-{}", std::process::id(), rand::random::<u32>()));
+    let (a, b) = (dir("a"), dir("b"));
+    let mut store = MemoryStore::open(&a, "a").unwrap();
+    store.remember("Likes tea", Area::Me, Source::Said).unwrap();
+    store.set_local_tier(true);
+    let secret = store.remember("Sees a therapist on Fridays", Area::Me, Source::Said).unwrap();
+    // Observed locally, repeated later in a cloud turn: still local.
+    store.observe("Reads in the evening", Area::Me, false).unwrap();
+    assert!(secret.local_only && store.default_prompt_excerpt(None).contains("therapist"));
+    assert!(!store.search("therapist").unwrap().is_empty());
+
+    store.set_local_tier(false);
+    let excerpt = store.default_prompt_excerpt(None);
+    assert!(excerpt.contains("tea") && !excerpt.contains("therapist"));
+    assert!(store.search("therapist Fridays").unwrap().is_empty());
+    assert!(store.forget_matching("therapist").is_empty());
+    assert!(store.preview_forget_id(&secret.id).is_none() && store.preview_forget_last().is_none());
+    let promoted = (0..8).find_map(|_| match store.observe("Reads in the evening", Area::Me, false).unwrap() {
+        ObserveOutcome::Promoted(e) => Some(e),
+        ObserveOutcome::Buffered(_) => None,
+    });
+    assert!(promoted.unwrap().local_only);
+
+    // Kept in index.jsonl, and synced with the flag.
+    assert!(std::fs::read_to_string(a.join("index.jsonl")).unwrap().contains("localOnly") || std::fs::read_to_string(a.join("index.jsonl")).unwrap().contains("local_only"));
+    let reopened = MemoryStore::open(&a, "a").unwrap();
+    assert!(reopened.get(&secret.id).unwrap().local_only);
+    let mut other = MemoryStore::open(&b, "b").unwrap();
+    other.apply_delta(&store.compute_delta(&other.stand())).unwrap();
+    assert!(other.get(&secret.id).unwrap().local_only);
+    assert!(!other.default_prompt_excerpt(None).contains("therapist"));
+
+    // A newer revision without the flag (an older winfer) doesn't clear it.
+    let mut delta = other.compute_delta(&Default::default());
+    for e in &mut delta.entries {
+        e.local_only = false;
+        e.prev_revision = Some(e.revision.clone());
+        e.revision.wall_ms += 1_000;
+    }
+    store.apply_delta(&delta).unwrap();
+    assert!(store.get(&secret.id).unwrap().local_only);
+    for d in [a, b] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

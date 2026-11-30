@@ -175,6 +175,9 @@ pub struct Entry {
     /// True when the latest revision came from a manual edit or explicit user resolution.
     #[serde(default)]
     pub manual: bool,
+    /// Saved while "Alles lokal" was on: never given to a cloud model. Sticky, and synced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 impl Entry {
@@ -210,6 +213,8 @@ pub struct Conflict {
     pub loser_source: Source,
     pub loser_manual: bool,
     pub detected_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loser_local_only: bool,
 }
 
 /// How the user chooses to resolve a [`Conflict`].
@@ -275,6 +280,7 @@ pub struct RememberRequest {
     pub expires_at: Option<u64>,
     pub sensitive: bool,
     pub manual: bool,
+    pub local_only: bool,
 }
 
 impl RememberRequest {
@@ -288,6 +294,7 @@ impl RememberRequest {
             expires_at: None,
             sensitive: false,
             manual: false,
+            local_only: false,
         }
     }
 }

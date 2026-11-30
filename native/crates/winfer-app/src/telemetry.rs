@@ -572,6 +572,10 @@ fn flush(timeout: Duration) -> bool {
     if batch.is_empty() {
         return true;
     }
+    // "Alles lokal": dropped, not kept for later.
+    if winfer_backend::net_lock::check(host(), "telemetry").is_err() {
+        return true;
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).build().into();
     let body = json!({ "api_key": key, "batch": batch });
     match agent.post(&format!("{}/batch/", host())).header("User-Agent", "winfer").send_json(&body) {

@@ -130,6 +130,7 @@ fn fetch(spec: &ImageSpec, cwd: &Path) -> Result<Vec<u8>, String> {
             std::fs::read(&file).map_err(|e| format!("can't read {}: {e}", file.display()))
         }
         Source::Url(url) => {
+            crate::net_lock::check(url, "an image download")?;
             let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).http_status_as_error(false).build().into();
             let mut res = agent.get(url).call().map_err(|e| format!("couldn't download {url}: {e}"))?;
             if !res.status().is_success() {

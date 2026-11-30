@@ -163,6 +163,14 @@ pub fn apply_delta(
             continue;
         }
 
+        // The flag only ever goes on, whichever side wins (an older peer drops it).
+        let mut inc = inc.clone();
+        if let Some(local) = entries.get_mut(&inc.id) {
+            inc.local_only |= local.local_only;
+            local.local_only = inc.local_only;
+        }
+        let inc = &inc;
+
         let Some(local) = entries.get(&inc.id).cloned() else {
             entries.insert(inc.id.clone(), inc.clone());
             applied_entries += 1;
@@ -230,6 +238,7 @@ pub fn apply_delta(
             loser_source: loser.source,
             loser_manual: loser.manual,
             detected_at: now_ms,
+            loser_local_only: loser.local_only,
         };
 
         let already_recorded = conflicts

@@ -26,6 +26,7 @@ use crate::voice::{CONDUCTOR, HomePane, home_pane, task_pane};
 use winfer_core::proactive::Level;
 use winfer_core::quota::is_quota_stop;
 use serde::{Deserialize, Serialize};
+use crate::local_tier::{saved_session, set_session};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -345,25 +346,6 @@ fn session_to_keep(seen: Option<&str>, now: &str, said: bool) -> Option<Option<S
     }
 }
 
-fn saved_conductor(rest: &serde_json::Map<String, Value>) -> Option<String> {
-    rest.get("home").and_then(|h| h["conductorSession"].as_str()).filter(|v| !v.is_empty()).map(str::to_string)
-}
-
-fn set_conductor(rest: &mut serde_json::Map<String, Value>, session: Option<&str>) {
-    let entry = rest.entry("home".to_string()).or_insert_with(|| json!({}));
-    if !entry.is_object() {
-        *entry = json!({});
-    }
-    match (session, entry.as_object_mut()) {
-        (Some(session), _) => entry["conductorSession"] = json!(session),
-        (None, Some(h)) => {
-            h.remove("conductorSession");
-        }
-        (None, None) => {}
-    }
-}
-
-/// All of the task's work is in: something was merged, and every other worktree is merged or gone.
 pub fn all_merged(t: &HomeTask, exists: impl Fn(&str) -> bool) -> bool {
     !t.merged.is_empty() && t.worktrees.iter().all(|w| t.merged.contains(w) || !exists(w))
 }
@@ -492,6 +474,10 @@ struct Orch {
     step: Option<String>,
     /// The session its process had last, to notice the user starting a new chat.
     session: Option<String>,
+    /// The "Alles lokal" conductor: its chat is kept apart.
+    local: bool,
+    /// The failure of the local model already told.
+    told: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -865,6 +851,7 @@ impl Root {
     #[allow(clippy::too_many_arguments)]
     fn start_orch(&mut self, pane_id: &str, cwd: String, workspace_id: String, model: Option<String>, role: &str, resume: Option<String>, cx: &mut Context<Self>) -> Result<Entity<CodeModel>, String> {
         let excerpt = (pane_id == CONDUCTOR).then(|| self.memory_excerpt(cx));
+        let local = crate::local_tier::on();
         let (pane, settings) = {
             let s = self.state.read(cx);
             if !s.providers.iter().any(|p| p.id == "winfer" && p.installed) {
@@ -877,7 +864,8 @@ impl Root {
             settings.auto_approve = true;
             let guide = routing_guide();
             let memory = excerpt.as_deref().map(super::memory_ui::system_part).unwrap_or_default();
-            settings.system_prompt = [role.trim(), guide.trim(), settings.system_prompt.trim(), memory.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+            let note = if local { crate::local_tier::CONDUCTOR_NOTE } else { "" };
+            settings.system_prompt = [role.trim(), note, guide.trim(), settings.system_prompt.trim(), memory.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
             (pane, settings)
         };
         let session = SESSIONS.get_or_create(&pane.id, &self.events);
@@ -895,7 +883,7 @@ impl Root {
                 CodeEvent::Switched { from, to } => this.on_code_switched(&turn, from, to, cx),
             }),
         ];
-        let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, session: None, _subscriptions: subscriptions };
+        let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, session: None, local, told: None, _subscriptions: subscriptions };
         match home_pane(pane_id) {
             Some(HomePane::Task(t)) => {
                 self.home.failed_forks.remove(t);
@@ -908,7 +896,7 @@ impl Root {
 
     /// Whether Home has a conversation to resume.
     pub(super) fn has_saved_conductor(&self, cx: &App) -> bool {
-        saved_conductor(&self.state.read(cx).rest).is_some()
+        saved_session(&self.state.read(cx).rest, crate::local_tier::on()).is_some()
     }
 
     /// The conductor, started on first use (resuming its last conversation).
@@ -918,10 +906,15 @@ impl Root {
         }
         self.load_home(cx);
         let s = self.state.read(cx);
-        let settings = home_settings(s);
-        let resume = saved_conductor(&s.rest);
+        // The tools and paired machines the lock knows about, also right after a launch.
+        self.apply_voice_engine(cx);
+        let local = crate::local_tier::on();
+        // Local: only ever a model on the user's own server, else it doesn't start.
+        let chosen = if local { Some(crate::local_tier::conductor_model_now(&self.voice_setting("localModel", cx))?) } else { home_settings(s).conductor_model };
+        let s = self.state.read(cx);
+        let resume = saved_session(&s.rest, local);
         let cwd = home_dir();
-        let model = self.start_orch(CONDUCTOR, cwd, String::new(), settings.conductor_model, CONDUCTOR_ROLE, resume, cx)?;
+        let model = self.start_orch(CONDUCTOR, cwd, String::new(), chosen, CONDUCTOR_ROLE, resume, cx)?;
         self.sync_home_mentions(cx);
         // Its light tasks' agents: it hears of them again.
         let panes: Vec<String> = self.home.tasks.iter().filter(|t| t.mode == TaskMode::Light && t.stage.open()).flat_map(|t| t.panes.clone()).collect();
@@ -935,6 +928,9 @@ impl Root {
     fn fork(&mut self, task_id: &str, cx: &mut Context<Self>) -> Result<Entity<CodeModel>, String> {
         if let Some(o) = self.home.forks.get(task_id) {
             return Ok(o.model.clone());
+        }
+        if crate::local_tier::on() {
+            return Err("Task orchestrators run on cloud models, so they're paused while “Alles lokal” is on.".into());
         }
         let task = self.task(task_id).cloned().ok_or("That task is gone.")?;
         let s = self.state.read(cx);
@@ -955,6 +951,25 @@ impl Root {
 
     /// Ends the conductor; the next request starts a new conversation.
     pub(super) fn stop_conductor(&mut self, cx: &mut Context<Self>) {
+        let local = self.home.conductor.as_ref().map_or_else(crate::local_tier::on, |o| o.local);
+        self.close_conductor(cx);
+        self.update_state(cx, |s| {
+            if saved_session(&s.rest, local).is_some() {
+                set_session(&mut s.rest, local, None);
+            }
+        });
+    }
+
+    /// The tier changes: the conductor and the task orchestrators stop, their chats stay saved.
+    pub(super) fn park_orchestrators(&mut self, cx: &mut Context<Self>) {
+        self.close_conductor(cx);
+        let forks: Vec<String> = self.home.forks.keys().cloned().collect();
+        for task in forks {
+            self.stop_fork(&task, cx);
+        }
+    }
+
+    fn close_conductor(&mut self, cx: &mut Context<Self>) {
         self.listen_forget();
         if self.home.conductor.take().is_some() {
             terminal::close(CONDUCTOR);
@@ -962,11 +977,6 @@ impl Root {
         }
         self.home.views.remove(CONDUCTOR);
         self.home.follows = Default::default();
-        self.update_state(cx, |s| {
-            if let Some(h) = s.rest.get_mut("home").and_then(Value::as_object_mut) {
-                h.remove("conductorSession");
-            }
-        });
         cx.notify();
     }
 
@@ -1065,6 +1075,20 @@ impl Root {
             self.cards_from_chat(cx);
             self.listen_tidy(cx);
         }
+        let failed = self.home.conductor.as_ref().filter(|o| pane_id == CONDUCTOR && o.local).and_then(|o| {
+            let st = &o.model.read(cx).state;
+            let error = st.exited.clone().or_else(|| match st.items.last() {
+                Some(Item::Notice { text, error: true, .. }) => Some(text.clone()),
+                _ => None,
+            })?;
+            (o.told.as_ref() != Some(&error)).then_some(error)
+        });
+        if let Some(error) = failed {
+            if let Some(o) = self.home.conductor.as_mut() {
+                o.told = Some(error.clone());
+            }
+            self.local_conductor_failed(&error, cx);
+        }
         // Orchestrators' questions wait for the user (on Home and their phone), unless the
         // conductor works for voice.
         let user_answers = pane_id != CONDUCTOR || !self.home.voice_turn;
@@ -1117,12 +1141,12 @@ impl Root {
     /// Keeps an orchestrator's session id, to resume it after a restart.
     fn remember_session(&mut self, pane_id: &str, session: String, said: bool, cx: &mut Context<Self>) {
         let Some(o) = self.orch_mut(pane_id) else { return };
-        let seen = o.session.replace(session.clone());
+        let (local, seen) = (o.local, o.session.replace(session.clone()));
         let Some(keep) = session_to_keep(seen.as_deref(), &session, said) else { return };
         match home_pane(pane_id) {
             Some(HomePane::Conductor) => {
-                if saved_conductor(&self.state.read(cx).rest) != keep {
-                    self.update_state(cx, |s| set_conductor(&mut s.rest, keep.as_deref()));
+                if saved_session(&self.state.read(cx).rest, local) != keep {
+                    self.update_state(cx, |s| set_session(&mut s.rest, local, keep.as_deref()));
                 }
             }
             Some(HomePane::Task(t)) => {
@@ -1270,7 +1294,11 @@ impl Root {
 
     /// An orchestrator follows `pane_id`: it hears when that agent finishes or needs something.
     pub(super) fn home_owns(&mut self, orch_pane: &str, pane_id: &str, cx: &App) {
-        let status = self.state.read(cx).pane(pane_id).map_or(AgentStatus::Idle, |p| p.status);
+        let (status, hidden) = self.state.read(cx).pane(pane_id).map_or((AgentStatus::Idle, false), |p| (p.status, p.local_only));
+        // Its answers would go into a cloud orchestrator's chat.
+        if hidden && !self.orch(orch_pane).is_some_and(|o| o.local) {
+            return;
+        }
         if let Some(o) = self.orch_mut(orch_pane) {
             o.owned.entry(pane_id.to_string()).or_insert_with(|| Watch::new(status));
         }
@@ -2556,7 +2584,7 @@ pub(super) fn scope_to_workspace(s: &mut AppState, ws_id: &str) -> UserFocus {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, saved_conductor, session_to_keep, set_conductor, AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, CONDUCTOR_ROLE, END_VOICE_MODE, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
+    use super::{AppState, saved_session, session_to_keep, set_session, AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, CONDUCTOR_ROLE, END_VOICE_MODE, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
     use serde_json::json;
 
     fn user(text: &str) -> Item {
@@ -2583,14 +2611,14 @@ mod tests {
     fn the_conductor_session_survives_a_save_and_restore() {
         let mut state = AppState::default();
         state.hydrate(json!({ "workspaces": [crate::model::Workspace { id: "w".into(), ..Default::default() }], "ui": { "home": { "nextTask": 3 } } }));
-        set_conductor(&mut state.rest, Some("77342bb9a276"));
+        set_session(&mut state.rest, false, Some("77342bb9a276"));
         let saved = state.snapshot();
         let mut restored = AppState::default();
         restored.hydrate(saved);
-        assert_eq!(saved_conductor(&restored.rest).as_deref(), Some("77342bb9a276"));
+        assert_eq!(saved_session(&restored.rest, false).as_deref(), Some("77342bb9a276"));
         assert_eq!(restored.rest["home"]["nextTask"], 3);
-        set_conductor(&mut restored.rest, None);
-        assert_eq!(saved_conductor(&restored.rest), None);
+        set_session(&mut restored.rest, false, None);
+        assert_eq!(saved_session(&restored.rest, false), None);
 
         let task = HomeTask { session: Some("abc".into()), ..Default::default() };
         let back: HomeTask = serde_json::from_value(serde_json::to_value(&task).unwrap()).unwrap();
@@ -2909,7 +2937,7 @@ mod tests {
         assert!(remote_pane_open(&t, None, false), "offline: unknown");
         let mut mirror = Mirror { loaded: true, ..Default::default() };
         assert!(!remote_pane_open(&t, Some(&mirror), false));
-        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None };
+        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false };
         mirror.panes.push(pane);
         assert!(remote_pane_open(&t, Some(&mirror), false));
         // Not seen yet: found by its title, or still starting.

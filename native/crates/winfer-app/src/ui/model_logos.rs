@@ -148,6 +148,7 @@ pub fn fetch(slug: &str) -> Result<Option<(String, bool)>, String> {
     if dir.join(format!("{slug}.none")).exists() {
         return Ok(None);
     }
+    winfer_backend::net_lock::check(ICONS, "model logos")?;
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(10))).build().into();
     let _ = std::fs::create_dir_all(&dir);
     for (name, mono) in [(format!("{slug}-color.svg"), false), (format!("{slug}.svg"), true)] {

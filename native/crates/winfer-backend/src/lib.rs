@@ -17,6 +17,7 @@
 #[path = "../../../../src-tauri/src/local_llm.rs"] pub mod local_llm;
 #[path = "../../../../src-tauri/src/mcp.rs"] pub mod mcp;
 #[path = "../../../../src-tauri/src/mobile/mod.rs"] pub mod mobile;
+#[path = "../../../../src-tauri/src/net_lock.rs"] pub mod net_lock;
 #[path = "../../../../src-tauri/src/notify.rs"] pub mod notify;
 #[path = "../../../../src-tauri/src/plugins.rs"] pub mod plugins;
 #[path = "../../../../src-tauri/src/skills.rs"] pub mod skills;

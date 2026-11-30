@@ -18,7 +18,9 @@ mod desktop;
 mod dictation;
 mod fonts;
 mod listen;
+mod local_tier;
 mod local_voice;
+mod measure;
 mod mermaid;
 mod model {
     pub use winfer_core::model::*;
@@ -61,6 +63,7 @@ fn run_subcommand() -> bool {
             mcp::prefer_ask_user();
             mcp::run_stdio()
         }
+        Some("--measure-local-model") => std::process::exit(measure::run(rest)),
         Some("mcp-filter") => std::process::exit(mcp::run_filter(rest)),
         Some("hook") => hooks::run_hook(rest),
         Some("statusline") => usage::run_statusline(),

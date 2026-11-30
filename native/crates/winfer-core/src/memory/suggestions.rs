@@ -23,6 +23,9 @@ pub struct Suggestion {
     pub text: String,
     pub count: u32,
     pub from_screen: bool,
+    /// Saved while "Alles lokal" was on: never given to a cloud model. Sticky, and synced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
     pub confidence: f32,
     pub first_seen_at: u64,
     pub last_seen_at: u64,
@@ -102,6 +105,7 @@ impl SuggestionBuffer {
         scope: Scope,
         from_screen: bool,
         confidence: f32,
+        local_only: bool,
         now_ms: u64,
     ) -> Result<RecordResult, MemoryError> {
         self.prune_expired(now_ms)?;
@@ -119,6 +123,7 @@ impl SuggestionBuffer {
             item.expires_at = now_ms.saturating_add(SUGGESTION_TTL_MS);
             // Screen-derived flag is sticky so screen content can never auto-promote by repeating.
             item.from_screen = item.from_screen || from_screen;
+            item.local_only |= local_only;
             item.confidence = item.confidence.max(confidence);
 
             if !item.from_screen && item.count >= self.repeat_threshold {
@@ -138,6 +143,7 @@ impl SuggestionBuffer {
             text: normalized,
             count: 1,
             from_screen,
+            local_only,
             confidence,
             first_seen_at: now_ms,
             last_seen_at: now_ms,

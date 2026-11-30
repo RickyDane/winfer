@@ -31,6 +31,8 @@ pub enum ReviewStatus {
 
 #[derive(Clone)]
 pub struct Review {
+    /// Of a local-only pane: no writing model summarizes it.
+    pub local_only: bool,
     pub id: String,
     pub pane_id: String,
     pub workspace_id: String,
@@ -271,6 +273,7 @@ impl Root {
         let id = existing.unwrap_or_else(|| crate::model::new_id("rev"));
         let screen = SESSIONS.get(&pane.id).map(|s| s.read_text(60)).unwrap_or_default();
         let review = Review {
+            local_only: pane.local_only,
             id: id.clone(),
             pane_id: pane.id.clone(),
             workspace_id: pane.workspace_id.clone(),
@@ -319,7 +322,7 @@ impl Root {
     }
 
     fn summarize(&mut self, review: Review, diff: String, cx: &mut Context<Self>) {
-        let Some((provider, model)) = self.llm_provider(cx) else {
+        let Some((provider, model)) = self.llm_provider(cx).filter(|_| !review.local_only) else {
             if let Some(r) = self.review_mut(&review.id) {
                 r.summary = Load::Off;
             }
@@ -1229,6 +1232,8 @@ fn remote_review_of(peer: &str, v: &Value) -> Option<Review> {
     };
     let text = |k: &str| v[k].as_str().map(str::to_string);
     Some(Review {
+        // Another machine's review: it isn't summarized here.
+        local_only: false,
         id: format!("{peer}|{rid}"),
         pane_id: text("paneId").unwrap_or_default(),
         workspace_id: text("workspaceId").unwrap_or_default(),

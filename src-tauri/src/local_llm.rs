@@ -30,6 +30,16 @@ fn origin(c: &LocalLlm) -> String {
     format!("{scheme}://{host}{port}")
 }
 
+/// An agent for the model server. While "Alles lokal" is on: no proxy from the environment and
+/// no redirects, so a request can't end up elsewhere than the checked address.
+fn agent(timeout: Option<Duration>) -> ureq::Agent {
+    let mut b = ureq::Agent::config_builder().timeout_global(timeout).timeout_connect(Some(Duration::from_secs(10))).http_status_as_error(false);
+    if crate::net_lock::locked() {
+        b = b.proxy(None).max_redirects(0).max_redirects_will_error(false);
+    }
+    b.build().into()
+}
+
 /// The effort levels a model's chat template takes, per server and model: `Some` once the server
 /// answered (None inside: it doesn't show the template), absent until it has.
 static TEMPLATE_LEVELS: Mutex<Option<HashMap<String, Option<Vec<String>>>>> = Mutex::new(None);
@@ -43,11 +53,8 @@ pub fn template_levels(c: &LocalLlm, model: &str) -> Option<Vec<String>> {
         return known.clone();
     }
     // `/props` sits at the server's root, not under the API path; `model` picks one in router mode.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    crate::net_lock::check(&origin(c), "the local model server").ok()?;
+    let agent = agent(Some(Duration::from_secs(2)));
     // Unreachable: ask again next time, the server may just not be up yet.
     let mut res = with_auth(agent.get(&format!("{}/props", origin(c))).query("model", model), &c.api_key).call().ok()?;
     let json: Value = if res.status().is_success() { res.body_mut().read_json().unwrap_or(Value::Null) } else { Value::Null };
@@ -62,7 +69,8 @@ static WEB_SEARCH: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
 /// POSTs `body` to `path` under the API path and reads the JSON answer, whatever its status.
 fn post_json(c: &LocalLlm, path: &str, body: &Value, timeout: Duration) -> Result<(u16, Value), String> {
     let url = format!("{}/{path}", base_url(c));
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).build().into();
+    crate::net_lock::check(&url, "the local model server")?;
+    let agent = agent(Some(timeout));
     let mut req = agent.post(&url);
     if !c.api_key.trim().is_empty() {
         req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
@@ -179,11 +187,8 @@ fn with_auth(req: ureq::RequestBuilder<ureq::typestate::WithoutBody>, key: &str)
 /// `GET /models` on the configured server (or `c`, to test settings before saving).
 pub fn list(c: &LocalLlm) -> Result<Vec<Model>, String> {
     let url = format!("{}/models", base_url(c));
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(4)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    crate::net_lock::check(&url, "the local model server")?;
+    let agent = agent(Some(Duration::from_secs(4)));
     let mut res = with_auth(agent.get(&url), &c.api_key).call().map_err(|e| format!("couldn't reach {url}: {e}"))?;
     let status = res.status().as_u16();
     let json: Value = res.body_mut().read_json().unwrap_or(Value::Null);
@@ -251,11 +256,8 @@ pub(crate) fn error_message(status: u16, body: &Value) -> String {
 pub(crate) fn open_stream(body: &Value) -> Result<impl std::io::Read + Send + use<>, String> {
     let c = settings();
     let url = format!("{}/responses", base_url(&c));
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    crate::net_lock::check(&url, "the local model server")?;
+    let agent = agent(None);
     let mut req = agent.post(&url).header("Accept", "text/event-stream");
     if !c.api_key.trim().is_empty() {
         req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
