@@ -10,6 +10,7 @@
 pub mod capture;
 pub mod cards;
 pub mod draw;
+pub mod guard;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod place;
@@ -84,8 +85,9 @@ pub trait Platform: Sync {
     fn screens(&self) -> Vec<Screen>;
     fn pointer(&self) -> Option<Point>;
     fn float(&self, window: NativeWindow, kind: Float);
-    /// Lets clicks go through the window to whatever is under it (the drawing overlay's default;
-    /// not used by the bubble).
+    /// Lets clicks go through the window to whatever is under it, or takes them (the drawing
+    /// overlay's only; taking them it stays under the menu bar, so the menu bar item can end it).
+    /// Whoever turns this off needs [`guard`].
     fn set_click_through(&self, window: NativeWindow, through: bool);
     fn frame(&self, window: NativeWindow) -> Option<Rect>;
     fn set_frame(&self, window: NativeWindow, frame: Rect);
@@ -94,12 +96,19 @@ pub trait Platform: Sync {
     fn hide(&self, window: NativeWindow);
     /// Shows it and gives it the keyboard, without activating winfer.
     fn focus(&self, window: NativeWindow);
-    /// The menu bar item with this menu; `None` removes it.
-    fn set_tray(&self, menu: Option<&[MenuLine]>);
+    /// The menu bar item with this menu; `None` removes it. `marking`: it shows that an overlay
+    /// takes the mouse.
+    fn set_tray(&self, menu: Option<&[MenuLine]>, marking: bool);
     /// A menu at the pointer.
     fn popup_menu(&self, menu: &[MenuLine]);
     /// Replaces all global shortcuts. The ones the system refused (taken by another app).
     fn set_hotkeys(&self, keys: &[Hotkey]) -> Vec<u32>;
+    /// Holds Esc as a global shortcut that sends `Event::Hotkey(id)`, on every screen and
+    /// whichever app is in front, or lets go of it (`None`). False: the system refused.
+    fn set_escape(&self, id: Option<u32>) -> bool;
+    /// Once the main thread gets to it: calls `guard::watch().released()`; with `force` it first
+    /// lets clicks through every overlay and takes it off screen. Safe from any thread.
+    fn confirm_release(&self, force: bool);
 }
 
 /// "Can't do that": every platform but macOS.
@@ -126,11 +135,15 @@ impl Platform for Unsupported {
     fn show(&self, _: NativeWindow) {}
     fn hide(&self, _: NativeWindow) {}
     fn focus(&self, _: NativeWindow) {}
-    fn set_tray(&self, _: Option<&[MenuLine]>) {}
+    fn set_tray(&self, _: Option<&[MenuLine]>, _: bool) {}
     fn popup_menu(&self, _: &[MenuLine]) {}
     fn set_hotkeys(&self, keys: &[Hotkey]) -> Vec<u32> {
         keys.iter().map(|k| k.id).collect()
     }
+    fn set_escape(&self, _: Option<u32>) -> bool {
+        false
+    }
+    fn confirm_release(&self, _: bool) {}
 }
 
 pub fn platform() -> &'static dyn Platform {
