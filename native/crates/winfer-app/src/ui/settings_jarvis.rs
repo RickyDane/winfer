@@ -95,7 +95,8 @@ impl Root {
                 p.loaded = true;
                 p.info = info;
                 match list {
-                    Ok(Response::NeverTouch { entries, removed_defaults }) => {
+                    Ok(Response::NeverTouch { entries, removed_defaults, list }) => {
+                        helper::remember_list(&list);
                         p.entries = entries;
                         p.removed = removed_defaults;
                     }
@@ -121,7 +122,12 @@ impl Root {
             let r = backend::background(move || helper::with(|c| c.ui().send(req.clone()))).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
                 match r {
-                    Ok(Response::NeverTouch { entries, removed_defaults }) => {
+                    Ok(Response::NeverTouch { entries, removed_defaults, list }) => {
+                        helper::remember_list(&list);
+                        if let Some(st) = this.desktop.jarvis_page.info.status.as_mut() {
+                            // Saved and sealed by this change: the helper's warning is over.
+                            st.list_warning = None;
+                        }
                         this.desktop.jarvis_page.entries = entries;
                         this.desktop.jarvis_page.removed = removed_defaults;
                         this.desktop.jarvis_page.error = None;
@@ -269,8 +275,11 @@ impl Root {
         }
 
         let error = p.error.clone().map(|e| banner(c.danger, IconName::ShieldQuestionMark, e));
+        // The saved list was changed outside these settings: refused, the defaults apply.
+        let tampered = info.status.as_ref().and_then(|s| s.list_warning.clone()).map(|w| banner(c.warning, IconName::ShieldQuestionMark, w));
         div().flex().flex_col().gap_3()
             .children(error)
+            .children(tampered)
             .child(section(c, "Never touch", Some("apps and sites Jarvis never operates, also not with your yes".into())))
             .child(list)
             .child(section(c, "Permissions", Some("held by the desktop helper, not by winfer".into())))

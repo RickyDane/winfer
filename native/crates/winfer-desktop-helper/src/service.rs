@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 use winfer_core::jarvis_policy::{
@@ -45,30 +45,7 @@ impl Capabilities for Stubs {
     }
 }
 
-/// The never-touch list on disk: only the user's changes (see [`NeverTouchList`]), private to
-/// the user, replaced atomically.
-pub struct ListFile(pub PathBuf);
-
-impl ListFile {
-    pub fn load(&self) -> NeverTouchList {
-        std::fs::read(&self.0).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(NeverTouchList::with_defaults)
-    }
-
-    pub fn save(&self, list: &NeverTouchList) -> io::Result<()> {
-        if let Some(dir) = self.0.parent() {
-            create_private_dir(dir)?;
-        }
-        let tmp = self.0.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(list).map_err(io::Error::other)?)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &self.0)
-    }
-}
+pub use crate::sealed::ListFile;
 
 /// Creates `dir` (and parents) and makes it 0700; refuses a symlink or someone else's folder.
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -97,6 +74,8 @@ pub struct Service<C: Capabilities> {
     clock: Box<dyn Fn() -> u64 + Send>,
     peer_verified: bool,
     asked: VecDeque<(RequestId, ProposedAction)>,
+    /// Why the saved list wasn't used, until the user changes it.
+    list_warning: Option<String>,
 }
 
 pub fn now_ms() -> u64 {
@@ -106,8 +85,9 @@ pub fn now_ms() -> u64 {
 impl<C: Capabilities> Service<C> {
     /// `file`: where the never-touch list lives (`None`: in memory, for tests).
     pub fn new(caps: C, file: Option<ListFile>, peer_verified: bool) -> Self {
-        let list = file.as_ref().map_or_else(NeverTouchList::with_defaults, ListFile::load);
-        Self { policy: Policy::new(list, CapabilityProfile::cloud()), caps, file, clock: Box::new(now_ms), peer_verified, asked: VecDeque::new() }
+        let loaded = file.as_ref().map(ListFile::load);
+        let (list, list_warning) = loaded.map_or_else(|| (NeverTouchList::with_defaults(), None), |l| (l.list, l.warning));
+        Self { policy: Policy::new(list, CapabilityProfile::cloud()), caps, file, clock: Box::new(now_ms), peer_verified, asked: VecDeque::new(), list_warning }
     }
 
     /// A clock of its own (tests).
@@ -129,6 +109,7 @@ impl<C: Capabilities> Service<C> {
                 pid: std::process::id(),
                 peer_verified: self.peer_verified,
                 permissions: self.caps.permissions(),
+                list_warning: self.list_warning.clone(),
             }),
             Request::NeverTouch => self.list(),
             Request::Log { limit } => Response::Log { entries: self.policy.log.recent(limit.min(500)).into_iter().cloned().collect() },
@@ -217,11 +198,14 @@ impl<C: Capabilities> Service<C> {
         {
             return Response::Error { message: format!("couldn't save the never-touch list: {e}") };
         }
+        // Saved and sealed by the user's own change: the warning is over.
+        self.list_warning = None;
         self.list()
     }
 
     fn list(&self) -> Response {
-        Response::NeverTouch { entries: self.policy.never_touch.entries(), removed_defaults: self.policy.never_touch.removed_defaults() }
+        let l = &self.policy.never_touch;
+        Response::NeverTouch { entries: l.entries(), removed_defaults: l.removed_defaults(), list: l.clone() }
     }
 }
 
@@ -355,7 +339,7 @@ mod tests {
     fn the_list_changes_only_through_ui_requests_and_persists() {
         let dir = std::env::temp_dir().join(format!("winfer-helper-test-{}", rand::random::<u64>()));
         let file = dir.join("never-touch.json");
-        let mut s = Service::new(Stubs::default(), Some(ListFile(file.clone())), true);
+        let mut s = Service::new(Stubs::default(), Some(ListFile::new(file.clone(), crate::sealed::MemKey([3; 32]))), true);
         let Response::NeverTouch { entries, .. } = s.handle(Request::NeverTouch) else { panic!() };
         assert!(entries.iter().any(|e| e.id == "1password"));
         // A default goes only with the settings' confirmation.
@@ -363,7 +347,7 @@ mod tests {
         assert!(matches!(s.handle(Request::Ui(UiRequest::Remove { id: "1password".into(), confirmed_default: true })), Response::NeverTouch { .. }));
         assert!(matches!(s.handle(Request::Ui(UiRequest::AddDomain { label: "My bank".into(), domain: "mybank.example".into() })), Response::NeverTouch { .. }));
         // A new helper (after a restart) has the same list.
-        let s2 = Service::new(Stubs::default(), Some(ListFile(file.clone())), true);
+        let s2 = Service::new(Stubs::default(), Some(ListFile::new(file.clone(), crate::sealed::MemKey([3; 32]))), true);
         assert!(s2.policy().never_touch.check_url("https://mybank.example/login").is_some());
         assert!(s2.policy().never_touch.entries().iter().all(|e| e.id != "1password"));
         use std::os::unix::fs::PermissionsExt;

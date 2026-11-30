@@ -9,9 +9,9 @@
 #
 # Signing: macOS ties privacy permissions to the code signature. Ad-hoc signatures change with
 # every build, so Accessibility, Screen Recording and Calendars would be asked for again after
-# each one. With a stable identity they stay: create a self-signed code signing certificate once
-# (Keychain Access → Certificate Assistant → Create a Certificate…, name "winfer dev", type
-# "Code Signing"), and this script uses it (or set WINFER_DEV_SIGN_IDENTITY to another one).
+# each one. With a stable identity they stay: run scripts/dev-signing-cert.sh once (it creates
+# the self-signed "winfer dev" identity), and this script uses it (or set
+# WINFER_DEV_SIGN_IDENTITY to another one).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -59,7 +59,8 @@ if [ -z "$IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null | 
   IDENTITY="winfer dev"
 fi
 if [ -z "$IDENTITY" ]; then
-  echo "dev-app-macos.sh: signing ad hoc; macOS asks for Jarvis's permissions again after each build (see the comment at the top)." >&2
+  echo "dev-app-macos.sh: signing ad hoc; macOS asks for Jarvis's permissions again after each build." >&2
+  echo "  Run scripts/dev-signing-cert.sh once to create a stable \"winfer dev\" signing identity." >&2
   IDENTITY="-"
 fi
 # The helper first, then the app around it.

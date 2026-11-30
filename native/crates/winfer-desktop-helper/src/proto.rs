@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use winfer_core::jarvis_policy::{
-    Channel, ConfirmRequest, Denial, Grant, GrantId, LogEntry, NeverTouchEntry, ProposedAction, RequestId, Turn, Verdict,
+    Channel, ConfirmRequest, Denial, Grant, GrantId, LogEntry, NeverTouchEntry, NeverTouchList, ProposedAction, RequestId, Turn, Verdict,
 };
 
 /// The protocol's version; the app and the helper come from the same build, so they must match.
@@ -127,6 +127,10 @@ pub struct Status {
     /// the per-launch secret only.
     pub peer_verified: bool,
     pub permissions: Vec<(Permission, Access)>,
+    /// The saved never-touch list was refused (changed outside Settings → Jarvis); the defaults
+    /// apply until the user changes the list.
+    #[serde(default)]
+    pub list_warning: Option<String>,
 }
 
 /// The app's requests.
@@ -177,7 +181,8 @@ pub enum UiRequest {
 pub enum Response {
     Welcome { protocol: u32, version: String },
     Status(Status),
-    NeverTouch { entries: Vec<NeverTouchEntry>, removed_defaults: Vec<NeverTouchEntry> },
+    /// The list as shown, and as the app's own copy uses it.
+    NeverTouch { entries: Vec<NeverTouchEntry>, removed_defaults: Vec<NeverTouchEntry>, list: NeverTouchList },
     Log { entries: Vec<LogEntry> },
     Verdict(Verdict),
     /// What a performed action returned.

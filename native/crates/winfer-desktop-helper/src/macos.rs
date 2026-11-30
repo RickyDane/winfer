@@ -38,6 +38,9 @@ unsafe extern "C" {
     fn CFDictionaryCreate(alloc: CFAllocatorRef, keys: *const *const c_void, values: *const *const c_void, n: isize, kcb: *const CFDictionaryCallBacks, vcb: *const CFDictionaryCallBacks) -> CFDictionaryRef;
     fn CFURLCreateFromFileSystemRepresentation(alloc: CFAllocatorRef, buf: *const u8, len: isize, is_dir: u8) -> CFURLRef;
     fn CFRelease(cf: CFTypeRef);
+    fn CFStringCreateWithBytes(alloc: CFAllocatorRef, bytes: *const u8, len: isize, encoding: u32, external: u8) -> CFStringRef;
+    fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
+    fn CFDataGetLength(data: CFDataRef) -> isize;
 }
 
 #[link(name = "Security", kind = "framework")]
@@ -47,6 +50,15 @@ unsafe extern "C" {
     fn SecCodeCheckValidity(code: SecCodeRef, flags: u32, req: SecRequirementRef) -> OSStatus;
     fn SecStaticCodeCreateWithPath(path: CFURLRef, flags: u32, out: *mut SecStaticCodeRef) -> OSStatus;
     fn SecCodeCopyDesignatedRequirement(code: SecStaticCodeRef, flags: u32, req: *mut SecRequirementRef) -> OSStatus;
+    static kSecClass: CFStringRef;
+    static kSecClassGenericPassword: CFStringRef;
+    static kSecAttrService: CFStringRef;
+    static kSecAttrAccount: CFStringRef;
+    static kSecAttrLabel: CFStringRef;
+    static kSecReturnData: CFStringRef;
+    static kSecValueData: CFStringRef;
+    fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+    fn SecItemAdd(attrs: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -215,5 +227,82 @@ impl Capabilities for MacCaps {
 
     fn perform(&mut self, action: &winfer_core::jarvis_policy::ComputerAction) -> Result<serde_json::Value, String> {
         Err(format!("{} isn't available yet", action.kind.tool_name()))
+    }
+}
+
+fn cf_string(s: &str) -> Cf {
+    Cf(unsafe { CFStringCreateWithBytes(kCFAllocatorDefault, s.as_ptr(), s.len() as isize, 0x0800_0100 /* UTF-8 */, 0) })
+}
+
+fn dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Cf {
+    let keys: Vec<CFTypeRef> = pairs.iter().map(|p| p.0).collect();
+    let values: Vec<CFTypeRef> = pairs.iter().map(|p| p.1).collect();
+    Cf(unsafe { CFDictionaryCreate(kCFAllocatorDefault, keys.as_ptr(), values.as_ptr(), pairs.len() as isize, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) })
+}
+
+/// The never-touch list's seal key in the login keychain, in an item the helper creates: its
+/// access list trusts only the helper's own code signature, so another process (a shell, an
+/// agent) reading it gets a macOS prompt instead of the key.
+pub struct KeychainKey {
+    pub service: String,
+    pub account: String,
+    cached: std::sync::Mutex<Option<[u8; 32]>>,
+}
+
+impl KeychainKey {
+    pub fn new(service: &str, account: &str) -> Self {
+        Self { service: service.into(), account: account.into(), cached: std::sync::Mutex::new(None) }
+    }
+
+    fn read(&self) -> Result<Option<[u8; 32]>, String> {
+        let (service, account) = (cf_string(&self.service), cf_string(&self.account));
+        unsafe {
+            let q = dict(&[(kSecClass, kSecClassGenericPassword), (kSecAttrService, service.0), (kSecAttrAccount, account.0), (kSecReturnData, kCFBooleanTrue)]);
+            let mut out: CFTypeRef = std::ptr::null();
+            match SecItemCopyMatching(q.0, &mut out) {
+                0 => {
+                    let data = Cf(out);
+                    let (p, n) = (CFDataGetBytePtr(data.0), CFDataGetLength(data.0));
+                    if n != 32 || p.is_null() {
+                        return Err("the key in the keychain has the wrong size".into());
+                    }
+                    let mut k = [0u8; 32];
+                    k.copy_from_slice(std::slice::from_raw_parts(p, 32));
+                    Ok(Some(k))
+                }
+                -25300 /* errSecItemNotFound */ => Ok(None),
+                s => Err(format!("keychain error {s}")),
+            }
+        }
+    }
+
+    fn create(&self) -> Result<[u8; 32], String> {
+        let mut k = [0u8; 32];
+        k[..16].copy_from_slice(&rand::random::<u128>().to_le_bytes());
+        k[16..].copy_from_slice(&rand::random::<u128>().to_le_bytes());
+        let (service, account, label) = (cf_string(&self.service), cf_string(&self.account), cf_string("winfer Desktop Helper never-touch list key"));
+        unsafe {
+            let data = Cf(CFDataCreate(kCFAllocatorDefault, k.as_ptr(), 32));
+            let attrs = dict(&[(kSecClass, kSecClassGenericPassword), (kSecAttrService, service.0), (kSecAttrAccount, account.0), (kSecAttrLabel, label.0), (kSecValueData, data.0)]);
+            match SecItemAdd(attrs.0, std::ptr::null_mut()) {
+                0 => Ok(k),
+                s => Err(format!("keychain error {s}")),
+            }
+        }
+    }
+}
+
+impl crate::sealed::KeySource for KeychainKey {
+    fn key(&self) -> Result<[u8; 32], String> {
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(k) = *cached {
+            return Ok(k);
+        }
+        let k = match self.read()? {
+            Some(k) => k,
+            None => self.create()?,
+        };
+        *cached = Some(k);
+        Ok(k)
     }
 }

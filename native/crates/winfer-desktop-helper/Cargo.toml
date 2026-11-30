@@ -23,3 +23,5 @@ winfer-core = { path = "../winfer-core" }
 libc = "0.2.190"
 rand = "0.10.3"
 dirs = "7.0.0"
+# The never-touch list's seal (sealed.rs).
+sha2 = "0.11.1"

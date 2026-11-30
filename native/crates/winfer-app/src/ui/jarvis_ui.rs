@@ -427,10 +427,9 @@ fn computer_action(tool: &str, a: &Value) -> Option<ComputerAction> {
 }
 
 impl Root {
+    /// The app's copy of the helper's list (the defaults until the helper has said).
     fn jarvis_list(&mut self) {
-        if !self.desktop.jarvis.list_loaded {
-            self.desktop.jarvis.set_never_touch(helper::never_touch());
-        }
+        self.desktop.jarvis.set_never_touch(helper::never_touch());
     }
 
     /// The never-touch list changed (Settings): the app's copy follows.

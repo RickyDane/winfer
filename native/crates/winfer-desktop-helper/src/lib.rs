@@ -14,6 +14,7 @@ pub mod client;
 pub mod macos;
 pub mod peer;
 pub mod proto;
+pub mod sealed;
 pub mod server;
 pub mod service;
 

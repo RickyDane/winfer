@@ -34,8 +34,29 @@ fn the_app_starts_and_talks_to_the_helper() {
     let sock = l.runtime_dir.join(winfer_desktop_helper::server::SOCKET);
     assert!(Connection::open(&sock, "not-the-secret").is_err());
 
+    // Sealed with a key the helper put in the login keychain: the list survives a restart.
+    let data = root.join("data");
+    let st = std::fs::read_to_string(data.join("never-touch.json")).unwrap();
+    assert!(st.contains("\"mac\""));
     helper.stop();
     assert!(!helper.alive());
+    let mut again = HelperProcess::start(&l).expect("helper starts again");
+    let mut c = again.connect().unwrap();
+    let Response::Status(st) = c.tool().status().unwrap() else { panic!() };
+    assert_eq!(st.list_warning, None);
+    let Response::NeverTouch { list, .. } = c.ui().never_touch().unwrap() else { panic!() };
+    assert!(list.entries().iter().any(|e| e.label == "Bank"));
+    // Edited from outside: refused, the defaults apply, and Settings says why.
+    again.stop();
+    let edited = std::fs::read_to_string(data.join("never-touch.json")).unwrap().replace("com.example.bank", "com.example.other");
+    std::fs::write(data.join("never-touch.json"), edited).unwrap();
+    let mut third = HelperProcess::start(&l).expect("helper starts a third time");
+    let mut c = third.connect().unwrap();
+    let Response::Status(st) = c.tool().status().unwrap() else { panic!() };
+    assert!(st.list_warning.unwrap().contains("refused"));
+    third.stop();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("security").args(["delete-generic-password", "-s", "dev.winfer.desktop-helper.never-touch", "-a"]).arg(&data).output();
     let _ = std::fs::remove_dir_all(root);
 }
 

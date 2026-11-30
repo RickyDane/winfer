@@ -14,7 +14,6 @@ use parking_lot::Mutex;
 use winfer_core::jarvis_policy::NeverTouchList;
 use winfer_desktop_helper::client::{Connection, HelperProcess, Launch};
 use winfer_desktop_helper::proto::Status;
-use winfer_desktop_helper::service::ListFile;
 
 /// Restarts allowed per [`RESTART_WINDOW`].
 const MAX_STARTS: usize = 3;
@@ -73,15 +72,25 @@ fn data_dir(id: &str) -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join(format!("{id}.desktop-helper"))
 }
 
-/// The never-touch list's file, which only the helper writes.
-fn list_file() -> ListFile {
-    ListFile(data_dir(&identifier()).join("never-touch.json"))
+/// The helper's never-touch list as it last said. Its file is sealed with a key only the
+/// helper can read, so the app takes the list from the helper's answers, not the file.
+static LIST: Mutex<Option<NeverTouchList>> = Mutex::new(None);
+
+/// The never-touch list the app's own checks use: the helper's, or the shipped defaults until
+/// it has said (never less than those).
+pub fn never_touch() -> NeverTouchList {
+    LIST.lock().clone().unwrap_or_else(NeverTouchList::with_defaults)
 }
 
-/// The never-touch list as the helper keeps it (read from its file, so it holds even while the
-/// helper isn't running).
-pub fn never_touch() -> NeverTouchList {
-    list_file().load()
+/// The helper answered with its list.
+pub fn remember_list(list: &NeverTouchList) {
+    *LIST.lock() = Some(list.clone());
+}
+
+fn fetch_list() {
+    if let Ok(winfer_desktop_helper::proto::Response::NeverTouch { list, .. }) = with(|c| c.ui().never_touch()) {
+        remember_list(&list);
+    }
 }
 
 /// What the last call saw (never blocks on the helper).
@@ -166,6 +175,7 @@ pub fn with<R>(mut f: impl FnMut(&mut Connection) -> io::Result<R>) -> Result<R,
 
 /// Asks for its status (starting it if needed) and keeps it for [`info`]. Blocks.
 pub fn refresh() -> Info {
+    fetch_list();
     let r = with(|c| c.ui().status());
     if let Ok(winfer_desktop_helper::proto::Response::Status(st)) = r {
         let mut guard = STATE.lock();
@@ -181,6 +191,9 @@ pub fn keep_alive() {
     let wanted = STATE.lock().as_mut().is_some_and(|s| s.wanted && !s.process.as_mut().is_some_and(HelperProcess::alive));
     if wanted {
         refresh();
+    } else if LIST.lock().is_none() {
+        // Desktop mode is on: the helper starts, and the app gets its list.
+        fetch_list();
     }
 }
 

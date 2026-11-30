@@ -45,7 +45,11 @@ fn main() {
     #[cfg(not(target_os = "macos"))]
     let caps = winfer_desktop_helper::service::Stubs::default();
     let rules = PeerRules { uid: unsafe { libc::geteuid() }, require_signature: app.is_some() };
-    let service = Arc::new(Mutex::new(Service::new(caps, Some(ListFile(data.join("never-touch.json"))), app.is_some())));
+    #[cfg(target_os = "macos")]
+    let key = winfer_desktop_helper::macos::KeychainKey::new("dev.winfer.desktop-helper.never-touch", &data.to_string_lossy());
+    #[cfg(not(target_os = "macos"))]
+    let key = winfer_desktop_helper::sealed::MemKey(rand::random());
+    let service = Arc::new(Mutex::new(Service::new(caps, Some(ListFile::new(data.join("never-touch.json"), key)), app.is_some())));
     let listener = server::bind(&runtime).unwrap_or_else(|e| fail(&format!("can't listen in {}: {e}", runtime.display())));
     #[cfg(target_os = "macos")]
     let facts: Arc<dyn Fn(&std::os::unix::net::UnixStream) -> PeerFacts + Send + Sync> = {

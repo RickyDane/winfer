@@ -36,6 +36,68 @@ pub struct Launch {
     pub data_dir: PathBuf,
 }
 
+/// The identity (device, inode) of the socket's folder and of the socket, taken when the helper
+/// said it listens. A process running as the user could otherwise swap the folder (or the
+/// socket in it) for its own and receive the secret and the user's answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    dir: (u64, u64),
+    socket: (u64, u64),
+}
+
+/// The socket's folder and socket as they are now, if they are safe: a real folder (not a
+/// symlink) owned by us with mode 0700, and a socket owned by us that nobody else can open.
+pub fn place_of(socket: &Path) -> Result<Place, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let me = unsafe { libc::geteuid() };
+    let dir = socket.parent().ok_or("the socket has no folder")?;
+    let d = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !d.file_type().is_dir() {
+        return Err(format!("{} isn't a folder (a link?)", dir.display()));
+    }
+    if d.uid() != me {
+        return Err(format!("{} belongs to another user", dir.display()));
+    }
+    if d.mode() & 0o777 != 0o700 {
+        return Err(format!("{} isn't private (mode {:o})", dir.display(), d.mode() & 0o777));
+    }
+    let s = std::fs::symlink_metadata(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+    if !s.file_type().is_socket() {
+        return Err(format!("{} isn't a socket", socket.display()));
+    }
+    if s.uid() != me || s.mode() & 0o077 != 0 {
+        return Err(format!("{} isn't private", socket.display()));
+    }
+    Ok(Place { dir: (d.dev(), d.ino()), socket: (s.dev(), s.ino()) })
+}
+
+/// Whether the socket is still the one the helper made.
+pub fn check_place(expected: &Place, socket: &Path) -> Result<(), String> {
+    let now = place_of(socket)?;
+    if now.dir != expected.dir {
+        return Err("the desktop helper's folder was replaced".into());
+    }
+    if now.socket != expected.socket {
+        return Err("the desktop helper's socket was replaced".into());
+    }
+    Ok(())
+}
+
+/// The pid at the other end of a connected Unix socket.
+#[cfg(target_os = "macos")]
+pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+    (rc == 0).then_some(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn peer_pid(_: &UnixStream) -> Option<i32> {
+    None
+}
+
 /// A running helper.
 pub struct HelperProcess {
     pid: libc::pid_t,
@@ -46,6 +108,7 @@ pub struct HelperProcess {
     /// Started as its own responsible process.
     pub disclaimed: bool,
     exited: bool,
+    place: Option<Place>,
 }
 
 type DisclaimFn = unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
@@ -139,7 +202,7 @@ impl HelperProcess {
         let args = [std::ffi::OsStr::new("--runtime-dir"), launch.runtime_dir.as_os_str(), std::ffi::OsStr::new("--data-dir"), launch.data_dir.as_os_str()];
         let (pid, mut stdin, stdout, disclaimed) = spawn(&launch.exe, &args)?;
         let secret = new_secret();
-        let mut this = Self { pid, _stdin: stdin.try_clone()?, secret: secret.clone(), socket: launch.runtime_dir.join(SOCKET), disclaimed, exited: false };
+        let mut this = Self { pid, _stdin: stdin.try_clone()?, secret: secret.clone(), socket: launch.runtime_dir.join(SOCKET), disclaimed, exited: false, place: None };
         writeln!(stdin, "{secret}")?;
         stdin.flush()?;
         // "ready" on stdout once it listens; read on a thread to bound the wait.
@@ -150,7 +213,16 @@ impl HelperProcess {
             let _ = tx.send(ok);
         });
         match rx.recv_timeout(START_TIMEOUT) {
-            Ok(true) => Ok(this),
+            Ok(true) => match place_of(&this.socket) {
+                Ok(p) => {
+                    this.place = Some(p);
+                    Ok(this)
+                }
+                Err(e) => {
+                    this.stop();
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, e))
+                }
+            },
             _ => {
                 this.stop();
                 Err(io::Error::other("the desktop helper didn't start"))
@@ -175,9 +247,13 @@ impl HelperProcess {
         !self.exited
     }
 
-    /// A new authenticated connection.
+    /// A new authenticated connection: to the socket the helper made, served by the helper
+    /// itself (checked before the secret goes out).
     pub fn connect(&self) -> io::Result<Connection> {
-        Connection::open(&self.socket, &self.secret)
+        let denied = |e: String| io::Error::new(io::ErrorKind::PermissionDenied, e);
+        let place = self.place.as_ref().ok_or_else(|| denied("the desktop helper's socket wasn't checked".into()))?;
+        check_place(place, &self.socket).map_err(denied)?;
+        Connection::open_to(&self.socket, &self.secret, Some(self.pid))
     }
 
     pub fn stop(&mut self) {
@@ -209,7 +285,17 @@ pub struct Connection {
 
 impl Connection {
     pub fn open(socket: &Path, secret: &str) -> io::Result<Self> {
+        Self::open_to(socket, secret, None)
+    }
+
+    /// [`Self::open`], refusing a server that isn't process `server` (where that can be read).
+    pub fn open_to(socket: &Path, secret: &str, server: Option<i32>) -> io::Result<Self> {
         let stream = UnixStream::connect(socket)?;
+        if let (Some(want), Some(got)) = (server, peer_pid(&stream))
+            && want != got
+        {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("the socket is served by pid {got}, not the desktop helper")));
+        }
         stream.set_read_timeout(Some(CALL_TIMEOUT))?;
         stream.set_write_timeout(Some(CALL_TIMEOUT))?;
         let mut c = Self { stream };
@@ -270,5 +356,76 @@ impl UiPort<'_> {
     }
     pub fn log(&mut self, limit: usize) -> io::Result<Response> {
         self.0.call(&Request::Log { limit })
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn setup() -> (PathBuf, PathBuf, std::os::unix::net::UnixListener) {
+        let root = PathBuf::from(format!("/tmp/wdh-place-{}", rand::random::<u32>()));
+        let dir = root.join("run");
+        let l = crate::server::bind(&dir).unwrap();
+        (root, dir.join(SOCKET), l)
+    }
+
+    #[test]
+    fn the_helpers_own_socket_passes() {
+        let (root, sock, _l) = setup();
+        let p = place_of(&sock).unwrap();
+        assert_eq!(check_place(&p, &sock), Ok(()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_swapped_socket_or_folder_is_refused() {
+        let (root, sock, l) = setup();
+        let p = place_of(&sock).unwrap();
+        // Another socket in its place.
+        drop(l);
+        std::fs::remove_file(&sock).unwrap();
+        let _other = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_place(&p, &sock).unwrap_err().contains("socket was replaced"));
+        // The folder moved away and a new one (same name, same mode) put there.
+        let dir = sock.parent().unwrap().to_path_buf();
+        std::fs::rename(&dir, root.join("old")).unwrap();
+        let _l2 = crate::server::bind(&dir).unwrap();
+        assert!(check_place(&p, &sock).unwrap_err().contains("folder was replaced"));
+        // A link to another folder.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(root.join("old"), &dir).unwrap();
+        assert!(check_place(&p, &sock).unwrap_err().contains("isn't a folder"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_open_folder_is_refused() {
+        let (root, sock, _l) = setup();
+        std::fs::set_permissions(sock.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(place_of(&sock).unwrap_err().contains("isn't private"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_server_that_isnt_the_helper_gets_no_secret() {
+        let (root, sock, l) = setup();
+        let t = std::thread::spawn(move || {
+            // Accepts, and reads whatever comes: nothing should.
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+            let mut buf = [0u8; 8];
+            std::io::Read::read(&mut s, &mut buf).unwrap_or(0)
+        });
+        let err = Connection::open_to(&sock, "secret-secret-secret-secret-secret", Some(1)).err().unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        #[cfg(target_os = "macos")]
+        assert_eq!(t.join().unwrap(), 0, "the secret went out");
+        #[cfg(not(target_os = "macos"))]
+        let _ = (err, t);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
