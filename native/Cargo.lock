@@ -11690,6 +11690,7 @@ dependencies = [
  "winfer-backend",
  "winfer-connect",
  "winfer-core",
+ "winfer-desktop-helper",
  "winresource",
  "wry",
 ]
@@ -11773,6 +11774,18 @@ dependencies = [
  "url",
  "winfer-backend",
  "winfer-connect",
+]
+
+[[package]]
+name = "winfer-desktop-helper"
+version = "0.1.101"
+dependencies = [
+ "dirs 7.0.0",
+ "libc",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "winfer-core",
 ]
 
 [[package]]

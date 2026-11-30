@@ -26,6 +26,7 @@ const GROUPS: [(&str, &[Page]); 5] = [
         ("accounts", "Accounts", IconName::Users, "Sign-ins and the accounts winfer switches between."),
         ("ai", "Smart features", IconName::Sparkles, "The model winfer uses for summaries, titles and progress."),
         ("voice", "Voice", IconName::Mic, "Talk to your agents, and have them talk back."),
+        ("jarvis", "Jarvis", IconName::ShieldCheck, "What Jarvis never touches, its permissions and what it did."),
     ]),
     ("Extensions", &[
         ("plugins", "Plugins", IconName::Puzzle, "Panels, tools and agents others built for winfer."),
@@ -717,6 +718,7 @@ impl Root {
                 "diagnostics" => self.page_diagnostics(c, window, cx).into_any_element(),
                 "accounts" => self.page_accounts(c, window, cx).into_any_element(),
                 "voice" => self.page_voice(c, window, cx).into_any_element(),
+                "jarvis" => self.page_jarvis(c, window, cx).into_any_element(),
                 "home" => self.page_home(c, window, cx).into_any_element(),
                 "ai" => self.page_ai(c, window, cx).into_any_element(),
                 "plugins" => self.page_plugins(c, window, cx).into_any_element(),

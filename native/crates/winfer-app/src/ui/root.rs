@@ -125,6 +125,10 @@ pub(super) mod home_nav;
 mod home_view;
 #[path = "desktop/mod.rs"]
 mod desktop_ui;
+#[path = "jarvis_ui.rs"]
+mod jarvis_ui;
+#[path = "settings_jarvis.rs"]
+mod settings_jarvis;
 pub use desktop_ui::starts_hidden;
 
 use agent_api::PendingQuestions;

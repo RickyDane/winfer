@@ -170,6 +170,16 @@ impl Root {
             }
             return Outcome::Done(Ok(list.to_string()));
         }
+        // Jarvis (desktop mode, and computer control): the app checks the call first (jarvis_ui.rs).
+        let gated;
+        let a = match self.jarvis_gate(pane_id, tool, a, window, cx) {
+            Ok(None) => a,
+            Ok(Some(args)) => {
+                gated = args;
+                &gated
+            }
+            Err(reply) => return Outcome::Done(reply),
+        };
         if super::memory_ui::is_tool(tool) {
             return Outcome::Done(self.memory_tool(pane_id, tool, a, cx));
         }
@@ -361,6 +371,12 @@ impl Root {
     /// The calling pane and the workspace its tools work on. Home's orchestrators aren't panes of
     /// any workspace: the conductor works on the workspace it names (`workspace`), else the one
     /// the user is in; a task's orchestrator on its task's workspace.
+    /// The pane a call's `pane` argument names, as `send_to_pane` would find it (Jarvis's gate).
+    pub(super) fn pane_for(&self, pane_id: &str, a: &Value, cx: &App) -> Option<Pane> {
+        let (ws, _) = self.caller(pane_id, a, cx).ok()?;
+        resolve_any(self.state.read(cx), &ws, &a["pane"]).ok().map(|(_, p)| p)
+    }
+
     fn caller(&self, pane_id: &str, a: &Value, cx: &App) -> Result<(Workspace, Pane), String> {
         let s = self.state.read(cx);
         let stand_in = |ws: &Workspace, cwd: String| Pane { id: pane_id.to_string(), provider: "winfer".into(), cwd, workspace_id: ws.id.clone(), ..Default::default() };

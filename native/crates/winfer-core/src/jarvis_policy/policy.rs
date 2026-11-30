@@ -1,5 +1,6 @@
 //! The gate every Jarvis action passes: never-touch list, tier, yes-rule and injection rule.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::action::{PaneKind, ProposedAction, ToolCall};
@@ -12,7 +13,8 @@ use super::never_touch::{BlockReason, NeverTouchList};
 use super::shell::open_targets;
 
 /// What [`Policy::check`] says about a proposed action.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum Verdict {
     /// Go ahead (still pass it through [`Policy::authorize`] right before executing).
     Allow(Assessment),
@@ -23,7 +25,8 @@ pub enum Verdict {
 }
 
 /// Why an action can't run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum Denial {
     /// On the never-touch list (or winfer itself, privacy settings, unreadable browser page).
     Blocked(BlockReason),
@@ -33,6 +36,18 @@ pub enum Denial {
     NeedsConfirmation(Assessment),
     /// The grant didn't fit.
     Approval(ApprovalError),
+}
+
+impl std::fmt::Display for Denial {
+    /// A short English reason, for the model and the user.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blocked(b) => write!(f, "refused: {}", b.reason),
+            Self::NotOffered(r) => write!(f, "not offered: {r}"),
+            Self::NeedsConfirmation(a) => write!(f, "needs the user's confirmation ({})", a.class.describe()),
+            Self::Approval(e) => write!(f, "not confirmed: {e}"),
+        }
+    }
 }
 
 /// Never-touch list, capability profile, approval broker and action log in one place; the

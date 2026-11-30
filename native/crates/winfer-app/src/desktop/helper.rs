@@ -1,0 +1,196 @@
+//! The desktop helper's lifecycle on the app's side (plan 4.2, 4.5; the process itself is the
+//! `winfer-desktop-helper` crate): found inside the bundle (or next to the binary in dev
+//! builds), started on demand as its own responsible process, restarted when it crashed (a few
+//! times a minute at most), and stopped with winfer (it quits on its own when winfer's end of
+//! its stdin closes). Every call blocks on a local socket: call them off the UI thread, except
+//! [`info`], which only reads what the last call saw.
+
+use std::collections::VecDeque;
+use std::io;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use winfer_core::jarvis_policy::NeverTouchList;
+use winfer_desktop_helper::client::{Connection, HelperProcess, Launch};
+use winfer_desktop_helper::proto::Status;
+use winfer_desktop_helper::service::ListFile;
+
+/// Restarts allowed per [`RESTART_WINDOW`].
+const MAX_STARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+/// What the settings show about the helper.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Info {
+    /// Found at all (bundled, or built next to the app in dev builds).
+    pub present: bool,
+    /// Inside the app bundle, so its signature is its own and the app's is checked on connect.
+    pub bundled: bool,
+    pub running: bool,
+    /// Started as its own responsible process (its permissions aren't winfer's).
+    pub disclaimed: bool,
+    pub status: Option<Status>,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    process: Option<HelperProcess>,
+    conn: Option<Connection>,
+    starts: VecDeque<Instant>,
+    /// It was wanted once: a crash brings it back.
+    wanted: bool,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static INFO: Mutex<Option<Info>> = Mutex::new(None);
+
+fn identifier() -> String {
+    winfer_core::backend::identifier()
+}
+
+/// Where the helper is and keeps its things; `None` if there is none (other platforms, or a dev
+/// build without it).
+pub fn launch() -> Option<Launch> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let exe = winfer_desktop_helper::bundled_helper(&exe)
+        .filter(|p| p.exists())
+        .or_else(|| Some(exe.with_file_name(winfer_desktop_helper::HELPER_EXE)).filter(|p| cfg!(debug_assertions) && p.exists()))?;
+    let id = identifier();
+    Some(Launch {
+        exe,
+        // Short: a socket path holds 104 bytes. TMPDIR is the user's own.
+        runtime_dir: std::env::temp_dir().join(format!("wdh-{id}")),
+        data_dir: data_dir(&id),
+    })
+}
+
+fn data_dir(id: &str) -> PathBuf {
+    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join(format!("{id}.desktop-helper"))
+}
+
+/// The never-touch list's file, which only the helper writes.
+fn list_file() -> ListFile {
+    ListFile(data_dir(&identifier()).join("never-touch.json"))
+}
+
+/// The never-touch list as the helper keeps it (read from its file, so it holds even while the
+/// helper isn't running).
+pub fn never_touch() -> NeverTouchList {
+    list_file().load()
+}
+
+/// What the last call saw (never blocks on the helper).
+pub fn info() -> Info {
+    INFO.lock().clone().unwrap_or_else(|| {
+        let l = launch();
+        Info { present: l.is_some(), bundled: l.as_ref().is_some_and(|l| winfer_desktop_helper::containing_app(&l.exe).is_some()), ..Default::default() }
+    })
+}
+
+fn set_info(s: &mut State, status: Option<Status>, error: Option<String>) {
+    let l = launch();
+    let running = s.process.as_mut().is_some_and(HelperProcess::alive);
+    let mut info = INFO.lock();
+    let old = info.take().unwrap_or_default();
+    *info = Some(Info {
+        present: l.is_some(),
+        bundled: l.as_ref().is_some_and(|l| winfer_desktop_helper::containing_app(&l.exe).is_some()),
+        running,
+        disclaimed: s.process.as_ref().is_some_and(|p| p.disclaimed),
+        status: status.or(old.status.filter(|_| running)),
+        error,
+    });
+}
+
+/// Starts it if it isn't running (or crashed), within the restart limit.
+fn ensure(s: &mut State) -> Result<(), String> {
+    s.wanted = true;
+    if s.process.as_mut().is_some_and(HelperProcess::alive) {
+        return Ok(());
+    }
+    s.conn = None;
+    s.process = None;
+    let launch = launch().ok_or("The desktop helper isn't part of this build.")?;
+    let now = Instant::now();
+    s.starts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+    if s.starts.len() >= MAX_STARTS {
+        return Err("The desktop helper keeps stopping; it is started again in a minute.".into());
+    }
+    s.starts.push_back(now);
+    let p = HelperProcess::start(&launch).map_err(|e| format!("Couldn't start the desktop helper: {e}"))?;
+    s.process = Some(p);
+    Ok(())
+}
+
+/// Runs `f` on a connection to the helper, starting (or restarting) it first; one retry on a
+/// broken connection. Blocks.
+pub fn with<R>(mut f: impl FnMut(&mut Connection) -> io::Result<R>) -> Result<R, String> {
+    let mut guard = STATE.lock();
+    let s = guard.get_or_insert_with(State::default);
+    let mut last = String::new();
+    for _ in 0..2 {
+        if let Err(e) = ensure(s) {
+            set_info(s, None, Some(e.clone()));
+            return Err(e);
+        }
+        if s.conn.is_none() {
+            match s.process.as_ref().map(HelperProcess::connect) {
+                Some(Ok(c)) => s.conn = Some(c),
+                Some(Err(e)) => {
+                    last = format!("Couldn't reach the desktop helper: {e}");
+                    continue;
+                }
+                None => continue,
+            }
+        }
+        let conn = s.conn.as_mut().expect("connected");
+        match f(conn) {
+            Ok(r) => {
+                set_info(s, None, None);
+                return Ok(r);
+            }
+            Err(e) => {
+                s.conn = None;
+                last = format!("The desktop helper didn't answer: {e}");
+            }
+        }
+    }
+    set_info(s, None, Some(last.clone()));
+    Err(last)
+}
+
+/// Asks for its status (starting it if needed) and keeps it for [`info`]. Blocks.
+pub fn refresh() -> Info {
+    let r = with(|c| c.ui().status());
+    if let Ok(winfer_desktop_helper::proto::Response::Status(st)) = r {
+        let mut guard = STATE.lock();
+        if let Some(s) = guard.as_mut() {
+            set_info(s, Some(st), None);
+        }
+    }
+    info()
+}
+
+/// Brings it back if it was running once and crashed. Blocks (briefly when nothing's wrong).
+pub fn keep_alive() {
+    let wanted = STATE.lock().as_mut().is_some_and(|s| s.wanted && !s.process.as_mut().is_some_and(HelperProcess::alive));
+    if wanted {
+        refresh();
+    }
+}
+
+/// Stops it (winfer quits).
+pub fn stop() {
+    if let Some(s) = STATE.lock().as_mut() {
+        s.wanted = false;
+        s.conn = None;
+        if let Some(mut p) = s.process.take() {
+            p.stop();
+        }
+    }
+}

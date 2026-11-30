@@ -8,6 +8,7 @@
 //! and y growing downwards (see [`place`] for the math on them).
 
 pub mod cards;
+pub mod helper;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod place;

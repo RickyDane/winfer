@@ -1,0 +1,25 @@
+[package]
+name = "winfer-desktop-helper"
+version.workspace = true
+edition.workspace = true
+
+# The desktop helper (docs/plans/jarvis-desktop.md 4.2, 4.5): a small process of its own, with its
+# own bundle id and signature, that holds Accessibility, Screen Recording and Calendar access so
+# shells and agents started by winfer don't inherit them. It checks every request against the
+# Jarvis policy itself and only takes requests from the winfer app. The library half is the
+# protocol and the app's client; the binary is the helper.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "winfer-desktop-helper"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+winfer-core = { path = "../winfer-core" }
+libc = "0.2.190"
+rand = "0.10.3"
+dirs = "7.0.0"

@@ -126,7 +126,8 @@ impl Root {
             // Whatever was spoken before is over: this one's answer isn't read aloud.
             self.voice.talk.cut();
         }
-        self.orchestrate(text, false, cx)?;
+        let handed = self.jarvis_heard(text.trim(), true, cx);
+        self.orchestrate(&handed, false, cx)?;
         self.home.voice_turn = spoken_waiting;
         self.voice.heard.clear();
         self.voice.asked = Some(text.trim().to_string());
@@ -462,7 +463,9 @@ impl Root {
         if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
             eprintln!("[voice] to Home: {text:?}");
         }
-        if let Err(e) = self.orchestrate(&text, false, cx) {
+        // A yes or no to Jarvis's open question counts here, by the app (jarvis_ui.rs).
+        let handed = self.jarvis_heard(&text, false, cx);
+        if let Err(e) = self.orchestrate(&handed, false, cx) {
             self.toast(format!("Couldn't hand that to Home: {e}"), cx);
             return;
         }
