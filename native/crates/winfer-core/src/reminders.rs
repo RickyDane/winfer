@@ -79,6 +79,26 @@ fn from_local(local: i64, zone: Zone) -> i64 {
     local - zone(guess.div_euclid(1000)) * 1000
 }
 
+/// A local date and time ("YYYY-MM-DD", "HH:MM") of a Unix time in milliseconds.
+pub(crate) fn local_date_time(at: i64, zone: Zone) -> (String, String) {
+    let local = to_local(at, zone);
+    let (y, m, d) = civil_from_days(local.div_euclid(DAY));
+    let minute = local.rem_euclid(DAY) / MINUTE;
+    (format!("{y:04}-{m:02}-{d:02}"), format!("{:02}:{:02}", minute / 60, minute % 60))
+}
+
+/// A date ("YYYY-MM-DD": its midnight, and true) or an ISO 8601 date and time, local unless it
+/// says its offset. Past ones too.
+pub(crate) fn parse_local(text: &str, zone: Zone) -> Option<(i64, bool)> {
+    let text = text.trim();
+    let Some((day, time)) = text.split_once(['T', 't', ' ']) else {
+        return Some((from_local(date(text)?.checked_mul(DAY)?, zone), true));
+    };
+    let (time, offset) = split_offset(time.trim())?;
+    let local = date(day)?.checked_mul(DAY)? + clock(time)? * MINUTE;
+    Some((offset.map_or_else(|| from_local(local, zone), |minutes| local - minutes * MINUTE), false))
+}
+
 /// "17:05" → minutes after midnight, with optional seconds (ignored).
 fn clock(text: &str) -> Option<i64> {
     let parts: Vec<&str> = text.split(':').collect();

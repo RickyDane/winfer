@@ -6,12 +6,12 @@ use super::home::{HomeTask, Stage, Watch, numbered};
 use super::*;
 use crate::code::home_event::SILENT;
 use crate::spoken::{self, Config, Event, Kind};
+use winfer_core::proactive::ci;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
 pub(super) struct SpokenUi {
-    on: bool,
     /// Every agent pane's settled status.
     panes: HashMap<String, Watch>,
     /// Each Home task's last stage.
@@ -26,11 +26,11 @@ fn stage_spoken(before: Option<Stage>, now: Stage, home_answers: bool) -> bool {
 }
 
 impl Root {
-    fn spoken_on(&self, cx: &App) -> bool {
+    pub(super) fn spoken_on(&self, cx: &App) -> bool {
         self.rest_bool("voice", "spokenUpdates", false, cx)
     }
 
-    fn spoken_config(&self, cx: &App) -> Config {
+    pub(super) fn spoken_config(&self, cx: &App) -> Config {
         let s = self.state.read(cx);
         let voice = s.rest.get("voice");
         // The user's own words decide the language: recent task goals and agent prompts.
@@ -46,31 +46,14 @@ impl Root {
         }
     }
 
-    fn speak_events(&self, events: Vec<Event>, cx: &App) {
-        if events.is_empty() {
-            return;
-        }
-        let config = self.spoken_config(cx);
-        for e in events {
-            spoken::push(e, config.clone());
-        }
-    }
-
     /// Once a second: what changed and matters.
     pub(super) fn tick_spoken(&mut self, cx: &mut Context<Self>) {
         #[cfg(debug_assertions)]
         if self.state.read(cx).hydrated {
             self.spoken_demo(cx);
         }
-        let on = self.spoken_on(cx);
-        spoken::set_enabled(on);
-        if !on {
-            if self.spoken.on {
-                self.spoken = SpokenUi { #[cfg(debug_assertions)] demo_started: self.spoken.demo_started, ..Default::default() };
-            }
-            return;
-        }
-        self.spoken.on = true;
+        // Detected either way (the bubble shows them); only spoken with spoken updates on.
+        spoken::set_enabled(self.spoken_on(cx));
         // Home's orchestrators follow these and report through their task instead.
         let followed = self.orchestrated_panes();
         let s = self.state.read(cx);
@@ -112,30 +95,39 @@ impl Root {
             };
             events.push(task_event(t, kind, Some(if t.summary.is_empty() { t.goal.clone() } else { t.summary.clone() })));
         }
-        self.speak_events(events, cx);
+        self.proactive_announce(events, cx);
     }
 
     /// A forked task's orchestrator reported a result.
-    pub(super) fn spoken_task_report(&mut self, task: &HomeTask, text: &str, cx: &App) {
+    pub(super) fn spoken_task_report(&mut self, task: &HomeTask, text: &str, cx: &mut Context<Self>) {
         let text = text.trim();
-        if !self.spoken.on || text.is_empty() || text.trim_end_matches('.').eq_ignore_ascii_case(SILENT) {
+        if text.is_empty() || text.trim_end_matches('.').eq_ignore_ascii_case(SILENT) {
             return;
         }
-        self.speak_events(vec![task_event(task, Kind::TaskReport, Some(text.to_string()))], cx);
+        self.proactive_announce(vec![task_event(task, Kind::TaskReport, Some(text.to_string()))], cx);
     }
 
-    /// An event delivered to Home's orchestrators (call it once per event): reminders are said.
-    pub(super) fn spoken_home_event(&mut self, text: &str, cx: &App) {
-        let Some(kind) = Kind::of_home_event(text) else { return };
-        if !self.spoken.on {
-            return;
-        }
-        let events = spoken::reminders_in(text).map(|about| {
+    /// An event for Home that no orchestrator answers (call it once per event): reminders and
+    /// watcher reports are announced.
+    pub(super) fn spoken_home_event(&mut self, text: &str, cx: &mut Context<Self>) {
+        let event = |kind: Kind, about: &str| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             about.hash(&mut h);
-            Event { kind, source: format!("reminder-{:x}", h.finish()), agent: None, pane: None, task: None, detail: Some(about.to_string()) }
-        });
-        self.speak_events(events.collect(), cx);
+            Event { kind, source: format!("home-{:x}", h.finish()), agent: None, pane: None, task: None, detail: Some(about.to_string()) }
+        };
+        let reminders = spoken::reminders_in(text).filter(|_| Kind::of_home_event(text).is_some()).map(|about| event(Kind::Reminder, about));
+        let watchers = text.lines().filter_map(|line| Some(event(Kind::of_watcher(ci::source_of_report(line)?, true), watcher_label(line))));
+        let events = reminders.chain(watchers).collect();
+        self.proactive_announce(events, cx);
+    }
+}
+
+/// A watcher report's name (else its command): "[winfer] Watcher w1 \"build\" (`make`) …".
+fn watcher_label(line: &str) -> &str {
+    let head = line.split_once(" (`").map_or(line, |(head, _)| head);
+    match head.split_once('"') {
+        Some((_, name)) => name.trim_end().trim_end_matches('"'),
+        None => line.split('`').nth(1).unwrap_or_default(),
     }
 }
 
@@ -214,7 +206,13 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{Stage, stage_spoken};
+    use super::{Stage, stage_spoken, watcher_label};
+
+    #[test]
+    fn a_watcher_is_called_by_its_name() {
+        assert_eq!(watcher_label("[winfer] Watcher [CI failed] w1 \"main CI\" (`gh run watch 1`) exited"), "main CI");
+        assert_eq!(watcher_label("[winfer] Watcher w2 (`make \"all\"`) saw \"done\""), "make \"all\"");
+    }
 
     #[test]
     fn a_stage_change_is_said_once() {

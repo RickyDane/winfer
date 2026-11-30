@@ -73,7 +73,7 @@ pub(super) fn result_badge(c: Colors, r: &Result<String, String>) -> AnyElement 
 }
 
 /// A row inside a card: label and hint on the left, the control on the right.
-fn card_row(c: Colors, label: &str, hint: Option<String>, control: impl IntoElement) -> Div {
+pub(super) fn card_row(c: Colors, label: &str, hint: Option<String>, control: impl IntoElement) -> Div {
     card_row_marked(c, label, None, hint, control)
 }
 
@@ -372,6 +372,7 @@ impl Root {
             .child(self.voice_speak(c, cx))
             .child(section(c, "Speak up on its own", None))
             .child(self.voice_updates(c, cx))
+            .child(self.voice_proactive(c, cx))
     }
 
     /// The wake phrase in use, and whether listening for it is on.
@@ -606,7 +607,7 @@ impl Root {
         let on = self.rest_bool("voice", "spokenUpdates", false, cx);
         let toggle = self.toggle("spoken-updates", on, c, cx, move |this, cx| this.set_rest("voice", "spokenUpdates", json!(!on), cx));
         panel(c).overflow_hidden()
-            .child(card_row_marked(c, "Spoken updates", self.reset_mark("voice.spokenUpdates", c, cx), Some("A short sentence when a task is done, needs you or failed, and for reminders.".into()), toggle))
+            .child(card_row_marked(c, "Spoken updates", self.reset_mark("voice.spokenUpdates", c, cx), Some("A short sentence when a task is done, needs you or failed, and for reminders, CI results and events. What counts and when it stays quiet is set below.".into()), toggle))
             .when(on && self.more.has_fish_key == Some(false), |d| d.child(div().flex().items_center().gap_2().px_4().pb(px(11.0))
                 .child(badge(c.warning, "No key"))
                 .child(div().text_size(px(11.5)).text_color(c.subtle).child("Save a Fish Audio API key in Speak above to hear them."))))

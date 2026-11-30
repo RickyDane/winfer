@@ -8,6 +8,7 @@
 //! replies (text from the Realtime model, spoken sentence by sentence in the same Fish voice). Live
 //! replies come first; a spoken update waits for them, or is dropped once stale.
 
+use winfer_core::proactive::Source;
 use winfer_core::reminders::{PREFIX, is_reminder_event};
 use crate::voice::resample::{Resampler, downmix};
 use regex::Regex;
@@ -59,6 +60,14 @@ pub enum Kind {
     TaskReport,
     /// A reminder delivered to Home ("[winfer] Reminder: …").
     Reminder,
+    /// A calendar event about to start.
+    Calendar,
+    /// A watcher Home started reported, with no conductor to answer it.
+    Watcher,
+    /// An agent's own watcher reported.
+    AgentWatcher,
+    CiFailed,
+    CiPassed,
 }
 
 /// What each fired reminder in a Home event (or a batch of them, one per line) is about.
@@ -83,6 +92,36 @@ impl Kind {
         is_reminder_event(text).then_some(Self::Reminder)
     }
 
+    /// The kind a watcher's report is said as; `home`: Home started it.
+    pub fn of_watcher(source: Source, home: bool) -> Self {
+        match source {
+            Source::CiFailed => Self::CiFailed,
+            Source::CiPassed => Self::CiPassed,
+            _ if home => Self::Watcher,
+            _ => Self::AgentWatcher,
+        }
+    }
+
+    /// What it's about, for its level (`winfer_core::proactive`).
+    pub fn source(self) -> Source {
+        match self {
+            Self::Finished => Source::AgentFinished,
+            Self::NeedsInput => Source::AgentNeedsYou,
+            Self::Failed => Source::AgentFailed,
+            Self::TaskReady => Source::TaskReady,
+            Self::TaskMerged => Source::TaskMerged,
+            Self::TaskNeedsYou => Source::TaskNeedsYou,
+            Self::TaskFailed => Source::TaskFailed,
+            Self::TaskReport => Source::TaskReport,
+            Self::Reminder => Source::Reminder,
+            Self::Calendar => Source::Calendar,
+            Self::Watcher => Source::Watcher,
+            Self::AgentWatcher => Source::AgentWatcher,
+            Self::CiFailed => Source::CiFailed,
+            Self::CiPassed => Source::CiPassed,
+        }
+    }
+
     fn describe(self) -> &'static str {
         match self {
             Self::Finished => "an agent finished its turn",
@@ -94,6 +133,11 @@ impl Kind {
             Self::TaskFailed => "a task failed",
             Self::TaskReport => "a task's orchestrator reported progress or a result",
             Self::Reminder => "a reminder the user set is due (say what it's about)",
+            Self::Calendar => "a calendar event is about to start",
+            Self::Watcher => "something the user waited for happened (a watcher reported)",
+            Self::AgentWatcher => "an agent's watcher reported",
+            Self::CiFailed => "a CI run failed",
+            Self::CiPassed => "a CI run passed",
         }
     }
 }
@@ -200,8 +244,8 @@ impl Coalescer {
         // The ones that matter most first: reminders (never cut off) and what needs the user,
         // then failures, then good news.
         batch.sort_by_key(|e| match e.kind {
-            Kind::Reminder | Kind::NeedsInput | Kind::TaskNeedsYou => 0,
-            Kind::Failed | Kind::TaskFailed => 1,
+            Kind::Reminder | Kind::Calendar | Kind::NeedsInput | Kind::TaskNeedsYou => 0,
+            Kind::Failed | Kind::TaskFailed | Kind::CiFailed => 1,
             _ => 2,
         });
         batch.truncate(MAX_BATCH);
@@ -420,6 +464,22 @@ fn sentence(e: &Event, lang: &str) -> String {
         (Kind::TaskFailed, true) => format!("{task} ist fehlgeschlagen."),
         (Kind::TaskReport, false) => format!("There's news on {task}."),
         (Kind::TaskReport, true) => format!("Es gibt Neuigkeiten zu {task}."),
+        (Kind::Calendar | Kind::Watcher | Kind::AgentWatcher | Kind::CiFailed | Kind::CiPassed, _) => {
+            // An invitation's title or a watcher's name: made speakable.
+            let about: String = e.detail.as_deref().map(sanitize).unwrap_or_default().chars().take(140).collect();
+            let about = about.trim().trim_end_matches(['.', '!', '?']);
+            let lead = match (e.kind, de) {
+                (Kind::Calendar, false) => "Calendar",
+                (Kind::Calendar, true) => "Termin",
+                (Kind::CiFailed, false) => "CI failed",
+                (Kind::CiFailed, true) => "Die CI ist fehlgeschlagen",
+                (Kind::CiPassed, false) => "CI passed",
+                (Kind::CiPassed, true) => "Die CI ist durch",
+                (_, false) => "A watcher reported",
+                (_, true) => "Ein Watcher meldet sich",
+            };
+            if about.is_empty() { format!("{lead}.") } else { format!("{lead}: {about}.") }
+        }
         (Kind::Reminder, _) => {
             // The user's own reminder, made speakable; never an agent's words.
             let about: String = e.detail.as_deref().map(sanitize).unwrap_or_default().chars().take(140).collect();
@@ -445,8 +505,8 @@ pub fn template(batch: &[Event], lang: &str) -> String {
         0 => String::new(),
         1..=3 => shown.iter().map(|e| sentence(e, lang)).collect::<Vec<_>>().join(" "),
         _ => {
-            // Reminders are always said; the rest is counted.
-            let (reminders, rest): (Vec<&Event>, Vec<&Event>) = shown.into_iter().partition(|e| e.kind == Kind::Reminder);
+            // Reminders and events are always said; the rest is counted.
+            let (reminders, rest): (Vec<&Event>, Vec<&Event>) = shown.into_iter().partition(|e| matches!(e.kind, Kind::Reminder | Kind::Calendar));
             let mut said: Vec<String> = reminders.iter().map(|e| sentence(e, lang)).collect();
             if rest.len() <= 1 {
                 said.extend(rest.iter().map(|e| sentence(e, lang)));
@@ -566,7 +626,36 @@ fn clock() -> String {
     format!("{:02}:{:02}:{:02}.{:03}", s / 3600, s / 60 % 60, s % 60, ms % 1000)
 }
 
+/// The batch as one text. Calendar titles come from strangers' invitations: no model reads them,
+/// they're said by the template.
+fn words(batch: &[Event], config: &Config) -> (String, String) {
+    let (calendar, rest): (Vec<Event>, Vec<Event>) = batch.iter().cloned().partition(|e| e.kind == Kind::Calendar);
+    let mut said = vec![template(&calendar, config.lang)];
+    let mut by = "template".to_string();
+    if !rest.is_empty() {
+        let (text, writer) = rewrite(&rest, config).unwrap_or_else(|e| {
+            eprintln!("spoken updates: rewrite failed ({e}); using a template");
+            (template(&rest, config.lang), "fallback".into())
+        });
+        said.push(text);
+        by = writer;
+    }
+    said.retain(|t| !t.is_empty());
+    (said.join(" "), by)
+}
+
 fn speak(batch: &[Event], config: &Config) {
+    // Quiet times, levels and the hourly limit, as they are now.
+    let levels: Vec<_> = batch.iter().map(|e| crate::proactive::level(e.kind.source())).collect();
+    let plan = crate::proactive::admit(&levels);
+    if let Some(why) = plan.quiet {
+        trace(|| format!("quiet ({}): {} not said{}", why.words(), batch.len(), if plan.cue { ", cue played" } else { "" }));
+    }
+    let batch: Vec<Event> = plan.speak.iter().map(|&i| batch[i].clone()).collect();
+    if batch.is_empty() {
+        return;
+    }
+    let batch = batch.as_slice();
     // The user talking over winfer (barge-in) drops this utterance, even before it's audible.
     let mark = crate::playback::stops();
     trace(|| {
@@ -581,13 +670,7 @@ fn speak(batch: &[Event], config: &Config) {
         return;
     };
     let started = Instant::now();
-    let (text, by) = match rewrite(batch, config) {
-        Ok(done) => done,
-        Err(e) => {
-            eprintln!("spoken updates: rewrite failed ({e}); using a template");
-            (template(batch, config.lang), "fallback".into())
-        }
-    };
+    let (text, by) = words(batch, config);
     trace(|| format!("text by {by} ({} ms, {}): {text}", started.elapsed().as_millis(), config.lang));
     if text.is_empty() {
         return;
@@ -1573,6 +1656,14 @@ fn live_coming_locked(q: &Queue<Clip>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_titles_are_said_without_a_model() {
+        let event = Event { kind: Kind::Calendar, source: "c".into(), agent: None, pane: None, task: None, detail: Some("in 10 Minuten, Planung".into()) };
+        // A configured writer isn't asked: there's nothing else in the batch.
+        let config = Config { llm: vec!["claude".into()], lang: "de", ..Default::default() };
+        assert_eq!(words(&[event], &config), ("Termin: in 10 Minuten, Planung.".to_string(), "template".to_string()));
+    }
 
     fn pane(kind: Kind, source: &str, n: usize) -> Event {
         Event { kind, source: source.into(), agent: Some("Claude Code".into()), pane: Some(n), task: None, detail: Some("raw agent text /src/main.rs".into()) }

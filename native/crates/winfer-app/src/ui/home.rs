@@ -22,6 +22,7 @@ use crate::code::state::{CodeState, Item};
 use crate::model::{Pane, Workspace};
 use crate::voice::stream::{Origin, VOICE_PREFIX};
 use crate::voice::{CONDUCTOR, HomePane, home_pane, task_pane};
+use winfer_core::proactive::Level;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -1098,10 +1099,11 @@ impl Root {
                 if origin != Some(Origin::Voice)
                     && let Some(text) = answer
                 {
-                    if speaks_reply(origin) {
-                        self.voice_event_reply(&text, cx);
+                    // What Home says on its own goes by what it's about: heard, shown or only
+                    // kept in the history.
+                    if !speaks_reply(origin) || self.proactive_reply(&text, cx) > Level::Still {
+                        self.orchestrator_says(CONDUCTOR, &text, cx);
                     }
-                    self.orchestrator_says(CONDUCTOR, &text, cx);
                 }
             }
             Some(HomePane::Task(t)) => {

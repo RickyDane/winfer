@@ -16,6 +16,8 @@ pub(super) struct BubbleModel {
     pub mic_open: bool,
     pub muted: bool,
     pub theme: String,
+    /// A proactive message just came in.
+    pub pulse: bool,
 }
 
 pub(super) struct BubbleView {
@@ -61,6 +63,10 @@ impl Render for BubbleView {
             Icon::new(icon).size(px(28.0)).text_color(color).into_any_element()
         };
         let muted = self.model.muted;
+        let pulse = self.model.pulse.then(|| {
+            div().absolute().top(px(2.0)).left(px(2.0)).size(px(68.0)).rounded_full().border_3().border_color(c.accent)
+                .with_animation("bubble-pulse", Animation::new(std::time::Duration::from_millis(1200)).repeat(), |d, t| d.opacity(1.0 - t))
+        });
         let round = div()
             .id("bubble")
             .size(px(68.0))
@@ -129,6 +135,7 @@ impl Render for BubbleView {
                     .border_color(transparent_black())
                     .when(self.model.mic_open, |d| d.border_color(c.success))
                     .child(round)
+                    .children(pulse)
                     .child(mute),
             )
     }
