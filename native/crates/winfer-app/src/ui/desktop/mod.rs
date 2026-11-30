@@ -61,6 +61,8 @@ pub(super) enum Act {
     Dismiss,
     PanelHeight(f32),
     Card(u32, card::CardAct),
+    /// Allow (`true`) or Don't on one of Jarvis's questions.
+    Approve(winfer_core::jarvis_policy::RequestId, bool),
     Sketch(sketch::SketchAct),
 }
 
@@ -125,6 +127,10 @@ pub(super) struct Desktop {
     seen: Option<HashSet<String>>,
     ticks: u32,
     deck: deck::Deck,
+    /// Jarvis's open questions and grants (`jarvis_ui`).
+    pub(super) jarvis: super::jarvis_ui::Approvals,
+    /// Settings → Jarvis (`settings_jarvis`).
+    pub(super) jarvis_page: super::settings_jarvis::JarvisPage,
     overlays: sketch::Overlays,
 }
 
@@ -246,6 +252,7 @@ impl Root {
             platform.set_tray(None, false);
             this.close_companions(cx);
             this.close_card_windows(cx);
+            crate::desktop::helper::stop();
             this.close_overlay_windows(cx);
         })
         .detach();
@@ -299,6 +306,19 @@ impl Root {
             self.desktop.seen = Some(self.state.read(cx).all_panes().map(|p| p.id.clone()).collect());
         }
         self.cards_tick(second, cx);
+        if second {
+            self.jarvis_tick(prefs.on, window, cx);
+        }
+        // A desktop helper that crashed comes back (if it ran before).
+        if prefs.on && self.desktop.ticks.is_multiple_of(5 * (1000 / TICK.as_millis()) as u32) {
+            static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::thread::spawn(|| {
+                    crate::desktop::helper::keep_alive();
+                    CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+        }
         self.overlays_tick(cx);
         if (self.desktop.active || self.has_cards() || self.desktop.overlays.busy()) && (second || self.desktop.screens.is_empty()) {
             self.refresh_screens(cx);
@@ -473,7 +493,11 @@ impl Root {
                 }
                 self.refresh_companions(cx);
             }
-            Pick::Stop => self.stop_voice(cx),
+            Pick::Stop => {
+                self.stop_voice(cx);
+                // Stop also takes back what Jarvis asked to do.
+                self.jarvis_decline_all();
+            }
             Pick::Listen(mode) => {
                 self.set_listen_mode(mode, cx);
                 self.sync_wake(window, cx);
@@ -556,6 +580,10 @@ impl Root {
                 self.refresh_companions(cx);
             }
             Act::Card(id, act) => self.card_act(id, act, window, cx),
+            Act::Approve(id, yes) => {
+                self.jarvis_answer_card(&id, yes, cx);
+                self.refresh_companions(cx);
+            }
             Act::Sketch(act) => self.sketch_act(act, cx),
             Act::PanelHeight(h) => {
                 self.desktop.panel_height = f64::from(h).ceil();
@@ -669,11 +697,26 @@ impl Root {
         }
         self.desktop.speech = speech.clone();
         let talking = self.voice_on() || self.voice_facts().waiting;
+        let confirms: Vec<panel::Confirm> = self.jarvis_cards().into_iter().map(|c| {
+            let r = c.request;
+            let mut detail = r.class.describe().to_string();
+            if !r.place.is_empty() {
+                detail.push_str(&format!(" · {}", r.place));
+            }
+            if let Some(intent) = r.intent.filter(|i| !i.is_empty()) {
+                detail.push_str(&format!(" · why: {intent}"));
+            }
+            panel::Confirm { id: r.id, what: r.what, detail, click_only: r.requirement == winfer_core::jarvis_policy::Requirement::ClickOnly }
+        }).collect();
+        if !confirms.is_empty() {
+            // A question stays up until it is answered or runs out.
+            self.desktop.dismissed = false;
+        }
         let open = model::panel_open(PanelFacts {
             typing: self.desktop.typing,
             expanded: self.desktop.expanded,
-            content: !speech.is_empty(),
-            active: talking || speech.question.is_some() || speech.offer.is_some(),
+            content: !speech.is_empty() || speech.offer.is_some() || !confirms.is_empty(),
+            active: talking || speech.question.is_some() || speech.offer.is_some() || !confirms.is_empty(),
             dismissed: self.desktop.dismissed,
             since_change: self.desktop.changed.map_or(model::LINGER, |t| t.elapsed()),
         });
@@ -697,7 +740,7 @@ impl Root {
         } else {
             Vec::new()
         };
-        let model = PanelModel { speech, turns, expanded: self.desktop.expanded, typing, talking: self.voice_on(), theme: self.state.read(cx).theme.clone() };
+        let model = PanelModel { speech, turns, expanded: self.desktop.expanded, typing, talking: self.voice_on(), theme: self.state.read(cx).theme.clone(), confirms };
         match self.desktop.panel.as_mut() {
             Some((panel, keyboard)) => {
                 if typing && !*keyboard {

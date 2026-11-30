@@ -13,9 +13,58 @@ use gpui_kit::*;
 
 /// Distance from the bottom (px) within which the task log stays pinned to the tail.
 const TASK_LOG_BOTTOM_EPS: f32 = 4.0;
+/// Maximum width (px) of wide modal sheets including `Sheet::TaskLog`.
+const TASK_LOG_SHEET_W: f32 = 560.0;
+/// Vertical padding (px) of the modal scrim (`p_4()` = 16px top + 16px bottom).
+const TASK_LOG_SCRIM_PAD_Y: f32 = 32.0;
+/// Approximate height (px) of the compact `Sheet::TaskLog` title bar ("Task output" + close button).
+const TASK_LOG_TITLE_BAR_H: f32 = 32.0;
+/// Minimum available sheet height (px) required to pin the task log header at the top.
+const TASK_LOG_MIN_FIXED_SHEET_H: f32 = 300.0;
+/// Maximum share of the sheet's height the fixed top chrome (title bar + task header) may occupy.
+const TASK_LOG_MAX_HEADER_SHARE: f32 = 1.0 / 3.0;
 
 fn task_log_at_bottom(offset_y: f32, max_y: f32) -> bool {
     max_y <= TASK_LOG_BOTTOM_EPS || (max_y + offset_y) <= TASK_LOG_BOTTOM_EPS
+}
+
+/// Estimates the rendered height (px) of the compact task log metadata header (status, meta, path).
+pub(super) fn estimate_task_log_header_h(has_task: bool, file: Option<&str>, sheet_w: f32) -> f32 {
+    if !has_task && file.is_none() {
+        return 0.0;
+    }
+    // Bottom padding (`pb_2()` = 8px) + bottom divider (1px) when pinned.
+    let mut h = 9.0;
+    if has_task {
+        // Status row (15.5px) + `gap_0p5()` (2px) + meta row (14.5px).
+        h += 32.0;
+    }
+    if let Some(path) = file {
+        let inner_w = (sheet_w - 24.0).max(160.0);
+        let chars_per_line = (inner_w / 6.2).floor().max(16.0);
+        let lines = (path.chars().count().max(1) as f32 / chars_per_line).ceil();
+        h += lines * 14.0;
+    }
+    h
+}
+
+/// Returns `true` when the TaskLog sheet has enough vertical space to keep its metadata header
+/// fixed at the top while only the log scrolls beneath it.
+pub(super) fn should_fix_task_log_header(available_sheet_h: f32, header_h: f32) -> bool {
+    if !available_sheet_h.is_finite()
+        || !header_h.is_finite()
+        || header_h <= 0.0
+        || available_sheet_h < TASK_LOG_MIN_FIXED_SHEET_H
+    {
+        return false;
+    }
+    TASK_LOG_TITLE_BAR_H + header_h <= available_sheet_h * TASK_LOG_MAX_HEADER_SHARE
+}
+
+struct TaskLogParts {
+    header: Option<AnyElement>,
+    header_est_h: f32,
+    content: AnyElement,
 }
 
 /// Tail-following scroll state for the background task/shell output modal (`Sheet::TaskLog`).
@@ -137,27 +186,19 @@ fn status_glyph(running: bool, icon: IconName, color: Hsla, id: SharedString) ->
 }
 
 impl CodeView {
-    pub(super) fn render_sheet(&mut self, sheet: Sheet, c: Colors, mono: SharedString, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_sheet(&mut self, sheet: Sheet, c: Colors, mono: SharedString, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if matches!(sheet, Sheet::Usage | Sheet::Compaction) {
             return self.render_usage_sheet(c, mono, cx);
         }
         let (title, icon) = title_of(sheet);
-        let body = match sheet {
-            Sheet::Model => self.sheet_models(false, c, cx),
-            Sheet::SubagentModel => self.sheet_models(true, c, cx),
-            Sheet::Effort => self.sheet_effort(c, cx),
-            Sheet::Mode => self.sheet_mode(c, cx),
-            Sheet::Sessions => self.sheet_sessions(c, cx),
-            Sheet::Usage | Sheet::Compaction => unreachable!(),
-            Sheet::Status => self.sheet_status(c, mono.clone(), cx),
-            Sheet::Help => self.sheet_help(c, mono.clone(), cx),
-            Sheet::Mcp => self.sheet_mcp(c, cx),
-            Sheet::Login => self.sheet_login(c),
-            Sheet::Agents => self.sheet_agents(c, cx),
-            Sheet::TaskLog => self.sheet_task_log(c, mono.clone(), cx),
-            Sheet::Btw => self.sheet_btw(c, cx),
-        };
         if matches!(sheet, Sheet::Model | Sheet::SubagentModel | Sheet::Effort | Sheet::Mode) {
+            let body = match sheet {
+                Sheet::Model => self.sheet_models(false, c, cx),
+                Sheet::SubagentModel => self.sheet_models(true, c, cx),
+                Sheet::Effort => self.sheet_effort(c, cx),
+                Sheet::Mode => self.sheet_mode(c, cx),
+                _ => unreachable!(),
+            };
             let st = &self.model.read(cx).state;
             let subtitle = match sheet {
                 Sheet::Effort => effort_label(if st.effort.is_empty() { "default" } else { &st.effort }),
@@ -169,17 +210,60 @@ impl CodeView {
         }
         let wide = matches!(sheet, Sheet::Help | Sheet::Usage | Sheet::TaskLog | Sheet::Model | Sheet::SubagentModel);
         let is_task_log = sheet == Sheet::TaskLog;
-        let task_log_away = if is_task_log {
+        let (fixed_header, body_area): (Option<AnyElement>, AnyElement) = if is_task_log {
             let id = self.model.read(cx).state.log_task.clone();
-            self.task_log_scroll.sync_for_render(id.as_deref())
-        } else {
-            false
-        };
-        let mut scroll_body = div().id("cw-sheet-body").flex_1().min_h_0().overflow_y_scroll().p_3().child(body);
-        if is_task_log {
-            scroll_body = scroll_body.track_scroll(&self.task_log_scroll.handle);
-        }
-        let body_area: AnyElement = if is_task_log {
+            let task_log_away = self.task_log_scroll.sync_for_render(id.as_deref());
+            let pane_w = {
+                let w = self.pane_size.width / px(1.0);
+                if w > 1.0 { w } else { window.viewport_size().width / px(1.0) }
+            };
+            let pane_h = {
+                let h = self.pane_size.height / px(1.0);
+                if h > 1.0 { h } else { window.viewport_size().height / px(1.0) }
+            };
+            let sheet_w = (pane_w - TASK_LOG_SCRIM_PAD_Y).clamp(240.0, TASK_LOG_SHEET_W);
+            let available_sheet_h = (pane_h - TASK_LOG_SCRIM_PAD_Y).max(0.0);
+            let parts = self.sheet_task_log_parts(c, mono.clone(), sheet_w, cx);
+            let pin_header = parts.header.is_some()
+                && should_fix_task_log_header(available_sheet_h, parts.header_est_h);
+            let (fixed_header, scroll_content): (Option<AnyElement>, AnyElement) = if pin_header {
+                let hdr = parts.header.map(|h| {
+                    div()
+                        .flex_shrink_0()
+                        .px_3()
+                        .pt_0()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(c.border)
+                        .debug_selector(|| "cw-task-log-header-fixed".into())
+                        .child(h)
+                        .into_any_element()
+                });
+                (hdr, parts.content)
+            } else {
+                let combined = match parts.header {
+                    Some(h) => div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(div().debug_selector(|| "cw-task-log-header-scroll".into()).child(h))
+                        .child(parts.content)
+                        .into_any_element(),
+                    None => parts.content,
+                };
+                (None, combined)
+            };
+            let scroll_body = div()
+                .id("cw-sheet-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_3()
+                .when(pin_header, |d| d.pt_2())
+                .when(!pin_header, |d| d.pt_1())
+                .pb_3()
+                .track_scroll(&self.task_log_scroll.handle)
+                .child(scroll_content);
             let jump = task_log_away.then(|| {
                 div().absolute().bottom(px(12.0)).left_0().right_0().flex().justify_center().child(
                     div()
@@ -206,7 +290,7 @@ impl CodeView {
                         .with_animation("cw-task-log-jump-in", Animation::new(std::time::Duration::from_millis(180)), |d, t| d.opacity(ease_out(t)).mt(px(6.0 * (1.0 - ease_out(t))))),
                 )
             });
-            div()
+            let area = div()
                 .relative()
                 .flex_1()
                 .min_h_0()
@@ -215,17 +299,55 @@ impl CodeView {
                 .debug_selector(|| "cw-task-log-body".into())
                 .child(scroll_body)
                 .children(jump)
-                .into_any_element()
+                .into_any_element();
+            (fixed_header, area)
         } else {
-            scroll_body.into_any_element()
+            let body = match sheet {
+                Sheet::Sessions => self.sheet_sessions(c, cx),
+                Sheet::Status => self.sheet_status(c, mono.clone(), cx),
+                Sheet::Help => self.sheet_help(c, mono.clone(), cx),
+                Sheet::Mcp => self.sheet_mcp(c, cx),
+                Sheet::Login => self.sheet_login(c),
+                Sheet::Agents => self.sheet_agents(c, cx),
+                Sheet::Btw => self.sheet_btw(c, cx),
+                Sheet::Model | Sheet::SubagentModel | Sheet::Effort | Sheet::Mode | Sheet::Usage | Sheet::Compaction | Sheet::TaskLog => unreachable!(),
+            };
+            (None, div().id("cw-sheet-body").flex_1().min_h_0().overflow_y_scroll().p_3().child(body).into_any_element())
         };
+        let title_bar = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(is_task_log, |d| d.px_3().pt_2().pb_1p5())
+            .when(!is_task_log, |d| d.px_4().py_3())
+            .child(Icon::new(icon).size(px(14.0)).text_color(c.accent))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.0))
+                    .when(is_task_log, |d| d.line_height(px(16.0)))
+                    .text_color(c.fg)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id("cw-sheet-x")
+                    .p_0p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(c.subtle)
+                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_sheet(None, cx)))
+                    .child(Icon::new(IconName::X).size(px(14.0))),
+            );
         let scrim = div().id("cw-sheet-scrim").absolute().top_0().left_0().size_full().flex().items_center().justify_center().bg(Hsla { a: 0.5, ..black() }).p_4().occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.set_sheet(None, cx)))
             .child(
-                rise(div().id("cw-sheet").w(px(if wide { 560.0 } else { 440.0 })).max_w_full().max_h_full().flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg()
+                rise(div().id("cw-sheet").w(px(if wide { TASK_LOG_SHEET_W } else { 440.0 })).max_w_full().max_h_full().flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(div().flex().items_center().gap_2().px_4().py_3().child(Icon::new(icon).size(px(14.0)).text_color(c.accent)).child(div().flex_1().text_size(px(13.0)).text_color(c.fg).child(title))
-                        .child(div().id("cw-sheet-x").p_0p5().rounded_md().cursor_pointer().text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)).on_click(cx.listener(|this, _, _, cx| this.set_sheet(None, cx))).child(Icon::new(IconName::X).size(px(14.0)))))
+                    .child(title_bar)
+                    .children(fixed_header)
                     .child(body_area), SharedString::from(format!("sheet-in-{title}")), 0, 12.0),
             );
         scrim.with_animation(SharedString::from(format!("sheet-scrim-{title}")), Animation::new(std::time::Duration::from_millis(180)), |d, t| d.opacity(t)).into_any_element()
@@ -510,48 +632,103 @@ impl CodeView {
         out.into_any_element()
     }
 
-    /// A task's output: its status line, for subagents the steps it took, then its log or result.
-    fn sheet_task_log(&mut self, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> AnyElement {
+    /// A task's output: its compact metadata header (status, meta, path) separated from its
+    /// scrollable content (for subagents the recent steps, then its log or result).
+    fn sheet_task_log_parts(&mut self, c: Colors, mono: SharedString, sheet_w: f32, cx: &mut Context<Self>) -> TaskLogParts {
         let st = &self.model.read(cx).state;
-        let Some(id) = st.log_task.clone() else { return dim(c, "No task selected.").into_any_element() };
+        let Some(id) = st.log_task.clone() else {
+            return TaskLogParts {
+                header: None,
+                header_est_h: 0.0,
+                content: dim(c, "No task selected.").into_any_element(),
+            };
+        };
         let task = st.tasks.iter().find(|t| t.ev.id == id);
         let output = st.task_output(&id);
         let file = st.task_log.as_ref().filter(|(i, ..)| *i == id).and_then(|(_, _, f)| f.clone());
         let asked = st.task_log.as_ref().is_some_and(|(i, ..)| *i == id);
-        let mut out = div().flex().flex_col().gap_2();
+
+        let header_est_h = estimate_task_log_header_h(task.is_some(), file.as_deref(), sheet_w);
+        let header = (task.is_some() || file.is_some()).then(|| {
+            let mut hdr = div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .debug_selector(|| "cw-task-log-header".into());
+            let mut details = div().flex().flex_col();
+            if let Some(t) = task {
+                let is_board = t.is_swarm_board();
+                let (icon, color, label) = match t.ev.status.as_deref() {
+                    Some("done" | "completed") => (IconName::CircleCheck, c.success, "done"),
+                    Some("waiting") => (IconName::Clock, c.subtle, "waiting"),
+                    Some("failed") => (IconName::CircleX, c.danger, "failed"),
+                    Some("stopped") => (IconName::CircleSlash, c.subtle, "stopped"),
+                    _ => (IconName::LoaderCircle, c.accent, "running"),
+                };
+                let title = if is_board {
+                    match t.ev.title.as_deref().filter(|s| !s.is_empty() && *s != "Swarm") {
+                        Some(name) => format!("Swarm board · {name}"),
+                        None => "Swarm board".to_string(),
+                    }
+                } else {
+                    t.ev.description.clone().or(t.ev.title.clone()).unwrap_or_else(|| id.clone())
+                };
+                let mut meta = vec![label.to_string()];
+                if is_board {
+                    let posts = t.ev.tools.unwrap_or(0);
+                    meta.push(format!("{posts} post{}", if posts == 1 { "" } else { "s" }));
+                } else {
+                    match &t.ev.agent {
+                        Some(a) => meta.push(format!("{a} · {} tools", t.ev.tools.unwrap_or(0))),
+                        None => meta.push("background shell".into()),
+                    }
+                }
+                if let Some(m) = &t.ev.model { meta.push(model_name(m, None)); }
+                meta.push(elapsed(t.elapsed_ms(now_ms())));
+                if let (Some(code), false) = (t.ev.exit_code, t.running()) { meta.push(format!("exit {code}")); }
+                let glyph = status_glyph(label == "running", icon, color, "task-log-sp".into());
+                hdr = hdr.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .line_height(px(15.5))
+                        .child(glyph)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .line_height(px(15.5))
+                                .text_color(c.fg)
+                                .child(title),
+                        ),
+                );
+                details = details.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(14.5))
+                        .text_color(c.subtle)
+                        .child(meta.join(" · ")),
+                );
+            }
+            if let Some(f) = file.as_ref() {
+                details = details.child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(11.0))
+                        .line_height(px(14.0))
+                        .text_color(c.subtle)
+                        .child(f.clone()),
+                );
+            }
+            hdr.child(details).into_any_element()
+        });
+
+        let mut out = div().flex().flex_col().gap_1p5();
         if let Some(t) = task {
             let is_board = t.is_swarm_board();
-            let (icon, color, label) = match t.ev.status.as_deref() {
-                Some("done" | "completed") => (IconName::CircleCheck, c.success, "done"),
-                Some("waiting") => (IconName::Clock, c.subtle, "waiting"),
-                Some("failed") => (IconName::CircleX, c.danger, "failed"),
-                Some("stopped") => (IconName::CircleSlash, c.subtle, "stopped"),
-                _ => (IconName::LoaderCircle, c.accent, "running"),
-            };
-            let title = if is_board {
-                match t.ev.title.as_deref().filter(|s| !s.is_empty() && *s != "Swarm") {
-                    Some(name) => format!("Swarm board · {name}"),
-                    None => "Swarm board".to_string(),
-                }
-            } else {
-                t.ev.description.clone().or(t.ev.title.clone()).unwrap_or_else(|| id.clone())
-            };
-            let mut meta = vec![label.to_string()];
-            if is_board {
-                let posts = t.ev.tools.unwrap_or(0);
-                meta.push(format!("{posts} post{}", if posts == 1 { "" } else { "s" }));
-            } else {
-                match &t.ev.agent {
-                    Some(a) => meta.push(format!("{a} · {} tools", t.ev.tools.unwrap_or(0))),
-                    None => meta.push("background shell".into()),
-                }
-            }
-            if let Some(m) = &t.ev.model { meta.push(model_name(m, None)); }
-            meta.push(elapsed(t.elapsed_ms(now_ms())));
-            if let (Some(code), false) = (t.ev.exit_code, t.running()) { meta.push(format!("exit {code}")); }
-            let glyph = status_glyph(label == "running", icon, color, "task-log-sp".into());
-            out = out.child(div().flex().items_center().gap_1p5().child(glyph).child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c.fg).child(title)))
-                .child(dim(c, meta.join(" · ")));
             if !is_board && t.ev.agent.is_some() && !t.recent_lines.is_empty() {
                 let mut steps = div().flex().flex_col().gap_0p5().font_family(mono.clone()).text_size(px(11.0));
                 let n = t.recent_lines.len();
@@ -559,16 +736,24 @@ impl CodeView {
                     let current = t.running() && i + 1 == n;
                     steps = steps.child(div().flex().gap_1p5().child(div().text_color(c.subtle).child(if current { "›" } else { "·" })).child(div().flex_1().min_w_0().whitespace_normal().text_color(if current { c.fg } else { c.muted }).child(l.clone())));
                 }
-                out = out.child(div().text_size(px(10.5)).text_color(c.subtle).child("RECENT STEPS")).child(steps);
+                out = out.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().text_size(px(10.5)).line_height(px(13.5)).text_color(c.subtle).child("RECENT STEPS"))
+                        .child(steps),
+                );
             }
         }
-        if let Some(f) = file { out = out.child(dim(c, f)); }
-        match output {
+        let content = match output {
             Some(text) => out.child(div().rounded_md().border_1().border_color(c.edge).bg(c.app).p_2().font_family(mono).text_size(px(11.5)).text_color(c.muted).whitespace_normal().child(text)),
             None if task.is_some_and(|t| t.active()) => out.child(dim(c, if task.is_some_and(|t| t.ev.agent.is_some() && t.ev.output_file.is_none()) { "Its result shows here when it finishes." } else if asked { "No output yet." } else { "Loading…" })),
             None => out.child(dim(c, "No output.")),
         }
-        .into_any_element()
+        .into_any_element();
+
+        TaskLogParts { header, header_est_h, content }
     }
 
     fn sheet_btw(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
@@ -586,5 +771,25 @@ impl CodeView {
                 })));
         }
         out.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{estimate_task_log_header_h, should_fix_task_log_header};
+
+    #[test]
+    fn task_log_header_is_fixed_only_with_enough_height() {
+        let header = estimate_task_log_header_h(true, Some("/tmp/bg-1.log"), 560.0);
+        assert!(should_fix_task_log_header(600.0, header));
+        // Short sheet: the header scrolls with the log.
+        assert!(!should_fix_task_log_header(299.0, header));
+        // A header (wrapped path) taking more than a third of the sheet scrolls too.
+        let tall = estimate_task_log_header_h(true, Some(&"/very-long-dir".repeat(60)), 320.0);
+        assert!(!should_fix_task_log_header(320.0, tall));
+        assert!(should_fix_task_log_header(1200.0, tall));
+        // Nothing to pin, or an unknown size.
+        assert!(!should_fix_task_log_header(600.0, estimate_task_log_header_h(false, None, 560.0)));
+        assert!(!should_fix_task_log_header(f32::NAN, header));
     }
 }

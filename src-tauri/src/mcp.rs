@@ -596,15 +596,21 @@ pub fn filtered(server: Server, hidden: &[String]) -> Server {
 
 /// Entry point for `winfer mcp-filter <tools> -- <command> [args]`: runs the MCP server
 /// `command` with stdin passed through and its `tools/list` replies without `tools`
-/// (comma-separated). Exits with the server's exit code.
+/// (comma-separated). With [`GATE_ENV`] set it is also the browser gate: every `tools/call` is
+/// asked of winfer first (see [`BrowserGate`]). Exits with the server's exit code.
 pub fn run_filter(args: &[String]) -> i32 {
     let (Some(hidden), Some("--"), Some(command)) = (args.first(), args.get(1).map(String::as_str), args.get(2)) else {
         eprintln!("usage: winfer mcp-filter <tools> -- <command> [args]");
         return 2;
     };
     let hidden: Vec<String> = hidden.split(',').filter(|t| !t.is_empty()).map(String::from).collect();
+    let gate = gate_env();
     let mut cmd = std::process::Command::new(command);
     cmd.args(&args[3..]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    // The browser server doesn't get winfer's channel.
+    for k in [GATE_ENV, "WINFER_HOOK", "WINFER_TOKEN", "WINFER_PANE_ID"] {
+        cmd.env_remove(k);
+    }
     // From the GUI binary on Windows, a console program (`cmd /c npx`) would open a window.
     let mut child = match crate::env::no_window(&mut cmd).spawn() {
         Ok(child) => child,
@@ -613,21 +619,214 @@ pub fn run_filter(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut to_child = child.stdin.take().expect("piped stdin");
-    // The agent's requests go through as they are; when it closes stdin, so does the server's.
-    std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut to_child);
-    });
+    // `None` once the agent closed its end: the server's stdin closes with it.
+    let to_child = std::sync::Arc::new(Mutex::new(Some(child.stdin.take().expect("piped stdin"))));
+    let send = |to: &Mutex<Option<std::process::ChildStdin>>, line: &str| {
+        if let Some(w) = to.lock().unwrap().as_mut() {
+            let _ = writeln!(w, "{line}");
+        }
+    };
+    let seen = std::sync::Arc::new(Mutex::new(BrowserGate::default()));
+    let out = std::sync::Arc::new(Mutex::new(()));
+    {
+        let (to_child, seen, out) = (to_child.clone(), seen.clone(), out.clone());
+        // The agent's requests go through as they are (calls only once winfer allows them); when
+        // it closes stdin, so does the server's.
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                let Some(env) = gate.clone() else {
+                    send(&to_child, &line);
+                    continue;
+                };
+                let Some((id, tool, args)) = serde_json::from_str::<Value>(&line).ok().as_ref().and_then(BrowserGate::call_of) else {
+                    send(&to_child, &line);
+                    continue;
+                };
+                let question = seen.lock().unwrap().question(&tool, &args);
+                let (to_child, out) = (to_child.clone(), out.clone());
+                // A call may wait for the user's answer: the others go on meanwhile.
+                std::thread::spawn(move || {
+                    let call = Call { id: String::new(), tool: BROWSER_GATE_TOOL.into(), args: question, pane_id: env.2.clone(), cwd: None };
+                    let reply = forward(&env.0, &env.1, &call);
+                    match BrowserGate::verdict(&reply) {
+                        Ok(()) => send(&to_child, &line),
+                        Err(why) => {
+                            let _guard = out.lock().unwrap();
+                            let mut o = std::io::stdout().lock();
+                            let _ = writeln!(o, "{}", BrowserGate::refusal(&id, &why));
+                            let _ = o.flush();
+                        }
+                    }
+                });
+            }
+            to_child.lock().unwrap().take();
+        });
+    }
     let from_child = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
-    let stdout = std::io::stdout();
     for line in from_child.lines().map_while(Result::ok) {
-        let mut out = stdout.lock();
+        let parsed = (line.contains("\"tools\"") || line.contains("Page URL") || line.contains("[ref=")).then(|| serde_json::from_str::<Value>(&line).ok()).flatten();
+        if let Some(v) = &parsed {
+            seen.lock().unwrap().observe(v);
+        }
         // Only a reply that lists tools is rewritten; everything else is passed on byte for byte.
-        let rewritten = line.contains("\"tools\"").then(|| serde_json::from_str::<Value>(&line).ok()).flatten().and_then(|mut v| hide_tools(&mut v, &hidden).then(|| v.to_string()));
-        let _ = writeln!(out, "{}", rewritten.as_deref().unwrap_or(&line));
-        let _ = out.flush();
+        let rewritten = parsed.and_then(|mut v| hide_tools(&mut v, &hidden).then(|| v.to_string()));
+        let _guard = out.lock().unwrap();
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "{}", rewritten.as_deref().unwrap_or(&line));
+        let _ = o.flush();
     }
     child.wait().ok().and_then(|s| s.code()).unwrap_or(1)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The browser gate (docs/plans/jarvis-desktop.md 4.1/4.2): Jarvis's check of the browser tools at
+// the point they run. Home's conductor gets the browser (Playwright's MCP server) behind
+// `winfer mcp-filter` with [`GATE_ENV`] set, whatever backend and model it runs on: every
+// `tools/call` is first asked of the app ([`BROWSER_GATE_TOOL`] over the hook server, with the
+// page the server last reported and the element's label from its last snapshot, not the
+// model's words), which answers "allow" or why not, or holds the call until the user answered
+// its confirmation card. Nothing reached, nothing runs.
+
+/// Set (to the pane id) on the filter that gates its tool calls.
+pub const GATE_ENV: &str = "WINFER_BROWSER_GATE";
+/// The app-side tool the gate asks.
+pub const BROWSER_GATE_TOOL: &str = "__browser_gate";
+/// What the app answers for a call that may run.
+pub const GATE_ALLOW: &str = "allow";
+/// Panes whose browser calls are gated: the native app's Home conductor (Jarvis). Task agents
+/// in panes keep the browser as it is (plan section 8, default 2).
+pub const GATED_PANES: [&str; 1] = ["home-orch"];
+
+/// The hook address, token and pane id of a gating filter.
+fn gate_env() -> Option<(String, String, String)> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    var(GATE_ENV)?;
+    // Gated but without a channel: every call is refused ([`forward`] can't reach winfer).
+    Some((var("WINFER_HOOK").unwrap_or_else(|| "127.0.0.1:9".into()), var("WINFER_TOKEN").unwrap_or_default(), var("WINFER_PANE_ID").unwrap_or_default()))
+}
+
+/// The browser server for a pane: behind the gate for [`GATED_PANES`], else as [`filtered`].
+pub fn browser_server(server: Server, hidden: &[String], pane_id: &str) -> Server {
+    if !GATED_PANES.contains(&pane_id) {
+        return filtered(server, hidden);
+    }
+    let exe = std::env::current_exe().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|_| "winfer".into());
+    let mut args = vec!["mcp-filter".to_string(), hidden.join(","), "--".into(), server.command];
+    args.extend(server.args);
+    let mut env = server.env;
+    env.push((GATE_ENV, pane_id.to_string()));
+    env.push(("WINFER_PANE_ID", pane_id.to_string()));
+    if let Some(hooks) = hooks::server() {
+        env.push(("WINFER_HOOK", hooks.addr.clone()));
+        env.push(("WINFER_TOKEN", hooks.token.clone()));
+    }
+    Server { name: server.name, command: exe, args, env }
+}
+
+/// What the gate saw of the browser: the page its replies last named, and the elements of its
+/// snapshots by ref.
+#[derive(Debug, Default)]
+pub struct BrowserGate {
+    pub page_url: Option<String>,
+    labels: HashMap<String, String>,
+}
+
+impl BrowserGate {
+    /// A `tools/call` request: its JSON-RPC id, tool and arguments.
+    pub fn call_of(message: &Value) -> Option<(Value, String, Value)> {
+        (message["method"] == "tools/call").then(|| (message["id"].clone(), message["params"]["name"].as_str().unwrap_or_default().to_string(), message["params"]["arguments"].clone()))
+    }
+
+    /// What the app is asked about a call.
+    pub fn question(&self, tool: &str, args: &Value) -> Value {
+        let r = args["ref"].as_str().or_else(|| args["target"].as_str()).unwrap_or_default();
+        // A form's fields: each one's label.
+        let fields: Vec<&str> = args["fields"].as_array().into_iter().flatten().filter_map(|f| f["ref"].as_str().or_else(|| f["target"].as_str())).filter_map(|r| self.labels.get(r).map(String::as_str)).collect();
+        let label = self.labels.get(r).cloned().or_else(|| (!fields.is_empty()).then(|| fields.join(", ")));
+        json!({ "tool": tool, "args": args, "pageUrl": self.page_url, "elementLabel": label })
+    }
+
+    /// A message from the browser server: the page and the elements it names.
+    pub fn observe(&mut self, message: &Value) {
+        for c in message["result"]["content"].as_array().into_iter().flatten() {
+            let Some(text) = c["text"].as_str() else { continue };
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(url) = t.strip_prefix("- Page URL:") {
+                    self.page_url = Some(url.trim().to_string());
+                } else if let Some((before, after)) = t.split_once("[ref=") {
+                    let Some(r) = after.split(']').next() else { continue };
+                    let label = before.trim().trim_start_matches("- ").trim_end_matches(':').trim();
+                    if !label.is_empty() {
+                        self.labels.insert(r.to_string(), label.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The app's answer: `Ok` runs the call; `Err` says why not (and an app that couldn't be
+    /// reached, or didn't answer, refuses).
+    pub fn verdict(reply: &Reply) -> Result<(), String> {
+        if reply.ok && reply.text == GATE_ALLOW {
+            Ok(())
+        } else if reply.text.trim().is_empty() {
+            Err("Refused: winfer didn't allow this browser action.".into())
+        } else {
+            Err(reply.text.clone())
+        }
+    }
+
+    /// The agent's reply for a refused call.
+    pub fn refusal(id: &Value, why: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": why }], "isError": true } })
+    }
+}
+
+#[cfg(test)]
+mod browser_gate_tests {
+    use super::*;
+
+    #[test]
+    fn it_reads_the_page_and_the_elements_from_the_servers_replies() {
+        let mut g = BrowserGate::default();
+        g.observe(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "### Page\n- Page URL: https://mail.example.com/compose\n- Page Title: Mail\n### Snapshot\n```yaml\n- generic [ref=e1]:\n  - textbox \"To\" [ref=e4]\n  - button \"Send\" [ref=e9] [cursor=pointer]\n```" }] } }));
+        assert_eq!(g.page_url.as_deref(), Some("https://mail.example.com/compose"));
+        let q = g.question("browser_click", &json!({ "element": "the issues tab", "ref": "e9" }));
+        assert_eq!(q["elementLabel"], "button \"Send\"");
+        assert_eq!(q["pageUrl"], "https://mail.example.com/compose");
+        let q = g.question("browser_fill_form", &json!({ "fields": [{ "ref": "e4", "value": "x" }] }));
+        assert_eq!(q["elementLabel"], "textbox \"To\"");
+        // A navigation's reply moves the page on.
+        g.observe(&json!({ "result": { "content": [{ "type": "text", "text": "- Page URL: https://www.paypal.com/\n" }] } }));
+        assert_eq!(g.page_url.as_deref(), Some("https://www.paypal.com/"));
+    }
+
+    #[test]
+    fn only_an_allow_runs_the_call() {
+        assert_eq!(BrowserGate::verdict(&Reply { ok: true, text: GATE_ALLOW.into() }), Ok(()));
+        assert!(BrowserGate::verdict(&Reply { ok: true, text: "refused: never touch PayPal".into() }).unwrap_err().contains("PayPal"));
+        // winfer not reached (fail closed).
+        assert!(BrowserGate::verdict(&Reply { ok: false, text: "couldn't reach winfer: refused".into() }).is_err());
+        assert!(BrowserGate::verdict(&Reply { ok: false, text: String::new() }).is_err());
+        let r = BrowserGate::refusal(&json!(7), "no");
+        assert_eq!(r["id"], 7);
+        assert_eq!(r["result"]["isError"], true);
+        assert!(BrowserGate::call_of(&json!({ "method": "tools/list", "id": 1 })).is_none());
+        let (id, tool, args) = BrowserGate::call_of(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "browser_click", "arguments": { "ref": "e1" } } })).unwrap();
+        assert_eq!((id, tool.as_str(), args["ref"].as_str()), (json!(3), "browser_click", Some("e1")));
+    }
+
+    #[test]
+    fn only_the_conductor_is_gated() {
+        let pw = || Server { name: "winfer-browser", command: "npx".into(), args: vec!["-y".into(), "@playwright/mcp@latest".into()], env: Vec::new() };
+        let gated = browser_server(pw(), &[], "home-orch");
+        assert_eq!(gated.args[..3], ["mcp-filter".to_string(), String::new(), "--".to_string()]);
+        assert!(gated.env.iter().any(|(k, v)| *k == GATE_ENV && v == "home-orch"));
+        let task = browser_server(pw(), &[], "p-123");
+        assert_eq!(task.command, "npx");
+        assert!(!task.env.iter().any(|(k, _)| *k == GATE_ENV));
+    }
 }
 
 /// Formats `servers` (`name → { command, args, env }` or `{ url, headers }`) as Antigravity's

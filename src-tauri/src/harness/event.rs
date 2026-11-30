@@ -89,6 +89,8 @@ pub struct Approval {
     /// The plan file a plan-mode hand-over (Claude Code's ExitPlanMode) asks to approve, for the
     /// app to show in its file viewer.
     pub plan_file: Option<String>,
+    /// The call's arguments (an MCP tool's own arguments), for apps that decide by them.
+    pub input: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

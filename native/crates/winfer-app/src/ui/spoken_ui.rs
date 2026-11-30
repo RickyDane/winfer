@@ -31,6 +31,7 @@ impl Root {
     }
 
     pub(super) fn spoken_config(&self, cx: &App) -> Config {
+        self.apply_voice_engine(cx);
         let s = self.state.read(cx);
         let voice = s.rest.get("voice");
         // The user's own words decide the language: recent task goals and agent prompts.
@@ -41,7 +42,8 @@ impl Root {
             voice: spoken::Voices::from_settings(voice).for_language(lang).to_string(),
             model: voice.and_then(|v| v["fishModel"].as_str()).unwrap_or_default().trim().to_string(),
             llm: self.llm_providers(cx),
-            llm_off: voice.and_then(|v| v["writer"].as_str()) == Some("off"),
+            // Everything on this machine: no model in the cloud words the updates either.
+            llm_off: voice.and_then(|v| v["writer"].as_str()) == Some("off") || crate::local_voice::all_local(),
             lang,
         }
     }
@@ -54,6 +56,7 @@ impl Root {
         }
         // Detected either way (the bubble shows them); only spoken with spoken updates on.
         spoken::set_enabled(self.spoken_on(cx));
+        self.apply_voice_engine(cx);
         // Home's orchestrators follow these and report through their task instead.
         let followed = self.orchestrated_panes();
         let s = self.state.read(cx);

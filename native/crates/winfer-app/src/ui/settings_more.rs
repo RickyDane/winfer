@@ -79,7 +79,7 @@ pub(super) fn card_row(c: Colors, label: &str, hint: Option<String>, control: im
 }
 
 /// [`card_row`] with a reset mark after the label.
-fn card_row_marked(c: Colors, label: &str, mark: Option<AnyElement>, hint: Option<String>, control: impl IntoElement) -> Div {
+pub(super) fn card_row_marked(c: Colors, label: &str, mark: Option<AnyElement>, hint: Option<String>, control: impl IntoElement) -> Div {
     div().flex().items_center().gap_4().px_4().py(px(11.0))
         .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
             .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.to_string()).children(mark))
@@ -121,6 +121,7 @@ struct Inputs {
 #[derive(Default)]
 pub(super) struct MoreSettings {
     inputs: Option<Inputs>,
+    pub(super) local_voice: super::local_voice_ui::LocalVoiceUi,
     has_key: Option<bool>,
     voice_result: Option<Result<String, String>>,
     /// A Fish Audio API key is saved; what saving it or the Test did; the Test is running.
@@ -362,6 +363,7 @@ impl Root {
     /// Settings → Voice: one page, in the order a request travels.
     pub(super) fn page_voice(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.more_inputs(window, cx);
+        self.apply_voice_engine(cx);
         div().flex().flex_col().gap_4().pt(px(20.0))
             .child(self.voice_hero(c, cx))
             .child(section(c, "Listen", Some("your microphone, the wake phrase, the shortcut".into())))
@@ -369,7 +371,8 @@ impl Root {
             .child(section(c, "Desktop companion", Some("Jarvis in a bubble on your desktop".into())))
             .child(self.voice_desktop(c, cx))
             .child(self.voice_think(c, cx))
-            .child(section(c, "Speak", Some("Fish Audio".into())))
+            .child(section(c, "Speak", Some("Fish Audio, or a voice on this computer".into())))
+            .when(crate::local_voice::SUPPORTED, |d| d.child(self.voice_local(c, cx)))
             .child(self.voice_speak(c, cx))
             .child(section(c, "Speak up on its own", None))
             .child(self.voice_updates(c, cx))
@@ -386,11 +389,11 @@ impl Root {
         let mono = crate::fonts::mono(cx);
         // Unknown until the keychain and Codex have been asked.
         let ready = self.voice_ready(cx);
-        let text_only = self.more.has_fish_key == Some(false);
+        let text_only = self.voiceless();
         let (phrase, wake) = self.wake_phrase_on(cx);
         let keys = commands::keys_for(&Command::LiveVoice, self.state.read(cx));
         let (dot, state) = match ready {
-            Some(true) if text_only => (c.warning, "ready · text only, no Fish Audio key"),
+            Some(true) if text_only => (c.warning, "ready · text only, no voice (see Speak below)"),
             Some(true) => (c.success, "ready"),
             Some(false) => (c.warning, "not set up yet"),
             None => (c.muted, "checking…"),
@@ -402,12 +405,17 @@ impl Root {
                     .child(assistant_name(&phrase))
                     .child(div().size(px(7.0)).rounded_full().bg(dot))
                     .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(dot).child(state)))
-                .child(div().text_size(px(12.0)).text_color(c.subtle).child("Hears you, answers aloud in your Fish voice and operates winfer."))
+                .child(div().text_size(px(12.0)).text_color(c.subtle).child("Hears you, answers aloud and operates winfer."))
                 .child(div().flex().flex_wrap().items_center().gap_1().text_size(px(12.0)).text_color(c.subtle)
                     .child("Start it with")
                     .when(wake, |d| d.child(div().text_color(c.fg).child(format!("“{phrase}”"))).child(","))
                     .child("the wave button in the title bar")
                     .when_some(keys, |d, k| d.child("or").child(super::settings_kit::kbd(c, &mono, &k)))))
+    }
+
+    /// Nothing to speak with, in either language (once the keychain has been asked).
+    fn voiceless(&self) -> bool {
+        self.more.has_fish_key.is_some_and(|key| ["de", "en"].iter().all(|lang| crate::local_voice::plan_for(lang, key) == crate::local_voice::Plan::Silent))
     }
 
     /// Listen: the microphone, the wake phrase and the shortcut.
@@ -641,9 +649,9 @@ impl Root {
         let toggle = self.toggle("spoken-updates", on, c, cx, move |this, cx| this.set_rest("voice", "spokenUpdates", json!(!on), cx));
         panel(c).overflow_hidden()
             .child(card_row_marked(c, "Spoken updates", self.reset_mark("voice.spokenUpdates", c, cx), Some("A short sentence when a task is done, needs you or failed, and for reminders, CI results and events. What counts and when it stays quiet is set below.".into()), toggle))
-            .when(on && self.more.has_fish_key == Some(false), |d| d.child(div().flex().items_center().gap_2().px_4().pb(px(11.0))
-                .child(badge(c.warning, "No key"))
-                .child(div().text_size(px(11.5)).text_color(c.subtle).child("Save a Fish Audio API key in Speak above to hear them."))))
+            .when(on && self.voiceless(), |d| d.child(div().flex().items_center().gap_2().px_4().pb(px(11.0))
+                .child(badge(c.warning, "No voice"))
+                .child(div().text_size(px(11.5)).text_color(c.subtle).child("Save a Fish Audio API key or download a local voice in Speak above to hear them."))))
     }
 
     /// Settings → Home → Task agent: the agent tasks' agents run as, or the orchestrators pick.

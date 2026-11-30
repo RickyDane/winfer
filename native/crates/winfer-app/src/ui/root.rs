@@ -75,6 +75,8 @@ mod failover;
 mod usage_page;
 #[path = "settings_more.rs"]
 mod settings_more;
+#[path = "local_voice_ui.rs"]
+mod local_voice_ui;
 #[path = "settings_resets.rs"]
 pub mod settings_resets;
 #[path = "settings_plugins.rs"]
@@ -131,6 +133,10 @@ pub(super) mod home_nav;
 mod home_view;
 #[path = "desktop/mod.rs"]
 mod desktop_ui;
+#[path = "jarvis_ui.rs"]
+mod jarvis_ui;
+#[path = "settings_jarvis.rs"]
+mod settings_jarvis;
 pub use desktop_ui::starts_hidden;
 
 use agent_api::PendingQuestions;

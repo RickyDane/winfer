@@ -17,6 +17,7 @@ OUT="target/bundle"
 APP="$OUT/winfer.app"
 NAME="winfer-native_${VERSION}_macos-$ARCH"
 cargo build --release -p winfer-app --bin winfer-native --target "$TARGET"
+cargo build --release -p winfer-desktop-helper --bin winfer-desktop-helper --target "$TARGET"
 rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$TARGET/release/winfer-native" "$APP/Contents/MacOS/winfer"
 cp ../src-tauri/icons/icon.icns "$APP/Contents/Resources/icon.icns"
@@ -36,19 +37,65 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>winfer uses the microphone for voice input and live voice.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>winfer turns what you say into text, on this Mac, when you dictate a message or listen for the wake phrase.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start.</string>
-  <key>NSCalendarsUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start.</string>
 </dict></plist>
 PLIST
 
+# The desktop helper (docs/plans/jarvis-desktop.md 4.2): its own bundle id and signature, so the
+# permissions it holds (Accessibility, Screen Recording, Calendars, Automation) are its own and
+# shells and agents started by winfer don't inherit them. The app starts it as its own
+# responsible process; it takes requests only from this app's signature.
+HELPER="$APP/Contents/Helpers/WinferDesktopHelper.app"
+mkdir -p "$HELPER/Contents/MacOS"
+cp "target/$TARGET/release/winfer-desktop-helper" "$HELPER/Contents/MacOS/winfer-desktop-helper"
+write_helper_plist() { # <bundle id> <version>
+  cat > "$HELPER/Contents/Info.plist" <<HPLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>winfer Desktop Helper</string>
+  <key>CFBundleDisplayName</key><string>winfer Desktop Helper</string>
+  <key>CFBundleIdentifier</key><string>$1</string>
+  <key>CFBundleExecutable</key><string>winfer-desktop-helper</string>
+  <key>CFBundleShortVersionString</key><string>$2</string>
+  <key>CFBundleVersion</key><string>$2</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>LSUIElement</key><true/>
+  <!-- Accessibility and Screen Recording have no usage text of their own: winfer's
+       Settings → Jarvis explains them and opens the right System Settings pane. -->
+  <key>NSAppleEventsUsageDescription</key><string>Jarvis controls other apps with AppleScript when you ask it to, and never touches the apps on its never-touch list.</string>
+  <key>NSCalendarsUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start, and to plan your day.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>winfer reads your calendar to tell you about upcoming events when you ask or before they start, and to plan your day.</string>
+</dict></plist>
+HPLIST
+}
+write_helper_plist dev.winfer.native.desktop-helper "$VERSION"
+HELPER_ENTITLEMENTS="$OUT/helper-entitlements.plist"
+cat > "$HELPER_ENTITLEMENTS" <<ENT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <!-- Apple Events under the hardened runtime. -->
+  <key>com.apple.security.automation.apple-events</key><true/>
+  <!-- EventKit under the hardened runtime. -->
+  <key>com.apple.security.personal-information.calendars</key><true/>
+</dict></plist>
+ENT
+
+# The helper first, then the app around it (the app's seal covers the signed helper).
 if [ "$IDENTITY" = "-" ]; then
-  # Ad-hoc (an unsigned arm64 binary won't run).
-  codesign --force --deep --sign - "$APP"
+  # Ad-hoc (an unsigned arm64 binary won't run). Permissions given to ad-hoc builds are tied to
+  # this exact build.
+  codesign --force --sign - "$HELPER"
+  codesign --force --sign - "$APP"
 else
   # Developer ID: the hardened runtime and a secure timestamp, which notarization requires; the
-  # entitlements keep the microphone and the calendar working under the hardened runtime.
+  # entitlements keep the microphone (the app) and the calendar (the helper, which alone reads it)
+  # working under the hardened runtime.
+  codesign --force --options runtime --timestamp --entitlements "$HELPER_ENTITLEMENTS" --sign "$IDENTITY" "$HELPER"
   codesign --force --options runtime --timestamp --entitlements scripts/Entitlements.plist --sign "$IDENTITY" "$APP"
 fi
+rm -f "$HELPER_ENTITLEMENTS"
 
 if [ "${WINFER_NOTARIZE:-}" = 1 ]; then
   if [ -n "${APPLE_API_KEY:-}" ]; then

@@ -9,6 +9,7 @@
 
 pub mod capture;
 pub mod cards;
+pub mod helper;
 pub mod draw;
 pub mod guard;
 #[cfg(target_os = "macos")]
