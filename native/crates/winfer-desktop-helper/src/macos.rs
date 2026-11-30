@@ -157,6 +157,11 @@ fn check_peer(fd: RawFd, req: &AppRequirement) -> Signature {
     }
 }
 
+/// Whether the helper may use Accessibility (read other apps' elements, send input).
+pub fn ax_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
 /// The permissions as macOS reports them for this process.
 pub struct MacCaps;
 
@@ -234,12 +239,16 @@ impl Capabilities for MacCaps {
         serde_json::from_str(&json).map_err(|e| format!("Couldn't read the calendar: {e}"))
     }
 
-    fn resolve(&self, _: &mut winfer_core::jarvis_policy::ComputerAction) {
-        // Phase 5b reads the target from the accessibility tree here.
+    fn resolve(&self, action: &mut winfer_core::jarvis_policy::ComputerAction) {
+        crate::macos_computer::resolve(action, unsafe { AXIsProcessTrusted() });
     }
 
-    fn perform(&mut self, action: &winfer_core::jarvis_policy::ComputerAction) -> Result<serde_json::Value, String> {
-        Err(format!("{} isn't available yet", action.kind.tool_name()))
+    fn perform(&mut self, action: &winfer_core::jarvis_policy::ComputerAction, list: &winfer_core::jarvis_policy::NeverTouchList) -> Result<serde_json::Value, crate::service::CapError> {
+        crate::macos_computer::perform(action, list)
+    }
+
+    fn locate(&self, action: &winfer_core::jarvis_policy::ComputerAction) -> Option<crate::computer::Frame> {
+        crate::macos_computer::locate(action, unsafe { AXIsProcessTrusted() })
     }
 }
 

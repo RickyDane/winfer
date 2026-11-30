@@ -78,7 +78,7 @@ const LOCAL_TOOLS: &[&str] = &[
     "desktop_move",
     "desktop_draw",
     "computer_apps",
-    "computer_open",
+    "computer_open_app",
     "computer_focus",
     "computer_ui_tree",
     "computer_screen_text",
@@ -197,7 +197,7 @@ mod tests {
             "desktop_show",
             "desktop_draw",
             "computer_apps",
-            "computer_open",
+            "computer_open_app",
             "computer_focus",
             "computer_ui_tree",
             "computer_screen_text",
@@ -274,10 +274,10 @@ mod tests {
             assert_eq!(local.admits(&c).is_ok(), ok, "{c:?}");
             assert!(CapabilityProfile::cloud().admits(&c).is_ok());
         }
-        let open = |url: &str| ComputerAction { kind: ComputerKind::Open, target: Target { url: Some(url.into()), ..Default::default() }, intent: String::new(), text: None };
+        let open = |url: &str| ComputerAction { kind: ComputerKind::Open, target: Target { url: Some(url.into()), ..Default::default() }, intent: String::new(), text: None, args: serde_json::Value::Null };
         assert!(local.admits_computer(&open("https://example.com")).is_err());
         assert!(local.admits_computer(&open("file:///Users/me/a.html")).is_ok());
-        let click = ComputerAction { kind: ComputerKind::Click, target: Target::default(), intent: String::new(), text: None };
+        let click = ComputerAction { kind: ComputerKind::Click, target: Target::default(), intent: String::new(), text: None, args: serde_json::Value::Null };
         assert!(local.admits_computer(&click).is_err());
         assert!(CapabilityProfile::cloud().admits_computer(&click).is_ok());
     }

@@ -11,12 +11,26 @@ use winfer_core::jarvis_policy::{
     CapabilityProfile, ComputerAction, Denial, NeverTouchList, Policy, ProposedAction, RequestId, Verdict,
 };
 
+use crate::computer::{Frame, required};
 use crate::proto::{Access, Permission, Request, Response, Status, UiRequest};
 use winfer_core::proactive::calendar::CalEvent;
 
-/// What only the helper's permissions can do. Phase 5a fills in the permission queries; the
-/// actions answer "not yet" until later phases bring screenshots, the UI tree, input and the
-/// calendar.
+/// Why a capability didn't act.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapError {
+    /// The helper lacks this permission.
+    Missing(Permission),
+    Failed(String),
+}
+
+impl From<String> for CapError {
+    fn from(s: String) -> Self {
+        Self::Failed(s)
+    }
+}
+
+/// What only the helper's permissions can do: permission queries, the calendar, and computer
+/// control (screenshots, the UI tree, input, opening apps, OCR).
 pub trait Capabilities: Send {
     fn permissions(&self) -> Vec<(Permission, Access)>;
     /// Shows the system prompt for `permission` where macOS has one.
@@ -24,7 +38,12 @@ pub trait Capabilities: Send {
     /// Reads the actual target of `action` (app, window, address, element) from the screen, so
     /// the policy checks what really is there and not what the model claimed.
     fn resolve(&self, action: &mut ComputerAction);
-    fn perform(&mut self, action: &ComputerAction) -> Result<Value, String>;
+    /// Runs an authorized action. `list`: the never-touch list (what pictures leave out).
+    fn perform(&mut self, action: &ComputerAction, list: &NeverTouchList) -> Result<Value, CapError>;
+    /// Where `action` (resolved) will land, for the overlay.
+    fn locate(&self, _action: &ComputerAction) -> Option<Frame> {
+        None
+    }
     /// The calendar's events overlapping `from`…`to` (Unix milliseconds). Blocks.
     fn calendar_events(&self, _from: i64, _to: i64) -> Result<Vec<CalEvent>, String> {
         Err("The calendar is only available on macOS.".into())
@@ -47,8 +66,8 @@ impl Capabilities for Stubs {
         Err("can't ask for permissions here".into())
     }
     fn resolve(&self, _: &mut ComputerAction) {}
-    fn perform(&mut self, action: &ComputerAction) -> Result<Value, String> {
-        Err(format!("{} isn't available yet", action.kind.tool_name()))
+    fn perform(&mut self, action: &ComputerAction, _: &NeverTouchList) -> Result<Value, CapError> {
+        Err(CapError::Failed(format!("{} isn't available on this platform", action.kind.tool_name())))
     }
     fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalEvent>, String> {
         Ok(self.events.iter().filter(|e| e.end > from && e.start < to).cloned().collect())
@@ -129,6 +148,9 @@ impl<C: Capabilities> Service<C> {
             Request::Log { limit } => Response::Log { entries: self.policy.log.recent(limit.min(500)).into_iter().cloned().collect() },
             Request::Check { mut action, turn } => {
                 if let ProposedAction::Computer(c) = &mut action {
+                    if let Some(r) = self.missing(c.kind) {
+                        return r;
+                    }
                     self.caps.resolve(c);
                 }
                 let verdict = self.policy.check(&action, &turn.turn(), now);
@@ -145,6 +167,9 @@ impl<C: Capabilities> Service<C> {
                 let ProposedAction::Computer(mut c) = action else {
                     return Response::Error { message: "the helper only performs computer actions".into() };
                 };
+                if let Some(r) = self.missing(c.kind) {
+                    return r;
+                }
                 // At the actual target, right before acting.
                 self.caps.resolve(&mut c);
                 let action = ProposedAction::Computer(c);
@@ -152,15 +177,40 @@ impl<C: Capabilities> Service<C> {
                     Err(d) => Response::Denied(d),
                     Ok(_) => {
                         let ProposedAction::Computer(c) = &action else { unreachable!() };
-                        match self.caps.perform(c) {
+                        match self.caps.perform(c, &self.policy.never_touch) {
                             Ok(result) => Response::Done { result },
-                            Err(reason) => Response::Unavailable { reason },
+                            Err(CapError::Missing(permission)) => Self::missing_response(permission),
+                            Err(CapError::Failed(reason)) => Response::Unavailable { reason },
                         }
                     }
                 }
             }
+            Request::Locate { action } => {
+                let ProposedAction::Computer(mut c) = action else { return Response::Located { frame: None } };
+                self.caps.resolve(&mut c);
+                // Nothing about never-touch windows, not even where they are.
+                if self.policy.never_touch.check(&c).is_some() {
+                    return Response::Located { frame: None };
+                }
+                Response::Located { frame: self.caps.locate(&c) }
+            }
             Request::Ui(ui) => self.ui(ui, now),
         }
+    }
+
+    /// A permission `kind` needs that the helper doesn't hold (Automation is asked per app when
+    /// used, so it isn't checked up front).
+    fn missing(&self, kind: winfer_core::jarvis_policy::ComputerKind) -> Option<Response> {
+        let have = self.caps.permissions();
+        required(kind)
+            .iter()
+            .filter(|p| **p != Permission::Automation)
+            .find(|p| have.iter().find(|(q, _)| q == *p).is_none_or(|(_, a)| *a != Access::Granted))
+            .map(|p| Self::missing_response(*p))
+    }
+
+    fn missing_response(permission: Permission) -> Response {
+        Response::Missing { permission, reason: format!("the winfer Desktop Helper isn't allowed {} (System Settings → Privacy & Security → {})", permission.label(), permission.label()) }
     }
 
     fn ui(&mut self, req: UiRequest, now: u64) -> Response {
@@ -234,13 +284,16 @@ mod tests {
 
     struct Fake {
         done: Vec<String>,
+        /// Performs that got the never-touch list.
+        lists: usize,
+        permissions: Vec<(Permission, Access)>,
         /// What `resolve` finds on screen, whatever the request said.
         actual: Option<Target>,
     }
 
     impl Capabilities for Fake {
         fn permissions(&self) -> Vec<(Permission, Access)> {
-            vec![(Permission::Accessibility, Access::Granted)]
+            self.permissions.clone()
         }
         fn request_permission(&self, _: Permission) -> Result<(), String> {
             Ok(())
@@ -250,16 +303,20 @@ mod tests {
                 action.target = t.clone();
             }
         }
-        fn perform(&mut self, action: &ComputerAction) -> Result<Value, String> {
+        fn perform(&mut self, action: &ComputerAction, list: &NeverTouchList) -> Result<Value, CapError> {
             self.done.push(action.kind.tool_name().into());
+            self.lists += usize::from(list.check_app(Some("com.1password.1password"), None).is_some());
             Ok(json!({ "ok": true }))
+        }
+        fn locate(&self, _: &ComputerAction) -> Option<Frame> {
+            Some(Frame { x: 1.0, y: 2.0, w: 3.0, h: 4.0 })
         }
     }
 
     fn service(actual: Option<Target>) -> (Service<Fake>, Arc<AtomicU64>) {
         let t = Arc::new(AtomicU64::new(1_000));
         let clock = t.clone();
-        (Service::new(Fake { done: vec![], actual }, None, true).with_clock(move || clock.load(Ordering::SeqCst)), t)
+        (Service::new(Fake { done: vec![], lists: 0, permissions: vec![(Permission::Accessibility, Access::Granted)], actual }, None, true).with_clock(move || clock.load(Ordering::SeqCst)), t)
     }
 
     fn click(label: &str, app: &str) -> ProposedAction {
@@ -268,6 +325,7 @@ mod tests {
             target: Target { bundle_id: Some(app.into()), app_name: Some("Mail".into()), role: Some("AXButton".into()), label: Some(label.into()), ..Default::default() },
             intent: "send the reply".into(),
             text: None,
+            args: serde_json::Value::Null,
         })
     }
 
@@ -385,6 +443,54 @@ mod tests {
         // Capabilities without a calendar say so.
         let (mut none, _) = service(None);
         assert!(matches!(none.handle(Request::CalendarEvents { from: 0, to: 1 }), Response::Error { .. }));
+    }
+
+    fn computer(kind: ComputerKind, bundle: &str) -> ProposedAction {
+        ProposedAction::Computer(ComputerAction {
+            kind,
+            target: Target { bundle_id: Some(bundle.into()), app_name: Some("App".into()), ..Default::default() },
+            intent: "look".into(),
+            text: None,
+            args: serde_json::Value::Null,
+        })
+    }
+
+    #[test]
+    fn missing_permissions_are_named_before_anything_is_asked_or_done() {
+        let (mut s, _) = service(None);
+        // Screenshots need Screen Recording, which this helper doesn't hold.
+        let shot = computer(ComputerKind::Screenshot, "com.apple.TextEdit");
+        for req in [Request::Check { action: shot.clone(), turn: TurnInfo::default() }, Request::Perform { action: shot.clone(), turn: TurnInfo::default(), grant: None }] {
+            assert!(matches!(s.handle(req), Response::Missing { permission: Permission::ScreenRecording, .. }));
+        }
+        assert!(s.caps.done.is_empty());
+        let Response::Log { entries } = s.handle(Request::Log { limit: 10 }) else { panic!() };
+        assert!(entries.is_empty(), "nothing to log: nothing was decided");
+        // Opening an app needs nothing; it runs with the list at hand.
+        s.caps.permissions = vec![(Permission::Accessibility, Access::Denied)];
+        assert!(matches!(perform(&mut s, &computer(ComputerKind::Open, "com.apple.TextEdit"), None), Response::Done { .. }));
+        assert!(matches!(perform(&mut s, &computer(ComputerKind::Click, "com.apple.TextEdit"), None), Response::Missing { permission: Permission::Accessibility, .. }));
+        assert_eq!(s.caps.lists, 1);
+    }
+
+    #[test]
+    fn requests_are_routed_through_the_policy() {
+        let (mut s, _) = service(None);
+        s.caps.permissions = vec![(Permission::Accessibility, Access::Granted), (Permission::ScreenRecording, Access::Granted)];
+        // Reading the screen of an ordinary app runs and is logged.
+        assert!(matches!(perform(&mut s, &computer(ComputerKind::UiTree, "com.apple.TextEdit"), None), Response::Done { .. }));
+        assert!(matches!(perform(&mut s, &computer(ComputerKind::Screenshot, "com.apple.TextEdit"), None), Response::Done { .. }));
+        // Never-touch apps: no tree, no picture, no focus, no input, whatever the grant.
+        for kind in [ComputerKind::UiTree, ComputerKind::Screenshot, ComputerKind::ScreenText, ComputerKind::Open, ComputerKind::Focus, ComputerKind::Type, ComputerKind::Click, ComputerKind::Script] {
+            let a = computer(kind, "com.1password.1password");
+            assert!(matches!(perform(&mut s, &a, None), Response::Denied(Denial::Blocked(_))), "{kind:?}");
+            assert!(matches!(s.handle(Request::Locate { action: a }), Response::Located { frame: None }));
+        }
+        assert_eq!(s.caps.done, vec!["computer_ui_tree", "computer_screenshot"]);
+        let Response::Log { entries } = s.handle(Request::Log { limit: 100 }) else { panic!() };
+        assert!(entries.iter().any(|e| matches!(e.decision, LogDecision::Blocked { .. }) && e.tool == "computer_open_app"));
+        // An allowed action says where it lands.
+        assert!(matches!(s.handle(Request::Locate { action: computer(ComputerKind::Click, "com.apple.TextEdit") }), Response::Located { frame: Some(_) }));
     }
 
     #[test]

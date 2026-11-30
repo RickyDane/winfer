@@ -39,5 +39,5 @@ pub use class::{ActionClass, Assessment, Channel, Effect, Requirement};
 pub use classify::{classify, reads_untrusted};
 pub use domain::{UrlInfo, host_matches, normalize_domain, parse_url};
 pub use log::{ActionLog, DEFAULT_LOG_CAPACITY, LogDecision, LogEntry};
-pub use never_touch::{BlockKind, BlockReason, Category, ListError, NeverTouchEntry, NeverTouchList};
+pub use never_touch::{BlockKind, BlockReason, Category, ListError, NeverTouchEntry, NeverTouchList, is_browser};
 pub use policy::{Denial, Policy, Verdict};

@@ -10,8 +10,11 @@
 //! Jarvis policy itself and takes requests only from the winfer app.
 
 pub mod client;
+pub mod computer;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "macos")]
+pub mod macos_computer;
 pub mod peer;
 pub mod proto;
 pub mod sealed;

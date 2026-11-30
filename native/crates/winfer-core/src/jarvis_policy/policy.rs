@@ -233,6 +233,7 @@ mod tests {
             target: Target { label: Some(label.into()), bundle_id: Some(bundle.into()), element: Some("e7".into()), ..Default::default() },
             intent: "do it".into(),
             text: None,
+            args: Value::Null,
         })
     }
 

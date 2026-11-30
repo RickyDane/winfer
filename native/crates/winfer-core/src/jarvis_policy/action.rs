@@ -60,6 +60,11 @@ pub struct ComputerAction {
     /// (`action`, e.g. `AXPress`) or script source (`script`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Where and how, beyond the target: the point of a coordinate click, scroll amounts, the
+    /// area of a screenshot, the tree's limits. Part of the fingerprint, so a grant is for
+    /// exactly these.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub args: Value,
 }
 
 /// The `computer_*` tools.
@@ -76,6 +81,7 @@ pub enum ComputerKind {
     Scroll,
     Drag,
     Action,
+    #[serde(alias = "open_app")]
     Open,
     Apps,
     Focus,
@@ -96,7 +102,7 @@ impl ComputerKind {
             Self::Scroll => "computer_scroll",
             Self::Drag => "computer_drag",
             Self::Action => "computer_action",
-            Self::Open => "computer_open",
+            Self::Open => "computer_open_app",
             Self::Apps => "computer_apps",
             Self::Focus => "computer_focus",
             Self::Script => "computer_script",
@@ -306,6 +312,7 @@ mod tests {
                 target: Target { label: Some("Send".into()), element: Some(element.into()), ..Default::default() },
                 intent: "send".into(),
                 text: None,
+                args: serde_json::Value::Null,
             })
         };
         assert_ne!(click("e1").fingerprint(), click("e2").fingerprint());
@@ -318,6 +325,7 @@ mod tests {
             target: Target { label: Some("Password".into()), secure_field: true, app_name: Some("Safari".into()), ..Default::default() },
             intent: "sign in".into(),
             text: Some("hunter2".into()),
+            args: serde_json::Value::Null,
         });
         assert!(!typed.describe_what(false).contains("hunter2"));
         assert!(typed.describe_what(false).contains("7 characters"));

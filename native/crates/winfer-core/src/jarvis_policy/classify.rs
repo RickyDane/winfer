@@ -625,7 +625,7 @@ mod tests {
     }
 
     fn computer(kind: ComputerKind, target: Target, intent: &str, text: Option<&str>) -> ProposedAction {
-        ProposedAction::Computer(ComputerAction { kind, target, intent: intent.into(), text: text.map(str::to_string) })
+        ProposedAction::Computer(ComputerAction { kind, target, intent: intent.into(), text: text.map(str::to_string), args: Value::Null })
     }
 
     fn button(label: &str, bundle: &str) -> Target {
