@@ -3,14 +3,15 @@
 //! waits for a reset, and Home's `failover_agent` tool. Terminal panes move in `accounts`.
 
 use super::accounts::{ACCOUNT_PROVIDERS, default_account};
-use super::home::{Activity, TaskMode, address, find_task};
-use super::usage::{Account, Snapshot, UsageWindow, failover_target, has_usage_left, left_now, model_provider, tightest, usage_key};
+use super::home::{Activity, TaskMode, address, chat_stop_text, find_task};
+use super::usage::{Account, OUT_LEFT, Snapshot, UsageWindow, failover_target, has_usage_left, left_now, model_provider, tightest, usage_key};
 use super::*;
 use crate::code::protocol::Cmd;
 use crate::voice::{HomePane, home_pane, task_pane};
 use serde_json::json;
 use std::collections::HashMap;
 use winfer_backend::accounts as backend_accounts;
+use winfer_core::quota::{is_quota_stop, quota_stop, vendor, wait_text};
 
 fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
@@ -246,6 +247,46 @@ impl Root {
         }
     }
 
+    /// A terminal pane on its way to another account.
+    pub(super) fn moving_off(&self, id: &str) -> bool {
+        self.failover.moving.contains(id) || self.failover.waiting.contains_key(id)
+    }
+
+    /// What to tell an orchestrator about an agent (a pane, or a Home orchestrator) stopped at
+    /// its provider's usage limit or quota; None when it isn't, or is moving off it.
+    pub(super) fn quota_stop_of(&self, id: &str, cx: &App) -> Option<String> {
+        if self.moving_off(id) || self.unit_activity(id, cx) != Some(Activity::Limited) {
+            return None;
+        }
+        let now = now_ms();
+        let pane = self.state.read(cx).pane(id);
+        let (text, model, paused) = match self.code_models.get(id).cloned().or_else(|| self.home_model(id)) {
+            Some(chat) => {
+                let st = &chat.read(cx).state;
+                (chat_stop_text(st)?, st.model.clone(), st.paused_until)
+            }
+            None => {
+                let pane = pane?;
+                let tail = SESSIONS.get(id)?.read_text(12);
+                let model = pane.model.as_ref().map_or_else(|| pane.provider.clone(), |m| format!("{}/{m}", pane.provider));
+                (is_quota_stop(&tail).then_some(tail)?, model, None)
+            }
+        };
+        let account = self.agent_account(id, cx);
+        // When the text doesn't say: the session's own wait, else the account's reading.
+        let reset = quota_stop(&text, now, minute_of_day(now))
+            .and_then(|q| q.reset_in_ms)
+            .or_else(|| paused.map(|at| at as f64 - now))
+            .or_else(|| {
+                let (_, current) = account.as_ref()?;
+                let w = tightest(self.usage.snapshots.get(&usage_key(current)), now).filter(|w| left_now(w, now) <= OUT_LEFT)?;
+                w.resets_at.map(|r| r - now)
+            })
+            .filter(|ms| *ms > 0.0);
+        let next = account.as_ref().map(|(provider, current)| (self.state.read(cx).provider_name(provider), failover_target(provider, current, &self.usage.accounts, &self.usage.snapshots, now).map(|a| a.label.clone())));
+        Some(stop_text(&model, reset, next.as_ref().map(|(name, to)| (name.as_str(), to.as_deref()))))
+    }
+
     fn fail_over(&mut self, id: &str, name: &str, cx: &mut Context<Self>) -> Result<String, Blocked> {
         // A WinferCode session (or orchestrator) takes the order only while its process runs.
         let model = self.code_models.get(id).cloned().or_else(|| self.home_model(id));
@@ -267,10 +308,32 @@ impl Root {
     }
 }
 
+/// The local time of day now, in minutes.
+fn minute_of_day(now: f64) -> Option<u32> {
+    let local = super::usage::local_time(now);
+    let (hour, minute) = local.rsplit_once(' ')?.1.split_once(':')?;
+    Some(hour.parse::<u32>().ok()? * 60 + minute.parse::<u32>().ok()?)
+}
+
+/// The body of a quota event. `accounts`: the provider's name and the account failover would
+/// move to (None: no other has usage); None for providers without accounts.
+fn stop_text(model: &str, reset_in: Option<f64>, accounts: Option<(&str, Option<&str>)>) -> String {
+    let reset = reset_in.map_or_else(|| "reset time unknown".to_string(), |ms| format!("resets in {}", wait_text(ms)));
+    let next = match accounts {
+        Some((_, Some(to))) => format!("Account failover possible: failover_agent moves it to “{to}”."),
+        Some((name, None)) => format!("No account failover: no other {name} account has usage left."),
+        None => "No account failover: this provider has no other account.".to_string(),
+    };
+    format!("{} quota reached ({reset}). Model {model}. {next}", vendor(model))
+}
+
 #[cfg(test)]
 mod tests {
     // Named, not `*`: gpui's `test` macro would shadow `#[test]`.
-    use super::{Account, Blocked, HashMap, Snapshot, Target, UsageWindow, Value, choose, ends_wait, json, out_until, parse_target};
+    use super::{Account, Activity, Blocked, HashMap, Snapshot, Target, UsageWindow, Value, chat_stop_text, choose, ends_wait, json, out_until, parse_target, stop_text};
+    use super::super::home::ended_activity;
+    use crate::code::home_event::{self, HomeEvent};
+    use crate::code::state::{CodeState, Item};
 
     const NOW: f64 = 1_800_000_000_000.0;
     const HOUR: f64 = 3_600_000.0;
@@ -285,6 +348,30 @@ mod tests {
 
     fn reading(key: &str, used: f64) -> (String, Snapshot) {
         (key.into(), Snapshot { provider: key.into(), windows: vec![window("session", used)], at: NOW, reset_credits: None, resets: Vec::new() })
+    }
+
+    #[test]
+    fn a_quota_event_names_the_model_reset_and_failover() {
+        let what = stop_text("agy/gemini-4-neon", Some(73.0 * HOUR + 57.0 * 60_000.0 + 49_000.0), None);
+        assert_eq!(what, "Gemini quota reached (resets in 73h 58m). Model agy/gemini-4-neon. No account failover: this provider has no other account.");
+        let event = HomeEvent::quota(Some("Task 3"), "winfer/9", &what);
+        assert!(event.raw.starts_with("[winfer] Task 3 · winfer/9 stopped: Gemini quota reached (resets in 73h 58m)"));
+        assert_eq!(home_event::parse(&event.raw), Some(event));
+        assert!(stop_text("claude/opus", None, Some(("Claude Code", Some("Work")))).ends_with("(reset time unknown). Model claude/opus. Account failover possible: failover_agent moves it to “Work”."));
+        assert!(stop_text("codex/gpt-6", None, Some(("Codex", None))).contains("no other Codex account has usage left"));
+    }
+
+    /// What the agents say reaches the card as a usage-limit stop, not an error.
+    #[test]
+    fn quota_errors_are_limit_stops() {
+        let agy = "Antigravity stopped: error: Individual quota reached. Resets in 73h57m49s.\nAGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429)\"}";
+        let error = Item::Notice { key: "2".into(), text: agy.into(), error: true };
+        assert_eq!(ended_activity(&[error]), Activity::Limited);
+        let mut st = CodeState::default();
+        st.exited = Some(agy.into());
+        assert_eq!(chat_stop_text(&st).as_deref(), Some(agy));
+        st.exited = Some("Claude Code stopped: exited (1)".into());
+        assert_eq!(chat_stop_text(&st), None);
     }
 
     #[test]

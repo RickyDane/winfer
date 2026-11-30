@@ -46,8 +46,8 @@ fn now_ms() -> f64 {
 #[derive(Default)]
 pub(super) struct Failover {
     /// Panes waiting to move: pane id → when the account resets (if known).
-    waiting: HashMap<String, Option<f64>>,
-    moving: HashSet<String>,
+    pub(super) waiting: HashMap<String, Option<f64>>,
+    pub(super) moving: HashSet<String>,
     /// When a pane's limit message was last checked: matching output is checked once a minute.
     checked_at: HashMap<String, Instant>,
     /// Accounts already reported out, so panes are queued once per run-out.

@@ -653,13 +653,15 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             }
         }
         // Another account has usage again: no need to wait out this one's limit.
-        if b.wait.recheck(super::now_ms()) && b.idle() && b.session.is_some() {
-            if let Some(next) = super::resume_account("claude", opts.account.as_deref()) {
-                b.wait.cancel(&b.events);
-                if let Err(e) = continue_on(&mut b, &mut proc, &mut opts, next, None, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
-                    let _ = b.events.send(Ev::Exited(e));
-                    return;
-                }
+        if b.wait.recheck(super::now_ms())
+            && b.idle()
+            && b.session.is_some()
+            && let Some(next) = super::resume_account("claude", opts.account.as_deref())
+        {
+            b.wait.cancel(&b.events);
+            if let Err(e) = continue_on(&mut b, &mut proc, &mut opts, next, None, &rx, &me, &mut stale_exits, &mut held, &mut idle) {
+                let _ = b.events.send(Ev::Exited(e));
+                return;
             }
         }
         // Not signed in: on to the next signed-in account, like running out of usage.

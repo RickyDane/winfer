@@ -8,6 +8,7 @@
 use super::bg_note::{self, BgNote};
 
 pub const PREFIX: &str = "[winfer] ";
+const STOPPED: &str = " stopped: ";
 
 /// Whether winfer put this message into a session itself (an event, reminder, watcher report,
 /// wake or background note), not the user or an agent.
@@ -27,6 +28,8 @@ pub enum EventKind {
     Finished,
     NeedsInput,
     Error,
+    /// An agent stopped at its provider's usage limit or quota.
+    Quota,
     /// A task orchestrator's report (or a remote task's orchestrator message).
     Report,
     /// One of the orchestrator's background tasks exited (or was stopped).
@@ -87,6 +90,18 @@ impl HomeEvent {
         }
     }
 
+    /// An agent stopped at a usage limit or quota. `task` and `place` as in [`Self::pane`];
+    /// `what`: whose quota, the reset, the model and what can be done about it.
+    pub fn quota(task: Option<&str>, place: &str, what: &str) -> Self {
+        let t = task.map(|t| format!("{t} · ")).unwrap_or_default();
+        let place = match place.strip_prefix("pane ") {
+            Some(n) => format!("Pane {n}"),
+            None => place.to_string(),
+        };
+        let raw = format!("{PREFIX}{t}{place}{STOPPED}{what}");
+        HomeEvent { task: task.map(str::to_string), place: Some(place), detail: what.into(), ..HomeEvent::new(EventKind::Quota, raw) }
+    }
+
     /// A task orchestrator's report to the conductor.
     pub fn report(task: &str, workspace: &str, text: &str) -> Self {
         let raw = format!("{PREFIX}{task} ({workspace}): {text}");
@@ -121,6 +136,7 @@ impl HomeEvent {
             EventKind::Finished => format!("{who} finished"),
             EventKind::NeedsInput => format!("{who} needs input{}", colon(&self.detail)),
             EventKind::Error => format!("{who} hit an error{}", colon(&self.detail)),
+            EventKind::Quota => format!("{who} stopped: {}", first_line(&self.detail)),
             EventKind::Report => format!("{} · report", self.task.as_deref().unwrap_or("Task")),
             EventKind::BgExit => self.bg.as_ref().map_or_else(|| "Background task".to_string(), |b| format!("Background task {}", b.title())),
             EventKind::Opened => "Home opened · brief requested".into(),
@@ -194,6 +210,12 @@ pub fn parse(text: &str) -> Option<HomeEvent> {
         Some(_) => rest.strip_prefix(" · ")?,
         None => rest,
     };
+    if let Some((place, what)) = rest.split_once(STOPPED)
+        && !place.contains(['(', '\n'])
+        && what.contains(" quota reached")
+    {
+        return Some(HomeEvent { task, place: Some(place.into()), detail: what.into(), ..HomeEvent::new(EventKind::Quota, raw) });
+    }
     if let Some((place, r)) = rest.split_once(" (")
         && let Some((who, after)) = r.split_once(") ")
     {
@@ -241,6 +263,19 @@ pub fn is_silent(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_stops_read_back() {
+        let e = HomeEvent::quota(Some("Task 3"), "winfer/9", "Gemini quota reached (resets in 73h 58m). Model agy/gemini-4-neon. No account to fail over to.");
+        assert_eq!(e.raw, "[winfer] Task 3 · winfer/9 stopped: Gemini quota reached (resets in 73h 58m). Model agy/gemini-4-neon. No account to fail over to.");
+        assert_eq!(parse(&e.raw), Some(e.clone()));
+        let own = HomeEvent::quota(Some("Task 3"), "its orchestrator", "Claude quota reached. Model claude/opus.");
+        assert_eq!(parse(&own.raw), Some(own));
+        let pane = HomeEvent::quota(None, "pane 2", "Codex quota reached.");
+        assert_eq!(pane.raw, "[winfer] Pane 2 stopped: Codex quota reached.");
+        assert_eq!(parse(&pane.raw), Some(pane));
+        assert!(e.summary().starts_with("Task 3 · winfer/9 stopped: Gemini quota reached"));
+    }
 
     #[test]
     fn pane_events_round_trip() {
