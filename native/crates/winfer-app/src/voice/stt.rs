@@ -67,6 +67,7 @@ pub fn transcribe(key: &str, samples: &[f32], rate: u32, terms: &[String], langu
     let prompt = prompt(terms);
     let body = form(&boundary, &fields(&prompt, language), &wav(samples, rate));
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(30))).http_status_as_error(false).build().into();
+    winfer_backend::net_lock::check(URL, "OpenAI transcription")?;
     let mut res = agent
         .post(URL)
         .header("Authorization", &format!("Bearer {key}"))

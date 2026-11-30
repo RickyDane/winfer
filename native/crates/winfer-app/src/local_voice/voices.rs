@@ -393,6 +393,7 @@ fn set_state(voice: &'static Voice, state: Option<State>) {
 }
 
 pub(super) fn http_fetch(url: &str, from: u64) -> Result<Body, String> {
+    winfer_backend::net_lock::check(url, "the voice download (turn “Alles lokal” off to download)")?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))

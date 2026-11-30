@@ -138,6 +138,7 @@ pub fn brew_api_latest(json: &str, cask: bool) -> Option<String> {
 }
 
 fn http_get(url: &str) -> Option<String> {
+    crate::net_lock::check(url, "the agent update check").ok()?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .build()

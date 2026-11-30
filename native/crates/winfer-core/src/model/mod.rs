@@ -524,6 +524,8 @@ impl AppState {
             }
         }
         self.rest = ui.into_iter().filter(|(k, _)| !OWNED_UI.contains(&k.as_str())).collect();
+        // "Alles lokal" holds before anything asks the network.
+        winfer_backend::net_lock::set_locked(self.rest.get("voice").is_some_and(|v| v["allesLokal"] == true));
         self.workspaces = workspaces;
         self.sync_overview();
         self.restore_tasks();

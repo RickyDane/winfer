@@ -25,6 +25,8 @@ private let maxHistory: Double = 300
 
 /// "auto", "en-US", "de-DE" or "system". Only on `audioQueue`.
 private var speechLanguage = "auto"
+/// "Alles lokal": only recognizers that work on the device, never Apple's service. Only on `audioQueue`.
+var speechRequireLocal = false
 /// The language that won last: it hears the next dictation live.
 private var lastWinner: String?
 
@@ -34,10 +36,19 @@ public func wfSpeechLanguage(_ language: UnsafePointer<CChar>?) {
     audioQueue.async { speechLanguage = l.isEmpty ? "auto" : l }
 }
 
+@_cdecl("wf_speech_require_local")
+public func wfSpeechRequireLocal(_ require: Bool) {
+    audioQueue.async { speechRequireLocal = require }
+}
+
 /// The speech language's recognizers, the one to hear live first: two in auto when this Mac has
 /// both languages on the device, else one. For the wake listener (`wake`) they must work on the
 /// device; dictation may fall back to Apple's service. Empty when there's none. On `audioQueue`.
 func speechRecognizers(wake: Bool) -> [SFSpeechRecognizer] {
+    languageRecognizers(wake: wake).filter { !speechRequireLocal || $0.supportsOnDeviceRecognition }
+}
+
+private func languageRecognizers(wake: Bool) -> [SFSpeechRecognizer] {
     func make(_ id: String) -> SFSpeechRecognizer? { SFSpeechRecognizer(locale: Locale(identifier: id)) }
     func local(_ r: SFSpeechRecognizer) -> Bool { r.supportsOnDeviceRecognition && (wake || r.isAvailable) }
     if speechLanguage == "auto" {

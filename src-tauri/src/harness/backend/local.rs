@@ -142,7 +142,7 @@ pub fn run(mut opts: Opts, rx: Receiver<In>, events: Events) {
         }
     }
     let config = crate::harness::config::Config::load().local;
-    let web_search = config.web_search && crate::local_llm::has_web_search(&config);
+    let web_search = config.web_search && !crate::net_lock::locked() && crate::local_llm::has_web_search(&config);
     let local = Local { template_effort: config.template_effort, thinking_budgets: config.thinking_budgets.clone(), server: Some(config), web_search };
     super::chatgpt::run_with(opts, rx, events, Some(local));
 }

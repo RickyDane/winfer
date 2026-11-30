@@ -295,6 +295,7 @@ fn parse_repo(input: &str) -> Result<String, String> {
 }
 
 fn http_get(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+    crate::net_lock::check(url, "the skills download")?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(30)))
         .build()

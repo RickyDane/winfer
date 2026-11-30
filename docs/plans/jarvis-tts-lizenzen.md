@@ -40,6 +40,9 @@ Wo die Umsetzung von der Prüfung unten abweicht, gilt dieser Abschnitt.
 - **Offen:** Das Build-Skript von `sherpa-onnx-sys` lädt die vorkompilierten Bibliotheken ohne Hash-Prüfung von GitHub
   (`SHERPA_ONNX_ARCHIVE_DIR` erlaubt ein selbst geprüftes Archiv). Dem App-Bundle fehlen noch die Lizenzhinweise der
   statisch gelinkten Bibliotheken (sherpa-onnx, ONNX Runtime, Kaldi-Teile, OpenFst, KissFFT, SentencePiece, utf8proc).
+- **Erledigt (Phase 8b):** `native/scripts/sherpa-onnx.sh` prüft das Archiv gegen den fest eingetragenen SHA-256 (bricht bei
+  Abweichung ab) und linkt über `SHERPA_ONNX_LIB_DIR`; `bundle-macos.sh` legt `native/ThirdPartyNotices.txt` nach
+  `Contents/Resources/`. Bei einem Versionswechsel Hashes und Hinweise mitziehen.
 
 ---
 

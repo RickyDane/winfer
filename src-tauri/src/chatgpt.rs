@@ -341,6 +341,7 @@ static REFRESH: Mutex<()> = Mutex::new(());
 
 /// A valid access token, refreshed when it's about to expire.
 pub(crate) fn access_token() -> Result<String, String> {
+    crate::net_lock::check(API, "OpenAI")?;
     let _guard = REFRESH.lock().unwrap();
     if let Some((token, expires)) = TOKEN.lock().unwrap().clone() {
         if expires > now() + 120 {

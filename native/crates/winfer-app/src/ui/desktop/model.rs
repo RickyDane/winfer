@@ -167,12 +167,14 @@ pub enum Pick {
     Draw,
     /// Ends drawing, never starts it (Esc, the menu bar item, the bubble).
     StopDrawing,
+    /// Switches "Alles lokal".
+    AllLocal,
 }
 
-const PICKS: [Pick; 19] = [
+const PICKS: [Pick; 20] = [
     Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy,
     Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::NextMode, Pick::NotYou, Pick::EndShadow, Pick::SendOffer, Pick::DismissOffer,
-    Pick::Draw, Pick::StopDrawing,
+    Pick::Draw, Pick::StopDrawing, Pick::AllLocal,
 ];
 
 /// What the menus show about listening; `None` where nothing listens on its own.
@@ -205,7 +207,7 @@ pub fn marking_menu(rest: Vec<MenuLine>) -> Vec<MenuLine> {
 
 /// The menu bar item's menu: main window, mode, mute, listening, settings, quit.
 pub fn tray_menu(on: bool, muted: bool, listening: Option<Listening>) -> Vec<MenuLine> {
-    let mut menu = vec![Pick::MainWindow.line("Open Main Window", false), Pick::ToggleMode.line("Desktop Mode", on), Pick::ToggleMute.line("Mute Microphone", muted)];
+    let mut menu = vec![Pick::MainWindow.line("Open Main Window", false), Pick::ToggleMode.line("Desktop Mode", on), Pick::ToggleMute.line("Mute Microphone", muted), Pick::AllLocal.line("Alles lokal", crate::local_tier::on())];
     if let Some(l) = listening {
         menu.push(MenuLine::Separator);
         for (mode, title) in [(Mode::Push, "Listen: Push to Talk"), (Mode::Wake, "Listen: Wake Phrase"), (Mode::Continuous, "Listen: Continuously")] {
@@ -316,7 +318,7 @@ mod tests {
         }
         assert_eq!((Pick::of(0), Pick::of(99)), (None, None));
         let picks = |menu: Vec<MenuLine>| menu.iter().filter_map(|l| if let MenuLine::Item { id, .. } = l { Pick::of(*id) } else { None }).collect::<Vec<_>>();
-        assert_eq!(picks(tray_menu(true, false, None)), [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit]);
+        assert_eq!(picks(tray_menu(true, false, None)), [Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::AllLocal, Pick::Settings, Pick::Quit]);
         let shadow = Some(Listening { mode: Mode::Continuous, shadow: true });
         let menu = tray_menu(true, false, shadow);
         for p in [Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::EndShadow] {

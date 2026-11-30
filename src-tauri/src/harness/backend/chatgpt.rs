@@ -727,6 +727,8 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
         if let (true, Some(local)) = (tools_on, &shared.local) {
             tools.extend(local.tool_definitions());
         }
+        // The agent tool and the server's own aren't in `tools::definitions`.
+        tools.retain(|t| t["name"].as_str().is_some_and(tools::offered));
         let meta = if tools_on { mcp_client::meta_tool(&shared.mcp.lock().unwrap()) } else { None };
         if sub.is_none() {
             save_setup(&shared.session, &shared.instructions, &tools, meta.as_ref());
@@ -1161,6 +1163,10 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
     let name = call["name"].as_str().unwrap_or("");
     let id = call["call_id"].as_str().unwrap_or("").to_string();
     let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+    // Not offered, called anyway.
+    if !tools::offered(name) {
+        return format!("{name} isn't available when everything runs locally.");
+    }
     if name == "agent" && sub.is_none() {
         return run_agent(shared, &id, &args);
     }

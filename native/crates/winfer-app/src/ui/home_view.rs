@@ -168,6 +168,7 @@ impl Root {
             .border_b_1()
             .border_color(c.edge)
             .child(title)
+            .children(self.local_badge(c))
             .child(div().flex_1())
             .children(step.map(|s| div().max_w(px(260.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
             .children(bg_chip)

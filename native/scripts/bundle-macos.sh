@@ -16,11 +16,14 @@ ARCH="${TARGET%%-*}"
 OUT="target/bundle"
 APP="$OUT/winfer.app"
 NAME="winfer-native_${VERSION}_macos-$ARCH"
+# sherpa-onnx's libraries, checked by SHA-256 (the local voice).
+. scripts/sherpa-onnx.sh "$TARGET"
 cargo build --release -p winfer-app --bin winfer-native --target "$TARGET"
 cargo build --release -p winfer-desktop-helper --bin winfer-desktop-helper --target "$TARGET"
 rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$TARGET/release/winfer-native" "$APP/Contents/MacOS/winfer"
 cp ../src-tauri/icons/icon.icns "$APP/Contents/Resources/icon.icns"
+cp ThirdPartyNotices.txt "$APP/Contents/Resources/ThirdPartyNotices.txt"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

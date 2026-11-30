@@ -55,6 +55,23 @@ fn normalize(args: &Value) -> Value {
     args
 }
 
+/// What Home's local conductor ("Alles lokal") gets of winfer's own tools: reading and asking.
+/// No shell, no writing, no web, no subagents.
+const LOCAL_CONDUCTOR_TOOLS: &[&str] = &["read", "grep", "glob", "todo", ASK_USER];
+
+/// Whether this process offers (and runs) the built-in tool `name`. "mcp" is the MCP servers'.
+pub fn offered(name: &str) -> bool {
+    offered_in(name, crate::net_lock::locked(), crate::net_lock::conductor())
+}
+
+fn offered_in(name: &str, locked: bool, conductor: bool) -> bool {
+    let name = canonical(name);
+    if conductor {
+        return name == "mcp" || LOCAL_CONDUCTOR_TOOLS.contains(&name);
+    }
+    !(locked && matches!(name, "fetch" | "web_search"))
+}
+
 /// Function tool definitions for the Responses API: deliberately terse (they're sent with
 /// every request).
 pub fn definitions() -> Vec<Value> {
@@ -93,6 +110,7 @@ pub fn definitions() -> Vec<Value> {
     if !bg_enabled() {
         tools.retain(|t| t["name"] != "bg");
     }
+    tools.retain(|t| t["name"].as_str().is_some_and(offered));
     tools
 }
 
@@ -937,5 +955,22 @@ mod tests {
     #[test]
     fn html_to_text() {
         assert_eq!(html_text("<html><style>x{}</style><p>Hi &amp; bye</p><script>1</script><div>end</div>"), "Hi & bye\n\nend");
+    }
+
+    #[test]
+    fn local_only_sessions_lose_web_tools_and_the_conductor_its_shell() {
+        for name in ["read", "bash", "write", "agent", "mcp"] {
+            assert!(offered_in(name, true, false), "{name}");
+        }
+        for name in ["fetch", "web_fetch", "web_search"] {
+            assert!(offered_in(name, false, false), "{name}");
+            assert!(!offered_in(name, true, false), "{name}");
+        }
+        for name in ["read", "grep", "glob", "todo", ASK_USER, "mcp"] {
+            assert!(offered_in(name, true, true), "{name}");
+        }
+        for name in ["bash", "bg", "write", "edit", "fetch", "web_search", "agent"] {
+            assert!(!offered_in(name, true, true), "{name}");
+        }
     }
 }

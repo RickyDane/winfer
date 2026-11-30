@@ -178,10 +178,25 @@ impl Root {
                     tools.extend(super::memory_ui::agent_tools());
                     tools.extend(super::desktop_ui::agent_tools());
                     tools.extend(super::proactive_ui::agent_tools());
+                    // "Alles lokal": the rest isn't offered at all.
+                    if crate::local_tier::on() {
+                        winfer_core::jarvis_policy::CapabilityProfile::local(false).retain_offered(tools);
+                    }
                 }
             }
             return Outcome::Done(Ok(list.to_string()));
         }
+        // "Alles lokal": what isn't offered isn't run either.
+        let narrowed;
+        let a = if home == Some(HomePane::Conductor) && crate::local_tier::on() {
+            narrowed = match self.local_gate(pane_id, tool, a, cx) {
+                Ok(a) => a,
+                Err(why) => return Outcome::Done(Err(why)),
+            };
+            &narrowed
+        } else {
+            a
+        };
         // Jarvis (desktop mode, and computer control): the app checks the call first (jarvis_ui.rs).
         let gated;
         let a = match self.jarvis_gate(pane_id, tool, a, window, cx) {

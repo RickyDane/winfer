@@ -112,6 +112,9 @@ pub fn send(vapid: &Vapid, subscription: &Value, payload: &Value) -> Outcome {
     let Some(authorization) = vapid.authorization(endpoint, now) else {
         return Outcome::Failed("bad push endpoint".into());
     };
+    if let Err(e) = crate::net_lock::check(endpoint, "a phone notification") {
+        return Outcome::Failed(e);
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .http_status_as_error(false)

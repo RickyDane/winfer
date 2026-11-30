@@ -109,6 +109,7 @@ struct Inputs {
     /// The voices for English and German (empty: `fish_voice`).
     fish_voice_en: Entity<InputState>,
     fish_voice_de: Entity<InputState>,
+    local_model: Entity<InputState>,
     fish_key: Entity<InputState>,
     fish_model: Entity<InputState>,
     /// Settings → Home: the conductor's and the task orchestrators' winfer code models.
@@ -214,7 +215,16 @@ impl Root {
             }
         })
         .detach();
-        self.more.inputs = Some(Inputs { api_key, writer_model, fish_voice, fish_voice_en, fish_voice_de, fish_key, fish_model, conductor_model, task_model, wake_phrase });
+        let local_value = self.voice_str("localModel", cx).unwrap_or_default();
+        let local_model = cx.new(|cx| InputState::new(window, cx).placeholder("The server's first model").default_value(local_value));
+        cx.subscribe(&local_model, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let model = input.read(cx).value().trim().to_string();
+                this.set_rest("voice", "localModel", if model.is_empty() { Value::Null } else { json!(model) }, cx);
+            }
+        })
+        .detach();
+        self.more.inputs = Some(Inputs { local_model, api_key, writer_model, fish_voice, fish_voice_en, fish_voice_de, fish_key, fish_model, conductor_model, task_model, wake_phrase });
         self.refresh_more(cx);
     }
 
@@ -366,6 +376,8 @@ impl Root {
         self.apply_voice_engine(cx);
         div().flex().flex_col().gap_4().pt(px(20.0))
             .child(self.voice_hero(c, cx))
+            .child(section(c, "Alles lokal", Some("everything on your own machines".into())))
+            .child(self.voice_tier(c, cx))
             .child(section(c, "Listen", Some("your microphone, the wake phrase, the shortcut".into())))
             .child(self.voice_listen(c, cx))
             .child(section(c, "Desktop companion", Some("Jarvis in a bubble on your desktop".into())))
@@ -403,6 +415,7 @@ impl Root {
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                 .child(div().flex().items_center().gap_2().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
                     .child(assistant_name(&phrase))
+                    .children(self.local_badge(c))
                     .child(div().size(px(7.0)).rounded_full().bg(dot))
                     .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(dot).child(state)))
                 .child(div().text_size(px(12.0)).text_color(c.subtle).child("Hears you, answers aloud and operates winfer."))
@@ -411,6 +424,10 @@ impl Root {
                     .when(wake, |d| d.child(div().text_color(c.fg).child(format!("“{phrase}”"))).child(","))
                     .child("the wave button in the title bar")
                     .when_some(keys, |d, k| d.child("or").child(super::settings_kit::kbd(c, &mono, &k)))))
+    }
+
+    pub(super) fn local_model_input(&self) -> Option<Entity<InputState>> {
+        self.more.inputs.as_ref().map(|i| i.local_model.clone())
     }
 
     /// Nothing to speak with, in either language (once the keychain has been asked).

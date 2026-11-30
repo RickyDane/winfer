@@ -111,6 +111,7 @@ pub struct ChatgptVoice {
 }
 
 fn create(login: &Login, offer: &str, instructions: &str, voice: &str) -> Result<(u16, String, Option<String>), String> {
+    crate::net_lock::check(CALLS_URL, "ChatGPT voice")?;
     let mut res = with_login(crate::chatgpt::http().post(CALLS_URL), login)
         .header(ALPHA.0, ALPHA.1)
         .send_json(json!({ "sdp": offer, "session": session(instructions, voice) }))
@@ -157,6 +158,7 @@ pub async fn chatgpt_voice_call(app: AppHandle, sdp: String, instructions: Strin
 /// JSON text) and its end as `chatgpt-voice://closed`.
 #[tauri::command]
 pub async fn chatgpt_voice_join(app: AppHandle) -> Result<(), String> {
+    crate::net_lock::check(SIDEBAND_BASE, "ChatGPT voice")?;
     let (call_id, login) = app.state::<ChatgptVoice>().call.lock().unwrap().clone().ok_or("no live voice call")?;
     let mut request = format!("{SIDEBAND_BASE}/{call_id}").into_client_request().map_err(|e| e.to_string())?;
     let headers = request.headers_mut();
@@ -236,6 +238,7 @@ fn codex_model() -> Option<String> {
 
 /// Opens a streaming Responses call: on winfer's ChatGPT sign-in, else on the Codex login.
 fn responses_stream(mut body: Value) -> Result<Box<dyn std::io::Read + Send>, String> {
+    crate::net_lock::check(CODEX_RESPONSES_URL, "ChatGPT")?;
     if crate::chatgpt::signed_in() {
         if body["model"].as_str().unwrap_or("").is_empty() {
             body["model"] = json!(crate::chatgpt::DEFAULT_MODEL);

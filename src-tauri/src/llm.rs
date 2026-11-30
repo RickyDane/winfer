@@ -263,6 +263,7 @@ pub fn respond(provider: &str, model: &str, system: &str, user: &str) -> Result<
 
 #[tauri::command]
 pub async fn llm_compose(req: ComposeRequest) -> Result<String, String> {
+    crate::net_lock::check_cloud("a cloud model (writing help)")?;
     tauri::async_runtime::spawn_blocking(move || {
         let model = match (req.fast, req.provider.as_str()) {
             (true, "claude") => CLAUDE_FAST_MODEL,

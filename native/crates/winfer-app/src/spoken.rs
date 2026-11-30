@@ -840,6 +840,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
 
 /// One answer from OpenAI's Responses API with an API key.
 fn openai_respond(key: &str, instructions: &str, input: &str) -> Result<String, String> {
+    winfer_backend::net_lock::check("https://api.openai.com/v1/responses", "OpenAI")?;
     let body = json!({ "model": API_MODEL, "instructions": instructions, "input": input, "store": false });
     let mut res = agent(Duration::from_secs(25))
         .post("https://api.openai.com/v1/responses")
@@ -884,6 +885,7 @@ fn fish_tts_with(agent: &ureq::Agent, key: &str, reference_id: &str, model: &str
         body["latency"] = json!(l);
     }
     let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    winfer_backend::net_lock::check(FISH_URL, "Fish Audio")?;
     let mut res = agent
         .post(FISH_URL)
         .header("Authorization", &format!("Bearer {key}"))

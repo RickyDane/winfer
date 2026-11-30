@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Saved {
+    /// Written while "Alles lokal" was on: only ever continued on a local model, and not listed
+    /// for agents, so nothing of it reaches a cloud model.
+    #[serde(default)]
+    pub local_only: bool,
     pub id: String,
     /// `backend/model`
     pub model: String,
@@ -157,7 +161,7 @@ pub fn list() -> Vec<Saved> {
 pub fn chats_text(cwd: &str, all: bool, limit: usize) -> String {
     let cwd = cwd.trim_end_matches('/');
     let mine = |s: &Saved| s.cwd == cwd || s.cwd.starts_with(&format!("{cwd}/"));
-    let list: Vec<Saved> = list().into_iter().filter(|s| all || cwd.is_empty() || mine(s)).take(limit.clamp(1, 100)).collect();
+    let list: Vec<Saved> = list().into_iter().filter(|s| !s.local_only).filter(|s| all || cwd.is_empty() || mine(s)).take(limit.clamp(1, 100)).collect();
     if list.is_empty() {
         return if all { "No saved winfer code chats.".into() } else { "No saved winfer code chats in this folder. Pass all: true to list chats from every folder.".into() };
     }
@@ -179,11 +183,11 @@ const READ_MAX_CHARS: usize = 60_000;
 pub fn chat_text(id: &str, cwd: &str, tools: bool) -> Result<String, String> {
     let id = if id.is_empty() || id == "latest" {
         let cwd = cwd.trim_end_matches('/');
-        list().into_iter().find(|s| s.cwd == cwd).or_else(|| list().into_iter().next()).map(|s| s.id).ok_or("No saved winfer code chats.")?
+        list().into_iter().filter(|s| !s.local_only).find(|s| s.cwd == cwd).or_else(|| list().into_iter().find(|s| !s.local_only)).map(|s| s.id).ok_or("No saved winfer code chats.")?
     } else {
         id.to_string()
     };
-    let s = load(&id).ok_or_else(|| format!("No chat {id}. Use list_chats to see them."))?;
+    let s = load(&id).filter(|s| !s.local_only).ok_or_else(|| format!("No chat {id}. Use list_chats to see them."))?;
     let mut parts: Vec<String> = s
         .transcript
         .iter()

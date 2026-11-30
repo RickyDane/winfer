@@ -77,6 +77,7 @@ fn server_jar_in(dir: PathBuf) -> Result<PathBuf, String> {
         return Ok(path);
     }
     let url = format!("https://github.com/Genymobile/scrcpy/releases/download/v{VERSION}/scrcpy-server-v{VERSION}");
+    winfer_backend::net_lock::check(&url, "the Android mirror download")?;
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).build().into();
     let bytes = agent
         .get(&url)
