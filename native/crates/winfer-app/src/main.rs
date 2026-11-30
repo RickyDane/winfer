@@ -18,6 +18,7 @@ mod desktop;
 mod dictation;
 mod fonts;
 mod listen;
+mod local_voice;
 mod mermaid;
 mod model {
     pub use winfer_core::model::*;

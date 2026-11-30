@@ -18,6 +18,31 @@
 
 ---
 
+## Umsetzung (Phase 8a, `native/crates/winfer-app/src/local_voice/`)
+
+Wo die Umsetzung von der Prüfung unten abweicht, gilt dieser Abschnitt.
+
+- **Engine:** `sherpa-onnx` `=2.0.3`, **statisch** gelinkt (Standard-Feature des Crates; nichts zusätzlich ins Bundle zu legen),
+  hinter dem Cargo-Feature `local-tts` (Standard an, nur unter macOS). Release-Binary arm64: 60,4 → 78,5 MB (+18,1 MB).
+- **Kein GPL-Code geprüft:** `cargo tree` ohne `espeak`/`piper-phonemize` (das `piper` im Baum ist das Pipe-Crate von
+  smol), `nm` auf dem Release-Binary ohne `espeak_*`-Symbole; die einzige Erwähnung von `espeak-ng` ist eine
+  Deprecation-Meldung von sherpa-onnx.
+- **Stimmen:** direkt aus `rhasspy/piper-voices` (fp32, Revision fest), **nicht** die `tts-models`-Archive von
+  sherpa-onnx: Diese enthalten `espeak-ng-data` (GPL), und ihr `thorsten-medium` ist laut MODEL_CARD noch das alte, von
+  `lessac` feingetunte. sherpa-onnx braucht Metadaten im ONNX; winfer hängt sie nach der Hash-Prüfung an und erzeugt
+  `tokens.txt` aus der `.onnx.json`.
+- **Aussprache:** eigenes Frontend (`phonemes.rs`, `numbers.rs`), Phoneme gehen als Codepoints an sherpa-onnx.
+  DE: `ipa-dict` (MIT), EN: **CMUdict** (BSD) statt `lexicon-en-us.txt`, dessen Kopf `en_list` als Quelle nennt (so
+  heißt eine Wörterbuchdatei von espeak-ng). Zusammengesetzte Wörter, Zahlen, Abkürzungen und unbekannte Wörter per
+  Regeln.
+- **Ablage:** `<data>/voices/<stimme>/` mit `LICENSE.txt`; Download aus *Settings → Voice*, URLs und SHA-256 in
+  `voices.rs`. DE ca. 94 MB, EN ca. 67 MB.
+- **Offen:** Das Build-Skript von `sherpa-onnx-sys` lädt die vorkompilierten Bibliotheken ohne Hash-Prüfung von GitHub
+  (`SHERPA_ONNX_ARCHIVE_DIR` erlaubt ein selbst geprüftes Archiv). Dem App-Bundle fehlen noch die Lizenzhinweise der
+  statisch gelinkten Bibliotheken (sherpa-onnx, ONNX Runtime, Kaldi-Teile, OpenFst, KissFFT, SentencePiece, utf8proc).
+
+---
+
 ## 1. `sherpa-onnx`, `espeak-ng` und GPL-freie Phonemizer
 
 | Komponente | Lizenz | Status in `sherpa-onnx` v2.0+ (Nov. 2026) |
