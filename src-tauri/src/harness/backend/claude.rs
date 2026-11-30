@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -315,6 +316,8 @@ struct Bridge {
     ultracode: bool,
     /// The Claude account this process runs on (None = default sign-in).
     account: Option<String>,
+    /// The session id, also seen by the exit sweep (screenshots.rs).
+    session_slot: Arc<Mutex<Option<String>>>,
     /// Rate-limit windows reported by `rate_limit_event` for the active account, keyed by kind.
     rate_limits: HashMap<String, crate::usage::Window>,
     /// The session scheduled prompts inside Claude Code (`CronCreate`, `ScheduleWakeup`): they
@@ -479,6 +482,9 @@ fn wake_claude(b: &mut Bridge, proc: &mut Option<LineProcess>, opts: &mut Opts, 
 
 pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     let mut opts = opts;
+    // Declared before `proc`, so it drops after the process has been killed and reaped.
+    let session_slot = Arc::new(Mutex::new(None));
+    let _exit_sweep = screenshots::ExitSweep::new(opts.account.clone(), session_slot.clone());
     let mut proc = match spawn_claude(&opts, &me) {
         Ok(p) => Some(p),
         Err(e) => {
@@ -488,6 +494,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
     };
     let mut b = Bridge {
         model: String::new(),
+        session_slot: session_slot.clone(),
         events,
         calls: HashMap::new(),
         shell_names: HashMap::new(),
@@ -1103,6 +1110,9 @@ impl Bridge {
                 Some("init") => {
                     if let Some(s) = v["session_id"].as_str() {
                         self.session = Some(s.to_string());
+                        if let Ok(mut slot) = self.session_slot.lock() {
+                            *slot = Some(s.to_string());
+                        }
                         self.emit(Ev::Session(s.to_string()));
                     }
                     if let Some(m) = v["model"].as_str() {
@@ -1836,6 +1846,7 @@ mod tests {
             checkpoints: Vec::new(),
             undoing: None,
             outbox: Vec::new(),
+            session_slot: Default::default(),
             plan: Plan::default(),
             mode: Mode::Ask,
             bg_owner: String::new(),

@@ -4,8 +4,10 @@
 //! touched, and only those pictures: other tool results and user-attached images stay.
 
 use std::collections::HashSet;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -79,30 +81,70 @@ fn strip_results(v: &mut Value, shots: &HashSet<String>) -> usize {
     n
 }
 
-/// Removes the Jarvis screenshot pictures from the session file at `path`, rewriting it atomically
+/// Serializes the rewrites: sweeps of one file can overlap (a turn's delayed sweep and a new turn).
+static REWRITE: Mutex<()> = Mutex::new(());
+
+/// Where the new content is kept while the file is rewritten in place.
+fn backup_of(path: &Path) -> PathBuf {
+    path.with_extension("jsonl.shots-bak")
+}
+
+/// Writes `bytes` to `path` and syncs them to disk.
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Replaces the content of `path` in place (same inode, so an open fd or an O_APPEND writer
+/// keeps appending to the same file), keeping the new content in a backup until it's written.
+/// Returns false, touching nothing, when the file's length is no longer `len`: Claude Code
+/// appended meanwhile, and the next sweep does it again.
+fn rewrite_in_place(path: &Path, len: u64, bytes: &[u8]) -> io::Result<bool> {
+    let backup = backup_of(path);
+    write_synced(&backup, bytes)?;
+    if std::fs::metadata(path)?.len() != len {
+        let _ = std::fs::remove_file(&backup);
+        return Ok(false);
+    }
+    let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::remove_file(&backup)?;
+    Ok(true)
+}
+
+/// Finishes a rewrite that was cut short (app quit or crash in between): when the file is still
+/// a prefix of the backup, the backup's content is written back over it. A file that has grown
+/// past the backup is newer than it, so the backup is just dropped.
+fn recover(path: &Path) -> io::Result<()> {
+    let backup = backup_of(path);
+    let Ok(bytes) = std::fs::read(&backup) else { return Ok(()) };
+    let Ok(current) = std::fs::read(path) else {
+        return std::fs::remove_file(&backup);
+    };
+    if bytes.starts_with(&current) {
+        let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::remove_file(&backup)
+}
+
+/// Removes the Jarvis screenshot pictures from the session file at `path`, rewriting it in place
 /// when there are any. Returns how many were removed. A file that changed meanwhile is left for
 /// the next sweep, so lines Claude Code appends are never lost.
 pub fn strip_file(path: &Path) -> io::Result<usize> {
+    let _guard = REWRITE.lock().unwrap_or_else(|e| e.into_inner());
+    recover(path)?;
     let len = std::fs::metadata(path)?.len();
     let text = std::fs::read_to_string(path)?;
     let (out, removed) = strip_lines(&text);
     if removed == 0 {
         return Ok(0);
     }
-    let tmp = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, out)?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-    }
-    if std::fs::metadata(path).ok().map(|m| m.len()) != Some(len) {
-        let _ = std::fs::remove_file(&tmp);
-        return Ok(0);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(removed)
+    Ok(if rewrite_in_place(path, len, out.as_bytes())? { removed } else { 0 })
 }
 
 /// Claude Code's session file for `session` under `config`: `projects/<folder>/<session>.jsonl`.
@@ -120,14 +162,63 @@ pub fn sweep(account: Option<&str>, session: &str) -> usize {
     transcript_in(&config, session).and_then(|p| strip_file(&p).ok()).unwrap_or(0)
 }
 
+/// Claude Code versions whose session-file writes were checked to land at the end of the file
+/// after an in-place shrink (O_APPEND or a reopen per write): live rewrites are only done for these.
+const VERIFIED_CLAUDE: [&str; 1] = ["2.1.332"];
+
+/// Whether `claude --version` output is a verified version.
+pub fn live_verified(version_output: &str) -> bool {
+    version_output.split_whitespace().next().is_some_and(|v| VERIFIED_CLAUDE.contains(&v))
+}
+
+/// Whether the installed `claude` may be rewritten while a session of it is running. Checked at
+/// each sweep, since the CLI can update underneath.
+fn live_sweep_allowed() -> bool {
+    let verified = std::process::Command::new("claude")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| live_verified(&String::from_utf8_lossy(&o.stdout)));
+    if !verified {
+        crate::diagnostics::breadcrumb("Jarvis screenshots kept: this Claude Code version isn't verified for live rewrites; they're cleaned when the session ends.");
+    }
+    verified
+}
+
 /// After a turn ends: a sweep now, and another once [`RETENTION`] has passed, for pictures that
-/// came in while the turn was still running.
+/// came in while the turn was still running. Only with a verified Claude Code version; otherwise
+/// the sweep waits for [`ExitSweep`] or the next app start.
 pub fn after_turn(account: Option<String>, session: String) {
     std::thread::spawn(move || {
-        sweep(account.as_deref(), &session);
+        if live_sweep_allowed() {
+            sweep(account.as_deref(), &session);
+        }
         std::thread::sleep(RETENTION);
-        sweep(account.as_deref(), &session);
+        if live_sweep_allowed() {
+            sweep(account.as_deref(), &session);
+        }
     });
+}
+
+/// Sweeps a session's file when dropped: the bridge's Claude Code process has exited by then, so
+/// nothing else writes the file. Holds the session id that the bridge learns from Claude Code.
+pub struct ExitSweep {
+    account: Option<String>,
+    session: std::sync::Arc<Mutex<Option<String>>>,
+}
+
+impl ExitSweep {
+    pub fn new(account: Option<String>, session: std::sync::Arc<Mutex<Option<String>>>) -> Self {
+        Self { account, session }
+    }
+}
+
+impl Drop for ExitSweep {
+    fn drop(&mut self) {
+        let session = self.session.lock().ok().and_then(|s| s.clone());
+        if let Some(session) = session {
+            sweep(self.account.as_deref(), &session);
+        }
+    }
 }
 
 /// At app start: a sweep of the session files of the saved Claude Code chats.
@@ -228,6 +319,87 @@ mod tests {
         assert_eq!(transcript_in(&config, "missing"), None);
         assert_eq!(transcript_in(&config, "../abc"), None);
         let _ = std::fs::remove_dir_all(config);
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("winfer-shots-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const LATER: &str = r#"{"type":"user","message":{"role":"user","content":"later"}}"#;
+
+    #[test]
+    fn strip_file_keeps_the_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, fixture()).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+        assert_eq!(strip_file(&path).unwrap(), 2);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Claude Code's writes (O_APPEND, or a reopen per write) land at the end after a shorter rewrite.
+    #[test]
+    fn an_append_writer_stays_valid_after_a_shorter_rewrite() {
+        let dir = scratch();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, fixture()).unwrap();
+        let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+        assert_eq!(strip_file(&path).unwrap(), 2);
+        writer.write_all(format!("{LATER}\n").as_bytes()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains('\0'));
+        assert_eq!(text, format!("{}{LATER}\n", strip_lines(&fixture()).0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A writer with its own file offset writes at the old end after a shorter rewrite: NUL gap.
+    /// This is why the in-place rewrite is only done for verified Claude Code versions.
+    #[test]
+    fn a_plain_offset_writer_corrupts_after_a_shorter_rewrite() {
+        let dir = scratch();
+        let path = dir.join("s.jsonl");
+        let mut writer = File::create(&path).unwrap();
+        writer.write_all(fixture().as_bytes()).unwrap();
+        assert_eq!(strip_file(&path).unwrap(), 2);
+        writer.write_all(format!("{LATER}\n").as_bytes()).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        assert!(data.contains(&0), "the write lands at the old offset");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_verified_claude_versions_get_live_rewrites() {
+        assert!(live_verified("2.1.332 (Claude Code)\n"));
+        assert!(!live_verified("2.1.333 (Claude Code)\n"));
+        assert!(!live_verified(""));
+    }
+
+    #[test]
+    fn an_interrupted_rewrite_is_finished_from_its_backup() {
+        let dir = scratch();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "line1\n").unwrap();
+        std::fs::write(backup_of(&path), "line1\nline2\n").unwrap();
+        recover(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "line1\nline2\n");
+        assert!(!backup_of(&path).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_grown_past_its_backup_keeps_its_content() {
+        let dir = scratch();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
+        std::fs::write(backup_of(&path), "line1\n").unwrap();
+        recover(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "line1\nline2\nline3\n");
+        assert!(!backup_of(&path).exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
