@@ -78,7 +78,13 @@ impl Root {
         crate::spoken::Voices::from_settings(self.state.read(cx).rest.get("voice"))
     }
 
+    /// Who speaks (Settings → Voice), told to the speaker before it's asked to.
+    pub(super) fn apply_voice_engine(&self, cx: &App) {
+        crate::local_voice::apply_settings(self.state.read(cx).rest.get("voice"));
+    }
+
     fn warm_acks(&self, cx: &App) {
+        self.apply_voice_engine(cx);
         let voices = self.fish_voices(cx);
         crate::spoken::warm_acks_for(voices.for_language("en"), voices.for_language("de"), &self.voice_setting("fishModel", cx));
     }
@@ -511,6 +517,7 @@ impl Root {
         // Once while Home is on voice requests, never again for one sent meanwhile.
         if asked.ack {
             let lang = crate::spoken::language([text.as_str()]);
+            self.apply_voice_engine(cx);
             if !crate::spoken::ack(lang, self.fish_voices(cx).for_language(lang), &self.voice_setting("fishModel", cx)) {
                 crate::wake::cue();
             }
@@ -526,14 +533,15 @@ impl Root {
         self.voice.talk.cut();
     }
 
-    /// Speaks `pieces` of a reply in their language's Fish voice (dropped once the user talks
-    /// over them).
+    /// Speaks `pieces` of a reply in their language's voice (dropped once the user talks over
+    /// them).
     fn voice_say(&mut self, pieces: Vec<String>, mark: u64, cx: &App) {
         let lang = crate::spoken::language_of(&pieces.join(" "), self.voice.asked.as_deref());
         let (voices, model) = (self.fish_voices(cx), self.voice_setting("fishModel", cx));
         let voice = voices.for_language(lang);
+        self.apply_voice_engine(cx);
         for p in pieces {
-            crate::spoken::live_say(&p, mark, voice, &model);
+            crate::spoken::live_say(&p, lang, mark, voice, &model);
         }
     }
 
