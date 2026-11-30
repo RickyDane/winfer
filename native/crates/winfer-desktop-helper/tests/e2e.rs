@@ -1,5 +1,8 @@
 //! Starts the real helper binary the way the app does and talks to it over its socket.
 
+// The helper listens on a Unix socket.
+#![cfg(unix)]
+
 use serde_json::json;
 use winfer_core::jarvis_policy::{ProposedAction, ToolCall, Verdict};
 use winfer_desktop_helper::client::{Connection, HelperProcess, Launch};
@@ -11,6 +14,8 @@ fn launch() -> (Launch, std::path::PathBuf) {
     (Launch { exe: env!("CARGO_BIN_EXE_winfer-desktop-helper").into(), runtime_dir: root.join("run"), data_dir: root.join("data") }, root)
 }
 
+// The list survives a restart only with the Keychain's seal key.
+#[cfg(target_os = "macos")]
 #[test]
 fn the_app_starts_and_talks_to_the_helper() {
     let (l, root) = launch();

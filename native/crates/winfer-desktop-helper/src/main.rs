@@ -2,24 +2,40 @@
 //! socket, says "ready" on stdout and serves the winfer app until stdin closes (winfer quit or
 //! crashed). Started by the app only (`client::HelperProcess`).
 
+// Unix only (the helper is a macOS thing; Linux builds it with stubs). Elsewhere `main` says so.
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("winfer-desktop-helper: not available on this platform");
+    std::process::exit(1)
+}
+
+#[cfg(unix)]
 use std::io::{BufRead, Read, Write};
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 use winfer_desktop_helper::peer::{PeerFacts, PeerRules};
+#[cfg(unix)]
 use winfer_desktop_helper::service::{ListFile, Service};
+#[cfg(unix)]
 use winfer_desktop_helper::{containing_app, server};
 
+#[cfg(unix)]
 fn arg(name: &str) -> Option<PathBuf> {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(PathBuf::from)
 }
 
+#[cfg(unix)]
 fn fail(what: &str) -> ! {
     eprintln!("winfer-desktop-helper: {what}");
     std::process::exit(1)
 }
 
+#[cfg(unix)]
 /// `--self-test [--only a,b] [--skip c]`: checks the capabilities (see `selftest`). Restarted as
 /// its own responsible process first, so macOS checks the helper's permissions, not the
 /// terminal's.
@@ -57,6 +73,7 @@ fn self_test(args: &[String]) -> ! {
     }
 }
 
+#[cfg(unix)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-test") {
