@@ -95,18 +95,15 @@ const LOCAL_TOOLS: &[&str] = &[
 /// Calendar verbs that only read.
 const CALENDAR_READS: &[&str] = &["list", "read", "get", "search", "events", "today", "next", "show"];
 
-/// Providers that can run a local model (WinferCode takes any provider's model spec).
-const LOCAL_PROVIDERS: &[&str] = &["winfer", "winfercode", "opencode"];
+/// The providers that run on the model server configured in winfer (Settings → winfer code →
+/// Local models): WinferCode only. Other agents' own local models aren't that server, and their
+/// network isn't winfer's to hold.
+const LOCAL_PROVIDERS: &[&str] = &["winfer", "winfercode"];
 
-/// Model specs served locally.
+/// A WinferCode spec on the configured server: `local` (its first model) or `local/<id>`.
 fn is_local_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
-    ["ollama/", "llamacpp/", "llama.cpp/", "lmstudio/", "local/", "mlx/"].iter().any(|p| m.starts_with(p))
-}
-
-fn runs_locally(provider: &str, model: &str) -> bool {
-    let winfercode = matches!(provider, "winfer" | "winfercode");
-    is_local_model(model) && (!winfercode || model.trim().to_ascii_lowercase().starts_with("local/"))
+    m == "local" || m.strip_prefix("local/").is_some_and(|id| !id.is_empty())
 }
 
 impl CapabilityProfile {
@@ -164,16 +161,15 @@ impl CapabilityProfile {
         match call.name.as_str() {
             "spawn_agent" => {
                 let provider = s("provider").to_ascii_lowercase();
-                if !LOCAL_PROVIDERS.contains(&provider.as_str()) || !runs_locally(&provider, s("model")) {
-                    return Err("everything runs locally: agents only with a local model (e.g. winfer with ollama/…)".into());
+                if !LOCAL_PROVIDERS.contains(&provider.as_str()) || !is_local_model(s("model")) {
+                    return Err("everything runs locally: agents only as winfer with a local/ model".into());
                 }
             }
             "spawn_panes" => {
                 let counts = call.args.get("counts").and_then(Value::as_object);
                 let total = call.args.get("total").and_then(Value::as_u64).unwrap_or(0);
                 let providers_ok = counts.is_some_and(|c| c.iter().all(|(p, n)| n.as_u64() == Some(0) || LOCAL_PROVIDERS.contains(&p.to_ascii_lowercase().as_str())));
-                let models_ok = counts.is_some_and(|c| c.iter().all(|(p, n)| n.as_u64() == Some(0) || runs_locally(&p.to_ascii_lowercase(), s("model"))));
-                if (counts.is_none() && total > 0) || !providers_ok || !models_ok {
+                if (counts.is_none() && total > 0) || !providers_ok || !is_local_model(s("model")) {
                     return Err("everything runs locally: agents only with a local model".into());
                 }
             }
@@ -286,12 +282,12 @@ mod tests {
             (call("spawn_agent", json!({ "provider": "winfer" }), vec![]), false),
             // WinferCode only knows `local/`.
             (call("spawn_agent", json!({ "provider": "winfer", "model": "ollama/qwen3:14b" }), vec![]), false),
-            (call("spawn_agent", json!({ "provider": "opencode", "model": "ollama/qwen3:14b" }), vec![]), true),
+            (call("spawn_agent", json!({ "provider": "opencode", "model": "ollama/qwen3:14b" }), vec![]), false),
             (call("spawn_agent", json!({ "provider": "claude", "model": "ollama/x" }), vec![]), false),
             (call("spawn_agent", json!({ "provider": "shell" }), vec![]), false),
-            (call("spawn_panes", json!({ "counts": { "opencode": 2 }, "model": "lmstudio/x" }), vec![]), true),
-            (call("spawn_panes", json!({ "counts": { "winfer": 1, "codex": 1 }, "model": "lmstudio/x" }), vec![]), false),
-            (call("spawn_panes", json!({ "total": 2, "model": "lmstudio/x" }), vec![]), false),
+            (call("spawn_panes", json!({ "counts": { "winfer": 2 }, "model": "local/x" }), vec![]), true),
+            (call("spawn_panes", json!({ "counts": { "winfer": 1, "codex": 1 }, "model": "local/x" }), vec![]), false),
+            (call("spawn_panes", json!({ "total": 2, "model": "local/x" }), vec![]), false),
             (call("send_to_pane", json!({ "pane": "2", "text": "yes, use option 2" }), vec![PaneKind::Agent]), true),
             (call("send_to_pane", json!({ "pane": "2", "text": "ls" }), vec![PaneKind::Shell]), false),
             (call("send_to_pane", json!({ "pane": "2", "text": "ls" }), vec![]), false),

@@ -8,10 +8,7 @@ use winfer_backend::net_lock;
 use winfer_core::jarvis_policy::{CapabilityProfile, PaneKind, ToolCall, ToolContext};
 
 /// How to get a local model running; shown where the conductor can't start.
-pub const SETUP: &str = "“Alles lokal” needs a model server on this computer or your network, with a model that can call tools:\n\
-• Ollama: install from ollama.com, run “ollama pull qwen3:8b”, then set port 11434 in Settings → winfer code → Local models.\n\
-• LM Studio: load a tool-calling model, start its local server (Developer tab), set port 1234 there.\n\
-Turn “Local models” on there and press Test. Nothing is sent to a cloud model meanwhile.";
+pub const SETUP: &str = "“Alles lokal” needs a model server that speaks the OpenAI Responses API (LM Studio, oMLX, Ollama, vLLM, llama.cpp, …), on this computer or one you reach over your network or Tailscale, with a model that can call tools. Turn on Settings → winfer code → Local models, enter its address there and press Test. Nothing is sent to a cloud model meanwhile.";
 
 /// Added to the conductor's instructions.
 pub const CONDUCTOR_NOTE: &str = "Everything runs locally (“Alles lokal”): you are a local model, offline. Only the tools you are offered exist; there is no shell, no web and no cloud agent. Agents you start must be WinferCode (provider winfer) on a local/ model. If something needs more, say so plainly.";
@@ -23,9 +20,6 @@ pub fn on() -> bool {
 /// Locks or unlocks from the settings' `voice` group, and tells the network lock what it needs.
 pub fn apply(voice: Option<&Value>) {
     net_lock::set_conductor_tools(CapabilityProfile::local(false).allow_list());
-    if let Some(c) = winfer_core::connect::get() {
-        net_lock::allow_peers(c.peers().into_iter().filter_map(|p| p.last_addr).collect());
-    }
     net_lock::set_locked(setting(voice));
 }
 
@@ -38,10 +32,6 @@ pub fn setting(voice: Option<&Value>) -> bool {
 pub fn conductor_model(chosen: &str, server: &LocalLlm) -> Result<String, String> {
     if !server.enabled {
         return Err(SETUP.into());
-    }
-    let url = winfer_backend::local_llm::base_url(server);
-    if !net_lock::allowed(&url) {
-        return Err(format!("The model server at {url} isn't on this computer, your network or a paired machine, so “Alles lokal” doesn't use it.\n\n{SETUP}"));
     }
     let chosen = chosen.trim();
     match chosen.strip_prefix("local/") {
@@ -169,9 +159,8 @@ mod tests {
         assert_eq!(conductor_model("local/qwen3:8b", &server).unwrap(), "local/qwen3:8b");
         // Never a cloud backend, whatever was typed.
         assert_eq!(conductor_model("claude/opus", &server).unwrap(), "local/claude/opus");
-        server.host = "api.openai.com".into();
-        assert!(conductor_model("", &server).is_err());
-        server.host = "192.168.1.20".into();
+        // Wherever the configured server is.
+        server.host = "100.101.1.2".into();
         assert!(conductor_model("", &server).is_ok());
     }
 
@@ -223,6 +212,8 @@ mod tests {
         let agent = json!({ "provider": "winfer", "model": "local/qwen3:8b" });
         assert!(admits("spawn_agent", &agent, &[]).is_ok());
         assert!(admits("spawn_agent", &json!({ "provider": "winfer", "model": "ollama/x" }), &[]).is_err());
+        // Another tool's own local models aren't the configured server.
+        assert!(admits("spawn_agent", &json!({ "provider": "opencode", "model": "ollama/x" }), &[]).is_err());
         assert!(admits("spawn_agent", &json!({ "provider": "winfer", "model": "local/x", "workspace": "box/api" }), &[]).is_err());
         assert!(admits("send_to_pane", &json!({}), &[true]).is_ok());
         assert!(admits("send_to_pane", &json!({}), &[false]).is_err());

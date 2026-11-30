@@ -106,10 +106,8 @@ impl Root {
         }
         let panes: Vec<bool> = if tool == "send_to_pane" {
             self.pane_for(pane_id, &a, cx)
-                .map(|p| {
-                    let model = p.model.unwrap_or_default().to_ascii_lowercase();
-                    p.remote.is_none() && p.provider != "shell" && ["local", "ollama/", "llamacpp/", "llama.cpp/", "lmstudio/", "local/", "mlx/"].iter().any(|m| model == *m || m.ends_with('/') && model.starts_with(m))
-                })
+                // WinferCode on the configured server: `local` or `local/<model>`.
+                .map(|p| p.remote.is_none() && p.provider == "winfer" && p.model.is_some_and(|m| m == "local" || m.starts_with("local/")))
                 .into_iter()
                 .collect()
         } else {
@@ -139,7 +137,7 @@ impl Root {
         let hint = "Speech recognition and Jarvis's voice on this computer, Jarvis on a local model with fewer tools, its own chat history, and winfer refuses requests to the internet. Agents you already started keep running as they are.";
         let mut card = panel(c).overflow_hidden().child(card_row_marked(c, "Alles lokal", None, Some(hint.into()), switch));
         if let Some(input) = self.local_model_input() {
-            card = card.child(card_row_marked(c, "Local model", None, Some("A model id of the server's, e.g. qwen3:8b. Empty: its first.".into()), div().w(px(280.0)).child(Input::new(&input))).border_t_1().border_color(c.border));
+            card = card.child(card_row_marked(c, "Local model", None, Some("A model id as the server lists it. Empty: its first.".into()), div().w(px(280.0)).child(Input::new(&input))).border_t_1().border_color(c.border));
         }
         let chosen = self.voice_setting("localModel", cx);
         match crate::local_tier::conductor_model_now(&chosen) {

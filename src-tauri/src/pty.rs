@@ -645,9 +645,6 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
     for key in local.unwrap_or_default() {
         cmd.env(key, "1");
     }
-    if local.is_some() {
-        cmd.env(crate::net_lock::PEERS_ENV, crate::net_lock::peers());
-    }
     for (key, value) in crate::accounts::env_for(req.account.as_deref()) {
         cmd.env(key, value);
     }

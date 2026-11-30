@@ -1,7 +1,8 @@
-//! `winfer-native --measure-local-model <spec> [--server URL]`: how well a local model calls
+//! `winfer-native --measure-local-model [<model>]`: how well a local model calls
 //! Jarvis's tools (docs/plans/jarvis-desktop.md 2.11). A fixed set of requests, German and
 //! English, each asked once through the server's Responses API as the conductor asks it; reports
 //! whether the expected tool was called with the expected arguments, and how long it took.
+//! Against the server configured in Settings → winfer code → Local models.
 
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -96,21 +97,18 @@ fn ask(server: &LocalLlm, model: &str, say: &str) -> Result<Value, String> {
     Ok(json)
 }
 
-/// The command; returns the exit code. `args`: the model (`local/<id>` or `<id>`; empty: the
-/// server's first) and optionally `--server URL`.
+/// The command; returns the exit code. `args`: the model (`local/<id>` or `<id>`; none: the
+/// server's first).
 pub fn run(args: &[String]) -> i32 {
-    // Only ever this machine and its network.
+    // As the conductor would reach it: nothing but that server.
     net_lock::set_locked(true);
-    let mut server = Config::load().local;
-    let mut model = String::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--server" {
-            let url = it.next().cloned().unwrap_or_default();
-            server = LocalLlm { host: url, port: 0, path: String::new(), ..server };
-        } else {
-            model = a.strip_prefix("local/").unwrap_or(a).to_string();
-        }
+    let server = Config::load().local;
+    if !server.enabled {
+        return fail("turn on Settings → winfer code → Local models first");
+    }
+    let mut model = args.first().map_or_else(String::new, |a| a.strip_prefix("local/").unwrap_or(a).to_string());
+    if model == "local" {
+        model.clear();
     }
     if model.is_empty() {
         match winfer_backend::local_llm::list(&server) {
