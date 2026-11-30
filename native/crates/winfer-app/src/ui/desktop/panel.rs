@@ -27,6 +27,10 @@ pub(super) struct PanelModel {
     pub control: Option<String>,
     /// A permission the desktop helper lacks (its label), with a button to System Settings.
     pub permission: Option<String>,
+    /// "Should I remember …?": the suggestion's id and text.
+    pub remember: Option<(String, String)>,
+    /// What is observed: the status, the latest observations, paused.
+    pub watching: Option<(String, Vec<String>, bool)>,
 }
 
 /// A confirmation card: the exact action, where, why, and how it may be answered.
@@ -171,6 +175,35 @@ impl Render for PanelView {
                         .child("Open System Settings")
                         .on_click(cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.link.send(Act::Permission(true), cx); }))))
         });
+        let remember = m.remember.as_ref().map(|(id, text)| {
+            let button = |key: &'static str, label: &'static str, color: Hsla, answer: Option<bool>, cx: &mut Context<Self>| {
+                let id = id.clone();
+                div().id(key).px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(color).hover(move |d| d.bg(c.hover)).child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.link.send(Act::Remember(id.clone(), answer), cx); }))
+            };
+            // In the suggestion's own language.
+            let (question, from) = if text.starts_with("Du ") { ("Soll ich mir merken:", "Aus dem, was auf deinem Mac zu sehen war.") } else { ("Should I remember this?", "From what was seen on your Mac.") };
+            div().flex().flex_col().gap_1().rounded_md().border_1().border_color(c.border_strong).px_2().py_1p5()
+                .child(line(c, "Jarvis", &format!("{question} {text}"), c.accent, 300))
+                .child(div().text_size(px(11.0)).text_color(c.subtle).child(from))
+                .child(div().flex().justify_end().gap_1()
+                    .child(button("panel-remember-later", "Later", c.subtle, None, cx))
+                    .child(button("panel-remember-no", "Discard", c.muted, Some(false), cx))
+                    .child(button("panel-remember-yes", "Keep", c.accent, Some(true), cx)))
+        });
+        let watching = m.watching.as_ref().map(|(status, recent, paused)| {
+            let (label, pick) = if *paused { ("Resume", Pick::ResumeWatching) } else { ("Pause 15 min", Pick::PauseWatching(winfer_core::observe::PauseFor::Quarter)) };
+            let button = |key: &'static str, label: &'static str, pick: Pick, cx: &mut Context<Self>| {
+                div().id(key).px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.accent).hover(move |d| d.bg(c.hover)).child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.link.send(Act::Pick(pick), cx); }))
+            };
+            div().flex().flex_col().gap_1().rounded_md().border_1().border_color(c.border_strong).px_2().py_1p5()
+                .child(div().text_size(px(12.0)).text_color(c.fg).whitespace_normal().child(status.clone()))
+                .children(recent.iter().map(|r| div().text_size(px(11.0)).text_color(c.subtle).whitespace_normal().child(r.chars().take(120).collect::<String>())))
+                .child(div().flex().justify_end().gap_1()
+                    .child(button("panel-watching-pause", label, pick, cx))
+                    .child(button("panel-watching-close", "Hide", Pick::ShowWatching, cx)))
+        });
         let notice = m.speech.notice.as_ref().map(|n| div().text_size(px(12.0)).text_color(c.muted).whitespace_normal().child(n.clone()));
         let offer = m.speech.offer.as_ref().map(|(text, shadow)| {
             let button = |id: &'static str, label: &'static str, color: Hsla, pick: Pick, cx: &mut Context<Self>| {
@@ -205,6 +238,8 @@ impl Render for PanelView {
                     .children(control)
                     .children(permission)
                     .children(confirms)
+                    .children(remember)
+                    .children(watching)
                     .children(input)
                     .child(
                         canvas(

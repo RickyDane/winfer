@@ -389,7 +389,7 @@ impl App {
             expanded: false,
             quit_armed: None,
             quit: false,
-            saved: Saved { id: session::new_id(), cwd: cwd.to_string_lossy().into_owned(), ..Default::default() },
+            saved: Saved { id: session::new_id(), created: session::now(), cwd: cwd.to_string_lossy().into_owned(), ..Default::default() },
             system: launch.system.clone(),
             shell_context: Vec::new(),
             shell_seq: 0,
@@ -2120,7 +2120,7 @@ impl App {
         self.turn_open = false;
         self.usage = Usage::default();
         self.ctx_shown = Tween::new(0.0);
-        self.saved = Saved { id: session::new_id(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), ..Default::default() };
+        self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), ..Default::default() };
         self.forget_turns();
         // A fresh session is idle, not a finished turn; say so now (the backend may only name
         // its session once the next turn runs) so winfer drops the "working" its Enter guessed.

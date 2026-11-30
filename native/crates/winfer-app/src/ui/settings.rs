@@ -26,7 +26,7 @@ const GROUPS: [(&str, &[Page]); 5] = [
         ("accounts", "Accounts", IconName::Users, "Sign-ins and the accounts winfer switches between."),
         ("ai", "Smart features", IconName::Sparkles, "The model winfer uses for summaries, titles and progress."),
         ("voice", "Voice", IconName::Mic, "Talk to your agents, and have them talk back."),
-        ("jarvis", "Jarvis", IconName::ShieldCheck, "What Jarvis never touches, its permissions and what it did."),
+        ("jarvis", "Jarvis", IconName::ShieldCheck, "What Jarvis observes and never touches, its permissions and what it did."),
     ]),
     ("Extensions", &[
         ("plugins", "Plugins", IconName::Puzzle, "Panels, tools and agents others built for winfer."),

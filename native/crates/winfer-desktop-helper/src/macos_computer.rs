@@ -8,6 +8,9 @@ use std::ffi::{CString, c_char, c_void};
 use serde_json::{Value, json};
 use winfer_core::jarvis_policy::{ComputerAction, ComputerKind, NeverTouchList, Target, is_browser};
 
+use winfer_core::observe::Outcome;
+
+use crate::observe;
 use crate::computer::{self, ElementInfo, Frame, InputArgs, Key, Limits, RawNode, ShotArgs, WindowInfo, capture_plan, front_window, target_of, window_at};
 use crate::proto::Permission;
 use crate::service::CapError;
@@ -34,6 +37,8 @@ unsafe extern "C" {
     fn wf_cu_capture(request: *const c_char, ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_frontmost(ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_run_main();
+    fn wf_ob_state(ctx: *mut c_void, cb: JsonCallback);
+    fn wf_ob_front(pid: i32, max_nodes: i32, ctx: *mut c_void, cb: JsonCallback);
 }
 
 /// Runs NSApplication's main run loop on this (the main) thread, as an accessory app (no Dock
@@ -374,6 +379,42 @@ fn picture(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, CapE
         }
     }
     Ok(out)
+}
+
+/// How far a window is searched for password fields.
+const OBSERVE_NODES: i32 = 6_000;
+
+/// Observation's look at the real screen (`observe.rs` decides what may be read).
+struct Screen;
+
+impl observe::Probe for Screen {
+    fn system(&mut self) -> observe::System {
+        // An unreadable answer counts as locked.
+        serde_json::from_value(ask(|ctx, cb| unsafe { wf_ob_state(ctx, cb) })).unwrap_or(observe::System { locked: true, ..Default::default() })
+    }
+
+    fn windows(&mut self) -> Vec<WindowInfo> {
+        // Without addresses: only the front window is asked for its own.
+        windows(false)
+    }
+
+    fn details(&mut self, pid: i32) -> observe::Details {
+        serde_json::from_value(ask(|ctx, cb| unsafe { wf_ob_front(pid, OBSERVE_NODES, ctx, cb) })).unwrap_or_default()
+    }
+
+    fn text(&mut self, window: u32) -> Result<Vec<String>, String> {
+        // No image: the picture is dropped in Swift right after recognition.
+        let req = c(&json!({ "window_id": window, "ocr": true, "image": false }).to_string());
+        let v = ask(|ctx, cb| unsafe { wf_cu_capture(req.as_ptr(), ctx, cb) });
+        if v["ok"] != true {
+            return Err(format!("couldn't read the window: {}", v["error"].as_str().unwrap_or("no picture")));
+        }
+        Ok(v["lines"].as_array().map(|l| l.iter().filter_map(|x| x["text"].as_str().map(str::to_string)).collect()).unwrap_or_default())
+    }
+}
+
+pub fn observe(list: &NeverTouchList, text: bool) -> Result<Outcome, CapError> {
+    observe::observe(&mut Screen, list, text).map_err(CapError::Failed)
 }
 
 /// The US key code of a character, for shortcuts (the character itself is set on the event).

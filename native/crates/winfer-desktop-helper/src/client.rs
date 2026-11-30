@@ -495,6 +495,10 @@ impl UiPort<'_> {
     pub fn log(&mut self, limit: usize) -> io::Result<Response> {
         self.0.call(&Request::Log { limit })
     }
+    /// Observation's look; only the app's own observer asks (no tool path has this).
+    pub fn observe(&mut self, text: bool, sharing: bool) -> io::Result<Response> {
+        self.0.call(&Request::Observe { text, sharing })
+    }
 }
 
 #[cfg(test)]

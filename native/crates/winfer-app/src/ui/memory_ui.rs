@@ -58,7 +58,7 @@ fn send_all(messages: Vec<(String, wire::Message)>) {
 
 impl Root {
     /// The store, opened on first use, with hand edits read in and expired entries pruned.
-    fn memory_store(&mut self) -> Result<&mut MemoryStore, String> {
+    pub(super) fn memory_store(&mut self) -> Result<&mut MemoryStore, String> {
         match &mut self.memory.store {
             Some(store) => store.reload().map_err(|e| e.to_string())?,
             None => self.memory.store = Some(MemoryStore::open(dir(), machine_id()).map_err(|e| e.to_string())?),
@@ -103,17 +103,28 @@ impl Root {
         self.memory.given = Some((id, excerpt));
     }
 
+    /// The names of the vault's secrets, which nothing saved may mention.
+    pub(super) fn vault_secret_names(&self) -> Vec<String> {
+        let mut plugins: Vec<String> = self.plugins.infos.iter().filter_map(|p| p["id"].as_str().map(str::to_string)).collect();
+        if !plugins.iter().any(|p| p == "secrets") {
+            plugins.push("secrets".into());
+        }
+        plugins.into_iter().filter_map(|p| winfer_backend::vault::vault_list(p).ok()).flatten().map(|s| s.key).collect()
+    }
+
+    /// Something was saved outside a tool call: peers and the conductor hear of it.
+    pub(super) fn memory_changed(&mut self, cx: &mut Context<Self>) {
+        self.memory_push();
+        self.memory_context(cx);
+    }
+
     /// A `memory_*` call; only the Home conductor has them.
     pub(super) fn memory_tool(&mut self, pane_id: &str, tool: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
         if home_pane(pane_id) != Some(HomePane::Conductor) {
             return Err("Only Home's orchestrator has Jarvis's memory.".into());
         }
         // The vault's secret names never go into memory.
-        let mut plugins: Vec<String> = self.plugins.infos.iter().filter_map(|p| p["id"].as_str().map(str::to_string)).collect();
-        if !plugins.iter().any(|p| p == "secrets") {
-            plugins.push("secrets".into());
-        }
-        let secrets: Vec<String> = plugins.into_iter().filter_map(|p| winfer_backend::vault::vault_list(p).ok()).flatten().map(|s| s.key).collect();
+        let secrets = self.vault_secret_names();
         let workspace = self.memory_workspace(cx);
         self.memory_store()?;
         let Memory { store, pending, .. } = &mut self.memory;

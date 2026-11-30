@@ -20,6 +20,9 @@ pub struct Saved {
     pub cwd: String,
     pub title: String,
     pub updated: u64,
+    /// When the chat began (0: saved before that was kept).
+    #[serde(default)]
+    pub created: u64,
     pub transcript: Vec<Entry>,
     /// Last measured context and usage, restored before the next backend turn arrives.
     pub usage: Option<super::event::Usage>,
@@ -160,6 +163,47 @@ pub fn find(id: &str) -> Option<Saved> {
     load(id).or_else(|| load(&list().into_iter().find(|s| s.backend_session.as_deref() == Some(id))?.id))
 }
 
+/// Whether the retention time is over for a chat of folder `cwd`: it began (or, where that
+/// isn't known, was last used) before `cutoff` (seconds).
+// Only the native app keeps chats for a limited time (Jarvis, Home's).
+#[allow(dead_code)]
+fn expired(s: &Saved, cwd: &std::path::Path, cutoff: u64) -> bool {
+    let same = |a: &str| !a.is_empty() && (std::path::Path::new(a) == cwd || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(cwd).ok()).is_some_and(|(a, b)| a == b));
+    let began = if s.created == 0 { s.updated } else { s.created };
+    began != 0 && began < cutoff && same(&s.cwd)
+}
+
+/// Deletes, for good, the chats of folder `cwd` whose retention is over, with the backend's own
+/// log of each. `keep`: ids (winfer's or the backend's) in use right now. How many went.
+#[allow(dead_code)]
+pub fn purge(cwd: &std::path::Path, cutoff: u64, keep: &[String]) -> usize {
+    let kept = |s: &Saved| keep.iter().any(|k| *k == s.id || s.backend_session.as_ref() == Some(k));
+    let gone: Vec<Saved> = list().into_iter().filter(|s| expired(s, cwd, cutoff) && !kept(s)).collect();
+    for s in &gone {
+        remove(s);
+    }
+    gone.len()
+}
+
+fn remove(s: &Saved) {
+    let (kind, _) = super::backend::parse_spec(&s.model);
+    if let Some(backend) = s.backend_session.as_deref()
+        // The id names files: nothing that could point elsewhere.
+        && !backend.is_empty() && backend.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && let Some(log) = super::tui::app::session_log(kind, backend, &s.cwd).map(PathBuf::from)
+    {
+        let _ = std::fs::remove_file(&log);
+        // winfer's own backend keeps sizes beside its log; Claude Code a folder of subagents.
+        let _ = std::fs::remove_file(log.with_extension("setup.json"));
+        if log.extension().is_some_and(|x| x == "jsonl") {
+            let _ = std::fs::remove_dir_all(log.with_extension(""));
+        }
+    }
+    let _ = std::fs::remove_file(marker(&s.id));
+    let id: String = s.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let _ = std::fs::remove_file(dir().join(format!("{id}.json")));
+}
+
 /// Sessions, newest first (without transcripts).
 pub fn list() -> Vec<Saved> {
     let mut out: Vec<Saved> = std::fs::read_dir(dir())
@@ -297,7 +341,8 @@ mod tests {
     #[test]
     fn finds_a_session_by_its_own_or_the_backend_id() {
         let (id, backend) = (new_id(), format!("backend-{}", new_id()));
-        save(&Saved { id: id.clone(), backend_session: Some(backend.clone()), updated: now(), transcript: vec![Entry { role: "user".into(), text: "hi".into(), ..Default::default() }], ..Default::default() });
+        save(&Saved { id: id.clone(), backend_session: Some(backend.clone()), created: 0,
+            updated: now(), transcript: vec![Entry { role: "user".into(), text: "hi".into(), ..Default::default() }], ..Default::default() });
         for key in [&id, &backend] {
             let found = find(key).unwrap();
             assert_eq!((found.id.as_str(), found.transcript.len()), (id.as_str(), 1));
@@ -326,6 +371,19 @@ mod tests {
         assert!(text.contains("[user]\nfix the login") && text.contains("[assistant]\nDone.") && text.contains('…'));
         assert!(!chat_text(&id, "", false).unwrap().contains("[tool]"));
         assert!(chat_text("nope", "", true).is_err());
+    }
+
+    #[test]
+    fn only_old_chats_of_that_folder_expire() {
+        let home = std::path::Path::new("/data/home");
+        let chat = |cwd: &str, created: u64, updated: u64| Saved { cwd: cwd.into(), created, updated, ..Default::default() };
+        assert!(expired(&chat("/data/home", 10, 500), home, 100), "began before, however recently used");
+        assert!(expired(&chat("/data/home", 0, 50), home, 100));
+        assert!(!expired(&chat("/data/home", 0, 500), home, 100));
+        assert!(!expired(&chat("/data/home", 200, 500), home, 100));
+        assert!(!expired(&chat("/data/home", 0, 0), home, 100), "no time known: kept");
+        assert!(!expired(&chat("/data/home/sub", 10, 10), home, 100), "another folder");
+        assert!(!expired(&chat("", 10, 10), home, 100));
     }
 
     #[test]

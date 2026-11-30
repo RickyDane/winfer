@@ -195,6 +195,13 @@ public func wfDeskTray(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt
         } else if mark == 1 {
             statusItem?.button?.image = nil
             statusItem?.button?.title = "✎"
+        } else if mark == 3, #available(macOS 11, *), let image = NSImage(systemSymbolName: "eye", accessibilityDescription: "winfer is watching") {
+            image.isTemplate = true
+            statusItem?.button?.title = ""
+            statusItem?.button?.image = image
+        } else if mark == 3 {
+            statusItem?.button?.image = nil
+            statusItem?.button?.title = "👁"
         } else if #available(macOS 11, *), let image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "winfer") {
             image.isTemplate = true
             statusItem?.button?.title = ""
@@ -202,7 +209,7 @@ public func wfDeskTray(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt
         } else {
             statusItem?.button?.title = "winfer"
         }
-        statusItem?.button?.toolTip = mark == 2 ? "Jarvis controls the computer (Esc stops)" : mark == 1 ? "winfer: drawing on the screen (Esc stops)" : "winfer"
+        statusItem?.button?.toolTip = mark == 2 ? "Jarvis controls the computer (Esc stops)" : mark == 1 ? "winfer: drawing on the screen (Esc stops)" : mark == 3 ? "winfer is watching (click to see or pause)" : "winfer"
         statusItem?.menu = built
     }
 }

@@ -215,6 +215,8 @@ impl Prefs {
 pub enum Command {
     Switch(Mode),
     NotYou,
+    /// "Schau nicht hin": taken from anyone heard, as pausing only ever shows less.
+    Unwatch(winfer_core::observe::PauseFor),
 }
 
 /// `text` as a command, if that's all it says (the name and a "please" around it don't count).
@@ -317,6 +319,12 @@ impl Session {
     pub fn hear(&mut self, u: &Utterance, prefs: &Prefs, c: &Context) -> Heard {
         if let Some(cmd) = command(&u.text, c.phrase) {
             return Heard::Command(cmd);
+        }
+        // Not over playback: it could be Jarvis's own voice.
+        if !u.playback
+            && let Some(winfer_core::observe::Command::Pause(how)) = winfer_core::observe::command::command(&addressee::without_name(&u.text, c.phrase))
+        {
+            return Heard::Command(Command::Unwatch(how));
         }
         let began = c.now.checked_sub(Duration::from_secs_f32(u.elapsed.clamp(0.0, 120.0))).unwrap_or(c.now);
         let follow_up = self.following(began);

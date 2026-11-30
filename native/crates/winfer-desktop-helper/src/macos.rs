@@ -247,6 +247,10 @@ impl Capabilities for MacCaps {
         crate::macos_computer::perform(action, list)
     }
 
+    fn observe(&mut self, list: &winfer_core::jarvis_policy::NeverTouchList, text: bool) -> Result<winfer_core::observe::Outcome, crate::service::CapError> {
+        crate::macos_computer::observe(list, text)
+    }
+
     fn locate(&self, action: &winfer_core::jarvis_policy::ComputerAction) -> Option<crate::computer::Frame> {
         crate::macos_computer::locate(action, unsafe { AXIsProcessTrusted() })
     }

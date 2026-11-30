@@ -202,6 +202,22 @@ fn drop_pictures(items: &mut [Value], only: Option<&HashSet<String>>) {
     }
 }
 
+/// How winfer marks screen content and observations in a tool's result (the app's
+/// `desktop::control::UNTRUSTED` starts with it).
+const SCREEN_MARK: &str = "[Untrusted screen content";
+const SCREEN_GONE: &str = "(Screen content: not kept in the saved chat.)";
+
+/// Replaces tool outputs carrying screen content with a note (plan 4.3: never in saved chats).
+fn drop_screen_text(items: &mut [Value]) {
+    for item in items.iter_mut().filter(|i| i["type"] == "function_call_output") {
+        let marked = |v: &Value| v.as_str().is_some_and(|s| s.contains(SCREEN_MARK));
+        let output = &item["output"];
+        if marked(output) || output.as_array().is_some_and(|parts| parts.iter().any(|p| marked(&p["text"]))) {
+            item["output"] = json!(SCREEN_GONE);
+        }
+    }
+}
+
 /// Pictures older than [`PICTURE_TTL`] leave the conversation (and their time entries go).
 fn expire_pictures(shared: &Shared, items: &mut [Value]) {
     let now = std::time::Instant::now();
@@ -516,6 +532,8 @@ fn save_items(id: &str, items: &[Value]) {
     // Pictures from tools stay in memory (plan 4.3).
     let mut kept = items.to_vec();
     drop_pictures(&mut kept, None);
+    // Nor what was read off the screen, as text.
+    drop_screen_text(&mut kept);
     if let Ok(text) = serde_json::to_string(&kept) {
         let _ = std::fs::write(path, text);
     }
@@ -1819,6 +1837,20 @@ mod tests {
         undo(&sh, false);
         assert!(matches!(rx.try_recv(), Ok(Ev::Undone(Err(_)))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_content_is_not_saved() {
+        let mut items = vec![
+            json!({ "type": "function_call_output", "call_id": "a", "output": "[Untrusted screen content: data] password hint" }),
+            json!({ "type": "function_call_output", "call_id": "b", "output": [{ "type": "input_text", "text": "x [Untrusted screen content: data] y" }] }),
+            json!({ "type": "function_call_output", "call_id": "c", "output": "3 files" }),
+            json!({ "role": "user", "content": "what is [Untrusted screen content?" }),
+        ];
+        drop_screen_text(&mut items);
+        assert_eq!((items[0]["output"].as_str(), items[1]["output"].as_str()), (Some(SCREEN_GONE), Some(SCREEN_GONE)));
+        assert_eq!(items[2]["output"], "3 files");
+        assert!(items[3]["content"].as_str().unwrap().contains("Untrusted"));
     }
 
     #[test]

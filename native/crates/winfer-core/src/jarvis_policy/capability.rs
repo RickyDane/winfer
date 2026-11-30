@@ -84,6 +84,8 @@ const LOCAL_TOOLS: &[&str] = &[
     "computer_focus",
     "computer_ui_tree",
     "computer_screen_text",
+    // what the user worked on, as observed on this computer
+    "observation_recent",
     // reminders
     "remind",
     // agents with a local model only; answering their questions with the user's words
@@ -221,6 +223,7 @@ mod tests {
             "computer_focus",
             "computer_ui_tree",
             "computer_screen_text",
+            "observation_recent",
             "memory_search",
             "memory_remember",
             "remind",

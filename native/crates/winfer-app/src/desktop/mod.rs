@@ -126,6 +126,8 @@ pub enum TrayMark {
     Drawing = 1,
     /// "Jarvis steuert": computer control is on.
     Control = 2,
+    /// An eye: something outside winfer is being observed.
+    Watching = 3,
 }
 
 /// "Can't do that": every platform but macOS.

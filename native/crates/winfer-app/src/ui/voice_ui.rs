@@ -137,6 +137,10 @@ impl Root {
             self.set_all_local(on, cx);
             return Ok(());
         }
+        if let Some(command) = winfer_core::observe::command::command(text) {
+            self.observe_command(command, cx);
+            return Ok(());
+        }
         self.listen_addressed();
         // Typed to Jarvis is addressed: a yes or no answers his open question (jarvis_ui.rs).
         let handed = self.jarvis_heard(text.trim(), true, cx);
@@ -477,6 +481,13 @@ impl Root {
             crate::wake::cue();
             return;
         }
+        // About watching: done here too, so it works whatever Home is doing.
+        if let Some(command) = winfer_core::observe::command::command(text) {
+            self.voice.heard.clear();
+            self.observe_command(command, cx);
+            crate::wake::cue();
+            return;
+        }
         // About listening itself: done here, never sent on.
         match crate::listen::command(text, &self.wake_phrase(cx)) {
             Some(crate::listen::Command::Switch(mode)) => {
@@ -485,6 +496,8 @@ impl Root {
                 crate::wake::cue();
                 return;
             }
+            // Never from `listen::command`: handled above as an observing command.
+            Some(crate::listen::Command::Unwatch(how)) => return self.pause_watching(how, cx),
             Some(crate::listen::Command::NotYou) => {
                 self.voice.heard.clear();
                 return if self.listen_correctable() { self.listen_not_you(cx) } else { self.stop_voice(cx) };
