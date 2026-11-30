@@ -142,7 +142,6 @@ impl Root {
     /// Accessibility frame) and moves the agent cursor to `at` (global points; from a screenshot:
     /// `place::shot_to_point`, then `Screen::to_global`). How long until the cursor is there: act
     /// after that.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))] // the computer_* tools (phase 5b-2)
     pub(in crate::ui) fn desktop_point_at(&mut self, at: At, target: Option<Rect>, cx: &mut Context<Self>) -> Result<Duration, String> {
         if !desktop::platform().supported() {
             return Err(UNAVAILABLE.into());
@@ -179,6 +178,10 @@ impl Root {
         }
         if self.desktop.overlays.drawing.is_some() {
             return;
+        }
+        // The user takes over: Jarvis's control stops (and gives Esc to drawing).
+        if self.desktop.computer.active() {
+            self.computer_stop(cx);
         }
         self.refresh_screens(cx);
         let screens = &self.desktop.screens;
@@ -236,12 +239,14 @@ impl Root {
     /// Back to click-through everywhere, toolbar closed, focus and Esc given back; the user's
     /// marks fade `ttl` from now.
     fn end_drawing(&mut self, ttl: u64, cx: &mut Context<Self>) {
+        // Esc stays held while Jarvis controls the computer (it stops that).
+        let esc = self.desktop.computer.active().then(|| Pick::StopControl.id());
         let o = &mut self.desktop.overlays;
         if o.drawing.take().is_none() {
             return;
         }
         let platform = desktop::platform();
-        platform.set_escape(None);
+        platform.set_escape(esc);
         guard::watch().ending(Instant::now());
         for w in o.windows.values_mut() {
             w.interactive = false;

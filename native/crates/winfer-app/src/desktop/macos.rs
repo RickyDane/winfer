@@ -1,6 +1,6 @@
 //! The Rust side of `companion.swift`.
 
-use super::{Event, Float, Hotkey, MenuLine, NativeWindow, Platform, Point, Rect, Screen};
+use super::{Event, Float, Hotkey, MenuLine, NativeWindow, Platform, Point, Rect, Screen, TrayMark};
 use std::ffi::{CStr, CString, c_char, c_void};
 
 type EventCallback = extern "C" fn(i32, u32);
@@ -19,7 +19,9 @@ unsafe extern "C" {
     /// 0 hide, 1 show, 2 show with the keyboard.
     fn wf_desk_order(view: *mut c_void, how: i32);
     /// `titles`: one line per item, in the order of `ids` and `flags` (1 checked, 2 separator).
-    fn wf_desk_tray(ids: *const u32, flags: *const u8, count: usize, titles: *const c_char, marking: bool);
+    fn wf_desk_tray(ids: *const u32, flags: *const u8, count: usize, titles: *const c_char, mark: i32);
+    fn wf_desk_input_idle() -> f64;
+    fn wf_desk_front_app(out: *mut c_char, size: usize);
     fn wf_desk_tray_remove();
     fn wf_desk_popup(ids: *const u32, flags: *const u8, count: usize, titles: *const c_char);
     fn wf_desk_hotkeys_clear();
@@ -125,12 +127,12 @@ impl Platform for MacOs {
         unsafe { wf_desk_order(window.0, 2) };
     }
 
-    fn set_tray(&self, menu: Option<&[MenuLine]>, marking: bool) {
+    fn set_tray(&self, menu: Option<&[MenuLine]>, mark: TrayMark) {
         match menu {
             Some(menu) => {
                 let (ids, flags, titles) = encode(menu);
                 // Swift copies everything before returning.
-                unsafe { wf_desk_tray(ids.as_ptr(), flags.as_ptr(), ids.len(), titles.as_ptr(), marking) };
+                unsafe { wf_desk_tray(ids.as_ptr(), flags.as_ptr(), ids.len(), titles.as_ptr(), mark as i32) };
             }
             None => unsafe { wf_desk_tray_remove() },
         }
@@ -156,6 +158,18 @@ impl Platform for MacOs {
 
     fn confirm_release(&self, force: bool) {
         unsafe { wf_desk_release_overlays(force) };
+    }
+
+    fn input_idle(&self) -> Option<std::time::Duration> {
+        let s = unsafe { wf_desk_input_idle() };
+        (s.is_finite() && s >= 0.0).then(|| std::time::Duration::from_secs_f64(s))
+    }
+
+    fn front_app(&self) -> Option<String> {
+        let mut buf = [0 as c_char; 256];
+        unsafe { wf_desk_front_app(buf.as_mut_ptr(), buf.len()) };
+        let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+        (!s.is_empty()).then_some(s)
     }
 }
 

@@ -432,6 +432,8 @@ pub struct ShotArgs {
     pub window: Option<String>,
     /// The picture's longest side in pixels (it's scaled down to it).
     pub max_edge: Option<u32>,
+    /// PNG instead of JPEG (pictures the user marked).
+    pub png: bool,
 }
 
 impl ShotArgs {

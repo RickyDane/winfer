@@ -307,7 +307,7 @@ fn picture(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, CapE
     let wins = windows(trusted);
     let plan = capture_plan(&wins, list).map_err(|b| CapError::Failed(format!("refused: {} (the front window is never captured)", b.reason)))?;
     let front = front_window(&wins).cloned();
-    let mut req = json!({ "exclude_pids": plan.exclude_pids, "except_windows": plan.except_windows, "max_edge": shot.edge(), "ocr": ocr, "image": !ocr, "png": false });
+    let mut req = json!({ "exclude_pids": plan.exclude_pids, "except_windows": plan.except_windows, "max_edge": shot.edge(), "ocr": ocr, "image": !ocr, "png": shot.png });
     match (&shot.rect, shot.window.as_deref()) {
         (Some(r), _) => req["rect"] = json!(r),
         (None, Some(_)) | (None, None) if ocr || shot.window.is_some() => {

@@ -9,6 +9,7 @@
 
 pub mod capture;
 pub mod cards;
+pub mod control;
 pub mod helper;
 pub mod draw;
 pub mod guard;
@@ -97,9 +98,9 @@ pub trait Platform: Sync {
     fn hide(&self, window: NativeWindow);
     /// Shows it and gives it the keyboard, without activating winfer.
     fn focus(&self, window: NativeWindow);
-    /// The menu bar item with this menu; `None` removes it. `marking`: it shows that an overlay
-    /// takes the mouse.
-    fn set_tray(&self, menu: Option<&[MenuLine]>, marking: bool);
+    /// The menu bar item with this menu; `None` removes it. `mark`: it shows that an overlay
+    /// takes the mouse, or that Jarvis controls the computer.
+    fn set_tray(&self, menu: Option<&[MenuLine]>, mark: TrayMark);
     /// A menu at the pointer.
     fn popup_menu(&self, menu: &[MenuLine]);
     /// Replaces all global shortcuts. The ones the system refused (taken by another app).
@@ -110,6 +111,21 @@ pub trait Platform: Sync {
     /// Once the main thread gets to it: calls `guard::watch().released()`; with `force` it first
     /// lets clicks through every overlay and takes it off screen. Safe from any thread.
     fn confirm_release(&self, force: bool);
+    /// How long since the user last touched the mouse or keyboard (real input only).
+    fn input_idle(&self) -> Option<std::time::Duration>;
+    /// The front app's bundle id.
+    fn front_app(&self) -> Option<String>;
+}
+
+/// What the menu bar item shows besides its menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrayMark {
+    #[default]
+    None = 0,
+    /// "✎": an overlay takes the mouse.
+    Drawing = 1,
+    /// "Jarvis steuert": computer control is on.
+    Control = 2,
 }
 
 /// "Can't do that": every platform but macOS.
@@ -136,7 +152,7 @@ impl Platform for Unsupported {
     fn show(&self, _: NativeWindow) {}
     fn hide(&self, _: NativeWindow) {}
     fn focus(&self, _: NativeWindow) {}
-    fn set_tray(&self, _: Option<&[MenuLine]>, _: bool) {}
+    fn set_tray(&self, _: Option<&[MenuLine]>, _: TrayMark) {}
     fn popup_menu(&self, _: &[MenuLine]) {}
     fn set_hotkeys(&self, keys: &[Hotkey]) -> Vec<u32> {
         keys.iter().map(|k| k.id).collect()
@@ -145,6 +161,12 @@ impl Platform for Unsupported {
         false
     }
     fn confirm_release(&self, _: bool) {}
+    fn input_idle(&self) -> Option<std::time::Duration> {
+        None
+    }
+    fn front_app(&self) -> Option<String> {
+        None
+    }
 }
 
 pub fn platform() -> &'static dyn Platform {

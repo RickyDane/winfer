@@ -22,6 +22,8 @@ pub(super) struct BubbleModel {
     pub pulse: bool,
     /// An overlay takes the mouse: the badge says so and ends it.
     pub drawing: bool,
+    /// Jarvis controls the computer: the badge says so and stops it.
+    pub controlling: bool,
 }
 
 pub(super) struct BubbleView {
@@ -155,6 +157,27 @@ impl Render for BubbleView {
                     this.link.send(Act::Pick(Pick::StopDrawing), cx);
                 }))
         });
+        let controlling = self.model.controlling.then(|| {
+            div()
+                .id("bubble-controlling")
+                .absolute()
+                .right(px(2.0))
+                .top(px(2.0))
+                .size(px(24.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(c.danger)
+                .cursor_pointer()
+                .occlude()
+                .tooltip(crate::ui::code_view::tip("Jarvis steuert: stop (Esc)".to_string()))
+                .child(Icon::new(IconName::Square).size(px(11.0)).text_color(c.on_accent))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.link.send(Act::Pick(Pick::StopControl), cx);
+                }))
+        });
         div()
             .size_full()
             .flex()
@@ -186,7 +209,8 @@ impl Render for BubbleView {
                     .children(pulse)
                     .child(mute)
                     .children(not_you)
-                    .children(drawing),
+                    .children(drawing)
+                    .children(controlling),
             )
     }
 }

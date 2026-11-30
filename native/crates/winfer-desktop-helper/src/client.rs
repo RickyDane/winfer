@@ -455,6 +455,10 @@ impl ToolPort<'_> {
     pub fn perform(&mut self, action: ProposedAction, turn: TurnInfo, grant: Option<GrantId>) -> io::Result<Response> {
         self.0.call(&Request::Perform { action, turn, grant })
     }
+    /// Where an allowed computer action will land (for the overlay).
+    pub fn locate(&mut self, action: ProposedAction) -> io::Result<Response> {
+        self.0.call(&Request::Locate { action })
+    }
 }
 
 pub struct UiPort<'a>(&'a mut Connection);

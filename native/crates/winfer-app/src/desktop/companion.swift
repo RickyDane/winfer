@@ -181,15 +181,18 @@ private func menu(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt8>, _
 }
 
 @_cdecl("wf_desk_tray")
-public func wfDeskTray(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt8>, _ count: Int, _ titles: UnsafePointer<CChar>, _ marking: Bool) {
+public func wfDeskTray(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt8>, _ count: Int, _ titles: UnsafePointer<CChar>, _ mark: Int32) {
     let built = menu(ids, flags, count, titles)
     later {
         if statusItem == nil {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             statusItem = item
         }
-        // "✎" while an overlay takes the mouse.
-        if marking {
+        // "Jarvis steuert" while Jarvis controls the computer, "✎" while an overlay takes the mouse.
+        if mark == 2 {
+            statusItem?.button?.image = nil
+            statusItem?.button?.title = "◉ Jarvis steuert"
+        } else if mark == 1 {
             statusItem?.button?.image = nil
             statusItem?.button?.title = "✎"
         } else if #available(macOS 11, *), let image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "winfer") {
@@ -199,7 +202,7 @@ public func wfDeskTray(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt
         } else {
             statusItem?.button?.title = "winfer"
         }
-        statusItem?.button?.toolTip = marking ? "winfer: drawing on the screen (Esc stops)" : "winfer"
+        statusItem?.button?.toolTip = mark == 2 ? "Jarvis controls the computer (Esc stops)" : mark == 1 ? "winfer: drawing on the screen (Esc stops)" : "winfer"
         statusItem?.menu = built
     }
 }
@@ -269,4 +272,19 @@ public func wfDeskEscape(_ id: UInt32) -> Bool {
     guard id != 0 else { return true }
     installHotKeyHandler()
     return RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: hotKeySignature, id: id), GetApplicationEventTarget(), 0, &escapeKey) == noErr
+}
+
+/// Seconds since the last real mouse or keyboard input (the hardware's, not posted events').
+@_cdecl("wf_desk_input_idle")
+public func wfDeskInputIdle() -> Double {
+    let any = CGEventType(rawValue: ~0)!
+    return CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any)
+}
+
+/// The front app's bundle id (empty if none).
+@_cdecl("wf_desk_front_app")
+public func wfDeskFrontApp(_ out: UnsafeMutablePointer<CChar>, _ size: Int) {
+    let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+    _ = id.withCString { strncpy(out, $0, size - 1) }
+    out[size - 1] = 0
 }

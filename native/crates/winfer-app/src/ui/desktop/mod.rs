@@ -7,6 +7,8 @@
 mod bubble;
 #[path = "card.rs"]
 mod card;
+#[path = "computer.rs"]
+mod computer;
 #[path = "deck.rs"]
 mod deck;
 #[path = "model.rs"]
@@ -26,11 +28,17 @@ use panel::{PanelModel, PanelView};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-/// The conductor's desktop tools: cards and drawing on the screen.
+/// The conductor's desktop tools: cards, drawing on the screen, and computer control.
 pub(super) fn agent_tools() -> Vec<Value> {
     let mut tools = deck::agent_tools();
     tools.extend(sketch::agent_tools());
+    tools.extend(computer::agent_tools());
     tools
+}
+
+/// The `computer_*` tools (they run with the window: cards and permission dialogs).
+pub(super) fn is_computer_tool(name: &str) -> bool {
+    computer::is_tool(name)
 }
 
 pub(super) fn is_desktop_tool(name: &str) -> bool {
@@ -63,6 +71,8 @@ pub(super) enum Act {
     Card(u32, card::CardAct),
     /// Allow (`true`) or Don't on one of Jarvis's questions.
     Approve(winfer_core::jarvis_policy::RequestId, bool),
+    /// The permission card: open System Settings (true) or not now.
+    Permission(bool),
     Sketch(sketch::SketchAct),
 }
 
@@ -132,6 +142,8 @@ pub(super) struct Desktop {
     /// Settings → Jarvis (`settings_jarvis`).
     pub(super) jarvis_page: super::settings_jarvis::JarvisPage,
     overlays: sketch::Overlays,
+    /// Computer control (`computer`).
+    computer: computer::Computer,
 }
 
 /// Whether winfer starts without its window: desktop mode was chosen, and this system can.
@@ -249,7 +261,7 @@ impl Root {
         cx.on_release(|this, cx| {
             let platform = desktop::platform();
             platform.set_hotkeys(&[]);
-            platform.set_tray(None, false);
+            platform.set_tray(None, desktop::TrayMark::None);
             this.close_companions(cx);
             this.close_card_windows(cx);
             crate::desktop::helper::stop();
@@ -333,17 +345,23 @@ impl Root {
         self.refresh_companions(cx);
     }
 
-    /// The menu bar item: there in desktop mode, and in any mode while the user draws.
+    /// The menu bar item: there in desktop mode, and in any mode while the user draws or Jarvis
+    /// controls the computer.
     fn sync_tray(&mut self, cx: &mut Context<Self>) {
         let prefs = self.desktop_prefs(cx);
         let marking = self.desktop.overlays.drawing();
-        let menu = (self.desktop.active || marking).then(|| {
-            let menu = model::tray_menu(prefs.on, prefs.muted, self.menu_listening(cx));
-            if marking { model::marking_menu(menu) } else { menu }
+        let controlling = self.desktop.computer.active();
+        let menu = (self.desktop.active || marking || controlling).then(|| {
+            let mut menu = model::tray_menu(prefs.on, prefs.muted, self.menu_listening(cx));
+            if marking {
+                menu = model::marking_menu(menu);
+            }
+            if controlling { model::control_menu(menu) } else { menu }
         });
-        // `marking` is part of the menu (its first line), so this catches the icon too.
+        let mark = if controlling { desktop::TrayMark::Control } else if marking { desktop::TrayMark::Drawing } else { desktop::TrayMark::None };
+        // The mark goes with the menu's first lines, so this catches the icon too.
         if self.desktop.tray != menu {
-            desktop::platform().set_tray(menu.as_deref(), marking);
+            desktop::platform().set_tray(menu.as_deref(), mark);
             self.desktop.tray = menu;
         }
     }
@@ -516,6 +534,7 @@ impl Root {
             }
             Pick::Draw => self.toggle_drawing(cx),
             Pick::StopDrawing => self.stop_drawing(cx),
+            Pick::StopControl => self.computer_stop(cx),
         }
     }
 
@@ -580,6 +599,7 @@ impl Root {
                 self.refresh_companions(cx);
             }
             Act::Card(id, act) => self.card_act(id, act, window, cx),
+            Act::Permission(open) => self.computer_permission(open, cx),
             Act::Approve(id, yes) => {
                 self.jarvis_answer_card(&id, yes, cx);
                 self.refresh_companions(cx);
@@ -669,7 +689,7 @@ impl Root {
 
     fn bubble_model(&self, cx: &App) -> BubbleModel {
         let pulse = self.desktop.pulse_until.is_some_and(|until| Instant::now() < until);
-        BubbleModel { pulse, drawing: self.desktop.overlays.drawing(), look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
+        BubbleModel { pulse, drawing: self.desktop.overlays.drawing(), controlling: self.desktop.computer.active(), look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
     }
 
     /// What the panel says now.
@@ -712,11 +732,14 @@ impl Root {
             // A question stays up until it is answered or runs out.
             self.desktop.dismissed = false;
         }
+        let control = self.computer_status();
+        let permission = self.desktop.computer.missing.map(|p| p.label().to_string());
+        let extra = control.is_some() || permission.is_some();
         let open = model::panel_open(PanelFacts {
             typing: self.desktop.typing,
             expanded: self.desktop.expanded,
-            content: !speech.is_empty() || speech.offer.is_some() || !confirms.is_empty(),
-            active: talking || speech.question.is_some() || speech.offer.is_some() || !confirms.is_empty(),
+            content: !speech.is_empty() || speech.offer.is_some() || !confirms.is_empty() || extra,
+            active: talking || speech.question.is_some() || speech.offer.is_some() || !confirms.is_empty() || extra,
             dismissed: self.desktop.dismissed,
             since_change: self.desktop.changed.map_or(model::LINGER, |t| t.elapsed()),
         });
@@ -740,7 +763,7 @@ impl Root {
         } else {
             Vec::new()
         };
-        let model = PanelModel { speech, turns, expanded: self.desktop.expanded, typing, talking: self.voice_on(), theme: self.state.read(cx).theme.clone(), confirms };
+        let model = PanelModel { speech, turns, expanded: self.desktop.expanded, typing, talking: self.voice_on(), theme: self.state.read(cx).theme.clone(), confirms, control, permission };
         match self.desktop.panel.as_mut() {
             Some((panel, keyboard)) => {
                 if typing && !*keyboard {
