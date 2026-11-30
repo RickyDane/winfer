@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::desktop::capture;
+use crate::desktop::guard::{self, End, Session, Starter};
 use crate::desktop::draw::{self, Geometry, Owner, Planned, Pointing, Shape, Sketch, Stroke, Tool};
 use crate::theme::{self, Colors};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -60,8 +61,9 @@ pub(in crate::ui) enum SketchAct {
     ClearMine,
     Ask,
     Question(String),
-    CancelAsk,
     End,
+    /// Pointer or key input on an overlay (keeps the mode from ending as idle).
+    Input,
 }
 
 /// The user draws.
@@ -72,6 +74,8 @@ struct Drawing {
     asking: bool,
     /// The screen with the toolbar (and the keyboard).
     screen: String,
+    /// When it ends by itself.
+    session: Session,
 }
 
 struct Overlay {
@@ -158,29 +162,90 @@ impl Root {
         Ok(wait)
     }
 
-    /// ⌃⌥⌘D or the bubble's menu: the overlays take the mouse (and the one under the pointer the
-    /// keyboard, for Esc and the question), or let go of it.
+    /// ⌃⌥⌘D or the bubble's menu.
     pub(super) fn toggle_drawing(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.overlays.drawing.is_some() {
+            return self.stop_drawing(cx);
+        }
+        self.start_drawing(Starter::User, cx);
+    }
+
+    /// The overlays take the mouse (and the one under the pointer the keyboard, for the tool keys
+    /// and the question). It ends by itself: see `desktop::guard`.
+    pub(super) fn start_drawing(&mut self, starter: Starter, cx: &mut Context<Self>) {
         let platform = desktop::platform();
         if !platform.supported() {
             return self.toast(UNAVAILABLE, cx);
         }
         if self.desktop.overlays.drawing.is_some() {
-            return self.end_drawing(draw::DEFAULT_TTL_MS, cx);
+            return;
         }
         self.refresh_screens(cx);
         let screens = &self.desktop.screens;
         let under = platform.pointer().and_then(|p| screens.iter().find(|s| s.frame.contains(p)));
         let Some(screen) = under.or_else(|| screens.iter().find(|s| s.primary)).or_else(|| screens.first()) else { return };
-        self.desktop.overlays.drawing = Some(Drawing { tool: Tool::Pen, asking: false, screen: screen.id.clone() });
+        let screen = screen.id.clone();
+        // No way out on every screen, no drawing.
+        if !platform.set_escape(Some(Pick::StopDrawing.id())) {
+            return self.toast("Couldn't get Esc as a global shortcut, so drawing stays off.", cx);
+        }
+        // The watchdog is armed before any window takes the mouse.
+        guard::start_watchdog(|| desktop::platform().confirm_release(true));
+        let now = Instant::now();
+        guard::watch().arm(now);
+        self.desktop.overlays.drawing = Some(Drawing { tool: Tool::Pen, asking: false, screen, session: Session::new(starter, now) });
         self.sync_overlays(cx);
+        self.sync_tray(cx);
+        self.refresh_companions(cx);
     }
 
-    /// Back to click-through; the user's marks fade `ttl` from now.
+    /// Ends drawing, if it's on.
+    pub(super) fn stop_drawing(&mut self, cx: &mut Context<Self>) {
+        self.end_drawing(draw::DEFAULT_TTL_MS, cx);
+    }
+
+    /// The heartbeat, and the ends that need nothing from the user.
+    pub(super) fn drawing_tick(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let tripped = {
+            let mut watch = guard::watch();
+            watch.beat(now);
+            watch.take_tripped()
+        };
+        if tripped {
+            // The watchdog took the windows off screen: they're opened anew when needed.
+            for (_, w) in self.desktop.overlays.windows.drain() {
+                close_window(w.window.handle, cx);
+            }
+            self.stop_drawing(cx);
+            return self.sync_overlays(cx);
+        }
+        let Some(session) = self.desktop.overlays.drawing.as_ref().map(|d| d.session) else { return };
+        let busy = self.orchestrator_step(cx).is_some();
+        if let Some(end) = session.over(now, busy) {
+            self.stop_drawing(cx);
+            let why = match end {
+                End::Idle => "nothing happened for a while",
+                End::Max => "it was on for too long",
+                End::Starter => "what started it is done",
+            };
+            self.desktop_notice(&format!("Stopped drawing: {why}."), cx);
+        }
+    }
+
+    /// Back to click-through everywhere, toolbar closed, focus and Esc given back; the user's
+    /// marks fade `ttl` from now.
     fn end_drawing(&mut self, ttl: u64, cx: &mut Context<Self>) {
         let o = &mut self.desktop.overlays;
         if o.drawing.take().is_none() {
             return;
+        }
+        let platform = desktop::platform();
+        platform.set_escape(None);
+        guard::watch().ending(Instant::now());
+        for w in o.windows.values_mut() {
+            w.interactive = false;
+            w.window.native.inspect(|n| platform.set_click_through(*n, true));
         }
         o.sketch.release(Owner::User, ttl, deck::now());
         // A window that had the keyboard gives it back to the app in front only by closing.
@@ -191,12 +256,19 @@ impl Root {
             }
         }
         self.sync_overlays(cx);
+        // Queued after the changes above: the watchdog stands down once they're done.
+        platform.confirm_release(false);
+        self.sync_tray(cx);
         self.refresh_companions(cx);
     }
 
     pub(super) fn sketch_act(&mut self, act: SketchAct, cx: &mut Context<Self>) {
         let o = &mut self.desktop.overlays;
         let now = deck::now();
+        // Whatever comes from an overlay is the user at work.
+        if let Some(d) = o.drawing.as_mut() {
+            d.session.input(Instant::now());
+        }
         match act {
             SketchAct::Stroke(screen, planned) => {
                 if o.drawing.is_some() {
@@ -220,13 +292,9 @@ impl Root {
                     d.asking = true;
                 }
             }
-            SketchAct::CancelAsk => {
-                if let Some(d) = o.drawing.as_mut() {
-                    d.asking = false;
-                }
-            }
+            SketchAct::Input => return,
             SketchAct::Question(question) => return self.ask_about_marks(question, cx),
-            SketchAct::End => return self.end_drawing(draw::DEFAULT_TTL_MS, cx),
+            SketchAct::End => return self.stop_drawing(cx),
         }
         self.sync_overlays(cx);
     }
@@ -350,8 +418,16 @@ impl Root {
 
     /// The windows go (winfer's main window closed for good).
     pub(super) fn close_overlay_windows(&mut self, cx: &mut App) {
+        let platform = desktop::platform();
         let o = &mut self.desktop.overlays;
-        o.drawing = None;
+        if o.drawing.take().is_some() {
+            platform.set_escape(None);
+            guard::watch().ending(Instant::now());
+            for w in o.windows.values() {
+                w.window.native.inspect(|n| platform.set_click_through(*n, true));
+            }
+            platform.confirm_release(false);
+        }
         for (_, w) in o.windows.drain() {
             close_window(w.window.handle, cx);
         }
@@ -401,6 +477,8 @@ pub(super) struct OverlayView {
     stroke: Option<Stroke>,
     input: Option<Entity<InputState>>,
     focus: FocusHandle,
+    /// When input was last reported to the app.
+    reported: Option<Instant>,
 }
 
 fn at(p: gpui_kit::Point<Pixels>) -> At {
@@ -409,7 +487,7 @@ fn at(p: gpui_kit::Point<Pixels>) -> At {
 
 impl OverlayView {
     fn new(link: Link, model: OverlayModel, cx: &mut Context<Self>) -> Self {
-        Self { link, model, stroke: None, input: None, focus: cx.focus_handle() }
+        Self { link, model, stroke: None, input: None, focus: cx.focus_handle(), reported: None }
     }
 
     fn set(&mut self, model: OverlayModel, cx: &mut Context<Self>) {
@@ -424,6 +502,14 @@ impl OverlayView {
 
     fn send(&self, act: SketchAct, cx: &mut App) {
         self.link.send(Act::Sketch(act), cx);
+    }
+
+    /// Tells the app the user is at work, at most once a second.
+    fn touch(&mut self, cx: &mut App) {
+        if self.model.drawing.is_some() && self.reported.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            self.reported = Some(Instant::now());
+            self.send(SketchAct::Input, cx);
+        }
     }
 
     fn tool(&self) -> Option<Tool> {
@@ -468,6 +554,9 @@ impl OverlayView {
         } else if self.input.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Ask Jarvis about what you marked…"));
             cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.touch(cx);
+                }
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let text = input.read(cx).value().trim().to_string();
                     this.send(SketchAct::Question(text), cx);
@@ -678,7 +767,9 @@ impl Render for OverlayView {
                 // clicks where nothing is drawn.
                 d.bg(Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.03 }).border_2().border_color(Hsla { a: 0.55, ..accent }).cursor(CursorStyle::Crosshair)
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| this.press(at(e.position), cx)))
+                    .on_scroll(cx.listener(|this, _, _, cx| this.touch(cx)))
                     .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                        this.touch(cx);
                         if e.pressed_button == Some(MouseButton::Left) {
                             this.drag(at(e.position), cx);
                         } else {
@@ -688,10 +779,11 @@ impl Render for OverlayView {
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
                     .capture_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                        this.touch(cx);
                         let key = e.keystroke.key.as_str();
                         if key == "escape" {
                             cx.stop_propagation();
-                            this.send(if t.asking { SketchAct::CancelAsk } else { SketchAct::End }, cx);
+                            this.send(SketchAct::End, cx);
                         } else if !t.asking
                             && !e.keystroke.modifiers.modified()
                             && let Some(tool) = Tool::of_key(key)

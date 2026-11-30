@@ -86,6 +86,7 @@ public func wfDeskFloat(_ view: UnsafeMutableRawPointer?, _ kind: Int32) {
         window.isExcludedFromWindowsMenu = true
         if overlay {
             window.ignoresMouseEvents = true
+            overlays.add(window)
         }
         if let panel = window as? NSPanel {
             // A click on it leaves the keyboard where it is.
@@ -94,10 +95,33 @@ public func wfDeskFloat(_ view: UnsafeMutableRawPointer?, _ kind: Int32) {
     }
 }
 
+/// The overlay windows there are.
+private let overlays = NSHashTable<NSWindow>.weakObjects()
+
+/// Confirms (event kind 2) once the main thread gets here, after everything queued before; with
+/// `force` (the watchdog) every overlay lets clicks through and goes first. Any thread.
+@_cdecl("wf_desk_release_overlays")
+public func wfDeskReleaseOverlays(_ force: Bool) {
+    later {
+        if force {
+            for window in overlays.allObjects {
+                window.ignoresMouseEvents = true
+                window.orderOut(nil)
+            }
+        }
+        deskEvents?(2, 0)
+    }
+}
+
 @_cdecl("wf_desk_click_through")
 public func wfDeskClickThrough(_ view: UnsafeMutableRawPointer?, _ through: Bool) {
     guard let window = window(of: view) else { return }
-    later { window.ignoresMouseEvents = through }
+    later {
+        window.ignoresMouseEvents = through
+        // Overlays only. Taking the mouse, it goes under the menu bar: the menu bar item (and
+        // its "Stop Drawing") stays clickable.
+        window.level = through ? .statusBar : NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+    }
 }
 
 @_cdecl("wf_desk_frame")
@@ -157,20 +181,25 @@ private func menu(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt8>, _
 }
 
 @_cdecl("wf_desk_tray")
-public func wfDeskTray(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt8>, _ count: Int, _ titles: UnsafePointer<CChar>) {
+public func wfDeskTray(_ ids: UnsafePointer<UInt32>, _ flags: UnsafePointer<UInt8>, _ count: Int, _ titles: UnsafePointer<CChar>, _ marking: Bool) {
     let built = menu(ids, flags, count, titles)
     later {
         if statusItem == nil {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            if #available(macOS 11, *), let image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "winfer") {
-                image.isTemplate = true
-                item.button?.image = image
-            } else {
-                item.button?.title = "winfer"
-            }
-            item.button?.toolTip = "winfer"
             statusItem = item
         }
+        // "✎" while an overlay takes the mouse.
+        if marking {
+            statusItem?.button?.image = nil
+            statusItem?.button?.title = "✎"
+        } else if #available(macOS 11, *), let image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "winfer") {
+            image.isTemplate = true
+            statusItem?.button?.title = ""
+            statusItem?.button?.image = image
+        } else {
+            statusItem?.button?.title = "winfer"
+        }
+        statusItem?.button?.toolTip = marking ? "winfer: drawing on the screen (Esc stops)" : "winfer"
         statusItem?.menu = built
     }
 }
@@ -228,4 +257,16 @@ public func wfDeskHotkey(_ id: UInt32, _ key: UInt32, _ modifiers: UInt8) -> Boo
     guard status == noErr, let ref else { return false }
     hotKeys.append(ref)
     return true
+}
+
+private var escapeKey: EventHotKeyRef?
+
+/// Esc as a global shortcut sending `id`, apart from the others; 0 lets go of it.
+@_cdecl("wf_desk_escape")
+public func wfDeskEscape(_ id: UInt32) -> Bool {
+    if let key = escapeKey { UnregisterEventHotKey(key) }
+    escapeKey = nil
+    guard id != 0 else { return true }
+    installHotKeyHandler()
+    return RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: hotKeySignature, id: id), GetApplicationEventTarget(), 0, &escapeKey) == noErr
 }

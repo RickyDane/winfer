@@ -243,7 +243,7 @@ impl Root {
         cx.on_release(|this, cx| {
             let platform = desktop::platform();
             platform.set_hotkeys(&[]);
-            platform.set_tray(None);
+            platform.set_tray(None, false);
             this.close_companions(cx);
             this.close_card_windows(cx);
             this.close_overlay_windows(cx);
@@ -252,6 +252,8 @@ impl Root {
     }
 
     fn desktop_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // First: nothing below may keep an input-catching mode from ending.
+        self.drawing_tick(cx);
         if !self.state.read(cx).hydrated {
             return;
         }
@@ -273,8 +275,6 @@ impl Root {
                 self.hide_main(window, cx);
             } else {
                 self.close_companions(cx);
-                platform.set_tray(None);
-                self.desktop.tray = None;
                 self.show_main(window, cx);
             }
         }
@@ -303,18 +303,29 @@ impl Root {
         if (self.desktop.active || self.has_cards() || self.desktop.overlays.busy()) && (second || self.desktop.screens.is_empty()) {
             self.refresh_screens(cx);
         }
+        self.sync_tray(cx);
         if !self.desktop.active {
             return;
-        }
-        let menu = model::tray_menu(prefs.on, prefs.muted, self.menu_listening(cx));
-        if self.desktop.tray.as_ref() != Some(&menu) {
-            platform.set_tray(Some(&menu));
-            self.desktop.tray = Some(menu);
         }
         if self.desktop.bubble.is_none() {
             self.open_bubble(&prefs, cx);
         }
         self.refresh_companions(cx);
+    }
+
+    /// The menu bar item: there in desktop mode, and in any mode while the user draws.
+    fn sync_tray(&mut self, cx: &mut Context<Self>) {
+        let prefs = self.desktop_prefs(cx);
+        let marking = self.desktop.overlays.drawing();
+        let menu = (self.desktop.active || marking).then(|| {
+            let menu = model::tray_menu(prefs.on, prefs.muted, self.menu_listening(cx));
+            if marking { model::marking_menu(menu) } else { menu }
+        });
+        // `marking` is part of the menu (its first line), so this catches the icon too.
+        if self.desktop.tray != menu {
+            desktop::platform().set_tray(menu.as_deref(), marking);
+            self.desktop.tray = menu;
+        }
     }
 
     /// Looks at the screens again: when one came, went or changed, the windows go back to their
@@ -340,7 +351,9 @@ impl Root {
 
     /// Development aid: `WINFER_NATIVE_DESKTOP=history,type,mute,mode,main,tidy,sketch` does these
     /// from the bubble's menu, one every two seconds (without a mouse or the permission to drive
-    /// one); `cards` shows sample cards, `list` prints them; `draw` draws sample shapes, `point`
+    /// one); `sketch` starts drawing, which takes the mouse and ends by itself after
+    /// `guard::DEBUG_MAX`. Agents: never use it on the user's screens, and never leave an
+    /// input-catching mode on in a smoke test (see `desktop::guard`). `cards` shows sample cards, `list` prints them; `draw` draws sample shapes, `point`
     /// moves the agent cursor to a sample target, `clear` clears the drawing.
     #[cfg(debug_assertions)]
     fn desktop_dev_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -354,6 +367,7 @@ impl Root {
             Some("cards") => return self.desktop_demo_cards(cx),
             Some("list") => return eprintln!("[desktop] {:?}", self.desktop_tool("demo", "desktop_list", &Value::Null, cx)),
             Some("draw" | "point" | "clear") => return self.desktop_demo_sketch(name.unwrap_or_default(), cx),
+            Some("sketch") => return self.start_drawing(desktop::guard::Starter::Debug, cx),
             _ => {}
         }
         let pick = name.and_then(|name| match name {
@@ -363,7 +377,6 @@ impl Root {
             "mode" => Some(Pick::ToggleMode),
             "main" => Some(Pick::MainWindow),
             "tidy" => Some(Pick::Tidy),
-            "sketch" => Some(Pick::Draw),
             _ => None,
         });
         if let Some(pick) = pick {
@@ -478,6 +491,7 @@ impl Root {
                 self.tidy_cards(cx);
             }
             Pick::Draw => self.toggle_drawing(cx),
+            Pick::StopDrawing => self.stop_drawing(cx),
         }
     }
 
@@ -627,7 +641,7 @@ impl Root {
 
     fn bubble_model(&self, cx: &App) -> BubbleModel {
         let pulse = self.desktop.pulse_until.is_some_and(|until| Instant::now() < until);
-        BubbleModel { pulse, look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
+        BubbleModel { pulse, drawing: self.desktop.overlays.drawing(), look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
     }
 
     /// What the panel says now.

@@ -165,12 +165,14 @@ pub enum Pick {
     Tidy,
     /// The user draws on the screen (or stops).
     Draw,
+    /// Ends drawing, never starts it (Esc, the menu bar item, the bubble).
+    StopDrawing,
 }
 
-const PICKS: [Pick; 18] = [
+const PICKS: [Pick; 19] = [
     Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy,
     Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::NextMode, Pick::NotYou, Pick::EndShadow, Pick::SendOffer, Pick::DismissOffer,
-    Pick::Draw,
+    Pick::Draw, Pick::StopDrawing,
 ];
 
 /// What the menus show about listening; `None` where nothing listens on its own.
@@ -192,6 +194,13 @@ impl Pick {
     fn line(self, title: &str, checked: bool) -> MenuLine {
         MenuLine::Item { id: self.id(), title: title.into(), checked }
     }
+}
+
+/// The menu bar item's menu while the user draws: stopping comes first.
+pub fn marking_menu(rest: Vec<MenuLine>) -> Vec<MenuLine> {
+    let mut menu = vec![Pick::StopDrawing.line("Stop Drawing", false), MenuLine::Separator];
+    menu.extend(rest);
+    menu
 }
 
 /// The menu bar item's menu: main window, mode, mute, listening, settings, quit.
@@ -320,6 +329,9 @@ mod tests {
         assert!(!picks(bubble_menu(true, false, false, false, false, false, None)).contains(&Pick::Stop));
         assert!(picks(bubble_menu(true, false, false, false, false, false, None)).contains(&Pick::Draw));
         assert!(bubble_menu(true, false, false, false, false, true, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Draw.id())));
+        let marking = marking_menu(tray_menu(true, false, None));
+        assert_eq!(picks(marking)[..2], [Pick::StopDrawing, Pick::MainWindow]);
+        assert!(!picks(tray_menu(true, false, None)).contains(&Pick::StopDrawing));
         assert!(tray_menu(true, true, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::ToggleMute.id())));
     }
 

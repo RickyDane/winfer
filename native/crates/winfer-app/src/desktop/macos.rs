@@ -19,17 +19,24 @@ unsafe extern "C" {
     /// 0 hide, 1 show, 2 show with the keyboard.
     fn wf_desk_order(view: *mut c_void, how: i32);
     /// `titles`: one line per item, in the order of `ids` and `flags` (1 checked, 2 separator).
-    fn wf_desk_tray(ids: *const u32, flags: *const u8, count: usize, titles: *const c_char);
+    fn wf_desk_tray(ids: *const u32, flags: *const u8, count: usize, titles: *const c_char, marking: bool);
     fn wf_desk_tray_remove();
     fn wf_desk_popup(ids: *const u32, flags: *const u8, count: usize, titles: *const c_char);
     fn wf_desk_hotkeys_clear();
     fn wf_desk_hotkey(id: u32, key: u32, modifiers: u8) -> bool;
+    /// 0 lets go.
+    fn wf_desk_escape(id: u32) -> bool;
+    fn wf_desk_release_overlays(force: bool);
 }
 
 static EVENTS: parking_lot::Mutex<Option<async_channel::Sender<Event>>> = parking_lot::Mutex::new(None);
 
-/// kind: 0 a menu item, 1 a global shortcut.
+/// kind: 0 a menu item, 1 a global shortcut, 2 the overlays let go (see `confirm_release`).
 extern "C" fn on_event(kind: i32, id: u32) {
+    // Not through the event loop: the watchdog must hear of it even if that is stuck.
+    if kind == 2 {
+        return super::guard::watch().released();
+    }
     if let Some(tx) = EVENTS.lock().as_ref() {
         let _ = tx.try_send(if kind == 0 { Event::Menu(id) } else { Event::Hotkey(id) });
     }
@@ -118,12 +125,12 @@ impl Platform for MacOs {
         unsafe { wf_desk_order(window.0, 2) };
     }
 
-    fn set_tray(&self, menu: Option<&[MenuLine]>) {
+    fn set_tray(&self, menu: Option<&[MenuLine]>, marking: bool) {
         match menu {
             Some(menu) => {
                 let (ids, flags, titles) = encode(menu);
                 // Swift copies everything before returning.
-                unsafe { wf_desk_tray(ids.as_ptr(), flags.as_ptr(), ids.len(), titles.as_ptr()) };
+                unsafe { wf_desk_tray(ids.as_ptr(), flags.as_ptr(), ids.len(), titles.as_ptr(), marking) };
             }
             None => unsafe { wf_desk_tray_remove() },
         }
@@ -141,6 +148,14 @@ impl Platform for MacOs {
             !unsafe { wf_desk_hotkey(k.id, k.key, modifiers) }
         };
         keys.iter().filter(refused).map(|k| k.id).collect()
+    }
+
+    fn set_escape(&self, id: Option<u32>) -> bool {
+        unsafe { wf_desk_escape(id.unwrap_or(0)) }
+    }
+
+    fn confirm_release(&self, force: bool) {
+        unsafe { wf_desk_release_overlays(force) };
     }
 }
 
