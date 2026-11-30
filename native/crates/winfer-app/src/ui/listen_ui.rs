@@ -5,7 +5,7 @@
 use super::*;
 use crate::code::protocol::{Cmd, Mode as Permission};
 use crate::code::state::Item;
-use crate::listen::calls::{AutoMute, Sensor, System};
+use crate::listen::calls::AutoMute;
 use crate::listen::{self, Authority, CORRECT_FOR, Command as Spoken, Correction, Heard, Mode, Offer, Prefs, Session, addressee::Signals, gate};
 use crate::voice::{CONDUCTOR, mic};
 use serde_json::Value;
@@ -147,15 +147,13 @@ impl Root {
         if std::mem::replace(&mut self.listen.reading, true) {
             return;
         }
-        let own = mic::is_open();
-        let read = crate::backend::background(move || System.read());
+        let read = crate::backend::background(crate::proactive::signals);
         cx.spawn(async move |this, cx| {
-            let activity = read.await;
+            let signals = read.await;
             let _ = this.update(cx, |this, cx| {
                 this.listen.reading = false;
-                let Ok(activity) = activity else { return };
-                // Ours opened or closed meanwhile: the next reading is clearer.
-                if this.listen.mute.update(Instant::now(), &activity, own || mic::is_open()) {
+                let Ok(signals) = signals else { return };
+                if this.listen.mute.update(Instant::now(), &signals) {
                     if this.listen.mute.why().is_some() {
                         this.listen.session.end_follow();
                         this.listen.session.offer = None;

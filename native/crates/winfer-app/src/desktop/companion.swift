@@ -59,20 +59,24 @@ public func wfDeskPointer(_ out: UnsafeMutablePointer<Double>) {
     out[1] = Double(at.origin.y)
 }
 
-/// kind 0: the companion's windows.
+/// kind 0: the companion's windows; 1: a desktop card.
 @_cdecl("wf_desk_float")
 public func wfDeskFloat(_ view: UnsafeMutableRawPointer?, _ kind: Int32) {
     guard let window = window(of: view) else { return }
     later {
+        let card = kind == 1
         let responder = window.firstResponder
         // Borderless: no frame, corners or shadow of its own around what GPUI paints.
         window.styleMask = [.borderless, .nonactivatingPanel]
         window.makeFirstResponder(responder)
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.hasShadow = false
-        window.level = .statusBar
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        // A card casts one, to stand off what's under it.
+        window.hasShadow = card
+        window.level = card ? .floating : .statusBar
+        window.collectionBehavior = card
+            ? [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            : [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         window.hidesOnDeactivate = false
         window.canHide = false
         window.isExcludedFromWindowsMenu = true

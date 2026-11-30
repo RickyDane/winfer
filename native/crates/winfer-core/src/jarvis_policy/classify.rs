@@ -128,6 +128,7 @@ const NAVIGATE_TOOLS: &[&str] = &[
 const CHANGE_TOOLS: &[&str] = &[
     "orchestrate",
     "remind",
+    "mute_updates",
     "approve_agent",
     "interrupt_agent",
     "change_model",

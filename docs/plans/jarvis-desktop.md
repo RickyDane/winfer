@@ -512,8 +512,8 @@ Ursprüngliche Fragen:
 | Phase | Stand | Abweichungen |
 |---|---|---|
 | 1 – Blase | **fertig** (gemergt; Code: `desktop/` Plattform-Schicht mit `companion.swift`, `ui/desktop/` Blase + Panel, `voice/mic.rs` Mikro-Sperre) | Einstellung unter Settings → Voice → Desktop companion (keine eigene Jarvis-Seite). Kürzel fest: ⌃⌥⌘J Modus, ⌃⌥⌘M stumm, ⌃⌥⌘K Texteingabe (nicht änderbar). Hauptfenster wird im Desktop-Modus versteckt, nicht geschlossen. Getippte Anfragen laufen über `orchestrate` (Präfix „via voice“), Antwort nur angezeigt, nicht gesprochen. Debug: `WINFER_NATIVE_DESKTOP=type,history,mute,mode,main`. |
-| 2 – Desktop-Karten | in Arbeit | |
-| 3 – Zuhören & Proaktiv | in Arbeit | |
+| 2 – Desktop-Karten | **fertig** (gemergt; `desktop/cards.rs`, `ui/desktop/card.rs`, `ui/desktop/deck.rs`) | `target: "desktop"` steht nicht im Schema von `visualize`/`show_image`/`show_html` (liegt in `src-tauri`); der Conductor kennt es aus der `desktop_show`-Beschreibung und `conductor-role.txt`. `ttl` in Sekunden (Standard 600), `x,y` ab links oben des gewählten Bildschirms. Höchstens 8 Karten; sind alle angeheftet, wird eine neue abgelehnt. Karten unter dem Zeiger laufen nicht ab. Ohne Desktop-Modus schließen sich Karten mit dem Hauptfenster. Menüeintrag „Tidy up cards“. |
+| 3 – Zuhören & Proaktiv | Proaktivität (3b) **fertig** (gemergt; `winfer-core/src/proactive/`, `winfer-app/src/proactive/` mit EventKit + Ruhe-Erkennung, `ui/proactive_ui.rs`, Tools `calendar_events`, `mute_updates`); Zuhören (3a) in Arbeit | `kritisch` in jeder Ruhelage nur Ton-Hinweis (auch im Meeting). Standardstufe `wichtig`, außer CI bestanden und eigene Watcher der Agents (`info`). Stundenlimit (Standard 12) gilt auch für Reminder/Termine; nur `kritisch` ausgenommen. Sprechen braucht weiter „Spoken updates“. Fokus-Erkennung braucht Festplattenvollzugriff (sonst „aus“). Bildschirmfreigabe nur für Apple Bildschirmfreigabe und Zoom erkannt, sonst über Mikro/Kamera. Vor macOS 14.2 ist fremde Mikro-Nutzung bei offenem eigenem Mikro unsichtbar. Verlauf der Meldungen geht beim Neustart verloren. Eigene `native/scripts/Entitlements.plist` (Mikro + Kalender), Einstellungen unter Settings → Voice. |
 | 4 – Gedächtnis | **fertig** (gemergt; Kern `winfer-core/src/memory`, App `ui/memory_ui.rs`, Connect-Fähigkeit `memory` in `winfer-connect/src/caps.rs`, Protokoll in `docs/connect/protocol.md`) | `memory_forget` mit `id`/`last` löscht sofort; nur das Löschen per Suchanfrage verlangt die zuvor gezeigte Liste. Eine ganz gelöschte Datei gilt als „vergessen“ (auf allen Maschinen). Handänderungen erreichen Conductor und Peers nach ≤ 15 s. „Open memory“ unter Settings → Home, Konflikte unter Settings → Connect (UI englisch). |
 | 5 – Sicherheit, Overlay & Steuerung | Richtlinien-Kern gemergt (`winfer-core/src/jarvis_policy`: Klassen, Freigaben, Sperrliste, Shell-Klassifizierung, Aktionsprotokoll, Fähigkeitsprofil „Alles lokal“); Helfer, Overlay, `computer_*` offen | Nur Löschen eigener Dateien braucht Klick; Worktree verwerfen, Branches, Mails, Gedächtnis: gesprochenes Ja genügt. Delete-Buttons in Apps außer Mail und `>`-Umleitungen gelten als Dateien löschen (Klick). Browser-Tools ohne lesbare URL sind gesperrt. Shell-Befehle, die gesperrte Ziele öffnen (`open -a 1Password`), werden abgelehnt. Lokale Agents: Provider winfer/winfercode/opencode mit Modell `ollama/`, `llamacpp/`, `lmstudio/`, `local/`, `mlx/`. OCR-Tool heißt `computer_screen_text`. Banking-Apps teils nur per App-Name (Bundle-IDs unsicher). |
 | 7 – Beobachten | offen | |
@@ -555,3 +555,32 @@ Wird je Phase ergänzt.
 - [ ] „Memory synced“ für B aus: neue Fakten bleiben lokal; wieder an: holt nach
 - [ ] Gekoppelter `winferd`-Server: kein Schalter, kein Memory-Ordner dort
 - [ ] API-Key oder Vault-Namen merken lassen: wird abgelehnt
+
+### Phase 2 – Desktop-Karten
+
+- [ ] „Zeig mir ein Diagramm auf dem Desktop“, dann Bild und HTML; sowohl `desktop_show` als auch `target: "desktop"`
+- [ ] Aussehen: Ecken, Schatten, hell/dunkel, langes Scrollen, HTML-Vorschau; Anheften/Schließen beim Überfahren
+- [ ] Fokus: neue Karte und Klick auf Anheften/Schließen nehmen anderer App nicht die Tastatur; nicht in ⌘Tab
+- [ ] Ebenen: Karten über normalen Fenstern, unter Blase und Panel
+- [ ] Spaces, Vollbild-Apps, Mission Control
+- [ ] Ziehen (schnell, über Bildschirme); angeheftete Karte behält den Platz nach Neustart
+- [ ] Klick auf Bild/Seite öffnet winfers Viewer, auch bei verstecktem Hauptfenster
+- [ ] Mehrere Monitore: „schieb das Diagramm auf den zweiten Bildschirm“, verschiedene Skalierungen, Ab-/Anstecken
+- [ ] Kurzes `ttl` läuft ab, neunte Karte schließt die älteste nicht angeheftete, „räum auf“ behält angeheftete
+- [ ] Nach Neustart nur angeheftete Karten; Fortsetzen von Homes Chat erzeugt keine Karten aus alten Aufrufen
+
+### Phase 3b – Proaktivität (`native/scripts/dev-app-macos.sh`, Spoken updates an, Fish-Key gespeichert)
+
+- [ ] Settings → Voice: Ruhezeiten, Kalender, Stufen, letzte Meldungen hell/dunkel; bleiben nach Neustart
+- [ ] Agent fertig: gesprochen, Blase pulsiert; bei „Show only“ nicht gesprochen; bei „History only“ nur im Verlauf
+- [ ] Ruhezeit jetzt: nichts gesprochen; `Critical` spielt nur den Glass-Ton
+- [ ] FaceTime/Zoom (Mikro, Kamera, Freigabe), Keynote-Präsentation, gespiegelte Bildschirme schalten Sprache stumm
+- [ ] Mac im Leerlauf mit „Hey Jarvis“ und Siri an: keine falsche Mikro-Erkennung
+- [ ] Fokus an, mit und ohne Festplattenvollzugriff
+- [ ] Limit 4/Stunde: fünfte Meldung nur angezeigt
+- [ ] „Sag mir das nicht mehr“ schaltet die Art stumm und speichert einen Gedächtniseintrag; in den Einstellungen wieder an
+- [ ] „Sag Bescheid, wenn der CI-Lauf fertig ist“: Fehlschlag gesprochen, Erfolg nur angezeigt; auch mit Watcher eines Agents
+- [ ] Erstes „Was steht heute im Kalender?“ zeigt den Rechte-Dialog; auch Ablehnen testen
+- [ ] Termin in 11 min wird einmal 10 min vorher angesagt, mit Mitteilung; ganztägige/abgelehnte nicht
+- [ ] Signiertes Bundle aus `bundle-macos.sh`: Mikro und Kalender unter Hardened Runtime
+- [ ] macOS 13 oder älter: Kalender über die alte API

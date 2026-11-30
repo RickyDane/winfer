@@ -5,6 +5,7 @@ use super::*;
 
 use serde_json::json;
 
+use winfer_core::proactive::{Level, Source, ci};
 use winfer_core::reminders::{self, Book, Delivery, Request, local_offset, now_ms};
 use winfer_core::watchers::{self, Spec};
 
@@ -60,7 +61,7 @@ fn owner_for(caller: &str, a: &Value) -> Result<String, String> {
     }
 }
 
-fn desktop_notify(pane_id: &str, title: &str, body: &str) {
+pub(super) fn desktop_notify(pane_id: &str, title: &str, body: &str) {
     // Without the text, which may be private.
     winfer_backend::diagnostics::info("notify", &format!("desktop notification \"{title}\" for {pane_id}"));
     let body: String = body.chars().take(240).collect();
@@ -73,6 +74,10 @@ fn desktop_notify(pane_id: &str, title: &str, body: &str) {
 }
 
 fn reminder_notifications(fired: &[Delivery]) {
+    // Muted or "history only": the message still reaches its pane.
+    if crate::proactive::level(Source::Reminder) == Level::Still {
+        return;
+    }
     for d in fired {
         desktop_notify(&d.owner, "winfer reminder", d.text.strip_prefix(reminders::PREFIX).unwrap_or(&d.text).trim());
     }
@@ -81,6 +86,8 @@ fn reminder_notifications(fired: &[Delivery]) {
 impl Root {
     /// Once the state is loaded: fires what was missed, restarts the watchers and starts the clock.
     pub(super) fn start_schedule(&mut self, cx: &mut Context<Self>) {
+        // Muted messages stay muted for what was missed, too.
+        crate::proactive::set_settings(self.proactive_settings(cx));
         let dir = winfer_core::backend::data_dir();
         let path = dir.join("reminders.json");
         let mut book: Book = reminders::read_json(&path);
@@ -133,7 +140,15 @@ impl Root {
 
     fn on_watch_event(&mut self, event: watchers::Event, cx: &mut Context<Self>) {
         if let Some((label, text)) = event.report {
-            desktop_notify(&event.owner, &format!("Watcher: {label}"), text.lines().next().unwrap_or_default().trim_start_matches("[winfer] "));
+            let source = ci::source_of_report(&text).unwrap_or(Source::Watcher);
+            // Home answers its own watchers (and that is said); an agent's is announced here.
+            let source = if event.owner != CONDUCTOR && source == Source::Watcher { Source::AgentWatcher } else { source };
+            if crate::proactive::level(source) != Level::Still {
+                desktop_notify(&event.owner, &format!("Watcher: {label}"), text.lines().next().unwrap_or_default().trim_start_matches("[winfer] "));
+            }
+            if event.owner != CONDUCTOR {
+                self.announce_watcher(source, &event.owner, &label, cx);
+            }
             if let Some((_, book)) = &mut self.schedule {
                 book.pending.push(Delivery { owner: event.owner.clone(), text, wait_idle: true, not_before: 0 });
                 self.save_schedule(cx);
@@ -243,7 +258,8 @@ impl Root {
         let text = |key: &str| a[key].as_str().unwrap_or_default().trim().to_string();
         match a["action"].as_str().unwrap_or("start") {
             "start" => {
-                let cmd = text("cmd");
+                // `gh run watch` ends with the run's result.
+                let cmd = ci::watch_command(&text("cmd"));
                 if cmd.is_empty() {
                     return Err("cmd is required".into());
                 }

@@ -161,10 +161,12 @@ pub enum Pick {
     EndShadow,
     SendOffer,
     DismissOffer,
+    /// Closes the unpinned desktop cards.
+    Tidy,
 }
 
-const PICKS: [Pick; 16] = [
-    Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop,
+const PICKS: [Pick; 17] = [
+    Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy,
     Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::NextMode, Pick::NotYou, Pick::EndShadow, Pick::SendOffer, Pick::DismissOffer,
 ];
 
@@ -215,6 +217,7 @@ pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correct
     if correctable {
         menu.push(Pick::NotYou.line("Not You", false));
     }
+    menu.push(Pick::Tidy.line("Tidy up cards", false));
     menu.push(MenuLine::Separator);
     menu.extend(tray_menu(on, muted, listening));
     menu
@@ -309,6 +312,7 @@ mod tests {
         assert!(menu.iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Listen(Mode::Continuous).id())));
         assert!(picks(bubble_menu(true, false, false, true, true, None)).contains(&Pick::Stop));
         assert!(picks(bubble_menu(true, false, false, true, true, None)).contains(&Pick::NotYou));
+        assert!(picks(bubble_menu(true, false, false, false, false, None)).contains(&Pick::Tidy));
         assert!(!picks(bubble_menu(true, false, false, false, false, None)).contains(&Pick::Stop));
         assert!(tray_menu(true, true, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::ToggleMute.id())));
     }

@@ -7,6 +7,7 @@
 //! All coordinates are global screen points with the origin at the top left of the primary screen
 //! and y growing downwards (see [`place`] for the math on them).
 
+pub mod cards;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod place;
@@ -36,6 +37,9 @@ pub enum Float {
     /// The bubble and what hangs off it: borderless, on every Space and over fullscreen apps,
     /// staying put in Mission Control. It takes the keyboard only when asked to ([`Platform::focus`]).
     Companion,
+    /// A desktop card: above normal windows (but under the bubble), on every Space and over
+    /// fullscreen apps.
+    Card,
 }
 
 /// A line of the menu bar item's menu or of a popup menu.
