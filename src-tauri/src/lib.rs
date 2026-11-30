@@ -122,6 +122,7 @@ pub fn run() {
                 diagnostics::error("import", &format!("import failed: {e}"));
             }
             plugins::init(&data_dir);
+            harness::backend::screenshots::sweep_saved();
             app.manage(store::Store::open(&data_dir.join("winfer.db"))?);
             app.manage(usage_history::UsageHistory::open(&data_dir.join("usage.db"))?);
             usage_history::start(app.handle());
