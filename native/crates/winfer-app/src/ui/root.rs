@@ -113,6 +113,8 @@ pub mod voice_tools;
 mod voice_ui;
 #[path = "wake_ui.rs"]
 mod wake_ui;
+#[path = "listen_ui.rs"]
+mod listen_ui;
 #[path = "home.rs"]
 mod home;
 #[path = "spoken_ui.rs"]
@@ -394,6 +396,7 @@ pub struct Root {
     pub(super) usage_info_open: bool,
     voice: voice_ui::VoiceUi,
     wake: wake_ui::WakeUi,
+    listen: listen_ui::ListenUi,
     /// Live voice's orchestrators, one per workspace that has used one.
     home: home::Home,
     spoken: spoken_ui::SpokenUi,
@@ -646,7 +649,7 @@ impl Root {
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), bg_popover: None, bg_ticking: false, applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), home: Default::default(), spoken: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), bg_popover: None, bg_ticking: false, applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -1876,7 +1879,7 @@ impl Render for Root {
             if let Ok(request) = std::env::var("WINFER_NATIVE_ORCHESTRATE")
                 && !SENT.swap(true, std::sync::atomic::Ordering::Relaxed)
             {
-                let result = self.orchestrate(&request, false, cx);
+                let result = self.orchestrate(&request, false, Default::default(), cx);
                 eprintln!("[orchestrate] {result:?}");
                 if let Err(e) = result {
                     self.toast(e, cx);
@@ -2080,6 +2083,7 @@ impl Render for Root {
         let whats_new = self.render_whats_new(&c, cx);
         let usage_info = self.render_usage_info(&c, cx);
         let voice_hud = self.render_voice_hud(&c, cx);
+        let listen_offer = self.render_listen_offer(&c, cx);
         let toasts = self.render_toasts(&c, cx);
         let drag_shield = match &self.drag {
             Some(Drag::Pane { active: true, .. }) => Some(CursorStyle::ClosedHand),
@@ -2236,6 +2240,7 @@ impl Render for Root {
             .children(whats_new)
             .children(usage_info)
             .children(voice_hud)
+            .children(listen_offer)
             
             .children(toasts)
             .children(drag_shield)

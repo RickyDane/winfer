@@ -334,6 +334,8 @@ pub enum Cmd {
     SetUltracode(bool),
     SetSubagent { model: Option<String>, effort: Option<String> },
     SetMode(Mode),
+    /// [`Cmd::SetMode`] for this session only: not saved as the default.
+    SetModeOnce(Mode),
     Compact,
     Undo { files: bool },
     StopTask(String),
@@ -376,6 +378,7 @@ impl Cmd {
             Cmd::SetUltracode(on) => json!({ "type": "set_ultracode", "ultracode": on }),
             Cmd::SetSubagent { model, effort } => json!({ "type": "set_subagent", "model": model, "effort": effort }),
             Cmd::SetMode(m) => json!({ "type": "set_mode", "mode": m.id() }),
+            Cmd::SetModeOnce(m) => json!({ "type": "set_mode", "mode": m.id(), "persist": false }),
             Cmd::Compact => json!({ "type": "compact" }),
             Cmd::Undo { files } => json!({ "type": "undo", "files": files }),
             Cmd::StopTask(id) => json!({ "type": "stop_task", "id": id }),

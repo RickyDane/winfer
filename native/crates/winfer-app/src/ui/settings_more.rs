@@ -2,6 +2,7 @@
 //! its own) and AI (mockups/settings-overhaul/ai.html), plus the buttons and cards those pages and
 //! Accounts share.
 
+use crate::listen::{Mode, Sensitivity};
 use super::settings_kit::{alpha, badge, icon_tile, panel, radio, section};
 use super::*;
 use crate::audio;
@@ -377,7 +378,7 @@ impl Root {
     /// The wake phrase in use, and whether listening for it is on.
     fn wake_phrase_on(&self, cx: &App) -> (String, bool) {
         let phrase = self.voice_str("wakeWordText", cx).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).unwrap_or_else(|| crate::wake::detect::DEFAULT_PHRASE.to_string());
-        (phrase, crate::wake::supported() && self.rest_bool("voice", "wakeWord", false, cx))
+        (phrase, self.listen_mode(cx) == crate::listen::Mode::Wake)
     }
 
     fn voice_hero(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -447,18 +448,49 @@ impl Root {
             .when(missing, |d| d.child(div().text_size(px(11.5)).text_color(c.subtle).child("Not plugged in: the system default is used until it's back.")));
 
         let supported = crate::wake::supported();
-        let (_, on) = self.wake_phrase_on(cx);
-        let toggle = self.toggle("wake-word", on, c, cx, move |this, cx| {
-            if supported {
-                this.set_rest("voice", "wakeWord", json!(!on), cx);
+        let listen = self.listen_prefs(cx);
+        let mode = self.listen_mode(cx);
+        let modes: Vec<(String, String)> = Mode::ALL.iter().filter(|m| supported || **m == Mode::Push).map(|m| (m.id().to_string(), m.label().to_string())).collect();
+        let mode_select = self.select_button_flex("listen-mode", mode.label().to_string(), modes, 170.0, false, c, cx, |this, v, cx| {
+            if let Some(m) = Mode::of(&v) {
+                this.set_listen_mode(m, cx);
             }
         });
         let phrase = self.more.inputs.as_ref().unwrap().wake_phrase.clone();
-        let wake_hint = if supported {
-            "Say it, then what you need. Recognized on this Mac; nothing is sent anywhere until you say it. Saying it, or talking, while winfer speaks stops it."
-        } else {
-            "Only on macOS for now."
+        let mode_hint = match mode {
+            _ if !supported => "Listening on its own is only on macOS for now.".to_string(),
+            Mode::Push => format!("The wave button, the shortcut or the bubble. {} switches modes from any app.", super::desktop_ui::shortcut(super::desktop_ui::Pick::NextMode)),
+            Mode::Wake => "Say it, then what you need. Recognized on this Mac; nothing is sent anywhere until you say it. Saying it, or talking, while winfer speaks stops it.".to_string(),
+            Mode::Continuous => "The microphone stays open. Recognized on this Mac, and only what Jarvis takes as meant for him is sent. Without his name or a follow-up he only answers; “not you” takes it back. Paused during calls and screen sharing.".to_string(),
         };
+        let continuous = (mode == Mode::Continuous).then(|| {
+            let sensitivities: Vec<(String, String)> = Sensitivity::ALL.iter().map(|s| (s.id().to_string(), s.label().to_string())).collect();
+            let sensitivity = self.select_button_flex("listen-sensitivity", listen.sensitivity.label().to_string(), sensitivities, 170.0, false, c, cx, |this, v, cx| {
+                if let Some(s) = Sensitivity::of(&v) {
+                    this.set_listen_sensitivity(s, cx);
+                }
+            });
+            let now = super::home::now_secs();
+            let days = |d: u32| if d == 0 { "None".to_string() } else if d == 1 { "1 day".to_string() } else { format!("{d} days") };
+            let choices: Vec<(String, String)> = crate::listen::SHADOW_CHOICES.iter().map(|&d| (d.to_string(), days(d))).collect();
+            let shadow = self.select_button_flex("listen-shadow", days(listen.shadow_days), choices, 110.0, false, c, cx, |this, v, cx| {
+                if let Ok(d) = v.parse() {
+                    this.set_shadow_days(d, cx);
+                }
+            });
+            let running = listen.shadowing(now);
+            let shadow_hint = if running {
+                format!("Running for {} more day(s): Jarvis only shows when he would have answered.", listen.shadow_until.unwrap_or(now).saturating_sub(now).div_ceil(24 * 3600))
+            } else {
+                "At first, Jarvis only shows when he would have answered.".to_string()
+            };
+            let answers = format!("Answers from {:.2} (raised by recent corrections), offers silently from {:.2}.", listen.threshold(now), crate::listen::addressee::OFFER);
+            div()
+                .child(card_row(c, "How readily Jarvis answers", Some(answers), div().w(px(170.0)).child(sensitivity)).border_t_1().border_color(c.border))
+                .child(card_row(c, "Shadow run", Some(shadow_hint), div().flex().items_center().gap_2()
+                    .when(running, |d| d.child(btn(c, "listen-end-shadow", None, "End now", Btn::Plain, true).on_click(cx.listener(|this, _, _, cx| this.end_shadow(cx)))))
+                    .child(div().w(px(110.0)).child(shadow))).border_t_1().border_color(c.border))
+        });
         let keys = commands::keys_for(&Command::LiveVoice, self.state.read(cx));
         let pauses = crate::voice::ears::PAUSE_CHOICES.map(|s| (s.to_string(), format!("{s} s")));
         let pause = format!("{} s", self.end_pause(cx).as_secs_f64());
@@ -467,8 +499,9 @@ impl Root {
         });
         panel(c).overflow_hidden()
             .child(mic)
-            .child(card_row_marked(c, "Listen for the wake phrase", self.reset_mark("voice.wakeWord", c, cx), Some(wake_hint.into()), toggle).border_t_1().border_color(c.border))
-            .when(on, |d| d.child(card_row(c, "Wake phrase", Some("Two words or more work best: a bare “Jarvis” doesn't count.".into()), div().w(px(190.0)).child(Input::new(&phrase))).border_t_1().border_color(c.border)))
+            .child(card_row_marked(c, "Listening", self.reset_mark("voice.listening", c, cx), Some(mode_hint), div().w(px(170.0)).child(mode_select)).border_t_1().border_color(c.border))
+            .when(mode != Mode::Push, |d| d.child(card_row(c, "Wake phrase", Some("Two words or more work best. Listening continuously, its last word is Jarvis's name.".into()), div().w(px(190.0)).child(Input::new(&phrase))).border_t_1().border_color(c.border)))
+            .children(continuous)
             .child(card_row_marked(c, "Pause before sending", self.reset_mark("voice.endPause", c, cx), Some("How long you can stop to think before a spoken request is sent.".into()), div().w(px(110.0)).child(pause_select)).border_t_1().border_color(c.border))
             .child(card_row(c, "Shortcut", Some("Starts or stops a conversation from anywhere in winfer.".into()), match keys {
                 Some(k) => super::settings_kit::kbd(c, &mono, &k).into_any_element(),

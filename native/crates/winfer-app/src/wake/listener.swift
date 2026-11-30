@@ -463,7 +463,7 @@ private func property<T>(_ object: AudioObjectID, _ selector: AudioObjectPropert
 }
 
 /// The name of another app that is recording, if any.
-private func otherAppRecording() -> String? {
+func otherAppRecording() -> String? {
     guard #available(macOS 14.2, *) else { return nil }
     var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     var size: UInt32 = 0

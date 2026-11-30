@@ -274,7 +274,7 @@ impl Root {
         if !self.desktop.active {
             return;
         }
-        let menu = model::tray_menu(prefs.on, prefs.muted);
+        let menu = model::tray_menu(prefs.on, prefs.muted, self.menu_listening(cx));
         if self.desktop.tray.as_ref() != Some(&menu) {
             platform.set_tray(Some(&menu));
             self.desktop.tray = Some(menu);
@@ -411,6 +411,19 @@ impl Root {
                 self.refresh_companions(cx);
             }
             Pick::Stop => self.stop_voice(cx),
+            Pick::Listen(mode) => {
+                self.set_listen_mode(mode, cx);
+                self.sync_wake(window, cx);
+            }
+            Pick::NextMode => {
+                let next = self.listen_mode(cx).next();
+                self.set_listen_mode(next, cx);
+                self.sync_wake(window, cx);
+            }
+            Pick::NotYou => self.listen_not_you(cx),
+            Pick::EndShadow => self.end_shadow(cx),
+            Pick::SendOffer => self.listen_send_offer(cx),
+            Pick::DismissOffer => self.listen_dismiss_offer(cx),
         }
     }
 
@@ -448,7 +461,7 @@ impl Root {
             }
             Act::Menu => {
                 let prefs = self.desktop_prefs(cx);
-                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on()));
+                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on(), self.listen_correctable(), self.menu_listening(cx)));
             }
             Act::Pick(pick) => self.desktop_pick(pick, window, cx),
             Act::Say(text) => {
@@ -528,6 +541,11 @@ impl Root {
         }
     }
 
+    fn menu_listening(&self, cx: &App) -> Option<model::Listening> {
+        let shadow = self.listen_prefs(cx).shadowing(super::home::now_secs());
+        crate::wake::supported().then(|| model::Listening { mode: self.listen_mode(cx), shadow })
+    }
+
     fn desktop_facts(&self, cx: &App) -> Facts {
         let voice = self.voice_facts();
         Facts {
@@ -555,7 +573,7 @@ impl Root {
     }
 
     fn bubble_model(&self, cx: &App) -> BubbleModel {
-        BubbleModel { look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), theme: self.state.read(cx).theme.clone() }
+        BubbleModel { look: model::look(self.desktop_facts(cx)), mic_open: mic::is_open(), muted: mic::muted(), correctable: self.listen_correctable(), theme: self.state.read(cx).theme.clone() }
     }
 
     /// What the panel says now.
@@ -564,7 +582,7 @@ impl Root {
         let items = self.home_model(CONDUCTOR).map(|m| &m.read(cx).state.items);
         let partial = || voice.waiting.then(|| items.and_then(|i| super::home::answer_of(i))).flatten();
         let you = Some(voice.heard).filter(|h| !h.is_empty()).or(voice.asked);
-        Speech { you, jarvis: partial().or(voice.answered), notice: self.desktop.notice.clone(), question: self.waiting_for_user(cx) }
+        Speech { you, jarvis: partial().or(voice.answered), notice: self.desktop.notice.clone(), question: self.waiting_for_user(cx), offer: self.listen_offer() }
     }
 
     /// Brings the bubble and the panel up to date.
@@ -587,7 +605,7 @@ impl Root {
             typing: self.desktop.typing,
             expanded: self.desktop.expanded,
             content: !speech.is_empty(),
-            active: talking || speech.question.is_some(),
+            active: talking || speech.question.is_some() || speech.offer.is_some(),
             dismissed: self.desktop.dismissed,
             since_change: self.desktop.changed.map_or(model::LINGER, |t| t.elapsed()),
         });

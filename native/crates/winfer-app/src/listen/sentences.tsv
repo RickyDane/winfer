@@ -1,0 +1,105 @@
+# Test sentences for the addressee score (addressee.rs).
+# expect (answer / offer / ignore at the normal setting)	moment (follow,playback,quiet,turns or -)	sentence
+# --- Addressed by name, German
+answer	-	Jarvis, was machen meine Agents?
+answer	-	Hey Jarvis starte einen Task in api
+answer	-	Jarvis zeig mir die offenen Tasks
+answer	-	Okay Jarvis, wie viel Limit habe ich noch?
+answer	-	Jarvis, ist der Build fertig?
+answer	-	Jarvis ist der Build durchgelaufen?
+answer	-	Kannst du mal die Tests laufen lassen, Jarvis?
+answer	-	Danke, Jarvis.
+answer	-	Jarvis, merke dir, dass ich Tee trinke.
+answer	-	Jarvis wie spät ist es
+answer	-	Jarvis, kannst du das Kundenportal öffnen?
+answer	turns	Jarvis, weißt du, welche Branches offen sind?
+# --- Addressed by name, English
+answer	-	Jarvis, which agents are running?
+answer	-	Hey Jarvis open the browser
+answer	-	Jarvis can you merge the api branch
+answer	-	How is the build doing, Jarvis?
+answer	-	Jarvis, remind me at five to push.
+answer	-	Ok Jarvis show my tasks
+# --- Follow-up window
+answer	follow	und was ist mit dem zweiten?
+answer	follow	ja, mach das
+answer	follow	nein, nimm den anderen Branch
+answer	follow	wie lange dauert das noch
+answer	follow	and the second one?
+answer	follow	yes, go ahead
+answer	follow	open it
+offer	follow	haha genau, das war echt krass
+ignore	follow	Anna, kommst du mit essen?
+offer	follow,quiet	ja mach das
+ignore	follow,playback	und dann sehen wir weiter
+# --- Requests and questions with winfer terms, no name
+answer	-	Kannst du mir sagen, welche Agents in api gerade laufen?
+offer	-	Kannst du mir sagen, welche Agents gerade laufen?
+answer	-	Can you show me which tasks are waiting for review?
+offer	-	Welche Agenten laufen gerade?
+offer	-	Zeig mir den Diff
+offer	-	Starte den Build neu
+offer	-	Merge den Branch
+offer	-	Is the build green?
+offer	-	Show me the open tasks
+offer	-	Wie viele Agents sind in api?
+offer	-	Run the tests
+ignore	turns	Hast du den Branch schon gemerged?
+ignore	-	Tom, hast du den Branch gemerged?
+ignore	-	Anna, can you review my commit?
+ignore	-	Kannst du den Build anschauen, Lukas?
+ignore	playback	Which agents are running?
+ignore	quiet,turns	Zeig mir den Diff
+# --- Mentioned, not addressed
+ignore	-	Der Jarvis-Plan ist fast fertig.
+ignore	-	Ich arbeite gerade am Jarvisplan.
+ignore	-	Jarvis ist echt praktisch geworden.
+ignore	-	Wir haben gestern über Jarvis gesprochen.
+ignore	-	Hast du schon den neuen Jarvis ausprobiert?
+ignore	-	The Jarvis feature ships next week.
+ignore	-	Jarvis is pretty useful these days.
+ignore	-	I told her about Jarvis yesterday.
+ignore	-	With Jarvis you don't need the window anymore.
+ignore	-	Jarvis's voice sounds great.
+# --- Conversation with others
+ignore	-	Er hat gesagt, dass er morgen kommt.
+ignore	-	Sie meinte, der Termin ist verschoben.
+ignore	-	Ich habe gestern den ganzen Abend gekocht.
+ignore	-	Genau, das sehe ich auch so.
+ignore	-	Haha, das ist ja krass.
+ignore	-	Weißt du, was ich meine?
+ignore	-	Mama, was gibt es zu essen?
+ignore	-	Schatz, hast du die Schlüssel gesehen?
+ignore	-	Was wollen wir heute Abend machen?
+ignore	turns	Kommst du nachher noch vorbei?
+ignore	turns	Wie war dein Wochenende?
+ignore	-	He said the meeting got moved to Friday.
+ignore	-	She was not happy about it.
+ignore	-	Yeah I know, right?
+ignore	-	You know what I mean?
+ignore	-	We went to the lake last weekend.
+ignore	turns	What do you want for lunch?
+ignore	-	Mike, did you see the game?
+ignore	-	Can you pass me the salt, John?
+ignore	-	My boss wants the report by Monday.
+# --- Background speech, video, music
+ignore	-	Und nun zum Wetter für morgen.
+ignore	-	In diesem Video zeige ich euch drei Tricks.
+ignore	-	Welcome back to the channel everybody.
+ignore	-	Tonight the markets closed higher after a volatile session.
+ignore	playback	Soll ich noch etwas für dich tun?
+ignore	-	okay
+ignore	-	hm
+ignore	quiet	was ist das denn
+ignore	-	Das Essen ist fertig.
+ignore	-	I'll be right back.
+ignore	-	Das war eine lange Sitzung und am Ende haben alle zugestimmt dass wir das Thema nächste Woche noch einmal anschauen weil heute einfach keine Zeit mehr dafür war und so
+# --- Named but muddied: only offered
+offer	playback	Jarvis, welche Agents laufen?
+offer	quiet	Jarvis, öffne den Browser
+ignore	playback,quiet	Jarvis mach weiter
+# --- Short follow-ups and dismissals
+answer	follow	danke
+answer	follow	stopp
+answer	-	Jarvis, stopp
+answer	-	Jarvis
