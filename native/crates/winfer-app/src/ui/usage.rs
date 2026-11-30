@@ -7,7 +7,7 @@ use winfer_backend::{accounts, usage};
 pub use winfer_core::usage::*;
 
 const WARN_AT: [f64; 2] = [20.0, 5.0];
-const MARGIN_MS: f64 = 60_000.0;
+pub(super) const MARGIN_MS: f64 = 60_000.0;
 const DEFAULT_WAKE: &str = "Your usage limit has reset. Call usage_status to check how much is left, then continue where you left off.";
 
 fn now_ms() -> f64 {
@@ -497,6 +497,7 @@ impl Root {
                 }
             }
         }
+        self.mark_out(&key, &snapshot.windows, cx);
         self.usage.snapshots.insert(key.clone(), snapshot);
         self.save_usage_cache();
         if let Some(reset) = exhausted.into_iter().next() {
@@ -527,13 +528,19 @@ impl Root {
 
     fn deliver_wakes(&mut self, cx: &mut Context<Self>) {
         let now = now_ms();
-        let due: Vec<Wake> = self.usage.wakes.iter().filter(|w| w.at <= now || self.state.read(cx).pane(&w.pane_id).is_none()).cloned().collect();
+        // A Home orchestrator isn't a pane; its wake waits for its time like any other.
+        let gone = |id: &str| crate::voice::home_pane(id).is_none() && self.state.read(cx).pane(id).is_none();
+        let due: Vec<Wake> = self.usage.wakes.iter().filter(|w| w.at <= now || gone(&w.pane_id)).cloned().collect();
         if due.is_empty() {
             return;
         }
         self.usage.wakes.retain(|w| !due.iter().any(|d| d.pane_id == w.pane_id));
         self.save_wakes(cx);
         for wake in due {
+            if crate::voice::home_pane(&wake.pane_id).is_some() {
+                self.wake_orchestrator(&wake.pane_id, crate::code::home_event::injected(&wake.message), cx);
+                continue;
+            }
             let Some(workspace) = self.state.read(cx).pane(&wake.pane_id).map(|p| p.workspace_id.clone()) else { continue };
             // Marked as winfer's own, so it doesn't become the pane's title.
             self.type_into(&wake.pane_id, &crate::code::home_event::injected(&wake.message), false, cx);
@@ -544,7 +551,7 @@ impl Root {
         }
     }
 
-    fn save_wakes(&self, cx: &mut Context<Self>) {
+    pub(super) fn save_wakes(&self, cx: &mut Context<Self>) {
         let value = serde_json::to_value(&self.usage.wakes).unwrap_or_default();
         self.update_state(cx, |s| {
             s.rest.insert("usageWakes".to_string(), value);
@@ -558,7 +565,11 @@ impl Root {
     }
 
     /// Whose limits a pane's agent uses, and where they're kept.
-    fn limits_of(&self, pane: &Pane) -> (String, String) {
+    fn limits_of(&self, pane: &Pane, cx: &App) -> (String, String) {
+        // A WinferCode session uses its model's provider, on the account it's on.
+        if let Some((provider, id)) = self.agent_account(&pane.id, cx) {
+            return (provider.to_string(), usage_key(&id));
+        }
         if pane.provider == "claude" || pane.provider == "codex" {
             let id = pane.account_id.clone().unwrap_or_else(|| default_account_id(&pane.provider));
             return (pane.provider.clone(), usage_key(&id));
@@ -681,7 +692,7 @@ impl Root {
     }
 
     pub(super) fn tool_usage_status(&mut self, me: &Pane, cx: &App) -> String {
-        let (provider, key) = self.limits_of(me);
+        let (provider, key) = self.limits_of(me, cx);
         let mut lines = vec![self.usage_report(&provider, &key, cx)];
         if let Some(w) = self.usage.wakes.iter().find(|w| w.pane_id == me.id) {
             lines.push(format!("You are paused: winfer will wake you at {}.", local_time(w.at)));
@@ -697,11 +708,12 @@ impl Root {
             self.save_wakes(cx);
             return Ok(if self.usage.wakes.len() != before { "Cancelled: winfer won't wake you.".to_string() } else { "You had no wake-up scheduled.".to_string() });
         }
-        let (provider, key) = self.limits_of(me);
+        let (provider, key) = self.limits_of(me, cx);
         let now = now_ms();
         let minutes = a["minutes"].as_f64();
         if minutes.is_none() {
-            let other = self.usage.accounts.iter().find(|x| x.provider == provider && usage_key(&x.id) != key && usable(x, now));
+            let current = if key.contains(':') { key.clone() } else { default_account_id(&key) };
+            let other = failover_target(&provider, &current, &self.usage.accounts, &self.usage.snapshots, now);
             if let Some(other) = other {
                 return Ok(format!("No need to wait: your account still has another one to fall back on (\"{}\"). When this account runs out of usage, winfer moves you to it and resumes your session. Keep working.", other.label));
             }
@@ -728,7 +740,7 @@ impl Root {
             }
         };
         self.usage.wakes.retain(|w| w.pane_id != me.id);
-        self.usage.wakes.push(Wake { pane_id: me.id.clone(), at: due, message: message.clone() });
+        self.usage.wakes.push(Wake { pane_id: me.id.clone(), at: due, message: message.clone(), reset: minutes.is_none() });
         self.save_wakes(cx);
         let name = self.name_of(&provider, cx);
         let (ws, text) = (me.workspace_id.clone(), format!("{name} paused until {}", at_text(due, now)));

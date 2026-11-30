@@ -100,6 +100,7 @@ pub(super) fn summary(evs: &[&HomeEvent]) -> String {
         (n(&[EventKind::Finished, EventKind::Report, EventKind::BgExit]), "done"),
         (n(&[EventKind::NeedsInput]), "needs input"),
         (n(&[EventKind::Error]), "error"),
+        (n(&[EventKind::Quota]), "out of quota"),
         (n(&[EventKind::Info]), "note"),
     ];
     let mut s = format!("{} events", evs.len());
@@ -128,6 +129,7 @@ fn kind_style(c: Colors, e: &HomeEvent) -> (IconName, Hsla) {
         EventKind::Finished => (IconName::Check, c.success),
         EventKind::NeedsInput => (IconName::CircleQuestionMark, c.warning),
         EventKind::Error => (IconName::CircleAlert, c.danger),
+        EventKind::Quota => (IconName::TriangleAlert, c.warning),
         EventKind::Report => (IconName::FileText, c.success),
         EventKind::BgExit => (IconName::SquareTerminal, if e.bg.as_ref().is_some_and(|b| b.failed()) { c.danger } else { c.accent }),
         EventKind::Opened => (IconName::LayoutDashboard, c.subtle),
@@ -196,6 +198,7 @@ fn event_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> AnyE
         EventKind::Finished => "finished",
         EventKind::NeedsInput => "needs input",
         EventKind::Error => "hit an error",
+        EventKind::Quota => "stopped",
         _ => "",
     };
     match e.kind {
@@ -443,7 +446,7 @@ pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize
     let (view, k) = (env.view.clone(), key.to_string());
     let refs: Vec<&HomeEvent> = evs.iter().map(|(_, e, ..)| e).collect();
     let dots = div().flex().items_center().gap(px(3.0)).children(refs.iter().take(8).map(|e| div().size(px(6.0)).rounded_full().bg(kind_style(c, e).1)));
-    let urgent = refs.iter().filter(|e| matches!(e.kind, EventKind::NeedsInput | EventKind::Error)).count();
+    let urgent = refs.iter().filter(|e| matches!(e.kind, EventKind::NeedsInput | EventKind::Error | EventKind::Quota)).count();
     let times = (hhmm(evs.first().map_or(0, |e| e.3)), hhmm(evs.last().map_or(0, |e| e.3)));
     let span = if times.0 == times.1 { times.0 } else { format!("{}–{}", times.0, times.1) };
     let head = div().id(SharedString::from(format!("evg-{key}"))).w_full().min_h(px(26.0)).px_2().flex().items_center().gap(px(7.0)).rounded_lg().cursor_pointer().text_size(px(12.0 * env.scale)).text_color(c.muted).hover(move |d| d.bg(c.hover))

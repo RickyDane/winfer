@@ -111,6 +111,9 @@ impl Serve {
             account: backend::account_for(self.kind, self.saved.account.as_deref()),
         };
         self.saved.account = opts.account.clone();
+        // Which account it runs on, if its agent has accounts (empty: not an account's agent).
+        let account = opts.account.as_deref().unwrap_or_default();
+        out(&json!({ "type": "account", "id": account, "label": if account.is_empty() { String::new() } else { crate::accounts::label(account) } }));
         self.handle = Some(backend::start(self.kind, opts, etx));
         self.busy = false;
     }
@@ -280,7 +283,7 @@ impl Serve {
             }
             Ev::Mode(mode) => self.mode = mode,
             Ev::Model(model) => self.actual_model = model,
-            Ev::Account(id) => {
+            Ev::Account { id, .. } => {
                 self.saved.account = Some(id);
                 self.save();
             }
@@ -583,6 +586,7 @@ impl Serve {
                 let cwd = self.cwd.clone();
                 std::thread::spawn(move || out(&json!({ "type": "files", "files": project_files(&cwd) })));
             }
+            "failover" => self.send(Cmd::Failover(s("account"))),
             "interrupt" => {
                 self.send(Cmd::Interrupt);
                 hook("interrupted", json!({ "session_id": self.saved.id }));

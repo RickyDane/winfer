@@ -146,7 +146,7 @@ pub fn sources_of_message(text: &str) -> Vec<Source> {
             match e.kind {
                 EventKind::Finished => Some(Source::AgentFinished),
                 EventKind::NeedsInput => Some(Source::AgentNeedsYou),
-                EventKind::Error => Some(Source::AgentFailed),
+                EventKind::Error | EventKind::Quota => Some(Source::AgentFailed),
                 EventKind::Report => Some(Source::TaskReport),
                 EventKind::BgExit => Some(Source::Watcher),
                 EventKind::Opened | EventKind::Mention | EventKind::Info => None,

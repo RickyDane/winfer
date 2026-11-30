@@ -134,6 +134,8 @@ fn marker(id: &str) -> PathBuf {
 
 /// Marks chat `id` as local-only from outside its process: a file beside it, which the
 /// process's own saves don't overwrite.
+// Only the native app has local-only panes.
+#[allow(dead_code)]
 pub fn mark_local(id: &str) {
     let path = marker(id);
     if !path.exists() {

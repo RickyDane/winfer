@@ -7,13 +7,23 @@ use std::process::Command;
 
 const MAX_ENTRIES: usize = 500;
 
+/// The one place a file URI's or link's `/C:/x` becomes `C:/x`. It lives in the backend, which
+/// resolves paths too and can't depend on this crate.
+pub use winfer_backend::files::strip_drive_slash;
+
+/// Whether `path` is absolute on some OS (`/x`, `~/x`, `C:\x`, `\\server`): it may be another machine's.
+pub fn is_absolute_anywhere(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with(['/', '~', '\\']) || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+}
+
 fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// `~`, `~/x` and relative paths (to home) made absolute.
 pub fn expand(path: &str) -> PathBuf {
-    let path = path.trim();
+    let path = &*strip_drive_slash(path.trim());
     if path.is_empty() || path == "~" {
         return home();
     }
@@ -135,4 +145,35 @@ pub fn deploy_key(name: &str) -> Result<String, String> {
         }
     }
     std::fs::read_to_string(key.with_extension("pub")).map(|k| k.trim().to_string()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_paths_lose_the_uri_slash() {
+        for (given, want) in [
+            ("/C:/a/b.png", "C:/a/b.png"),
+            ("/C:/a", "C:/a"),
+            ("/c%3A/a", "c:/a"),
+            ("c%3a/a", "c:/a"),
+            ("/C:\\a", "C:\\a"),
+            ("C:\\a\\b", "C:\\a\\b"),
+            ("C:/a", "C:/a"),
+            // POSIX and relative paths stay as they are.
+            ("/home/u/a.png", "/home/u/a.png"),
+            ("/c/a", "/c/a"),
+            ("/ab:/x", "/ab:/x"),
+            ("/a:12", "/a:12"),
+            ("src/x.rs", "src/x.rs"),
+            ("~/x", "~/x"),
+            ("/ü/x", "/ü/x"),
+            ("", ""),
+        ] {
+            assert_eq!(strip_drive_slash(given), want, "{given}");
+        }
+        assert!(["/x", "~/x", "C:\\a", "C:/a"].iter().all(|p| is_absolute_anywhere(p)));
+        assert!(!is_absolute_anywhere("src/x.rs"));
+    }
 }

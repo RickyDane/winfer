@@ -14,7 +14,7 @@ fn event_row(id: &str, e: &super::home_event::HomeEvent, at: u64) -> Value {
     let kind = match e.kind {
         Finished => "finished",
         NeedsInput => "needs-input",
-        Error => "error",
+        Error | Quota => "error",
         Report => "report",
         BgExit => "bg",
         Opened | Mention => "prompt",

@@ -598,7 +598,15 @@ pub fn file_from_uri(uri: &str) -> Option<(String, Option<usize>)> {
     let rest = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("vscode://file"))?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     let decoded = url::Url::parse(&format!("file://{rest}")).ok().and_then(|u| u.to_file_path().ok()).map_or(rest.to_string(), |p| p.display().to_string());
-    Some(split_position(&decoded))
+    Some(split_position(&crate::folders::strip_drive_slash(&decoded)))
+}
+
+/// A tool's `path` argument as a path: a `file://` URI or `/C:/x` made plain.
+pub fn tool_path(path: &str) -> String {
+    match path.strip_prefix("file://") {
+        Some(_) => file_from_uri(path).map_or_else(|| path.to_string(), |(p, _)| p),
+        None => crate::folders::strip_drive_slash(path).into_owned(),
+    }
 }
 
 /// Takes `:line`, `:line:col`, `:from-to` or `#L12` off the end of a path.
@@ -868,6 +876,11 @@ mod tests {
     #[test]
     fn file_uris_parse() {
         assert_eq!(file_from_uri("file:///a/b.md"), Some(("/a/b.md".to_string(), None)));
+        // Windows drive paths, wherever the link is clicked.
+        for (uri, want) in [("file:///C:/a/b.png", "C:/a/b.png"), ("file:///c%3A/a", "c:/a"), ("file://localhost/C:/a", "C:/a")] {
+            let (path, line) = file_from_uri(uri).unwrap();
+            assert_eq!((path.replace('\\', "/"), line), (want.to_string(), None), "{uri}");
+        }
         assert_eq!(file_from_uri("vscode://file/a/b.md:7:2"), Some(("/a/b.md".to_string(), Some(7))));
     }
 

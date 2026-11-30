@@ -210,7 +210,14 @@ impl CodeModel {
         let user = matches!(ev, Ev::User { .. });
         let items = self.state.items.len();
         let ended = matches!(ev, Ev::TurnDone);
+        let switched = match &ev {
+            Ev::Account { label, from: Some(from), .. } => Some(CodeEvent::Switched { from: from.clone(), to: label.clone() }),
+            _ => None,
+        };
         self.state.apply(ev);
+        if let Some(switched) = switched {
+            cx.emit(switched);
+        }
         if user {
             self.note_new_user_messages(items, cx);
         }
@@ -421,6 +428,8 @@ fn chrono_stamp() -> String {
 
 pub enum CodeEvent {
     TurnDone,
+    /// The session left an account that ran out of usage for another (their labels).
+    Switched { from: String, to: String },
 }
 
 impl EventEmitter<CodeEvent> for CodeModel {}

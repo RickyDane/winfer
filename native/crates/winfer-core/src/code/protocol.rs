@@ -296,7 +296,9 @@ pub enum Ev {
         replace: bool,
     },
     HandoffCancel,
-    Account {},
+    /// The Claude Code / Codex account the session runs on ("": none); `from`: the label of the
+    /// one it left because that one is out of usage.
+    Account { #[serde(default)] id: String, #[serde(default)] label: String, #[serde(default)] from: Option<String> },
     /// Out of usage: when the session continues (unix ms; None once it did) and how many
     /// messages wait to be sent.
     LimitWait { #[serde(default)] until: Option<u64>, #[serde(default)] queued: usize },
@@ -342,6 +344,8 @@ pub enum Cmd {
     Compact,
     Undo { files: bool },
     StopTask(String),
+    /// Move to this account (by id) now and carry on there (stops a usage-limit wait).
+    Failover(String),
     New,
     SetCompaction { trim: Option<u64>, compact: Option<u64> },
     Diff,
@@ -374,6 +378,7 @@ impl Cmd {
                 v
             }
             Cmd::Interrupt => json!({ "type": "interrupt" }),
+            Cmd::Failover(account) => json!({ "type": "failover", "account": account }),
             Cmd::Approve { id, decision } => json!({ "type": "approve", "id": id, "decision": match decision { Decision::Allow => "allow", Decision::Always => "always", Decision::Deny => "deny" } }),
             Cmd::Answer { id, answers } => json!({ "type": "answer", "id": id, "answers": answers }),
             Cmd::SetModel(m) => json!({ "type": "set_model", "model": m }),

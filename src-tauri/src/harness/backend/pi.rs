@@ -412,6 +412,8 @@ impl Bridge {
             }
             Cmd::StopTask(id) if crate::harness::bg::stop(&id) => {}
             Cmd::StopTask(_) => self.emit(Ev::Notice("Pi has no background tasks to stop.".into())),
+            // Only Claude Code and Codex have accounts to move between.
+            Cmd::Failover(_) => {}
             Cmd::Shutdown => {}
         }
     }
