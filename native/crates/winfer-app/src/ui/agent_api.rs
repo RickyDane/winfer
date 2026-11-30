@@ -134,6 +134,13 @@ impl Root {
         let tool = payload["tool"].as_str().unwrap_or_default().to_string();
         let pane_id = payload["paneId"].as_str().unwrap_or_default().to_string();
         let args = payload["args"].clone();
+        // Jarvis's browser gate asks before a browser call runs (jarvis_ui.rs).
+        if tool == winfer_backend::mcp::BROWSER_GATE_TOOL {
+            if let Some(answer) = self.jarvis_browser_gate(&id, &pane_id, &args, window, cx) {
+                respond(&id, true, answer);
+            }
+            return;
+        }
         // Overheard, not asked: Home may only answer and read (`listen`).
         if let Some(why) = self.listen_refuses(&pane_id, &tool, &args) {
             return respond(&id, false, why);

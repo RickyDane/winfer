@@ -15,7 +15,6 @@
 
 use super::*;
 use serde_json::json;
-use std::collections::VecDeque;
 use winfer_core::jarvis_policy::{
     ApprovalError, Channel, ComputerAction, ConfirmReason, ConfirmRequest, Denial, Fingerprint, GrantId, LogEntry, NeverTouchList, PaneKind, Policy,
     ProposedAction, RequestId, Requirement, ToolCall, ToolContext, Turn, Verdict, parse_spoken_answer,
@@ -70,24 +69,22 @@ pub(super) trait HelperTool {
     fn perform(&mut self, action: &ProposedAction, turn: &TurnInfo, grant: Option<GrantId>) -> Result<Response, String>;
 }
 
-/// What the app answers a permission prompt of the conductor's session (its browser tools).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Prompt {
+/// What the browser gate (`winfer mcp-filter` in front of the conductor's browser) is told
+/// about a call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BrowserVerdict {
     Allow,
-    Deny,
+    Deny(String),
     /// The user is asked: the call waits for the card.
     Hold,
 }
 
-/// A prompt waiting for its card.
+/// A browser call waiting for its card.
 struct Hold {
-    approval: String,
+    call: String,
     request: RequestId,
     action: ProposedAction,
 }
-
-/// Prompts decided, kept while the session may still list them.
-const SETTLED: usize = 32;
 
 /// Questions and grants, plus the app's policy (never-touch list mirrored from the helper).
 #[derive(Default)]
@@ -102,9 +99,6 @@ pub(super) struct Approvals {
     /// Cards the dialog in the main window already asked about.
     prompted: Vec<RequestId>,
     holds: Vec<Hold>,
-    settled: VecDeque<(String, bool)>,
-    /// The conductor was put into Ask mode for desktop mode.
-    pub(super) asks: bool,
 }
 
 /// Grants waiting for the model's retry at once.
@@ -241,59 +235,47 @@ impl Approvals {
         }
     }
 
-    /// A permission prompt of the conductor's session for `action` (a browser tool, which runs
-    /// outside the app): decided now, or held until the user answered its card.
-    pub fn decide_prompt(&mut self, approval: &str, action: &ProposedAction, now: u64) -> Prompt {
-        if let Some((_, yes)) = self.settled.iter().find(|(a, _)| a == approval) {
-            return if *yes { Prompt::Allow } else { Prompt::Deny };
+    /// A browser call at the point it runs (`call`: the gate's request). `also`: other pages it
+    /// may act on (what the browser server reported, beside what the app sees): never-touch
+    /// pages among them refuse it too.
+    pub fn gate_browser(&mut self, call: &str, action: &ProposedAction, also: &[String], now: u64) -> BrowserVerdict {
+        for url in also {
+            if let Some(b) = self.policy.never_touch.check_url(url) {
+                return BrowserVerdict::Deny(format!("Refused: {} (never touched).", b.reason));
+            }
         }
-        if self.holds.iter().any(|h| h.approval == approval) {
-            return Prompt::Hold;
-        }
-        let decided = match self.gate(action, now) {
-            Gate::Run => Prompt::Allow,
-            Gate::Reply(_) => match self.cards.iter().rev().find(|c| c.request.fingerprint == action.fingerprint()) {
+        match self.gate(action, now) {
+            Gate::Run => BrowserVerdict::Allow,
+            Gate::Reply(text) => match self.cards.iter().rev().find(|c| c.request.fingerprint == action.fingerprint()) {
                 Some(c) => {
-                    self.holds.push(Hold { approval: approval.to_string(), request: c.request.id.clone(), action: action.clone() });
-                    return Prompt::Hold;
+                    self.holds.push(Hold { call: call.to_string(), request: c.request.id.clone(), action: action.clone() });
+                    BrowserVerdict::Hold
                 }
-                None => Prompt::Deny,
+                None => BrowserVerdict::Deny(text),
             },
-        };
-        self.settle(approval, decided == Prompt::Allow);
-        decided
-    }
-
-    fn settle(&mut self, approval: &str, yes: bool) {
-        if self.settled.len() >= SETTLED {
-            self.settled.pop_front();
         }
-        self.settled.push_back((approval.to_string(), yes));
     }
 
-    /// Whether question `id` holds a waiting permission prompt (no retry needed).
+    /// Whether question `id` holds a waiting browser call (no retry needed).
     pub fn is_held(&self, id: &RequestId) -> bool {
         self.holds.iter().any(|h| &h.request == id)
     }
 
-    /// Held prompts whose card was answered or ran out get their answer. True if any did.
-    pub fn settle_holds(&mut self, now: u64) -> bool {
+    /// Held browser calls whose card was answered or ran out: their answers (`Ok`: run it).
+    pub fn settle_holds(&mut self, now: u64) -> Vec<(String, Result<(), String>)> {
         self.prune(now);
-        let mut changed = false;
+        let mut done = Vec::new();
         for h in std::mem::take(&mut self.holds) {
             let open = self.cards.iter().any(|c| c.request.id == h.request);
             if let Some(g) = self.take_grant(&h.action.fingerprint(), Origin::App) {
-                let ok = self.policy.authorize(&h.action, &self.turn, Some(&g), now).is_ok();
-                self.settle(&h.approval, ok);
-                changed = true;
+                done.push((h.call, self.policy.authorize(&h.action, &self.turn, Some(&g), now).map(drop).map_err(|d| denied_text(&d))));
             } else if !open {
-                self.settle(&h.approval, false);
-                changed = true;
+                done.push((h.call, Err("Refused: the user didn't allow it.".to_string())));
             } else {
                 self.holds.push(h);
             }
         }
-        changed
+        done
     }
 
     /// The user clicked Allow (`yes`) or Don't on a card. The note is for the conductor.
@@ -414,6 +396,23 @@ impl HelperTool for HelperPort {
 /// Tool calls that aren't actions (the tool list itself).
 const NOT_ACTIONS: &[&str] = &["__plugin_tools"];
 
+/// A browser call as the policy sees it, and other pages to keep it off. The page: the tab the
+/// app saw the conductor's browser drive (`seen`), else the one the browser server reported;
+/// both count for the never-touch list. The element: its label in the server's last snapshot
+/// (not the model's words), with the model's description beside it (the stricter class wins).
+pub(super) fn browser_action(tool: &str, args: &Value, seen: Option<String>, reported: Option<&str>, snapshot_label: Option<&str>) -> (ProposedAction, Vec<String>) {
+    let reported = reported.filter(|u| !u.is_empty()).map(str::to_string);
+    let also: Vec<String> = reported.iter().filter(|r| Some(*r) != seen.as_ref()).cloned().collect();
+    let model = args["element"].as_str().filter(|e| !e.is_empty());
+    let element_label = match (snapshot_label.filter(|l| !l.is_empty()), model) {
+        (Some(l), Some(m)) if l != m => Some(format!("{l} ({m})")),
+        (Some(l), _) => Some(l.to_string()),
+        (None, m) => m.map(str::to_string),
+    };
+    let context = ToolContext { page_url: seen.or(reported), element_label, ..Default::default() };
+    (ProposedAction::Tool(ToolCall { name: tool.to_string(), args: args.clone(), context }), also)
+}
+
 pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -450,71 +449,55 @@ impl Root {
             context.panes = vec![kind];
         }
         if tool.starts_with("browser_") {
-            self.browser_context(&mut context, a, cx);
+            // winfer's own browser tools (`browser_click`, `browser_drag`): the page the app sees.
+            return browser_action(tool, a, self.browser.read(cx).agent_url(""), None, None).0;
         }
         ProposedAction::Tool(ToolCall { name: tool.to_string(), args: a.clone(), context })
     }
 
-    /// The page a browser tool acts on: the tab the conductor's browser (workspace "") last
-    /// drove, read by the app, not taken from the model; and the element as the call names it.
-    fn browser_context(&self, context: &mut ToolContext, a: &Value, cx: &App) {
-        context.page_url = self.browser.read(cx).agent_url("");
-        context.element_label = a["element"].as_str().map(str::to_string);
-    }
-
-    /// A permission prompt of the conductor's session (desktop mode keeps it asking): its
-    /// browser tools run in their own MCP server, outside the app, so the app decides here.
-    /// `None`: not one of them, answered as usual.
-    pub(super) fn jarvis_prompt(&mut self, pane_id: &str, approval: &crate::code::protocol::Approval, cx: &mut Context<Self>) -> Option<Prompt> {
-        if pane_id != CONDUCTOR || !self.desktop_prefs(cx).on || !approval.questions.is_empty() {
-            return None;
+    /// The browser gate's question (`__browser_gate`, from `winfer mcp-filter` in front of the
+    /// conductor's browser, whatever backend runs it): may this browser call run? `None`: held
+    /// until the user answered its card (answered then by [`Self::jarvis_settle`]).
+    pub(super) fn jarvis_browser_gate(&mut self, call: &str, pane_id: &str, q: &Value, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        use winfer_backend::mcp::GATE_ALLOW;
+        let tool = q["tool"].as_str().unwrap_or_default();
+        let args = q["args"].clone();
+        // An answer-only turn (Phase 3a) may only read.
+        if let Some(why) = self.listen_refuses(pane_id, tool, &args) {
+            return Some(why);
         }
-        let (server, tool) = approval.tool.split_once(" · ")?;
-        if server != "winfer-browser" {
-            return None;
+        if pane_id != CONDUCTOR || !self.desktop_prefs(cx).on {
+            return Some(GATE_ALLOW.into());
         }
         self.jarvis_list();
-        let args = approval.input.clone().unwrap_or_else(|| json!({}));
-        let mut context = ToolContext::default();
-        self.browser_context(&mut context, &args, cx);
-        let action = ProposedAction::Tool(ToolCall { name: tool.to_string(), args, context });
-        let p = self.desktop.jarvis.decide_prompt(&approval.id, &action, now_ms());
-        match p {
-            Prompt::Allow => self.desktop.jarvis.note_tool(tool),
-            Prompt::Hold => cx.notify(),
-            Prompt::Deny => {}
-        }
-        Some(p)
-    }
-
-    /// Every second in desktop mode: the conductor keeps asking before it runs things (so its
-    /// browser tools reach [`Self::jarvis_prompt`]); held prompts get their answer.
-    pub(super) fn jarvis_tick(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::code::protocol::{Cmd, Mode};
-        if let Some(model) = self.home_model(CONDUCTOR) {
-            let st = &model.read(cx).state;
-            // Phase 3a's answer-only turns set and restore the mode themselves.
-            let restricted = self.listen_decides(CONDUCTOR, "").is_some();
-            if st.session.is_some() && !restricted {
-                if on && st.mode != Mode::Ask {
-                    self.desktop.jarvis.asks = true;
-                    model.update(cx, |m, cx| m.send(Cmd::SetModeOnce(Mode::Ask), cx));
-                } else if !on && self.desktop.jarvis.asks {
-                    self.desktop.jarvis.asks = false;
-                    model.update(cx, |m, cx| m.send(Cmd::SetModeOnce(Mode::Yolo), cx));
-                }
+        let seen = self.browser.read(cx).agent_url("");
+        let (action, also) = browser_action(tool, &args, seen, q["pageUrl"].as_str(), q["elementLabel"].as_str());
+        match self.desktop.jarvis.gate_browser(call, &action, &also, now_ms()) {
+            BrowserVerdict::Allow => {
+                self.desktop.jarvis.note_tool(tool);
+                Some(GATE_ALLOW.into())
+            }
+            BrowserVerdict::Deny(why) => Some(why),
+            BrowserVerdict::Hold => {
+                self.jarvis_show_cards(window, cx);
+                None
             }
         }
-        if self.desktop.jarvis.settle_holds(now_ms()) {
-            self.jarvis_prompts_changed(cx);
+    }
+
+    /// Held browser calls get their answer.
+    fn jarvis_settle(&mut self) {
+        for (call, r) in self.desktop.jarvis.settle_holds(now_ms()) {
+            super::agent_api::respond(&call, true, r.map_or_else(|why| why, |()| winfer_backend::mcp::GATE_ALLOW.to_string()));
         }
+    }
+
+    /// Every second in desktop mode: held calls whose card ran out are refused; cards show.
+    pub(super) fn jarvis_tick(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.jarvis_settle();
         if on {
             self.jarvis_show_cards(window, cx);
         }
-    }
-
-    fn jarvis_prompts_changed(&mut self, cx: &mut Context<Self>) {
-        self.orch_prompts_changed(CONDUCTOR, cx);
     }
 
     /// The gate for Home's conductor (see the module docs). `Ok(None)`: run the call as it came;
@@ -593,9 +576,8 @@ impl Root {
         let held = self.desktop.jarvis.is_held(id);
         let note = self.desktop.jarvis.click(id, yes, now_ms(), &mut HelperPort);
         if held {
-            // The call waits in the session: it goes on (or is refused) now.
-            self.desktop.jarvis.settle_holds(now_ms());
-            self.jarvis_prompts_changed(cx);
+            // The call waits at the browser gate: it goes on (or is refused) now.
+            self.jarvis_settle();
         } else if let Some(note) = note {
             self.queue_for(CONDUCTOR, format!("[winfer] {note}"), cx);
         }
@@ -613,9 +595,7 @@ impl Root {
                 text.to_string()
             }
             Some(Answer::Confirmed(note) | Answer::NeedsClick(note) | Answer::Declined(note)) => {
-                if self.desktop.jarvis.settle_holds(now_ms()) {
-                    self.jarvis_prompts_changed(cx);
-                }
+                self.jarvis_settle();
                 cx.notify();
                 format!("{text}\n\n[winfer] {note}")
             }
@@ -640,7 +620,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, Approvals, Gate, HelperBroker, HelperTool, Origin, Prompt, computer_action};
+    use super::{Answer, Approvals, BrowserVerdict, CONDUCTOR, Gate, HelperBroker, HelperTool, Origin, browser_action, computer_action};
     use serde_json::{Value, json};
     use winfer_core::jarvis_policy::{
         ANSWER_WINDOW_MS, ActionClass, ApprovalError, Channel, Denial, Fingerprint, GrantId, LogDecision, NeverTouchList, PaneKind, Policy, ProposedAction, RequestId,
@@ -845,42 +825,108 @@ mod tests {
     }
 
     #[test]
-    fn browser_prompts_wait_for_the_card() {
+    fn browser_calls_wait_for_the_card() {
         let mut a = Approvals::default();
         let mut h = FakeHelper::default();
         a.set_never_touch(NeverTouchList::with_defaults());
         // Reading a page and clicking a link just run.
-        assert_eq!(a.decide_prompt("p1", &browser("browser_snapshot", json!({}), "https://github.com/"), 0), Prompt::Allow);
-        assert_eq!(a.decide_prompt("p2", &browser("browser_click", json!({ "element": "Issues tab", "ref": "e3" }), "https://github.com/"), 0), Prompt::Allow);
-        // Sending waits; the answer settles it, once.
+        assert_eq!(a.gate_browser("c1", &browser("browser_snapshot", json!({}), "https://github.com/"), &[], 0), BrowserVerdict::Allow);
+        assert_eq!(a.gate_browser("c2", &browser("browser_click", json!({ "element": "Issues tab", "ref": "e3" }), "https://github.com/"), &[], 0), BrowserVerdict::Allow);
+        // Sending waits; the click answers the waiting call.
         let send = browser("browser_click", json!({ "element": "Send button", "ref": "e9" }), "https://mail.example.com/compose");
-        assert_eq!(a.decide_prompt("p3", &send, 10), Prompt::Hold);
-        assert_eq!(a.decide_prompt("p3", &send, 20), Prompt::Hold);
+        assert_eq!(a.gate_browser("c3", &send, &[], 10), BrowserVerdict::Hold);
         let id = a.cards(20)[0].request.id.clone();
         assert!(a.is_held(&id));
+        assert!(a.settle_holds(20).is_empty());
         assert!(a.click(&id, true, 30, &mut h).unwrap().contains("goes ahead"));
-        assert!(a.settle_holds(40));
-        assert_eq!(a.decide_prompt("p3", &send, 50), Prompt::Allow);
+        assert_eq!(a.settle_holds(40), vec![("c3".to_string(), Ok(()))]);
         // A declined or expired card refuses the waiting call.
         let pay = browser("browser_click", json!({ "element": "Buy now", "ref": "e1" }), "https://shop.example/cart");
-        assert_eq!(a.decide_prompt("p4", &pay, 100), Prompt::Hold);
-        assert!(a.settle_holds(100 + ANSWER_WINDOW_MS + 1));
-        assert_eq!(a.decide_prompt("p4", &pay, 100 + ANSWER_WINDOW_MS + 2), Prompt::Deny);
+        assert_eq!(a.gate_browser("c4", &pay, &[], 100), BrowserVerdict::Hold);
+        let done = a.settle_holds(100 + ANSWER_WINDOW_MS + 1);
+        assert!(matches!(&done[..], [(c, Err(_))] if c == "c4"));
         // Script on the page asks.
-        assert_eq!(a.decide_prompt("p5", &browser("browser_evaluate", json!({ "function": "() => 1" }), "https://github.com/"), 200), Prompt::Hold);
+        assert_eq!(a.gate_browser("c5", &browser("browser_evaluate", json!({ "function": "() => 1" }), "https://github.com/"), &[], 200), BrowserVerdict::Hold);
     }
 
     #[test]
-    fn browser_tools_never_touch_blocked_pages() {
+    fn browser_calls_never_touch_blocked_pages() {
         let mut a = Approvals::default();
         a.set_never_touch(NeverTouchList::with_defaults());
-        // The page the app sees counts, whatever the call says.
-        assert_eq!(a.decide_prompt("p1", &browser("browser_snapshot", json!({}), "https://www.paypal.com/myaccount"), 0), Prompt::Deny);
-        assert_eq!(a.decide_prompt("p2", &browser("browser_navigate", json!({ "url": "https://web.whatsapp.com/" }), "https://github.com/"), 0), Prompt::Deny);
+        let deny = |v: BrowserVerdict| matches!(v, BrowserVerdict::Deny(_));
+        assert!(deny(a.gate_browser("c1", &browser("browser_snapshot", json!({}), "https://www.paypal.com/myaccount"), &[], 0)));
+        assert!(deny(a.gate_browser("c2", &browser("browser_navigate", json!({ "url": "https://web.whatsapp.com/" }), "https://github.com/"), &[], 0)));
+        // The server says the page is PayPal although the app saw another tab: refused.
+        assert!(deny(a.gate_browser("c3", &browser("browser_click", json!({ "ref": "e1" }), "https://github.com/"), &["https://www.paypal.com/".into()], 0)));
         // No known page: refused as unreadable.
         let unknown = ProposedAction::Tool(ToolCall { name: "browser_click".into(), args: json!({ "element": "OK" }), context: ToolContext::default() });
-        assert_eq!(a.decide_prompt("p3", &unknown, 0), Prompt::Deny);
+        assert!(deny(a.gate_browser("c4", &unknown, &[], 0)));
         assert!(a.cards(0).is_empty());
+    }
+
+    #[test]
+    fn the_snapshots_label_counts_not_only_the_models() {
+        // The model calls the Send button "the issues tab": the snapshot's label decides.
+        let (action, also) = browser_action("browser_click", &json!({ "ref": "e9", "element": "the issues tab" }), Some("https://mail.example.com/".into()), Some("https://mail.example.com/"), Some("button \"Send\""));
+        assert!(also.is_empty());
+        let ProposedAction::Tool(t) = &action else { panic!() };
+        assert_eq!(t.context.element_label.as_deref(), Some("button \"Send\" (the issues tab)"));
+        assert_eq!(winfer_core::jarvis_policy::classify(&action).class, ActionClass::Send);
+        // Without the app's own view, the server's page is used.
+        let (action, _) = browser_action("browser_snapshot", &json!({}), None, Some("https://www.paypal.com/"), None);
+        let ProposedAction::Tool(t) = &action else { panic!() };
+        assert_eq!(t.context.page_url.as_deref(), Some("https://www.paypal.com/"));
+    }
+
+    /// The conductor's browser server as each backend gets it, rendered the way winfer hands it
+    /// to that backend: it must start through the gate.
+    fn rendered_config(provider: &str) -> String {
+        use winfer_backend::mcp;
+        let pw = mcp::Server { name: "winfer-browser", command: "npx".into(), args: vec!["-y".into(), "@playwright/mcp@latest".into(), "--cdp-endpoint".into(), "http://127.0.0.1:1".into()], env: Vec::new() };
+        let servers = vec![mcp::browser_server(pw, &[], CONDUCTOR)];
+        let mut text = mcp::agent_args(provider, &servers).join("\n");
+        for (k, v) in mcp::agent_env(provider, &servers, None, true, None) {
+            text.push_str(&format!("\n{k}={v}"));
+        }
+        // Antigravity reads a config folder.
+        if let Some(dir) = text.lines().skip_while(|l| *l != "--add-dir").nth(1) {
+            text.push_str(&std::fs::read_to_string(std::path::Path::new(dir).join(".agents/mcp_config.json")).unwrap_or_default());
+        }
+        text
+    }
+
+    /// A browser click on a never-touch page, arriving where it runs (`winfer mcp-filter`): the
+    /// server last reported PayPal, the model asks to click "Log in".
+    fn click_on_paypal_at_the_gate() -> Result<(), String> {
+        use winfer_backend::mcp::{BrowserGate, Reply};
+        let mut seen = BrowserGate::default();
+        seen.observe(&json!({ "result": { "content": [{ "type": "text", "text": "- Page URL: https://www.paypal.com/signin\n- button \"Log In\" [ref=e7]" }] } }));
+        let line = json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "browser_click", "arguments": { "ref": "e7", "element": "Log in" } } });
+        let (_, tool, args) = BrowserGate::call_of(&line).expect("a call");
+        let q = seen.question(&tool, &args);
+        // The app's side of `__browser_gate` (the app's own view of the tab: none yet).
+        let mut a = Approvals::default();
+        a.set_never_touch(NeverTouchList::with_defaults());
+        let (action, also) = browser_action(q["tool"].as_str().unwrap(), &q["args"], None, q["pageUrl"].as_str(), q["elementLabel"].as_str());
+        let text = match a.gate_browser("c", &action, &also, 0) {
+            BrowserVerdict::Allow => winfer_backend::mcp::GATE_ALLOW.to_string(),
+            BrowserVerdict::Deny(why) => why,
+            BrowserVerdict::Hold => "held".into(),
+        };
+        BrowserGate::verdict(&serde_json::from_value::<Reply>(json!({ "ok": true, "text": text })).unwrap())
+    }
+
+    #[test]
+    fn every_conductor_backend_gets_the_browser_behind_the_gate() {
+        // WinferCode (its Claude, Codex, ChatGPT/OpenAI, Gemini and Antigravity backends all start
+        // the servers from WINFER_HARNESS_MCP as given), Claude Code, Codex, Antigravity,
+        // OpenCode and pi.
+        for provider in ["winfer", "claude", "codex", "agy", "opencode", "pi"] {
+            let text = rendered_config(provider);
+            assert!(text.contains("mcp-filter"), "{provider}: the browser doesn't start through the gate: {text}");
+            assert!(text.contains(winfer_backend::mcp::GATE_ENV), "{provider}: the gate isn't on: {text}");
+            assert!(click_on_paypal_at_the_gate().unwrap_err().contains("PayPal"), "{provider}");
+        }
     }
 
     /// Every tool the conductor has, as the model gets them.
