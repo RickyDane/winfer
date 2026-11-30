@@ -73,6 +73,8 @@ mod accounts;
 mod usage_page;
 #[path = "settings_more.rs"]
 mod settings_more;
+#[path = "local_voice_ui.rs"]
+mod local_voice_ui;
 #[path = "settings_resets.rs"]
 pub mod settings_resets;
 #[path = "settings_plugins.rs"]
