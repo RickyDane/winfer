@@ -305,11 +305,11 @@ pub fn dispatch(app: &AppHandle, mut call: Call) -> Reply {
 /// How long an `ask_user` call waits for the answers.
 const ASK_WAIT: Duration = Duration::from_secs(3600);
 
-/// Starts the picture at the end of a `computer_screenshot` reply (`[winfer-image:MIME;base64,DATA]`):
+/// Starts the picture at the end of a `computer_screenshot` (or `desktop_marked_picture`) reply (`[winfer-image:MIME;base64,DATA]`):
 /// the MCP bridge sends it as an image, not as text. The picture travels only in memory.
 pub const IMAGE_MARKER: &str = "[winfer-image:";
 /// The only tools whose replies may carry a picture (other replies' text stays text, whatever it holds).
-const IMAGE_TOOLS: &[&str] = &["computer_screenshot"];
+const IMAGE_TOOLS: &[&str] = &["computer_screenshot", "desktop_marked_picture"];
 
 /// A reply's text before its picture, and the picture (media type, base64).
 pub fn split_image(text: &str) -> Option<(&str, (String, String))> {

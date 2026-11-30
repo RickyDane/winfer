@@ -203,6 +203,8 @@ impl Root {
         }
         self.desktop.link = Some(Link { main: window.window_handle(), root: cx.entity().downgrade() });
         self.desktop.deck.since = deck::now();
+        // Pictures of marked areas used to be saved there; they live in memory now (plan 4.3).
+        sketch::remove_old_marks();
         if hidden {
             self.desktop.main_hidden = true;
             self.desktop.hidden_at = Some(Instant::now());

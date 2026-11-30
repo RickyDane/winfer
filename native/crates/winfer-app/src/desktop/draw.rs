@@ -745,8 +745,47 @@ fn mark_text(s: &Shape) -> String {
     }
 }
 
-/// What goes to Jarvis: the question, then each screen's marked area and marks, with a picture
-/// of the area where one was taken (`pictures`, by region) or a note that there's none.
+/// How long a picture of a marked area is kept (plan 4.3: in memory only, at most 60 s).
+pub const PICTURE_TTL_MS: u64 = 60_000;
+
+/// Pictures of marked areas, in memory only, by id (`m1`, …), each gone [`PICTURE_TTL_MS`] after
+/// it was taken. Never written anywhere; Jarvis gets one with `desktop_marked_picture`.
+#[derive(Default)]
+pub struct Pictures {
+    next: u32,
+    kept: Vec<(String, Vec<u8>, u64)>,
+}
+
+impl Pictures {
+    /// Keeps a PNG; its id.
+    pub fn put(&mut self, png: Vec<u8>, now: u64) -> String {
+        self.expire(now);
+        self.next += 1;
+        let id = format!("m{}", self.next);
+        self.kept.push((id.clone(), png, now));
+        id
+    }
+
+    pub fn get(&mut self, id: &str, now: u64) -> Result<&[u8], String> {
+        self.expire(now);
+        self.kept.iter().find(|(i, _, _)| i == id.trim()).map(|(_, png, _)| png.as_slice()).ok_or_else(|| format!("No picture {id}: pictures of marked areas are kept for 60 s only (or the id is wrong). Go by the coordinates, or ask the user to mark it again."))
+    }
+
+    /// Drops what is older than [`PICTURE_TTL_MS`]; whether anything went.
+    pub fn expire(&mut self, now: u64) -> bool {
+        let before = self.kept.len();
+        self.kept.retain(|(_, _, at)| now.saturating_sub(*at) < PICTURE_TTL_MS);
+        self.kept.len() != before
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.kept.is_empty()
+    }
+}
+
+/// What goes to Jarvis: the question, then each screen's marked area and marks, with the id of
+/// the area's picture where one was taken (`pictures`, by region) or a note that there's none.
 pub fn ask_text(question: &str, regions: &[Region], pictures: &[Option<String>], capture: bool) -> String {
     let question = question.trim();
     let mut out = vec![if question.is_empty() { "What is this?".to_string() } else { question.to_string() }, String::new()];
@@ -756,7 +795,7 @@ pub fn ask_text(question: &str, regions: &[Region], pictures: &[Option<String>],
         out.push(format!("Screen {}{} ({:.0}×{:.0} points, scale {}): marked area {}.", r.number, if s.primary { ", primary" } else { "" }, s.frame.w, s.frame.h, s.scale, area_text(r.area)));
         out.extend(r.marks.iter().map(|m| format!("- {}", mark_text(m))));
         match pictures.get(n).cloned().flatten() {
-            Some(path) => out.push(format!("Picture of the marked area: {path}")),
+            Some(id) => out.push(format!("Picture of the marked area: desktop_marked_picture {{ \"picture\": \"{id}\" }} shows it (kept in memory for 60 s).")),
             None if capture => out.push("(The picture of the marked area couldn't be taken; go by the coordinates.)".into()),
             None => out.push("(No picture: screen capture isn't available yet; go by the coordinates.)".into()),
         }
@@ -1038,16 +1077,32 @@ mod tests {
         assert_eq!(a.area, Rect { x: 82.5, y: 182.5, w: 225.0, h: 35.0 });
         assert_eq!(regions[1].area.bottom(), 1080.0, "kept on the screen");
         assert_eq!(regions[1].global_area().x, 1440.0 + regions[1].area.x);
-        let text = ask_text("  what's this button? ", &regions, &[Some("/tmp/m1.png".into()), None], false);
+        let text = ask_text("  what's this button? ", &regions, &[Some("m1".into()), None], false);
         assert!(text.starts_with("what's this button?\n"), "{text}");
         assert!(text.contains("Screen 1, primary (1440×900 points, scale 2): marked area x 82, y 182, 225×35."), "{text}");
         assert!(text.contains("- pen stroke through 100,200 → "), "{text}");
         assert_eq!(text.matches(" → ").count(), 7, "a long stroke is sampled: {text}");
         assert!(text.contains("- arrow from 1500,900 pointing at 1900,1070"), "{text}");
-        assert!(text.contains("Picture of the marked area: /tmp/m1.png"));
+        assert!(text.contains("desktop_marked_picture { \"picture\": \"m1\" }"), "{text}");
+        assert!(!text.contains('/'), "no file paths: {text}");
         assert!(text.contains("No picture: screen capture isn't available yet"));
         assert!(ask_text("", &regions, &[], true).starts_with("What is this?"));
         assert!(ask_text("", &regions, &[], true).contains("couldn't be taken"));
+    }
+
+    #[test]
+    fn marked_pictures_stay_in_memory_for_a_minute_at_most() {
+        let mut p = Pictures::default();
+        let a = p.put(vec![1, 2, 3], 1_000);
+        let b = p.put(vec![4], 30_000);
+        assert_eq!((a.as_str(), b.as_str()), ("m1", "m2"));
+        assert_eq!(p.get("m1", 60_999).unwrap(), &[1, 2, 3]);
+        assert!(p.get("m1", 61_000).unwrap_err().contains("60 s"));
+        assert_eq!(p.get(" m2 ", 61_000).unwrap(), &[4]);
+        assert!(!p.expire(89_999));
+        assert!(p.expire(90_000) && p.is_empty());
+        // Ids aren't reused.
+        assert_eq!(p.put(vec![5], 90_000), "m3");
     }
 
     #[test]
