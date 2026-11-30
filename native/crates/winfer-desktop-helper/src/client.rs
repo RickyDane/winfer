@@ -8,17 +8,31 @@
 //! itself: its permissions are its own and nothing winfer starts gets them. It inherits only
 //! stdin (the secret, and its EOF when winfer goes), stdout (its "ready" line) and stderr.
 
+//!
+//! Unix only: elsewhere there is no helper, and starting or reaching one says so.
+
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::fd::FromRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use winfer_core::jarvis_policy::{GrantId, ProposedAction};
 
+#[cfg(unix)]
 use crate::peer::new_secret;
-use crate::proto::{PROTOCOL, Request, Response, TurnInfo, UiRequest, read_frame, write_frame};
+#[cfg(unix)]
+use crate::proto::PROTOCOL;
+use crate::proto::{Request, Response, TurnInfo, UiRequest, read_frame, write_frame};
+#[cfg(unix)]
 use crate::server::SOCKET;
 
 /// How long a request may take.
@@ -36,6 +50,7 @@ pub struct Launch {
     pub data_dir: PathBuf,
 }
 
+#[cfg(unix)]
 /// The identity (device, inode) of the socket's folder and of the socket, taken when the helper
 /// said it listens. A process running as the user could otherwise swap the folder (or the
 /// socket in it) for its own and receive the secret and the user's answers.
@@ -45,6 +60,7 @@ pub struct Place {
     socket: (u64, u64),
 }
 
+#[cfg(unix)]
 /// The socket's folder and socket as they are now, if they are safe: a real folder (not a
 /// symlink) owned by us with mode 0700, and a socket owned by us that nobody else can open.
 pub fn place_of(socket: &Path) -> Result<Place, String> {
@@ -71,6 +87,7 @@ pub fn place_of(socket: &Path) -> Result<Place, String> {
     Ok(Place { dir: (d.dev(), d.ino()), socket: (s.dev(), s.ino()) })
 }
 
+#[cfg(unix)]
 /// Whether the socket is still the one the helper made.
 pub fn check_place(expected: &Place, socket: &Path) -> Result<(), String> {
     let now = place_of(socket)?;
@@ -93,11 +110,12 @@ pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
     (rc == 0).then_some(pid)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn peer_pid(_: &UnixStream) -> Option<i32> {
     None
 }
 
+#[cfg(unix)]
 /// A running helper.
 pub struct HelperProcess {
     pid: libc::pid_t,
@@ -113,8 +131,10 @@ pub struct HelperProcess {
     status: Option<i32>,
 }
 
+#[cfg(unix)]
 type DisclaimFn = unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
 
+#[cfg(unix)]
 /// `responsibility_spawnattrs_setdisclaim` (libsystem, private but stable since macOS 10.14 and
 /// used by terminals and debuggers).
 fn disclaim_fn() -> Option<DisclaimFn> {
@@ -127,11 +147,13 @@ fn disclaim_fn() -> Option<DisclaimFn> {
     None
 }
 
+#[cfg(unix)]
 fn cstr(s: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::CString::new(s.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
 }
 
+#[cfg(unix)]
 fn pipe() -> io::Result<(libc::c_int, libc::c_int)> {
     let mut fds = [0; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -143,6 +165,7 @@ fn pipe() -> io::Result<(libc::c_int, libc::c_int)> {
     Ok((fds[0], fds[1]))
 }
 
+#[cfg(unix)]
 /// A spawned child: its pid, stdin, stdout and stderr, and whether it disclaimed.
 struct Spawned {
     pid: libc::pid_t,
@@ -152,6 +175,7 @@ struct Spawned {
     disclaimed: bool,
 }
 
+#[cfg(unix)]
 /// Spawns `exe args` with stdin, stdout and stderr piped, nothing else inherited, and (where it
 /// can) as its own responsible process.
 fn spawn(exe: &Path, args: &[&std::ffi::OsStr], disclaim: bool) -> io::Result<Spawned> {
@@ -202,6 +226,7 @@ fn spawn(exe: &Path, args: &[&std::ffi::OsStr], disclaim: bool) -> io::Result<Sp
     }
 }
 
+#[cfg(unix)]
 impl HelperProcess {
     /// Starts the helper and waits for it to listen.
     pub fn start(launch: &Launch) -> io::Result<Self> {
@@ -323,12 +348,14 @@ impl HelperProcess {
     }
 }
 
+#[cfg(unix)]
 impl Drop for HelperProcess {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(unix)]
 /// Where to start the helper from. A bundled helper runs in place (its signature and the app
 /// around it are what the peer check relies on). A dev build's bare executable is copied to a
 /// private folder in its data folder first: started as its own responsible process it would
@@ -342,6 +369,7 @@ pub fn runnable(launch: &Launch, disclaim: bool) -> io::Result<PathBuf> {
     stage(&launch.exe, &launch.data_dir.join("bin"))
 }
 
+#[cfg(unix)]
 /// Runs `exe args` to its end as its own responsible process (where macOS lets it), its stdout and
 /// stderr copied to ours; its exit code, and whether it disclaimed. For `--self-test`, so the
 /// permissions checked are the helper's and not the terminal's.
@@ -361,6 +389,7 @@ pub fn run_disclaimed(exe: &Path, args: &[&std::ffi::OsStr]) -> io::Result<(i32,
     Ok((code, disclaimed))
 }
 
+#[cfg(unix)]
 /// Copies `exe` into `dir` (made private) unless an identical copy is there; returns the copy.
 pub fn stage(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -379,6 +408,7 @@ pub fn stage(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
     Ok(dst)
 }
 
+#[cfg(unix)]
 /// Why the helper at `exe` didn't come up, for the user: hung or ended (and how), and what it
 /// said on stderr.
 pub fn start_error(exe: &Path, timed_out: bool, status: Option<i32>, said: &str) -> String {
@@ -410,14 +440,62 @@ pub fn start_error(exe: &Path, timed_out: bool, status: Option<i32>, said: &str)
 /// An authenticated connection. Requests go through [`ToolPort`] (what tool calls may ask) or
 /// [`UiPort`] (what only the user's hand in winfer's UI may ask).
 pub struct Connection {
-    stream: UnixStream,
+    stream: Stream,
+}
+
+#[cfg(unix)]
+type Stream = UnixStream;
+/// Never connected: without the helper no [`Connection`] is made.
+#[cfg(not(unix))]
+type Stream = std::io::Cursor<Vec<u8>>;
+
+/// What starting or reaching the helper says where there is none.
+#[cfg(not(unix))]
+pub const UNSUPPORTED: &str = "the desktop helper is not available on this platform";
+
+#[cfg(not(unix))]
+fn unsupported() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED)
+}
+
+/// No helper runs here: [`HelperProcess::start`] always fails.
+#[cfg(not(unix))]
+pub struct HelperProcess {
+    pub disclaimed: bool,
+}
+
+#[cfg(not(unix))]
+impl HelperProcess {
+    pub fn start(_: &Launch) -> io::Result<Self> {
+        Err(unsupported())
+    }
+    pub fn start_with(_: &Launch, _: bool) -> io::Result<Self> {
+        Err(unsupported())
+    }
+    pub fn pid(&self) -> u32 {
+        0
+    }
+    pub fn alive(&mut self) -> bool {
+        false
+    }
+    pub fn connect(&self) -> io::Result<Connection> {
+        Err(unsupported())
+    }
+    pub fn stop(&mut self) {}
 }
 
 impl Connection {
+    #[cfg(not(unix))]
+    pub fn open(_: &std::path::Path, _: &str) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
+    #[cfg(unix)]
     pub fn open(socket: &Path, secret: &str) -> io::Result<Self> {
         Self::open_to(socket, secret, None)
     }
 
+    #[cfg(unix)]
     /// [`Self::open`], refusing a server that isn't process `server` (where that can be read).
     pub fn open_to(socket: &Path, secret: &str, server: Option<i32>) -> io::Result<Self> {
         let stream = UnixStream::connect(socket)?;
@@ -501,7 +579,7 @@ impl UiPort<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod start_tests {
     use super::*;
 
@@ -536,7 +614,7 @@ mod start_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod place_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -556,6 +634,8 @@ mod place_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Linux reuses a freed inode at once, so a swap can look like the original there.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_swapped_socket_or_folder_is_refused() {
         let (root, sock, l) = setup();

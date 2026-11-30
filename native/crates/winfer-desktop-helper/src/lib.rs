@@ -20,6 +20,8 @@ pub mod observe;
 pub mod peer;
 pub mod proto;
 pub mod sealed;
+/// The socket server: Unix domain sockets only.
+#[cfg(unix)]
 pub mod server;
 pub mod service;
 

@@ -82,6 +82,7 @@ impl Capabilities for Stubs {
 
 pub use crate::sealed::ListFile;
 
+#[cfg(unix)]
 /// Creates `dir` (and parents) and makes it 0700; refuses a symlink or someone else's folder.
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -97,6 +98,12 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// There is no helper on this platform, and no way here to make a folder private.
+#[cfg(not(unix))]
+pub fn create_private_dir(_: &Path) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the desktop helper is not available on this platform"))
 }
 
 /// Questions whose action is remembered, to log a decline with what it was about.
@@ -437,6 +444,7 @@ mod tests {
         assert!(matches!(s.handle(Request::Ui(UiRequest::Confirm { request: id, channel: Channel::Click })), Response::Denied(Denial::Approval(ApprovalError::UnknownRequest))));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_list_changes_only_through_ui_requests_and_persists() {
         let dir = std::env::temp_dir().join(format!("winfer-helper-test-{}", rand::random::<u64>()));

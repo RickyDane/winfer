@@ -124,7 +124,7 @@ fn ensure(s: &mut State) -> Result<(), String> {
     }
     s.conn = None;
     s.process = None;
-    let launch = launch().ok_or("The desktop helper isn't part of this build.")?;
+    let launch = launch().ok_or(if cfg!(target_os = "macos") { "The desktop helper isn't part of this build." } else { "The desktop helper is not available on this platform." })?;
     let now = Instant::now();
     s.starts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
     if s.starts.len() >= MAX_STARTS {
