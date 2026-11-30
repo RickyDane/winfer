@@ -1,4 +1,7 @@
-//! Where the bubble and its panel go: plain math on screen rectangles.
+//! Where the bubble and its panel go, and how coordinates convert between global points, a
+//! screen's own points (the drawing overlay's), its pixels and screenshots of it: plain math on
+//! screen rectangles. The computer control tools use the same conversions as the overlay, so a
+//! mark and a click land on the same spot.
 
 /// Global screen points, y downwards (see the module above).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -47,6 +50,57 @@ pub struct Screen {
     /// Without the menu bar and the Dock.
     pub visible: Rect,
     pub primary: bool,
+    /// Pixels per point (2 on Retina screens).
+    pub scale: f64,
+}
+
+impl Screen {
+    /// A point of this screen's own (from the top left of its whole frame, menu bar included: the
+    /// overlay window's coordinates) as a global one.
+    pub fn to_global(&self, local: Point) -> Point {
+        Point { x: self.frame.x + local.x, y: self.frame.y + local.y }
+    }
+
+    pub fn to_local(&self, global: Point) -> Point {
+        Point { x: global.x - self.frame.x, y: global.y - self.frame.y }
+    }
+
+    pub fn rect_to_local(&self, global: Rect) -> Rect {
+        let at = self.to_local(Point { x: global.x, y: global.y });
+        Rect { x: at.x, y: at.y, ..global }
+    }
+
+    pub fn rect_to_global(&self, local: Rect) -> Rect {
+        let at = self.to_global(Point { x: local.x, y: local.y });
+        Rect { x: at.x, y: at.y, ..local }
+    }
+
+    /// The screen's size in its own pixels.
+    pub fn pixels(&self) -> (f64, f64) {
+        (self.frame.w * self.scale, self.frame.h * self.scale)
+    }
+}
+
+/// A pixel of a screenshot of `screen` that is `image` pixels large (at its full resolution or
+/// scaled down, as sent to a model) → the screen's own point (see [`Screen::to_local`]).
+pub fn shot_to_point(screen: &Screen, image: (f64, f64), pixel: Point) -> Point {
+    let (sx, sy) = (if image.0 > 0.0 { screen.frame.w / image.0 } else { 0.0 }, if image.1 > 0.0 { screen.frame.h / image.1 } else { 0.0 });
+    Point { x: pixel.x * sx, y: pixel.y * sy }
+}
+
+/// The other way: where a screen's own point is in a screenshot of `image` pixels.
+#[cfg_attr(not(test), allow(dead_code))] // the computer_* tools (phase 5b-2)
+pub fn point_to_shot(screen: &Screen, image: (f64, f64), local: Point) -> Point {
+    let (sx, sy) = (if screen.frame.w > 0.0 { image.0 / screen.frame.w } else { 0.0 }, if screen.frame.h > 0.0 { image.1 / screen.frame.h } else { 0.0 });
+    Point { x: local.x * sx, y: local.y * sy }
+}
+
+/// An Accessibility frame (AXPosition/AXSize: global points from the primary screen's top left,
+/// y downwards, the same space as ours) → the screen it's on and the frame in that screen's own
+/// points, where its overlay draws it.
+pub fn ax_to_overlay(screens: &[Screen], ax: Rect) -> Option<(&Screen, Rect)> {
+    let screen = screen_of(screens, ax)?;
+    Some((screen, screen.rect_to_local(ax)))
 }
 
 /// The bubble's distance from a screen's bottom right corner (of its visible area), so it stays
@@ -244,7 +298,7 @@ mod tests {
 
     fn screen(id: &str, x: f64, y: f64, w: f64, h: f64, primary: bool) -> Screen {
         // A menu bar of 25 points.
-        Screen { id: id.into(), frame: Rect { x, y, w, h }, visible: Rect { x, y: y + 25.0, w, h: h - 25.0 }, primary }
+        Screen { id: id.into(), frame: Rect { x, y, w, h }, visible: Rect { x, y: y + 25.0, w, h: h - 25.0 }, primary, scale: 2.0 }
     }
 
     fn two() -> Vec<Screen> {
@@ -287,6 +341,27 @@ mod tests {
         assert_eq!(home_screen(&s, Some("gone")).unwrap().id, "a");
         assert_eq!(home_screen(&s, None).unwrap().id, "a");
         assert_eq!(home_screen(&[], None), None);
+    }
+
+    #[test]
+    fn screenshots_ax_frames_and_the_overlay_share_one_conversion() {
+        let s = two();
+        let b = &s[1];
+        // A point on screen b, its global place and back.
+        let local = Point { x: 100.0, y: 50.0 };
+        assert_eq!(b.to_global(local), Point { x: 1540.0, y: -150.0 });
+        assert_eq!(b.to_local(b.to_global(local)), local);
+        // A full-resolution screenshot (2×) and one scaled down to 1280 wide.
+        assert_eq!(b.pixels(), (5120.0, 2880.0));
+        assert_eq!(shot_to_point(b, b.pixels(), Point { x: 200.0, y: 100.0 }), local);
+        assert_eq!(shot_to_point(b, (1280.0, 720.0), Point { x: 50.0, y: 25.0 }), local);
+        assert_eq!(point_to_shot(b, (1280.0, 720.0), local), Point { x: 50.0, y: 25.0 });
+        assert_eq!(shot_to_point(b, (0.0, 0.0), local), Point::default(), "no image, no point");
+        // A button's AX frame on screen b lands in b's overlay.
+        let (on, r) = ax_to_overlay(&s, Rect { x: 1600.0, y: 0.0, w: 80.0, h: 24.0 }).unwrap();
+        assert_eq!((on.id.as_str(), r), ("b", Rect { x: 160.0, y: 200.0, w: 80.0, h: 24.0 }));
+        assert_eq!(on.rect_to_global(r), Rect { x: 1600.0, y: 0.0, w: 80.0, h: 24.0 });
+        assert_eq!(ax_to_overlay(&[], r), None);
     }
 
     #[test]

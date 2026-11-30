@@ -175,15 +175,15 @@ pub enum Wanted {
     Image(ImageSpec),
 }
 
-fn given(v: &Value) -> bool {
+pub(super) fn given(v: &Value) -> bool {
     !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
 }
 
-fn number(v: &Value) -> Option<f64> {
+pub(super) fn number(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n| n.is_finite())
 }
 
-fn flag(v: &Value) -> bool {
+pub(super) fn flag(v: &Value) -> bool {
     v.as_bool().unwrap_or_else(|| v.as_str() == Some("true"))
 }
 
@@ -203,7 +203,7 @@ fn spot(v: &Value) -> Result<Spot, String> {
     Anchor::parse(s).map(Spot::Anchor).ok_or_else(|| HELP.into())
 }
 
-fn screen_ref(v: &Value) -> Result<ScreenRef, String> {
+pub(super) fn screen_ref(v: &Value) -> Result<ScreenRef, String> {
     if let Some(n) = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())) {
         return Ok(ScreenRef::Number(n as usize));
     }
@@ -511,7 +511,7 @@ mod tests {
     fn screens() -> Vec<Screen> {
         let screen = |id: &str, x: f64, primary| {
             let r = Rect { x, y: 0.0, w: 1000.0, h: 800.0 };
-            Screen { id: id.into(), frame: r, visible: r, primary }
+            Screen { id: id.into(), frame: r, visible: r, primary, scale: 1.0 }
         };
         vec![screen("a", 0.0, true), screen("b", 1000.0, false)]
     }

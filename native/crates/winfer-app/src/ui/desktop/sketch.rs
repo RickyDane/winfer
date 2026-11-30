@@ -1,0 +1,706 @@
+//! The drawing overlay (plan 2.4): a transparent window per screen over all apps, clicks going
+//! through it unless the user draws. Jarvis draws with `desktop_draw` ("here's the button"); the
+//! user draws after ⌃⌥⌘D or "Draw on Screen" in the bubble's menu (pen, marker, arrow, eraser; Esc
+//! ends) and can ask Jarvis about what they marked; computer control shows where it acts next with
+//! [`Root::desktop_point_at`]. A screen's window is only up while something is shown on it, and
+//! closes a while after. The logic is in `crate::desktop::draw`.
+
+use super::*;
+use crate::desktop::capture;
+use crate::desktop::draw::{self, Geometry, Owner, Planned, Pointing, Shape, Sketch, Stroke, Tool};
+use crate::theme::{self, Colors};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder;
+use serde_json::json;
+use std::path::Path;
+
+const UNAVAILABLE: &str = "Drawing on the screen isn't available here (macOS only so far).";
+/// A hidden overlay window is closed after this long, and its memory with it.
+const KEEP_HIDDEN: Duration = Duration::from_secs(30);
+/// Pictures of marked areas older than this are deleted.
+const KEEP_PICTURES: Duration = Duration::from_secs(24 * 3600);
+
+/// The conductor's drawing tools.
+pub(super) fn agent_tools() -> Vec<Value> {
+    let point = json!({ "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "[x, y]" });
+    let shape = json!({ "type": "object", "properties": {
+        "kind": { "type": "string", "enum": ["arrow", "box", "circle", "freehand", "label", "highlight"] },
+        "from": point.clone(), "to": point.clone(),
+        "x": { "type": "number" }, "y": { "type": "number" }, "w": { "type": "number" }, "h": { "type": "number" },
+        "r": { "type": "number", "description": "circle: radius around its middle x, y" },
+        "points": { "type": "array", "items": point, "description": "freehand: the line's points" },
+        "text": { "type": "string", "description": "label: its text; other kinds: a label next to the shape" },
+        "color": { "type": "string", "description": "red (default; highlight: yellow), orange, yellow, green, blue, purple, pink, white, black, gray or #rrggbb" },
+        "stroke": { "type": "number", "description": "Line width in points (1-24)" }
+    }, "required": ["kind"] });
+    vec![
+        json!({ "name": "desktop_draw", "description": "Draw on the user's screen to show them something (\"here's the button\"): arrows, boxes, circles, freehand lines, labels and highlights on a transparent layer over all apps, which clicks go through. Coordinates are points from the top left of the screen, the whole screen with the menu bar (desktop_list gives each screen's size and scale); with units: \"pixels\" they are the screen's own pixels (points × scale), as in a full-resolution screenshot. Shape coordinates: arrow from/to (it points at `to`); box and highlight x, y, w, h; circle x, y, r (its middle) or x, y, w, h (the rect around it); freehand points; label x, y (its top left) and text. Shapes fade after ttl_ms (default 6000) or stay with keep: true until desktop_draw_clear (\"weg damit\"). Returns the shapes' ids.", "inputSchema": { "type": "object", "properties": {
+            "shapes": { "type": "array", "items": shape, "description": format!("1 to {} shapes", draw::MAX_PER_CALL) },
+            "screen": { "type": "string", "description": "Screen number from desktop_list (1 = primary), or \"primary\". Default: the one with the mouse pointer" },
+            "ttl_ms": { "type": "number", "description": format!("Milliseconds until they fade (default {})", draw::DEFAULT_TTL_MS) },
+            "keep": { "type": "boolean", "description": "Stay until cleared" },
+            "units": { "type": "string", "enum": ["points", "pixels"] }
+        }, "required": ["shapes"] } }),
+        json!({ "name": "desktop_draw_clear", "description": "Take away what desktop_draw drew and what the user marked on the screen: the shapes with these ids, or everything (\"weg damit\", \"clear that\").", "inputSchema": { "type": "object", "properties": {
+            "ids": { "type": "array", "items": { "type": "string" }, "description": "Ids desktop_draw returned (d1, …); none: everything" }
+        } } }),
+    ]
+}
+
+pub(super) fn is_tool(name: &str) -> bool {
+    matches!(name, "desktop_draw" | "desktop_draw_clear")
+}
+
+/// What the user does on an overlay.
+#[derive(Clone, Debug)]
+pub(in crate::ui) enum SketchAct {
+    Stroke(String, Planned),
+    Erase(String, At),
+    Tool(Tool),
+    ClearMine,
+    Ask,
+    Question(String),
+    CancelAsk,
+    End,
+}
+
+/// The user draws.
+#[derive(Clone, Debug, PartialEq)]
+struct Drawing {
+    tool: Tool,
+    /// The question field is open.
+    asking: bool,
+    /// The screen with the toolbar (and the keyboard).
+    screen: String,
+}
+
+struct Overlay {
+    window: Companion<OverlayView>,
+    shown: bool,
+    hidden_at: Option<Instant>,
+    interactive: bool,
+    /// It has the keyboard (the toolbar's): it's closed to give it back.
+    keyed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Overlays {
+    sketch: Sketch,
+    /// By screen id.
+    windows: HashMap<String, Overlay>,
+    drawing: Option<Drawing>,
+    pointing: Option<Pointing>,
+}
+
+impl Overlays {
+    pub fn drawing(&self) -> bool {
+        self.drawing.is_some()
+    }
+
+    /// Anything shown or about to go.
+    pub fn busy(&self) -> bool {
+        !self.windows.is_empty() || !self.sketch.shapes.is_empty() || self.pointing.is_some() || self.drawing.is_some()
+    }
+}
+
+impl Root {
+    /// `desktop_draw` and `desktop_draw_clear`.
+    pub(super) fn sketch_tool(&mut self, tool: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+        if !desktop::platform().supported() {
+            return Err(UNAVAILABLE.into());
+        }
+        self.refresh_screens(cx);
+        let result = match tool {
+            "desktop_draw" => {
+                let screens = &self.desktop.screens;
+                let pointer = desktop::platform().pointer().and_then(|p| screens.iter().find(|s| s.frame.contains(p)));
+                let d = draw::parse_draw(a, screens, pointer)?;
+                let ids = self.desktop.overlays.sketch.add(&d.screen, d.shapes, Owner::Jarvis, d.ttl, deck::now());
+                let ids_text: Vec<String> = ids.iter().map(|id| draw::id_text(*id)).collect();
+                let stays = match d.ttl {
+                    Some(ms) => format!("they fade after {:.1} s", ms as f64 / 1000.0),
+                    None => "they stay until desktop_draw_clear".into(),
+                };
+                Ok(format!("Drew {} shape(s) on screen {} ({}); {stays}.", ids.len(), d.number, ids_text.join(", ")))
+            }
+            "desktop_draw_clear" => {
+                let ids = draw::parse_clear(a)?;
+                let n = self.desktop.overlays.sketch.clear(ids.as_deref());
+                Ok(format!("Cleared {n} shape(s)."))
+            }
+            other => Err(format!("Unknown tool {other}.")),
+        };
+        self.sync_overlays(cx);
+        result
+    }
+
+    /// Computer control, before each action: highlights `target` (global points, e.g. an element's
+    /// Accessibility frame) and moves the agent cursor to `at` (global points; from a screenshot:
+    /// `place::shot_to_point`, then `Screen::to_global`). How long until the cursor is there: act
+    /// after that.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // the computer_* tools (phase 5b-2)
+    pub(in crate::ui) fn desktop_point_at(&mut self, at: At, target: Option<Rect>, cx: &mut Context<Self>) -> Result<Duration, String> {
+        if !desktop::platform().supported() {
+            return Err(UNAVAILABLE.into());
+        }
+        self.refresh_screens(cx);
+        let screens = &self.desktop.screens;
+        // The element's screen, else the point's.
+        let (screen, target) = match target.and_then(|t| place::ax_to_overlay(screens, t)) {
+            Some((screen, local)) => (screen, Some(local)),
+            None => (place::screen_of(screens, Rect { x: at.x, y: at.y, w: 0.0, h: 0.0 }).ok_or("No screen to point at.")?, None),
+        };
+        let now = deck::now();
+        let pointing = draw::point_at(screen, screen.to_local(at), target, self.desktop.overlays.pointing.as_ref(), now);
+        let wait = Duration::from_millis(pointing.arrives().saturating_sub(now));
+        self.desktop.overlays.pointing = Some(pointing);
+        self.sync_overlays(cx);
+        Ok(wait)
+    }
+
+    /// ⌃⌥⌘D or the bubble's menu: the overlays take the mouse (and the one under the pointer the
+    /// keyboard, for Esc and the question), or let go of it.
+    pub(super) fn toggle_drawing(&mut self, cx: &mut Context<Self>) {
+        let platform = desktop::platform();
+        if !platform.supported() {
+            return self.toast(UNAVAILABLE, cx);
+        }
+        if self.desktop.overlays.drawing.is_some() {
+            return self.end_drawing(draw::DEFAULT_TTL_MS, cx);
+        }
+        self.refresh_screens(cx);
+        let screens = &self.desktop.screens;
+        let under = platform.pointer().and_then(|p| screens.iter().find(|s| s.frame.contains(p)));
+        let Some(screen) = under.or_else(|| screens.iter().find(|s| s.primary)).or_else(|| screens.first()) else { return };
+        self.desktop.overlays.drawing = Some(Drawing { tool: Tool::Pen, asking: false, screen: screen.id.clone() });
+        self.sync_overlays(cx);
+    }
+
+    /// Back to click-through; the user's marks fade `ttl` from now.
+    fn end_drawing(&mut self, ttl: u64, cx: &mut Context<Self>) {
+        let o = &mut self.desktop.overlays;
+        if o.drawing.take().is_none() {
+            return;
+        }
+        o.sketch.release(Owner::User, ttl, deck::now());
+        // A window that had the keyboard gives it back to the app in front only by closing.
+        let keyed: Vec<String> = o.windows.iter().filter(|(_, w)| w.keyed).map(|(id, _)| id.clone()).collect();
+        for id in keyed {
+            if let Some(w) = o.windows.remove(&id) {
+                close_window(w.window.handle, cx);
+            }
+        }
+        self.sync_overlays(cx);
+        self.refresh_companions(cx);
+    }
+
+    pub(super) fn sketch_act(&mut self, act: SketchAct, cx: &mut Context<Self>) {
+        let o = &mut self.desktop.overlays;
+        let now = deck::now();
+        match act {
+            SketchAct::Stroke(screen, planned) => {
+                if o.drawing.is_some() {
+                    o.sketch.add(&screen, vec![planned], Owner::User, None, now);
+                }
+            }
+            SketchAct::Erase(screen, at) => {
+                o.sketch.erase(&screen, at, draw::ERASER_RADIUS);
+            }
+            SketchAct::Tool(tool) => {
+                if let Some(d) = o.drawing.as_mut() {
+                    d.tool = tool;
+                }
+            }
+            SketchAct::ClearMine => {
+                o.sketch.clear_owner(Owner::User);
+            }
+            SketchAct::Ask => {
+                let marked = o.sketch.has(Owner::User);
+                if let Some(d) = o.drawing.as_mut().filter(|_| marked) {
+                    d.asking = true;
+                }
+            }
+            SketchAct::CancelAsk => {
+                if let Some(d) = o.drawing.as_mut() {
+                    d.asking = false;
+                }
+            }
+            SketchAct::Question(question) => return self.ask_about_marks(question, cx),
+            SketchAct::End => return self.end_drawing(draw::DEFAULT_TTL_MS, cx),
+        }
+        self.sync_overlays(cx);
+    }
+
+    /// "Ask Jarvis about this": the question with the marks' coordinates and, where the screen can
+    /// be captured, a picture of each marked area, to Home's conductor as if typed to the bubble.
+    fn ask_about_marks(&mut self, question: String, cx: &mut Context<Self>) {
+        let regions = draw::regions(&self.desktop.overlays.sketch, &self.desktop.screens);
+        if regions.is_empty() {
+            return;
+        }
+        // The marks stay a while: the answer may point at them.
+        self.end_drawing(draw::ASKED_TTL_MS, cx);
+        let capture = capture::current();
+        let can = capture.available();
+        let dir = winfer_core::backend::data_dir().join("desktop-marks");
+        cx.spawn(async move |this, cx| {
+            let pictures = if can {
+                let regions = regions.clone();
+                cx.background_executor().spawn(async move { regions.iter().map(|r| capture.capture(&r.screen, r.global_area()).ok().and_then(|png| save_picture(&dir, r.number, &png))).collect() }).await
+            } else {
+                Vec::new()
+            };
+            let text = draw::ask_text(&question, &regions, &pictures, can);
+            let _ = this.update(cx, |this, cx| {
+                if let Err(e) = this.voice_typed(&text, cx) {
+                    this.toast(format!("Couldn't hand that to Home: {e}"), cx);
+                }
+                this.refresh_companions(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The overlays' part of the companion's clock: faded shapes and the agent cursor go, windows
+    /// hidden for a while close, and a fade that begins gets drawn.
+    pub(super) fn overlays_tick(&mut self, cx: &mut Context<Self>) {
+        let o = &mut self.desktop.overlays;
+        if !o.busy() {
+            return;
+        }
+        let now = deck::now();
+        let mut changed = o.sketch.expire(now);
+        if o.pointing.as_ref().is_some_and(|p| !p.active(now)) {
+            o.pointing = None;
+            changed = true;
+        }
+        let stale: Vec<String> = o.windows.iter().filter(|(_, w)| w.hidden_at.is_some_and(|t| t.elapsed() >= KEEP_HIDDEN)).map(|(id, _)| id.clone()).collect();
+        for id in stale {
+            if let Some(w) = o.windows.remove(&id) {
+                close_window(w.window.handle, cx);
+            }
+        }
+        if changed {
+            self.sync_overlays(cx);
+        } else if o.sketch.fading(now) {
+            for w in o.windows.values() {
+                w.window.view.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
+    /// Opens, updates, shows and hides a window per screen to match what's drawn.
+    pub(super) fn sync_overlays(&mut self, cx: &mut Context<Self>) {
+        let Some(link) = self.desktop.link.clone() else { return };
+        let platform = desktop::platform();
+        let theme = self.state.read(cx).theme.clone();
+        let now = deck::now();
+        let screens = &self.desktop.screens;
+        let o = &mut self.desktop.overlays;
+        let gone: Vec<String> = o.windows.keys().filter(|id| !screens.iter().any(|s| &s.id == *id)).cloned().collect();
+        for id in gone {
+            if let Some(w) = o.windows.remove(&id) {
+                close_window(w.window.handle, cx);
+            }
+        }
+        let marked = o.sketch.has(Owner::User);
+        for screen in screens {
+            let shapes: Vec<Shape> = o.sketch.on(&screen.id).cloned().collect();
+            let pointing = o.pointing.clone().filter(|p| p.screen == screen.id && p.active(now));
+            let drawing = o.drawing.as_ref().map(|d| ToolbarModel { tool: d.tool, toolbar: d.screen == screen.id, asking: d.asking, marked });
+            let wanted = !shapes.is_empty() || pointing.is_some() || drawing.is_some();
+            let interactive = drawing.is_some();
+            let model = OverlayModel { screen: screen.id.clone(), shapes, pointing, drawing, theme: theme.clone() };
+            let frame = screen.frame;
+            match o.windows.get_mut(&screen.id) {
+                Some(w) => {
+                    w.window.view.update(cx, |v, cx| v.set(model, cx));
+                    let native = w.window.native;
+                    if w.window.frame != frame {
+                        w.window.frame = frame;
+                        native.inspect(|n| platform.set_frame(*n, frame));
+                    }
+                    if w.interactive != interactive {
+                        w.interactive = interactive;
+                        native.inspect(|n| platform.set_click_through(*n, !interactive));
+                    }
+                    if wanted != w.shown {
+                        w.shown = wanted;
+                        w.hidden_at = (!wanted).then(Instant::now);
+                        native.inspect(|n| if wanted { platform.show(*n) } else { platform.hide(*n) });
+                    }
+                }
+                None if wanted => {
+                    let link = link.clone();
+                    let Some(window) = open_companion(frame, desktop::Float::Overlay, cx, move |_, cx| cx.new(|cx| OverlayView::new(link, model, cx)), false) else { continue };
+                    if interactive {
+                        window.native.inspect(|n| platform.set_click_through(*n, false));
+                    }
+                    o.windows.insert(screen.id.clone(), Overlay { window, shown: true, hidden_at: None, interactive, keyed: false });
+                }
+                None => {}
+            }
+        }
+        // The toolbar's screen takes the keyboard (Esc, the tool keys, the question).
+        if let Some(w) = o.drawing.as_ref().and_then(|d| o.windows.get_mut(&d.screen)).filter(|w| !w.keyed) {
+            w.keyed = true;
+            w.window.native.inspect(|n| platform.focus(*n));
+        }
+    }
+
+    /// The windows go (winfer's main window closed for good).
+    pub(super) fn close_overlay_windows(&mut self, cx: &mut App) {
+        let o = &mut self.desktop.overlays;
+        o.drawing = None;
+        for (_, w) in o.windows.drain() {
+            close_window(w.window.handle, cx);
+        }
+    }
+}
+
+/// Saves a picture of a marked area; its path. Pictures older than a day are deleted first.
+fn save_picture(dir: &Path, number: usize, png: &[u8]) -> Option<String> {
+    std::fs::create_dir_all(dir).ok()?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > KEEP_PICTURES);
+            if old {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let path = dir.join(format!("marked-{}-{number}.png", deck::now()));
+    std::fs::write(&path, png).ok()?;
+    Some(path.display().to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ToolbarModel {
+    tool: Tool,
+    /// This screen has the toolbar.
+    toolbar: bool,
+    asking: bool,
+    /// The user marked something (there's something to ask about).
+    marked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct OverlayModel {
+    screen: String,
+    shapes: Vec<Shape>,
+    pointing: Option<Pointing>,
+    /// The user draws.
+    drawing: Option<ToolbarModel>,
+    theme: String,
+}
+
+pub(super) struct OverlayView {
+    link: Link,
+    model: OverlayModel,
+    /// The line being drawn.
+    stroke: Option<Stroke>,
+    input: Option<Entity<InputState>>,
+    focus: FocusHandle,
+}
+
+fn at(p: gpui_kit::Point<Pixels>) -> At {
+    At { x: f64::from(p.x / px(1.0)), y: f64::from(p.y / px(1.0)) }
+}
+
+impl OverlayView {
+    fn new(link: Link, model: OverlayModel, cx: &mut Context<Self>) -> Self {
+        Self { link, model, stroke: None, input: None, focus: cx.focus_handle() }
+    }
+
+    fn set(&mut self, model: OverlayModel, cx: &mut Context<Self>) {
+        if self.model != model {
+            if model.drawing.is_none() {
+                self.stroke = None;
+            }
+            self.model = model;
+            cx.notify();
+        }
+    }
+
+    fn send(&self, act: SketchAct, cx: &mut App) {
+        self.link.send(Act::Sketch(act), cx);
+    }
+
+    fn tool(&self) -> Option<Tool> {
+        self.model.drawing.map(|d| d.tool)
+    }
+
+    fn press(&mut self, p: At, cx: &mut Context<Self>) {
+        let Some(tool) = self.tool() else { return };
+        self.stroke = Some(Stroke::start(tool, p));
+        if tool == Tool::Eraser {
+            self.send(SketchAct::Erase(self.model.screen.clone(), p), cx);
+        }
+        cx.notify();
+    }
+
+    fn drag(&mut self, p: At, cx: &mut Context<Self>) {
+        let Some(stroke) = self.stroke.as_mut() else { return };
+        if stroke.extend(p) {
+            if stroke.tool == Tool::Eraser {
+                self.send(SketchAct::Erase(self.model.screen.clone(), p), cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn release(&mut self, cx: &mut Context<Self>) {
+        let Some(stroke) = self.stroke.take() else { return };
+        if let Some(planned) = stroke.finish() {
+            // Shown at once; the app's copy replaces it.
+            self.model.shapes.push(Shape { id: 0, screen: self.model.screen.clone(), geometry: planned.geometry.clone(), text: None, color: planned.color, width: planned.width, owner: Owner::User, born: deck::now(), ttl: None });
+            self.send(SketchAct::Stroke(self.model.screen.clone(), planned), cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let asking = self.model.drawing.is_some_and(|d| d.toolbar && d.asking);
+        if !asking {
+            if self.input.take().is_some() || (self.model.drawing.is_some_and(|d| d.toolbar) && !self.focus.is_focused(window)) {
+                self.focus.focus(window, cx);
+            }
+        } else if self.input.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Ask Jarvis about what you marked…"));
+            cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let text = input.read(cx).value().trim().to_string();
+                    this.send(SketchAct::Question(text), cx);
+                }
+            })
+            .detach();
+            input.read(cx).focus_handle(cx).focus(window, cx);
+            self.input = Some(input);
+        }
+    }
+
+    fn toolbar(&self, c: Colors, t: ToolbarModel, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = |id: &'static str, label: &'static str, tip: String, on: bool, enabled: bool, act: SketchAct, cx: &mut Context<Self>| {
+            div().id(id).px_2().py_1().rounded_md().text_size(px(12.5))
+                .text_color(if on { c.accent } else if enabled { c.fg } else { c.subtle })
+                .when(on, |d| d.bg(c.hover))
+                .when(enabled, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
+                .tooltip(crate::ui::code_view::tip(tip))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if enabled {
+                        this.send(act.clone(), cx);
+                    }
+                }))
+        };
+        let tools: Vec<_> = Tool::ALL
+            .into_iter()
+            .map(|tool| {
+                let id = match tool {
+                    Tool::Pen => "sketch-pen",
+                    Tool::Marker => "sketch-marker",
+                    Tool::Arrow => "sketch-arrow",
+                    Tool::Eraser => "sketch-eraser",
+                };
+                button(id, tool.name(), format!("{} ({})", tool.name(), tool.key().to_uppercase()), t.tool == tool, true, SketchAct::Tool(tool), cx)
+            })
+            .collect();
+        let rule = || div().w(px(1.0)).h(px(16.0)).mx_1().bg(c.border_strong);
+        let ask_tip = if t.marked { "Send what you marked to Jarvis with a question".to_string() } else { "Mark something first".to_string() };
+        let input = self.input.as_ref().filter(|_| t.asking).map(|i| div().w(px(300.0)).ml_1().child(Input::new(i)));
+        div().absolute().top(px(34.0)).left_0().right_0().flex().justify_center().child(
+            div().id("sketch-toolbar").flex().items_center().gap_0p5().px_1p5().py_1().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg()
+                .font_family(crate::fonts::sans(cx))
+                // Nothing is drawn under the toolbar.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(tools)
+                .child(rule())
+                .child(button("sketch-clear", "Clear", "Take away your marks".into(), false, t.marked, SketchAct::ClearMine, cx))
+                .child(button("sketch-ask", "Ask Jarvis", ask_tip, t.asking, t.marked && !t.asking, SketchAct::Ask, cx))
+                .children(input)
+                .child(rule())
+                .child(button("sketch-done", "Done", "Stop drawing (Esc)".into(), false, true, SketchAct::End, cx)),
+        )
+    }
+}
+
+fn hsla(c: draw::Color, opacity: f32) -> Hsla {
+    let mut h: Hsla = rgb(c.rgb).into();
+    h.a = c.alpha * opacity;
+    h
+}
+
+fn gp(origin: gpui_kit::Point<Pixels>, p: At) -> gpui_kit::Point<Pixels> {
+    point(origin.x + px(p.x as f32), origin.y + px(p.y as f32))
+}
+
+fn line(window: &mut Window, origin: gpui_kit::Point<Pixels>, points: &[At], width: f64, color: Hsla) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut path = PathBuilder::stroke(px(width as f32));
+    for (n, p) in points.iter().enumerate() {
+        if n == 0 { path.move_to(gp(origin, *p)) } else { path.line_to(gp(origin, *p)) }
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn fill(window: &mut Window, origin: gpui_kit::Point<Pixels>, points: &[At], color: Hsla) {
+    let mut path = PathBuilder::fill();
+    for (n, p) in points.iter().enumerate() {
+        if n == 0 { path.move_to(gp(origin, *p)) } else { path.line_to(gp(origin, *p)) }
+    }
+    path.close();
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn corners(r: Rect) -> [At; 5] {
+    [At { x: r.x, y: r.y }, At { x: r.right(), y: r.y }, At { x: r.right(), y: r.bottom() }, At { x: r.x, y: r.bottom() }, At { x: r.x, y: r.y }]
+}
+
+/// A shape's lines, with a faint dark edge under opaque ones so they show on any background.
+fn paint_shape(window: &mut Window, origin: gpui_kit::Point<Pixels>, geometry: &Geometry, color: draw::Color, width: f64, opacity: f32) {
+    let ink = hsla(color, opacity);
+    let edge = Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.28 * opacity * color.alpha };
+    let stroked = |window: &mut Window, points: &[At]| {
+        if color.alpha >= 1.0 {
+            line(window, origin, points, width + 2.0, edge);
+        }
+        line(window, origin, points, width, ink);
+    };
+    match geometry {
+        Geometry::Arrow { from, to } => {
+            let size = (width * 3.5).max(14.0);
+            let head = draw::arrow_head(*from, *to, size);
+            // The shaft ends inside the head, whose tip stays sharp.
+            let base = At { x: (head[1].x + head[2].x) / 2.0, y: (head[1].y + head[2].y) / 2.0 };
+            stroked(window, &[*from, base]);
+            fill(window, origin, &head, ink);
+        }
+        Geometry::Box(r) => stroked(window, &corners(*r)),
+        Geometry::Ellipse(r) => stroked(window, &draw::ellipse_points(*r, 72)),
+        Geometry::Freehand(points) => stroked(window, points),
+        Geometry::Highlight(r) => {
+            fill(window, origin, &corners(*r)[..4], hsla(color, opacity * 0.28));
+            line(window, origin, &corners(*r), width, ink);
+        }
+        Geometry::Label(_) => {}
+    }
+}
+
+/// The classic pointer shape, its tip at the origin.
+const CURSOR: [(f64, f64); 7] = [(0.0, 0.0), (0.0, 17.0), (4.5, 13.0), (7.5, 20.0), (10.0, 19.0), (7.0, 12.5), (12.5, 12.5)];
+
+fn paint_pointing(window: &mut Window, origin: gpui_kit::Point<Pixels>, p: &Pointing, accent: Hsla, now: u64) {
+    let opacity = p.opacity(now);
+    let with = |a: f32| Hsla { a: a * opacity, ..accent };
+    if let Some(r) = p.target {
+        fill(window, origin, &corners(r)[..4], with(0.12));
+        line(window, origin, &corners(r), 2.5, with(0.95));
+        if let Some(t) = p.pulse(now) {
+            let grow = 4.0 + 14.0 * f64::from(t);
+            let ring = Rect { x: r.x - grow, y: r.y - grow, w: r.w + 2.0 * grow, h: r.h + 2.0 * grow };
+            line(window, origin, &corners(ring), 2.0, with(0.6 * (1.0 - t)));
+        }
+    }
+    let tip = p.cursor(now);
+    let shape: Vec<At> = CURSOR.iter().map(|(x, y)| At { x: tip.x + x * 1.4, y: tip.y + y * 1.4 }).collect();
+    fill(window, origin, &shape, with(1.0));
+    let mut outline = shape.clone();
+    outline.push(shape[0]);
+    line(window, origin, &outline, 1.5, Hsla { h: 0.0, s: 0.0, l: 1.0, a: opacity });
+}
+
+impl Render for OverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_input(window, cx);
+        let c = theme::colors(&self.model.theme);
+        let now = deck::now();
+        let m = &self.model;
+        if m.shapes.iter().any(|s| s.fading(now)) || m.pointing.as_ref().is_some_and(|p| p.active(now)) {
+            window.request_animation_frame();
+        }
+        let shapes: Vec<(Geometry, draw::Color, f64, f32)> = m.shapes.iter().map(|s| (s.geometry.clone(), s.color, s.width, s.opacity(now))).filter(|s| s.3 > 0.0).collect();
+        let preview = self.stroke.as_ref().and_then(|s| s.finish());
+        let pointing = m.pointing.clone();
+        let accent = c.accent;
+        let labels: Vec<_> = m
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let (p, text) = s.label_at()?;
+                let o = s.opacity(now);
+                let light = matches!(s.color.rgb, 0xffcc00 | 0xffffff | 0x34c759 | 0xff9500);
+                Some(
+                    div().absolute().left(px(p.x as f32)).top(px(p.y as f32)).h(px(draw::LABEL_H as f32)).px_2().flex().items_center().rounded_md()
+                        .bg(hsla(draw::Color { alpha: 1.0, ..s.color }, o * 0.92)).text_size(px(14.0)).font_weight(FontWeight::MEDIUM)
+                        .text_color(if light { Hsla { h: 0.0, s: 0.0, l: 0.0, a: o } } else { Hsla { h: 0.0, s: 0.0, l: 1.0, a: o } })
+                        .whitespace_nowrap().child(text.to_string()),
+                )
+            })
+            .collect();
+        let drawing = m.drawing;
+        let toolbar = drawing.filter(|d| d.toolbar).map(|t| self.toolbar(c, t, cx));
+        let ink = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let origin = bounds.origin;
+                for (g, color, width, o) in &shapes {
+                    paint_shape(window, origin, g, *color, *width, *o);
+                }
+                if let Some(p) = &preview {
+                    paint_shape(window, origin, &p.geometry, p.color, p.width, 1.0);
+                }
+                if let Some(p) = &pointing {
+                    paint_pointing(window, origin, p, accent, now);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        div()
+            .id("sketch")
+            .size_full()
+            .relative()
+            .font_family(crate::fonts::sans(cx))
+            .track_focus(&self.focus)
+            .child(ink)
+            .children(labels)
+            .when_some(drawing, |d, t| {
+                // A faint tint and an edge say the screen takes the mouse; the tint also catches
+                // clicks where nothing is drawn.
+                d.bg(Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.03 }).border_2().border_color(Hsla { a: 0.55, ..accent }).cursor(CursorStyle::Crosshair)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| this.press(at(e.position), cx)))
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            this.drag(at(e.position), cx);
+                        } else {
+                            this.release(cx);
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+                    .capture_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                        let key = e.keystroke.key.as_str();
+                        if key == "escape" {
+                            cx.stop_propagation();
+                            this.send(if t.asking { SketchAct::CancelAsk } else { SketchAct::End }, cx);
+                        } else if !t.asking
+                            && !e.keystroke.modifiers.modified()
+                            && let Some(tool) = Tool::of_key(key)
+                        {
+                            cx.stop_propagation();
+                            this.send(SketchAct::Tool(tool), cx);
+                        }
+                    }))
+            })
+            .children(toolbar)
+    }
+}
