@@ -434,6 +434,8 @@ pub struct ShotArgs {
     pub max_edge: Option<u32>,
     /// PNG instead of JPEG (pictures the user marked).
     pub png: bool,
+    /// Also how much contrast the picture has (the self-test's blank check).
+    pub stats: bool,
 }
 
 impl ShotArgs {

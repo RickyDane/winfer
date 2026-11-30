@@ -32,6 +32,38 @@ unsafe extern "C" {
     fn wf_cu_find_app(name: *const c_char, ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_open_app(bundle: *const c_char, ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_capture(request: *const c_char, ctx: *mut c_void, cb: JsonCallback);
+    fn wf_cu_frontmost(ctx: *mut c_void, cb: JsonCallback);
+    fn wf_cu_run_main();
+}
+
+/// Runs NSApplication's main run loop on this (the main) thread, as an accessory app (no Dock
+/// icon); never returns. AppKit, NSWorkspace, Accessibility and ScreenCaptureKit work is sent
+/// here from the IPC threads.
+pub fn run_main_loop() -> ! {
+    unsafe { wf_cu_run_main() };
+    std::process::exit(0)
+}
+
+/// The never-touch apps with windows on screen now (names), for the self-test.
+pub fn never_touch_on_screen(list: &NeverTouchList) -> Vec<String> {
+    let mut names: Vec<String> = windows(ax_trusted_now())
+        .iter()
+        .filter(|w| w.layer == 0 && list.check_app(w.bundle_id.as_deref(), w.app_name.as_deref()).is_some())
+        .map(|w| w.app_name.clone().or_else(|| w.bundle_id.clone()).unwrap_or_default())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn ax_trusted_now() -> bool {
+    crate::macos::ax_trusted()
+}
+
+/// The front app: (bundle id, name, pid).
+pub fn frontmost() -> (Option<String>, Option<String>, i32) {
+    let v = ask(|ctx, cb| unsafe { wf_cu_frontmost(ctx, cb) });
+    (v["bundle_id"].as_str().map(str::to_string), v["app_name"].as_str().map(str::to_string), v["pid"].as_i64().unwrap_or(0) as i32)
 }
 
 extern "C" fn on_json(ctx: *mut c_void, json: *const c_char) {
@@ -307,7 +339,7 @@ fn picture(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, CapE
     let wins = windows(trusted);
     let plan = capture_plan(&wins, list).map_err(|b| CapError::Failed(format!("refused: {} (the front window is never captured)", b.reason)))?;
     let front = front_window(&wins).cloned();
-    let mut req = json!({ "exclude_pids": plan.exclude_pids, "except_windows": plan.except_windows, "max_edge": shot.edge(), "ocr": ocr, "image": !ocr, "png": shot.png });
+    let mut req = json!({ "exclude_pids": plan.exclude_pids, "except_windows": plan.except_windows, "max_edge": shot.edge(), "ocr": ocr, "image": !ocr, "png": shot.png, "stats": shot.stats });
     match (&shot.rect, shot.window.as_deref()) {
         (Some(r), _) => req["rect"] = json!(r),
         (None, Some(_)) | (None, None) if ocr || shot.window.is_some() => {
@@ -337,7 +369,7 @@ fn picture(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, CapE
     if ocr {
         out["lines"] = v["lines"].clone();
     } else {
-        for k in ["image", "mime", "width", "height"] {
+        for k in ["image", "mime", "width", "height", "contrast"] {
             out[k] = v[k].clone();
         }
     }

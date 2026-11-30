@@ -17,6 +17,45 @@ import Vision
 
 public typealias WfJsonCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>) -> Void
 
+// MARK: Run loop
+//
+// The helper's main thread runs NSApplication (accessory: no Dock icon, no menu bar); the IPC
+// server's requests come in on background threads. AppKit, NSWorkspace, NSRunningApplication
+// and the accessibility API are used on the main thread, ScreenCaptureKit is started there
+// (its answers come on its own queues); each wait keeps its timeout, so a busy or stuck main
+// thread makes a request fail instead of hanging it.
+
+/// Runs the main run loop; never returns.
+@_cdecl("wf_cu_run_main")
+public func wfCuRunMain() {
+    let app = NSApplication.shared
+    _ = app.setActivationPolicy(.accessory)
+    app.run()
+}
+
+/// `body` on the main thread, waited for at most `timeout` seconds (`nil`: it didn't finish).
+func onMain<T>(_ timeout: Double, _ body: @escaping () -> T) -> T? {
+    if Thread.isMainThread { return body() }
+    let sem = DispatchSemaphore(value: 0)
+    let box = Box<T>()
+    DispatchQueue.main.async {
+        box.value = body()
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + timeout) == .timedOut { return nil }
+    return box.value
+}
+
+private final class Box<T>: @unchecked Sendable {
+    var value: T?
+}
+
+/// Accessibility work on the main thread; a tree walk may take a while (each call has its own
+/// 0.5 s messaging timeout).
+private let AX_WAIT = 20.0
+/// AppKit and NSWorkspace lookups.
+private let APPKIT_WAIT = 5.0
+
 private func reply(_ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback, _ obj: Any) {
     let data = (try? JSONSerialization.data(withJSONObject: obj, options: [])) ?? Data("{}".utf8)
     let s = String(data: data, encoding: .utf8) ?? "{}"
@@ -33,8 +72,10 @@ private func rectOf(_ any: Any?) -> CGRect? {
 }
 
 private func appInfo(_ pid: pid_t) -> (String?, String?) {
-    let app = NSRunningApplication(processIdentifier: pid)
-    return (app?.bundleIdentifier, app?.localizedName)
+    onMain(APPKIT_WAIT) {
+        let app = NSRunningApplication(processIdentifier: pid)
+        return (app?.bundleIdentifier, app?.localizedName)
+    } ?? (nil, nil)
 }
 
 // MARK: Windows
@@ -206,121 +247,144 @@ private func appElement(_ pid: pid_t) -> AXUIElement {
 /// The windows of an app: id, title, frame, address, whether it has the focus.
 @_cdecl("wf_cu_app_windows")
 public func wfCuAppWindows(_ pid: Int32, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
-    let app = appElement(pid)
-    let focused = element(attr(app, kAXFocusedWindowAttribute))
-    var out: [[String: Any]] = []
-    for win in (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] {
-        var id: CGWindowID = 0
-        var d: [String: Any] = [:]
-        if axWindowID(win, &id) == .success { d["id"] = id }
-        d["title"] = str(win, kAXTitleAttribute) ?? NSNull()
-        if let f = frameOf(win) { d["frame"] = rectJSON(f) }
-        d["url"] = windowURL(win) ?? NSNull()
-        d["focused"] = focused.map { CFEqual($0, win) } ?? false
-        out.append(d)
-    }
+    let out: Any = onMain(AX_WAIT) { () -> Any in
+        let app = appElement(pid)
+        let focused = element(attr(app, kAXFocusedWindowAttribute))
+        var out: [[String: Any]] = []
+        for win in (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] {
+            var id: CGWindowID = 0
+            var d: [String: Any] = [:]
+            if axWindowID(win, &id) == .success { d["id"] = id }
+            d["title"] = str(win, kAXTitleAttribute) ?? NSNull()
+            if let f = frameOf(win) { d["frame"] = rectJSON(f) }
+            d["url"] = windowURL(win) ?? NSNull()
+            d["focused"] = focused.map { CFEqual($0, win) } ?? false
+            out.append(d)
+        }
+        return out
+    } ?? [Any]()
     reply(ctx, cb, out)
 }
 
 /// The tree of an app's focused window (or the app's, with no window), within the limits.
 @_cdecl("wf_cu_tree")
 public func wfCuTree(_ pid: Int32, _ maxDepth: Int32, _ maxNodes: Int32, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
-    let app = appElement(pid)
-    let root = element(attr(app, kAXFocusedWindowAttribute)) ?? element(attr(app, kAXMainWindowAttribute)) ?? app
-    storeLock.lock()
-    generation += 1
-    let gen = generation
-    store = [:]
-    storeLock.unlock()
-    var count = 0
-    var elements: [String: AXUIElement] = [:]
-    func walk(_ el: AXUIElement, _ depth: Int) -> [String: Any] {
-        count += 1
-        let id = "\(gen).\(count)"
-        elements[id] = el
-        let role = str(el, kAXRoleAttribute)
-        let subrole = str(el, kAXSubroleAttribute)
-        var d: [String: Any] = ["id": id, "actions": actions(el)]
-        d["role"] = role ?? NSNull()
-        d["subrole"] = subrole ?? NSNull()
-        d["title"] = str(el, kAXTitleAttribute) ?? NSNull()
-        d["description"] = str(el, kAXDescriptionAttribute) ?? NSNull()
-        d["placeholder"] = str(el, kAXPlaceholderValueAttribute) ?? NSNull()
-        d["help"] = str(el, kAXHelpAttribute) ?? NSNull()
-        d["identifier"] = str(el, kAXIdentifierAttribute) ?? NSNull()
-        d["value"] = valueText(el, role: role, subrole: subrole) ?? NSNull()
-        if let f = frameOf(el) { d["frame"] = rectJSON(f) }
-        if let e = attr(el, kAXEnabledAttribute) as? Bool { d["enabled"] = e }
-        if let f = attr(el, kAXFocusedAttribute) as? Bool { d["focused"] = f }
-        var kids: [[String: Any]] = []
-        // Not into web pages' depths beyond the limits, and never past the node budget.
-        if depth + 1 < Int(maxDepth) {
-            for c in children(el, max: 150) {
-                if count >= Int(maxNodes) { break }
-                kids.append(walk(c, depth + 1))
+    let out: Any = onMain(AX_WAIT) { () -> Any in
+        let app = appElement(pid)
+        let root = element(attr(app, kAXFocusedWindowAttribute)) ?? element(attr(app, kAXMainWindowAttribute)) ?? app
+        storeLock.lock()
+        generation += 1
+        let gen = generation
+        store = [:]
+        storeLock.unlock()
+        var count = 0
+        var elements: [String: AXUIElement] = [:]
+        func walk(_ el: AXUIElement, _ depth: Int) -> [String: Any] {
+            count += 1
+            let id = "\(gen).\(count)"
+            elements[id] = el
+            let role = str(el, kAXRoleAttribute)
+            let subrole = str(el, kAXSubroleAttribute)
+            var d: [String: Any] = ["id": id, "actions": actions(el)]
+            d["role"] = role ?? NSNull()
+            d["subrole"] = subrole ?? NSNull()
+            d["title"] = str(el, kAXTitleAttribute) ?? NSNull()
+            d["description"] = str(el, kAXDescriptionAttribute) ?? NSNull()
+            d["placeholder"] = str(el, kAXPlaceholderValueAttribute) ?? NSNull()
+            d["help"] = str(el, kAXHelpAttribute) ?? NSNull()
+            d["identifier"] = str(el, kAXIdentifierAttribute) ?? NSNull()
+            d["value"] = valueText(el, role: role, subrole: subrole) ?? NSNull()
+            if let f = frameOf(el) { d["frame"] = rectJSON(f) }
+            if let e = attr(el, kAXEnabledAttribute) as? Bool { d["enabled"] = e }
+            if let f = attr(el, kAXFocusedAttribute) as? Bool { d["focused"] = f }
+            var kids: [[String: Any]] = []
+            // Not into web pages' depths beyond the limits, and never past the node budget.
+            if depth + 1 < Int(maxDepth) {
+                for c in children(el, max: 150) {
+                    if count >= Int(maxNodes) { break }
+                    kids.append(walk(c, depth + 1))
+                }
             }
+            d["children"] = kids
+            return d
         }
-        d["children"] = kids
-        return d
-    }
-    let tree = walk(root, 0)
-    storeLock.lock()
-    if generation == gen { store = elements }
-    storeLock.unlock()
-    reply(ctx, cb, tree)
+        let tree = walk(root, 0)
+        storeLock.lock()
+        if generation == gen { store = elements }
+        storeLock.unlock()
+        return tree
+    } ?? ["error": "the app didn't answer in time"]
+    reply(ctx, cb, out)
 }
 
 @_cdecl("wf_cu_element")
 public func wfCuElement(_ id: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
-    reply(ctx, cb, info(stored(String(cString: id))))
+    let out: Any = onMain(AX_WAIT) { () -> Any in
+        return info(stored(String(cString: id)))
+    } ?? [String: Any]()
+    reply(ctx, cb, out)
 }
 
 @_cdecl("wf_cu_element_at")
 public func wfCuElementAt(_ x: Double, _ y: Double, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
-    let system = AXUIElementCreateSystemWide()
-    AXUIElementSetMessagingTimeout(system, 0.5)
-    var el: AXUIElement?
-    _ = AXUIElementCopyElementAtPosition(system, Float(x), Float(y), &el)
-    reply(ctx, cb, info(el))
+    let out: Any = onMain(AX_WAIT) { () -> Any in
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.5)
+        var el: AXUIElement?
+        _ = AXUIElementCopyElementAtPosition(system, Float(x), Float(y), &el)
+        return info(el)
+    } ?? [String: Any]()
+    reply(ctx, cb, out)
 }
 
 @_cdecl("wf_cu_focused")
 public func wfCuFocused(_ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
-    let system = AXUIElementCreateSystemWide()
-    AXUIElementSetMessagingTimeout(system, 0.5)
-    reply(ctx, cb, info(element(attr(system, kAXFocusedUIElementAttribute))))
+    let out: Any = onMain(AX_WAIT) { () -> Any in
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.5)
+        return info(element(attr(system, kAXFocusedUIElementAttribute)))
+    } ?? [String: Any]()
+    reply(ctx, cb, out)
 }
 
 /// The front app as Accessibility knows it (0 without access).
 @_cdecl("wf_cu_focused_pid")
 public func wfCuFocusedPid() -> Int32 {
-    let system = AXUIElementCreateSystemWide()
-    AXUIElementSetMessagingTimeout(system, 0.5)
-    guard let app = element(attr(system, kAXFocusedApplicationAttribute)) else { return 0 }
-    var pid: pid_t = 0
-    AXUIElementGetPid(app, &pid)
-    return pid
+    onMain(AX_WAIT) { () -> Int32 in
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.5)
+        guard let app = element(attr(system, kAXFocusedApplicationAttribute)) else { return 0 }
+        var pid: pid_t = 0
+        AXUIElementGetPid(app, &pid)
+        return pid
+    } ?? 0
 }
 
 /// An accessibility action on a stored element. AXError's raw value; -1: no such element.
 @_cdecl("wf_cu_ax_action")
 public func wfCuAxAction(_ id: UnsafePointer<CChar>, _ action: UnsafePointer<CChar>) -> Int32 {
-    guard let el = stored(String(cString: id)) else { return -1 }
-    return AXUIElementPerformAction(el, String(cString: action) as CFString).rawValue
+    onMain(AX_WAIT) { () -> Int32 in
+        guard let el = stored(String(cString: id)) else { return -1 }
+        return AXUIElementPerformAction(el, String(cString: action) as CFString).rawValue
+    } ?? -25204
 }
 
 @_cdecl("wf_cu_ax_set_value")
 public func wfCuAxSetValue(_ id: UnsafePointer<CChar>, _ text: UnsafePointer<CChar>) -> Int32 {
-    guard let el = stored(String(cString: id)) else { return -1 }
-    return AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, String(cString: text) as CFString).rawValue
+    onMain(AX_WAIT) { () -> Int32 in
+        guard let el = stored(String(cString: id)) else { return -1 }
+        return AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, String(cString: text) as CFString).rawValue
+    } ?? -25204
 }
 
 /// Gives a stored element the keyboard focus (and raises its window).
 @_cdecl("wf_cu_ax_focus")
 public func wfCuAxFocus(_ id: UnsafePointer<CChar>) -> Int32 {
-    guard let el = stored(String(cString: id)) else { return -1 }
-    if let win = ownWindow(el) { _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString) }
-    return AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue).rawValue
+    onMain(AX_WAIT) { () -> Int32 in
+        guard let el = stored(String(cString: id)) else { return -1 }
+        if let win = ownWindow(el) { _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString) }
+        return AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue).rawValue
+    } ?? -25204
 }
 
 // MARK: Input
@@ -415,42 +479,81 @@ public func wfCuScroll(_ x: Double, _ y: Double, _ dx: Int32, _ dy: Int32) -> Bo
 
 @_cdecl("wf_cu_find_app")
 public func wfCuFindApp(_ name: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
-    let wanted = String(cString: name).trimmingCharacters(in: .whitespaces)
-    let fold = { (s: String) in s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
-    if let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName.map(fold) == fold(wanted) }), let b = app.bundleIdentifier {
-        return reply(ctx, cb, ["bundle_id": b, "app_name": app.localizedName ?? wanted])
-    }
-    let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", NSHomeDirectory() + "/Applications"]
-    for dir in dirs {
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
-        if let hit = items.first(where: { fold($0) == fold(wanted + ".app") }), let bundle = Bundle(path: dir + "/" + hit), let b = bundle.bundleIdentifier {
-            let shown = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? wanted
-            return reply(ctx, cb, ["bundle_id": b, "app_name": shown])
+    let out: Any = onMain(APPKIT_WAIT) { () -> Any in
+        let wanted = String(cString: name).trimmingCharacters(in: .whitespaces)
+        let fold = { (s: String) in s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
+        if let app = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName.map(fold) == fold(wanted) }), let b = app.bundleIdentifier {
+            return ["bundle_id": b, "app_name": app.localizedName ?? wanted]
         }
-    }
-    reply(ctx, cb, [String: Any]())
+        let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", NSHomeDirectory() + "/Applications"]
+        for dir in dirs {
+            guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+            if let hit = items.first(where: { fold($0) == fold(wanted + ".app") }), let bundle = Bundle(path: dir + "/" + hit), let b = bundle.bundleIdentifier {
+                let shown = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? wanted
+                return ["bundle_id": b, "app_name": shown]
+            }
+        }
+        return [String: Any]()
+    } ?? [String: Any]()
+    reply(ctx, cb, out)
 }
 
 /// Launches the app, or brings it to the front.
 @_cdecl("wf_cu_open_app")
 public func wfCuOpenApp(_ bundle: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
     let id = String(cString: bundle)
-    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
-        return reply(ctx, cb, ["ok": false, "error": "no app with the bundle id \(id) is installed"])
-    }
-    let config = NSWorkspace.OpenConfiguration()
-    config.activates = true
     let sem = DispatchSemaphore(value: 0)
-    var result: [String: Any] = ["ok": false, "error": "macOS didn't answer in time"]
-    NSWorkspace.shared.openApplication(at: url, configuration: config) { app, err in
-        if let err { result = ["ok": false, "error": err.localizedDescription] } else { result = ["ok": true, "pid": app?.processIdentifier ?? 0, "app_name": app?.localizedName ?? id] }
-        sem.signal()
+    let box = Box<[String: Any]>()
+    // Started on the main thread; NSWorkspace answers on a queue of its own.
+    DispatchQueue.main.async {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+            box.value = ["ok": false, "error": "no app with the bundle id \(id) is installed"]
+            sem.signal()
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { app, err in
+            if let err { box.value = ["ok": false, "error": err.localizedDescription] } else { box.value = ["ok": true, "pid": app?.processIdentifier ?? 0, "app_name": app?.localizedName ?? id] }
+            sem.signal()
+        }
     }
     _ = sem.wait(timeout: .now() + 10)
-    reply(ctx, cb, result)
+    reply(ctx, cb, box.value ?? ["ok": false, "error": "macOS didn't answer in time"])
 }
 
 // MARK: Pictures and text
+
+/// How far apart the darkest and the brightest of 32×32 samples are (0…255): about 0 for a
+/// blank picture (all black without Screen Recording, or one color).
+private func contrast(_ img: CGImage) -> Int {
+    let n = 32
+    var px = [UInt8](repeating: 0, count: n * n * 4)
+    let ok = px.withUnsafeMutableBytes { buf -> Bool in
+        guard let ctx = CGContext(data: buf.baseAddress, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        ctx.interpolationQuality = .low
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: n, height: n))
+        return true
+    }
+    guard ok else { return 0 }
+    var lo = 255, hi = 0
+    for i in stride(from: 0, to: px.count, by: 4) {
+        let l = (Int(px[i]) * 3 + Int(px[i + 1]) * 6 + Int(px[i + 2])) / 10
+        lo = min(lo, l)
+        hi = max(hi, l)
+    }
+    return max(0, hi - lo)
+}
+
+/// The front app (AppKit's view): bundle id, name, pid.
+@_cdecl("wf_cu_frontmost")
+public func wfCuFrontmost(_ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
+    let out: [String: Any] = onMain(APPKIT_WAIT) { () -> [String: Any] in
+        guard let app = NSWorkspace.shared.frontmostApplication else { return [:] }
+        return ["bundle_id": app.bundleIdentifier ?? NSNull(), "app_name": app.localizedName ?? NSNull(), "pid": app.processIdentifier]
+    } ?? [:]
+    reply(ctx, cb, out)
+}
 
 private func scaled(_ img: CGImage, maxEdge: Int) -> CGImage {
     let longest = max(img.width, img.height)
@@ -497,10 +600,12 @@ private func sckShot(rect: CGRect?, window: CGWindowID?, exclude: Set<pid_t>, ex
     var shot = Shot(method: "screencapturekit")
     let sem = DispatchSemaphore(value: 0)
     var content: SCShareableContent?
-    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { c, e in
-        content = c
-        if let e { shot.error = e.localizedDescription }
-        sem.signal()
+    DispatchQueue.main.async {
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { c, e in
+            content = c
+            if let e { shot.error = e.localizedDescription }
+            sem.signal()
+        }
     }
     if sem.wait(timeout: .now() + 5) == .timedOut { shot.error = "macOS didn't list the screen's windows in time"; return shot }
     guard let content else { shot.error = shot.error ?? "no screen content"; return shot }
@@ -524,10 +629,12 @@ private func sckShot(rect: CGRect?, window: CGWindowID?, exclude: Set<pid_t>, ex
     let scale = CGFloat(filter.pointPixelScale)
     config.width = max(1, Int(shot.frame.width * scale))
     config.height = max(1, Int(shot.frame.height * scale))
-    SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, e in
-        shot.image = img
-        if let e { shot.error = e.localizedDescription }
-        sem.signal()
+    DispatchQueue.main.async {
+        SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, e in
+            shot.image = img
+            if let e { shot.error = e.localizedDescription }
+            sem.signal()
+        }
     }
     if sem.wait(timeout: .now() + 5) == .timedOut { shot.error = "the picture took too long" }
     return shot
@@ -579,6 +686,7 @@ public func wfCuCapture(_ request: UnsafePointer<CChar>, _ ctx: UnsafeMutableRaw
     if #available(macOS 14.0, *) { shot = sckShot(rect: rect, window: window, exclude: exclude, except: except) } else { shot = cgShot(rect: rect, window: window, exclude: exclude, except: except) }
     guard let full = shot.image else { return reply(ctx, cb, ["ok": false, "error": shot.error ?? "no picture"]) }
     var out: [String: Any] = ["ok": true, "frame": rectJSON(shot.frame), "method": shot.method, "pixel_width": full.width, "pixel_height": full.height]
+    if (req["stats"] as? Bool) ?? false { out["contrast"] = contrast(full) }
     if (req["ocr"] as? Bool) ?? false { out["lines"] = recognize(full, frame: shot.frame) }
     if (req["image"] as? Bool) ?? true {
         let small = scaled(full, maxEdge: maxEdge)

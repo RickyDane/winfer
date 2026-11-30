@@ -20,7 +20,48 @@ fn fail(what: &str) -> ! {
     std::process::exit(1)
 }
 
+/// `--self-test [--only a,b] [--skip c]`: checks the capabilities (see `selftest`). Restarted as
+/// its own responsible process first, so macOS checks the helper's permissions, not the
+/// terminal's.
+fn self_test(args: &[String]) -> ! {
+    let steps = winfer_desktop_helper::selftest::select(args).unwrap_or_else(|e| fail(&e));
+    #[cfg(target_os = "macos")]
+    {
+        if !args.iter().any(|a| a == "--self-test-child") {
+            let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("can't find myself: {e}")));
+            // A bare dev build runs from the same private copy the app starts (its permissions).
+            let data = arg("--data-dir").or_else(|| dirs::data_dir().map(|d| d.join("dev.winfer.native.desktop-helper"))).unwrap_or_else(|| fail("no data folder"));
+            let launch = winfer_desktop_helper::client::Launch { exe: exe.clone(), runtime_dir: std::env::temp_dir(), data_dir: data };
+            let run = winfer_desktop_helper::client::runnable(&launch, true).unwrap_or(exe);
+            let mut child: Vec<std::ffi::OsString> = args.iter().skip(1).map(Into::into).collect();
+            child.push("--self-test-child".into());
+            let child: Vec<&std::ffi::OsStr> = child.iter().map(|a| a.as_os_str()).collect();
+            match winfer_desktop_helper::client::run_disclaimed(&run, &child) {
+                Ok((code, disclaimed)) => {
+                    if !disclaimed {
+                        eprintln!("note: macOS didn't let the self-test run on its own: the permissions checked were the terminal's");
+                    }
+                    std::process::exit(code)
+                }
+                Err(e) => fail(&format!("couldn't start the self-test: {e}")),
+            }
+        }
+        // The checks on a thread; the main thread runs the run loop they need.
+        std::thread::spawn(move || std::process::exit(winfer_desktop_helper::selftest::run(&steps)));
+        winfer_desktop_helper::macos_computer::run_main_loop()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = steps;
+        fail("the self-test needs macOS")
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--self-test") {
+        self_test(&args);
+    }
     let runtime = arg("--runtime-dir").unwrap_or_else(|| fail("--runtime-dir is missing (the winfer app starts the helper)"));
     let data = arg("--data-dir").or_else(|| dirs::data_dir().map(|d| d.join("dev.winfer.desktop-helper"))).unwrap_or_else(|| fail("no data folder"));
     let mut secret = String::new();
@@ -63,5 +104,13 @@ fn main() {
     let _ = writeln!(out, "ready");
     let _ = out.flush();
     drop(out);
+    // The IPC server on background threads; the main thread runs AppKit's run loop, where
+    // AppKit, NSWorkspace, Accessibility and ScreenCaptureKit work is sent.
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::spawn(move || server::run(listener, rules, secret, service, facts));
+        winfer_desktop_helper::macos_computer::run_main_loop()
+    }
+    #[cfg(not(target_os = "macos"))]
     server::run(listener, rules, secret, service, facts);
 }

@@ -11,6 +11,7 @@
 
 pub mod client;
 pub mod computer;
+pub mod selftest;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "macos")]
