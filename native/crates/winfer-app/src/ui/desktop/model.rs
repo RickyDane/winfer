@@ -163,11 +163,14 @@ pub enum Pick {
     DismissOffer,
     /// Closes the unpinned desktop cards.
     Tidy,
+    /// The user draws on the screen (or stops).
+    Draw,
 }
 
-const PICKS: [Pick; 17] = [
+const PICKS: [Pick; 18] = [
     Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy,
     Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::NextMode, Pick::NotYou, Pick::EndShadow, Pick::SendOffer, Pick::DismissOffer,
+    Pick::Draw,
 ];
 
 /// What the menus show about listening; `None` where nothing listens on its own.
@@ -208,9 +211,9 @@ pub fn tray_menu(on: bool, muted: bool, listening: Option<Listening>) -> Vec<Men
     menu
 }
 
-/// The bubble's right-click menu.
-pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correctable: bool, listening: Option<Listening>) -> Vec<MenuLine> {
-    let mut menu = vec![Pick::Type.line("Type to Jarvis…", false), Pick::History.line("Recent Turns", expanded)];
+/// The bubble's right-click menu; `drawing`: the user draws on the screen.
+pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correctable: bool, drawing: bool, listening: Option<Listening>) -> Vec<MenuLine> {
+    let mut menu = vec![Pick::Type.line("Type to Jarvis…", false), Pick::History.line("Recent Turns", expanded), Pick::Draw.line("Draw on Screen", drawing)];
     if talking {
         menu.push(Pick::Stop.line("Stop", false));
     }
@@ -224,14 +227,14 @@ pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correct
 }
 
 /// A global shortcut: what it does, its macOS key code and how it's written. All are ⌃⌥⌘.
-pub const SHORTCUTS: [(Pick, u32, &str); 4] = [(Pick::ToggleMode, 38, "⌃⌥⌘J"), (Pick::ToggleMute, 46, "⌃⌥⌘M"), (Pick::Type, 40, "⌃⌥⌘K"), (Pick::NextMode, 37, "⌃⌥⌘L")];
+pub const SHORTCUTS: [(Pick, u32, &str); 5] = [(Pick::ToggleMode, 38, "⌃⌥⌘J"), (Pick::ToggleMute, 46, "⌃⌥⌘M"), (Pick::Type, 40, "⌃⌥⌘K"), (Pick::NextMode, 37, "⌃⌥⌘L"), (Pick::Draw, 2, "⌃⌥⌘D")];
 
 pub fn shortcut(pick: Pick) -> &'static str {
     SHORTCUTS.iter().find(|s| s.0 == pick).map_or("", |s| s.2)
 }
 
-/// The shortcuts to hold in this mode: the mode, the mute switch and the listening mode always,
-/// typing to Jarvis only while the bubble is there.
+/// The shortcuts to hold in this mode: the mode, the mute switch, the listening mode and drawing
+/// on the screen always, typing to Jarvis only while the bubble is there.
 pub fn hotkeys(on: bool) -> Vec<Hotkey> {
     SHORTCUTS
         .iter()
@@ -243,6 +246,7 @@ pub fn hotkeys(on: bool) -> Vec<Hotkey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn the_bubble_shows_what_matters_most() {
@@ -310,17 +314,26 @@ mod tests {
             assert!(picks(menu.clone()).contains(&p), "{p:?}");
         }
         assert!(menu.iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Listen(Mode::Continuous).id())));
-        assert!(picks(bubble_menu(true, false, false, true, true, None)).contains(&Pick::Stop));
-        assert!(picks(bubble_menu(true, false, false, true, true, None)).contains(&Pick::NotYou));
-        assert!(picks(bubble_menu(true, false, false, false, false, None)).contains(&Pick::Tidy));
-        assert!(!picks(bubble_menu(true, false, false, false, false, None)).contains(&Pick::Stop));
+        assert!(picks(bubble_menu(true, false, false, true, true, false, None)).contains(&Pick::Stop));
+        assert!(picks(bubble_menu(true, false, false, true, true, false, None)).contains(&Pick::NotYou));
+        assert!(picks(bubble_menu(true, false, false, false, false, false, None)).contains(&Pick::Tidy));
+        assert!(!picks(bubble_menu(true, false, false, false, false, false, None)).contains(&Pick::Stop));
+        assert!(picks(bubble_menu(true, false, false, false, false, false, None)).contains(&Pick::Draw));
+        assert!(bubble_menu(true, false, false, false, false, true, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Draw.id())));
         assert!(tray_menu(true, true, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::ToggleMute.id())));
     }
 
     #[test]
     fn typing_has_a_shortcut_only_in_desktop_mode() {
         let ids = |on| hotkeys(on).iter().map(|k| Pick::of(k.id).unwrap()).collect::<Vec<_>>();
-        assert_eq!(ids(false), [Pick::ToggleMode, Pick::ToggleMute, Pick::NextMode]);
-        assert_eq!(ids(true), [Pick::ToggleMode, Pick::ToggleMute, Pick::Type, Pick::NextMode]);
+        assert_eq!(ids(false), [Pick::ToggleMode, Pick::ToggleMute, Pick::NextMode, Pick::Draw]);
+        assert_eq!(ids(true), [Pick::ToggleMode, Pick::ToggleMute, Pick::Type, Pick::NextMode, Pick::Draw]);
+    }
+
+    #[test]
+    fn global_shortcuts_are_all_different() {
+        let keys: HashSet<u32> = SHORTCUTS.iter().map(|s| s.1).collect();
+        assert_eq!(keys.len(), SHORTCUTS.len());
+        assert_eq!(shortcut(Pick::Draw), "⌃⌥⌘D");
     }
 }

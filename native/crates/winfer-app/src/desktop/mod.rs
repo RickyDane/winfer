@@ -7,7 +7,9 @@
 //! All coordinates are global screen points with the origin at the top left of the primary screen
 //! and y growing downwards (see [`place`] for the math on them).
 
+pub mod capture;
 pub mod cards;
+pub mod draw;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod place;
@@ -40,6 +42,9 @@ pub enum Float {
     /// A desktop card: above normal windows (but under the bubble), on every Space and over
     /// fullscreen apps.
     Card,
+    /// The drawing overlay of a screen: over the cards, the menu bar and the Dock, under the
+    /// bubble; on every Space and over fullscreen apps; click-through from the start.
+    Overlay,
 }
 
 /// A line of the menu bar item's menu or of a popup menu.
@@ -81,7 +86,6 @@ pub trait Platform: Sync {
     fn float(&self, window: NativeWindow, kind: Float);
     /// Lets clicks go through the window to whatever is under it (the drawing overlay's default;
     /// not used by the bubble).
-    #[allow(dead_code)]
     fn set_click_through(&self, window: NativeWindow, through: bool);
     fn frame(&self, window: NativeWindow) -> Option<Rect>;
     fn set_frame(&self, window: NativeWindow, frame: Rect);

@@ -45,7 +45,8 @@ public func wfDeskScreens(_ ctx: UnsafeMutableRawPointer?, _ cb: WfDeskScreenCal
         }
         let frame = flipped(screen.frame)
         let visible = flipped(screen.visibleFrame)
-        let rects: [Double] = [frame, visible].flatMap { [Double($0.origin.x), Double($0.origin.y), Double($0.width), Double($0.height)] }
+        var rects: [Double] = [frame, visible].flatMap { [Double($0.origin.x), Double($0.origin.y), Double($0.width), Double($0.height)] }
+        rects.append(Double(screen.backingScaleFactor))
         id.withCString { name in
             rects.withUnsafeBufferPointer { cb(ctx, name, $0.baseAddress!, index == 0) }
         }
@@ -59,12 +60,15 @@ public func wfDeskPointer(_ out: UnsafeMutablePointer<Double>) {
     out[1] = Double(at.origin.y)
 }
 
-/// kind 0: the companion's windows; 1: a desktop card.
+/// kind 0: the companion's windows; 1: a desktop card; 2: a drawing overlay (a whole screen,
+/// click-through until told otherwise). From the bottom: cards, the overlay (over the menu bar and
+/// the Dock, so it can point at them), the bubble and its panel (clickable while the overlay is).
 @_cdecl("wf_desk_float")
 public func wfDeskFloat(_ view: UnsafeMutableRawPointer?, _ kind: Int32) {
     guard let window = window(of: view) else { return }
     later {
         let card = kind == 1
+        let overlay = kind == 2
         let responder = window.firstResponder
         // Borderless: no frame, corners or shadow of its own around what GPUI paints.
         window.styleMask = [.borderless, .nonactivatingPanel]
@@ -73,13 +77,16 @@ public func wfDeskFloat(_ view: UnsafeMutableRawPointer?, _ kind: Int32) {
         window.backgroundColor = .clear
         // A card casts one, to stand off what's under it.
         window.hasShadow = card
-        window.level = card ? .floating : .statusBar
+        window.level = card ? .floating : overlay ? .statusBar : NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         window.collectionBehavior = card
             ? [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             : [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         window.hidesOnDeactivate = false
         window.canHide = false
         window.isExcludedFromWindowsMenu = true
+        if overlay {
+            window.ignoresMouseEvents = true
+        }
         if let panel = window as? NSPanel {
             // A click on it leaves the keyboard where it is.
             panel.becomesKeyOnlyIfNeeded = true

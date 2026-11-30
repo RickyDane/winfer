@@ -73,7 +73,7 @@ mod tests {
 
     fn screen(id: &str, x: f64, primary: bool) -> Screen {
         let r = Rect { x, y: 0.0, w: 1000.0, h: 800.0 };
-        Screen { id: id.into(), frame: r, visible: r, primary }
+        Screen { id: id.into(), frame: r, visible: r, primary, scale: 1.0 }
     }
 
     #[test]
