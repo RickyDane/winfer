@@ -342,6 +342,25 @@ pub fn runnable(launch: &Launch, disclaim: bool) -> io::Result<PathBuf> {
     stage(&launch.exe, &launch.data_dir.join("bin"))
 }
 
+/// Runs `exe args` to its end as its own responsible process (where macOS lets it), its stdout and
+/// stderr copied to ours; its exit code, and whether it disclaimed. For `--self-test`, so the
+/// permissions checked are the helper's and not the terminal's.
+pub fn run_disclaimed(exe: &Path, args: &[&std::ffi::OsStr]) -> io::Result<(i32, bool)> {
+    let Spawned { pid, stdin, mut stdout, mut stderr, disclaimed } = spawn(exe, args, true)?;
+    drop(stdin);
+    let err = std::thread::spawn(move || {
+        let _ = io::copy(&mut stderr, &mut io::stderr());
+    });
+    let _ = io::copy(&mut stdout, &mut io::stdout());
+    let _ = err.join();
+    let mut status = 0;
+    if unsafe { libc::waitpid(pid, &mut status, 0) } != pid {
+        return Err(io::Error::last_os_error());
+    }
+    let code = if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) };
+    Ok((code, disclaimed))
+}
+
 /// Copies `exe` into `dir` (made private) unless an identical copy is there; returns the copy.
 pub fn stage(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -454,6 +473,10 @@ impl ToolPort<'_> {
     }
     pub fn perform(&mut self, action: ProposedAction, turn: TurnInfo, grant: Option<GrantId>) -> io::Result<Response> {
         self.0.call(&Request::Perform { action, turn, grant })
+    }
+    /// Where an allowed computer action will land (for the overlay).
+    pub fn locate(&mut self, action: ProposedAction) -> io::Result<Response> {
+        self.0.call(&Request::Locate { action })
     }
 }
 

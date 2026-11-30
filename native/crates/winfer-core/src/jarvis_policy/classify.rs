@@ -31,6 +31,7 @@ pub fn reads_untrusted(tool: &str) -> bool {
             | "computer_ui_tree"
             | "computer_screen_text"
             | "computer_apps"
+            | "desktop_marked_picture"
             | "read_pane"
             | "list_panes"
             | "list_remote_panes"
@@ -212,6 +213,7 @@ fn classify_tool(t: &ToolCall) -> Assessment {
             }
         }
         n if n.starts_with("browser_") && !READ_TOOLS.contains(&n) && !NAVIGATE_TOOLS.contains(&n) => browser(t),
+        "desktop_marked_picture" => Assessment::new(A::Safe, Read),
         n if n.starts_with("desktop_") => Assessment::new(A::Safe, Navigate),
         n if n.starts_with("computer_") && !READ_TOOLS.contains(&n) && !NAVIGATE_TOOLS.contains(&n) => {
             Assessment::new(A::Safe, Change).with(A::Uncertain, "the target isn't resolved yet")
@@ -626,7 +628,7 @@ mod tests {
     }
 
     fn computer(kind: ComputerKind, target: Target, intent: &str, text: Option<&str>) -> ProposedAction {
-        ProposedAction::Computer(ComputerAction { kind, target, intent: intent.into(), text: text.map(str::to_string) })
+        ProposedAction::Computer(ComputerAction { kind, target, intent: intent.into(), text: text.map(str::to_string), args: Value::Null })
     }
 
     fn button(label: &str, bundle: &str) -> Target {
@@ -849,9 +851,11 @@ mod tests {
 
     #[test]
     fn untrusted_reads() {
-        for t in ["computer_screenshot", "computer_ui_tree", "read_pane", "browser_snapshot", "web_fetch", "calendar_events", "mail_read"] {
+        for t in ["computer_screenshot", "computer_ui_tree", "read_pane", "browser_snapshot", "web_fetch", "calendar_events", "mail_read", "desktop_marked_picture"] {
             assert!(reads_untrusted(t), "{t}");
         }
+        let a = classify(&ProposedAction::Tool(ToolCall { name: "desktop_marked_picture".into(), args: json!({}), context: ToolContext::default() }));
+        assert_eq!((a.class, a.effect), (ActionClass::Safe, Effect::Read));
         for t in ["focus_pane", "open_url", "usage_status", "desktop_show"] {
             assert!(!reads_untrusted(t), "{t}");
         }

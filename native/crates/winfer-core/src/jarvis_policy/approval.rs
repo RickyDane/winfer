@@ -492,6 +492,7 @@ mod tests {
             target: Target { label: Some("Passwort".into()), ..Default::default() },
             intent: "log in".into(),
             text: Some("hunter2".into()),
+            args: serde_json::Value::Null,
         });
         let r = b.request(&typed, &assess(ActionClass::EnterPassword), ConfirmReason::Class(ActionClass::EnterPassword), 0);
         assert!(!r.what.contains("hunter2"), "{}", r.what);

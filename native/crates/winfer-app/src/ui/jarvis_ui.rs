@@ -16,7 +16,7 @@
 use super::*;
 use serde_json::json;
 use winfer_core::jarvis_policy::{
-    ApprovalError, Channel, ComputerAction, ConfirmReason, ConfirmRequest, Denial, Fingerprint, GrantId, LogEntry, NeverTouchList, PaneKind, Policy,
+    ApprovalError, Channel, ConfirmReason, ConfirmRequest, Denial, Fingerprint, GrantId, LogEntry, NeverTouchList, PaneKind, Policy,
     ProposedAction, RequestId, Requirement, ToolCall, ToolContext, Turn, Verdict, parse_spoken_answer,
 };
 use winfer_desktop_helper::proto::{Response, TurnInfo, UiRequest};
@@ -65,6 +65,8 @@ pub(super) trait HelperBroker {
 
 /// The helper's tool port: checks and performs computer actions.
 pub(super) trait HelperTool {
+    /// (The app's tools ask the helper directly, to see a missing permission.)
+    #[cfg_attr(not(test), allow(dead_code))]
     fn check(&mut self, action: &ProposedAction, turn: &TurnInfo) -> Result<Verdict, String>;
     fn perform(&mut self, action: &ProposedAction, turn: &TurnInfo, grant: Option<GrantId>) -> Result<Response, String>;
 }
@@ -210,29 +212,38 @@ impl Approvals {
         }
     }
 
-    /// A computer action: the helper checks it, asks through the app, and performs it.
-    pub fn gate_helper(&mut self, action: &ProposedAction, now: u64, helper: &mut dyn HelperTool) -> Result<String, String> {
+    /// A computer action's grant, if the user agreed to exactly it (used up here).
+    pub fn helper_grant(&mut self, action: &ProposedAction, now: u64) -> Option<GrantId> {
         self.prune(now);
-        let turn = self.turn_info();
-        let grant = self.take_grant(&action.fingerprint(), Origin::Helper);
-        if grant.is_none() {
-            match helper.check(action, &turn)? {
-                Verdict::Allow(_) => {}
-                Verdict::Ask(r) => {
-                    let text = ask_text(&r);
-                    self.add_card(r, Origin::Helper);
-                    return Ok(text);
-                }
-                Verdict::Deny(d) => return Ok(denied_text(&d)),
+        self.take_grant(&action.fingerprint(), Origin::Helper)
+    }
+
+    /// The helper's verdict on a computer action: `None` go ahead; else what the model is told
+    /// (a question becomes a card).
+    pub fn helper_verdict(&mut self, verdict: Verdict) -> Option<String> {
+        match verdict {
+            Verdict::Allow(_) => None,
+            Verdict::Ask(r) => {
+                let text = ask_text(&r);
+                self.add_card(r, Origin::Helper);
+                Some(text)
             }
+            Verdict::Deny(d) => Some(denied_text(&d)),
         }
-        match helper.perform(action, &turn, grant)? {
-            Response::Done { result } => Ok(result.to_string()),
-            Response::Denied(d) => Ok(denied_text(&d)),
-            Response::Unavailable { reason } => Err(format!("Not done: {reason}.")),
-            Response::Error { message } => Err(message),
-            other => Err(format!("unexpected answer from the desktop helper: {other:?}")),
+    }
+
+    /// A computer action: the helper checks it, asks through the app, and performs it (all at
+    /// once; the app's tools do the same in steps, `ui/desktop/computer.rs`).
+    #[cfg(test)]
+    pub fn gate_helper(&mut self, action: &ProposedAction, now: u64, helper: &mut dyn HelperTool) -> Result<String, String> {
+        let turn = self.turn_info();
+        let grant = self.helper_grant(action, now);
+        if grant.is_none()
+            && let Some(text) = self.helper_verdict(helper.check(action, &turn)?)
+        {
+            return Ok(text);
         }
+        performed(helper.perform(action, &turn, grant)?).map(|v| v.to_string())
     }
 
     /// A browser call at the point it runs (`call`: the gate's request). `also`: other pages it
@@ -364,8 +375,19 @@ impl Approvals {
     }
 }
 
-/// The helper, over its socket (blocking: questions and computer actions are rare).
-struct HelperPort;
+/// What a performed computer action came back with: its result, or what the model is told.
+pub(super) fn performed(r: Response) -> Result<Value, String> {
+    match r {
+        Response::Done { result } => Ok(result),
+        Response::Denied(d) => Err(denied_text(&d)),
+        Response::Unavailable { reason } => Err(format!("Not done: {reason}.")),
+        Response::Error { message } => Err(message),
+        other => Err(format!("unexpected answer from the desktop helper: {other:?}")),
+    }
+}
+
+/// The helper, over its socket (blocking: call it off the UI thread for computer actions).
+pub(super) struct HelperPort;
 
 impl HelperBroker for HelperPort {
     fn confirm(&mut self, id: &RequestId, channel: Channel) -> Result<GrantId, ApprovalError> {
@@ -385,6 +407,7 @@ impl HelperTool for HelperPort {
         match helper::with(|c| c.tool().check(action.clone(), turn.clone()))? {
             Response::Verdict(v) => Ok(v),
             Response::Error { message } => Err(message),
+            Response::Missing { reason, .. } => Err(format!("Not done: {reason}.")),
             other => Err(format!("unexpected answer from the desktop helper: {other:?}")),
         }
     }
@@ -415,14 +438,6 @@ pub(super) fn browser_action(tool: &str, args: &Value, seen: Option<String>, rep
 
 pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
-
-/// A `computer_*` call as the model made it; the helper resolves its target.
-fn computer_action(tool: &str, a: &Value) -> Option<ComputerAction> {
-    let kind = serde_json::from_value(json!(tool.strip_prefix("computer_")?)).ok()?;
-    let s = |k: &str| a[k].as_str().map(str::to_string);
-    let target = winfer_core::jarvis_policy::Target { app_name: s("app"), url: s("url"), file: s("file"), element: s("element"), window_title: s("window"), ..Default::default() };
-    Some(ComputerAction { kind, target, intent: s("intent").unwrap_or_default(), text: s("text").or_else(|| s("key")).or_else(|| s("action")).or_else(|| s("script")) })
 }
 
 impl Root {
@@ -504,19 +519,12 @@ impl Root {
     /// `Ok(Some(args))`: run it with these (the app's yes stands in for the old `confirmed`);
     /// `Err(reply)`: answer the model with that instead.
     pub(super) fn jarvis_gate(&mut self, pane_id: &str, tool: &str, a: &Value, window: &mut Window, cx: &mut Context<Self>) -> Result<Option<Value>, Result<String, String>> {
-        let computer = tool.starts_with("computer_");
-        if pane_id != CONDUCTOR || NOT_ACTIONS.contains(&tool) || !(computer || self.desktop_prefs(cx).on) {
+        // Computer actions take their own way through the helper (`ui/desktop/computer.rs`).
+        if pane_id != CONDUCTOR || NOT_ACTIONS.contains(&tool) || tool.starts_with("computer_") || !self.desktop_prefs(cx).on {
             return Ok(None);
         }
         self.jarvis_list();
         let now = now_ms();
-        if computer {
-            let Some(c) = computer_action(tool, a) else { return Err(Err(format!("Unknown computer tool {tool}."))) };
-            let reply = self.desktop.jarvis.gate_helper(&ProposedAction::Computer(c), now, &mut HelperPort);
-            self.desktop.jarvis.note_tool(tool);
-            self.jarvis_show_cards(window, cx);
-            return Err(reply);
-        }
         let action = self.jarvis_action(pane_id, tool, a, cx);
         match self.desktop.jarvis.gate(&action, now) {
             Gate::Run => {
@@ -537,7 +545,7 @@ impl Root {
 
     /// The open questions reach the user: as cards at the bubble while the main window is
     /// hidden, else as a dialog.
-    fn jarvis_show_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn jarvis_show_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = now_ms();
         let cards: Vec<Card> = self.desktop.jarvis.cards(now).iter().filter(|c| c.request.card).cloned().collect();
         if cards.is_empty() {
@@ -620,7 +628,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, Approvals, BrowserVerdict, CONDUCTOR, Gate, HelperBroker, HelperTool, Origin, browser_action, computer_action};
+    use super::{Answer, Approvals, BrowserVerdict, CONDUCTOR, Gate, HelperBroker, HelperTool, Origin, browser_action};
     use serde_json::{Value, json};
     use winfer_core::jarvis_policy::{
         ANSWER_WINDOW_MS, ActionClass, ApprovalError, Channel, Denial, Fingerprint, GrantId, LogDecision, NeverTouchList, PaneKind, Policy, ProposedAction, RequestId,
@@ -806,7 +814,13 @@ mod tests {
     fn computer_actions_go_through_the_helper() {
         let mut a = Approvals::default();
         let mut h = FakeHelper::default();
-        let click = ProposedAction::Computer(computer_action("computer_click", &json!({ "app": "Mail", "element": "e1", "intent": "send the mail" })).unwrap());
+        let click = ProposedAction::Computer(winfer_core::jarvis_policy::ComputerAction {
+            kind: winfer_core::jarvis_policy::ComputerKind::Click,
+            target: winfer_core::jarvis_policy::Target { app_name: Some("Mail".into()), element: Some("e1".into()), ..Default::default() },
+            intent: "send the mail".into(),
+            text: None,
+            args: Value::Null,
+        });
         let text = a.gate_helper(&click, 0, &mut h).unwrap();
         assert!(text.contains("needs the user's yes"), "{text}");
         assert!(h.performed.is_empty());
@@ -952,6 +966,8 @@ mod tests {
             .into_iter()
             // Text for a pane: depends on the pane (shell_panes_count_as_running_commands).
             .filter(|n| n != "send_to_pane")
+            // Computer actions are judged by the helper at their real target, not by name.
+            .filter(|n| !n.starts_with("computer_"))
             .filter(|n| {
                 let x = winfer_core::jarvis_policy::classify(&tool(n, json!({})));
                 x.class == ActionClass::Uncertain

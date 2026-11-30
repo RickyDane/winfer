@@ -1978,6 +1978,12 @@ mod tests {
         assert!(!all.iter().any(|a| a == "--disable-slash-commands" || a == "--add-dir"));
         let full = args(&opts(false, LeanSkills::All));
         assert!(!full.iter().any(|a| a == "--tools" || a == "--system-prompt"));
+        // winfer's MCP server (computer_screenshot's pictures come through it) reaches Claude Code.
+        let mut with_winfer = opts(true, LeanSkills::All);
+        with_winfer.mcp.insert("winfer".into(), json!({ "command": "/app/winfer", "args": ["mcp-stdio"] }));
+        let cfg = args(&with_winfer);
+        let at = cfg.iter().position(|a| a == "--mcp-config").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&cfg[at + 1]).unwrap()["mcpServers"]["winfer"]["args"], json!(["mcp-stdio"]));
         // With codegraph attached, the prompt explores through it rather than "search and reads".
         assert!(lean.iter().any(|a| a.starts_with(super::super::LEAN_PROMPT)));
         let mut cg = opts(true, LeanSkills::Only(Vec::new()));

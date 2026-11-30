@@ -16,7 +16,7 @@ use winfer_core::jarvis_policy::{
 };
 
 /// The protocol's version; the app and the helper come from the same build, so they must match.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// The largest frame either side accepts (screenshots come later and are scaled down).
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 
@@ -153,6 +153,9 @@ pub enum Request {
     Perform { action: ProposedAction, turn: TurnInfo, grant: Option<GrantId> },
     /// The calendar's events overlapping `from`…`to` (Unix milliseconds); read only.
     CalendarEvents { from: i64, to: i64 },
+    /// Where an allowed computer action will land (its element's frame), so the overlay can show
+    /// it first. Acts on nothing.
+    Locate { action: ProposedAction },
     /// What only winfer's UI produces.
     Ui(UiRequest),
 }
@@ -193,8 +196,12 @@ pub enum Response {
     Done { result: Value },
     /// Refused by the policy.
     Denied(Denial),
-    /// Authorized, but the capability isn't there (yet, or without the permission).
+    /// Authorized, but the capability isn't there (yet, or it failed).
     Unavailable { reason: String },
+    /// The helper lacks a permission the action needs (nothing was asked or done).
+    Missing { permission: Permission, reason: String },
+    /// Where the action lands, as [`Request::Locate`] asked; `None`: not known.
+    Located { frame: Option<crate::computer::Frame> },
     Grant(Grant),
     /// Open questions changed (after a decline).
     Pending { requests: Vec<ConfirmRequest> },

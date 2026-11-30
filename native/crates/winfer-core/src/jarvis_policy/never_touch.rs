@@ -412,7 +412,7 @@ impl NeverTouchList {
     /// Whether a window may appear in screenshots, the UI tree or observation at all (the
     /// capture filter of 4.3 uses the same rules).
     pub fn blocks_window(&self, target: &Target) -> Option<BlockReason> {
-        self.check(&ComputerAction { kind: ComputerKind::Screenshot, target: target.clone(), intent: String::new(), text: None })
+        self.check(&ComputerAction { kind: ComputerKind::Screenshot, target: target.clone(), intent: String::new(), text: None, args: serde_json::Value::Null })
     }
 }
 
@@ -421,7 +421,8 @@ fn name_key(s: &str) -> String {
     fold(s.trim()).replace("ae", "a").replace("oe", "o").replace("ue", "u")
 }
 
-fn is_browser(t: &Target) -> bool {
+/// Whether the target is a browser window (its address decides what it shows).
+pub fn is_browser(t: &Target) -> bool {
     t.bundle_id.as_deref().is_some_and(|b| BROWSERS.iter().any(|e| bundle_matches(b, e))) || t.app_name.as_deref().is_some_and(|n| BROWSER_NAMES.iter().any(|e| name_key(e) == name_key(n)))
 }
 
@@ -459,7 +460,7 @@ mod tests {
     use super::*;
 
     fn at(kind: ComputerKind, target: Target) -> ComputerAction {
-        ComputerAction { kind, target, intent: "look".into(), text: None }
+        ComputerAction { kind, target, intent: "look".into(), text: None, args: serde_json::Value::Null }
     }
 
     fn app(bundle: &str) -> Target {

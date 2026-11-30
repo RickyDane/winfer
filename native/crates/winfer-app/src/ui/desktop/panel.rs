@@ -23,6 +23,10 @@ pub(super) struct PanelModel {
     pub theme: String,
     /// Jarvis's open questions, each with Allow and Don't.
     pub confirms: Vec<Confirm>,
+    /// "Jarvis steuert …" while Jarvis controls the computer.
+    pub control: Option<String>,
+    /// A permission the desktop helper lacks (its label), with a button to System Settings.
+    pub permission: Option<String>,
 }
 
 /// A confirmation card: the exact action, where, why, and how it may be answered.
@@ -148,6 +152,25 @@ impl Render for PanelView {
                         .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.link.send(yes.clone(), cx); }))))
                 .into_any_element()
         }).collect();
+        let control = m.control.as_ref().map(|t| {
+            div().flex().items_center().gap_1p5().rounded_md().border_1().border_color(c.danger).px_2().py_1()
+                .child(div().flex_1().text_size(px(12.0)).text_color(c.fg).child(t.clone()))
+                .child(div().id("panel-control-stop").px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.on_accent).bg(c.danger)
+                    .child("Stop")
+                    .on_click(cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.link.send(Act::Pick(Pick::StopControl), cx); })))
+        });
+        let permission = m.permission.as_ref().map(|label| {
+            div().flex().flex_col().gap_1().rounded_md().border_1().border_color(c.warning).px_2().py_1p5()
+                .child(line(c, "Permission", &format!("Jarvis needs {label} for that."), c.warning, 200))
+                .child(div().text_size(px(11.0)).text_color(c.subtle).whitespace_normal().child(format!("Allow \"winfer Desktop Helper\" in System Settings → Privacy & Security → {label}, then ask again.")))
+                .child(div().flex().gap_1p5().justify_end()
+                    .child(div().id("panel-permission-no").px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.fg).bg(c.hover)
+                        .child("Not now")
+                        .on_click(cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.link.send(Act::Permission(false), cx); })))
+                    .child(div().id("panel-permission-open").px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.on_accent).bg(c.accent)
+                        .child("Open System Settings")
+                        .on_click(cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.link.send(Act::Permission(true), cx); }))))
+        });
         let notice = m.speech.notice.as_ref().map(|n| div().text_size(px(12.0)).text_color(c.muted).whitespace_normal().child(n.clone()));
         let offer = m.speech.offer.as_ref().map(|(text, shadow)| {
             let button = |id: &'static str, label: &'static str, color: Hsla, pick: Pick, cx: &mut Context<Self>| {
@@ -179,6 +202,8 @@ impl Render for PanelView {
                     .children(notice)
                     .children(question)
                     .children(offer)
+                    .children(control)
+                    .children(permission)
                     .children(confirms)
                     .children(input)
                     .child(

@@ -78,26 +78,54 @@ impl Server {
         }
     }
 
-    /// Calls a tool; returns (ok, text).
+    /// Calls a tool; returns (ok, text). Pictures in the result are dropped (see [`Self::call_tool_content`]).
+    #[allow(dead_code)]
     pub fn call_tool(&mut self, tool: &str, args: Value) -> (bool, String) {
+        let (ok, text, _) = self.call_tool_content(tool, args);
+        (ok, text)
+    }
+
+    /// Calls a tool; returns (ok, text, pictures as (media type, base64)).
+    pub fn call_tool_content(&mut self, tool: &str, args: Value) -> (bool, String, Vec<Image>) {
         match self.call("tools/call", json!({ "name": tool, "arguments": args }), Duration::from_secs(600)) {
             Ok(result) => {
-                let text = result["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|c| match c["type"].as_str() {
-                        Some("text") => c["text"].as_str().unwrap_or("").to_string(),
-                        Some(kind) => format!("[{kind} content]"),
-                        None => String::new(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (result["isError"].as_bool() != Some(true), text)
+                let (text, images) = content_of(&result);
+                (result["isError"].as_bool() != Some(true), text, images)
             }
-            Err(e) => (false, e),
+            Err(e) => (false, e, Vec::new()),
         }
     }
+}
+
+/// A picture from a tool result: media type and base64 data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub mime: String,
+    pub data: String,
+}
+
+/// A `tools/call` result's text, and its pictures (image blocks with an image media type).
+pub fn content_of(result: &Value) -> (String, Vec<Image>) {
+    let mut images = Vec::new();
+    let text = result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| match c["type"].as_str() {
+            Some("text") => Some(c["text"].as_str().unwrap_or("").to_string()),
+            Some("image") => match (c["mimeType"].as_str().filter(|m| m.starts_with("image/")), c["data"].as_str().filter(|d| !d.is_empty())) {
+                (Some(mime), Some(data)) => {
+                    images.push(Image { mime: mime.to_string(), data: data.to_string() });
+                    None
+                }
+                _ => Some("[image content]".to_string()),
+            },
+            Some(kind) => Some(format!("[{kind} content]")),
+            None => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text, images)
 }
 
 impl Drop for Server {
@@ -177,5 +205,23 @@ mod tests {
 
     fn dummy_stdin() -> ChildStdin {
         Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap().stdin.take().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+
+    #[test]
+    fn pictures_are_kept_apart_from_the_text() {
+        let result = json!({ "content": [
+            { "type": "text", "text": "Screenshot, 2×2 pixels." },
+            { "type": "image", "data": "QUJD", "mimeType": "image/jpeg" },
+            { "type": "image", "data": "", "mimeType": "image/png" },
+            { "type": "resource", "resource": {} },
+        ] });
+        let (text, images) = content_of(&result);
+        assert_eq!(text, "Screenshot, 2×2 pixels.\n[image content]\n[resource content]");
+        assert_eq!(images, vec![Image { mime: "image/jpeg".into(), data: "QUJD".into() }]);
     }
 }

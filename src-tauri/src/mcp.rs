@@ -305,6 +305,33 @@ pub fn dispatch(app: &AppHandle, mut call: Call) -> Reply {
 /// How long an `ask_user` call waits for the answers.
 const ASK_WAIT: Duration = Duration::from_secs(3600);
 
+/// Starts the picture at the end of a `computer_screenshot` (or `desktop_marked_picture`) reply (`[winfer-image:MIME;base64,DATA]`):
+/// the MCP bridge sends it as an image, not as text. The picture travels only in memory.
+pub const IMAGE_MARKER: &str = "[winfer-image:";
+/// The only tools whose replies may carry a picture (other replies' text stays text, whatever it holds).
+const IMAGE_TOOLS: &[&str] = &["computer_screenshot", "desktop_marked_picture"];
+
+/// A reply's text before its picture, and the picture (media type, base64).
+pub fn split_image(text: &str) -> Option<(&str, (String, String))> {
+    let at = text.rfind(IMAGE_MARKER)?;
+    let rest = text[at + IMAGE_MARKER.len()..].trim_end().strip_suffix(']')?;
+    let (mime, data) = rest.split_once(";base64,")?;
+    if !mime.starts_with("image/") || data.is_empty() || !data.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=') {
+        return None;
+    }
+    Some((text[..at].trim_end(), (mime.to_string(), data.to_string())))
+}
+
+/// What a forwarded reply becomes for the agent: its text, and for a screenshot its picture.
+fn reply_content(tool: &str, reply: &Reply) -> Value {
+    if IMAGE_TOOLS.contains(&tool)
+        && let Some((text, (mime, data))) = split_image(&reply.text)
+    {
+        return json!([{ "type": "text", "text": text }, { "type": "image", "data": data, "mimeType": mime }]);
+    }
+    json!([{ "type": "text", "text": reply.text }])
+}
+
 #[tauri::command]
 pub fn mcp_respond(id: String, reply: Reply) {
     if let Some(tx) = pending().lock().unwrap().remove(&id) {
@@ -438,7 +465,7 @@ fn handle(message: &Value, env: &(String, String, String)) -> Option<Value> {
                 cwd: std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned()),
             };
             let reply = forward(hook, token, &call);
-            json!({ "content": [{ "type": "text", "text": reply.text }], "isError": !reply.ok })
+            json!({ "content": reply_content(&call.tool, &reply), "isError": !reply.ok })
         }
         _ => {
             return Some(
@@ -1041,6 +1068,60 @@ pub fn agent_env(provider_id: &str, servers: &[Server], plugin: Option<&str>, au
 
 #[cfg(test)]
 mod tests {
+
+    /// What Claude models (`claude -p --mcp-config`) and Gemini models (`agy`, `.agents/mcp_config.json`)
+    /// under WinferCode talk to: winfer's MCP stdio server. A screenshot the app answers with
+    /// leaves it as an MCP image block, which both CLIs hand to their model as a picture.
+    #[test]
+    fn a_computer_screenshot_leaves_the_stdio_server_as_an_image_block() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hook = listener.local_addr().unwrap().to_string();
+        let app = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Headers, then the body by Content-Length.
+            let body_at = loop {
+                let n = conn.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..body_at]).to_ascii_lowercase();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
+            while buf.len() < body_at + len {
+                let n = conn.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let call: Value = serde_json::from_slice(&buf[body_at..body_at + len]).unwrap();
+            assert_eq!(call["tool"], "computer_screenshot");
+            let reply = json!({ "ok": true, "text": format!("Screenshot, 2×2 pixels.\n{IMAGE_MARKER}image/png;base64,iVBORw0K]") }).to_string();
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        });
+        let message = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "computer_screenshot", "arguments": { "intent": "look" } } });
+        let out = handle(&message, &(hook, "token".into(), "conductor".into())).unwrap();
+        app.join().unwrap();
+        let content = &out["result"]["content"];
+        assert_eq!(content[0], json!({ "type": "text", "text": "Screenshot, 2×2 pixels." }));
+        assert_eq!(content[1], json!({ "type": "image", "data": "iVBORw0K", "mimeType": "image/png" }));
+        assert_eq!(out["result"]["isError"], false);
+    }
+
+    #[test]
+    fn screenshots_reach_the_agent_as_images() {
+        let text = format!("Screenshot, 2×2 pixels.\n{IMAGE_MARKER}image/jpeg;base64,QUJD]");
+        let c = reply_content("computer_screenshot", &Reply { ok: true, text: text.clone() });
+        assert_eq!(c[0]["text"], "Screenshot, 2×2 pixels.");
+        assert_eq!(c[1], json!({ "type": "image", "data": "QUJD", "mimeType": "image/jpeg" }));
+        // Any other tool's text stays text, even with a marker in it (a pane could print one).
+        let c = reply_content("read_pane", &Reply { ok: true, text });
+        assert_eq!(c.as_array().unwrap().len(), 1);
+        assert!(split_image("no picture").is_none());
+        assert!(split_image(&format!("x {IMAGE_MARKER}text/html;base64,QUJD]")).is_none());
+    }
+
     use super::*;
 
     #[test]

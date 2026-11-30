@@ -167,14 +167,16 @@ pub enum Pick {
     Draw,
     /// Ends drawing, never starts it (Esc, the menu bar item, the bubble).
     StopDrawing,
+    /// Stops Jarvis's computer control (Esc, the menu bar item, the bubble).
+    StopControl,
     /// Switches "Alles lokal".
     AllLocal,
 }
 
-const PICKS: [Pick; 20] = [
+const PICKS: [Pick; 21] = [
     Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy,
     Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::NextMode, Pick::NotYou, Pick::EndShadow, Pick::SendOffer, Pick::DismissOffer,
-    Pick::Draw, Pick::StopDrawing, Pick::AllLocal,
+    Pick::Draw, Pick::StopDrawing, Pick::StopControl, Pick::AllLocal,
 ];
 
 /// What the menus show about listening; `None` where nothing listens on its own.
@@ -201,6 +203,13 @@ impl Pick {
 /// The menu bar item's menu while the user draws: stopping comes first.
 pub fn marking_menu(rest: Vec<MenuLine>) -> Vec<MenuLine> {
     let mut menu = vec![Pick::StopDrawing.line("Stop Drawing", false), MenuLine::Separator];
+    menu.extend(rest);
+    menu
+}
+
+/// The menu bar item's menu while Jarvis controls the computer: stopping comes first.
+pub fn control_menu(rest: Vec<MenuLine>) -> Vec<MenuLine> {
+    let mut menu = vec![Pick::StopControl.line("Stop Jarvis (Esc)", false), MenuLine::Separator];
     menu.extend(rest);
     menu
 }

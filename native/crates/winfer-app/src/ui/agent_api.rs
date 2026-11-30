@@ -229,6 +229,12 @@ impl Root {
             self.wait_for_models(call, pane_id);
             return Outcome::Later;
         }
+        if super::desktop_ui::is_computer_tool(tool) {
+            if home != Some(HomePane::Conductor) {
+                return Outcome::Done(Err("Computer control is Home's (Jarvis's) only.".into()));
+            }
+            return self.computer_tool(call, tool, a, window, cx).map_or(Outcome::Later, Outcome::Done);
+        }
         if home == Some(HomePane::Conductor) && super::desktop_ui::is_desktop_tool(tool) {
             return self.desktop_tool(call, tool, a, cx).map_or(Outcome::Later, Outcome::Done);
         }

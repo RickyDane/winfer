@@ -122,6 +122,7 @@ mod tests {
             target: Target { app_name: Some("Safari".into()), url: Some("https://x.example/login".into()), label: Some("Passwort".into()), ..Default::default() },
             intent: format!("sign in {n}"),
             text: Some("hunter2".into()),
+            args: serde_json::Value::Null,
         })
     }
 
