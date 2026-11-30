@@ -12,6 +12,7 @@ pub mod muse;
 pub mod opencode;
 pub(super) mod partial_json;
 pub mod pi;
+pub mod screenshots;
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;

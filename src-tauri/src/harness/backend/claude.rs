@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use serde_json::{Value, json};
 
 use super::microcompact::{self, Format};
+use super::screenshots;
 use super::{In, LineProcess, Opts};
 use crate::harness::claude_skills::{self, LeanSkills};
 use crate::harness::diff;
@@ -1302,6 +1303,9 @@ impl Bridge {
                     let _ = self.events.send(Ev::ToolEnd { id, ok: false, output: String::new(), diff: None });
                 }
                 self.finalized.clear();
+                if let Some(session) = self.session.clone() {
+                    screenshots::after_turn(self.account.clone(), session);
+                }
                 self.emit(Ev::TurnDone);
             }
             "control_response" => {
