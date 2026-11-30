@@ -71,3 +71,36 @@ fn the_helper_quits_with_the_app() {
     assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "helper still running");
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Started from a folder with spaces and parentheses, like the user's dev checkout on
+/// `/Volumes/(DGD) Dane Game Drive/…`. `WINFER_HELPER_TEST_DIR` puts the copy elsewhere (an
+/// external volume) to check that case for real.
+#[test]
+fn starts_from_a_path_with_spaces_and_parentheses() {
+    let base = std::env::var_os("WINFER_HELPER_TEST_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| "/tmp".into());
+    let dir = base.join(format!("winfer (dev) build {}", rand::random::<u32>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("winfer-desktop-helper");
+    std::fs::copy(env!("CARGO_BIN_EXE_winfer-desktop-helper"), &exe).unwrap();
+    let (mut l, root) = launch();
+    l.exe = exe;
+    l.data_dir = root.join("data (with) spaces");
+    let mut helper = HelperProcess::start(&l).unwrap_or_else(|e| panic!("{e}"));
+    let mut c = helper.connect().expect("connects");
+    assert!(matches!(c.tool().status().unwrap(), Response::Status(_)));
+    helper.stop();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_helper_that_fails_says_why() {
+    let (mut l, root) = launch();
+    // Its socket folder can't be made: it says so and exits.
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("run"), b"in the way").unwrap();
+    l.runtime_dir = root.join("run").join("sub");
+    let e = HelperProcess::start(&l).err().expect("doesn't start").to_string();
+    assert!(e.contains("exited with status 1") && e.contains("can't listen"), "{e}");
+    let _ = std::fs::remove_dir_all(root);
+}
