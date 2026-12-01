@@ -131,6 +131,7 @@ impl Render for PanelView {
         let header = div().flex().items_center().gap_1()
             .child(div().flex_1().text_size(px(11.0)).text_color(c.subtle).child(if m.expanded { "Recent turns" } else { "Jarvis" }))
             .when(m.talking, |d| d.child(self.button(c, "panel-stop", IconName::Square, "Stop", Act::Pick(Pick::Stop), cx)))
+            .child(self.button(c, "panel-hide-transcript", IconName::EyeOff, "Hide the conversation (bubble menu: Show Conversation)", Act::Pick(Pick::Transcript), cx))
             .child(self.button(c, "panel-history-toggle", if m.expanded { IconName::ChevronDown } else { IconName::ChevronUp }, "Recent turns", Act::Pick(Pick::History), cx))
             .child(self.button(c, "panel-main", IconName::AppWindow, "Open winfer", Act::Pick(Pick::MainWindow), cx))
             .child(self.button(c, "panel-close", IconName::X, "Close", Act::Dismiss, cx));

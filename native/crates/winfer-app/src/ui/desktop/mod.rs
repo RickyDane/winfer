@@ -558,6 +558,16 @@ impl Root {
             Pick::PauseWatching(how) => self.pause_watching(how, cx),
             Pick::ResumeWatching => self.resume_watching(cx),
             Pick::Privacy => self.toggle_privacy(cx),
+            Pick::Transcript => {
+                let mut prefs = self.desktop_prefs(cx);
+                prefs.hide_transcript = !prefs.hide_transcript;
+                let shown = !prefs.hide_transcript;
+                self.save_desktop_prefs(prefs, cx);
+                // Shown again: what's there now appears; hidden: the panel goes at once.
+                self.desktop.dismissed = !shown;
+                self.desktop.expanded = false;
+                self.refresh_companions(cx);
+            }
         }
     }
 
@@ -595,7 +605,7 @@ impl Root {
             }
             Act::Menu => {
                 let prefs = self.desktop_prefs(cx);
-                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on(), self.listen_correctable(), self.desktop.overlays.drawing(), self.menu_listening(cx), self.menu_watching(cx)));
+                platform.popup_menu(&model::bubble_menu(prefs.on, prefs.muted, self.desktop.expanded, self.voice_on(), self.listen_correctable(), self.desktop.overlays.drawing(), self.menu_listening(cx), self.menu_watching(cx), !prefs.hide_transcript));
             }
             Act::Pick(pick) => self.desktop_pick(pick, window, cx),
             Act::Say(text) => {
@@ -784,11 +794,13 @@ impl Root {
         // The list is only read while it's open.
         let watching = self.watching_list(cx);
         let extra = control.is_some() || permission.is_some() || remember.is_some() || watching.is_some();
+        // Hidden conversation: only questions, cards and what the user opens show the panel.
+        let said = !self.desktop_prefs(cx).hide_transcript;
         let open = model::panel_open(PanelFacts {
             typing: self.desktop.typing,
             expanded: self.desktop.expanded,
-            content: !speech.is_empty() || speech.offer.is_some() || !confirms.is_empty() || extra,
-            active: talking || speech.question.is_some() || speech.offer.is_some() || !confirms.is_empty() || extra,
+            content: (said && !speech.is_empty()) || speech.offer.is_some() || speech.question.is_some() || !confirms.is_empty() || extra,
+            active: (said && talking) || speech.question.is_some() || speech.offer.is_some() || !confirms.is_empty() || extra,
             dismissed: self.desktop.dismissed,
             since_change: self.desktop.changed.map_or(model::LINGER, |t| t.elapsed()),
         });

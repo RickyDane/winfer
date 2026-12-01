@@ -178,13 +178,15 @@ pub enum Pick {
     ResumeWatching,
     /// The privacy shortcut: pauses watching until resumed, or resumes it.
     Privacy,
+    /// Shows or hides the conversation above the bubble (kept).
+    Transcript,
 }
 
-const PICKS: [Pick; 27] = [
+const PICKS: [Pick; 28] = [
     Pick::MainWindow, Pick::ToggleMode, Pick::ToggleMute, Pick::Settings, Pick::Quit, Pick::Type, Pick::History, Pick::Stop, Pick::Tidy,
     Pick::Listen(Mode::Push), Pick::Listen(Mode::Wake), Pick::Listen(Mode::Continuous), Pick::NextMode, Pick::NotYou, Pick::EndShadow, Pick::SendOffer, Pick::DismissOffer,
     Pick::Draw, Pick::StopDrawing, Pick::StopControl, Pick::AllLocal,
-    Pick::ShowWatching, Pick::PauseWatching(PauseFor::Quarter), Pick::PauseWatching(PauseFor::Hour), Pick::PauseWatching(PauseFor::UntilResumed), Pick::ResumeWatching, Pick::Privacy,
+    Pick::ShowWatching, Pick::PauseWatching(PauseFor::Quarter), Pick::PauseWatching(PauseFor::Hour), Pick::PauseWatching(PauseFor::UntilResumed), Pick::ResumeWatching, Pick::Privacy, Pick::Transcript,
 ];
 
 /// What the menus show about observing; `None` at level 0.
@@ -265,8 +267,8 @@ pub fn tray_menu(on: bool, muted: bool, listening: Option<Listening>, watching: 
 
 /// The bubble's right-click menu; `drawing`: the user draws on the screen.
 #[allow(clippy::too_many_arguments)]
-pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correctable: bool, drawing: bool, listening: Option<Listening>, watching: Option<Watching>) -> Vec<MenuLine> {
-    let mut menu = vec![Pick::Type.line("Type to Jarvis…", false), Pick::History.line("Recent Turns", expanded), Pick::Draw.line("Draw on Screen", drawing)];
+pub fn bubble_menu(on: bool, muted: bool, expanded: bool, talking: bool, correctable: bool, drawing: bool, listening: Option<Listening>, watching: Option<Watching>, transcript: bool) -> Vec<MenuLine> {
+    let mut menu = vec![Pick::Type.line("Type to Jarvis…", false), Pick::Transcript.line("Show Conversation", transcript), Pick::History.line("Recent Turns", expanded), Pick::Draw.line("Draw on Screen", drawing)];
     if talking {
         menu.push(Pick::Stop.line("Stop", false));
     }
@@ -367,12 +369,12 @@ mod tests {
             assert!(picks(menu.clone()).contains(&p), "{p:?}");
         }
         assert!(menu.iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Listen(Mode::Continuous).id())));
-        assert!(picks(bubble_menu(true, false, false, true, true, false, None, None)).contains(&Pick::Stop));
-        assert!(picks(bubble_menu(true, false, false, true, true, false, None, None)).contains(&Pick::NotYou));
-        assert!(picks(bubble_menu(true, false, false, false, false, false, None, None)).contains(&Pick::Tidy));
-        assert!(!picks(bubble_menu(true, false, false, false, false, false, None, None)).contains(&Pick::Stop));
-        assert!(picks(bubble_menu(true, false, false, false, false, false, None, None)).contains(&Pick::Draw));
-        assert!(bubble_menu(true, false, false, false, false, true, None, None).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Draw.id())));
+        assert!(picks(bubble_menu(true, false, false, true, true, false, None, None, true)).contains(&Pick::Stop));
+        assert!(picks(bubble_menu(true, false, false, true, true, false, None, None, true)).contains(&Pick::NotYou));
+        assert!(picks(bubble_menu(true, false, false, false, false, false, None, None, true)).contains(&Pick::Tidy));
+        assert!(!picks(bubble_menu(true, false, false, false, false, false, None, None, true)).contains(&Pick::Stop));
+        assert!(picks(bubble_menu(true, false, false, false, false, false, None, None, true)).contains(&Pick::Draw));
+        assert!(bubble_menu(true, false, false, false, false, true, None, None, true).iter().any(|l| matches!(l, MenuLine::Item { id, checked: true, .. } if *id == Pick::Draw.id())));
         let marking = marking_menu(tray_menu(true, false, None, None));
         assert_eq!(picks(marking)[..2], [Pick::StopDrawing, Pick::MainWindow]);
         assert!(!picks(tray_menu(true, false, None, None)).contains(&Pick::StopDrawing));
@@ -390,7 +392,7 @@ mod tests {
         let paused = picks(Some(Watching { level: Level::Screen, paused: true }));
         assert!(paused.contains(&Pick::ResumeWatching) && !paused.contains(&Pick::PauseWatching(PauseFor::Hour)));
         assert!(!picks(None).contains(&Pick::ShowWatching));
-        assert!(bubble_menu(true, false, false, false, false, false, None, Some(Watching { level: Level::Apps, paused: false })).iter().any(|l| matches!(l, MenuLine::Item { title, .. } if title == "Watching: Level 2 (Apps)")));
+        assert!(bubble_menu(true, false, false, false, false, false, None, Some(Watching { level: Level::Apps, paused: false }), true).iter().any(|l| matches!(l, MenuLine::Item { title, .. } if title == "Watching: Level 2 (Apps)")));
     }
 
     #[test]

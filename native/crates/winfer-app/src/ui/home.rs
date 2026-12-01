@@ -2031,6 +2031,11 @@ impl Root {
     /// The user opened Home: after a while away, the conductor sums up what happened.
     pub(super) fn home_opened(&mut self, cx: &mut Context<Self>) {
         let away = self.home.left_at.take();
+        // With the desktop companion on, Home speaks as Jarvis in the bubble: an unasked status
+        // brief there reads as a summary before every first question. Jarvis only answers.
+        if self.desktop_prefs(cx).on {
+            return;
+        }
         let s = self.state.read(cx);
         if !home_settings(s).brief || self.home.last_brief.is_some_and(|b| b.elapsed() < BRIEF_EVERY) {
             return;

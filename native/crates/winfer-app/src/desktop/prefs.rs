@@ -17,6 +17,9 @@ pub struct Prefs {
     pub screen: Option<String>,
     /// Its place on each screen it was ever dragged on.
     pub places: Vec<(String, Inset)>,
+    /// The conversation above the bubble stays hidden (questions, typing and "Recent Turns"
+    /// still show); the bubble's menu or the panel's button switches it.
+    pub hide_transcript: bool,
 }
 
 impl Prefs {
@@ -31,7 +34,7 @@ impl Prefs {
                     .collect()
             })
             .unwrap_or_default();
-        Self { on: v["on"].as_bool().unwrap_or(false), muted: v["muted"].as_bool().unwrap_or(false), screen: v["screen"].as_str().map(str::to_string), places }
+        Self { on: v["on"].as_bool().unwrap_or(false), muted: v["muted"].as_bool().unwrap_or(false), screen: v["screen"].as_str().map(str::to_string), places, hide_transcript: v["hideTranscript"].as_bool().unwrap_or(false) }
     }
 
     /// From a saved state snapshot, before the app state is loaded (to start without a window).
@@ -41,7 +44,7 @@ impl Prefs {
 
     pub fn write(&self) -> Value {
         let places: Map<String, Value> = self.places.iter().map(|(id, p)| (id.clone(), json!({ "right": p.right, "bottom": p.bottom }))).collect();
-        json!({ "on": self.on, "muted": self.muted, "screen": self.screen, "places": places })
+        json!({ "on": self.on, "muted": self.muted, "screen": self.screen, "places": places, "hideTranscript": self.hide_transcript })
     }
 
     pub fn inset(&self, screen: &str) -> Inset {
