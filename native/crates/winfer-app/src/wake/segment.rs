@@ -132,8 +132,9 @@ impl Segmenter {
         let over = s.elapsed >= ears::MAX_REQUEST.as_secs_f32() || s.quiet >= ears::pause_after(&s.said(), self.pause).as_secs_f32();
         if over {
             if s.loud < MIN_SPEECH_SECS {
+                let barged = s.barge;
                 self.segment = None;
-                return (Feed::Skip, None);
+                return (Feed::Skip, barged.then_some(Action::Released));
             }
             if s.settled {
                 return (Feed::Skip, self.finish());
@@ -148,14 +149,16 @@ impl Segmenter {
         Segment { playback: playing, gap: self.since, ..Default::default() }
     }
 
-    /// The utterance is over; `None` when the recognizer made no words of it.
+    /// The utterance is over; `None` when the recognizer made no words of it (or `Released` if
+    /// it had barged in over playback).
     fn finish(&mut self) -> Option<Action> {
         let s = self.segment.take()?;
         self.since = Some(0.0);
         let text = s.said();
-        (!text.is_empty()).then(|| {
-            Action::Utterance(Utterance { text, elapsed: s.elapsed, rms: if s.loud > 0.0 { s.loud_sum / s.loud } else { 0.0 }, playback: s.playback && !s.barge, gap: s.gap })
-        })
+        if text.is_empty() {
+            return s.barge.then_some(Action::Released);
+        }
+        Some(Action::Utterance(Utterance { text, elapsed: s.elapsed, rms: if s.loud > 0.0 { s.loud_sum / s.loud } else { 0.0 }, playback: s.playback && !s.barge, gap: s.gap }))
     }
 
     /// The recognizer's transcript so far for recognition task `task` (`last`: its final one).
@@ -259,6 +262,15 @@ mod tests {
         assert_eq!(run(&mut s, 4, 0.3, true), [Action::BargeIn]);
         s.text(1, "Jarvis stopp", true);
         assert!(!utterance(run(&mut s, 25, 0.002, false).pop()).playback);
+    }
+
+    #[test]
+    fn barged_in_empty_segment_emits_released() {
+        let mut s = segmenter();
+        run(&mut s, 10, 0.03, true);
+        assert_eq!(run(&mut s, 4, 0.3, true), [Action::BargeIn]);
+        // No words recognized after the loud noise: emits Released so held speech isn't stuck.
+        assert_eq!(run(&mut s, 50, 0.002, false), [Action::Released]);
     }
 
     #[test]

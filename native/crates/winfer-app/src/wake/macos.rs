@@ -62,17 +62,14 @@ impl Listener {
     fn act(&self, action: Action) {
         let ev = match action {
             Action::Woke(request) => {
+                let interrupted = crate::playback::is_playing() || crate::spoken::live_active();
                 crate::playback::stop_all();
                 unsafe { wf_wake_cue() };
-                Event::Woke { request }
+                Event::Woke { request, interrupted }
             }
             // No cue: the sound means "heard the phrase".
             Action::BargeIn => {
                 crate::playback::stop_all();
-                // Listening continuously, what follows arrives as an utterance like any other.
-                if self.continuous {
-                    return;
-                }
                 Event::BargeIn
             }
             Action::Utterance(u) => Event::Utterance(u),

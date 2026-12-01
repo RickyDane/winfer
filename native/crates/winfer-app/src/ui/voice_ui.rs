@@ -62,6 +62,9 @@ pub(super) struct VoiceUi {
     /// A conversation is going on (from the first request until it's all said and the follow-up
     /// window closed): the HUD shows, and Home's replies to events are spoken.
     active: bool,
+    /// True when the current listening/wake/barge-in capture silenced active speech playback, so
+    /// saying nothing (quiet timeout / bare wake / released barge-in) cuts the interrupted reply.
+    interrupted_speech: bool,
 }
 
 impl Root {
@@ -160,6 +163,7 @@ impl Root {
             self.voice.epoch += 1;
             self.voice_end_capture();
             self.voice.ear = Ear::Off;
+            self.voice_capture_empty(cx);
         }
         // Also what the wake listener had heard of one.
         self.voice.heard.clear();
@@ -189,15 +193,20 @@ impl Root {
 
     /// Starts hearing a request.
     fn voice_start_listening(&mut self, follow_up: bool, cx: &mut Context<Self>) {
-        if !follow_up {
-            // Talking over Jarvis: it stops at once.
-            self.voice_barge_in();
-        }
+        let was_speaking = !follow_up && (crate::spoken::live_active() || crate::playback::is_playing());
         if crate::voice::mic::muted() {
+            if was_speaking {
+                self.voice_barge_in();
+            }
             if !follow_up {
                 self.toast("The microphone is muted. Unmute it to talk to Jarvis.", cx);
             }
             return;
+        }
+        if !follow_up {
+            // Talking while Jarvis works or speaks: quiet playback so the mic doesn't hear him,
+            // without cutting the ongoing turn if the user steers.
+            self.voice_silence_for_listening(was_speaking);
         }
         self.voice_end_capture();
         self.voice.epoch += 1;
@@ -212,6 +221,9 @@ impl Root {
             self.voice_record(wait, terms, cx);
         } else {
             self.voice_dictate(wait, terms, cx);
+        }
+        if self.voice.ear == Ear::Off {
+            self.voice_capture_empty(cx);
         }
         cx.notify();
     }
@@ -447,23 +459,41 @@ impl Root {
         self.voice.ear = Ear::Off;
         match end {
             End::Said(text) => self.voice_submit(&text, cx),
-            // Nothing said (the follow-up window timed out): closes without a sound.
-            End::Quiet => self.voice.heard.clear(),
+            // Nothing said (quiet timeout or follow-up ended): cut if active speech was
+            // interrupted, else resume any held turn.
+            End::Quiet => {
+                self.voice.heard.clear();
+                self.voice_capture_empty(cx);
+            }
         }
         cx.notify();
     }
 
-    /// The wake phrase was heard: the HUD shows what follows it.
-    pub(super) fn voice_woke(&mut self, request: &str, cx: &mut Context<Self>) {
+    /// The wake phrase was heard: the HUD shows what follows it. Playback is silenced without
+    /// cutting an ongoing turn so the request can steer it.
+    pub(super) fn voice_woke(&mut self, request: &str, interrupted: bool, cx: &mut Context<Self>) {
         self.voice_end_capture();
         self.voice.epoch += 1;
         self.voice.ear = Ear::Off;
         self.voice.active = true;
         self.voice.follow.disarm();
-        self.voice.talk.cut();
+        self.voice_silence_for_listening(interrupted);
         self.voice.heard = request.to_string();
         self.warm_acks(cx);
         cx.notify();
+    }
+
+    /// The user talked loudly over active playback (wake or continuous barge-in): hold the
+    /// ongoing reply stream until we see whether they steer, dismiss, or say nothing.
+    pub(super) fn voice_wake_barge_in(&mut self) {
+        self.voice_silence_for_listening(true);
+    }
+
+    /// Continuous listening heard just Jarvis's name ("Jarvis"): quiet any active playback and
+    /// hold the ongoing reply stream while waiting for what follows.
+    pub(super) fn voice_attention(&mut self) {
+        let was_speaking = crate::spoken::live_active() || crate::playback::is_playing();
+        self.voice_silence_for_listening(was_speaking);
     }
 
     pub(super) fn voice_hearing(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -484,6 +514,7 @@ impl Root {
         // About watching: done here too, so it works whatever Home is doing.
         if let Some(command) = winfer_core::observe::command::command(text) {
             self.voice.heard.clear();
+            self.voice_capture_empty(cx);
             self.observe_command(command, cx);
             crate::wake::cue();
             return;
@@ -492,12 +523,16 @@ impl Root {
         match crate::listen::command(text, &self.wake_phrase(cx)) {
             Some(crate::listen::Command::Switch(mode)) => {
                 self.voice.heard.clear();
+                self.voice_capture_empty(cx);
                 self.set_listen_mode(mode, cx);
                 crate::wake::cue();
                 return;
             }
             // Never from `listen::command`: handled above as an observing command.
-            Some(crate::listen::Command::Unwatch(how)) => return self.pause_watching(how, cx),
+            Some(crate::listen::Command::Unwatch(how)) => {
+                self.voice_capture_empty(cx);
+                return self.pause_watching(how, cx);
+            }
             Some(crate::listen::Command::NotYou) => {
                 self.voice.heard.clear();
                 return if self.listen_correctable() { self.listen_not_you(cx) } else { self.stop_voice(cx) };
@@ -512,8 +547,14 @@ impl Root {
     pub(super) fn voice_request(&mut self, text: &str, authority: Authority, cx: &mut Context<Self>) -> bool {
         let text = text.trim().to_string();
         self.voice.heard.clear();
-        // "Hey Jarvis, stop": the playback stopped already; that was all.
-        if text.is_empty() || crate::wake::detect::dismissal(&text) {
+        if text.is_empty() {
+            self.voice_capture_empty(cx);
+            cx.notify();
+            return false;
+        }
+        // "Hey Jarvis, stop": stop playback and cut the reply; nothing goes to Home.
+        if crate::wake::detect::dismissal(&text) {
+            self.voice_barge_in();
             cx.notify();
             return false;
         }
@@ -525,23 +566,28 @@ impl Root {
         // follow-up window); the app checks it (jarvis_ui.rs). Overheard speech never confirms.
         let handed = if authority == Authority::Full { self.jarvis_heard(&text, false, cx) } else { text.clone() };
         if let Err(e) = self.orchestrate(&handed, false, authority, cx) {
+            self.voice_capture_empty(cx);
             self.toast(format!("Couldn't hand that to Home: {e}"), cx);
             return false;
         }
+        self.voice.interrupted_speech = false;
         self.voice.active = true;
         self.voice.asked = Some(text.clone());
         self.voice.answered = None;
-        let cut = crate::playback::stopped_since(self.voice.mark);
+        let stopped = crate::playback::stopped_since(self.voice.mark);
         let asked = match self.home_model(CONDUCTOR) {
-            Some(model) => self.voice.talk.asked(&model.read(cx).state.items, cut),
+            Some(model) => self.voice.talk.asked(&model.read(cx).state.items, stopped),
             None => return false,
         };
         self.home.voice_turn = true;
         if asked.fresh {
-            // Talked over (or the first request): its answer is heard under a new mark.
+            // Fresh request, or playback was silenced while listening: answer under a new mark.
             self.voice.mark = crate::playback::stops();
             self.voice.session = crate::spoken::live_session();
             crate::spoken::live_hold_for(self.voice.session, true);
+        }
+        if !asked.pieces.is_empty() {
+            self.voice_say(asked.pieces, self.voice.mark, cx);
         }
         // Once while Home is on voice requests, never again for one sent meanwhile.
         if asked.ack {
@@ -555,8 +601,64 @@ impl Root {
         true
     }
 
+    /// Silences active playback and holds the ongoing reply stream while listening for a new
+    /// voice input, so the microphone never hears Jarvis's own voice — without cutting the
+    /// ongoing turn's work or dropping its reply if the user steers.
+    fn voice_silence_for_listening(&mut self, interrupted: bool) {
+        self.voice.interrupted_speech |= interrupted;
+        if interrupted || crate::spoken::live_active() || crate::playback::is_playing() {
+            crate::playback::stop_all();
+            crate::spoken::live_cut();
+            // Keep spoken updates held back while the user is speaking.
+            self.voice.session = crate::spoken::live_session();
+            crate::spoken::live_hold_for(self.voice.session, true);
+        }
+        self.voice.talk.hold();
+    }
+
+    /// Listening ended with nothing sent to Home (quiet timeout, bare wake phrase, barge-in
+    /// without a request, or mic muted): if active speech was interrupted, cut the reply;
+    /// otherwise resume any held turn cleanly.
+    pub(super) fn voice_capture_empty(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.voice.interrupted_speech) {
+            self.voice_barge_in();
+        } else {
+            self.voice_resume_hold(cx);
+        }
+    }
+
+    /// Ends a listening hold without cutting the ongoing turn: speaks any pieces buffered while
+    /// listening and finishes the speaker hold / follow-up arming if the turn already ended.
+    fn voice_resume_hold(&mut self, cx: &mut Context<Self>) {
+        self.voice.interrupted_speech = false;
+        let was_holding = self.voice.talk.holding();
+        let pieces = self.voice.talk.resume();
+        if !was_holding && pieces.is_empty() {
+            return;
+        }
+        if crate::playback::stopped_since(self.voice.mark) || !pieces.is_empty() {
+            self.voice.mark = crate::playback::stops();
+            self.voice.session = crate::spoken::live_session();
+            crate::spoken::live_hold_for(self.voice.session, self.voice.talk.open());
+        } else if !self.voice.talk.open() {
+            crate::spoken::live_hold_for(self.voice.session, false);
+        }
+        if !pieces.is_empty() {
+            self.voice_say(pieces, self.voice.mark, cx);
+            if !self.voice.talk.open() && self.voice.active {
+                self.voice.follow.arm();
+            }
+        }
+    }
+
+    /// Whether the app is currently capturing or expecting a spoken request.
+    fn voice_capturing(&self) -> bool {
+        self.voice.ear != Ear::Off || self.wake_hearing() || self.listen_following()
+    }
+
     /// Stops Jarvis's voice and whatever of its reply is still to come.
     fn voice_barge_in(&mut self) {
+        self.voice.interrupted_speech = false;
         crate::playback::stop_all();
         crate::spoken::live_cut();
         self.voice.talk.cut();
@@ -565,6 +667,9 @@ impl Root {
     /// Speaks `pieces` of a reply in their language's voice (dropped once the user talks over
     /// them).
     fn voice_say(&mut self, pieces: Vec<String>, mark: u64, cx: &App) {
+        if pieces.is_empty() {
+            return;
+        }
         let lang = crate::spoken::language_of(&pieces.join(" "), self.voice.asked.as_deref());
         let (voices, model) = (self.fish_voices(cx), self.voice_setting("fishModel", cx));
         let voice = voices.for_language(lang);
@@ -578,8 +683,8 @@ impl Root {
     /// requests.
     pub(super) fn voice_reply_changed(&mut self, cx: &mut Context<Self>) {
         let Some(model) = self.home_model(CONDUCTOR) else { return };
-        let cut = crate::playback::stopped_since(self.voice.mark);
-        let pieces = self.voice.talk.changed(&model.read(cx).state.items, cut);
+        let stopped = crate::playback::stopped_since(self.voice.mark);
+        let pieces = self.voice.talk.changed(&model.read(cx).state.items, stopped);
         self.voice_say(pieces, self.voice.mark, cx);
     }
 
@@ -588,13 +693,13 @@ impl Root {
     /// heard and no other voice request waits.
     pub(super) fn voice_turn_ended(&mut self, answer: Option<&str>, cx: &mut Context<Self>) -> Option<Origin> {
         let model = self.home_model(CONDUCTOR)?;
-        let cut = crate::playback::stopped_since(self.voice.mark);
-        let end = self.voice.talk.turn_ended(&model.read(cx).state.items, cut);
+        let stopped = crate::playback::stopped_since(self.voice.mark);
+        let end = self.voice.talk.turn_ended(&model.read(cx).state.items, stopped);
         self.voice_say(end.pieces, self.voice.mark, cx);
         self.home.voice_turn = end.waiting;
         if end.origin == Some(Origin::Voice) {
             self.voice.answered = answer.map(str::to_string);
-            if !end.waiting {
+            if !end.waiting && !end.holding {
                 crate::spoken::live_hold_for(self.voice.session, false);
                 if !end.cut && self.voice.active {
                     self.voice.follow.arm();
@@ -621,6 +726,9 @@ impl Root {
         let audible = crate::spoken::live_active() || crate::playback::is_playing();
         let busy = self.orchestrator_step(cx).is_some();
         self.tick_listen(cx);
+        if self.voice.talk.holding() && !self.voice_capturing() {
+            self.voice_capture_empty(cx);
+        }
         if self.voice.follow.due(busy, audible) {
             // A call or screen sharing: winfer doesn't open the microphone on its own. Listening
             // continuously, it's open already and what begins now counts as a follow-up.
@@ -629,7 +737,7 @@ impl Root {
             } else if self.listen_held().is_none() {
                 self.voice_start_listening(true, cx);
             }
-        } else if self.voice.active && self.voice.ear == Ear::Off && !self.voice.talk.open() && !audible && !busy && !self.voice.follow.armed() {
+        } else if self.voice.active && self.voice.ear == Ear::Off && !self.wake_hearing() && !self.voice.talk.open() && !audible && !busy && !self.voice.follow.armed() {
             self.voice.active = false;
             cx.notify();
         } else if self.voice.active {
@@ -722,4 +830,88 @@ fn whole(text: &str) -> Vec<String> {
     let mut pieces = s.push(text);
     pieces.extend(s.finish());
     pieces
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Origin, VoiceUi};
+    use crate::code::protocol::{Cmd, Ev};
+    use crate::code::state::CodeState;
+    use crate::voice::stream::VOICE_PREFIX;
+
+    #[test]
+    fn voice_steer_while_busy_sends_steer_and_speaks_full_reply() {
+        let mut state = CodeState::default();
+        let mut voice = VoiceUi::default();
+        let mut said = Vec::new();
+
+        // 1. First voice request starts a turn.
+        state.submit(&format!("{VOICE_PREFIX} show me a simulation of a black hole"), &[], None);
+        assert!(matches!(state.outbox.last(), Some(Cmd::Send { steer: false, .. })));
+        let asked1 = voice.talk.asked(&state.items, false);
+        assert!(asked1.ack && asked1.fresh && asked1.pieces.is_empty());
+
+        // Conductor starts working and streams an initial sentence.
+        state.apply(Ev::TurnStart);
+        assert!(state.busy);
+        state.apply(Ev::TextDelta { id: "t1".into(), text: "Building the simulation now. Opening".into() });
+        said.extend(voice.talk.changed(&state.items, false));
+        assert_eq!(said, ["Building the simulation now."]);
+
+        // 2. User triggers listening again while Jarvis is busy & speaking: playback stops, talk holds.
+        voice.interrupted_speech = true;
+        voice.talk.hold();
+
+        // Conductor finishes t1 while the user is mid-sentence: buffered, not spoken into mic.
+        state.apply(Ev::Text { id: "t1".into(), text: "Building the simulation now. Opening the black hole view.".into() });
+        assert!(voice.talk.changed(&state.items, true).is_empty());
+
+        // 3. User finishes the steering input: submitted as steer: true (never Cmd::Interrupt).
+        let steer_text = "Oh, and could you tell me what's next on my calendar?";
+        assert!(!crate::wake::detect::dismissal(steer_text));
+        state.submit(&format!("{VOICE_PREFIX} {steer_text}"), &[], None);
+        assert!(matches!(state.outbox.last(), Some(Cmd::Send { steer: true, .. })));
+        assert!(!state.outbox.iter().any(|c| matches!(c, Cmd::Interrupt)));
+
+        let asked2 = voice.talk.asked(&state.items, true);
+        assert!(!asked2.ack && asked2.fresh);
+        voice.interrupted_speech = false;
+        said.extend(asked2.pieces);
+        assert_eq!(said, ["Building the simulation now.", "Opening the black hole view."]);
+
+        // 4. Steered turn finishes with the calendar answer.
+        state.apply(Ev::TextDelta { id: "t2".into(), text: "Next on your calendar is Standup at 3.".into() });
+        said.extend(voice.talk.changed(&state.items, false));
+        state.apply(Ev::TurnDone);
+        let end = voice.talk.turn_ended(&state.items, false);
+        said.extend(end.pieces);
+        assert_eq!(end.origin, Some(Origin::Voice));
+        assert!(!end.waiting && !end.cut && !end.holding);
+        assert_eq!(said, ["Building the simulation now.", "Opening the black hole view.", "Next on your calendar is Standup at 3."]);
+    }
+
+    #[test]
+    fn explicit_dismissal_cuts_playback_and_sends_nothing() {
+        let mut state = CodeState::default();
+        let mut voice = VoiceUi::default();
+
+        state.submit(&format!("{VOICE_PREFIX} summarize my day"), &[], None);
+        voice.talk.asked(&state.items, false);
+        state.apply(Ev::TurnStart);
+        state.apply(Ev::TextDelta { id: "t1".into(), text: "Task 1 is finished. Second".into() });
+        assert_eq!(voice.talk.changed(&state.items, false), ["Task 1 is finished."]);
+
+        // User triggers listening, holds talk, and says "stopp".
+        voice.talk.hold();
+        let before = state.outbox.len();
+        assert!(crate::wake::detect::dismissal("stopp"));
+        voice.talk.cut();
+        assert_eq!(state.outbox.len(), before, "dismissal must not send a conductor message");
+
+        state.apply(Ev::TextDelta { id: "t1".into(), text: " item and third item.".into() });
+        assert!(voice.talk.changed(&state.items, false).is_empty());
+        state.apply(Ev::TurnDone);
+        let end = voice.talk.turn_ended(&state.items, false);
+        assert!(end.cut && end.pieces.is_empty());
+    }
 }

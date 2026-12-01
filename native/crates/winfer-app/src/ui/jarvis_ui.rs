@@ -156,6 +156,15 @@ impl Approvals {
         self.request = request.to_string();
     }
 
+    /// The user steered a running turn: keep the earlier request's words and any taint.
+    pub fn steer_turn(&mut self, request: &str) {
+        self.turn.append(request);
+        if !self.request.is_empty() {
+            self.request.push('\n');
+        }
+        self.request.push_str(request);
+    }
+
     /// The model is about to get this tool's result.
     pub fn note_tool(&mut self, tool: &str) {
         self.turn.note_tool_result(tool);
@@ -604,7 +613,11 @@ impl Root {
         let channel = if typed { Channel::Text } else { Channel::Voice };
         match self.desktop.jarvis.answer(text, channel, now_ms(), &mut HelperPort) {
             None => {
-                self.desktop.jarvis.begin_turn(text);
+                if self.orchestrator_step(cx).is_some() {
+                    self.desktop.jarvis.steer_turn(text);
+                } else {
+                    self.desktop.jarvis.begin_turn(text);
+                }
                 text.to_string()
             }
             Some(Answer::Confirmed(note) | Answer::NeedsClick(note) | Answer::Declined(note)) => {
