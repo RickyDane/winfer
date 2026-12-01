@@ -406,6 +406,14 @@ impl Root {
             CardAct::Open(target) => {
                 if target.starts_with("http://") || target.starts_with("https://") {
                     cx.open_url(&target);
+                } else if [".html", ".htm", ".svg"].iter().any(|e| target.to_ascii_lowercase().ends_with(e)) {
+                    // A page opens interactive in the browser panel, as from the chat.
+                    self.show_main(window, cx);
+                    self.update_state(cx, |s| {
+                        s.browser_open = true;
+                        s.side_panel = Some(SidePanel::Browser);
+                    });
+                    self.browser.update(cx, |b, cx| b.open_url(format!("file://{target}"), true, None, cx)).detach();
                 } else {
                     self.show_main(window, cx);
                     self.viewer.update(cx, |v, cx| v.open(target, None, false, cx));

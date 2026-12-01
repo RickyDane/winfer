@@ -177,20 +177,28 @@ private func url(_ v: CFTypeRef?) -> String? {
 }
 
 /// The address a window shows: its document, else its web area's URL (not looking inside the page).
+/// A window walked completely without any web area shows no page (Safari's Start Page, a new tab):
+/// "about:blank". Unknown (nil) when a web area has no URL or the walk had to stop early.
 private func windowURL(_ win: AXUIElement) -> String? {
     if let doc = url(attr(win, kAXDocumentAttribute)), doc.contains(":") { return doc }
     var queue: [(AXUIElement, Int)] = [(win, 0)]
     var seen = 0
-    while !queue.isEmpty && seen < 250 {
+    var complete = true
+    var webArea = false
+    while !queue.isEmpty {
+        if seen >= 400 { complete = false; break }
         let (el, depth) = queue.removeFirst()
         seen += 1
         if str(el, kAXRoleAttribute) == "AXWebArea" {
             if let u = url(attr(el, kAXURLAttribute)) { return u }
+            webArea = true
             continue
         }
-        if depth < 10 { queue.append(contentsOf: children(el, max: 40).map { ($0, depth + 1) }) }
+        let kids = children(el, max: 41)
+        if kids.count > 40 || (depth >= 12 && !kids.isEmpty) { complete = false }
+        if depth < 12 { queue.append(contentsOf: kids.prefix(40).map { ($0, depth + 1) }) }
     }
-    return nil
+    return complete && !webArea ? "about:blank" : nil
 }
 
 private func isFileDialog(_ win: AXUIElement?) -> Bool {

@@ -22,7 +22,8 @@ enum Snap {
     Loading,
     /// The PNG (twice the size) and the CSS px it covers.
     Ready { file: PathBuf, w: u32, h: u32 },
-    Failed(String),
+    /// Why, and when (it is tried again a while later: a browser may have been installed since).
+    Failed(String, std::time::Instant),
 }
 
 thread_local! {
@@ -125,7 +126,13 @@ fn opener(env: &Env) -> OpenWith {
 /// A `show_image` call: the picture sized to the column, click to enlarge.
 pub(super) fn image_row(env: &Env, key: &str, s: &Shown) -> AnyElement {
     let c = env.c;
-    let max = (env.width.min(calc::MAX_WIDTH), calc::MAX_IMAGE_HEIGHT);
+    // In a desktop card (its own opener and height) the picture fills the card, caption below.
+    let card = env.open.is_some() && env.height > 0.0;
+    let max = if card {
+        (env.width, (env.height - if s.caption.is_some() { 34.0 } else { 6.0 }).max(60.0))
+    } else {
+        (env.width.min(calc::MAX_WIDTH), calc::MAX_IMAGE_HEIGHT)
+    };
     let group = SharedString::from(format!("cw-img-g-{key}"));
     let frame = |id: &str, w: f32, h: f32| div().id(SharedString::from(format!("{id}-{key}"))).group(group.clone()).relative().w(px(w)).h(px(h)).flex_shrink_0().rounded_lg().overflow_hidden().border_1().border_color(c.edge).bg(c.raised).cursor_pointer();
     let body = match (&s.file, s.file.as_deref().and_then(dims), &s.url) {
@@ -156,7 +163,9 @@ pub(super) fn image_row(env: &Env, key: &str, s: &Shown) -> AnyElement {
             .child(format!("{} isn't available any more", s.label))
             .into_any_element(),
     };
-    enter(env, key, div().w_full().py(px(if env.compact { 3.0 } else { 6.0 })).flex().flex_col().items_start().gap_1p5().child(body).children(caption(c, s.caption.as_deref())))
+    let row = div().w_full().py(px(if env.compact { 3.0 } else { 6.0 })).flex().flex_col().gap_1p5();
+    let row = if card { row.items_center() } else { row.items_start() };
+    enter(env, key, row.child(body).children(caption(c, s.caption.as_deref())))
 }
 
 /// Which snapshot a page shows now: the one for this width and theme, else its last one (scaled).
@@ -182,7 +191,7 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
     let c = env.c;
     let id = page_id(key, spec);
     let snap = if done { current(&id, &want_key(&id, env.width)) } else { Snap::Loading };
-    let max_w = env.width.min(calc::MAX_WIDTH);
+    let max_w = if env.open.is_some() { env.width } else { env.width.min(calc::MAX_WIDTH) };
     let group = SharedString::from(format!("cw-html-g-{key}"));
     let placeholder_h = spec.height.unwrap_or(160) as f32;
     let (view, page, show) = (env.view.clone(), spec.clone(), opener(env));
@@ -201,7 +210,7 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
         Snap::Loading => div().w(px(max_w)).h(px(placeholder_h)).flex().items_center().justify_center().gap_2().text_size(px(12.0)).text_color(c.muted)
             .child(spinner(c.muted, 14.0, SharedString::from(format!("cw-html-spin-{key}"))))
             .child(if done { "Rendering…" } else { "Writing the page…" }),
-        Snap::Failed(e) => div().w(px(max_w)).h(px(placeholder_h.min(120.0))).flex().flex_col().items_center().justify_center().gap_1().px_4().text_size(px(12.0)).text_color(c.muted)
+        Snap::Failed(e, _) => div().w(px(max_w)).h(px(placeholder_h.min(120.0))).flex().flex_col().items_center().justify_center().gap_1().px_4().text_size(px(12.0)).text_color(c.muted)
             .child("No preview here: click to open it interactive.")
             .child(div().text_size(px(11.0)).text_color(c.subtle).child(e)),
     };
@@ -257,7 +266,8 @@ pub(super) fn request_snapshot<T: 'static>(key: &str, spec: &HtmlSpec, width: f3
     let id = page_id(key, spec);
     let render_w = calc::render_width(width);
     let want = calc::snapshot_key(&id, &css, render_w);
-    if SNAPS.with(|s| s.borrow().contains_key(&want)) {
+    let retry = |s: &Snap| matches!(s, Snap::Failed(_, at) if at.elapsed() > std::time::Duration::from_secs(15));
+    if SNAPS.with(|s| s.borrow().get(&want).is_some_and(|snap| !retry(snap))) {
         return;
     }
     let cache = data_dir().join("chat-html-cache").join(format!("{want}.png"));
@@ -283,7 +293,7 @@ pub(super) fn request_snapshot<T: 'static>(key: &str, spec: &HtmlSpec, width: f3
         .and_then(|r| r);
         let snap = match result {
             Ok((file, w, h)) => Snap::Ready { file, w, h },
-            Err(e) => Snap::Failed(short_error(&e)),
+            Err(e) => Snap::Failed(short_error(&e), std::time::Instant::now()),
         };
         ready(&id, &want, snap);
         let _ = this.update(cx, |_, cx| cx.notify());
@@ -301,6 +311,11 @@ fn ready(id: &str, want: &str, snap: Snap) {
 
 fn short_error(e: &str) -> String {
     let e = e.lines().next().unwrap_or(e).trim();
+    if e == "no browser installed" {
+        // Previews use winfer's own headless Chrome (or an installed Chrome, Edge, Brave), not the
+        // browser the user browses with.
+        return "winfer's preview browser isn't downloaded yet: open winfer's browser panel and click Install (about 100 MB)".into();
+    }
     if e.chars().count() > 140 { format!("{}…", e.chars().take(140).collect::<String>()) } else { e.to_string() }
 }
 

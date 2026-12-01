@@ -109,7 +109,8 @@ impl CardView {
     }
 
     /// What the chat's picture and page rows need, outside a chat.
-    fn env(&self, c: Colors, width: f32, cx: &mut Context<Self>) -> Env {
+    /// `height`: the room the card's body has (pictures and pages fill the card, not a chat column).
+    fn env(&self, c: Colors, width: f32, height: f32, cx: &mut Context<Self>) -> Env {
         let (link, id) = (self.link.clone(), self.id);
         let open: OpenWith = Rc::new(move |target, cx| link.send(Act::Card(id, CardAct::Open(target)), cx));
         Env {
@@ -129,25 +130,26 @@ impl CardView {
             remote: false,
             born: Rc::new(HashMap::new()),
             width,
-            height: 0.0,
+            height,
             refs: None,
             open: Some(open),
         }
     }
 
-    fn content(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&self, c: Colors, window_h: f32, cx: &mut Context<Self>) -> AnyElement {
         let width = (self.model.width - 2.0 * PADDING as f32 - 2.0).max(120.0);
+        let height = (window_h - HEADER as f32 - PADDING as f32 - 2.0).max(80.0);
         let key = format!("desktop-card-{}", self.id);
         match &self.body {
             Body::Chart(report) => {
                 let style = crate::ui::viz::Style { c, mono: crate::fonts::mono(cx), scale: 1.0, width, on_export: None, on_copy: None };
                 crate::ui::viz::report(&style, &key, std::slice::from_ref(report)).into_any_element()
             }
-            Body::Image(shown) => crate::ui::media::image_row(&self.env(c, width, cx), &key, shown),
+            Body::Image(shown) => crate::ui::media::image_row(&self.env(c, width, height, cx), &key, shown),
             Body::Html(page) => {
                 let theme = crate::ui::media::page_theme(&c, &crate::fonts::sans(cx), &crate::fonts::mono(cx));
                 crate::ui::media::request_snapshot(&key, page, width, theme, cx);
-                crate::ui::media::html_row(&self.env(c, width, cx), &key, page, true)
+                crate::ui::media::html_row(&self.env(c, width, height, cx), &key, page, true)
             }
             Body::Text(markdown) => div().w_full().py_1().text_size(px(13.0)).text_color(c.fg)
                 .child(TextView::markdown(SharedString::from(key), markdown.clone()).style(crate::ui::code_view::md_style(c)).selectable(true))
@@ -158,8 +160,9 @@ impl CardView {
 }
 
 impl Render for CardView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(&self.model.theme);
+        let window_h = f32::from(window.viewport_size().height);
         let pinned = self.model.pinned;
         // Reports, pages and pictures say what they are themselves.
         let title = matches!(self.model.content.kind, Kind::Card | Kind::Text).then(|| self.model.content.title());
@@ -183,7 +186,7 @@ impl Render for CardView {
                 this.pressed = true;
                 this.send(CardAct::Press, cx);
             }));
-        let content = self.content(c, cx);
+        let content = self.content(c, window_h, cx);
         div()
             .id("card")
             .group("card")
