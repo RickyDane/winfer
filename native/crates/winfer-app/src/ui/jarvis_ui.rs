@@ -36,6 +36,10 @@ pub(super) enum Origin {
 pub(super) struct Card {
     pub request: ConfirmRequest,
     pub origin: Origin,
+    /// What the grant is looked up by when the call comes again: the action as the app sends
+    /// it. The helper's request is about the action it resolved at the screen (the element's
+    /// label, app, address filled in), whose fingerprint the app never sees.
+    pub key: Fingerprint,
 }
 
 /// What the gate says about a call.
@@ -174,9 +178,9 @@ impl Approvals {
         self.grants.push((fp, id, origin));
     }
 
-    fn add_card(&mut self, request: ConfirmRequest, origin: Origin) {
-        self.cards.retain(|c| c.request.id != request.id && c.request.fingerprint != request.fingerprint);
-        self.cards.push(Card { request, origin });
+    fn add_card(&mut self, request: ConfirmRequest, origin: Origin, key: Fingerprint) {
+        self.cards.retain(|c| c.request.id != request.id && c.request.fingerprint != request.fingerprint && c.key != key);
+        self.cards.push(Card { request, origin, key });
     }
 
     fn prune(&mut self, now: u64) {
@@ -205,7 +209,8 @@ impl Approvals {
             },
             Verdict::Ask(r) => {
                 let text = ask_text(&r);
-                self.add_card(r, Origin::App);
+                let key = r.fingerprint.clone();
+                self.add_card(r, Origin::App, key);
                 Gate::Reply(text)
             }
             Verdict::Deny(d) => Gate::Reply(denied_text(&d)),
@@ -218,14 +223,14 @@ impl Approvals {
         self.take_grant(&action.fingerprint(), Origin::Helper)
     }
 
-    /// The helper's verdict on a computer action: `None` go ahead; else what the model is told
-    /// (a question becomes a card).
-    pub fn helper_verdict(&mut self, verdict: Verdict) -> Option<String> {
+    /// The helper's verdict on the computer action `action` (as the app sends it): `None` go
+    /// ahead; else what the model is told (a question becomes a card).
+    pub fn helper_verdict(&mut self, verdict: Verdict, action: &ProposedAction) -> Option<String> {
         match verdict {
             Verdict::Allow(_) => None,
             Verdict::Ask(r) => {
                 let text = ask_text(&r);
-                self.add_card(r, Origin::Helper);
+                self.add_card(r, Origin::Helper, action.fingerprint());
                 Some(text)
             }
             Verdict::Deny(d) => Some(denied_text(&d)),
@@ -239,7 +244,7 @@ impl Approvals {
         let turn = self.turn_info();
         let grant = self.helper_grant(action, now);
         if grant.is_none()
-            && let Some(text) = self.helper_verdict(helper.check(action, &turn)?)
+            && let Some(text) = self.helper_verdict(helper.check(action, &turn)?, action)
         {
             return Ok(text);
         }
@@ -311,7 +316,7 @@ impl Approvals {
             Origin::App => self.policy.broker.confirm(&card.request.id, channel, now)?.id,
             Origin::Helper => helper.confirm(&card.request.id, channel)?,
         };
-        self.keep_grant(card.request.fingerprint.clone(), id, card.origin);
+        self.keep_grant(card.key.clone(), id, card.origin);
         Ok(())
     }
 
@@ -661,8 +666,19 @@ mod tests {
         }
     }
 
+    /// As the real helper does, it fills in what it finds on screen before deciding.
+    fn resolved(action: &ProposedAction) -> ProposedAction {
+        let mut a = action.clone();
+        if let ProposedAction::Computer(c) = &mut a {
+            c.target.label = Some("Send".into());
+            c.target.bundle_id = Some("com.apple.mail".into());
+        }
+        a
+    }
+
     impl HelperTool for FakeHelper {
         fn check(&mut self, action: &ProposedAction, _: &TurnInfo) -> Result<Verdict, String> {
+            let action = &resolved(action);
             let mut p = Policy::default();
             let v = p.check(action, &Turn::default(), 0);
             if let Verdict::Ask(r) = &v {
@@ -671,6 +687,7 @@ mod tests {
             Ok(v)
         }
         fn perform(&mut self, action: &ProposedAction, _: &TurnInfo, grant: Option<GrantId>) -> Result<Response, String> {
+            let action = &resolved(action);
             if let Some(g) = grant {
                 let i = self.grants.iter().position(|(x, _)| *x == g).ok_or("no grant")?;
                 let (_, fp) = self.grants.remove(i);

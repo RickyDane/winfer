@@ -193,7 +193,7 @@ impl Root {
                 Response::Verdict(v) => {
                     return this
                         .update_in(cx, |this, window, cx| {
-                            let text = this.desktop.jarvis.helper_verdict(v).unwrap_or_default();
+                            let text = this.desktop.jarvis.helper_verdict(v, &action).unwrap_or_default();
                             this.jarvis_show_cards(window, cx);
                             cx.notify();
                             Ok(text)
