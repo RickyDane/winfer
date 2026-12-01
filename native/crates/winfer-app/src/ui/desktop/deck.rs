@@ -55,6 +55,19 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
             "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) },
             "replace": { "type": "string", "description": "Replace an existing desktop card in place instead of spawning a duplicate: pass a card id from desktop_list / a prior desktop_show (e.g. \"c3\"), or \"latest\" to replace the most recent unpinned card of the same kind. Always set this when revising or tweaking an existing visualization, chart or briefing." }
         }, "required": ["kind", "spec"] } }),
+        json!({ "name": "desktop_diagram", "description": "Draw a stylized HUD diagram on the desktop instantly and deterministically (no hand-written HTML/SVG): cyan glass nodes, animated draw-in and signal pulses, auto-sized. PREFER this over desktop_show html for flowcharts, Mermaid diagrams, sequence diagrams, timelines, mindmaps, layered architectures and comparisons. Draw while speaking: say your first 1-2 sentences BEFORE calling it so your voice starts while the diagram draws. kind + spec: flowchart ({ nodes: [{ id, label, sub?, kind?: core|service|data|decision|external, group? }], edges: [{ from, to, label?, style?: solid|dashed|animated }], direction?: LR|TD }), mermaid (mermaid: \"flowchart LR\\nA-->B\" | graph | stateDiagram-v2 | sequenceDiagram, as top-level `mermaid` or spec string), sequence ({ actors: [str], steps: [{ from, to, label, style?: sync|async|reply|note }] }), timeline ({ events: [{ date, title, detail?, highlight? }], orientation?: horizontal|vertical }), mindmap ({ root: { label, sub?, children: [{ label, children? }] } }), layers ({ layers: [{ name, detail?, items?: [str], accent?: cyan|amber|green }] }), comparison ({ columns: [{ title, subtitle?, highlight?, items: [{ label, value, tone?: good|warn|bad|neutral }] }] }). To revise a diagram pass replace (a card id or \"latest\") so versions don't pile up.", "inputSchema": { "type": "object", "properties": {
+            "kind": { "type": "string", "enum": ["flowchart", "mermaid", "sequence", "timeline", "mindmap", "layers", "comparison"] },
+            "title": { "type": "string", "description": "Optional heading" },
+            "subtitle": { "type": "string", "description": "Optional line under the heading (alias: tag)" },
+            "tag": { "type": "string" },
+            "spec": { "type": "object", "description": "The diagram, by kind (see the tool description); may carry `mermaid` instead" },
+            "mermaid": { "type": "string", "description": "Mermaid text for kind mermaid / flowchart / sequence" },
+            "position": position.clone(),
+            "screen": screen.clone(),
+            "pin": { "type": "boolean", "description": "Keep it until closed, also after a restart" },
+            "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) },
+            "replace": { "type": "string", "description": "Replace an existing card in place: a card id (\"c3\") or \"latest\". Always set when revising." }
+        }, "required": ["kind"] } }),
         json!({ "name": "desktop_list", "description": "List the cards on the user's desktop (id, kind, title, pinned, screen, position) and their screens.", "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "desktop_close", "description": "Close desktop cards: one by id, or all that aren't pinned (\"clean up\", \"räum auf\").", "inputSchema": { "type": "object", "properties": {
             "id": id.clone(),
@@ -68,7 +81,7 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
 }
 
 pub(in crate::ui) fn is_desktop_tool(name: &str) -> bool {
-    matches!(name, "desktop_show" | "desktop_list" | "desktop_close" | "desktop_move")
+    matches!(name, "desktop_show" | "desktop_diagram" | "desktop_list" | "desktop_close" | "desktop_move")
 }
 
 struct CardWindow {
@@ -153,6 +166,10 @@ impl Root {
                 }
                 Err(e) => Err(e),
             },
+            "desktop_diagram" => cards::parse_diagram(a).and_then(|(wanted, options)| match wanted {
+                Wanted::Content(content) => self.add_card(content, &options, cx),
+                Wanted::Image(_) => Err("a diagram is never an image".into()),
+            }),
             "desktop_list" => Ok(self.cards_text(cx)),
             "desktop_close" => cards::parse_close(a).and_then(|what| match what {
                 Close::Unpinned => Ok(format!("Closed {} unpinned card(s).", self.tidy_cards(cx))),
@@ -705,6 +722,19 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::{At, Rect, agent_tools, hover_clear_candidates};
+
+    #[test]
+    fn desktop_diagram_tool_is_exposed_and_routed() {
+        let tools = agent_tools();
+        let t = tools.iter().find(|t| t["name"] == "desktop_diagram").expect("desktop_diagram");
+        let kinds = t["inputSchema"]["properties"]["kind"]["enum"].as_array().unwrap();
+        assert_eq!(kinds.len(), 7);
+        for p in ["spec", "mermaid", "replace", "pin", "ttl", "position", "screen", "title", "subtitle", "tag"] {
+            assert!(t["inputSchema"]["properties"].get(p).is_some(), "{p}");
+        }
+        assert!(super::is_desktop_tool("desktop_diagram"));
+        assert!(t["description"].as_str().unwrap().contains("BEFORE calling"));
+    }
 
     #[test]
     fn desktop_show_schema_exposes_fullscreen_click_through_and_dimensions() {

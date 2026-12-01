@@ -10,6 +10,7 @@
 pub mod capture;
 pub mod cards;
 pub mod control;
+pub mod diagrams;
 pub mod helper;
 pub mod draw;
 pub mod guard;

@@ -230,6 +230,7 @@ mod tests {
         assert!(admits("desktop_show", &json!({ "kind": "web", "spec": { "url": "https://fast.com" } }), &[]).is_err());
         assert!(admits("desktop_show", &json!({ "kind": "image", "spec": { "url": "https://example.com/a.png" } }), &[]).is_err());
         assert!(admits("desktop_show", &json!({ "kind": "text", "spec": { "text": "local note" } }), &[]).is_ok());
+        assert!(admits("desktop_diagram", &json!({ "kind": "flowchart", "spec": { "nodes": [{ "id": "a" }] } }), &[]).is_ok());
         let listed = CapabilityProfile::local(false).allow_list().join(",");
         for (tool, offered) in [("ask_user", true), ("memory_search", true), ("calendar_events", true), ("calendar_create_event", false), ("bg", false), ("run_with_secrets", false)] {
             assert_eq!(net_lock::listed(&listed, tool), offered, "{tool}");
