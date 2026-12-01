@@ -37,6 +37,33 @@ pub(super) struct VoiceFacts {
     pub answered: Option<String>,
 }
 
+/// What pressing the voice shortcut, wave button, or bubble does in the current `VoiceUi` state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToggleAction {
+    StartListening,
+    FinishCapture,
+    Ignore,
+}
+
+impl VoiceUi {
+    /// Decides what `toggle_voice` does: while idle, thinking, working, or speaking it starts
+    /// listening (steering if a turn is running); while actively listening (or mid-utterance in
+    /// follow-up) it finishes capture and sends; while transcribing it waits.
+    fn toggle_action(&self) -> ToggleAction {
+        match self.ear {
+            Ear::Listening { follow_up: false } => ToggleAction::FinishCapture,
+            Ear::Listening { follow_up: true } if !self.heard.trim().is_empty() => ToggleAction::FinishCapture,
+            Ear::Transcribing => ToggleAction::Ignore,
+            Ear::Off | Ear::Listening { follow_up: true } => ToggleAction::StartListening,
+        }
+    }
+
+    /// Whether a voice turn is actively running (thinking, working, streaming, or still speaking
+    /// before the post-answer follow-up window opens).
+    fn active_turn(&self, audible: bool) -> bool {
+        self.talk.open() || self.follow.armed() || (self.active && audible)
+    }
+}
 #[derive(Default)]
 pub(super) struct VoiceUi {
     ear: Ear,
@@ -181,13 +208,27 @@ impl Root {
         self.voice.active || self.voice.ear != Ear::Off
     }
 
-    /// The shortcut and the wave button: listen; while listening, that's the end of the request;
-    /// while Jarvis speaks, it stops and listens.
+    /// Whether a voice turn is actively running or speaking (for continuous/wake mid-turn
+    /// steering, when the turn was addressed to Jarvis).
+    pub(super) fn voice_active_turn(&self) -> bool {
+        let audible = crate::spoken::live_active() || crate::playback::is_playing();
+        self.voice.active_turn(audible)
+    }
+
+    /// Tells the wake listener whether an addressed voice turn is actively running so Wake mode
+    /// can hear mid-turn steers without repeating the wake phrase.
+    pub(super) fn sync_wake_active_turn(&self) {
+        let active = !self.listen_is_overheard() && self.voice_active_turn();
+        crate::wake::set_active_turn(active);
+    }
+
+    /// The shortcut, wave button, and bubble: starts listening (steering while Jarvis is busy or
+    /// speaking); while listening, finishes capture and sends what was heard.
     pub(super) fn toggle_voice(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        match self.voice.ear {
-            Ear::Listening { follow_up: false } => self.voice_finish_capture(cx),
-            Ear::Transcribing => {}
-            _ => self.voice_start_listening(false, cx),
+        match self.voice.toggle_action() {
+            ToggleAction::FinishCapture => self.voice_finish_capture(cx),
+            ToggleAction::Ignore => {}
+            ToggleAction::StartListening => self.voice_start_listening(false, cx),
         }
     }
 
@@ -597,6 +638,7 @@ impl Root {
                 crate::wake::cue();
             }
         }
+        self.sync_wake_active_turn();
         cx.notify();
         true
     }
@@ -618,8 +660,11 @@ impl Root {
 
     /// Listening ended with nothing sent to Home (quiet timeout, bare wake phrase, barge-in
     /// without a request, or mic muted): if active speech was interrupted, cut the reply;
-    /// otherwise resume any held turn cleanly.
+    /// otherwise resume any held turn cleanly. Ignored while push-to-talk capture is open.
     pub(super) fn voice_capture_empty(&mut self, cx: &mut Context<Self>) {
+        if self.voice.ear != Ear::Off {
+            return;
+        }
         if std::mem::take(&mut self.voice.interrupted_speech) {
             self.voice_barge_in();
         } else {
@@ -653,7 +698,7 @@ impl Root {
 
     /// Whether the app is currently capturing or expecting a spoken request.
     fn voice_capturing(&self) -> bool {
-        self.voice.ear != Ear::Off || self.wake_hearing() || self.listen_following()
+        self.voice.ear != Ear::Off || self.wake_capturing() || self.listen_following()
     }
 
     /// Stops Jarvis's voice and whatever of its reply is still to come.
@@ -662,6 +707,7 @@ impl Root {
         crate::playback::stop_all();
         crate::spoken::live_cut();
         self.voice.talk.cut();
+        crate::wake::set_active_turn(false);
     }
 
     /// Speaks `pieces` of a reply in their language's voice (dropped once the user talks over
@@ -706,6 +752,7 @@ impl Root {
                 }
             }
         }
+        self.sync_wake_active_turn();
         cx.notify();
         end.origin
     }
@@ -737,12 +784,13 @@ impl Root {
             } else if self.listen_held().is_none() {
                 self.voice_start_listening(true, cx);
             }
-        } else if self.voice.active && self.voice.ear == Ear::Off && !self.wake_hearing() && !self.voice.talk.open() && !audible && !busy && !self.voice.follow.armed() {
+        } else if self.voice.active && self.voice.ear == Ear::Off && !self.wake_capturing() && !self.voice.talk.open() && !audible && !busy && !self.voice.follow.armed() {
             self.voice.active = false;
             cx.notify();
         } else if self.voice.active {
             cx.notify();
         }
+        self.sync_wake_active_turn();
     }
 
     /// Home's `end_voice_mode`: the user said goodbye. What Home still says is heard, then the
@@ -752,6 +800,7 @@ impl Root {
             return "Voice mode isn't on.".into();
         }
         self.voice.follow.close();
+        crate::wake::set_active_turn(false);
         if self.voice.ear != Ear::Off {
             self.voice.epoch += 1;
             self.voice_end_capture();
@@ -834,10 +883,49 @@ fn whole(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, VoiceUi};
+    use super::{Ear, Origin, ToggleAction, VoiceUi};
     use crate::code::protocol::{Cmd, Ev};
     use crate::code::state::CodeState;
     use crate::voice::stream::VOICE_PREFIX;
+
+    #[test]
+    fn toggle_voice_starts_listening_to_steer_while_busy_or_speaking() {
+        let mut state = CodeState::default();
+        let mut voice = VoiceUi::default();
+
+        // Idle -> starts listening.
+        assert_eq!(voice.toggle_action(), ToggleAction::StartListening);
+
+        // Busy / thinking (active = true, talk.open() = true, ear = Off) -> starts listening to steer (never cancels!).
+        state.submit(&format!("{VOICE_PREFIX} show me a black hole"), &[], None);
+        voice.talk.asked(&state.items, false);
+        voice.active = true;
+        assert!(voice.active_turn(false));
+        assert_eq!(voice.toggle_action(), ToggleAction::StartListening);
+
+        // Actively speaking after TurnDone (follow armed / audible) -> starts listening to steer.
+        state.apply(Ev::TurnStart);
+        state.apply(Ev::Text { id: "t1".into(), text: "Simulation is ready.".into() });
+        state.apply(Ev::TurnDone);
+        voice.talk.turn_ended(&state.items, false);
+        voice.follow.arm();
+        assert!(voice.active_turn(true));
+        assert_eq!(voice.toggle_action(), ToggleAction::StartListening);
+
+        // While actively listening (push-to-talk) -> finishes capture and sends the steer.
+        voice.ear = Ear::Listening { follow_up: false };
+        assert_eq!(voice.toggle_action(), ToggleAction::FinishCapture);
+
+        // While in follow-up window: empty restarts explicit capture; with heard text finishes and sends.
+        voice.ear = Ear::Listening { follow_up: true };
+        assert_eq!(voice.toggle_action(), ToggleAction::StartListening);
+        voice.heard = "and check my calendar".into();
+        assert_eq!(voice.toggle_action(), ToggleAction::FinishCapture);
+
+        // While transcribing -> waits.
+        voice.ear = Ear::Transcribing;
+        assert_eq!(voice.toggle_action(), ToggleAction::Ignore);
+    }
 
     #[test]
     fn voice_steer_while_busy_sends_steer_and_speaks_full_reply() {

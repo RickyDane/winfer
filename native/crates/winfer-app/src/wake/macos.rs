@@ -1,9 +1,8 @@
 //! The Rust side of `listener.swift`: a boxed [`Listener`] goes over as the callbacks' context and is
 //! freed on the listener's `ended` event. Swift calls both callbacks on its own serial queue.
 
-use super::Event;
-use super::detect::{Action, Detector, Feed};
-use super::segment::Segmenter;
+use super::{Ears, Event};
+use super::detect::{Action, Feed};
 use std::ffi::{CStr, CString, c_char, c_void};
 
 type EventCallback = extern "C" fn(*mut c_void, i32, u64, *const c_char);
@@ -25,37 +24,6 @@ struct Listener {
     pause: std::time::Duration,
     continuous: bool,
     ears: parking_lot::Mutex<Ears>,
-}
-
-/// What decides about the buffers and transcripts: waiting for the phrase, or cutting utterances.
-enum Ears {
-    Wake(Detector),
-    Continuous(Segmenter),
-}
-
-impl Ears {
-    fn new(phrase: &str, pause: std::time::Duration, twice: bool, continuous: bool) -> Self {
-        if continuous { Ears::Continuous(Segmenter::new(pause, twice)) } else { Ears::Wake(Detector::new(phrase).with_pause(pause).hearing_twice(twice)) }
-    }
-
-    fn level(&mut self, rms: f32, secs: f32, playing: bool) -> (Feed, Option<Action>) {
-        match self {
-            Ears::Wake(d) => d.level(rms, secs, playing),
-            Ears::Continuous(s) => s.level(rms, secs, playing),
-        }
-    }
-
-    fn text(&mut self, task: u64, text: &str, last: bool) -> Option<Action> {
-        match self {
-            Ears::Wake(d) => d.text(task, text, last),
-            Ears::Continuous(s) => s.text(task, text, last),
-        }
-    }
-
-    /// A request to winfer is being heard.
-    fn capturing(&self) -> bool {
-        matches!(self, Ears::Wake(d) if d.capturing())
-    }
 }
 
 impl Listener {
@@ -121,7 +89,7 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
     let l = unsafe { &*(ctx as *const Listener) };
     let playing = crate::playback::is_playing();
     let mut ears = l.ears.lock();
-    let (feed, action) = ears.level(rms, secs, playing);
+    let (feed, action) = ears.level(rms, secs, playing, super::active_turn());
     // The user is saying what they need: whatever starts playing now (a spoken update) waits.
     if playing && ears.capturing() {
         crate::playback::stop_all();

@@ -179,17 +179,28 @@ impl Root {
         self.listen.session.following(Instant::now())
     }
 
-    /// Continuous listening heard something.
+    /// True while the current or just-finished turn is an overheard (`Authority::AnswerOnly`) one.
+    pub(super) fn listen_is_overheard(&self) -> bool {
+        self.listen.overheard || self.listen.restricted.is_some()
+    }
+
+    /// Continuous listening (or Wake mode during an active addressed turn) heard something.
     pub(super) fn listen_heard(&mut self, u: crate::wake::Utterance, cx: &mut Context<Self>) {
-        if self.listen_mode(cx) != Mode::Continuous || mic::muted() || self.listen_held().is_some() {
+        let mode = self.listen_mode(cx);
+        let active_turn = !self.listen.overheard && self.listen.restricted.is_none() && self.voice_active_turn();
+        let mid_turn_wake = mode == Mode::Wake && active_turn;
+        if (mode != Mode::Continuous && !mid_turn_wake) || mic::muted() || self.listen_held().is_some() {
             return;
         }
         let prefs = self.listen_prefs(cx);
         let (phrase, terms) = (self.wake_phrase(cx), self.speech_terms(cx));
         // What Jarvis said last and what he's writing (and saying) now: his own voice coming back.
-        let writing = self.home_model(CONDUCTOR).and_then(|m| super::home::answer_of(&m.read(cx).state.items));
+        let writing = self.home_model(CONDUCTOR).and_then(|m| {
+            let items = &m.read(cx).state.items;
+            super::home::answer_of(items).or_else(|| super::home::ended_answer(items).1)
+        });
         let said = [self.voice_facts().answered, writing].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        let context = listen::Context { now: Instant::now(), clock: super::home::now_secs(), phrase: &phrase, terms: &terms, said_by_jarvis: &said };
+        let context = listen::Context { now: Instant::now(), clock: super::home::now_secs(), phrase: &phrase, terms: &terms, said_by_jarvis: &said, active_turn };
         let heard = self.listen.session.hear(&u, &prefs, &context);
         // Development aid: the decision and its latency, never the words.
         #[cfg(debug_assertions)]
@@ -253,7 +264,12 @@ impl Root {
                     self.listen_submit(&text, score, signals, authority, cx);
                 }
             }
-            Heard::Offered => self.voice_capture_empty(cx),
+            Heard::Offered => {
+                if mid_turn_wake {
+                    self.listen.session.offer = None;
+                }
+                self.voice_capture_empty(cx);
+            }
         }
         cx.notify();
     }

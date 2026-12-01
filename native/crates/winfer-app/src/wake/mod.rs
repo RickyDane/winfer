@@ -17,6 +17,83 @@ pub mod segment;
 
 pub use segment::Utterance;
 
+use detect::{Action, Detector, Feed};
+use segment::Segmenter;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Whether an addressed voice turn is actively running: lets Wake mode segment mid-turn steers
+/// without requiring the wake phrase to be repeated (still filtered locally by `crate::listen`).
+static ACTIVE_TURN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_active_turn(active: bool) {
+    ACTIVE_TURN.store(active, Ordering::SeqCst);
+}
+
+pub fn active_turn() -> bool {
+    ACTIVE_TURN.load(Ordering::SeqCst)
+}
+
+/// What decides about audio buffers and transcripts: waiting for the wake phrase (switching to
+/// utterance segmentation while an addressed turn is actively running), or continuous listening.
+#[allow(dead_code)]
+pub(crate) enum Ears {
+    Wake {
+        detector: Box<Detector>,
+        segmenter: Segmenter,
+        mid_turn: bool,
+        pause: Duration,
+        twice: bool,
+    },
+    Continuous(Segmenter),
+}
+
+#[allow(dead_code)]
+impl Ears {
+    pub(crate) fn new(phrase: &str, pause: Duration, twice: bool, continuous: bool) -> Self {
+        if continuous {
+            Ears::Continuous(Segmenter::new(pause, twice))
+        } else {
+            Ears::Wake {
+                detector: Box::new(Detector::new(phrase).with_pause(pause).hearing_twice(twice)),
+                segmenter: Segmenter::new(pause, twice),
+                mid_turn: false,
+                pause,
+                twice,
+            }
+        }
+    }
+
+    pub(crate) fn level(&mut self, rms: f32, secs: f32, playing: bool, active_turn: bool) -> (Feed, Option<Action>) {
+        match self {
+            Ears::Wake { detector, segmenter, mid_turn, pause, twice } => {
+                if active_turn && !*mid_turn && !detector.capturing() {
+                    *mid_turn = true;
+                    *segmenter = Segmenter::new(*pause, *twice);
+                } else if !active_turn && *mid_turn && !segmenter.active() {
+                    *mid_turn = false;
+                }
+                if *mid_turn { segmenter.level(rms, secs, playing) } else { detector.level(rms, secs, playing) }
+            }
+            Ears::Continuous(s) => s.level(rms, secs, playing),
+        }
+    }
+
+    pub(crate) fn text(&mut self, task: u64, text: &str, last: bool) -> Option<Action> {
+        match self {
+            Ears::Wake { detector, segmenter, mid_turn, .. } => {
+                if *mid_turn { segmenter.text(task, text, last) } else { detector.text(task, text, last) }
+            }
+            Ears::Continuous(s) => s.text(task, text, last),
+        }
+    }
+
+    /// A wake-phrase request is actively being heard (playback should give way).
+    pub(crate) fn capturing(&self) -> bool {
+        matches!(self, Ears::Wake { detector, mid_turn: false, .. } if detector.capturing())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Listening for the phrase (again).
@@ -112,4 +189,47 @@ fn set_paused(paused: bool) {
     macos::set_paused(paused);
     #[cfg(not(target_os = "macos"))]
     let _ = paused;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_ears_segments_mid_turn_steers_without_wake_phrase_and_returns_to_strict_wake() {
+        let mut ears = Ears::new("Hey Jarvis", Duration::from_secs(2), false, false);
+        // Idle: speech without the wake phrase is ignored.
+        for _ in 0..10 {
+            assert_eq!(ears.level(0.05, 0.1, false, false).1, None);
+        }
+        assert_eq!(ears.text(1, "and what's next on my calendar?", true), None);
+
+        // Active addressed turn: switches to utterance segmentation so mid-turn steers are heard
+        // directly without repeating "Hey Jarvis" or clicking the bubble.
+        for _ in 0..20 {
+            ears.level(0.002, 0.1, false, true);
+        }
+        for _ in 0..8 {
+            ears.level(0.05, 0.1, false, true);
+        }
+        assert_eq!(ears.text(2, "Oh, and could you tell me what's next on my calendar?", true), None);
+        let mut got = None;
+        for _ in 0..30 {
+            if let Some(a) = ears.level(0.002, 0.1, false, true).1 {
+                got = Some(a);
+                break;
+            }
+        }
+        match got {
+            Some(Action::Utterance(u)) => assert_eq!(u.text, "Oh, and could you tell me what's next on my calendar?"),
+            other => panic!("expected mid-turn utterance, got {other:?}"),
+        }
+
+        // Turn over: returns to strict wake-phrase-only detection.
+        for _ in 0..10 {
+            assert_eq!(ears.level(0.05, 0.1, false, false).1, None);
+        }
+        assert_eq!(ears.text(3, "still talking without wake phrase", true), None);
+        assert_eq!(ears.text(4, "Hey Jarvis, status", false), Some(Action::Woke("status".into())));
+    }
 }

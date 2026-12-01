@@ -61,7 +61,7 @@ const GREETINGS: &[&str] = &["hey", "hay", "hei", "hej", "hi", "hallo", "hello",
 /// After the name without a comma, these make it the subject of a statement.
 const THIRD_VERBS: &[&str] = &["ist", "hat", "kann", "wird", "soll", "sollte", "will", "war", "macht", "sagt", "meint", "muss", "könnte", "würde", "versteht", "hört", "is", "has", "can", "will", "does", "was", "says", "would", "should", "could", "isn't", "isnt", "doesn't", "doesnt", "keeps", "just", "really"];
 /// Skipped to find what a sentence starts with.
-const FILLERS: &[&str] = &["hey", "hallo", "hi", "ok", "okay", "also", "und", "so", "dann", "mal", "bitte", "please", "ähm", "äh", "um", "uh", "and", "then", "now", "jetzt", "ja", "nein", "yes", "no"];
+const FILLERS: &[&str] = &["hey", "hallo", "hi", "ok", "okay", "also", "und", "so", "dann", "mal", "bitte", "please", "ähm", "äh", "um", "uh", "oh", "ach", "and", "then", "now", "jetzt", "ja", "nein", "yes", "no"];
 /// Imperatives a request starts with.
 const IMPERATIVES: &[&str] = &[
     "zeig", "zeige", "öffne", "öffnet", "starte", "start", "mach", "mache", "stopp", "stoppe", "schließ", "schließe", "merge", "merg", "mergen", "committe", "pushe", "lies", "lese", "sag", "sage", "gib", "prüf", "prüfe", "check", "checke", "such", "suche", "erstelle", "erzeuge", "lösch", "lösche", "beende", "brich", "frag", "frage", "fass", "fasse", "erklär", "erkläre", "schick", "schicke", "erinner", "erinnere", "merk", "wechsel", "wechsle", "zoome", "archiviere", "aktualisiere", "installiere", "führ", "führe", "lass", "leg", "setz", "setze", "räum",

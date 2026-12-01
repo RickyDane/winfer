@@ -286,6 +286,10 @@ pub struct Context<'a> {
     pub phrase: &'a str,
     pub terms: &'a [String],
     pub said_by_jarvis: &'a str,
+    /// An addressed (`Authority::Full`) voice turn is actively running (thinking, running tools,
+    /// or speaking its answer): the user can steer mid-turn without repeating the wake phrase.
+    /// Never true for an overheard (`Authority::AnswerOnly`) turn.
+    pub active_turn: bool,
 }
 
 /// What the running app remembers while listening; nothing of it is saved.
@@ -327,7 +331,7 @@ impl Session {
             return Heard::Command(Command::Unwatch(how));
         }
         let began = c.now.checked_sub(Duration::from_secs_f32(u.elapsed.clamp(0.0, 120.0))).unwrap_or(c.now);
-        let follow_up = self.following(began);
+        let follow_up = self.following(began) || c.active_turn;
         while self.others.front().is_some_and(|t| c.now.duration_since(*t) > RECENT) {
             self.others.pop_front();
         }
@@ -339,7 +343,7 @@ impl Session {
         let rest = addressee::without_name(&u.text, c.phrase);
         // Stopping needs no score: nothing leaves the machine for it. Over playback it takes the
         // name or a clearly louder voice (then `playback` is false), not just any "stop".
-        if !signals.echo && (signals.named || follow_up) && !rest.is_empty() && dismissal(&rest) {
+        if !signals.echo && (signals.named || (follow_up && !u.playback)) && !rest.is_empty() && dismissal(&rest) {
             self.end_follow();
             return Heard::Stop;
         }
@@ -348,7 +352,7 @@ impl Session {
             self.follow(c.now);
             return Heard::Attention;
         }
-        let shadow = prefs.shadowing(c.clock);
+        let shadow = !c.active_turn && prefs.shadowing(c.clock);
         let would = score >= threshold;
         if would && !shadow && !self.offer_only {
             if signals.named {
@@ -358,7 +362,8 @@ impl Session {
             self.end_follow();
             return Heard::Answer { text: u.text.clone(), score, signals };
         }
-        if score < OFFER {
+        // Jarvis's own voice (echo/playback) isn't other people talking in the room.
+        if score < OFFER && !signals.echo && !u.playback {
             self.others.push_back(c.now);
         }
         // The shadow run shows only what it would have answered.
@@ -398,7 +403,7 @@ mod tests {
     fn heard(s: &mut Session, prefs: &Prefs, now: Instant, text: &str) -> Heard {
         let u = Utterance { text: text.into(), elapsed: 2.0, rms: 0.05, playback: false, gap: Some(10.0) };
         let terms = ears::context_terms("Hey Jarvis", &[]);
-        s.hear(&u, prefs, &Context { now, clock: 1000 * DAY, phrase: "Hey Jarvis", terms: &terms, said_by_jarvis: "" })
+        s.hear(&u, prefs, &Context { now, clock: 1000 * DAY, phrase: "Hey Jarvis", terms: &terms, said_by_jarvis: "", active_turn: false })
     }
 
     fn live() -> Prefs {
@@ -541,10 +546,62 @@ mod tests {
         let (mut s, p) = (Session::default(), live());
         heard(&mut s, &p, now, "Jarvis, welche Agents laufen?");
         let u = Utterance { text: "Jarvis, öffne den Browser".into(), elapsed: 1.0, rms: 0.01, playback: false, gap: Some(10.0) };
-        let ctx = Context { now, clock: 1000 * DAY, phrase: "Hey Jarvis", terms: &[], said_by_jarvis: "" };
+        let ctx = Context { now, clock: 1000 * DAY, phrase: "Hey Jarvis", terms: &[], said_by_jarvis: "", active_turn: false };
         assert_eq!(s.hear(&u, &p, &ctx), Heard::Offered);
         heard(&mut s, &p, now, "Wie war dein Wochenende?");
         let u = Utterance { text: "Zeig mir den Diff".into(), elapsed: 1.0, rms: 0.05, playback: false, gap: Some(0.4) };
         assert_eq!(s.hear(&u, &p, &ctx), Heard::Nothing);
+    }
+
+    #[test]
+    fn mid_turn_continuous_steer_without_repeating_wake_phrase() {
+        let now = Instant::now();
+        let (mut s, p) = (Session::default(), live());
+        let terms = ears::context_terms("Hey Jarvis", &[]);
+        // 1. User initiates an addressed turn.
+        let first = heard(&mut s, &p, now, "Hey Jarvis, show me a simulation of a black hole");
+        assert!(matches!(&first, Heard::Answer { signals, .. } if Authority::of(signals) == Authority::Full), "{first:?}");
+        // Session's own follow-up window is closed after Answer, but the addressed turn is actively running.
+        assert!(!s.following(now));
+
+        // 2. Mid-turn steer without repeating "Hey Jarvis" succeeds with Full authority.
+        let active_ctx = Context {
+            now: now + Duration::from_secs(3),
+            clock: 1000 * DAY,
+            phrase: "Hey Jarvis",
+            terms: &terms,
+            said_by_jarvis: "Your black hole simulation is loading right now.",
+            active_turn: true,
+        };
+        let steer1 = Utterance { text: "Oh, and could you tell me what's next on my calendar?".into(), elapsed: 2.0, rms: 0.05, playback: false, gap: Some(3.0) };
+        let h1 = s.hear(&steer1, &p, &active_ctx);
+        assert!(matches!(&h1, Heard::Answer { signals, .. } if Authority::of(signals) == Authority::Full), "{h1:?}");
+
+        // 3. Even without "could you" or "?", "Oh, and tell me..." is recognized as a full-authority steer (even at Careful sensitivity).
+        let careful = Prefs { sensitivity: Sensitivity::Careful, ..live() };
+        let steer2 = Utterance { text: "Oh, and tell me what's next on my calendar".into(), elapsed: 2.0, rms: 0.05, playback: false, gap: Some(2.0) };
+        let h2 = s.hear(&steer2, &careful, &active_ctx);
+        assert!(matches!(&h2, Heard::Answer { signals, .. } if Authority::of(signals) == Authority::Full), "{h2:?}");
+
+        // 4. Jarvis's own voice coming back during the active turn is still filtered out as echo.
+        let echo = Utterance { text: "Your black hole simulation is loading right now".into(), elapsed: 2.0, rms: 0.05, playback: false, gap: Some(1.0) };
+        assert_eq!(s.hear(&echo, &p, &active_ctx), Heard::Nothing);
+
+        // 5. Dismissal mid-turn stops when not soft playback; soft playback "okay" does not falsely stop.
+        let stop = Utterance { text: "stopp".into(), elapsed: 0.6, rms: 0.05, playback: false, gap: Some(1.0) };
+        assert_eq!(s.hear(&stop, &p, &active_ctx), Heard::Stop);
+        let soft_ok = Utterance { text: "okay".into(), elapsed: 0.5, rms: 0.03, playback: true, gap: Some(1.0) };
+        assert_ne!(s.hear(&soft_ok, &p, &active_ctx), Heard::Stop);
+
+        // 6. Without active_turn (e.g. an overheard AnswerOnly turn or idle), the same phrase does NOT gain Full authority.
+        let idle_ctx = Context { active_turn: false, ..active_ctx };
+        assert!(!matches!(s.hear(&steer1, &p, &idle_ctx), Heard::Answer { signals, .. } if Authority::of(&signals) == Authority::Full));
+
+        // 7. Even during a continuous shadow run, an already-active addressed turn accepts mid-turn steers.
+        let mut shadow_prefs = Prefs::default();
+        shadow_prefs.choose(Mode::Continuous, 1000 * DAY);
+        assert!(shadow_prefs.shadowing(1000 * DAY));
+        let hs = s.hear(&steer1, &shadow_prefs, &active_ctx);
+        assert!(matches!(&hs, Heard::Answer { signals, .. } if Authority::of(signals) == Authority::Full), "{hs:?}");
     }
 }
