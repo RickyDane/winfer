@@ -4,6 +4,7 @@
 
 use super::card::{CardAct, CardModel, CardView};
 use super::*;
+use crate::desktop::person;
 use crate::desktop::cards::{self, Board, Close, Content, Kind, Options, Placing, Spot, Wanted, id_text};
 use serde_json::json;
 use std::path::PathBuf;
@@ -69,9 +70,22 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
             "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) },
             "replace": { "type": "string", "description": "Replace an existing card in place: a card id (\"c3\") or \"latest\". Always set when revising." }
         }, "required": ["kind"] } }),
-        json!({ "name": "desktop_list", "description": "List the cards on the user's desktop (id, kind, title, pinned, screen, position) and their screens.", "inputSchema": { "type": "object", "properties": {} } }),
-        json!({ "name": "desktop_close", "description": "Close desktop cards: one by id, or all that aren't pinned (\"clean up\", \"räum auf\").", "inputSchema": { "type": "object", "properties": {
+        json!({ "name": "desktop_person", "description": format!("Explain a PERSON visually in one call: a freely licensed portrait fetched from Wikipedia/Wikimedia Commons (deterministic: no image URLs to guess; shown as a framed picture with credit and licence), a HUD timeline of their life, and an optional short briefing card, tiled together as one balanced group. Use it when the user asks who someone is or about a notable person (\"Who was Martin Luther King?\", \"Wer war Albert Einstein?\"): historical figures, scientists, artists, writers, politicians, athletes — in any language. Say your first 1-2 spoken sentences BEFORE calling it (never read the timeline out). Not for trivial or casual mentions of a name. The timeline and card come from YOUR knowledge (check them against the Wikipedia summary in the reply): 6-10 key events (max {}), each {{ date, title, detail? }} with accurate dates, concise. Offline (\"Alles lokal\"), not found, ambiguous or no picture: the portrait is skipped and the timeline and card are shown alone — the reply says so; never claim a portrait was shown then. A follow-up about the same person updates the same cards in place; a different person replaces the previous person's group. Older unrelated graphics are closed automatically.", crate::desktop::person::MAX_EVENTS), "inputSchema": { "type": "object", "properties": {
+            "name": { "type": "string", "description": "The person's name as the user said it, e.g. \"Albert Einstein\"; also the timeline's heading" },
+            "title": { "type": "string", "description": "Exact Wikipedia article title if the name alone is ambiguous or differs (e.g. \"Martin Luther King Jr.\"); default: name" },
+            "lang": { "type": "string", "description": "Wikipedia language for the portrait lookup: the user's language, \"en\" (default) or \"de\" etc.; falls back to en" },
+            "timeline": { "type": "object", "description": "The life's key events: { events: [{ date, title, detail?, highlight? }], orientation?: horizontal|vertical, subtitle? } (a bare array of events works too)" },
+            "card": { "type": "object", "description": "Optional short HUD briefing: { tag? (e.g. \"CIVIL RIGHTS · USA\"), metrics? [{ label: \"Born\"/\"Died\"/…, value }], text (1-3 sentences: known for) }; title defaults to the name" },
+            "portrait": { "type": "boolean", "description": "false: skip the portrait (default true)" },
+            "pin": { "type": "boolean", "description": "Keep the cards until closed" },
+            "ttl": { "type": "number", "description": format!("Seconds the unpinned cards stay (default {})", cards::DEFAULT_TTL) }
+        }, "required": ["name"] } }),
+        json!({ "name": "desktop_list", "description": "List the cards on the user's desktop (id, kind, title, what it is about, age, pinned, placed-by-hand, screen, position, time left) and their screens. Look at it BEFORE drawing something new on a different topic, then close what is no longer needed (desktop_close).", "inputSchema": { "type": "object", "properties": {} } }),
+        json!({ "name": "desktop_close", "description": "Close desktop cards: one by id (whatever it is), several by `ids`, the old ones with `stale: true`, or all that aren't pinned (\"clean up\", \"räum auf\"). Housekeeping (`ids`, `stale`) never closes pinned, fullscreen or hand-placed cards (user-moved, or given a position) — those are the user's; they are reported as kept (`force: true` only when the user asked for exactly them). Use it on your own, without asking, to close graphics that are stale, superseded, off-topic for the new subject or finished, before showing something new on another topic; keep related ones (revise those with replace).", "inputSchema": { "type": "object", "properties": {
             "id": id.clone(),
+            "ids": { "type": "array", "items": { "type": "string" }, "description": "Several card ids from desktop_list (c1, c2, …)" },
+            "stale": { "type": "boolean", "description": "Close the auto-placed cards that have been up for a minute or more (not pinned, fullscreen or hand-placed ones)" },
+            "force": { "type": "boolean", "description": "With ids: also close pinned / hand-placed cards (only when the user asked for exactly these)" },
             "all_unpinned": { "type": "boolean" }
         } } }),
         json!({ "name": "desktop_move", "description": "Move or resize a desktop card: a position, another screen (\"put the chart on the second screen\"), a size; size \"full\" with position \"center\" maximizes it.", "inputSchema": { "type": "object", "properties": {
@@ -82,7 +96,7 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
 }
 
 pub(in crate::ui) fn is_desktop_tool(name: &str) -> bool {
-    matches!(name, "desktop_show" | "desktop_diagram" | "desktop_list" | "desktop_close" | "desktop_move")
+    matches!(name, "desktop_show" | "desktop_diagram" | "desktop_person" | "desktop_list" | "desktop_close" | "desktop_move")
 }
 
 /// A card window moving from one frame to another.
@@ -194,9 +208,25 @@ impl Root {
                 Wanted::Content(content) => self.add_card(content, &options, cx),
                 Wanted::Image(_) => Err("a diagram is never an image".into()),
             }),
+            "desktop_person" => match person::parse_person(a) {
+                Ok(person) => {
+                    let call = call.to_string();
+                    self.show_person(person, cx, move |_, result, _| {
+                        let ok = result.is_ok();
+                        crate::ui::root::agent_api::respond(&call, ok, result.unwrap_or_else(|e| e));
+                    });
+                    return None;
+                }
+                Err(e) => Err(e),
+            },
             "desktop_list" => Ok(self.cards_text(cx)),
             "desktop_close" => cards::parse_close(a).and_then(|what| match what {
                 Close::Unpinned => Ok(format!("Closed {} unpinned card(s).", self.tidy_cards(cx))),
+                Close::Many { ids, force } => Ok(self.close_cards(&ids, force, cx)),
+                Close::Stale => {
+                    let ids = self.desktop.deck.board.as_ref().map(|b| b.stale(now())).unwrap_or_default();
+                    Ok(if ids.is_empty() { "No stale cards: nothing auto-placed has been up for a minute (pinned and hand-placed cards are never stale).".into() } else { self.close_cards(&ids, false, cx) })
+                }
                 Close::One(id) => {
                     if self.close_card(id, cx) {
                         Ok(format!("Closed card {}.", id_text(id)))
@@ -275,6 +305,79 @@ impl Root {
                 Err(e) => failed(self, Err(e), cx),
             }
         }
+    }
+
+    /// `desktop_person`: looks the portrait up (off the UI thread), then shows portrait, timeline and
+    /// briefing as one group. A new person replaces the old person's cards; the same one updates
+    /// them in place.
+    fn show_person(&mut self, call: person::PersonCall, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Result<String, String>, &mut Context<Self>) + 'static) {
+        if !desktop::platform().supported() {
+            done(self, Err(UNAVAILABLE.into()), cx);
+            return;
+        }
+        self.load_cards();
+        let offline = winfer_backend::net_lock::locked();
+        let task = {
+            let (call, data) = (call.clone(), winfer_core::backend::data_dir());
+            cx.background_executor().spawn(async move { person::gather(&call, &data, offline, i64::try_from(now()).unwrap_or_default()) })
+        };
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let result = this.add_person_cards(&call, found, cx);
+                done(this, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn add_person_cards(&mut self, call: &person::PersonCall, found: person::Gathered, cx: &mut Context<Self>) -> Result<String, String> {
+        let portrait = found.portrait.as_ref().and_then(|p| person::portrait_content(call, p).ok());
+        if portrait.is_none() && call.timeline.is_none() && call.briefing.is_none() {
+            let why = found.note.as_deref().unwrap_or("there is nothing to show");
+            return Err(format!("Nothing shown: {why}. Give `timeline` and/or `card` so there is something to project."));
+        }
+        // A new person: the old person's graphics are no longer wanted.
+        let old = self.desktop.deck.board.as_ref().map(|b| b.unrelated(&call.subject)).unwrap_or_default();
+        let closed = if old.is_empty() { None } else { Some(self.close_cards(&old, false, cx)) };
+        let mut parts = Vec::new();
+        for (label, content) in [("portrait", portrait), ("timeline", call.timeline.clone()), ("briefing", call.briefing.clone())] {
+            if let Some(content) = content {
+                self.add_card(content, &call.options, cx).map_err(|e| format!("The {label} couldn't be shown: {e}"))?;
+                parts.push(label);
+            }
+        }
+        let mut out = format!("Projected on the desktop as one group: {}. Speak briefly; don't read out what they show.", parts.join(", "));
+        match (&found.portrait, &found.note) {
+            (None, Some(note)) if call.portrait => out.push_str(&format!("\nNo portrait: {note}. Don't say you showed one.")),
+            (None, None) if call.portrait => out.push_str("\nNo portrait could be shown. Don't say you showed one."),
+            _ => {}
+        }
+        if let Some(closed) = closed {
+            out.push_str(&format!("\nBefore: {closed}"));
+        }
+        let facts = person::facts_for_model(&found);
+        if !facts.is_empty() {
+            out.push_str(&format!("\n{facts}"));
+        }
+        Ok(out)
+    }
+
+    /// Closes the cards `ids` (kept: pinned, fullscreen and hand-placed ones, unless `force`),
+    /// and says which went and which stayed.
+    fn close_cards(&mut self, ids: &[u32], force: bool, cx: &mut Context<Self>) -> String {
+        let (closed, kept) = self.desktop.deck.board.as_mut().map(|b| b.close_many(ids, force)).unwrap_or_default();
+        if !closed.is_empty() {
+            self.retile_cards();
+            self.save_cards(cx);
+            self.sync_cards(cx);
+        }
+        let names = |ids: &[u32]| ids.iter().map(|&i| id_text(i)).collect::<Vec<_>>().join(", ");
+        let mut out = if closed.is_empty() { "Closed no cards.".to_string() } else { format!("Closed {} card(s): {}.", closed.len(), names(&closed)) };
+        if !kept.is_empty() {
+            out.push_str(&format!(" Kept {} (pinned or placed by hand: the user's).", names(&kept)));
+        }
+        out
     }
 
     fn add_image(&mut self, spec: ImageSpec, options: Options, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Result<String, String>, &mut Context<Self>) + 'static) {
@@ -358,6 +461,7 @@ impl Root {
         let default = cards::default_size(&content, image);
         let board = self.desktop.deck.board.as_mut().ok_or("The cards aren't loaded yet.")?;
         let now = now();
+        let mut made_room = 0;
         let (id, replaced, pinned, ttl, fullscreen) = if let Some(existing_id) = board.find_replacement(&content, options) {
             let old = board.get(existing_id).cloned().expect("replacement id exists");
             let old_frame = old.frame(&screens);
@@ -400,6 +504,14 @@ impl Root {
                 Some(wanted) => cards::screen(&screens, wanted)?,
                 None => target_screen(&screens, bubble, prefs.screen.as_deref()).ok_or("There's no screen to show it on.")?,
             };
+            // Safety net: an auto-placed card never makes the screen hold more than a few: the
+            // oldest auto-placed ones (not pinned, placed by hand, just shown or of its own subject) go.
+            if placing.spot.is_none() && !options.fullscreen {
+                let room = board.room_for(cards::subject_of(&content), now);
+                if !room.is_empty() {
+                    made_room = board.close_many(&room, false).0.len();
+                }
+            }
             let size = (placing.width.unwrap_or(default.0).min(screen.visible.w), placing.height.unwrap_or(default.1).min(screen.visible.h));
             let id = board.add_with_flags(content, options.pin, options.ttl, options.fullscreen, options.click_through, now)?;
             // No position asked for: in the middle, tiled with the other auto-placed cards (below).
@@ -419,10 +531,11 @@ impl Root {
         self.sync_cards(cx);
         let stays = if pinned { "pinned".to_string() } else { format!("closes in {} unless pinned", duration(ttl)) };
         let mode = if fullscreen { " fullscreen" } else { "" };
+        let room = if made_room > 0 { format!(" Closed {made_room} older card(s) to make room.") } else { String::new() };
         if replaced {
-            Ok(format!("Updated{mode} desktop card {} in place ({stays}). Don't repeat what it shows.", id_text(id)))
+            Ok(format!("Updated{mode} desktop card {} in place ({stays}). Don't repeat what it shows.{room}", id_text(id)))
         } else {
-            Ok(format!("Shown{mode} on the desktop as card {} ({stays}). Don't repeat what it shows.", id_text(id)))
+            Ok(format!("Shown{mode} on the desktop as card {} ({stays}). Don't repeat what it shows.{room}", id_text(id)))
         }
     }
 
@@ -487,7 +600,10 @@ impl Root {
                 format!("at {},{}, {}×{}", f.x - screen.visible.x, f.y - screen.visible.y, f.w, f.h)
             };
             let through = if card.click_through { ", click-through" } else { "" };
-            out.push(format!("{} {} \"{}\": screen {} {place}{through}, {stays}", id_text(card.id), card.content.kind.name(), card.content.title(), number(&screen.id)));
+            let age = duration(now.saturating_sub(card.created) / 1000);
+            let about = card.subject().map(|s| format!(", about \"{s}\"")).unwrap_or_default();
+            let placed = if card.auto.is_none() && !card.fullscreen { ", placed by hand (keep)" } else { "" };
+            out.push(format!("{} {} \"{}\"{about}: screen {} {place}{through}, up {age}, {stays}{placed}", id_text(card.id), card.content.kind.name(), card.content.title(), number(&screen.id)));
         }
         out.join("\n")
     }
@@ -898,6 +1014,59 @@ mod tests {
         ] {
             assert!(role.contains(phrase), "conductor-role.txt missing guidance: {phrase}");
         }
+    }
+
+    #[test]
+    fn conductor_role_explains_persons_and_keeps_the_desktop_tidy() {
+        let role = include_str!("../../../assets/conductor-role.txt");
+        for phrase in [
+            "Explaining a person (desktop_person)",
+            "Who was Martin Luther King?",
+            "Wer war Albert Einstein?",
+            "6–10 key life events",
+            "freely licensed portrait",
+            "never guess or paste image URLs",
+            "Not for trivial or casual mentions",
+            "Speak while projecting",
+            "never read out the timeline",
+            "accurate, dated and concise",
+            "update the same cards in place",
+            "\"Alles lokal\"",
+            "never claim you showed a picture",
+            "Desktop housekeeping",
+            "on your own, never ask the user",
+            "off-topic for the new subject",
+            "Never close pinned cards or cards the user moved or placed",
+            "stale: true",
+            "revise them with replace",
+            "at most 3–4 graphics",
+        ] {
+            assert!(role.contains(phrase), "conductor-role.txt missing guidance: {phrase}");
+        }
+    }
+
+    #[test]
+    fn person_and_housekeeping_tools_are_exposed_and_routed() {
+        let tools = agent_tools();
+        let by = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("{n}"));
+        let person = by("desktop_person");
+        assert_eq!(person["inputSchema"]["required"], serde_json::json!(["name"]));
+        for k in ["name", "title", "lang", "timeline", "card", "portrait"] {
+            assert!(person["inputSchema"]["properties"].get(k).is_some(), "{k}");
+        }
+        // Placement stays automatic: no position or screen to set.
+        assert!(person["inputSchema"]["properties"].get("position").is_none());
+        let d = person["description"].as_str().unwrap();
+        for phrase in ["Wikipedia", "Alles lokal", "never claim a portrait was shown", "Not for trivial or casual mentions", "never read the timeline out"] {
+            assert!(d.contains(phrase), "{phrase}");
+        }
+        assert!(super::is_desktop_tool("desktop_person"));
+        let close = by("desktop_close");
+        for k in ["id", "ids", "stale", "force", "all_unpinned"] {
+            assert!(close["inputSchema"]["properties"].get(k).is_some(), "{k}");
+        }
+        assert!(close["description"].as_str().unwrap().contains("never closes pinned"));
+        assert!(by("desktop_list")["description"].as_str().unwrap().contains("BEFORE drawing something new"));
     }
 
     #[test]

@@ -76,6 +76,7 @@ const LOCAL_TOOLS: &[&str] = &[
     // desktop
     "desktop_show",
     "desktop_diagram",
+    "desktop_person",
     "desktop_list",
     "desktop_close",
     "desktop_move",
@@ -220,6 +221,7 @@ mod tests {
             "open_file",
             "desktop_show",
             "desktop_diagram",
+            "desktop_person",
             "desktop_draw",
             "computer_active_window",
             "computer_apps",

@@ -29,6 +29,14 @@ const MAX_METRIC_LABEL: usize = 40;
 const MAX_METRIC_VALUE: usize = 60;
 /// The space around padded card content (`Chart`, `Card`, `Text`).
 pub const PADDING: f64 = 12.0;
+/// Safety net: a new auto-placed card makes room (closes the oldest auto-placed ones) so the
+/// screen holds at most this many.
+pub const MAX_AUTO: usize = 4;
+/// A card shown more recently than this (ms) is never closed to make room: a group of cards
+/// shown together stays together.
+pub const SAFETY_MIN_AGE_MS: u64 = 30_000;
+/// `desktop_close` with `stale` clears auto-placed cards at least this old (ms).
+pub const STALE_MIN_AGE_MS: u64 = 60_000;
 
 /// A compact key/value technical spec or constant displayed on a `Kind::Card` HUD briefing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +193,15 @@ pub fn card_briefing(spec: &Value) -> CardBriefing {
     }
 }
 
+/// Keeps the optional `subject` of `spec` (what the card is about, e.g. a person's normalised
+/// name): cards of one subject are replaced together and closed together.
+fn with_subject(mut obj: Value, spec: &Value) -> Value {
+    if let Some(subject) = text_of(spec, "subject").map(|s| normalize_title(&s)).filter(|s| !s.is_empty()) {
+        obj["subject"] = json!(subject);
+    }
+    obj
+}
+
 /// A spec as the kind reads it: models also send it as a JSON string, or as just the text, page
 /// or path itself.
 fn spec_value(kind: Kind, spec: &Value) -> Value {
@@ -218,11 +235,11 @@ impl Content {
                 if let Some(w) = number_px(&spec["width"]) {
                     obj["width"] = json!(w.round().clamp(WIDTHS.0, WIDTHS.1));
                 }
-                obj
+                with_subject(obj, &spec)
             }
             Kind::Image => {
                 let file = text_of(&spec, "file").ok_or("an image card needs its `file`")?;
-                json!({ "file": file, "caption": text_of(&spec, "caption"), "alt": text_of(&spec, "alt") })
+                with_subject(json!({ "file": file, "caption": text_of(&spec, "caption"), "alt": text_of(&spec, "alt") }), &spec)
             }
             Kind::Web => {
                 let raw = text_of(&spec, "url").ok_or("a web card needs `url` (http:// or https://)")?;
@@ -251,7 +268,7 @@ impl Content {
                 if !briefing.metrics.is_empty() {
                     obj["metrics"] = json!(briefing.metrics);
                 }
-                obj
+                with_subject(obj, &spec)
             }
             Kind::Text => {
                 let title = text_of(&spec, "title");
@@ -262,7 +279,7 @@ impl Content {
                 if body.chars().count() > MAX_TEXT {
                     return Err(format!("`text` is longer than {MAX_TEXT} characters"));
                 }
-                json!({ "title": title, "text": body })
+                with_subject(json!({ "title": title, "text": body }), &spec)
             }
         };
         Ok(Self { kind, spec })
@@ -548,15 +565,30 @@ pub fn id_text(id: u32) -> String {
 
 #[derive(Debug, PartialEq)]
 pub enum Close {
+    /// One card, whatever it is: the user (or Jarvis for the user) asked for it.
     One(u32),
+    /// Every unpinned card ("clean up").
     Unpinned,
+    /// Housekeeping: these cards, unless pinned or placed by hand (`force` closes those too).
+    Many { ids: Vec<u32>, force: bool },
+    /// Housekeeping: the auto-placed cards that have been up for a while (see [`Board::stale`]).
+    Stale,
 }
 
 pub fn parse_close(a: &Value) -> Result<Close, String> {
-    match (parse_id(&a["id"]), flag(&a["all_unpinned"])) {
-        (Some(id), false) => Ok(Close::One(id)),
-        (None, true) if !given(&a["id"]) => Ok(Close::Unpinned),
-        _ => Err("Give either `id` (from desktop_list) or all_unpinned: true.".into()),
+    const HELP: &str = "Give `id`, `ids` (several), `stale: true` (clears finished/old auto-placed cards, never pinned or hand-placed ones) or all_unpinned: true.";
+    let ids = match &a["ids"] {
+        Value::Array(list) => Some(list.iter().map(|v| parse_id(v).ok_or_else(|| format!("`ids` holds card ids like \"c3\"; got {v}"))).collect::<Result<Vec<_>, _>>()?),
+        v if given(v) => Some(vec![parse_id(v).ok_or("`ids` is a list of card ids from desktop_list")?]),
+        _ => None,
+    };
+    let stale = flag(&a["stale"]) || flag(&a["clear_stale"]);
+    match (parse_id(&a["id"]), ids, flag(&a["all_unpinned"]), stale) {
+        (Some(id), None, false, false) => Ok(Close::One(id)),
+        (None, Some(ids), false, false) if !given(&a["id"]) && !ids.is_empty() => Ok(Close::Many { ids, force: flag(&a["force"]) }),
+        (None, None, true, false) if !given(&a["id"]) => Ok(Close::Unpinned),
+        (None, None, false, true) if !given(&a["id"]) => Ok(Close::Stale),
+        _ => Err(HELP.into()),
     }
 }
 
@@ -838,7 +870,23 @@ fn default_ttl() -> u64 {
     DEFAULT_TTL
 }
 
+/// What a card is about, if a call said so.
+pub fn subject_of(content: &Content) -> Option<&str> {
+    content.spec.get("subject")?.as_str().filter(|s| !s.is_empty())
+}
+
 impl Card {
+    /// What the card is about, if a call said so.
+    pub fn subject(&self) -> Option<&str> {
+        subject_of(&self.content)
+    }
+
+    /// Housekeeping never closes it: pinned, fullscreen, or placed by hand (a position or size
+    /// asked for, or moved by the user), i.e. not tiled by the app.
+    pub fn protected(&self) -> bool {
+        self.pinned || self.fullscreen || self.auto.is_none()
+    }
+
     /// Where it is with the screens as they are: on its own, else (until that one is back) on the
     /// primary one; fullscreen cards cover `screen.frame`, normal cards stay within `screen.visible`.
     pub fn frame(&self, screens: &[Screen]) -> Option<Rect> {
@@ -909,6 +957,15 @@ impl Board {
                 .max_by_key(|c| (c.created, c.id))
                 .map(|c| c.id),
             None => {
+                // One subject's cards (a person's portrait, timeline, briefing) are updated, not piled up.
+                if let (false, Some(subject)) = (options.pin, subject_of(content)) {
+                    return self
+                        .cards
+                        .iter()
+                        .filter(|c| !c.pinned && c.content.kind == content.kind && subject_of(&c.content) == Some(subject))
+                        .max_by_key(|c| (c.created, c.id))
+                        .map(|c| c.id);
+                }
                 if options.pin || !matches!(content.kind, Kind::Html | Kind::Chart) {
                     return None;
                 }
@@ -1016,6 +1073,54 @@ impl Board {
         let before = self.cards.len();
         self.cards.retain(|c| held.contains(&c.id) || c.expires.is_none_or(|t| t > now));
         self.cards.len() < before
+    }
+
+    /// The cards a new auto-placed card should make room for, oldest first: when the screen
+    /// already holds [`MAX_AUTO`] auto-placed cards, the oldest ones (not of the new card's
+    /// `subject`, not just shown) go so it ends with at most [`MAX_AUTO`]. Never a pinned,
+    /// fullscreen or hand-placed card.
+    pub fn room_for(&self, subject: Option<&str>, now: u64) -> Vec<u32> {
+        let autos = self.cards.iter().filter(|c| !c.protected()).count();
+        let over = (autos + 1).saturating_sub(MAX_AUTO);
+        if over == 0 {
+            return Vec::new();
+        }
+        let mut old: Vec<&Card> = self
+            .cards
+            .iter()
+            .filter(|c| !c.protected() && now.saturating_sub(c.created) >= SAFETY_MIN_AGE_MS && !(subject.is_some() && subject_of(&c.content) == subject))
+            .collect();
+        old.sort_by_key(|c| (c.created, c.id));
+        old.into_iter().take(over).map(|c| c.id).collect()
+    }
+
+    /// Auto-placed cards that have been up at least [`STALE_MIN_AGE_MS`] (ones just shown stay):
+    /// what `desktop_close` with `stale` clears. Never pinned, fullscreen or hand-placed ones.
+    pub fn stale(&self, now: u64) -> Vec<u32> {
+        self.cards.iter().filter(|c| !c.protected() && now.saturating_sub(c.created) >= STALE_MIN_AGE_MS).map(|c| c.id).collect()
+    }
+
+    /// The unprotected cards that are about something else than `subject`: a new topic's
+    /// graphics make the old topic's obsolete (cards without a subject are left to `stale`).
+    pub fn unrelated(&self, subject: &str) -> Vec<u32> {
+        self.cards.iter().filter(|c| !c.protected() && subject_of(&c.content).is_some_and(|s| s != subject)).map(|c| c.id).collect()
+    }
+
+    /// Closes these cards (`protected` ones too only when `force`); the ids that closed and the
+    /// protected ones that were kept.
+    pub fn close_many(&mut self, ids: &[u32], force: bool) -> (Vec<u32>, Vec<u32>) {
+        let (mut closed, mut kept) = (Vec::new(), Vec::new());
+        for &id in ids {
+            match self.get(id) {
+                Some(c) if c.protected() && !force => kept.push(id),
+                Some(_) => {
+                    self.close(id);
+                    closed.push(id);
+                }
+                None => {}
+            }
+        }
+        (closed, kept)
     }
 
     /// What's kept across restarts: the pinned cards.
@@ -1300,6 +1405,116 @@ mod tests {
         b.add(text("c"), false, 60, 0).unwrap();
         assert!(b.close(a) && !b.close(a));
         assert_eq!((b.close_unpinned(), b.cards.len()), (1, 1));
+    }
+
+    /// An auto-placed card created at `at` (ms), about `subject`.
+    fn auto_at(board: &mut Board, at: u64, subject: Option<&str>, s: &[Screen]) -> u32 {
+        let mut spec = json!({ "text": format!("card {at} {subject:?}") });
+        if let Some(sub) = subject {
+            spec["subject"] = json!(sub);
+        }
+        let id = board.add(Content::new(Kind::Text, &spec).unwrap(), false, 600, at).unwrap();
+        let card = board.get_mut(id).unwrap();
+        card.auto = Some((300.0, 200.0));
+        card.put(s, super::super::place::anchored(&s[0], (300.0, 200.0), Anchor { x: 0, y: 0 }));
+        id
+    }
+
+    #[test]
+    fn closing_takes_one_several_stale_or_all_unpinned() {
+        assert_eq!(parse_close(&json!({ "ids": ["c1", 2, "3"] })), Ok(Close::Many { ids: vec![1, 2, 3], force: false }));
+        assert_eq!(parse_close(&json!({ "ids": "c4", "force": true })), Ok(Close::Many { ids: vec![4], force: true }));
+        assert_eq!(parse_close(&json!({ "stale": true })), Ok(Close::Stale));
+        assert_eq!(parse_close(&json!({ "clear_stale": true })), Ok(Close::Stale));
+        for bad in [json!({ "ids": [] }), json!({ "ids": ["x"] }), json!({ "ids": ["c1"], "id": "c2" }), json!({ "stale": true, "all_unpinned": true }), json!({ "stale": true, "id": "c1" })] {
+            assert!(parse_close(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn housekeeping_never_touches_pinned_fullscreen_or_hand_placed_cards() {
+        let s = screens();
+        let mut b = Board::default();
+        let auto = auto_at(&mut b, 0, None, &s);
+        let pinned = auto_at(&mut b, 0, None, &s);
+        b.pin(pinned, true, 0);
+        let placed = auto_at(&mut b, 0, None, &s);
+        b.get_mut(placed).unwrap().auto = None;
+        let full = auto_at(&mut b, 0, None, &s);
+        b.get_mut(full).unwrap().fullscreen = true;
+        let now = STALE_MIN_AGE_MS * 3;
+        assert_eq!(b.stale(now), vec![auto]);
+        assert_eq!(b.unrelated("x"), Vec::<u32>::new());
+        assert_eq!(b.close_many(&[auto, pinned, placed, full, 99], false), (vec![auto], vec![pinned, placed, full]));
+        // Forced (the user asked for exactly these): all go.
+        assert_eq!(b.close_many(&[pinned, placed, full], true), (vec![pinned, placed, full], vec![]));
+        assert!(b.cards.is_empty());
+    }
+
+    #[test]
+    fn only_old_enough_auto_cards_are_stale() {
+        let s = screens();
+        let mut b = Board::default();
+        let old = auto_at(&mut b, 0, None, &s);
+        let fresh = auto_at(&mut b, 100_000, None, &s);
+        assert_eq!(b.stale(100_000 + 5_000), vec![old]);
+        assert_eq!(b.stale(100_000 + STALE_MIN_AGE_MS), vec![old, fresh]);
+    }
+
+    #[test]
+    fn a_new_topic_closes_the_old_topics_cards_but_not_its_own() {
+        let s = screens();
+        let mut b = Board::default();
+        let einstein = auto_at(&mut b, 0, Some("albert einstein"), &s);
+        let curie = auto_at(&mut b, 1, Some("marie curie"), &s);
+        let loose = auto_at(&mut b, 2, None, &s);
+        assert_eq!(b.unrelated("marie curie"), vec![einstein]);
+        assert_eq!(b.unrelated("albert einstein"), vec![curie]);
+        assert!(!b.unrelated("x").contains(&loose));
+    }
+
+    #[test]
+    fn a_full_screen_makes_room_with_the_oldest_cards_but_keeps_the_group_together() {
+        let s = screens();
+        let mut b = Board::default();
+        let now = 10 * SAFETY_MIN_AGE_MS;
+        // Below the limit nothing goes.
+        for at in 0..MAX_AUTO as u64 - 1 {
+            auto_at(&mut b, at, None, &s);
+        }
+        assert!(b.room_for(None, now).is_empty());
+        let fourth = auto_at(&mut b, 3, None, &s);
+        // Four are up: a fifth needs one place: the oldest.
+        assert_eq!(b.room_for(None, now), vec![b.cards[0].id]);
+        // A pinned card is not counted against the room, and never closed.
+        b.pin(b.cards[0].id, true, 0);
+        assert!(b.room_for(None, now).len() <= 1);
+        assert!(!b.room_for(None, now).contains(&b.cards[0].id));
+        // Cards of the new card's own subject stay: they are the same group.
+        let mut g = Board::default();
+        let ids: Vec<u32> = (0..MAX_AUTO as u64).map(|i| auto_at(&mut g, i, Some("marie curie"), &s)).collect();
+        assert!(g.room_for(Some("marie curie"), now).is_empty());
+        assert_eq!(g.room_for(Some("albert einstein"), now), vec![ids[0]]);
+        // Just-shown cards are never closed to make room.
+        assert!(g.room_for(Some("albert einstein"), 5_000).is_empty());
+        let _ = fourth;
+    }
+
+    #[test]
+    fn cards_of_one_subject_are_replaced_in_place_not_piled_up() {
+        let s = screens();
+        let mut b = Board::default();
+        let spec = |sub: &str, text: &str| Content::new(Kind::Card, &json!({ "title": sub, "text": text, "subject": sub })).unwrap();
+        let first = auto_at(&mut b, 0, None, &s);
+        let id = b.add(spec("Marie Curie", "v1"), false, 60, 0).unwrap();
+        let same = spec("marie  curie", "v2");
+        assert_eq!(same.spec["subject"], "marie curie");
+        assert_eq!(b.find_replacement(&same, &Options::default()), Some(id));
+        // Another person, another kind, or a pinned request: no replacement.
+        assert_eq!(b.find_replacement(&spec("Albert Einstein", "v1"), &Options::default()), None);
+        assert_eq!(b.find_replacement(&Content::new(Kind::Image, &json!({ "file": "/x.png", "subject": "marie curie" })).unwrap(), &Options::default()), None);
+        assert_eq!(b.find_replacement(&same, &Options { pin: true, ..Options::default() }), None);
+        assert_ne!(first, id);
     }
 
     #[test]

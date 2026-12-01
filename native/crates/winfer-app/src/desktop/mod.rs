@@ -16,6 +16,7 @@ pub mod draw;
 pub mod guard;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod person;
 pub mod place;
 pub mod prefs;
 
