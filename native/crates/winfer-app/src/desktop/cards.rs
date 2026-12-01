@@ -316,16 +316,53 @@ pub struct Placing {
     pub height: Option<f64>,
 }
 
+/// Which existing card a `desktop_show` call wants to replace in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replace {
+    /// A specific card id (e.g. `"c75"` or `75`).
+    Id(u32),
+    /// The most recent unpinned card of the same `Kind`.
+    Latest,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub placing: Placing,
     pub pin: bool,
+    /// Whether `pin` was explicitly supplied (so in-place replacement preserves an existing card's
+    /// pinned state unless overridden).
+    pub pin_override: Option<bool>,
     /// Seconds an unpinned card stays.
     pub ttl: u64,
+    /// Whether `ttl` was explicitly supplied.
+    pub ttl_override: Option<u64>,
     /// Cover the entire target screen (`screen.frame`) with zero card chrome.
     pub fullscreen: bool,
+    /// Whether `fullscreen` was explicitly supplied.
+    pub fullscreen_override: Option<bool>,
     /// Let mouse clicks pass straight through to apps underneath.
     pub click_through: bool,
+    /// Whether `click_through` was explicitly supplied.
+    pub click_through_override: Option<bool>,
+    /// Optional explicit card to replace in place (`"<card_id>"` or `"latest"`).
+    pub replace: Option<Replace>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            placing: Placing::default(),
+            pin: false,
+            pin_override: None,
+            ttl: DEFAULT_TTL,
+            ttl_override: None,
+            fullscreen: false,
+            fullscreen_override: None,
+            click_through: false,
+            click_through_override: None,
+            replace: None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -416,14 +453,41 @@ pub fn parse_placing(a: &Value) -> Result<Placing, String> {
     })
 }
 
+pub fn parse_replace(v: &Value) -> Result<Replace, String> {
+    if let Some(s) = v.as_str().map(str::trim)
+        && s.eq_ignore_ascii_case("latest")
+    {
+        return Ok(Replace::Latest);
+    }
+    parse_id(v)
+        .filter(|id| *id > 0)
+        .map(Replace::Id)
+        .ok_or_else(|| "`replace` is a card id from desktop_list (e.g. \"c3\") or \"latest\"".into())
+}
+
 pub fn parse_options(a: &Value) -> Result<Options, String> {
-    let ttl = match Some(&a["ttl"]).filter(|v| given(v)) {
-        Some(v) => (number(v).filter(|n| *n > 0.0).ok_or("`ttl` is a number of seconds above 0")?.round() as u64).clamp(TTL_RANGE.0, TTL_RANGE.1),
-        None => DEFAULT_TTL,
+    let ttl_override = match Some(&a["ttl"]).filter(|v| given(v)) {
+        Some(v) => Some((number(v).filter(|n| *n > 0.0).ok_or("`ttl` is a number of seconds above 0")?.round() as u64).clamp(TTL_RANGE.0, TTL_RANGE.1)),
+        None => None,
     };
-    let fullscreen = flag(&a["fullscreen"]);
-    let click_through = opt_flag(&a["click_through"]).unwrap_or(fullscreen);
-    Ok(Options { placing: parse_placing(a)?, pin: flag(&a["pin"]), ttl, fullscreen, click_through })
+    let pin_override = opt_flag(&a["pin"]);
+    let fullscreen_override = opt_flag(&a["fullscreen"]);
+    let fullscreen = fullscreen_override.unwrap_or(false);
+    let click_through_override = opt_flag(&a["click_through"]);
+    let click_through = click_through_override.unwrap_or(fullscreen);
+    let replace = Some(&a["replace"]).filter(|v| given(v)).map(parse_replace).transpose()?;
+    Ok(Options {
+        placing: parse_placing(a)?,
+        pin: pin_override.unwrap_or(false),
+        pin_override,
+        ttl: ttl_override.unwrap_or(DEFAULT_TTL),
+        ttl_override,
+        fullscreen,
+        fullscreen_override,
+        click_through,
+        click_through_override,
+        replace,
+    })
 }
 
 /// A `desktop_show` call.
@@ -525,8 +589,21 @@ pub fn of_chat_with(item: &Item, default_to_desktop: bool) -> Option<(Result<Wan
     let Item::Tool { name, input, output, ok, .. } = item else { return None };
     let args = desktop_args_with(input, default_to_desktop)?;
     let options = parse_options(args).unwrap_or_else(|_| {
-        let fullscreen = flag(&args["fullscreen"]);
-        Options { placing: Placing::default(), pin: flag(&args["pin"]), ttl: DEFAULT_TTL, fullscreen, click_through: opt_flag(&args["click_through"]).unwrap_or(fullscreen) }
+        let pin_override = opt_flag(&args["pin"]);
+        let fullscreen_override = opt_flag(&args["fullscreen"]);
+        let fullscreen = fullscreen_override.unwrap_or(false);
+        let click_through_override = opt_flag(&args["click_through"]);
+        let replace = Some(&args["replace"]).filter(|v| given(v)).and_then(|v| parse_replace(v).ok());
+        Options {
+            pin: pin_override.unwrap_or(false),
+            pin_override,
+            fullscreen,
+            fullscreen_override,
+            click_through: click_through_override.unwrap_or(fullscreen),
+            click_through_override,
+            replace,
+            ..Options::default()
+        }
     });
     let wanted = if viz::is_visualize(name) {
         Content::new(Kind::Chart, input).map(Wanted::Content)
@@ -672,6 +749,31 @@ pub fn default_size(content: &Content, image: Option<(u32, u32)>) -> (f64, f64) 
     }
 }
 
+/// Normalizes a card title for automatic revision deduplication (trim, collapse spaces, lowercase).
+pub fn normalize_title(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Computes the target `(width, height)` when replacing an existing card in place: honors explicit
+/// `placing` dimensions, adapts when the card kind or spec-declared size changed or the previous
+/// card used its default size, and otherwise preserves any custom user/tool size.
+pub fn replaced_size(
+    old_content: &Content,
+    old_size: (f64, f64),
+    old_image: Option<(u32, u32)>,
+    new_content: &Content,
+    new_default: (f64, f64),
+    placing: &Placing,
+) -> (f64, f64) {
+    let old_default = default_size(old_content, old_image);
+    let kind_changed = old_content.kind != new_content.kind;
+    let spec_has_w = matches!(new_content.kind, Kind::Html | Kind::Web) && new_content.spec["width"].as_f64().is_some();
+    let spec_has_h = matches!(new_content.kind, Kind::Html | Kind::Web) && new_content.spec["height"].as_f64().is_some();
+    let w = placing.width.unwrap_or_else(|| if kind_changed || spec_has_w || (old_size.0 - old_default.0).abs() < 1.0 { new_default.0 } else { old_size.0 });
+    let h = placing.height.unwrap_or_else(|| if kind_changed || spec_has_h || (old_size.1 - old_default.1).abs() < 1.0 { new_default.1 } else { old_size.1 });
+    (w, h)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub id: u32,
@@ -756,6 +858,63 @@ impl Board {
         let expires = (!pin).then(|| now + ttl * 1000);
         self.cards.push(Card { id: self.last, content, pinned: pin, fullscreen, click_through, screen: String::new(), x: 0.0, y: 0.0, w: 0.0, h: 0.0, created: now, ttl, expires });
         Ok(self.last)
+    }
+
+    /// Resolves which existing card (if any) a new `desktop_show` call should update in place:
+    /// - explicit `replace: "<id>"` matches that exact card if still present;
+    /// - explicit `replace: "latest"` matches the most recent unpinned card of the same `kind`;
+    /// - otherwise, for unpinned `Html` or `Chart` cards, automatically matches the most recent
+    ///   unpinned card of the same `kind` with the same normalized title (never clobbering
+    ///   different kinds or pinned cards).
+    pub fn find_replacement(&self, content: &Content, options: &Options) -> Option<u32> {
+        match options.replace {
+            Some(Replace::Id(id)) => self.get(id).map(|c| c.id),
+            Some(Replace::Latest) => self
+                .cards
+                .iter()
+                .filter(|c| !c.pinned && c.content.kind == content.kind)
+                .max_by_key(|c| (c.created, c.id))
+                .map(|c| c.id),
+            None => {
+                if options.pin || !matches!(content.kind, Kind::Html | Kind::Chart) {
+                    return None;
+                }
+                let needle = normalize_title(&content.title());
+                if needle.is_empty() {
+                    return None;
+                }
+                self.cards
+                    .iter()
+                    .filter(|c| !c.pinned && c.content.kind == content.kind && normalize_title(&c.content.title()) == needle)
+                    .max_by_key(|c| (c.created, c.id))
+                    .map(|c| c.id)
+            }
+        }
+    }
+
+    /// Updates an existing card in place with revised content, preserving `pinned`, `ttl`,
+    /// `fullscreen`, and `click_through` unless explicitly overridden, and resetting its TTL.
+    pub fn replace_in_place(&mut self, id: u32, content: Content, options: &Options, now: u64) -> Option<&mut Card> {
+        let card = self.get_mut(id)?;
+        card.content = content;
+        if let Some(pin) = options.pin_override {
+            card.pinned = pin;
+        }
+        if let Some(ttl) = options.ttl_override {
+            card.ttl = ttl;
+        }
+        if let Some(fs) = options.fullscreen_override {
+            card.fullscreen = fs;
+            if options.click_through_override.is_none() {
+                card.click_through = fs;
+            }
+        }
+        if let Some(ct) = options.click_through_override {
+            card.click_through = ct;
+        }
+        card.created = now;
+        card.expires = (!card.pinned).then(|| now + card.ttl * 1000);
+        Some(card)
     }
 
     pub fn get(&self, id: u32) -> Option<&Card> {
@@ -854,7 +1013,7 @@ mod tests {
     fn a_show_call_is_parsed_with_its_options() {
         let (wanted, o) = parse_show(&json!({ "kind": "text", "spec": { "text": "hi" } })).unwrap();
         assert_eq!(wanted, Wanted::Content(text("hi")));
-        assert_eq!(o, Options { placing: Placing::default(), pin: false, ttl: DEFAULT_TTL, fullscreen: false, click_through: false });
+        assert_eq!(o, Options::default());
         let (wanted, o) = parse_show(&json!({ "kind": "image", "spec": "shot.png", "position": "top-right", "screen": "2", "size": { "w": 9000, "height": "300" }, "pin": true, "ttl": 1 })).unwrap();
         assert!(matches!(wanted, Wanted::Image(i) if i.shown() == "shot.png"));
         assert_eq!(o.placing, Placing { spot: Some(Spot::Anchor(Anchor { x: 1, y: -1 })), screen: Some(ScreenRef::Number(2)), width: Some(9000.0), height: Some(300.0) });
@@ -1228,5 +1387,92 @@ mod tests {
         let id = board.add(c.clone(), true, DEFAULT_TTL, 10).unwrap();
         let restored = Board::load(&serde_json::from_str(&board.saved().to_string()).unwrap());
         assert_eq!(restored.get(id).unwrap().content, c);
+    }
+
+    #[test]
+    fn replace_explicit_id_latest_and_auto_dedup_preserve_paired_kinds() {
+        // Parsing replace: card id (c-prefix or integer), "latest" (case-insensitive), omitted, and invalid.
+        let (_, o_id) = parse_show(&json!({ "kind": "html", "spec": "<svg/>", "replace": "c75" })).unwrap();
+        assert_eq!(o_id.replace, Some(Replace::Id(75)));
+        let (_, o_num) = parse_show(&json!({ "kind": "html", "spec": "<svg/>", "replace": 12 })).unwrap();
+        assert_eq!(o_num.replace, Some(Replace::Id(12)));
+        let (_, o_latest) = parse_show(&json!({ "kind": "html", "spec": "<svg/>", "replace": " LATEST " })).unwrap();
+        assert_eq!(o_latest.replace, Some(Replace::Latest));
+        let (_, o_none) = parse_show(&json!({ "kind": "html", "spec": "<svg/>", "replace": "" })).unwrap();
+        assert_eq!(o_none.replace, None);
+        for bad in [json!("bogus"), json!(0), json!(true), json!({})] {
+            assert!(parse_show(&json!({ "kind": "html", "spec": "<svg/>", "replace": bad })).is_err(), "{bad}");
+        }
+
+        // Set up paired Html simulation + Card technical briefing with the EXACT SAME title.
+        let mut board = Board::default();
+        let html_v1 = Content::new(Kind::Html, &json!({ "title": "M87* Black Hole", "html": "<svg>v1</svg>", "height": 340 })).unwrap();
+        let card_v1 = Content::new(Kind::Card, &json!({ "title": "M87* Black Hole", "tag": "ASTROPHYSICS", "text": "VLBI briefing v1" })).unwrap();
+        let html_id = board.add(html_v1.clone(), false, 300, 1_000).unwrap();
+        // Adding a Card with the same title as an Html visual MUST NOT overwrite the Html card.
+        assert_eq!(board.find_replacement(&card_v1, &Options::default()), None);
+        let card_id = board.add(card_v1.clone(), false, 300, 2_000).unwrap();
+        assert_eq!(board.cards.len(), 2);
+
+        // Automatic revision deduplication (replace omitted): same kind (Html) + normalized title
+        // matches the existing unpinned Html card, leaving the paired Card untouched.
+        let html_v2 = Content::new(Kind::Html, &json!({ "title": "  m87*   black hole ", "html": "<svg>v2</svg>", "height": 420 })).unwrap();
+        assert_eq!(board.find_replacement(&html_v2, &Options::default()), Some(html_id));
+        let updated = board.replace_in_place(html_id, html_v2.clone(), &Options::default(), 50_000).unwrap();
+        assert_eq!(updated.id, html_id);
+        assert_eq!(updated.content, html_v2);
+        // Preserves prior ttl (300s) and resets expiry from the revision timestamp.
+        assert_eq!(updated.ttl, 300);
+        assert_eq!(updated.expires, Some(50_000 + 300 * 1000));
+        assert_eq!(board.cards.len(), 2);
+        assert_eq!(board.get(card_id).unwrap().content, card_v1);
+
+        // Distinct Html title does NOT auto-replace the existing Html card.
+        let other_html = Content::new(Kind::Html, &json!({ "title": "Accretion Spectrum", "html": "<svg>other</svg>" })).unwrap();
+        assert_eq!(board.find_replacement(&other_html, &Options::default()), None);
+        let other_html_id = board.add(other_html, false, 600, 60_000).unwrap();
+        assert_eq!(board.cards.len(), 3);
+
+        // Explicit replace: "latest" targets the most recent unpinned card of the SAME kind (other_html_id),
+        // skipping pinned cards and cards of other kinds.
+        board.pin(other_html_id, true, 65_000);
+        let latest_opts = Options { replace: Some(Replace::Latest), ..Options::default() };
+        assert_eq!(board.find_replacement(&html_v2, &latest_opts), Some(html_id));
+        // For Kind::Card, replace: "latest" targets card_id, never an Html card.
+        assert_eq!(board.find_replacement(&card_v1, &latest_opts), Some(card_id));
+
+        // Automatic deduplication for Chart (same normalized title, unpinned).
+        let c_v1 = Content::new(Kind::Chart, &chart()).unwrap();
+        let chart_id = board.add(c_v1, false, 600, 70_000).unwrap();
+        let mut chart_v2_spec = chart();
+        chart_v2_spec["title"] = json!("  build ");
+        let c_v2 = Content::new(Kind::Chart, &chart_v2_spec).unwrap();
+        assert_eq!(board.find_replacement(&c_v2, &Options::default()), Some(chart_id));
+
+        // Explicit replace: "<id>" matches even a pinned card and preserves pinned state unless overridden.
+        let id_opts = Options { replace: Some(Replace::Id(other_html_id)), ..Options::default() };
+        assert_eq!(board.find_replacement(&html_v2, &id_opts), Some(other_html_id));
+        let pinned_updated = board.replace_in_place(other_html_id, html_v2.clone(), &id_opts, 80_000).unwrap();
+        assert!(pinned_updated.pinned && pinned_updated.expires.is_none());
+        // Explicit pin: false override unpins it and starts fresh TTL.
+        let unpin_opts = Options { pin: false, pin_override: Some(false), ttl: 120, ttl_override: Some(120), replace: Some(Replace::Id(other_html_id)), ..Options::default() };
+        let unpinned = board.replace_in_place(other_html_id, html_v2.clone(), &unpin_opts, 90_000).unwrap();
+        assert!(!unpinned.pinned && unpinned.ttl == 120 && unpinned.expires == Some(90_000 + 120 * 1000));
+
+        // Auto-dedup does NOT clobber pinned Html cards when replace is omitted.
+        board.pin(html_id, true, 95_000);
+        assert_eq!(board.find_replacement(&html_v2, &Options::default()), Some(other_html_id));
+        board.pin(other_html_id, true, 96_000);
+        assert_eq!(board.find_replacement(&html_v2, &Options::default()), None);
+
+        // Explicit replace with a non-existent id falls back cleanly (returns None -> create new card).
+        assert_eq!(board.find_replacement(&html_v2, &Options { replace: Some(Replace::Id(999)), ..Options::default() }), None);
+
+        // Size preservation on replacement: custom width is kept when omitted, spec-declared height updates.
+        let old_custom = Content::new(Kind::Html, &json!({ "html": "<svg>1</svg>", "height": 340 })).unwrap();
+        let new_taller = Content::new(Kind::Html, &json!({ "html": "<svg>2</svg>", "height": 480 })).unwrap();
+        assert_eq!(replaced_size(&old_custom, (700.0, 340.0), None, &new_taller, default_size(&new_taller, None), &Placing::default()), (700.0, 480.0));
+        // Explicit placing width/height always wins.
+        assert_eq!(replaced_size(&old_custom, (700.0, 340.0), None, &new_taller, default_size(&new_taller, None), &Placing { width: Some(820.0), height: Some(500.0), ..Placing::default() }), (820.0, 500.0));
     }
 }

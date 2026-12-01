@@ -20,7 +20,7 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
     let screen = json!({ "type": "string", "description": "Screen number from desktop_list (1 = primary), or \"primary\"" });
     let id = json!({ "type": "string", "description": "Card id from desktop_list (c1, …)" });
     vec![
-        json!({ "name": "desktop_show", "description": format!("Show a card, live web page, or independent holographic visual on the user's desktop: a borderless window floating over their apps. Use it when they want something on their screen or desktop rather than in the chat, or proactively during complex explanations in desktop/voice mode. kind and spec: web (url: \"https://...\", optional title/width/height — opens a real live web page; NEVER wrap external URLs in a sandboxed html card or iframe), chart (visualize's input: title, blocks), card (HUD technical briefing: title?, tag? short uppercase domain label e.g. \"ASTROPHYSICS · VLBI\", metrics? compact row of {{ label, value }} specs/constants, text as concise markdown paragraph), text (text), image (path or url, caption), html (html, title, width?, height?; sandboxed inline HTML/CSS/JS as show_html). Desktop HTML cards are transparent by default (html, body {{ background: transparent; }} — don't add an opaque dark background unless requested, so the graphics float directly on the desktop). Holographic explainer pattern: for complex scientific, technical, spatial, architectural or multi-step questions, project a self-contained inline SVG/Canvas simulation (kind: \"html\", transparent background, cyan #5ee7ff/#38d9ff + warm amber highlights on subtle dark-glass elements, zero external network dependencies) and/or a concise HUD briefing (kind: \"card\" with title, tag, metrics, text), cleanly placed without overlapping. Set fullscreen: true when the user wants independent graphics, particles, HUDs, or visualizations drawn freely across the whole desktop rather than inside a small window (click_through defaults to true for fullscreen so clicks pass straight through to apps; set click_through: false for interactive fullscreen graphics). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, size, width, height, fullscreen, click_through, pin, ttl) and automatically route to the desktop in Jarvis bubble mode. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
+        json!({ "name": "desktop_show", "description": format!("Show a card, live web page, or independent holographic visual on the user's desktop: a borderless window floating over their apps. Use it when they want something on their screen or desktop rather than in the chat, or proactively during complex explanations in desktop/voice mode. kind and spec: web (url: \"https://...\", optional title/width/height — opens a real live web page; NEVER wrap external URLs in a sandboxed html card or iframe), chart (visualize's input: title, blocks), card (HUD technical briefing: title?, tag? short uppercase domain label e.g. \"ASTROPHYSICS · VLBI\", metrics? compact row of {{ label, value }} specs/constants, text as concise markdown paragraph), text (text), image (path or url, caption), html (html, title, width?, height?; sandboxed inline HTML/CSS/JS as show_html). Desktop HTML cards are transparent by default (html, body {{ background: transparent; }} — don't add an opaque dark background unless requested, so the graphics float directly on the desktop). Holographic explainer pattern: for complex scientific, technical, spatial, architectural or multi-step questions, project a self-contained inline SVG/Canvas simulation (kind: \"html\", transparent background, cyan #5ee7ff/#38d9ff + warm amber highlights on subtle dark-glass elements, zero external network dependencies) and/or a concise HUD briefing (kind: \"card\" with title, tag, metrics, text), cleanly placed without overlapping. Revising an existing visual/chart/briefing: ALWAYS pass replace (a card id like \"c3\" or \"latest\" to update the most recent unpinned card of the same kind in place, preserving its position/screen/pinned state unless overridden) so old versions never pile up alongside revisions. Set fullscreen: true when the user wants independent graphics, particles, HUDs, or visualizations drawn freely across the whole desktop rather than inside a small window (click_through defaults to true for fullscreen so clicks pass straight through to apps; set click_through: false for interactive fullscreen graphics). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, size, width, height, fullscreen, click_through, pin, ttl, replace) and automatically route to the desktop in Jarvis bubble mode. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
             "kind": { "type": "string", "enum": ["chart", "card", "image", "html", "web", "text"] },
             "spec": {
                 "type": "object",
@@ -52,7 +52,8 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
             "fullscreen": { "type": "boolean", "description": "Cover the entire target screen with zero padding, header, or card frame for independent desktop graphics, particles, HUDs, or visualizations (default false)" },
             "click_through": { "type": "boolean", "description": "Let mouse events pass straight through to apps underneath (default true when fullscreen is true, false otherwise)" },
             "pin": { "type": "boolean", "description": "Keep it until closed, also after a restart" },
-            "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) }
+            "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) },
+            "replace": { "type": "string", "description": "Replace an existing desktop card in place instead of spawning a duplicate: pass a card id from desktop_list / a prior desktop_show (e.g. \"c3\"), or \"latest\" to replace the most recent unpinned card of the same kind. Always set this when revising or tweaking an existing visualization, chart or briefing." }
         }, "required": ["kind", "spec"] } }),
         json!({ "name": "desktop_list", "description": "List the cards on the user's desktop (id, kind, title, pinned, screen, position) and their screens.", "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "desktop_close", "description": "Close desktop cards: one by id, or all that aren't pinned (\"clean up\", \"räum auf\").", "inputSchema": { "type": "object", "properties": {
@@ -177,13 +178,7 @@ impl Root {
         self.load_cards();
         let url = cards::check_web_url(url)?;
         let content = Content::new(Kind::Web, &json!({ "url": url, "title": a["title"] }))?;
-        let options = cards::parse_options(a).unwrap_or(Options {
-            placing: Placing::default(),
-            pin: false,
-            ttl: cards::DEFAULT_TTL,
-            fullscreen: false,
-            click_through: false,
-        });
+        let options = cards::parse_options(a).unwrap_or_default();
         self.add_card(content, &options, cx)
     }
 
@@ -194,13 +189,7 @@ impl Root {
             return;
         }
         self.load_cards();
-        let options = Options {
-            placing: Placing::default(),
-            pin: false,
-            ttl: cards::DEFAULT_TTL,
-            fullscreen: false,
-            click_through: false,
-        };
+        let options = Options::default();
         match wanted {
             Wanted::Content(content) => {
                 let result = self.add_card(content, &options, cx);
@@ -294,44 +283,93 @@ impl Root {
         let prefs = self.desktop_prefs(cx);
         let bubble = self.desktop.bubble.as_ref().map(|b| b.frame);
         let placing = &options.placing;
-        let screen = match &placing.screen {
-            Some(wanted) => cards::screen(&screens, wanted)?,
-            None => bubble
-                .and_then(|b| place::screen_of(&screens, b))
-                .or_else(|| place::home_screen(&screens, prefs.screen.as_deref()))
-                .ok_or("There's no screen to show it on.")?,
-        };
         let image = content.spec["file"].as_str().and_then(|f| image::image_dimensions(f).ok());
-        let (w, h) = cards::default_size(&content, image);
-        let size = (placing.width.unwrap_or(w).min(screen.visible.w), placing.height.unwrap_or(h).min(screen.visible.h));
+        let default = cards::default_size(&content, image);
         let board = self.desktop.deck.board.as_mut().ok_or("The cards aren't loaded yet.")?;
-        let id = board.add_with_flags(content, options.pin, options.ttl, options.fullscreen, options.click_through, now())?;
-        let frame = if options.fullscreen {
-            screen.frame
-        } else {
-            match placing.spot {
-                Some(spot) => spot_on(screen, size, spot),
-                None => {
-                    let mut taken: Vec<Rect> = board.cards.iter().filter(|c| c.id != id && !c.fullscreen).filter_map(|c| c.frame(&screens)).collect();
-                    let corner = match bubble {
-                        Some(b) => {
-                            taken.extend([b, place::beside(b, (PANEL_WIDTH, PANEL_ROOM), screen)]);
-                            place::corner_of(screen, b)
-                        }
-                        None => place::Anchor { x: 1, y: 1 },
-                    };
-                    place::free_spot(screen, size, corner, &taken)
+        let now = now();
+        let (id, replaced, pinned, ttl, fullscreen) = if let Some(existing_id) = board.find_replacement(&content, options) {
+            let old = board.get(existing_id).cloned().expect("replacement id exists");
+            let old_frame = old.frame(&screens);
+            let old_screen = old_frame.and_then(|f| place::screen_of(&screens, f));
+            let screen = match &placing.screen {
+                Some(wanted) => cards::screen(&screens, wanted)?,
+                None => old_screen
+                    .or_else(|| bubble.and_then(|b| place::screen_of(&screens, b)))
+                    .or_else(|| place::home_screen(&screens, prefs.screen.as_deref()))
+                    .ok_or("There's no screen to show it on.")?,
+            };
+            let old_image = old.content.spec["file"].as_str().and_then(|f| image::image_dimensions(f).ok());
+            let old_size = old_frame.map_or((old.w, old.h), |f| (f.w, f.h));
+            let (w, h) = cards::replaced_size(&old.content, old_size, old_image, &content, default, placing);
+            let size = (w.min(screen.visible.w), h.min(screen.visible.h));
+            let card = board.replace_in_place(existing_id, content, options, now).expect("replacement id exists");
+            let (pinned, ttl, fullscreen) = (card.pinned, card.ttl, card.fullscreen);
+            let frame = if fullscreen {
+                screen.frame
+            } else if let Some(spot) = placing.spot {
+                spot_on(screen, size, spot)
+            } else if let Some(prev) = old_frame {
+                match old_screen {
+                    Some(from) if from.id != screen.id => place::carried(Rect { w: size.0, h: size.1, ..prev }, from, screen),
+                    _ => Rect { x: prev.x, y: prev.y, w: size.0, h: size.1 }.within(screen.visible),
                 }
+            } else {
+                let mut taken: Vec<Rect> = board.cards.iter().filter(|c| c.id != existing_id && !c.fullscreen).filter_map(|c| c.frame(&screens)).collect();
+                let corner = match bubble {
+                    Some(b) => {
+                        taken.extend([b, place::beside(b, (PANEL_WIDTH, PANEL_ROOM), screen)]);
+                        place::corner_of(screen, b)
+                    }
+                    None => place::Anchor { x: 1, y: 1 },
+                };
+                place::free_spot(screen, size, corner, &taken)
+            };
+            if let Some(card) = board.get_mut(existing_id) {
+                card.put(&screens, frame);
             }
+            (existing_id, true, pinned, ttl, fullscreen)
+        } else {
+            let screen = match &placing.screen {
+                Some(wanted) => cards::screen(&screens, wanted)?,
+                None => bubble
+                    .and_then(|b| place::screen_of(&screens, b))
+                    .or_else(|| place::home_screen(&screens, prefs.screen.as_deref()))
+                    .ok_or("There's no screen to show it on.")?,
+            };
+            let size = (placing.width.unwrap_or(default.0).min(screen.visible.w), placing.height.unwrap_or(default.1).min(screen.visible.h));
+            let id = board.add_with_flags(content, options.pin, options.ttl, options.fullscreen, options.click_through, now)?;
+            let frame = if options.fullscreen {
+                screen.frame
+            } else {
+                match placing.spot {
+                    Some(spot) => spot_on(screen, size, spot),
+                    None => {
+                        let mut taken: Vec<Rect> = board.cards.iter().filter(|c| c.id != id && !c.fullscreen).filter_map(|c| c.frame(&screens)).collect();
+                        let corner = match bubble {
+                            Some(b) => {
+                                taken.extend([b, place::beside(b, (PANEL_WIDTH, PANEL_ROOM), screen)]);
+                                place::corner_of(screen, b)
+                            }
+                            None => place::Anchor { x: 1, y: 1 },
+                        };
+                        place::free_spot(screen, size, corner, &taken)
+                    }
+                }
+            };
+            if let Some(card) = board.get_mut(id) {
+                card.put(&screens, frame);
+            }
+            (id, false, options.pin, options.ttl, options.fullscreen)
         };
-        if let Some(card) = board.get_mut(id) {
-            card.put(&screens, frame);
-        }
         self.save_cards(cx);
         self.sync_cards(cx);
-        let stays = if options.pin { "pinned".to_string() } else { format!("closes in {} unless pinned", duration(options.ttl)) };
-        let mode = if options.fullscreen { " fullscreen" } else { "" };
-        Ok(format!("Shown{mode} on the desktop as card {} ({stays}). Don't repeat what it shows.", id_text(id)))
+        let stays = if pinned { "pinned".to_string() } else { format!("closes in {} unless pinned", duration(ttl)) };
+        let mode = if fullscreen { " fullscreen" } else { "" };
+        if replaced {
+            Ok(format!("Updated{mode} desktop card {} in place ({stays}). Don't repeat what it shows.", id_text(id)))
+        } else {
+            Ok(format!("Shown{mode} on the desktop as card {} ({stays}). Don't repeat what it shows.", id_text(id)))
+        }
     }
 
     fn move_card(&mut self, id: u32, placing: &Placing, cx: &mut Context<Self>) -> Result<String, String> {
@@ -691,8 +729,14 @@ mod tests {
         assert!(desc.contains("tag"), "description should mention tag: {desc}");
         assert!(desc.contains("metrics"), "description should mention metrics: {desc}");
         assert!(desc.contains("Holographic explainer"), "description should document holographic explainer pattern: {desc}");
+        assert!(desc.contains("replace"), "description should document replace: {desc}");
 
-        let spec_props = &show["inputSchema"]["properties"]["spec"]["properties"];
+        let props = &show["inputSchema"]["properties"];
+        let replace = props.get("replace").expect("desktop_show should expose replace property");
+        assert_eq!(replace["type"], "string");
+        assert!(replace["description"].as_str().unwrap().contains("latest"));
+
+        let spec_props = &props["spec"]["properties"];
         assert!(spec_props.get("tag").is_some(), "spec should expose tag: {spec_props}");
         let metrics = spec_props.get("metrics").expect("spec should expose metrics");
         assert_eq!(metrics["type"], "array");
@@ -708,6 +752,9 @@ mod tests {
             "When to project:",
             "When NOT to project:",
             "How to project:",
+            "Revising existing visuals:",
+            "replace: \"<card_id>\"",
+            "replace: \"latest\"",
             "#5ee7ff",
             "zero external network dependencies",
             "metrics [{ label, value }]",

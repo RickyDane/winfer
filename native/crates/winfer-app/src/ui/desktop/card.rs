@@ -11,6 +11,8 @@ use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use winfer_backend::media::HtmlSpec;
 use winfer_backend::viz::Report;
@@ -133,15 +135,36 @@ pub(super) struct CardView {
 }
 
 /// The live page of an HTML card: a webview laid over the card's body.
-#[derive(Default)]
 struct LiveWeb {
     webview: Option<wry::WebView>,
     starting: bool,
     failed: Option<String>,
     /// The page (with the theme) it shows.
     loaded: Option<String>,
+    /// Permits one sandboxed `load_html` navigation when initially loading or reloading an HTML
+    /// card in place, while keeping all page-initiated navigations blocked.
+    allow_reload: Arc<AtomicBool>,
     bounds: Bounds<Pixels>,
     placed: Option<Bounds<Pixels>>,
+}
+
+impl Default for LiveWeb {
+    fn default() -> Self {
+        Self {
+            webview: None,
+            starting: false,
+            failed: None,
+            loaded: None,
+            allow_reload: Arc::new(AtomicBool::new(true)),
+            bounds: Bounds::default(),
+            placed: None,
+        }
+    }
+}
+
+/// Consumes one permitted HTML load/reload in the sandboxed webview navigation handler.
+fn permit_html_navigation(gate: &AtomicBool) -> bool {
+    gate.swap(false, Ordering::SeqCst)
 }
 
 /// The card window's raw handle, so the webview can be built while nothing borrows the window.
@@ -166,7 +189,8 @@ impl CardView {
                 let kind_changed = self.model.content.kind != model.content.kind;
                 self.body = body_of(&model.content);
                 if kind_changed || !matches!(self.body, Body::Html(_) | Body::Web(_)) {
-                    self.web = LiveWeb::default();
+                    let bounds = self.web.bounds;
+                    self.web = LiveWeb { bounds, ..LiveWeb::default() };
                 } else {
                     self.web.failed = None;
                 }
@@ -221,6 +245,7 @@ impl CardView {
         if let Some(webview) = &self.web.webview {
             if self.web.loaded.as_ref() != Some(&target_key) {
                 if let Some(page) = &html_page {
+                    self.web.allow_reload.store(true, Ordering::SeqCst);
                     let _ = webview.load_html(page);
                 } else if let Some(url) = &live_url {
                     let _ = webview.load_url(url);
@@ -234,6 +259,8 @@ impl CardView {
         }
         self.web.starting = true;
         let transparent = html_page.is_some();
+        let allow_reload = Arc::new(AtomicBool::new(true));
+        let nav_allow = allow_reload.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Ok((parent, native)) = cx.update(|window, _| {
                 (
@@ -246,11 +273,11 @@ impl CardView {
             let built = parent.map_err(|e| e.to_string()).and_then(|parent| {
                 let bounds = wry::Rect { position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(), size: wry::dpi::LogicalSize::new(1.0, 1.0).into() };
                 let builder = if let Some(page) = html_page {
-                    // Sandboxed as in the chat (the page's own CSP): never navigates away or opens windows.
-                    let first = std::sync::atomic::AtomicBool::new(true);
+                    // Sandboxed as in the chat (the page's own CSP): never navigates away or opens
+                    // windows, while permitting explicit in-place `load_html` reloads via `nav_allow`.
                     wry::WebViewBuilder::new()
                         .with_html(page)
-                        .with_navigation_handler(move |_| first.swap(false, std::sync::atomic::Ordering::SeqCst))
+                        .with_navigation_handler(move |_| permit_html_navigation(&nav_allow))
                         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                         .with_transparent(true)
                         .with_background_color((0, 0, 0, 0))
@@ -280,6 +307,7 @@ impl CardView {
                             let _ = webview.set_background_color((0, 0, 0, 0));
                         }
                         this.web.webview = Some(webview);
+                        this.web.allow_reload = allow_reload;
                         this.web.loaded = Some(target_key);
                         if let Some(native) = native {
                             let show_controls = !(this.model.fullscreen || this.model.click_through);
@@ -702,10 +730,23 @@ impl Render for CardView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Body, DRAW_IN_MS, FxPoint, HUD_SCRIM, Kind, body_of, body_scrolls, desktop_html_page, draw_phase, perimeter_point};
+    use super::{Body, DRAW_IN_MS, FxPoint, HUD_SCRIM, Kind, body_of, body_scrolls, desktop_html_page, draw_phase, perimeter_point, permit_html_navigation};
     use crate::desktop::cards::{CardMetric, Content};
     use crate::theme;
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn html_webview_reload_gate_allows_in_place_reloads_while_blocking_external_nav() {
+        let gate = AtomicBool::new(true);
+        // Initial load is permitted, then immediately locked against page-initiated navigation.
+        assert!(permit_html_navigation(&gate));
+        assert!(!permit_html_navigation(&gate));
+        // Re-arming for an in-place revision allows exactly one reload, then re-locks.
+        gate.store(true, Ordering::SeqCst);
+        assert!(permit_html_navigation(&gate));
+        assert!(!permit_html_navigation(&gate));
+    }
 
     #[test]
     fn card_body_extracts_hud_briefing_and_preserves_legacy_text() {
