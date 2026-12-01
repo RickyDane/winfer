@@ -158,8 +158,9 @@ impl Render for PanelView {
         }).collect();
         let control = m.control.as_ref().map(|t| {
             div().flex().items_center().gap_1p5().rounded_md().border_1().border_color(c.danger).px_2().py_1()
-                .child(div().flex_1().text_size(px(12.0)).text_color(c.fg).child(t.clone()))
-                .child(div().id("panel-control-stop").px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.on_accent).bg(c.danger)
+                // Wraps instead of pushing Stop out of the panel.
+                .child(div().flex_1().min_w_0().whitespace_normal().text_size(px(12.0)).text_color(c.fg).child(t.clone()))
+                .child(div().id("panel-control-stop").flex_none().px_2().py_0p5().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.on_accent).bg(c.danger)
                     .child("Stop")
                     .on_click(cx.listener(|this, _, _, cx| { cx.stop_propagation(); this.link.send(Act::Pick(Pick::StopControl), cx); })))
         });
