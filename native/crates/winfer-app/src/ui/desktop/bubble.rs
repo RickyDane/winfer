@@ -55,6 +55,10 @@ impl BubbleView {
     }
 }
 
+/// The bubble's diameter and the mic ring's width around it, in points.
+const ROUND: f32 = 72.0;
+const RING: f32 = 3.0;
+
 impl Render for BubbleView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(&self.model.theme);
@@ -74,12 +78,12 @@ impl Render for BubbleView {
         };
         let muted = self.model.muted;
         let pulse = self.model.pulse.then(|| {
-            div().absolute().top(px(2.0)).left(px(2.0)).size(px(68.0)).rounded_full().border_3().border_color(c.accent)
+            div().absolute().top(px(RING)).left(px(RING)).size(px(ROUND)).rounded_full().border_3().border_color(c.accent)
                 .with_animation("bubble-pulse", Animation::new(std::time::Duration::from_millis(1200)).repeat(), |d, t| d.opacity(1.0 - t))
         });
         let round = div()
             .id("bubble")
-            .size(px(68.0))
+            .size(px(ROUND))
             .rounded_full()
             .flex()
             .items_center()
@@ -238,18 +242,16 @@ impl Render for BubbleView {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .child(
-                // The mic ring.
+                // The bubble, the mic ring tight around it, then the badges on top of both (a
+                // border is painted over its own children, so the ring is a layer of its own).
                 div()
                     .relative()
-                    .size(px(78.0))
-                    .rounded_full()
+                    .size(px(ROUND + 2.0 * RING))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .border_3()
-                    .border_color(transparent_black())
-                    .when(self.model.mic_open, |d| d.border_color(c.success))
                     .child(round)
+                    .when(self.model.mic_open, |d| d.child(div().absolute().top_0().left_0().size_full().rounded_full().border_3().border_color(c.success)))
                     .children(pulse)
                     .child(mute)
                     .children(not_you)
