@@ -1564,7 +1564,7 @@ impl Root {
                     .child(
                         div().id("live-voice").rounded_md().border_1().px_1p5().py_1().cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
                             .text_color(if live_on { c.accent } else { c.subtle })
-                            .tooltip(crate::ui::code_view::tip(if live_on { "End live voice conversation" } else { "Start live voice conversation" }))
+                            .tooltip(crate::ui::code_view::tip(if self.voice_facts().listening { "Send voice request" } else if live_on { "Talk to Jarvis (steer)" } else { "Start live voice conversation" }))
                             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::LiveVoice, window, cx)))
                             .child(Icon::new(IconName::AudioLines).size(px(13.0))),
                     )

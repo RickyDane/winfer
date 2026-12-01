@@ -43,7 +43,8 @@ struct Segment {
     quiet: f32,
     loud: f32,
     loud_sum: f32,
-    playback: bool,
+    /// Seconds of loud audio that overlapped with winfer playback.
+    loud_playback: f32,
     barge: bool,
     gap: Option<f32>,
     /// Over: how long it has waited for the final transcript, and the speech heard meanwhile.
@@ -58,9 +59,12 @@ impl Segment {
         [self.prior.as_str(), self.text.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ")
     }
 
-    fn hear(&mut self, rms: f32, secs: f32) {
+    fn hear(&mut self, rms: f32, secs: f32, playing: bool) {
         self.loud += secs;
         self.loud_sum += rms * secs;
+        if playing {
+            self.loud_playback += secs;
+        }
     }
 }
 
@@ -93,8 +97,8 @@ impl Segmenter {
             if !loud {
                 return (Feed::Skip, None);
             }
-            let mut s = self.start(playing);
-            s.hear(rms, secs);
+            let mut s = self.start();
+            s.hear(rms, secs, playing);
             s.elapsed = secs;
             s.barge = barge;
             self.segment = Some(s);
@@ -107,8 +111,8 @@ impl Segmenter {
             s.onset = if loud { s.onset + secs } else { 0.0 };
             if s.onset >= ONSET && !s.said().is_empty() {
                 let done = self.finish();
-                let mut next = self.start(playing);
-                next.hear(rms, ONSET);
+                let mut next = self.start();
+                next.hear(rms, ONSET, playing);
                 next.elapsed = ONSET;
                 self.segment = Some(next);
                 return (Feed::Fresh, done);
@@ -118,9 +122,8 @@ impl Segmenter {
             }
             return (Feed::Skip, None);
         }
-        s.playback |= playing;
         if loud {
-            s.hear(rms, secs);
+            s.hear(rms, secs, playing);
             s.quiet = 0.0;
             s.settled = false;
         } else {
@@ -145,8 +148,8 @@ impl Segmenter {
         (Feed::Hear, barged.then_some(Action::BargeIn))
     }
 
-    fn start(&mut self, playing: bool) -> Segment {
-        Segment { playback: playing, gap: self.since, ..Default::default() }
+    fn start(&mut self) -> Segment {
+        Segment { gap: self.since, ..Default::default() }
     }
 
     /// The utterance is over; `None` when the recognizer made no words of it (or `Released` if
@@ -158,7 +161,11 @@ impl Segmenter {
         if text.is_empty() {
             return s.barge.then_some(Action::Released);
         }
-        Some(Action::Utterance(Utterance { text, elapsed: s.elapsed, rms: if s.loud > 0.0 { s.loud_sum / s.loud } else { 0.0 }, playback: s.playback && !s.barge, gap: s.gap }))
+        // Only treat the utterance as potential playback echo when at least half of its loud
+        // audio overlapped with playback (so a brief ack like "On it." finishing right as the
+        // user starts steering doesn't poison the whole utterance).
+        let playback = !s.barge && s.loud > 0.0 && s.loud_playback * 2.0 >= s.loud;
+        Some(Action::Utterance(Utterance { text, elapsed: s.elapsed, rms: if s.loud > 0.0 { s.loud_sum / s.loud } else { 0.0 }, playback, gap: s.gap }))
     }
 
     /// The recognizer's transcript so far for recognition task `task` (`last`: its final one).
@@ -271,6 +278,17 @@ mod tests {
         assert_eq!(run(&mut s, 4, 0.3, true), [Action::BargeIn]);
         // No words recognized after the loud noise: emits Released so held speech isn't stuck.
         assert_eq!(run(&mut s, 50, 0.002, false), [Action::Released]);
+    }
+
+    #[test]
+    fn brief_ack_overlap_does_not_mark_longer_steer_as_playback() {
+        let mut s = segmenter();
+        // First 0.3s overlaps with an ack ("On it."), then 2.0s of user speech while quiet.
+        run(&mut s, 3, 0.05, true);
+        run(&mut s, 20, 0.05, false);
+        s.text(1, "Oh, and could you tell me what's next on my calendar?", true);
+        let u = utterance(run(&mut s, 25, 0.002, false).pop());
+        assert!(!u.playback, "brief overlap with an ack must not poison a full user steer");
     }
 
     #[test]

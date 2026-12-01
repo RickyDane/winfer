@@ -187,9 +187,13 @@ impl Root {
         let prefs = self.listen_prefs(cx);
         let (phrase, terms) = (self.wake_phrase(cx), self.speech_terms(cx));
         // What Jarvis said last and what he's writing (and saying) now: his own voice coming back.
-        let writing = self.home_model(CONDUCTOR).and_then(|m| super::home::answer_of(&m.read(cx).state.items));
+        let writing = self.home_model(CONDUCTOR).and_then(|m| {
+            let items = &m.read(cx).state.items;
+            super::home::answer_of(items).or_else(|| super::home::ended_answer(items).1)
+        });
         let said = [self.voice_facts().answered, writing].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        let context = listen::Context { now: Instant::now(), clock: super::home::now_secs(), phrase: &phrase, terms: &terms, said_by_jarvis: &said };
+        let active_turn = !self.listen.overheard && self.listen.restricted.is_none() && self.voice_active_turn();
+        let context = listen::Context { now: Instant::now(), clock: super::home::now_secs(), phrase: &phrase, terms: &terms, said_by_jarvis: &said, active_turn };
         let heard = self.listen.session.hear(&u, &prefs, &context);
         // Development aid: the decision and its latency, never the words.
         #[cfg(debug_assertions)]

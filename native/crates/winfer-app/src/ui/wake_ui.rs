@@ -42,6 +42,8 @@ pub(super) struct WakeUi {
     failed: Option<Wanted>,
     /// The phrase was heard and its request is still coming.
     woke: bool,
+    /// Continuous listening barged in over playback; waiting for the utterance or `Released`.
+    barged: bool,
     heard: String,
 }
 
@@ -71,6 +73,7 @@ impl Root {
         }
         self.wake.epoch += 1;
         self.wake.woke = false;
+        self.wake.barged = false;
         self.wake.heard.clear();
         match want {
             Some(wanted) => self.start_wake(wanted, window, cx),
@@ -130,12 +133,15 @@ impl Root {
             }
             // Playback stopped; nothing is handed on unless a request follows.
             Event::BargeIn => {
-                if !self.wake.running.as_ref().is_some_and(|w| w.continuous) {
+                if self.wake.running.as_ref().is_some_and(|w| w.continuous) {
+                    self.wake.barged = true;
+                } else {
                     self.wake.state = WakeState::Heard;
                 }
                 self.voice_wake_barge_in();
             }
             Event::Released => {
+                self.wake.barged = false;
                 if !self.wake.woke {
                     self.wake.state = WakeState::Waiting;
                     self.voice_capture_empty(cx);
@@ -144,6 +150,7 @@ impl Root {
             Event::Woke { request, interrupted } => {
                 self.wake.state = WakeState::Heard;
                 self.wake.woke = true;
+                self.wake.barged = false;
                 self.voice_woke(&request, interrupted, cx);
                 self.wake.heard = request;
             }
@@ -152,7 +159,10 @@ impl Root {
                 self.wake.heard = text;
             }
             Event::Request(text) => self.wake_request(Some(text), window, cx),
-            Event::Utterance(u) => self.listen_heard(u, cx),
+            Event::Utterance(u) => {
+                self.wake.barged = false;
+                self.listen_heard(u, cx);
+            }
             Event::Error(text) => {
                 self.wake.failed = self.wake.running.clone();
                 self.toast_action(format!("Listening: {text}"), "Open settings", Command::Settings(Some("voice".into())), cx);
@@ -163,6 +173,7 @@ impl Root {
                 self.wake.running = None;
                 self.wake.state = WakeState::Off;
                 self.wake.woke = false;
+                self.wake.barged = false;
             }
         }
         cx.notify();
@@ -172,13 +183,14 @@ impl Root {
     /// Jarvis, which hands it to Home.
     fn wake_request(&mut self, text: Option<String>, _window: &mut Window, cx: &mut Context<Self>) {
         let was_heard = self.wake.state == WakeState::Heard;
+        let was_barged = std::mem::take(&mut self.wake.barged);
         if was_heard {
             self.wake.state = WakeState::Waiting;
         }
         let heard = std::mem::take(&mut self.wake.heard);
         // A barge-in without the phrase is never handed on.
         if !std::mem::take(&mut self.wake.woke) {
-            if was_heard {
+            if was_heard || was_barged {
                 self.voice_capture_empty(cx);
             }
             return;
@@ -194,6 +206,11 @@ impl Root {
     /// The phrase was heard and its request is being heard.
     pub(super) fn wake_hearing(&self) -> bool {
         self.wake.state == WakeState::Heard
+    }
+
+    /// The wake or continuous listener is actively capturing a request/barge-in.
+    pub(super) fn wake_capturing(&self) -> bool {
+        self.wake.state == WakeState::Heard || self.wake.barged
     }
 
     /// The title bar's badge: what the listener is doing, or that the microphone is muted.
