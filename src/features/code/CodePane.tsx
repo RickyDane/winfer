@@ -284,12 +284,16 @@ function Footer({ pane }: { pane: Pane }) {
         <span className="cw-foot-label">{m.label}</span>
       </Menu>
       <ModelMenu label={modelLabel} model={model} />
-      {fastTwin && (
+      {(fast || fastTwin) && (
         <button
           className={clsx("cw-foot-item cw-fast", fast && "on")}
           aria-pressed={fast}
-          title={fast ? "Fast mode on: 2x speed, increased usage. Click to turn off" : "Fast mode: 2x speed, increased usage"}
-          onClick={() => send({ type: "set_model", model: fast ? baseSpec(model) : fastTwin })}
+          title={
+            fast
+              ? `Fast mode on: ${model.startsWith("local/") ? "up to 2.5x speed" : "2x speed"}, increased usage. Click to turn off`
+              : `Fast mode: ${model.startsWith("local/") ? "up to 2.5x speed" : "2x speed"}, increased usage`
+          }
+          onClick={() => send({ type: "set_model", model: fast ? baseSpec(model) : fastTwin! })}
         >
           <Zap size={12} fill={fast ? "currentColor" : "none"} />
           <span className="cw-foot-label">Fast</span>

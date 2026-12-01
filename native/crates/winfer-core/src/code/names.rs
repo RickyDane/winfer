@@ -181,7 +181,7 @@ fn has_word(text: &str, words: &[&str]) -> bool {
 }
 
 const FAST_WORDS: [&str; 10] = ["haiku", "mini", "nano", "flash", "lite", "small", "spark", "instant", "fast", "fastest"];
-const FRONTIER_WORDS: [&str; 12] = ["fable", "opus", "pro", "max", "ultra", "frontier", "flagship", "complex", "deep", "hardest", "capable", "cheap"];
+const FRONTIER_WORDS: [&str; 11] = ["fable", "mythos", "opus", "pro", "max", "ultra", "frontier", "flagship", "complex", "deep", "hardest"];
 
 /// What a model is for, from its name and the backend's description of it.
 pub fn model_tier(spec: &str, detail: &str) -> ModelTier {
@@ -191,13 +191,13 @@ pub fn model_tier(spec: &str, detail: &str) -> ModelTier {
     if has_word(&name, &FAST_WORDS) || has_word(&name, &["cheap"]) {
         return ModelTier::Fast;
     }
-    if has_word(&name, &FRONTIER_WORDS[..10]) || name.contains("most capable") {
+    if has_word(&name, &FRONTIER_WORDS) || name.contains("most capable") {
         return ModelTier::Frontier;
     }
     if has_word(&d, &FAST_WORDS) || has_word(&d, &["cheap"]) {
         return ModelTier::Fast;
     }
-    if has_word(&d, &FRONTIER_WORDS[..10]) || d.contains("most capable") {
+    if has_word(&d, &FRONTIER_WORDS) || d.contains("most capable") {
         return ModelTier::Frontier;
     }
     ModelTier::Balanced
@@ -239,7 +239,7 @@ const FILLER: [&str; 6] = ["model", "the", "a", "to", "use", "on"];
 /// The backend that makes a model family: Claude's models on claude, GPT on codex, Gemini on agy.
 fn native_backend(tail: &[String]) -> Option<&'static str> {
     let has = |list: &[&str]| tail.iter().any(|w| list.contains(&w.as_str()));
-    if has(&["claude", "opus", "sonnet", "haiku", "fable"]) {
+    if has(&["claude", "opus", "sonnet", "haiku", "fable", "mythos"]) {
         Some("claude")
     } else if has(&["gpt", "o3", "o4", "codex"]) || tail.first().is_some_and(|w| w.starts_with("gpt")) {
         Some("codex")
@@ -366,6 +366,10 @@ mod tests {
     #[test]
     fn friendly_names() {
         assert_eq!(display_model_name("codex/gpt-6.1-sol-fast"), "GPT 6.1 Sol");
+        assert_eq!(display_model_name("local/claude-opus-4-6-fast"), "Opus 4.6");
+        assert_eq!(display_model_name("local/claude-opus-5-5-fast"), "Opus 5.5");
+        assert_eq!(display_model_name("local/claude-opus-5-5-20261001-fast"), "Opus 5.5");
+        assert_eq!(display_model_name("local/claude-fable-5-2-fast"), "Fable 5.2");
         assert_eq!(display_model_name("claude-opus-4-7"), "Opus 4.7");
         assert_eq!(display_model_name("claude-3-5-haiku"), "Haiku 3.5");
         assert_eq!(display_model_name("claude-opus-5-5-20261001"), "Opus 5.5");
@@ -385,12 +389,22 @@ mod tests {
     #[test]
     fn fast_twins_and_tiers() {
         assert!(is_fast("codex/gpt-6.1-sol-fast"));
+        assert!(is_fast("local/claude-opus-4-6-fast"));
         assert_eq!(base_spec("codex/gpt-6.1-sol-fast"), "codex/gpt-6.1-sol");
+        assert_eq!(base_spec("local/claude-opus-4-6-fast"), "local/claude-opus-4-6");
+        let models = vec![
+            super::super::protocol::ModelInfo { spec: "local/claude-opus-4-6".into(), label: "claude-opus-4-6".into(), detail: String::new(), efforts: None },
+            super::super::protocol::ModelInfo { spec: "local/claude-opus-4-6-fast".into(), label: "claude-opus-4-6 (Fast)".into(), detail: String::new(), efforts: None },
+        ];
+        assert_eq!(fast_spec("local/claude-opus-4-6", &models).as_deref(), Some("local/claude-opus-4-6-fast"));
+        assert_eq!(fast_spec("local/claude-opus-4-6-fast", &models).as_deref(), Some("local/claude-opus-4-6-fast"));
         assert_eq!(fast_twin("codex/gpt-6-luna").as_deref(), Some("codex/gpt-6-luna-fast"));
         assert_eq!(fast_twin("codex/gpt-6-luna-fast").as_deref(), Some("codex/gpt-6-luna-fast"));
         assert_eq!(fast_twin("claude/opus"), None);
         assert_eq!(model_tier("claude/haiku", ""), ModelTier::Fast);
         assert_eq!(model_tier("claude/opus", ""), ModelTier::Frontier);
+        assert_eq!(model_tier("local/claude-opus-4-6-fast", "Anthropic · up to 2.5x speed, higher usage"), ModelTier::Frontier);
+        assert_eq!(model_tier("local/claude-mythos-5-2-fast", "Anthropic · up to 2.5x speed, higher usage"), ModelTier::Frontier);
         assert_eq!(model_tier("codex/gpt-6.1-sol", "Latest workhorse"), ModelTier::Balanced);
         assert_eq!(model_tier("muse/wonder", "most capable"), ModelTier::Frontier);
     }

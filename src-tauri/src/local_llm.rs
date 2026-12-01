@@ -16,6 +16,49 @@ use crate::harness::config::{ApiFormat, Config, LocalLlm};
 /// Anthropic API version header required on every request.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Anthropic beta header value for Fast Mode (`POST /v1/messages` with `"speed": "fast"`).
+pub const ANTHROPIC_FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
+
+/// Fast-mode twin suffix shared across backends (`codex/...-fast`, `cursor/...-fast`, `local/...-fast`).
+pub const FAST_SUFFIX: &str = "-fast";
+
+/// Splits a `-fast` model id into `(base_model, is_fast)`.
+pub fn split_fast_model(model: &str) -> (&str, bool) {
+    match model.strip_suffix(FAST_SUFFIX) {
+        Some(base) if !base.is_empty() => (base, true),
+        _ => (model, false),
+    }
+}
+
+/// Whether an Anthropic model id supports Fast Mode (`speed: "fast"` on `/v1/messages`):
+/// Anthropic frontier models from Opus 4.6+ / Opus 5.x and Fable / Mythos 5.x+.
+pub fn supports_anthropic_fast_mode(model: &str) -> bool {
+    let (base, already_fast) = split_fast_model(model.trim());
+    if already_fast {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("claude-") else { return false };
+    let mut parts = rest.split('-');
+    let family = parts.next().unwrap_or("");
+    let ver_part = |s: &str| (s.len() <= 3).then(|| s.parse::<u32>().ok()).flatten();
+    let version = match parts.next() {
+        Some(first) => {
+            if let Some((maj, min)) = first.split_once('.') {
+                ver_part(maj).zip(ver_part(min))
+            } else {
+                ver_part(first).map(|maj| (maj, parts.next().and_then(ver_part).unwrap_or(0)))
+            }
+        }
+        None => None,
+    };
+    match family {
+        "opus" => version.is_some_and(|v| v >= (4, 6)),
+        "fable" | "mythos" => version.is_some_and(|v| v >= (5, 0)),
+        _ => false,
+    }
+}
+
 /// Concrete wire protocol used to talk to the configured server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -523,6 +566,37 @@ pub fn anthropic_headers(api_key: &str) -> Vec<(&'static str, String)> {
     headers
 }
 
+/// Merges a beta token into `anthropic-beta` inside `headers`, comma-separated and deduplicated,
+/// or appends a new `anthropic-beta` header when none is present.
+pub fn merge_anthropic_beta(headers: &mut Vec<(&'static str, String)>, beta: &str) {
+    let beta = beta.trim();
+    if beta.is_empty() {
+        return;
+    }
+    if let Some((_, existing)) = headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta")) {
+        if !existing.split(',').any(|b| b.trim() == beta) {
+            let trimmed = existing.trim();
+            if trimmed.is_empty() {
+                *existing = beta.to_string();
+            } else {
+                *existing = format!("{trimmed},{beta}");
+            }
+        }
+    } else {
+        headers.push(("anthropic-beta", beta.to_string()));
+    }
+}
+
+/// Headers for `POST /v1/messages` to Anthropic, adding `anthropic-beta: fast-mode-2026-02-01`
+/// (merged comma-separated with any existing `anthropic-beta` values) when `fast_mode` is true.
+pub fn anthropic_messages_headers(api_key: &str, fast_mode: bool) -> Vec<(&'static str, String)> {
+    let mut headers = anthropic_headers(api_key);
+    if fast_mode {
+        merge_anthropic_beta(&mut headers, ANTHROPIC_FAST_MODE_BETA);
+    }
+    headers
+}
+
 fn with_anthropic_get(mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody>, key: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
     for (k, v) in anthropic_headers(key) {
         req = req.header(k, &v);
@@ -530,8 +604,8 @@ fn with_anthropic_get(mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody
     req
 }
 
-fn with_anthropic_post(mut req: ureq::RequestBuilder<ureq::typestate::WithBody>, key: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
-    for (k, v) in anthropic_headers(key) {
+fn with_anthropic_post(mut req: ureq::RequestBuilder<ureq::typestate::WithBody>, key: &str, fast_mode: bool) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+    for (k, v) in anthropic_messages_headers(key, fast_mode) {
         req = req.header(k, &v);
     }
     req
@@ -663,8 +737,12 @@ pub fn window(model: &str) -> u64 {
     if c.context_window > 0 {
         return c.context_window;
     }
-    let known = WINDOWS.lock().unwrap().as_ref().and_then(|m| m.get(model).copied());
-    known.or_else(|| list(&c).ok()?.into_iter().find(|m| m.id == model)?.context).unwrap_or_else(|| default_context_window(model))
+    let (base, is_fast) = split_fast_model(model);
+    let lookup = if is_fast && detect_protocol(&c) == Protocol::Anthropic { base } else { model };
+    let known = WINDOWS.lock().unwrap().as_ref().and_then(|m| m.get(lookup).or_else(|| m.get(model)).copied());
+    known
+        .or_else(|| list(&c).ok()?.into_iter().find(|m| m.id == lookup || m.id == model)?.context)
+        .unwrap_or_else(|| default_context_window(lookup))
 }
 
 /// Whether the user turned custom / local API models on.
@@ -680,13 +758,28 @@ pub fn address() -> String {
 pub(crate) fn error_message(status: u16, body: &Value) -> String {
     let m = body["error"]["message"]
         .as_str()
-        .or_else(|| body["error"].as_str())
-        .or_else(|| body["detail"].as_str())
-        .or_else(|| body["message"].as_str());
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| body["error"].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| body["detail"].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| body["message"].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| body["error"]["type"].as_str().filter(|s| !s.trim().is_empty()));
     match m {
         Some(m) => format!("API server {status}: {m}"),
         None => format!("API server request failed ({status})"),
     }
+}
+
+fn response_error_message(status: u16, res: &mut ureq::http::Response<ureq::Body>) -> String {
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if let Ok(json) = serde_json::from_str::<Value>(&text) {
+        return error_message(status, &json);
+    }
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        let snippet: String = trimmed.chars().take(300).collect();
+        return format!("API server {status}: {snippet}");
+    }
+    error_message(status, &Value::Null)
 }
 
 /* ── Request translation: Responses API body → Anthropic / Chat Completions ────────────────────── */
@@ -744,7 +837,17 @@ fn anthropic_content_blocks_from_parts(parts: &[Value]) -> Vec<Value> {
 /// Converts a Responses API request body into an Anthropic `/v1/messages` request body.
 pub fn to_anthropic_body(body: &Value, is_official_anthropic: bool) -> Value {
     let mut out = Map::new();
-    out.insert("model".into(), body["model"].clone());
+    let (model, is_fast) = match body["model"].as_str() {
+        Some(raw) => {
+            let (base, fast) = split_fast_model(raw);
+            (json!(base), fast)
+        }
+        None => (body["model"].clone(), false),
+    };
+    out.insert("model".into(), model);
+    if is_fast {
+        out.insert("speed".into(), json!("fast"));
+    }
     out.insert("stream".into(), json!(true));
 
     if let Some(inst) = body["instructions"].as_str().filter(|s| !s.is_empty()) {
@@ -1549,13 +1652,20 @@ fn open_anthropic_stream(c: &LocalLlm, api_base: &str, host: &str, body: &Value)
     let url = format!("{api_base}/messages");
     crate::net_lock::check(&url, "the API server")?;
     let agent = agent(None);
+    let is_fast = body["model"].as_str().is_some_and(|m| split_fast_model(m).1);
     let payload = to_anthropic_body(body, host_matches(host, "anthropic.com"));
-    let req = with_anthropic_post(agent.post(&url).header("Accept", "text/event-stream"), &c.api_key);
+    let req = with_anthropic_post(agent.post(&url).header("Accept", "text/event-stream"), &c.api_key, is_fast);
     let mut res = req.send_json(&payload).map_err(|e| format!("couldn't reach the API server at {url}: {e}"))?;
     let status = res.status().as_u16();
     if !(200..300).contains(&status) {
-        let json: Value = res.body_mut().read_json().unwrap_or(Value::Null);
-        return Err(error_message(status, &json));
+        let mut msg = response_error_message(status, &mut res);
+        if is_fast && matches!(status, 400 | 403 | 429) {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("fast") || lower.contains("speed") || lower.contains("beta") || status == 429 {
+                msg.push_str(" (Disable Fast mode to use standard speed.)");
+            }
+        }
+        return Err(msg);
     }
     Ok(Box::new(SseAdapter::new(res.into_body().into_reader(), AnthropicTranslator::default())))
 }
@@ -1943,6 +2053,204 @@ mod tests {
         let events = read_sse_events(open_stream_with(&cfg, &body).unwrap());
         assert!(events.iter().any(|e| e["type"] == "response.output_text.delta" && e["delta"] == "fallback works"));
         assert!(events.iter().any(|e| e["type"] == "response.completed"));
+        server.join().unwrap();
+    }
+
+    fn read_http_request(sock: &mut std::net::TcpStream) -> (String, Value) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = sock.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                content_len = hdrs
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                    })
+                    .unwrap_or(0);
+            }
+            if let Some(end) = header_end
+                && raw.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        let end = header_end.unwrap_or(raw.len());
+        let headers = String::from_utf8_lossy(&raw[..end]).to_string();
+        let body = serde_json::from_slice::<Value>(&raw[end..raw.len().min(end + content_len)]).unwrap_or(Value::Null);
+        (headers, body)
+    }
+
+    #[test]
+    fn anthropic_fast_mode_model_matching() {
+        assert_eq!(split_fast_model("claude-opus-4-6-fast"), ("claude-opus-4-6", true));
+        assert_eq!(split_fast_model("claude-opus-4-6"), ("claude-opus-4-6", false));
+        assert_eq!(split_fast_model("-fast"), ("-fast", false));
+
+        for supported in [
+            "claude-opus-4-6",
+            "claude-opus-4-6-20260205",
+            "claude-opus-4.6",
+            "claude-opus-4-7",
+            "claude-opus-5",
+            "claude-opus-5-20260601",
+            "claude-opus-5-5",
+            "claude-opus-5-5-20261001",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ] {
+            assert!(supports_anthropic_fast_mode(supported), "expected fast mode support for {supported}");
+        }
+        for unsupported in [
+            "claude-opus-4-5",
+            "claude-opus-4-1-20250805",
+            "claude-opus-4-20250514",
+            "claude-3-opus-20240229",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-6",
+            "claude-sonnet-5-5",
+            "claude-haiku-4-5",
+            "claude-opus-4-6-fast",
+            "gpt-5.4",
+            "llama3",
+        ] {
+            assert!(!supports_anthropic_fast_mode(unsupported), "unexpected fast mode support for {unsupported}");
+        }
+    }
+
+    #[test]
+    fn anthropic_fast_mode_headers_and_body_serialization() {
+        let fast_hdrs = anthropic_messages_headers("sk-ant-k", true);
+        assert!(fast_hdrs.contains(&("anthropic-beta", ANTHROPIC_FAST_MODE_BETA.to_string())));
+
+        let std_hdrs = anthropic_messages_headers("sk-ant-k", false);
+        assert!(!std_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta")));
+
+        let mut merged = anthropic_headers("sk-ant-k");
+        merged.push(("anthropic-beta", "prompt-caching-2024-07-31".to_string()));
+        merge_anthropic_beta(&mut merged, ANTHROPIC_FAST_MODE_BETA);
+        merge_anthropic_beta(&mut merged, ANTHROPIC_FAST_MODE_BETA); // idempotent
+        assert_eq!(
+            merged.iter().find(|(k, _)| *k == "anthropic-beta").map(|(_, v)| v.as_str()),
+            Some("prompt-caching-2024-07-31,fast-mode-2026-02-01")
+        );
+
+        let fast_body = to_anthropic_body(
+            &json!({
+                "model": "claude-opus-5-5-fast",
+                "instructions": "Be concise",
+                "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]
+            }),
+            true,
+        );
+        assert_eq!(fast_body["model"], "claude-opus-5-5");
+        assert_eq!(fast_body["speed"], "fast");
+
+        let std_body = to_anthropic_body(
+            &json!({
+                "model": "claude-opus-5-5",
+                "instructions": "Be concise",
+                "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]
+            }),
+            true,
+        );
+        assert_eq!(std_body["model"], "claude-opus-5-5");
+        assert!(std_body.get("speed").is_none());
+    }
+
+    #[test]
+    fn mock_http_anthropic_fast_mode_and_standard_requests() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let ok_sse = concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            );
+
+            // 1. Fast mode request: strips `-fast`, sets `"speed": "fast"`, sends `anthropic-beta: fast-mode-2026-02-01`.
+            let (mut sock, _) = listener.accept().unwrap();
+            let (headers, body) = read_http_request(&mut sock);
+            assert!(headers.starts_with("POST /v1/messages"), "unexpected request: {headers}");
+            let lower = headers.to_ascii_lowercase();
+            assert!(lower.contains("anthropic-beta: fast-mode-2026-02-01"), "missing fast-mode beta header: {headers}");
+            assert_eq!(body["model"], "claude-opus-4-6");
+            assert_eq!(body["speed"], "fast");
+            write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", ok_sse.len(), ok_sse).unwrap();
+
+            // 2. Standard (non-fast) request: must NOT send `"speed"` or `fast-mode-2026-02-01`.
+            let (mut sock, _) = listener.accept().unwrap();
+            let (headers, body) = read_http_request(&mut sock);
+            assert!(headers.starts_with("POST /v1/messages"), "unexpected request: {headers}");
+            let lower = headers.to_ascii_lowercase();
+            assert!(!lower.contains("fast-mode-2026-02-01"), "unexpected fast-mode beta header: {headers}");
+            assert!(!lower.contains("anthropic-beta:"), "unexpected anthropic-beta header: {headers}");
+            assert_eq!(body["model"], "claude-opus-4-6");
+            assert!(body.get("speed").is_none(), "non-fast request must not include speed: {body}");
+            write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", ok_sse.len(), ok_sse).unwrap();
+
+            // 3. Unsupported model error from Anthropic surfaces clearly.
+            let (mut sock, _) = listener.accept().unwrap();
+            let (_headers, body) = read_http_request(&mut sock);
+            assert_eq!(body["model"], "claude-sonnet-4-5");
+            assert_eq!(body["speed"], "fast");
+            let err_body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Fast mode is not supported on claude-sonnet-4-5"}}"#;
+            write!(sock, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err_body.len(), err_body).unwrap();
+        });
+
+        let cfg = LocalLlm {
+            host: "127.0.0.1".into(),
+            port,
+            path: String::new(),
+            api_key: "sk-ant-mock".into(),
+            format: ApiFormat::Anthropic,
+            ..Default::default()
+        };
+
+        let fast_req = json!({
+            "model": "claude-opus-4-6-fast",
+            "instructions": "Help",
+            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ping" }] }]
+        });
+        let events = read_sse_events(open_stream_with(&cfg, &fast_req).unwrap());
+        assert!(events.iter().any(|e| e["type"] == "response.output_text.delta" && e["delta"] == "hi"));
+
+        let std_req = json!({
+            "model": "claude-opus-4-6",
+            "instructions": "Help",
+            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ping" }] }]
+        });
+        let events = read_sse_events(open_stream_with(&cfg, &std_req).unwrap());
+        assert!(events.iter().any(|e| e["type"] == "response.completed"));
+
+        let unsupported_req = json!({
+            "model": "claude-sonnet-4-5-fast",
+            "instructions": "Help",
+            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ping" }] }]
+        });
+        let err = open_stream_with(&cfg, &unsupported_req).err().expect("expected 400 error");
+        assert!(err.contains("API server 400: Fast mode is not supported on claude-sonnet-4-5"), "got: {err}");
+        assert!(err.contains("Disable Fast mode"), "expected hint in error: {err}");
+
         server.join().unwrap();
     }
 }
