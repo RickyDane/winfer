@@ -133,6 +133,9 @@ pub struct Status {
     /// apply until the user changes the list.
     #[serde(default)]
     pub list_warning: Option<String>,
+    /// Actions the user asked for run without a yes (Settings → Jarvis → Act without asking).
+    #[serde(default)]
+    pub auto_approve: bool,
 }
 
 /// The app's requests.
@@ -184,6 +187,8 @@ pub enum UiRequest {
     RestoreDefault { id: String },
     /// Shows the system prompt for a permission (Accessibility, Screen Recording), if it can.
     RequestPermission { permission: Permission },
+    /// Settings → Jarvis → Act without asking (saved sealed; see `sealed::HelperSettings`).
+    SetAutoApprove { on: bool },
 }
 
 /// The helper's answers.

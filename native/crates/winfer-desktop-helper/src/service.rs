@@ -128,8 +128,12 @@ impl<C: Capabilities> Service<C> {
     /// `file`: where the never-touch list lives (`None`: in memory, for tests).
     pub fn new(caps: C, file: Option<ListFile>, peer_verified: bool) -> Self {
         let loaded = file.as_ref().map(ListFile::load);
-        let (list, list_warning) = loaded.map_or_else(|| (NeverTouchList::with_defaults(), None), |l| (l.list, l.warning));
-        Self { policy: Policy::new(list, CapabilityProfile::cloud()), caps, file, clock: Box::new(now_ms), peer_verified, asked: VecDeque::new(), list_warning }
+        let (mut list, mut list_warning) = loaded.map_or_else(|| (NeverTouchList::with_defaults(), None), |l| (l.list, l.warning));
+        let (settings, settings_warning) = file.as_ref().map(ListFile::load_settings).unwrap_or_default();
+        list_warning = list_warning.or(settings_warning);
+        let mut policy = Policy::new(std::mem::take(&mut list), CapabilityProfile::cloud());
+        policy.auto_approve = settings.auto_approve;
+        Self { policy, caps, file, clock: Box::new(now_ms), peer_verified, asked: VecDeque::new(), list_warning }
     }
 
     /// A clock of its own (tests).
@@ -152,6 +156,7 @@ impl<C: Capabilities> Service<C> {
                 peer_verified: self.peer_verified,
                 permissions: self.caps.permissions(),
                 list_warning: self.list_warning.clone(),
+                auto_approve: self.policy.auto_approve,
             }),
             Request::NeverTouch => self.list(),
             Request::CalendarEvents { from, to } => match self.caps.calendar_events(from, to) {
@@ -285,6 +290,20 @@ impl<C: Capabilities> Service<C> {
                 if self.policy.never_touch.restore_default(&id) { self.save() } else { err(&"no such default entry") }
             }
             UiRequest::RequestPermission { permission } => self.caps.request_permission(permission).map_or_else(|e| err(&e), |()| Response::Ok),
+            UiRequest::SetAutoApprove { on } => {
+                if let Some(file) = &self.file
+                    && let Err(e) = file.save_settings(&crate::sealed::HelperSettings { auto_approve: on })
+                {
+                    return Response::Error { message: format!("couldn't save Jarvis's settings: {e}") };
+                }
+                self.policy.auto_approve = on;
+                // Questions already open no longer need a yes: the model asks again and goes ahead.
+                if on {
+                    self.policy.broker.decline_all();
+                    self.asked.clear();
+                }
+                Response::Ok
+            }
         }
     }
 
@@ -465,6 +484,26 @@ mod tests {
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         let mut s3 = s2;
         assert!(matches!(s3.handle(Request::Ui(UiRequest::RestoreDefault { id: "1password".into() })), Response::NeverTouch { .. }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn act_without_asking_is_set_through_the_ui_and_persists() {
+        let dir = std::env::temp_dir().join(format!("winfer-helper-test-{}", rand::random::<u64>()));
+        let file = || Some(ListFile::new(dir.join("never-touch.json"), crate::sealed::MemKey([3; 32])));
+        let mut s = Service::new(Stubs::default(), file(), true);
+        let Response::Status(st) = s.handle(Request::Status) else { panic!() };
+        assert!(!st.auto_approve && !s.policy().auto_approve);
+        assert_eq!(s.handle(Request::Ui(UiRequest::SetAutoApprove { on: true })), Response::Ok);
+        assert!(s.policy().auto_approve);
+        let s2 = Service::new(Stubs::default(), file(), true);
+        assert!(s2.policy().auto_approve);
+        // Written by anything but the helper: ignored, with a warning.
+        std::fs::write(dir.join("settings.json"), br#"{"settings":{"auto_approve":true},"mac":"ab"}"#).unwrap();
+        let mut s3 = Service::new(Stubs::default(), file(), true);
+        let Response::Status(st) = s3.handle(Request::Status) else { panic!() };
+        assert!(!st.auto_approve && st.list_warning.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 

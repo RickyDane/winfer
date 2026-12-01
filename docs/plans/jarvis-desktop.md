@@ -325,6 +325,13 @@ Indikator und Stumm-Schalter immer sichtbar. Automatisch stumm bei Bildschirmfre
 
 ### 4.1 Ja-Pflicht **[vereinbart]**
 
+**Abschaltbar (01.12.2026, Wunsch des Nutzers):** Settings → Jarvis → Acting → „Act without asking“ (Standard aus) lässt
+die Ja-Pflicht weg; Aktionen, die aus nicht vertrauenswürdigem Inhalt zu stammen scheinen (4.4), fragen weiter, die
+Sperrliste gilt weiter. Der Helfer hält die Einstellung versiegelt wie die Sperrliste (`settings.json`, HMAC mit seinem
+Schlüssel), damit kein Agent sie per Datei einschalten kann. „Pause when I use mouse or keyboard“ (Standard an) schaltet das
+Pausieren bei eigener Eingabe ab; Esc/Stop beenden weiter. Homes Rolle verlangt bei merge/discard/close weiter eine
+Rückfrage in der Antwort (fester Systemprompt), ein Klick ist aber nicht mehr nötig.
+
 Ohne das Ja des Nutzers nie: **löschen** (Dateien, Branches, Mails) · **senden** (Mail, Nachrichten, Posts, Formulare) ·
 **bezahlen/kaufen** · **Rechte oder Einstellungen ändern** · **Passwörter** eingeben · **Software und Pakete
 installieren/deinstallieren** (auch `update_app`) · **git push, Releases, Deployments**.
@@ -643,6 +650,7 @@ Wird je Phase ergänzt.
 - [ ] Browser-Panel: Conductor auf paypal.com klicken lassen → abgelehnt, auf jedem Backend (WinferCode/Claude/Gemini, Claude Code); „Senden“-Knopf → Ja-Karte
 - [ ] „Was steht heute im Kalender?“ fragt einmal nach Kalender-Recht für den Helfer
 - [ ] Aktionsprotokoll in Settings → Jarvis zeigt Entscheidungen
+- [ ] „Act without asking“ an: „kauf …“/„schick …“ läuft ohne Karte; nach einem Screenshot fragt eine nicht verlangte Änderung weiter; gesperrte Apps bleiben gesperrt; bleibt nach Neustart an. „Pause when I use mouse or keyboard“ aus: eigene Maus pausiert nicht, Esc stoppt
 - [x] `native/scripts/dev-app-macos.sh` (installiert nach `~/Applications/winfer-dev.app`), dann `native/scripts/jarvis-selftest.sh --request --only permissions`: Dialoge für fehlende Rechte; Bildschirmaufnahme: Finder zeigt das Helfer-Bundle, per „+“/Ziehen eintragen und anschalten; in Bildschirmaufnahme, Bedienungshilfen und Kalender steht danach „winfer dev Desktop Helper“ (nicht „winfer dev“); `ps` zeigt den Helfer aus `…/dev.winfer.native.dev.desktop-helper/bin/WinferDesktopHelper.app` — 01.12.2026: tccd ordnet Bildschirmaufnahme und Kalender `dev.winfer.native.dev.desktop-helper` zu, Kalender-Dialog erschien, Bildschirmaufnahme per „+“ eingetragen; Selbsttest: alle drei Rechte erteilt
 - [x] Dev-App per Doppelklick/`open` starten, während das installierte winfer läuft: startet (eigene Kennung `dev.winfer.native.dev`), kein „winfer is already running“ — 01.12.2026: `open` ohne `WINFER_NATIVE_IDENTIFIER`, Helfer lief mit den Daten von `dev.winfer.native.dev`
 - [ ] Alte Einträge aufräumen: Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen (ebenso Bildschirmaufnahme, Eingabeüberwachung): jeden Eintrag „winfer-desktop-helper“ (nackte Test-/Debug-Builds, Pfade in `target/` oder `…/Application Support/<id>.desktop-helper/bin/winfer-desktop-helper`) auswählen und mit „−“ unter der Liste entfernen (Admin-Passwort). `tccutil reset Accessibility <bundle-id>` erfasst nackte Pfade nicht, `tccutil reset Accessibility` ohne Kennung löscht die Rechte *aller* Apps. Rechte, die früher „winfer dev“ statt dem Helfer zugeordnet wurden: `tccutil reset ScreenCapture dev.winfer.native.dev` und `tccutil reset Calendar dev.winfer.native.dev`. Danach die verwaisten Kopien löschen: `rm -rf ~/Library/Application\ Support/dev.winfer.native*.desktop-helper/bin/winfer-desktop-helper`

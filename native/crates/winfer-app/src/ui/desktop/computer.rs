@@ -13,6 +13,9 @@ use crate::desktop::control::{self, Call, Control, Refs, Refusal, Shot};
 use crate::desktop::helper;
 use crate::ui::root::jarvis_ui::{HelperPort, now_ms, performed};
 use serde_json::json;
+
+/// The app settings group of computer control (`{"pauseOnInput": bool}`).
+const CONTROL_GROUP: &str = "jarvisControl";
 use winfer_core::jarvis_policy::{ComputerKind, ProposedAction, Verdict};
 use winfer_desktop_helper::proto::{Permission, Response, TurnInfo};
 
@@ -326,12 +329,29 @@ impl Root {
         }
     }
 
-    /// While control is on: the user's own mouse or keys pause it; it ends a while after the
-    /// last action. False: nothing to watch any more.
+    /// Settings → Jarvis → "Pause when I use mouse or keyboard" (on unless turned off).
+    pub(in crate::ui) fn pause_on_input(&self, cx: &App) -> bool {
+        self.state.read(cx).rest.get(CONTROL_GROUP).and_then(|g| g["pauseOnInput"].as_bool()).unwrap_or(true)
+    }
+
+    pub(in crate::ui) fn set_pause_on_input(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.update_state(cx, |s| {
+            let g = s.rest.entry(CONTROL_GROUP.to_string()).or_insert_with(|| json!({}));
+            if !g.is_object() {
+                *g = json!({});
+            }
+            g["pauseOnInput"] = json!(on);
+        });
+    }
+
+    /// While control is on: the user's own mouse or keys pause it (unless turned off in
+    /// Settings → Jarvis); it ends a while after the last action. False: nothing to watch any more.
     fn computer_poll(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let was_paused = self.desktop.computer.paused();
-        if let Some(at) = desktop::platform().input_idle().and_then(|idle| now.checked_sub(idle)) {
+        if self.pause_on_input(cx)
+            && let Some(at) = desktop::platform().input_idle().and_then(|idle| now.checked_sub(idle))
+        {
             self.desktop.computer.control.user_input(at);
         }
         let active = self.desktop.computer.active();

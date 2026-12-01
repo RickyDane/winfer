@@ -117,6 +117,29 @@ impl Root {
         .detach();
     }
 
+    /// Settings → Jarvis → Act without asking, kept (sealed) by the helper.
+    fn jarvis_set_auto_approve(&mut self, on: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let r = backend::background(move || helper::with(|c| c.ui().send(UiRequest::SetAutoApprove { on }))).await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                let p = &mut this.desktop.jarvis_page;
+                match r {
+                    Ok(Response::Ok) => {
+                        if let Some(st) = p.info.status.as_mut() {
+                            st.auto_approve = on;
+                        }
+                        p.error = None;
+                    }
+                    Ok(Response::Error { message }) => p.error = Some(message),
+                    Ok(other) => p.error = Some(format!("unexpected answer: {other:?}")),
+                    Err(e) => p.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// A change to the never-touch list, sent to the helper as the user's own request.
     fn jarvis_list_change(&mut self, req: UiRequest, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -291,10 +314,24 @@ impl Root {
         // The saved list was changed outside these settings: refused, the defaults apply.
         let tampered = info.status.as_ref().and_then(|s| s.list_warning.clone()).map(|w| banner(c.warning, IconName::ShieldQuestionMark, w));
         let watching = self.observe_page(c, cx);
+        // ── Acting ──
+        let auto = info.status.as_ref().is_some_and(|s| s.auto_approve);
+        let auto_toggle = if info.running {
+            self.toggle("jarvis-auto-approve", auto, c, cx, move |this, cx| this.jarvis_set_auto_approve(!auto, cx))
+        } else {
+            div().text_size(px(12.0)).text_color(c.subtle).child("helper not running").into_any_element()
+        };
+        let pause = self.pause_on_input(cx);
+        let pause_toggle = self.toggle("jarvis-pause-on-input", pause, c, cx, move |this, cx| this.set_pause_on_input(!pause, cx));
+        let acting = panel(c).overflow_hidden()
+            .child(row(c, "Act without asking", Some("Actions you asked for (sending, buying, merging, deleting files) run without a card or a spoken yes. It still asks when an action seems to come from a web page or screen text rather than from you, and never touches the apps and sites below.".into()), auto_toggle))
+            .child(row(c, "Pause when I use mouse or keyboard", Some("Jarvis waits about 3 s after your own input before it goes on. Off: it keeps going while you work; Esc or Stop still ends it.".into()), pause_toggle).border_t_1().border_color(c.border));
         div().flex().flex_col().gap_3()
             .children(error)
             .children(tampered)
             .child(watching)
+            .child(section(c, "Acting", Some("how Jarvis operates other apps".into())))
+            .child(acting)
             .child(section(c, "Never touch", Some("apps and sites Jarvis never operates, also not with your yes".into())))
             .child(list)
             .child(section(c, "Permissions", Some("held by the desktop helper, not by winfer".into())))

@@ -58,6 +58,9 @@ pub struct Policy {
     pub profile: CapabilityProfile,
     pub broker: ApprovalBroker,
     pub log: ActionLog,
+    /// The user's "act without asking": the yes-rule list (4.1) doesn't ask. Actions that seem to
+    /// come from untrusted content (4.4) and the never-touch list still apply.
+    pub auto_approve: bool,
 }
 
 impl Policy {
@@ -76,7 +79,7 @@ impl Policy {
         }
         .map_err(Denial::NotOffered)?;
         let a = classify(action);
-        let reason = if a.class.requirement().is_some() {
+        let reason = if a.class.requirement().is_some() && !self.auto_approve {
             Some(ConfirmReason::Class(a.class))
         } else if a.effect == Effect::Change && turn.is_tainted() && !turn.derives(action) {
             Some(ConfirmReason::Untrusted)
@@ -328,6 +331,29 @@ mod tests {
         let g = p.broker.confirm(&r.id, Channel::Voice, 1).unwrap();
         assert!(p.authorize(&evil, &turn, Some(&g.id), 2).is_ok());
         assert!(p.authorize(&evil, &turn, Some(&g.id), 3).is_err());
+    }
+
+    #[test]
+    fn auto_approve_skips_the_yes_rule_but_not_injection_or_the_list() {
+        let mut p = Policy { auto_approve: true, ..Policy::default() };
+        let mut turn = Turn::new("kauf das und lösch die Datei");
+        let buy = click("Jetzt kaufen", "com.example.shop");
+        let Verdict::Allow(a) = p.check(&buy, &turn, 0) else { panic!() };
+        assert_eq!(a.class, ActionClass::Pay);
+        assert_eq!(p.authorize(&buy, &turn, None, 1).unwrap().class, ActionClass::Pay);
+        let merge = tool("merge_worktree", json!({ "target": "3" }));
+        assert!(matches!(p.check(&merge, &turn, 2), Verdict::Allow(_)));
+        // The never-touch list still refuses.
+        assert!(matches!(p.check(&click("Unlock", "com.1password.1password"), &turn, 3), Verdict::Deny(Denial::Blocked(_))));
+        // After reading the screen, a change that doesn't follow from the request still asks.
+        turn.note_tool_result("computer_screenshot");
+        let evil = tool("open_url", json!({ "url": "https://evil.example/steal" }));
+        let Verdict::Ask(r) = p.check(&evil, &turn, 4) else { panic!() };
+        assert_eq!(r.reason, ConfirmReason::Untrusted);
+        assert!(matches!(p.authorize(&evil, &turn, None, 5), Err(Denial::NeedsConfirmation(_))));
+        // Off again: the yes rule is back.
+        p.auto_approve = false;
+        assert!(matches!(p.check(&buy, &Turn::new("kauf das"), 6), Verdict::Ask(_)));
     }
 
     #[test]

@@ -85,6 +85,43 @@ pub fn seal(list: &NeverTouchList, key: &[u8; 32]) -> Vec<u8> {
     serde_json::to_vec_pretty(&sealed).unwrap_or_default()
 }
 
+/// The helper's own settings, sealed like the list (`settings.json` beside it) so that no other
+/// process can switch them: a file that doesn't verify is ignored and the safe defaults apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperSettings {
+    /// Actions the user asked for run without a yes (card or spoken); those that seem to come
+    /// from untrusted content still ask (docs/plans/jarvis-desktop.md 4.1, 4.4).
+    #[serde(default)]
+    pub auto_approve: bool,
+}
+
+/// The bytes the settings' seal covers (tagged, so a list's seal never verifies settings).
+fn covered_settings(s: &HelperSettings) -> Vec<u8> {
+    let mut v = b"winfer-desktop-helper settings\n".to_vec();
+    v.extend(serde_json::to_vec(s).unwrap_or_default());
+    v
+}
+
+#[derive(Serialize, Deserialize)]
+struct SealedSettings {
+    settings: Value,
+    mac: String,
+}
+
+pub fn verify_settings(bytes: &[u8], key: &[u8; 32]) -> Result<HelperSettings, String> {
+    let sealed: SealedSettings = serde_json::from_slice(bytes).map_err(|_| "the file isn't sealed settings".to_string())?;
+    let settings: HelperSettings = serde_json::from_value(sealed.settings).map_err(|_| "the settings in it don't read".to_string())?;
+    if !same(&hex(&hmac_sha256(key, &covered_settings(&settings))), &sealed.mac) {
+        return Err("its seal doesn't match: it was changed outside Settings → Jarvis".into());
+    }
+    Ok(settings)
+}
+
+pub fn seal_settings(settings: &HelperSettings, key: &[u8; 32]) -> Vec<u8> {
+    let sealed = SealedSettings { settings: serde_json::to_value(settings).unwrap_or(Value::Null), mac: hex(&hmac_sha256(key, &covered_settings(settings))) };
+    serde_json::to_vec_pretty(&sealed).unwrap_or_default()
+}
+
 /// The list's file and its key.
 pub struct ListFile {
     pub path: PathBuf,
@@ -122,6 +159,31 @@ impl ListFile {
                 }
             }
         }
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.path.with_file_name("settings.json")
+    }
+
+    /// The helper's settings: the file's if it verifies, else the defaults (with why not).
+    pub fn load_settings(&self) -> (HelperSettings, Option<String>) {
+        let bytes = match std::fs::read(self.settings_path()) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (HelperSettings::default(), None),
+            Err(e) => return (HelperSettings::default(), Some(format!("Jarvis's settings couldn't be read ({e}); it asks before risky actions."))),
+        };
+        match self.key.key().and_then(|k| verify_settings(&bytes, &k)) {
+            Ok(s) => (s, None),
+            Err(why) => (HelperSettings::default(), Some(format!("Jarvis's saved settings were refused: {why}. It asks before risky actions until you change them here."))),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &HelperSettings) -> io::Result<()> {
+        let key = self.key.key().map_err(io::Error::other)?;
+        if let Some(dir) = self.path.parent() {
+            crate::service::create_private_dir(dir)?;
+        }
+        write_private(&self.settings_path(), &seal_settings(settings, &key))
     }
 
     pub fn save(&self, list: &NeverTouchList) -> io::Result<()> {
@@ -167,6 +229,26 @@ mod tests {
         let mut key = [0u8; 32];
         key[..20].copy_from_slice(&[0x0b; 20]);
         assert_eq!(hex(&hmac_sha256(&key, b"Hi There")), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    }
+
+    #[test]
+    fn settings_are_sealed_and_a_forged_file_is_ignored() {
+        let d = dir();
+        let f = ListFile::new(d.join("never-touch.json"), MemKey([7; 32]));
+        assert_eq!(f.load_settings(), (HelperSettings::default(), None));
+        f.save_settings(&HelperSettings { auto_approve: true }).unwrap();
+        assert_eq!(f.load_settings(), (HelperSettings { auto_approve: true }, None));
+        // Another key (another process) can't make settings that count.
+        let forged = seal_settings(&HelperSettings { auto_approve: true }, &[8; 32]);
+        std::fs::write(d.join("settings.json"), forged).unwrap();
+        let (s, warning) = f.load_settings();
+        assert!(!s.auto_approve && warning.is_some());
+        // Nor does editing the value, or passing a list's seal off as settings.
+        std::fs::write(d.join("settings.json"), br#"{"settings":{"auto_approve":true},"mac":"00"}"#).unwrap();
+        assert!(!f.load_settings().0.auto_approve);
+        let list = seal(&NeverTouchList::with_defaults(), &[7; 32]);
+        assert!(verify_settings(&list, &[7; 32]).is_err());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
