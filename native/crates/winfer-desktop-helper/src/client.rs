@@ -390,6 +390,14 @@ pub fn runnable(launch: &Launch, disclaim: bool) -> io::Result<PathBuf> {
     }
 }
 
+/// The copy of the helper's bundle a helper shipped in winfer.app runs from (see [`runnable`]);
+/// `None` for a bare dev build. It's what the user adds in System Settings → Screen Recording,
+/// which macOS doesn't list by itself.
+pub fn staged_bundle(launch: &Launch) -> Option<PathBuf> {
+    crate::containing_app(&launch.exe)?;
+    Some(launch.data_dir.join("bin").join(crate::HELPER_APP))
+}
+
 #[cfg(unix)]
 /// Copies the helper bundle `src` into `dir` (made private) as it is, byte for byte (its code
 /// signature stays valid), unless an identical copy is there; returns the copy.
@@ -715,6 +723,8 @@ mod start_tests {
         let out = runnable(&bundled, true).unwrap();
         let copy = root.join("data (x)/bin/WinferDesktopHelper.app");
         assert_eq!(out, copy.join("Contents/MacOS/winfer-desktop-helper"));
+        assert_eq!(staged_bundle(&bundled).unwrap(), copy);
+        assert_eq!(staged_bundle(&l), None);
         assert!(same_tree(&shipped, &copy).unwrap());
         assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o755);
         // Unchanged: kept (same inode); a new build's seal: replaced, nothing stale left.

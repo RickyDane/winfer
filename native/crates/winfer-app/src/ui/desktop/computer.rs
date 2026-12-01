@@ -251,7 +251,10 @@ impl Root {
         self.desktop.dismissed = false;
         self.refresh_companions(cx);
         if fresh && !self.main_window_hidden() {
-            let detail = format!("Jarvis needs {0} to do that. Allow \"winfer Desktop Helper\" in System Settings → Privacy & Security → {0}.", p.label());
+            let mut detail = format!("Jarvis needs {0} to do that. Allow \"winfer Desktop Helper\" in System Settings → Privacy & Security → {0}.", p.label());
+            if p == Permission::ScreenRecording && helper::running_bundle().is_some() {
+                detail.push_str(" macOS doesn't list it there by itself: click + under the list, or drag the helper from the Finder window that opens into it, then turn it on.");
+            }
             let answer = window.prompt(PromptLevel::Info, "Jarvis needs a permission", Some(&detail), &[PromptButton::Ok("Open System Settings".into()), PromptButton::Cancel("Not now".into())], cx);
             cx.spawn(async move |this, cx| {
                 let open = answer.await == Ok(0);
@@ -272,6 +275,9 @@ impl Root {
                 let _ = helper::with(|c| c.ui().send(winfer_desktop_helper::proto::UiRequest::RequestPermission { permission: p }));
             });
             cx.open_url(p.settings_url());
+            if p == Permission::ScreenRecording {
+                helper::reveal_bundle();
+            }
         }
         self.refresh_companions(cx);
     }

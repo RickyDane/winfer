@@ -427,7 +427,10 @@ Helfers). Darum startet die App den Helfer aus einer unveränderten Kopie seines
 auf einem externen Volume) und nennt ihm per `--app` die App, deren Signatur Aufrufer haben müssen; der Helfer prüft, dass
 diese App genau ihn mitliefert. Die „TCCAccessRequest() IPC“-Zeilen alle 60 s sind Abfragen ohne Dialog (`preflight=yes`).
 Nur ein gebündelter Helfer fragt macOS (Knopf „Ask“, `jarvis-selftest.sh --request`); ein nackter Build oder Test nie, sonst
-bleibt pro Build ein Eintrag „winfer-desktop-helper“ in den Systemeinstellungen zurück.
+bleibt pro Build ein Eintrag „winfer-desktop-helper“ in den Systemeinstellungen zurück. Bildschirmaufnahme trägt macOS
+nie von selbst ein (tccd: „Service kTCCServiceScreenCapture does not allow prompting; returning denied“, `DB Action: None`,
+nur ein Hinweis-Fenster): Settings → Jarvis („Show helper“), die Berechtigungs-Karte und `--request` zeigen das Helfer-Bundle
+im Finder; der Nutzer fügt es per „+“ oder Ziehen in die Liste ein und schaltet es an.
 
 ## 5. Phasen
 
@@ -638,7 +641,7 @@ Wird je Phase ergänzt.
 - [ ] Browser-Panel: Conductor auf paypal.com klicken lassen → abgelehnt, auf jedem Backend (WinferCode/Claude/Gemini, Claude Code); „Senden“-Knopf → Ja-Karte
 - [ ] „Was steht heute im Kalender?“ fragt einmal nach Kalender-Recht für den Helfer
 - [ ] Aktionsprotokoll in Settings → Jarvis zeigt Entscheidungen
-- [ ] `native/scripts/dev-app-macos.sh` (installiert nach `~/Applications/winfer-dev.app`), dann `native/scripts/jarvis-selftest.sh --request --only permissions`: Dialoge für fehlende Rechte; in Bildschirmaufnahme, Bedienungshilfen und Kalender steht „winfer dev Desktop Helper“ (nicht „winfer dev“); `ps` zeigt den Helfer aus `…/dev.winfer.native.dev.desktop-helper/bin/WinferDesktopHelper.app`
+- [ ] `native/scripts/dev-app-macos.sh` (installiert nach `~/Applications/winfer-dev.app`), dann `native/scripts/jarvis-selftest.sh --request --only permissions`: Dialoge für fehlende Rechte; Bildschirmaufnahme: Finder zeigt das Helfer-Bundle, per „+“/Ziehen eintragen und anschalten; in Bildschirmaufnahme, Bedienungshilfen und Kalender steht danach „winfer dev Desktop Helper“ (nicht „winfer dev“); `ps` zeigt den Helfer aus `…/dev.winfer.native.dev.desktop-helper/bin/WinferDesktopHelper.app`
 - [ ] Dev-App per Doppelklick/`open` starten, während das installierte winfer läuft: startet (eigene Kennung `dev.winfer.native.dev`), kein „winfer is already running“
 - [ ] Alte Einträge aufräumen: Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen (ebenso Bildschirmaufnahme, Eingabeüberwachung): jeden Eintrag „winfer-desktop-helper“ (nackte Test-/Debug-Builds, Pfade in `target/` oder `…/Application Support/<id>.desktop-helper/bin/winfer-desktop-helper`) auswählen und mit „−“ unter der Liste entfernen (Admin-Passwort). `tccutil reset Accessibility <bundle-id>` erfasst nackte Pfade nicht, `tccutil reset Accessibility` ohne Kennung löscht die Rechte *aller* Apps. Rechte, die früher „winfer dev“ statt dem Helfer zugeordnet wurden: `tccutil reset ScreenCapture dev.winfer.native.dev` und `tccutil reset Calendar dev.winfer.native.dev`. Danach die verwaisten Kopien löschen: `rm -rf ~/Library/Application\ Support/dev.winfer.native*.desktop-helper/bin/winfer-desktop-helper`
 

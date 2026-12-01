@@ -68,6 +68,19 @@ pub fn launch() -> Option<Launch> {
     })
 }
 
+/// The helper bundle that runs (the copy outside winfer.app), once it was started; `None` for a
+/// bare dev build. Shown in Finder so the user can add it to Screen Recording.
+pub fn running_bundle() -> Option<PathBuf> {
+    launch().and_then(|l| winfer_desktop_helper::client::staged_bundle(&l)).filter(|p| p.exists())
+}
+
+/// Shows the helper bundle in Finder (see [`running_bundle`]).
+pub fn reveal_bundle() {
+    if let Some(p) = running_bundle() {
+        let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
+    }
+}
+
 fn data_dir(id: &str) -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join(format!("{id}.desktop-helper"))
 }

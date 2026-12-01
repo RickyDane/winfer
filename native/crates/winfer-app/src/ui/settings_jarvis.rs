@@ -246,8 +246,13 @@ impl Root {
             } && info.running
                 // A bare dev build doesn't ask (each build would leave its own entry in System Settings).
                 && info.bundled;
+            // macOS doesn't list the helper under Screen Recording by itself (it only shows an
+            // alert): the user adds its bundle with + or by dragging it in from Finder.
+            let reveal = perm == Permission::ScreenRecording && access(perm) != Some(Access::Granted) && info.running && info.bundled;
+            let hint = if reveal { "Screenshots and watching the screen. macOS doesn't list the helper by itself: in System Settings → Screen Recording click +, or drag the helper from the Finder window (Show helper) into the list, then turn it on." } else { hint };
             let controls = div().flex().items_center().gap_2()
                 .child(access_badge(c, access(perm).filter(|_| info.running)))
+                .when(reveal, |d| d.child(btn(c, ("jarvis-reveal", i), Some(IconName::FolderOpen), "Show helper", Btn::Plain, true).on_click(|_, _, _| helper::reveal_bundle())))
                 .when(ask, |d| d.child(btn(c, ("jarvis-ask", i), None, "Ask", Btn::Plain, true).on_click(cx.listener(move |_, _, _, cx| {
                     cx.spawn(async move |this, cx| {
                         let _ = backend::background(move || helper::with(|c| c.ui().send(UiRequest::RequestPermission { permission: perm }))).await;

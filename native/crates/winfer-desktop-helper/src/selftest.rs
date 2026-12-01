@@ -343,6 +343,15 @@ mod mac {
         loop {
             let now = caps.permissions();
             if Instant::now() >= until || (calendar && access_of(&now, Permission::Calendar) != Access::NotDetermined) {
+                // macOS only shows an alert for Screen Recording and doesn't list the helper: it is
+                // added by hand, so show it in Finder.
+                if access_of(&now, Permission::ScreenRecording) != Access::Granted
+                    && let Some(bundle) = std::env::current_exe().ok().and_then(|e| crate::helper_bundle(&e))
+                {
+                    println!("Screen Recording: macOS doesn't list the helper by itself. In System Settings → Privacy & Security → Screen Recording click + and choose\n  {}\n(⌘⇧G pastes a path), or drag it from the Finder window that opens now into the list; then turn it on.", bundle.display());
+                    let _ = std::process::Command::new("open").arg("-R").arg(&bundle).status();
+                    let _ = std::process::Command::new("open").arg(Permission::ScreenRecording.settings_url()).status();
+                }
                 println!();
                 return now;
             }
