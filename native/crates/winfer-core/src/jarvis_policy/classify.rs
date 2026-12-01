@@ -702,6 +702,7 @@ mod tests {
             (tool("read_pane", json!({ "pane": "1" })), A::Safe, Read),
             (tool("computer_active_window", json!({ "intent": "check active window" })), A::Safe, Read),
             (tool("desktop_show", json!({})), A::Safe, Navigate),
+            (tool("desktop_diagram", json!({ "kind": "flowchart" })), A::Safe, Navigate),
             (tool("memory_forget", json!({ "id": "x" })), A::Delete, Change),
             (tool("memory_search", json!({ "q": "x" })), A::Safe, Read),
             (tool("memory_remember", json!({ "text": "x" })), A::Safe, Change),
@@ -862,7 +863,7 @@ mod tests {
         }
         let a = classify(&ProposedAction::Tool(ToolCall { name: "desktop_marked_picture".into(), args: json!({}), context: ToolContext::default() }));
         assert_eq!((a.class, a.effect), (ActionClass::Safe, Effect::Read));
-        for t in ["focus_pane", "open_url", "usage_status", "desktop_show"] {
+        for t in ["focus_pane", "open_url", "usage_status", "desktop_show", "desktop_diagram"] {
             assert!(!reads_untrusted(t), "{t}");
         }
     }

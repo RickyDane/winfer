@@ -509,6 +509,34 @@ pub fn parse_show(a: &Value) -> Result<(Wanted, Options), String> {
     Ok((wanted, parse_options(a)?))
 }
 
+/// A `desktop_diagram` call: compiled deterministically into a transparent HTML card that is
+/// exactly as big as the diagram.
+pub fn parse_diagram(a: &Value) -> Result<(Wanted, Options), String> {
+    use super::diagrams;
+    let kind = a["kind"].as_str().map(str::trim).filter(|k| !k.is_empty()).ok_or_else(|| format!("`kind` is one of {}", diagrams::KINDS.join(", ")))?;
+    let synthesized;
+    let spec = if given(&a["spec"]) {
+        &a["spec"]
+    } else if given(&a["mermaid"]) {
+        synthesized = json!({ "mermaid": a["mermaid"] });
+        &synthesized
+    } else {
+        return Err("`spec` (or `mermaid`) is missing".into());
+    };
+    let spec_obj;
+    let spec = if given(&a["mermaid"]) && spec.is_object() && !given(&spec["mermaid"]) {
+        spec_obj = { let mut s = spec.clone(); s["mermaid"] = a["mermaid"].clone(); s };
+        &spec_obj
+    } else {
+        spec
+    };
+    let title = text_of(a, "title");
+    let subtitle = text_of(a, "subtitle").or_else(|| text_of(a, "tag"));
+    let d = diagrams::render(kind, spec, title.as_deref(), subtitle.as_deref())?;
+    let html = json!({ "html": d.html, "title": title.or(subtitle).unwrap_or_else(|| format!("{kind} diagram")), "width": d.width, "height": d.height });
+    Ok((Wanted::Content(Content::new(Kind::Html, &html)?), parse_options(a)?))
+}
+
 /// "c3", "3" or 3.
 pub fn parse_id(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(|| v.as_str()?.trim().trim_start_matches(['c', 'C']).parse().ok())
@@ -977,6 +1005,23 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagram_call_compiles_to_sized_html_card_with_options() {
+        let (wanted, options) = parse_diagram(&json!({ "kind": "timeline", "title": "T", "spec": { "events": [{ "title": "a" }, { "title": "b" }] }, "replace": "latest", "pin": true, "position": "right" })).unwrap();
+        let Wanted::Content(c) = wanted else { panic!("content") };
+        assert_eq!(c.kind, Kind::Html);
+        assert!(c.spec["html"].as_str().unwrap().contains("<svg"));
+        assert!(c.spec["width"].as_f64().unwrap() > 300.0 && c.spec["height"].as_f64().unwrap() > 100.0);
+        assert_eq!(options.replace, Some(Replace::Latest));
+        assert_eq!(options.pin_override, Some(true));
+        let (w, _) = parse_diagram(&json!({ "kind": "mermaid", "mermaid": "flowchart LR\nA-->B" })).unwrap();
+        assert!(matches!(w, Wanted::Content(_)));
+        let (w, _) = parse_diagram(&json!({ "kind": "sequence", "mermaid": "sequenceDiagram\nA->>B: x", "spec": {} })).unwrap();
+        assert!(matches!(w, Wanted::Content(_)));
+        assert!(parse_diagram(&json!({ "kind": "pie", "spec": {} })).is_err());
+        assert!(parse_diagram(&json!({ "kind": "mindmap" })).is_err());
+    }
+
     use super::*;
 
     fn text(t: &str) -> Content {

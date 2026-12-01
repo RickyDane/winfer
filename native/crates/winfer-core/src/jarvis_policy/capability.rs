@@ -75,6 +75,7 @@ const LOCAL_TOOLS: &[&str] = &[
     "notify_user",
     // desktop
     "desktop_show",
+    "desktop_diagram",
     "desktop_list",
     "desktop_close",
     "desktop_move",
@@ -218,6 +219,7 @@ mod tests {
             "focus_pane",
             "open_file",
             "desktop_show",
+            "desktop_diagram",
             "desktop_draw",
             "computer_active_window",
             "computer_apps",

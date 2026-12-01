@@ -320,6 +320,23 @@ mod tests {
     }
 
     #[test]
+    fn speech_before_a_diagram_call_streams_immediately_and_continues_after() {
+        let mut c = Chat::new(vec![]);
+        c.ask("u1", "how does TLS work", false);
+        c.push(text("t1", "Let me sketch that, sir. The handshake first", true));
+        // The opening sentence is spoken while the diagram has not even been called yet.
+        assert_eq!(c.said, ["Let me sketch that, sir."]);
+        c.push(Item::Tool { key: "d1".into(), name: "desktop_diagram".into(), title: "Diagram".into(), input: serde_json::json!({ "kind": "sequence" }), output: String::new(), ok: None, diff: None, started: 1, ended: None });
+        // The tool call neither stalls nor re-says anything.
+        assert_eq!(c.said, ["Let me sketch that, sir."]);
+        c.grow("t1", "Let me sketch that, sir. The handshake first agrees keys.", false);
+        c.push(Item::Tool { key: "d1".into(), name: "desktop_diagram".into(), title: "Diagram".into(), input: serde_json::json!({}), output: "ok".into(), ok: Some(true), diff: None, started: 1, ended: Some(2) });
+        c.push(text("t2", "Then data flows encrypted. Done", true));
+        assert_eq!(c.said, ["Let me sketch that, sir.", "The handshake first agrees keys.", "Then data flows encrypted."]);
+        let _ = c.end_turn();
+    }
+
+    #[test]
     fn the_reply_is_spoken_as_it_streams() {
         let mut s = ReplyStream::default();
         assert!(s.feed([("t1", "Two agents are", true)]).is_empty());
