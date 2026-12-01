@@ -67,6 +67,15 @@ pub(super) fn now() -> u64 {
     u64::try_from(now_ms()).unwrap_or_default()
 }
 
+/// Cards whose hover should be cleared because the pointer isn't inside them and they aren't dragged.
+fn hover_clear_candidates(windows: impl IntoIterator<Item = (u32, Rect)>, pointer: Option<At>, dragged: Option<u32>) -> Vec<u32> {
+    windows
+        .into_iter()
+        .filter(|(id, frame)| dragged != Some(*id) && !pointer.is_some_and(|p| frame.contains(p)))
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// A bubble on this display projects from its centre; another display projects from its closest edge.
 fn projection_source(screen: &Screen, card: Rect, bubble: Option<Rect>) -> At {
     if let Some(b) = bubble.filter(|b| screen.frame.contains(b.center())) { return screen.to_local(b.center()) }
@@ -314,9 +323,16 @@ impl Root {
             return;
         }
         // A card being dragged or under the pointer stays while it is.
-        let pointer = desktop::platform().pointer();
+        let platform = desktop::platform();
+        let pointer = platform.pointer();
+        let dragged = self.desktop.deck.drag.as_ref().map(|d| d.0);
+        for id in hover_clear_candidates(self.desktop.deck.windows.iter().map(|(id, w)| (*id, w.frame)), pointer, dragged) {
+            if let Some(native) = self.desktop.deck.windows.get(&id).and_then(|w| w.native) {
+                platform.clear_hover(native);
+            }
+        }
         let under = self.desktop.deck.windows.iter().filter(|(_, w)| pointer.is_some_and(|p| w.frame.contains(p))).map(|(id, _)| *id);
-        let held: Vec<u32> = under.chain(self.desktop.deck.drag.as_ref().map(|d| d.0)).collect();
+        let held: Vec<u32> = under.chain(dragged).collect();
         if let Some(board) = self.desktop.deck.board.as_mut() {
             board.expire(now(), &held);
         }
@@ -400,6 +416,9 @@ impl Root {
             }
             CardAct::Release => {
                 let Some((id, drag)) = self.desktop.deck.drag.take() else { return };
+                if let Some(native) = self.desktop.deck.windows.get(&id).and_then(|w| w.native) {
+                    platform.clear_hover(native);
+                }
                 let Some(now) = platform.pointer().filter(|_| drag.moved) else { return };
                 let screens = &self.desktop.screens;
                 if let Some(card) = self.desktop.deck.board.as_mut().and_then(|b| b.get_mut(id)) {
@@ -506,5 +525,22 @@ impl Root {
             let result = self.desktop_tool("demo", "desktop_show", &call, cx);
             eprintln!("[desktop] show: {result:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{At, Rect, hover_clear_candidates};
+
+    #[test]
+    fn hover_clear_candidates_skips_hovered_and_dragged_cards() {
+        let windows = [
+            (1, Rect { x: 0.0, y: 0.0, w: 200.0, h: 150.0 }),
+            (2, Rect { x: 300.0, y: 0.0, w: 200.0, h: 150.0 }),
+            (3, Rect { x: 600.0, y: 0.0, w: 200.0, h: 150.0 }),
+        ];
+        assert_eq!(hover_clear_candidates(windows, Some(At { x: 50.0, y: 50.0 }), Some(2)), vec![3]);
+        assert_eq!(hover_clear_candidates(windows, Some(At { x: 900.0, y: 50.0 }), None), vec![1, 2, 3]);
+        assert_eq!(hover_clear_candidates(windows, None, Some(1)), vec![2, 3]);
     }
 }

@@ -17,10 +17,105 @@ private func later(_ work: @escaping () -> Void) {
     DispatchQueue.main.async(execute: work)
 }
 
+/// The GPUI `NSView` behind a `NativeWindow`.
+private func nsView(of view: UnsafeMutableRawPointer?) -> NSView? {
+    guard let view else { return nil }
+    return Unmanaged<NSView>.fromOpaque(view).takeUnretainedValue()
+}
+
 /// The window of a GPUI view, kept alive for the work queued on it.
 private func window(of view: UnsafeMutableRawPointer?) -> NSWindow? {
-    guard let view else { return nil }
-    return Unmanaged<NSView>.fromOpaque(view).takeUnretainedValue().window
+    nsView(of: view)?.window
+}
+
+private var hoverTrackerKey: UInt8 = 0
+
+/// GPUI's `.hover` and `.group_hover` listeners only update on `MouseMoveEvent`, not
+/// `MouseExitEvent`, so leaving a floating window leaves `mouse_position` inside the window and
+/// keeps hover chrome stuck visible. Forwarding `mouseExited` as an offscreen `mouseMoved` clears
+/// every hover and group_hover hitbox in the window.
+private final class HoverExitTracker: NSResponder {
+    weak var view: NSView?
+    private var inside = false
+    private var needsClear = false
+
+    init(view: NSView) {
+        self.view = view
+        super.init()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        inside = true
+        needsClear = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        inside = false
+        needsClear = true
+        let flags = event.modifierFlags
+        let timestamp = event.timestamp
+        later { [weak self] in
+            guard let self, !self.inside, NSEvent.pressedMouseButtons == 0 else { return }
+            self.sendOffscreenMove(modifierFlags: flags, timestamp: timestamp)
+        }
+    }
+
+    func noteIfInside() {
+        guard let window = view?.window else { return }
+        if window.frame.contains(NSEvent.mouseLocation) {
+            inside = true
+            needsClear = true
+        }
+    }
+
+    func clearIfOutside() {
+        guard needsClear, NSEvent.pressedMouseButtons == 0, let window = view?.window else { return }
+        if !window.frame.contains(NSEvent.mouseLocation) {
+            inside = false
+            sendOffscreenMove(modifierFlags: NSEvent.modifierFlags, timestamp: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
+    func clearNow() {
+        inside = false
+        guard needsClear else { return }
+        sendOffscreenMove(modifierFlags: NSEvent.modifierFlags, timestamp: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func sendOffscreenMove(modifierFlags: NSEvent.ModifierFlags, timestamp: TimeInterval) {
+        guard let view, let window = view.window else { return }
+        needsClear = false
+        guard let synthetic = NSEvent.mouseEvent(
+            with: .mouseMoved,
+            location: NSPoint(x: -10000, y: -10000),
+            modifierFlags: modifierFlags,
+            timestamp: timestamp,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 0,
+            pressure: 0
+        ) else { return }
+        view.mouseMoved(with: synthetic)
+    }
+}
+
+private func hoverTracker(of view: NSView) -> HoverExitTracker? {
+    objc_getAssociatedObject(view, &hoverTrackerKey) as? HoverExitTracker
+}
+
+private func installHoverExitTracker(on view: NSView) {
+    if hoverTracker(of: view) != nil { return }
+    let tracker = HoverExitTracker(view: view)
+    objc_setAssociatedObject(view, &hoverTrackerKey, tracker, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    let options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]
+    let area = NSTrackingArea(rect: .zero, options: options, owner: tracker, userInfo: nil)
+    view.addTrackingArea(area)
 }
 
 /// AppKit's y grows upwards from the primary screen's bottom left; flipping is its own inverse.
@@ -64,8 +159,8 @@ public func wfDeskPointer(_ out: UnsafeMutablePointer<Double>) {
 /// click-through until told otherwise). From the bottom: cards, the overlay (over the menu bar and
 /// the Dock, so it can point at them), the bubble and its panel (clickable while the overlay is).
 @_cdecl("wf_desk_float")
-public func wfDeskFloat(_ view: UnsafeMutableRawPointer?, _ kind: Int32) {
-    guard let window = window(of: view) else { return }
+public func wfDeskFloat(_ rawView: UnsafeMutableRawPointer?, _ kind: Int32) {
+    guard let view = nsView(of: rawView), let window = view.window else { return }
     later {
         let card = kind == 1
         let overlay = kind == 2
@@ -86,6 +181,8 @@ public func wfDeskFloat(_ view: UnsafeMutableRawPointer?, _ kind: Int32) {
         if overlay {
             window.ignoresMouseEvents = true
             overlays.add(window)
+        } else {
+            installHoverExitTracker(on: view)
         }
         if let panel = window as? NSPanel {
             // A click on it leaves the keyboard where it is.
@@ -141,14 +238,28 @@ public func wfDeskSetFrame(_ view: UnsafeMutableRawPointer?, _ x: Double, _ y: D
 }
 
 @_cdecl("wf_desk_order")
-public func wfDeskOrder(_ view: UnsafeMutableRawPointer?, _ how: Int32) {
-    guard let window = window(of: view) else { return }
+public func wfDeskOrder(_ rawView: UnsafeMutableRawPointer?, _ how: Int32) {
+    guard let view = nsView(of: rawView), let window = view.window else { return }
     later {
         switch how {
-        case 0: window.orderOut(nil)
-        case 1: window.orderFrontRegardless()
-        default: window.makeKeyAndOrderFront(nil)
+        case 0:
+            hoverTracker(of: view)?.clearNow()
+            window.orderOut(nil)
+        case 1:
+            window.orderFrontRegardless()
+            hoverTracker(of: view)?.noteIfInside()
+        default:
+            window.makeKeyAndOrderFront(nil)
+            hoverTracker(of: view)?.noteIfInside()
         }
+    }
+}
+
+@_cdecl("wf_desk_clear_hover")
+public func wfDeskClearHover(_ rawView: UnsafeMutableRawPointer?) {
+    guard let view = nsView(of: rawView) else { return }
+    later {
+        hoverTracker(of: view)?.clearIfOutside()
     }
 }
 

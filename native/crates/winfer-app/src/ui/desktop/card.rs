@@ -367,7 +367,7 @@ impl Render for CardView {
         // Reports, pages and pictures say what they are themselves.
         let title = matches!(self.model.content.kind, Kind::Card | Kind::Text).then(|| self.model.content.title());
         let pin = self.button(c, "card-pin", (IconName::Pin, if pinned { c.accent } else { c.muted }), if pinned { "Unpin" } else { "Pin" }, CardAct::Pin, cx)
-            .when(!pinned, |d| d.opacity(0.0).group_hover("card", |s| s.opacity(1.0)));
+            .opacity(0.0).group_hover("card", |s| s.opacity(1.0));
         let close = self.button(c, "card-close", (IconName::X, c.muted), "Close", CardAct::Close, cx).opacity(0.0).group_hover("card", |s| s.opacity(1.0));
         let header = div()
             .id("card-header")
