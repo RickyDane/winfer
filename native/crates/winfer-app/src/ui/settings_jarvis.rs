@@ -221,7 +221,7 @@ impl Root {
             let mut s = format!("Running (pid {}).", info.status.as_ref().map_or(0, |s| s.pid));
             s.push_str(if info.disclaimed { " Its permissions are its own: shells and agents started by winfer don't get them." } else { " Started without its own responsibility: macOS counts its permissions as winfer's." });
             if !info.bundled {
-                s.push_str(" Dev build: callers are checked by secret only, not by signature.");
+                s.push_str(" Dev build: callers are checked by secret only, not by signature, and it doesn't ask macOS for permissions (run scripts/dev-app-macos.sh).");
             }
             s
         };
@@ -243,7 +243,9 @@ impl Root {
                 // macOS shows its prompt only once; after that System Settings decides.
                 Permission::Calendar => access(perm) == Some(Access::NotDetermined),
                 Permission::Automation => false,
-            } && info.running;
+            } && info.running
+                // A bare dev build doesn't ask (each build would leave its own entry in System Settings).
+                && info.bundled;
             let controls = div().flex().items_center().gap_2()
                 .child(access_badge(c, access(perm).filter(|_| info.running)))
                 .when(ask, |d| d.child(btn(c, ("jarvis-ask", i), None, "Ask", Btn::Plain, true).on_click(cx.listener(move |_, _, _, cx| {

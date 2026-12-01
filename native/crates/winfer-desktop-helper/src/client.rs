@@ -7,6 +7,13 @@
 //! `responsibility_spawnattrs_setdisclaim`, as terminals start their shells, so it answers for
 //! itself: its permissions are its own and nothing winfer starts gets them. It inherits only
 //! stdin (the secret, and its EOF when winfer goes), stdout (its "ready" line) and stderr.
+//!
+//! Being its own responsible process isn't enough: macOS's privacy service (tccd) attributes an
+//! executable anywhere inside an app bundle to the outermost app ("BUNDLE_ATTRIBUTION … resolves
+//! to attributed bundle: winfer.app"), so Screen Recording and Calendars would be asked for,
+//! granted and listed as winfer's. The helper's signed bundle is therefore copied unchanged to a
+//! private folder in its data folder (on the internal disk, which also keeps a winfer run from an
+//! external volume working) and started from there, told which app to take requests from.
 
 //!
 //! Unix only: elsewhere there is no helper, and starting or reaching one says so.
@@ -235,9 +242,14 @@ impl HelperProcess {
 
     /// [`Self::start`]; `disclaim`: as its own responsible process (tests can say no).
     pub fn start_with(launch: &Launch, disclaim: bool) -> io::Result<Self> {
+        // The app it was shipped in: whose signature it checks callers against once copied out.
+        let app = crate::containing_app(&launch.exe);
         let exe = runnable(launch, disclaim)?;
         let launch = &Launch { exe, ..launch.clone() };
-        let args = [std::ffi::OsStr::new("--runtime-dir"), launch.runtime_dir.as_os_str(), std::ffi::OsStr::new("--data-dir"), launch.data_dir.as_os_str()];
+        let mut args = vec![std::ffi::OsStr::new("--runtime-dir"), launch.runtime_dir.as_os_str(), std::ffi::OsStr::new("--data-dir"), launch.data_dir.as_os_str()];
+        if let Some(app) = app.as_ref().filter(|_| crate::containing_app(&launch.exe).is_none()) {
+            args.extend([std::ffi::OsStr::new("--app"), app.as_os_str()]);
+        }
         let Spawned { pid, mut stdin, stdout, stderr, disclaimed } = spawn(&launch.exe, &args, disclaim)
             .map_err(|e| io::Error::new(e.kind(), format!("couldn't start {}: {e}", launch.exe.display())))?;
         let secret = new_secret();
@@ -356,17 +368,98 @@ impl Drop for HelperProcess {
 }
 
 #[cfg(unix)]
-/// Where to start the helper from. A bundled helper runs in place (its signature and the app
-/// around it are what the peer check relies on). A dev build's bare executable is copied to a
-/// private folder in its data folder first: started as its own responsible process it would
-/// answer macOS's privacy checks itself, and on a protected location (an external volume,
-/// Desktop, Documents, Downloads) dyld's open of its own executable then waits forever for an
-/// access prompt a bare executable can't show.
+/// Where to start the helper from, as its own responsible process (`disclaim`; otherwise in
+/// place). A helper shipped inside winfer.app runs from a copy of its signed bundle in the data
+/// folder's private `bin` (see the module's comment). A helper bundle elsewhere (that copy) runs
+/// in place. A dev build's bare executable is copied there too: on a protected location (an
+/// external volume, Desktop, Documents, Downloads) dyld's open of its own executable would
+/// otherwise wait forever for an access prompt it can't show.
 pub fn runnable(launch: &Launch, disclaim: bool) -> io::Result<PathBuf> {
-    if !disclaim || crate::containing_app(&launch.exe).is_some() {
+    if !disclaim {
         return Ok(launch.exe.clone());
     }
-    stage(&launch.exe, &launch.data_dir.join("bin"))
+    let bin = launch.data_dir.join("bin");
+    match crate::helper_bundle(&launch.exe) {
+        Some(bundle) if crate::containing_app(&launch.exe).is_some() => {
+            let staged = stage_bundle(&bundle, &bin)?;
+            let rel = launch.exe.strip_prefix(&bundle).map_err(|_| io::Error::other("the helper isn't in its bundle"))?;
+            Ok(staged.join(rel))
+        }
+        Some(_) => Ok(launch.exe.clone()),
+        None => stage(&launch.exe, &bin),
+    }
+}
+
+#[cfg(unix)]
+/// Copies the helper bundle `src` into `dir` (made private) as it is, byte for byte (its code
+/// signature stays valid), unless an identical copy is there; returns the copy.
+pub fn stage_bundle(src: &Path, dir: &Path) -> io::Result<PathBuf> {
+    crate::service::create_private_dir(dir)?;
+    let name = src.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the helper bundle has no name"))?;
+    let dst = dir.join(name);
+    if same_tree(src, &dst).unwrap_or(false) {
+        return Ok(dst);
+    }
+    let tmp = dir.join(format!(".{}.{}", name.to_string_lossy(), std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    copy_tree(src, &tmp).map_err(|e| io::Error::new(e.kind(), format!("couldn't copy {} to {}: {e}", src.display(), dir.display())))?;
+    if dst.exists() {
+        std::fs::remove_dir_all(&dst)?;
+    }
+    std::fs::rename(&tmp, &dst)?;
+    Ok(dst)
+}
+
+#[cfg(unix)]
+/// The entries of `dir` (sorted by name).
+fn entries(dir: &Path) -> io::Result<Vec<std::fs::DirEntry>> {
+    let mut v = std::fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    v.sort_by_key(std::fs::DirEntry::file_name);
+    Ok(v)
+}
+
+#[cfg(unix)]
+/// Whether `b` holds exactly what `a` does (names, kinds, contents, modes, link targets).
+fn same_tree(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let (ma, mb) = (std::fs::symlink_metadata(a)?, std::fs::symlink_metadata(b)?);
+    if ma.file_type() != mb.file_type() {
+        return Ok(false);
+    }
+    if ma.file_type().is_symlink() {
+        return Ok(std::fs::read_link(a)? == std::fs::read_link(b)?);
+    }
+    if ma.is_file() {
+        return Ok(ma.len() == mb.len() && ma.permissions().mode() & 0o777 == mb.permissions().mode() & 0o777 && std::fs::read(a)? == std::fs::read(b)?);
+    }
+    let (ea, eb) = (entries(a)?, entries(b)?);
+    if ea.len() != eb.len() {
+        return Ok(false);
+    }
+    for (x, y) in ea.iter().zip(&eb) {
+        if x.file_name() != y.file_name() || !same_tree(&x.path(), &y.path())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+/// Copies the tree `src` to `dst` (new): folders, files with their modes, symlinks as links.
+fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return std::os::unix::fs::symlink(std::fs::read_link(src)?, dst);
+    }
+    if meta.is_file() {
+        std::fs::copy(src, dst)?;
+        return Ok(());
+    }
+    std::fs::create_dir(dst)?;
+    for e in entries(src)? {
+        copy_tree(&e.path(), &dst.join(e.file_name()))?;
+    }
+    std::fs::set_permissions(dst, meta.permissions())
 }
 
 #[cfg(unix)]
@@ -582,6 +675,7 @@ impl UiPort<'_> {
 #[cfg(all(test, unix))]
 mod start_tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn start_errors_say_why() {
@@ -594,7 +688,7 @@ mod start_tests {
     }
 
     #[test]
-    fn dev_helpers_are_staged_and_bundled_ones_run_in_place() {
+    fn dev_helpers_and_shipped_bundles_are_staged() {
         let root = PathBuf::from(format!("/tmp/wdh stage ({})", rand::random::<u32>()));
         let src_dir = root.join("target (dev)");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -608,8 +702,32 @@ mod start_tests {
         std::fs::write(&exe, b"v2").unwrap();
         assert_eq!(std::fs::read(runnable(&l, true).unwrap()).unwrap(), b"v2");
         assert_eq!(runnable(&l, false).unwrap(), exe);
-        let bundled = Launch { exe: PathBuf::from("/A (b)/w.app/Contents/Helpers/WinferDesktopHelper.app/Contents/MacOS/winfer-desktop-helper"), ..l };
-        assert_eq!(runnable(&bundled, true).unwrap(), bundled.exe);
+        // A shipped helper bundle is copied out of the app whole (and runs from there).
+        let shipped = root.join("A (b)/w.app/Contents/Helpers/WinferDesktopHelper.app");
+        std::fs::create_dir_all(shipped.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(shipped.join("Contents/_CodeSignature")).unwrap();
+        std::fs::write(shipped.join("Contents/Info.plist"), b"plist").unwrap();
+        std::fs::write(shipped.join("Contents/_CodeSignature/CodeResources"), b"seal 1").unwrap();
+        let shipped_exe = shipped.join("Contents/MacOS/winfer-desktop-helper");
+        std::fs::write(&shipped_exe, b"helper").unwrap();
+        std::fs::set_permissions(&shipped_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bundled = Launch { exe: shipped_exe.clone(), ..l.clone() };
+        let out = runnable(&bundled, true).unwrap();
+        let copy = root.join("data (x)/bin/WinferDesktopHelper.app");
+        assert_eq!(out, copy.join("Contents/MacOS/winfer-desktop-helper"));
+        assert!(same_tree(&shipped, &copy).unwrap());
+        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o755);
+        // Unchanged: kept (same inode); a new build's seal: replaced, nothing stale left.
+        use std::os::unix::fs::MetadataExt;
+        let ino = std::fs::metadata(&out).unwrap().ino();
+        assert_eq!(std::fs::metadata(runnable(&bundled, true).unwrap()).unwrap().ino(), ino);
+        std::fs::write(shipped.join("Contents/_CodeSignature/CodeResources"), b"seal 2").unwrap();
+        runnable(&bundled, true).unwrap();
+        assert_eq!(std::fs::read(copy.join("Contents/_CodeSignature/CodeResources")).unwrap(), b"seal 2");
+        assert_eq!(std::fs::read_dir(root.join("data (x)/bin")).unwrap().count(), 2);
+        // The copy itself (the self-test runs it) runs in place; without disclaiming, the original.
+        assert_eq!(runnable(&Launch { exe: out.clone(), ..l.clone() }, true).unwrap(), out);
+        assert_eq!(runnable(&bundled, false).unwrap(), shipped_exe);
         let _ = std::fs::remove_dir_all(root);
     }
 }

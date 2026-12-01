@@ -31,8 +31,46 @@ pub fn profile() -> Profile {
 }
 
 /// `WINFER_NATIVE_IDENTIFIER` overrides it, to run a second copy with its own data and lock.
+/// Otherwise a desktop app bundle with an identifier of its own under the desktop profile's
+/// (`dev.winfer.native.dev`, the dev app of scripts/dev-app-macos.sh) uses that, so it runs
+/// beside the installed app however it was opened (Finder, `open`).
 pub fn identifier() -> String {
-    std::env::var("WINFER_NATIVE_IDENTIFIER").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| profile().identifier.into())
+    if let Some(id) = std::env::var("WINFER_NATIVE_IDENTIFIER").ok().filter(|v| !v.is_empty()) {
+        return id;
+    }
+    let profile = profile();
+    if !profile.server {
+        static BUNDLE: OnceLock<Option<String>> = OnceLock::new();
+        let bundle = BUNDLE.get_or_init(|| std::env::current_exe().ok().and_then(|exe| app_bundle_identifier(&exe)));
+        if let Some(id) = bundle.as_deref().and_then(|id| own_identifier(profile.identifier, id)) {
+            return id.into();
+        }
+    }
+    profile.identifier.into()
+}
+
+/// The bundle identifier `bundle_id` when it is one of `base`'s own (`base.something`).
+fn own_identifier<'a>(base: &str, bundle_id: &'a str) -> Option<&'a str> {
+    let rest = bundle_id.strip_prefix(base)?.strip_prefix('.')?;
+    (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')).then_some(bundle_id)
+}
+
+/// The `CFBundleIdentifier` of the app bundle whose main executable is `exe`
+/// (`X.app/Contents/MacOS/<exe>`), from its XML Info.plist.
+pub fn app_bundle_identifier(exe: &std::path::Path) -> Option<String> {
+    let contents = exe.parent().filter(|m| m.file_name().is_some_and(|n| n == "MacOS"))?.parent()?;
+    if contents.file_name()? != "Contents" || contents.parent()?.extension()? != "app" {
+        return None;
+    }
+    plist_string(&std::fs::read_to_string(contents.join("Info.plist")).ok()?, "CFBundleIdentifier")
+}
+
+/// A top-level string value of an XML property list.
+pub fn plist_string(xml: &str, key: &str) -> Option<String> {
+    let after = &xml[xml.find(&format!("<key>{key}</key>"))? + key.len() + 11..];
+    let value = after.trim_start().strip_prefix("<string>")?;
+    let value = value[..value.find("</string>")?].trim();
+    (!value.is_empty()).then(|| value.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">"))
 }
 
 /// Where this profile keeps its data (the same folder `start` uses).
@@ -113,5 +151,33 @@ pub fn shutdown() {
     crate::watchers::shutdown();
     if let Some(h) = crate::hooks::get() {
         h.stopping();
+    }
+}
+
+#[cfg(test)]
+mod identifier_tests {
+    use super::*;
+
+    #[test]
+    fn a_dev_bundle_has_its_own_identifier() {
+        assert_eq!(own_identifier("dev.winfer.native", "dev.winfer.native.dev"), Some("dev.winfer.native.dev"));
+        assert_eq!(own_identifier("dev.winfer.native", "dev.winfer.native"), None);
+        assert_eq!(own_identifier("dev.winfer.native", "dev.winfer.nativex"), None);
+        assert_eq!(own_identifier("dev.winfer.native", "dev.winfer.native."), None);
+        assert_eq!(own_identifier("dev.winfer.native", "dev.winfer.native.a/../b"), None);
+        assert_eq!(own_identifier("dev.winfer.native", "com.other"), None);
+    }
+
+    #[test]
+    fn reads_the_bundle_identifier_of_an_app() {
+        let dir = std::env::temp_dir().join(format!("wf-plist-{}", std::process::id()));
+        let macos = dir.join("winfer-dev.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(dir.join("winfer-dev.app/Contents/Info.plist"), "<plist><dict>\n  <key>CFBundleName</key><string>winfer dev</string>\n  <key>CFBundleIdentifier</key>\n  <string>dev.winfer.native.dev</string>\n</dict></plist>").unwrap();
+        assert_eq!(app_bundle_identifier(&macos.join("winfer")).as_deref(), Some("dev.winfer.native.dev"));
+        assert_eq!(app_bundle_identifier(&dir.join("winfer")), None);
+        assert_eq!(plist_string("<key>A</key><string>x &amp; y</string>", "A").as_deref(), Some("x & y"));
+        assert_eq!(plist_string("<key>A</key><true/>", "A"), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

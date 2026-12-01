@@ -310,10 +310,54 @@ mod mac {
         (now - 12 * 3_600_000, now + 12 * 3_600_000)
     }
 
-    /// Runs `steps` and prints the report; the exit code.
-    pub fn run(steps: &[Step]) -> i32 {
-        let caps = crate::macos::MacCaps;
-        let perms = caps.permissions();
+    /// `--request`: shows macOS's prompt for each permission computer control and the calendar
+    /// need that isn't granted yet (as winfer's "Ask" buttons do), waits a moment for the calendar's
+    /// answer, and returns the permissions as they are then.
+    fn ask_missing(caps: &crate::macos::MacCaps, perms: Vec<(Permission, Access)>) -> Vec<(Permission, Access)> {
+        let mut calendar = false;
+        for p in [Permission::Accessibility, Permission::ScreenRecording, Permission::Calendar] {
+            let a = access_of(&perms, p);
+            let ask = match p {
+                Permission::Calendar => a == Access::NotDetermined,
+                _ => a != Access::Granted,
+            };
+            if !ask {
+                if a == Access::Unavailable {
+                    println!("{}: not available in this helper (not bundled: no usage text)", p.label());
+                } else if a != Access::Granted {
+                    println!("{}: {} (macOS asks only once: allow it in System Settings → Privacy & Security → {})", p.label(), access_text(a), p.label());
+                }
+                continue;
+            }
+            match caps.request_permission(p) {
+                Ok(()) => {
+                    println!("{}: asked macOS for it; answer its prompt (or turn the helper on in System Settings → Privacy & Security → {})", p.label(), p.label());
+                    calendar |= p == Permission::Calendar;
+                }
+                Err(e) => println!("{}: couldn't ask: {e}", p.label()),
+            }
+        }
+        // The calendar's prompt answers here; Accessibility and Screen Recording are switched on in
+        // System Settings (Screen Recording counts from the helper's next start).
+        let until = Instant::now() + Duration::from_secs(if calendar { 60 } else { 2 });
+        loop {
+            let now = caps.permissions();
+            if Instant::now() >= until || (calendar && access_of(&now, Permission::Calendar) != Access::NotDetermined) {
+                println!();
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    /// Runs `steps` and prints the report; the exit code. `request`: first ask for the
+    /// permissions that are missing ([`ask_missing`]).
+    pub fn run(steps: &[Step], request: bool) -> i32 {
+        let caps = crate::macos::MacCaps::for_this_process();
+        let mut perms = caps.permissions();
+        if request {
+            perms = ask_missing(&caps, perms);
+        }
         let list = NeverTouchList::default();
         let mut s = Service::new(caps, None, false);
         let screen = main_screen();

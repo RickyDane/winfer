@@ -3,9 +3,15 @@
 # recognition for the composer's dictation) are asked for by it instead of the terminal or
 # installed winfer that started it, which would get the process killed without their usage texts.
 #
-# Usage: native/scripts/dev-app-macos.sh   (WINFER_* variables set when calling it are passed on)
-# It keeps its data apart from the installed app (WINFER_NATIVE_IDENTIFIER=dev.winfer.native.dev),
-# so both can run at once. The desktop helper (Jarvis's permissions) is bundled inside it.
+# Usage: native/scripts/dev-app-macos.sh [--no-open]   (WINFER_* variables set when calling it are
+#   passed on). The app is built in target/debug/winfer-dev.app and installed to
+#   ~/Applications/winfer-dev.app, which is what runs: the desktop helper inside it is its own
+#   process for macOS's privacy checks, and on an external volume (or in Desktop, Documents,
+#   Downloads) macOS would ask it for access to its own folder, a prompt it can't show.
+# It keeps its data apart from the installed app: its bundle identifier dev.winfer.native.dev is
+# also its data identifier (WINFER_NATIVE_IDENTIFIER still overrides it), so both run at once,
+# and opening ~/Applications/winfer-dev.app by hand works too. The desktop helper (Jarvis's
+# permissions) is bundled inside it.
 #
 # Signing: macOS ties privacy permissions to the code signature. Ad-hoc signatures change with
 # every build, so Accessibility, Screen Recording and Calendars would be asked for again after
@@ -65,8 +71,21 @@ fi
 codesign --force --sign "$IDENTITY" "$HELPER"
 codesign --force --sign "$IDENTITY" "$APP"
 
-args=(--env "WINFER_NATIVE_IDENTIFIER=${WINFER_NATIVE_IDENTIFIER:-dev.winfer.native.dev}")
+# Installed to the internal disk; a running copy is replaced only after it quit.
+INSTALLED="$HOME/Applications/winfer-dev.app"
+if pgrep -qf "^$INSTALLED/Contents/MacOS/winfer\$"; then
+  echo "dev-app-macos.sh: quit the running winfer dev first ($INSTALLED)." >&2
+  exit 1
+fi
+mkdir -p "$HOME/Applications"
+rm -rf "$INSTALLED"
+ditto "$APP" "$INSTALLED"
+codesign --verify --deep --strict "$INSTALLED"
+echo "Installed $INSTALLED (helper: \"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$INSTALLED/Contents/Helpers/WinferDesktopHelper.app/Contents/Info.plist")\")" >&2
+[[ "${1:-}" == "--no-open" ]] && exit 0
+
+args=()
 while IFS='=' read -r name value; do
-  [[ $name == WINFER_* && $name != WINFER_NATIVE_IDENTIFIER ]] && args+=(--env "$name=$value")
+  [[ $name == WINFER_* ]] && args+=(--env "$name=$value")
 done < <(env)
-open -n "$APP" "${args[@]}"
+open -n "$INSTALLED" ${args[@]+"${args[@]}"}

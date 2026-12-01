@@ -21,7 +21,7 @@ use winfer_desktop_helper::peer::{PeerFacts, PeerRules};
 #[cfg(unix)]
 use winfer_desktop_helper::service::{ListFile, Service};
 #[cfg(unix)]
-use winfer_desktop_helper::{containing_app, server};
+use winfer_desktop_helper::{containing_app, helper_bundle, server};
 
 #[cfg(unix)]
 fn arg(name: &str) -> Option<PathBuf> {
@@ -36,17 +36,26 @@ fn fail(what: &str) -> ! {
 }
 
 #[cfg(unix)]
-/// `--self-test [--only a,b] [--skip c]`: checks the capabilities (see `selftest`). Restarted as
+/// `--self-test [--request] [--only a,b] [--skip c]`: checks the capabilities (see `selftest`). Restarted as
 /// its own responsible process first, so macOS checks the helper's permissions, not the
 /// terminal's.
 fn self_test(args: &[String]) -> ! {
     let steps = winfer_desktop_helper::selftest::select(args).unwrap_or_else(|e| fail(&e));
+    // `--request`: show macOS's prompts for what is missing (only then does the helper appear in
+    // System Settings' lists).
+    let request = args.iter().any(|a| a == "--request");
     #[cfg(target_os = "macos")]
     {
         if !args.iter().any(|a| a == "--self-test-child") {
             let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("can't find myself: {e}")));
-            // A bare dev build runs from the same private copy the app starts (its permissions).
-            let data = arg("--data-dir").or_else(|| dirs::data_dir().map(|d| d.join("dev.winfer.native.desktop-helper"))).unwrap_or_else(|| fail("no data folder"));
+            // It runs from the same private copy the app starts (whose permissions count): in the
+            // data folder named after the helper's bundle identifier, as the app's is
+            // (`<app identifier>.desktop-helper`).
+            let id = helper_bundle(&exe).and_then(|b| std::fs::read_to_string(b.join("Contents/Info.plist")).ok()).and_then(|x| winfer_core::backend::plist_string(&x, "CFBundleIdentifier"));
+            let data = arg("--data-dir").or_else(|| dirs::data_dir().map(|d| d.join(id.as_deref().unwrap_or("dev.winfer.native.desktop-helper")))).unwrap_or_else(|| fail("no data folder"));
+            if helper_bundle(&exe).is_none() {
+                eprintln!("warning: {} is a bare build, not the helper inside winfer's app bundle: macOS reports this executable's permissions, not those of the helper winfer starts, and it asks for none (run scripts/dev-app-macos.sh and use the bundled helper)", exe.display());
+            }
             let launch = winfer_desktop_helper::client::Launch { exe: exe.clone(), runtime_dir: std::env::temp_dir(), data_dir: data };
             let run = winfer_desktop_helper::client::runnable(&launch, true).unwrap_or(exe);
             let mut child: Vec<std::ffi::OsString> = args.iter().skip(1).map(Into::into).collect();
@@ -63,7 +72,7 @@ fn self_test(args: &[String]) -> ! {
             }
         }
         // The checks on a thread; the main thread runs the run loop they need.
-        std::thread::spawn(move || std::process::exit(winfer_desktop_helper::selftest::run(&steps)));
+        std::thread::spawn(move || std::process::exit(winfer_desktop_helper::selftest::run(&steps, request)));
         winfer_desktop_helper::macos_computer::run_main_loop()
     }
     #[cfg(not(target_os = "macos"))]
@@ -95,11 +104,21 @@ fn main() {
     });
 
     let exe = std::env::current_exe().unwrap_or_default();
-    let app = containing_app(&exe);
+    let bundle = helper_bundle(&exe);
+    // The app whose signature callers must have: the one it is in, or, for the copy outside it
+    // the app starts (see `client`), the one named by `--app`, which must ship this very helper.
+    let app = containing_app(&exe).or_else(|| {
+        let app = arg("--app")?;
+        let bundle = bundle.as_deref()?;
+        #[cfg(target_os = "macos")]
+        winfer_desktop_helper::macos::check_ships(&app, bundle).unwrap_or_else(|e| fail(&e));
+        let _ = bundle;
+        Some(app)
+    });
     #[cfg(target_os = "macos")]
     let requirement = app.as_deref().map(|a| winfer_desktop_helper::macos::AppRequirement::of_app(a).unwrap_or_else(|e| fail(&format!("can't read the app's signature: {e}"))));
     #[cfg(target_os = "macos")]
-    let caps = winfer_desktop_helper::macos::MacCaps;
+    let caps = winfer_desktop_helper::macos::MacCaps { bundled: bundle.is_some() };
     #[cfg(not(target_os = "macos"))]
     let caps = winfer_desktop_helper::service::Stubs::default();
     let rules = PeerRules { uid: unsafe { libc::geteuid() }, require_signature: app.is_some() };

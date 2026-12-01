@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn SecCodeCheckValidity(code: SecCodeRef, flags: u32, req: SecRequirementRef) -> OSStatus;
     fn SecStaticCodeCreateWithPath(path: CFURLRef, flags: u32, out: *mut SecStaticCodeRef) -> OSStatus;
     fn SecCodeCopyDesignatedRequirement(code: SecStaticCodeRef, flags: u32, req: *mut SecRequirementRef) -> OSStatus;
+    fn SecStaticCodeCheckValidity(code: SecStaticCodeRef, flags: u32, req: SecRequirementRef) -> OSStatus;
     static kSecClass: CFStringRef;
     static kSecClassGenericPassword: CFStringRef;
     static kSecAttrService: CFStringRef;
@@ -96,25 +97,42 @@ unsafe impl Sync for AppRequirement {}
 impl AppRequirement {
     /// The designated requirement of the app bundle at `app`.
     pub fn of_app(app: &Path) -> Result<Self, String> {
-        let bytes = app.as_os_str().as_bytes();
-        unsafe {
-            let url = Cf(CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, bytes.as_ptr(), bytes.len() as isize, 1));
-            if url.0.is_null() {
-                return Err("bad path".into());
-            }
-            let mut code: SecStaticCodeRef = std::ptr::null();
-            let status = SecStaticCodeCreateWithPath(url.0, 0, &mut code);
-            if status != 0 {
-                return Err(format!("no code at {} ({status})", app.display()));
-            }
-            let code = Cf(code);
-            let mut req: SecRequirementRef = std::ptr::null();
-            let status = SecCodeCopyDesignatedRequirement(code.0, 0, &mut req);
-            if status != 0 {
-                return Err(format!("no designated requirement ({status})"));
-            }
-            Ok(Self(Cf(req)))
+        let code = static_code(app)?;
+        let mut req: SecRequirementRef = std::ptr::null();
+        match unsafe { SecCodeCopyDesignatedRequirement(code.0, 0, &mut req) } {
+            0 => Ok(Self(Cf(req))),
+            status => Err(format!("no designated requirement ({status})")),
         }
+    }
+}
+
+/// The static code at `path` (a bundle or an executable).
+fn static_code(path: &Path) -> Result<Cf, String> {
+    let bytes = path.as_os_str().as_bytes();
+    unsafe {
+        let url = Cf(CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, bytes.as_ptr(), bytes.len() as isize, 1));
+        if url.0.is_null() {
+            return Err("bad path".into());
+        }
+        let mut code: SecStaticCodeRef = std::ptr::null();
+        match SecStaticCodeCreateWithPath(url.0, 0, &mut code) {
+            0 => Ok(Cf(code)),
+            status => Err(format!("no code at {} ({status})", path.display())),
+        }
+    }
+}
+
+/// That `app` ships the helper bundle `me` runs from: `me`'s signature (valid, all of it)
+/// satisfies the designated requirement of `app`'s own `Contents/Helpers/WinferDesktopHelper.app`.
+/// For the copy outside the app, which is told the app by `--app`.
+pub fn check_ships(app: &Path, me: &Path) -> Result<(), String> {
+    let shipped = app.join("Contents/Helpers").join(crate::HELPER_APP);
+    let req = AppRequirement::of_app(&shipped).map_err(|e| format!("{} doesn't ship a desktop helper: {e}", app.display()))?;
+    let code = static_code(me)?;
+    // kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode
+    match unsafe { SecStaticCodeCheckValidity(code.0, 1 | 16 | 8, (req.0).0) } {
+        0 => Ok(()),
+        status => Err(format!("this desktop helper isn't the one {} ships (signature check {status})", app.display())),
     }
 }
 
@@ -163,7 +181,22 @@ pub fn ax_trusted() -> bool {
 }
 
 /// The permissions as macOS reports them for this process.
-pub struct MacCaps;
+pub struct MacCaps {
+    /// Runs from inside the app bundle (`WinferDesktopHelper.app`). Only then does it ask macOS
+    /// for permissions: a bare executable (a dev build, a test) that asks gets a System Settings
+    /// entry for its path that stays behind, named after the file, long after the build is gone.
+    pub bundled: bool,
+}
+
+impl MacCaps {
+    /// For the executable running now.
+    pub fn for_this_process() -> Self {
+        Self { bundled: std::env::current_exe().ok().and_then(|e| crate::helper_bundle(&e)).is_some() }
+    }
+}
+
+/// Why a bare helper doesn't ask.
+pub const BARE_NO_REQUEST: &str = "this desktop helper isn't inside winfer's app bundle, so it doesn't ask macOS for permissions (each bare build would leave an entry in System Settings); run the bundled app (scripts/dev-app-macos.sh)";
 
 unsafe extern "C" {
     // src/calendar.swift
@@ -205,6 +238,9 @@ impl Capabilities for MacCaps {
     }
 
     fn request_permission(&self, permission: Permission) -> Result<(), String> {
+        if !self.bundled && permission != Permission::Automation {
+            return Err(BARE_NO_REQUEST.into());
+        }
         match permission {
             Permission::Accessibility => unsafe {
                 let keys = [kAXTrustedCheckOptionPrompt];
