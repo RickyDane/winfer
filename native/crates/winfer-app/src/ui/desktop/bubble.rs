@@ -1,14 +1,67 @@
-//! The bubble: a round button in a window of its own. A click talks (push-to-talk), a drag moves
-//! it, a right click opens its menu, and the small button on it mutes the microphone. A ring
-//! around it shows while the microphone is open.
+//! The Jarvis desktop bubble: a sci-fi cyan HUD orb in a floating window of its own. A click talks
+//! (push-to-talk), a drag moves it, a right click opens its menu, and the small badges around its
+//! rim toggle mute, show watching level, or stop drawing/control. While Jarvis speaks, the orb
+//! animates at 60 fps directly from [`crate::playback::levels`].
 
-use super::model::{Look, Pick, Watching, shortcut};
+use super::model::{Look, Pick, Watching};
 use super::{Act, Link};
+use crate::playback::{BAND_COUNT, Levels};
 use crate::theme;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::f32::consts::{FRAC_PI_2, TAU};
+use std::time::Instant;
+
+// ───────────────────────── HUD palette ─────────────────────────
+// Matches the card projection & laser draw-in cyan HUD palette (`h: 0.53`, electric cyan glow
+// `#5ee7ff` / `#38d9ff`, crisp `#e8fdff` hot core highlights, over deep dark-navy glass `#0a121c`).
+
+const GLASS_CORE: Hsla = Hsla { h: 0.59, s: 0.48, l: 0.08, a: 0.94 };
+const GLASS_INNER: Hsla = Hsla { h: 0.57, s: 0.55, l: 0.13, a: 0.34 };
+const BADGE_BG: Hsla = Hsla { h: 0.59, s: 0.48, l: 0.10, a: 0.94 };
+
+#[inline]
+fn cyan_glow(a: f32) -> Hsla {
+    Hsla { h: 0.53, s: 0.98, l: 0.65, a: a.clamp(0.0, 1.0) }
+}
+
+#[inline]
+fn cyan_bright(a: f32) -> Hsla {
+    Hsla { h: 0.53, s: 0.96, l: 0.74, a: a.clamp(0.0, 1.0) }
+}
+
+#[inline]
+fn cyan_hot(a: f32) -> Hsla {
+    Hsla { h: 0.53, s: 1.0, l: 0.95, a: a.clamp(0.0, 1.0) }
+}
+
+#[inline]
+fn listen_cyan(a: f32) -> Hsla {
+    Hsla { h: 0.45, s: 0.92, l: 0.56, a: a.clamp(0.0, 1.0) }
+}
+
+#[inline]
+fn amber_hud(a: f32) -> Hsla {
+    Hsla { h: 0.11, s: 0.96, l: 0.62, a: a.clamp(0.0, 1.0) }
+}
+
+#[inline]
+fn amber_hot(a: f32) -> Hsla {
+    Hsla { h: 0.12, s: 1.0, l: 0.92, a: a.clamp(0.0, 1.0) }
+}
+
+#[inline]
+fn muted_slate(a: f32) -> Hsla {
+    Hsla { h: 0.56, s: 0.24, l: 0.48, a: a.clamp(0.0, 1.0) }
+}
+
+// ───────────────────────── orb geometry & animation math ─────────────────────────
+
+const ORB_RADIUS: f32 = 31.5;
+const MIC_RING_RADIUS: f32 = 34.4;
+const SPOKE_COUNT: usize = 24;
+const PULSE_PERIOD_S: f32 = 1.25;
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct BubbleModel {
@@ -30,19 +83,446 @@ pub(super) struct BubbleModel {
     pub eye: Option<Watching>,
 }
 
+/// Whether the bubble needs continuous 60 fps animation frames.
+/// Idle (`Ready`) and `Muted` without an active proactive pulse return `false` for zero idle CPU.
+pub(super) fn needs_animation(model: &BubbleModel) -> bool {
+    model.pulse || matches!(model.look, Look::Speaking | Look::Thinking | Look::Listening | Look::NeedsYou)
+}
+
+/// Deterministic visual frame parameters for painting the Jarvis orb at time `time_s`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct OrbFrame {
+    pub look: Look,
+    pub mic_open: bool,
+    pub core_radius: f32,
+    pub core_intensity: f32,
+    pub halo_radius: f32,
+    pub halo_alpha: f32,
+    pub harmonic_radii: [f32; 2],
+    pub harmonic_alphas: [f32; 2],
+    pub spoke_lengths: [f32; SPOKE_COUNT],
+    pub outer_orbit_phase: f32,
+    pub inner_orbit_phase: f32,
+    pub pulse_ring: Option<(f32, f32)>,
+    pub breath: f32,
+    pub audio_fast: f32,
+    pub audio_slow: f32,
+}
+
+/// Maps symmetric spoke index `i` (`0..SPOKE_COUNT`) to a normalized `0.0..=1.0` bar extension
+/// driven by the live 4-band speech spectrum and fast voice amplitude.
+pub(super) fn speaking_spokes(audio: Levels, time_s: f32) -> [f32; SPOKE_COUNT] {
+    let mut spokes = [0.0f32; SPOKE_COUNT];
+    let fast = audio.fast.clamp(0.0, 1.0);
+    let band_peak = audio.bands.iter().copied().fold(0.0f32, f32::max).clamp(0.0, 1.0);
+    let energy = fast.max(band_peak);
+    if energy <= 0.001 {
+        return spokes;
+    }
+    let half = (SPOKE_COUNT / 2) as f32;
+    for (i, slot) in spokes.iter_mut().enumerate() {
+        // Bilateral mirror symmetry around the vertical axis so opposing halves dance together.
+        let mirror = if i <= SPOKE_COUNT / 2 { i } else { SPOKE_COUNT - i };
+        let pos = mirror as f32 / half; // 0.0 (top) .. 1.0 (bottom)
+        // Fold 0..1..0 across the 4 frequency bands (low at poles, mids on sides, presence on diagonals).
+        let band_pos = (1.0 - (2.0 * pos - 1.0).abs()) * (BAND_COUNT - 1) as f32;
+        let lo = (band_pos.floor() as usize).min(BAND_COUNT - 1);
+        let hi = (lo + 1).min(BAND_COUNT - 1);
+        let frac = band_pos - lo as f32;
+        let band_val = audio.bands[lo] * (1.0 - frac) + audio.bands[hi] * frac;
+        let base = (0.64 * band_val + 0.36 * fast).clamp(0.0, 1.0);
+        // Subtle harmonic ripple scaled strictly by live voice amplitude (settles to 0 on silence).
+        let ripple = 0.84 + 0.16 * (time_s * 7.2 + mirror as f32 * 0.95).sin();
+        *slot = (base * ripple).clamp(0.0, 1.0);
+    }
+    spokes
+}
+
+/// Computes the expanding proactive pulse ring `(radius_px, alpha)` for `time_s`.
+pub(super) fn pulse_ring_at(time_s: f32) -> (f32, f32) {
+    let t = (time_s / PULSE_PERIOD_S).rem_euclid(1.0);
+    // Cubic ease-out expansion staying cleanly inside the 78x78 canvas bounds (radius + stroke/2 <= 38.6).
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let radius = (ORB_RADIUS + 1.4) + ease * 4.1;
+    let alpha = (1.0 - t).powf(1.35) * 0.88;
+    (radius, alpha)
+}
+
+/// Computes all orb visual parameters for a single render frame.
+pub(super) fn orb_frame(model: &BubbleModel, time_s: f32, audio: Levels) -> OrbFrame {
+    let t = if time_s.is_finite() && time_s > 0.0 { time_s } else { 0.0 };
+    let fast = audio.fast.clamp(0.0, 1.0);
+    let slow = audio.slow.clamp(0.0, 1.0);
+    let breath = 0.5 + 0.5 * (t * 2.6).sin();
+
+    let (core_radius, core_intensity, halo_radius, halo_alpha, harmonic_radii, harmonic_alphas, spoke_lengths, outer_orbit_phase, inner_orbit_phase) =
+        match model.look {
+            Look::Ready => (
+                5.0,
+                0.32,
+                ORB_RADIUS + 1.5,
+                0.08,
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [0.0; SPOKE_COUNT],
+                0.0,
+                0.0,
+            ),
+            Look::Muted => (
+                4.2,
+                0.12,
+                ORB_RADIUS + 1.0,
+                0.0,
+                [0.0, 0.0],
+                [0.0, 0.0],
+                [0.0; SPOKE_COUNT],
+                0.0,
+                0.0,
+            ),
+            Look::Listening => (
+                5.4 + breath * 1.4,
+                0.56 + breath * 0.24,
+                ORB_RADIUS + 2.2 + breath * 1.2,
+                0.18 + breath * 0.16,
+                [16.0 + breath * 2.2, 22.0 + breath * 1.6],
+                [0.34 + breath * 0.22, 0.20 + breath * 0.16],
+                [0.0; SPOKE_COUNT],
+                (t * 0.18).rem_euclid(1.0),
+                (1.0 - (t * 0.26).rem_euclid(1.0)).rem_euclid(1.0),
+            ),
+            Look::Thinking => (
+                5.2 + breath * 1.3,
+                0.50 + breath * 0.25,
+                ORB_RADIUS + 2.0 + breath * 1.0,
+                0.16 + breath * 0.12,
+                [14.2 + breath * 1.0, 0.0],
+                [0.24 + breath * 0.14, 0.0],
+                [0.0; SPOKE_COUNT],
+                (t * 0.52).rem_euclid(1.0),
+                (1.0 - (t * 0.78).rem_euclid(1.0)).rem_euclid(1.0),
+            ),
+            Look::Speaking => {
+                let spokes = speaking_spokes(audio, t);
+                let core_r = 5.4 + slow * 3.6 + fast * 3.2;
+                let intensity = (0.38 + slow * 0.28 + fast * 0.42).clamp(0.0, 1.0);
+                let halo_r = ORB_RADIUS + 1.2 + slow * 2.4 + fast * 1.0;
+                let halo_a = (0.14 + slow * 0.24 + fast * 0.22).clamp(0.0, 0.65);
+                let ring_outer = 15.0 + slow * 5.8 + fast * 4.5;
+                let ring_inner = 11.4 + fast * 6.8;
+                let alpha_outer = (0.16 + slow * 0.34 + fast * 0.28).clamp(0.0, 0.85);
+                let alpha_inner = (0.12 + fast * 0.58).clamp(0.0, 0.85);
+                (
+                    core_r,
+                    intensity,
+                    halo_r,
+                    halo_a,
+                    [ring_outer, ring_inner],
+                    [alpha_outer, alpha_inner],
+                    spokes,
+                    (t * 0.14).rem_euclid(1.0),
+                    (1.0 - (t * 0.22).rem_euclid(1.0)).rem_euclid(1.0),
+                )
+            }
+            Look::NeedsYou => (
+                5.8 + breath * 1.4,
+                0.58 + breath * 0.28,
+                ORB_RADIUS + 2.0 + breath * 1.6,
+                0.18 + breath * 0.20,
+                [17.5 + breath * 3.0, 0.0],
+                [0.34 + breath * 0.24, 0.0],
+                [0.0; SPOKE_COUNT],
+                (t * 0.28).rem_euclid(1.0),
+                0.0,
+            ),
+        };
+
+    OrbFrame {
+        look: model.look,
+        mic_open: model.mic_open,
+        core_radius,
+        core_intensity,
+        halo_radius,
+        halo_alpha,
+        harmonic_radii,
+        harmonic_alphas,
+        spoke_lengths,
+        outer_orbit_phase,
+        inner_orbit_phase,
+        pulse_ring: model.pulse.then(|| pulse_ring_at(t)),
+        breath,
+        audio_fast: fast,
+        audio_slow: slow,
+    }
+}
+
+// ───────────────────────── GPUI canvas painters ─────────────────────────
+
+fn paint_disc(window: &mut Window, center: Point<Pixels>, radius: f32, color: Hsla) {
+    if radius <= 0.1 || color.a <= 0.002 {
+        return;
+    }
+    let r = px(radius);
+    let d = px(radius * 2.0);
+    window.paint_quad(fill(Bounds::new(point(center.x - r, center.y - r), size(d, d)), color).corner_radii(r));
+}
+
+fn paint_ring(window: &mut Window, center: Point<Pixels>, radius: f32, stroke: f32, color: Hsla) {
+    if radius <= 0.5 || stroke <= 0.1 || color.a <= 0.002 {
+        return;
+    }
+    let outer = radius + stroke * 0.5;
+    let r = px(outer);
+    let d = px(outer * 2.0);
+    window.paint_quad(quad(
+        Bounds::new(point(center.x - r, center.y - r), size(d, d)),
+        r,
+        transparent_black(),
+        px(stroke),
+        color,
+        BorderStyle::default(),
+    ));
+}
+
+fn paint_arc(window: &mut Window, center: Point<Pixels>, radius: f32, stroke: f32, from_turn: f32, to_turn: f32, color: Hsla) {
+    if radius <= 0.5 || stroke <= 0.1 || color.a <= 0.002 {
+        return;
+    }
+    let span = (to_turn - from_turn).abs();
+    if span <= 1e-4 {
+        return;
+    }
+    let steps = ((span * 72.0).ceil() as usize).max(3);
+    let mut path = PathBuilder::stroke(px(stroke));
+    for i in 0..=steps {
+        let frac = from_turn + (to_turn - from_turn) * (i as f32 / steps as f32);
+        let angle = frac * TAU - FRAC_PI_2;
+        let p = point(center.x + px(radius * angle.cos()), center.y + px(radius * angle.sin()));
+        if i == 0 {
+            path.move_to(p);
+        } else {
+            path.line_to(p);
+        }
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_radial(window: &mut Window, center: Point<Pixels>, r_inner: f32, r_outer: f32, angle: f32, stroke: f32, color: Hsla) {
+    if color.a <= 0.002 || stroke <= 0.1 {
+        return;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let p0 = point(center.x + px(r_inner * cos), center.y + px(r_inner * sin));
+    let p1 = point(center.x + px(r_outer * cos), center.y + px(r_outer * sin));
+    let mut path = PathBuilder::stroke(px(stroke));
+    path.move_to(p0);
+    path.line_to(p1);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_orbit_comet(window: &mut Window, center: Point<Pixels>, radius: f32, stroke: f32, start: f32, len: f32, color: Hsla) {
+    paint_arc(window, center, radius, stroke, start, start + len * 0.45, Hsla { a: color.a * 0.28, ..color });
+    paint_arc(window, center, radius, stroke, start + len * 0.35, start + len * 0.78, Hsla { a: color.a * 0.65, ..color });
+    paint_arc(window, center, radius, stroke, start + len * 0.68, start + len, color);
+}
+
+fn paint_orb(window: &mut Window, center: Point<Pixels>, f: &OrbFrame) {
+    let accent = |a: f32| match f.look {
+        Look::Listening => listen_cyan(a),
+        Look::NeedsYou => amber_hud(a),
+        Look::Muted => muted_slate(a),
+        Look::Ready | Look::Thinking | Look::Speaking => cyan_glow(a),
+    };
+    let hot = |a: f32| match f.look {
+        Look::NeedsYou => amber_hot(a),
+        _ => cyan_hot(a),
+    };
+
+    // 1. Expanding proactive cyan pulse ring (stays cleanly inside the 78x78 canvas).
+    if let Some((r, a)) = f.pulse_ring {
+        paint_ring(window, center, r, 3.2, cyan_glow(a * 0.25));
+        paint_ring(window, center, r, 1.4, cyan_bright(a * 0.92));
+    }
+
+    // 2. Soft outer ambient HUD glow around the orb perimeter.
+    if f.halo_alpha > 0.005 {
+        paint_ring(window, center, f.halo_radius, 3.0, accent(f.halo_alpha * 0.45));
+        paint_ring(window, center, ORB_RADIUS + 1.4, 2.0, accent(f.halo_alpha * 0.75));
+    }
+
+    // 3. Deep translucent dark-navy glass core (`#0a121c`) with subtle spherical shading.
+    paint_disc(window, center, ORB_RADIUS, GLASS_CORE);
+    paint_disc(window, center, ORB_RADIUS - 3.5, GLASS_INNER);
+    paint_disc(window, center, 21.0, accent(0.06 + f.core_intensity * 0.14));
+
+    // 4. Crisp outer HUD bezel ring + fine inner specular hairline.
+    let bezel_alpha = match f.look {
+        Look::Ready => 0.56,
+        Look::Muted => 0.38,
+        Look::Speaking => 0.65 + f.audio_fast * 0.35,
+        Look::Listening => 0.72 + f.breath * 0.24,
+        Look::Thinking => 0.68 + f.breath * 0.20,
+        Look::NeedsYou => 0.72 + f.breath * 0.24,
+    };
+    paint_ring(window, center, ORB_RADIUS - 0.5, 1.35, accent(bezel_alpha));
+    paint_ring(window, center, ORB_RADIUS - 2.2, 0.7, hot(0.11 + f.core_intensity * 0.10));
+
+    // 5. Outer calibration ticks tucked neatly inside the HUD glass bezel.
+    let tick_count = 12usize;
+    let tick_offset = match f.look {
+        Look::Speaking => f.outer_orbit_phase * TAU,
+        _ => 0.0,
+    };
+    for i in 0..tick_count {
+        let cardinal = i % 3 == 0;
+        let angle = (i as f32 / tick_count as f32) * TAU - FRAC_PI_2 + tick_offset;
+        let inner = if cardinal { 26.2 } else { 27.3 };
+        let outer = 29.0;
+        let alpha = match f.look {
+            Look::Ready => if cardinal { 0.44 } else { 0.22 },
+            Look::Muted => if cardinal { 0.26 } else { 0.14 },
+            Look::Speaking => (if cardinal { 0.45 } else { 0.26 }) + f.audio_fast * 0.45,
+            Look::Thinking | Look::Listening | Look::NeedsYou => (if cardinal { 0.50 } else { 0.28 }) + f.breath * 0.20,
+        };
+        paint_radial(window, center, inner, outer, angle, if cardinal { 1.2 } else { 0.85 }, accent(alpha));
+    }
+
+    // 6. State-specific holographic interior.
+    match f.look {
+        Look::Ready => {
+            paint_ring(window, center, 21.8, 0.8, cyan_glow(0.20));
+            for i in 0..3 {
+                let start = i as f32 / 3.0 + 0.06;
+                paint_arc(window, center, 24.0, 1.2, start, start + 0.15, cyan_bright(0.36));
+            }
+            paint_ring(window, center, 13.0, 0.95, cyan_glow(0.34));
+            paint_core_glow(window, center, f.core_radius, f.core_intensity, accent, hot);
+        }
+        Look::Muted => {
+            paint_ring(window, center, 21.5, 0.85, muted_slate(0.22));
+            paint_ring(window, center, 13.5, 0.8, muted_slate(0.18));
+        }
+        Look::Listening => {
+            paint_ring(window, center, f.harmonic_radii[1], 0.9, listen_cyan(f.harmonic_alphas[1]));
+            paint_ring(window, center, f.harmonic_radii[0], 1.15, listen_cyan(f.harmonic_alphas[0]));
+            for i in 0..3 {
+                let start = f.outer_orbit_phase + i as f32 / 3.0;
+                paint_orbit_comet(window, center, 24.0, 1.35, start, 0.16, listen_cyan(0.68));
+            }
+            paint_core_glow(window, center, f.core_radius, f.core_intensity, listen_cyan, cyan_hot);
+        }
+        Look::Thinking => {
+            paint_ring(window, center, 23.8, 0.7, cyan_glow(0.16));
+            paint_ring(window, center, 17.2, 0.7, cyan_glow(0.16));
+            // 3 outer clockwise telemetry arcs
+            for i in 0..3 {
+                let start = f.outer_orbit_phase + i as f32 / 3.0;
+                paint_orbit_comet(window, center, 23.8, 1.85, start, 0.21, cyan_bright(0.92));
+            }
+            // 2 inner counter-rotating precision telemetry arcs
+            for i in 0..2 {
+                let start = f.inner_orbit_phase + i as f32 / 2.0;
+                paint_orbit_comet(window, center, 17.2, 1.45, start, 0.25, cyan_hot(0.82));
+            }
+            // Inner scanning reticle brackets
+            for i in 0..4 {
+                let start = f.outer_orbit_phase * 0.5 + i as f32 / 4.0 + 0.04;
+                paint_arc(window, center, 11.4, 1.0, start, start + 0.10, cyan_glow(0.46));
+            }
+            paint_core_glow(window, center, f.core_radius, f.core_intensity, cyan_glow, cyan_hot);
+        }
+        Look::Speaking => {
+            // Subtle outer telemetry guide ring + gently drifting segmented arcs.
+            paint_ring(window, center, 24.8, 0.75, cyan_glow(0.20 + f.audio_slow * 0.26));
+            for i in 0..4 {
+                let start = f.outer_orbit_phase + i as f32 / 4.0;
+                paint_arc(window, center, 24.8, 1.25, start, start + 0.11, cyan_bright(0.32 + f.audio_fast * 0.45));
+            }
+
+            // Concentric harmonic energy rings tracking live speech cadence.
+            paint_ring(window, center, f.harmonic_radii[0], 1.35, cyan_glow(f.harmonic_alphas[0]));
+            paint_ring(window, center, f.harmonic_radii[1], 1.05, cyan_bright(f.harmonic_alphas[1]));
+
+            // 24 symmetric audio-reactive radial equalizer spokes around the reactor core.
+            let rot = f.inner_orbit_phase * TAU * 0.25;
+            for (i, &ext) in f.spoke_lengths.iter().enumerate() {
+                let angle = (i as f32 / SPOKE_COUNT as f32) * TAU - FRAC_PI_2 + rot;
+                let r_in = (11.2 - ext * 2.0).max(8.6);
+                let r_out = 12.6 + ext * 13.6;
+                if ext > 0.02 {
+                    // Luminous cyan bloom behind active spoke
+                    paint_radial(window, center, r_in, r_out + 0.6, angle, 2.5, cyan_glow(0.16 + ext * 0.34));
+                    // Crisp bright cyan core spoke
+                    let spoke_color = if ext > 0.58 { cyan_hot(0.75 + ext * 0.25) } else { cyan_bright(0.46 + ext * 0.50) };
+                    paint_radial(window, center, r_in, r_out, angle, 1.25, spoke_color);
+                } else {
+                    // Calm resting calibration tick during pauses between words
+                    paint_radial(window, center, 11.4, 12.8, angle, 0.9, cyan_glow(0.30));
+                }
+            }
+
+            // Pulsing luminous cyan reactor core.
+            paint_core_glow(window, center, f.core_radius, f.core_intensity, cyan_glow, cyan_hot);
+        }
+        Look::NeedsYou => {
+            paint_ring(window, center, f.harmonic_radii[0], 1.2, amber_hud(f.harmonic_alphas[0]));
+            for i in 0..2 {
+                let start = f.outer_orbit_phase + i as f32 / 2.0;
+                paint_orbit_comet(window, center, 23.6, 1.65, start, 0.26, amber_hud(0.88));
+            }
+            paint_disc(window, center, f.core_radius * 1.9, amber_hud(0.16 + f.breath * 0.14));
+            paint_disc(window, center, f.core_radius * 1.15, amber_hud(0.28 + f.breath * 0.16));
+        }
+    }
+
+    // 7. Tight-fitting listening / mic-open ring hugging the orb perimeter.
+    // Painted in this canvas layer BEFORE all badges so badges always sit cleanly ON TOP.
+    if f.mic_open || f.look == Look::Listening {
+        let listening = f.look == Look::Listening;
+        let glow_alpha = if listening { 0.24 + f.breath * 0.22 } else { 0.18 };
+        let ring_alpha = if listening { 0.84 + f.breath * 0.16 } else { 0.90 };
+        paint_ring(window, center, MIC_RING_RADIUS, 4.4, listen_cyan(glow_alpha));
+        paint_ring(window, center, MIC_RING_RADIUS, 2.3, listen_cyan(ring_alpha));
+    }
+}
+
+fn paint_core_glow(
+    window: &mut Window,
+    center: Point<Pixels>,
+    radius: f32,
+    intensity: f32,
+    glow: impl Fn(f32) -> Hsla,
+    hot: impl Fn(f32) -> Hsla,
+) {
+    paint_disc(window, center, radius * 2.05, glow(0.14 + intensity * 0.22));
+    paint_disc(window, center, radius * 1.32, glow(0.34 + intensity * 0.42));
+    paint_disc(window, center, radius * 0.84, glow(0.68 + intensity * 0.30));
+    paint_disc(window, center, (radius * 0.44).max(2.0), hot(0.82 + intensity * 0.18));
+}
+
+// ───────────────────────── BubbleView ─────────────────────────
+
 pub(super) struct BubbleView {
     link: Link,
     model: BubbleModel,
     pressed: bool,
+    anim_origin: Instant,
 }
 
 impl BubbleView {
     pub fn new(link: Link, model: BubbleModel) -> Self {
-        Self { link, model, pressed: false }
+        Self { link, model, pressed: false, anim_origin: Instant::now() }
     }
 
     pub fn set(&mut self, model: BubbleModel, cx: &mut Context<Self>) {
         if self.model != model {
+            // Reset animation phase cleanly when entering a newly animated state from rest.
+            if !needs_animation(&self.model) && needs_animation(&model) {
+                self.anim_origin = Instant::now();
+            }
             self.model = model;
             cx.notify();
         }
@@ -56,46 +536,54 @@ impl BubbleView {
 }
 
 impl Render for BubbleView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(&self.model.theme);
         let look = self.model.look;
-        let (icon, color) = match look {
-            Look::Ready => (IconName::AudioLines, c.fg),
-            Look::Listening => (IconName::Mic, c.success),
-            Look::Thinking => (IconName::AudioLines, c.accent),
-            Look::Speaking => (IconName::Volume2, c.accent),
-            Look::NeedsYou => (IconName::MessageCircleQuestionMark, c.warning),
-            Look::Muted => (IconName::MicOff, c.subtle),
+        let animate = needs_animation(&self.model);
+        if animate {
+            window.request_animation_frame();
+        }
+        let elapsed = if animate { self.anim_origin.elapsed().as_secs_f32() } else { 0.0 };
+        let audio = if look == Look::Speaking { crate::playback::levels() } else { Levels::ZERO };
+        let frame = orb_frame(&self.model, elapsed, audio);
+
+        let orb_canvas = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_orb(window, bounds.center(), &frame);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        // Minimal center glyph only for Muted and NeedsYou so those states remain unmistakable
+        // while Idle / Listening / Thinking / Speaking showcase the pure holographic Jarvis orb.
+        let center_glyph = match look {
+            Look::Muted => Some(Icon::new(IconName::MicOff).size(px(17.0)).text_color(muted_slate(0.88)).into_any_element()),
+            Look::NeedsYou => Some(Icon::new(IconName::MessageCircleQuestionMark).size(px(18.0)).text_color(amber_hot(0.96)).into_any_element()),
+            _ => None,
         };
-        let center = if look == Look::Thinking {
-            crate::ui::code_view::spinner(color, 28.0, "bubble-thinking").into_any_element()
-        } else {
-            Icon::new(icon).size(px(28.0)).text_color(color).into_any_element()
-        };
-        let muted = self.model.muted;
-        let pulse = self.model.pulse.then(|| {
-            div().absolute().top(px(2.0)).left(px(2.0)).size(px(68.0)).rounded_full().border_3().border_color(c.accent)
-                .with_animation("bubble-pulse", Animation::new(std::time::Duration::from_millis(1200)).repeat(), |d, t| d.opacity(1.0 - t))
-        });
-        let round = div()
+
+        // Clickable hit target sitting above the canvas and strictly below all rim badges.
+        let hit_orb = div()
             .id("bubble")
-            .size(px(68.0))
+            .size(px(ORB_RADIUS * 2.0))
             .rounded_full()
             .flex()
             .items_center()
             .justify_center()
-            .bg(c.raised)
-            .border_1()
-            .border_color(if matches!(look, Look::Ready | Look::Muted) { c.border_strong } else { color })
             .cursor_pointer()
-            .hover(move |d| d.bg(c.panel))
-            .tooltip(crate::ui::code_view::tip(look.label().to_string()))
-            .child(center)
+            .hover(|d| d.bg(cyan_glow(0.07)))
+            .children(center_glyph)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.pressed = true;
                 this.link.send(Act::Press, cx);
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.link.send(Act::Menu, cx)));
+
+        let muted = self.model.muted;
         let mute = div()
             .id("bubble-mute")
             .absolute()
@@ -106,17 +594,17 @@ impl Render for BubbleView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(if muted { c.danger } else { c.panel })
+            .bg(if muted { c.danger } else { BADGE_BG })
             .border_1()
-            .border_color(c.border_strong)
+            .border_color(if muted { Hsla { a: 0.75, ..c.danger } } else { cyan_glow(0.42) })
             .cursor_pointer()
             .occlude()
-            .tooltip(crate::ui::code_view::tip(format!("{} ({})", if muted { "Unmute" } else { "Mute" }, shortcut(Pick::ToggleMute))))
-            .child(Icon::new(if muted { IconName::MicOff } else { IconName::Mic }).size(px(13.0)).text_color(if muted { c.on_accent } else { c.muted }))
+            .child(Icon::new(if muted { IconName::MicOff } else { IconName::Mic }).size(px(13.0)).text_color(if muted { c.on_accent } else { cyan_bright(0.90) }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.link.send(Act::Pick(Pick::ToggleMute), cx);
             }));
+
         let not_you = self.model.correctable.then(|| {
             div()
                 .id("bubble-not-you")
@@ -128,18 +616,18 @@ impl Render for BubbleView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(c.panel)
+                .bg(BADGE_BG)
                 .border_1()
-                .border_color(c.border_strong)
+                .border_color(cyan_glow(0.45))
                 .cursor_pointer()
                 .occlude()
-                .tooltip(crate::ui::code_view::tip("Not you: stop and forget that".to_string()))
-                .child(Icon::new(IconName::X).size(px(13.0)).text_color(c.muted))
+                .child(Icon::new(IconName::X).size(px(13.0)).text_color(cyan_bright(0.90)))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.link.send(Act::Pick(Pick::NotYou), cx);
                 }))
         });
+
         let local = self.model.local.then(|| {
             div()
                 .absolute()
@@ -153,6 +641,7 @@ impl Render for BubbleView {
                 .text_color(c.on_accent)
                 .child("lokal")
         });
+
         let drawing = self.model.drawing.then(|| {
             div()
                 .id("bubble-drawing")
@@ -167,13 +656,13 @@ impl Render for BubbleView {
                 .bg(c.warning)
                 .cursor_pointer()
                 .occlude()
-                .tooltip(crate::ui::code_view::tip("Drawing on the screen: stop (Esc)".to_string()))
                 .child(Icon::new(IconName::Pencil).size(px(13.0)).text_color(c.on_accent))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.link.send(Act::Pick(Pick::StopDrawing), cx);
                 }))
         });
+
         let controlling = self.model.controlling.then(|| {
             div()
                 .id("bubble-controlling")
@@ -188,15 +677,14 @@ impl Render for BubbleView {
                 .bg(c.danger)
                 .cursor_pointer()
                 .occlude()
-                .tooltip(crate::ui::code_view::tip("Jarvis steuert: stop (Esc)".to_string()))
                 .child(Icon::new(IconName::Square).size(px(11.0)).text_color(c.on_accent))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.link.send(Act::Pick(Pick::StopControl), cx);
                 }))
         });
+
         let eye = self.model.eye.map(|w| {
-            let tip = if w.paused { format!("Watching paused ({} resumes)", shortcut(Pick::Privacy)) } else { format!("Watching: level {} ({}). {} pauses", w.level.number(), w.level.name(), shortcut(Pick::Privacy)) };
             div()
                 .id("bubble-eye")
                 .absolute()
@@ -209,19 +697,19 @@ impl Render for BubbleView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(c.panel)
+                .bg(BADGE_BG)
                 .border_1()
-                .border_color(if w.paused { c.border_strong } else { c.accent })
+                .border_color(if w.paused { muted_slate(0.55) } else { cyan_bright(0.75) })
                 .cursor_pointer()
                 .occlude()
-                .tooltip(crate::ui::code_view::tip(tip))
-                .child(Icon::new(if w.paused { IconName::EyeOff } else { IconName::Eye }).size(px(12.0)).text_color(if w.paused { c.subtle } else { c.accent }))
-                .child(div().text_size(px(10.0)).text_color(c.muted).child(w.level.number().to_string()))
+                .child(Icon::new(if w.paused { IconName::EyeOff } else { IconName::Eye }).size(px(12.0)).text_color(if w.paused { muted_slate(0.85) } else { cyan_bright(0.95) }))
+                .child(div().text_size(px(10.0)).text_color(if w.paused { muted_slate(0.85) } else { cyan_hot(0.92) }).child(w.level.number().to_string()))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.link.send(Act::Pick(Pick::ShowWatching), cx);
                 }))
         });
+
         div()
             .size_full()
             .flex()
@@ -238,19 +726,14 @@ impl Render for BubbleView {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .child(
-                // The mic ring.
                 div()
                     .relative()
                     .size(px(78.0))
-                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .border_3()
-                    .border_color(transparent_black())
-                    .when(self.model.mic_open, |d| d.border_color(c.success))
-                    .child(round)
-                    .children(pulse)
+                    .child(orb_canvas)
+                    .child(hit_orb)
                     .child(mute)
                     .children(not_you)
                     .children(drawing)
@@ -258,5 +741,87 @@ impl Render for BubbleView {
                     .children(eye)
                     .children(local),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BAND_COUNT, BubbleModel, Levels, Look, MIC_RING_RADIUS, ORB_RADIUS, SPOKE_COUNT,
+        needs_animation, orb_frame, pulse_ring_at,
+    };
+
+    #[test]
+    fn idle_and_muted_do_not_request_animation_frames() {
+        let idle = BubbleModel { look: Look::Ready, ..Default::default() };
+        assert!(!needs_animation(&idle), "idle orb must stay at zero CPU");
+
+        let muted = BubbleModel { look: Look::Muted, muted: true, ..Default::default() };
+        assert!(!needs_animation(&muted), "muted orb must stay at zero CPU");
+
+        let idle_with_pulse = BubbleModel { look: Look::Ready, pulse: true, ..Default::default() };
+        assert!(needs_animation(&idle_with_pulse), "proactive pulse animates");
+
+        for look in [Look::Speaking, Look::Thinking, Look::Listening, Look::NeedsYou] {
+            let m = BubbleModel { look, ..Default::default() };
+            assert!(needs_animation(&m), "{look:?} should animate at 60fps");
+        }
+    }
+
+    #[test]
+    fn speaking_orb_scales_with_live_audio_and_settles_on_pauses() {
+        let model = BubbleModel { look: Look::Speaking, ..Default::default() };
+        let quiet = orb_frame(&model, 0.5, Levels::ZERO);
+        let mid = orb_frame(&model, 0.5, Levels { fast: 0.45, slow: 0.35, bands: [0.4, 0.5, 0.3, 0.2] });
+        let loud = orb_frame(&model, 0.5, Levels { fast: 0.92, slow: 0.78, bands: [0.85, 0.95, 0.75, 0.65] });
+
+        // Core radius, glow intensity, and harmonic rings grow monotonically with voice amplitude.
+        assert!(quiet.core_radius < mid.core_radius && mid.core_radius < loud.core_radius);
+        assert!(quiet.core_intensity < mid.core_intensity && mid.core_intensity < loud.core_intensity);
+        assert!(quiet.harmonic_radii[0] < loud.harmonic_radii[0]);
+        assert!(quiet.harmonic_alphas[1] < loud.harmonic_alphas[1]);
+
+        // During pauses between words, all radial spokes settle cleanly to 0.0.
+        assert!(quiet.spoke_lengths.iter().all(|&v| v == 0.0));
+        // During speech, spokes extend cleanly in 0.0..=1.0 and preserve bilateral symmetry.
+        assert!(loud.spoke_lengths.iter().all(|&v| (0.0..=1.0).contains(&v) && v > 0.4));
+        for i in 1..(SPOKE_COUNT / 2) {
+            let mirror = SPOKE_COUNT - i;
+            assert!((loud.spoke_lengths[i] - loud.spoke_lengths[mirror]).abs() < 1e-6, "spoke {i} and {mirror} must match");
+        }
+    }
+
+    #[test]
+    fn thinking_orbits_counter_rotate_and_pulse_stays_within_bounds() {
+        let model = BubbleModel { look: Look::Thinking, ..Default::default() };
+        let a = orb_frame(&model, 0.10, Levels::ZERO);
+        let b = orb_frame(&model, 0.40, Levels::ZERO);
+        assert!(b.outer_orbit_phase > a.outer_orbit_phase, "outer telemetry arcs advance clockwise");
+        assert!(b.inner_orbit_phase < a.inner_orbit_phase, "inner telemetry arcs counter-rotate");
+
+        // Proactive pulse expands outward while fading opacity and never clips the 78x78 canvas.
+        let (r0, a0) = pulse_ring_at(0.05);
+        let (r1, a1) = pulse_ring_at(0.60);
+        let (r2, a2) = pulse_ring_at(1.15);
+        assert!(r0 < r1 && r1 < r2);
+        assert!(a0 > a1 && a1 > a2);
+        assert!(r2 < 39.0, "pulse ring radius {r2} must fit inside 78px canvas");
+    }
+
+    #[test]
+    fn mic_ring_and_halo_fit_cleanly_inside_bubble_bounds() {
+        let loud = Levels { fast: 1.0, slow: 1.0, bands: [1.0; BAND_COUNT] };
+        for look in [Look::Ready, Look::Listening, Look::Thinking, Look::Speaking, Look::NeedsYou, Look::Muted] {
+            let model = BubbleModel { look, mic_open: true, pulse: true, ..Default::default() };
+            let f = orb_frame(&model, 0.75, loud);
+            assert!(f.halo_radius + 1.5 <= 39.0, "halo outer edge {} overflows 78px canvas for {look:?}", f.halo_radius + 1.5);
+            if let Some((r, _)) = f.pulse_ring {
+                assert!(r + 1.6 <= 39.0, "pulse outer edge {} overflows 78px canvas", r + 1.6);
+            }
+            const {
+                assert!(MIC_RING_RADIUS + 2.2 <= 39.0, "mic ring must stay inside 78px canvas");
+                assert!(MIC_RING_RADIUS > ORB_RADIUS, "mic ring must hug outside the orb bezel");
+            }
+        }
     }
 }
