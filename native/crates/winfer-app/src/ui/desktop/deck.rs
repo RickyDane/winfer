@@ -67,6 +67,14 @@ pub(super) fn now() -> u64 {
     u64::try_from(now_ms()).unwrap_or_default()
 }
 
+/// A bubble on this display projects from its centre; another display projects from its closest edge.
+fn projection_source(screen: &Screen, card: Rect, bubble: Option<Rect>) -> At {
+    if let Some(b) = bubble.filter(|b| screen.frame.contains(b.center())) { return screen.to_local(b.center()) }
+    if let Some(b) = bubble { let p = b.center(); return At { x: (p.x - screen.frame.x).clamp(0.0, screen.frame.w), y: (p.y - screen.frame.y).clamp(0.0, screen.frame.h) } }
+    let p = screen.to_local(card.center());
+    [(p.x, At { x: 0.0, y: p.y }), (screen.frame.w - p.x, At { x: screen.frame.w, y: p.y }), (p.y, At { x: p.x, y: 0.0 }), (screen.frame.h - p.y, At { x: p.x, y: screen.frame.h })].into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map_or(At { x: 0.0, y: 0.0 }, |(_, p)| p)
+}
+
 /// Reads (or downloads) an image and keeps the app's copy of it: slow, off the UI thread.
 fn fetch(spec: &ImageSpec) -> Result<Content, String> {
     let (key, source) = match &spec.source {
@@ -320,22 +328,25 @@ impl Root {
         let Some(link) = self.desktop.link.clone() else { return };
         let Some(board) = &self.desktop.deck.board else { return };
         let theme = self.state.read(cx).theme.clone();
-        let screens = &self.desktop.screens;
+        let screens = self.desktop.screens.clone();
         let wanted: Vec<(u32, Rect, CardModel)> = board
             .cards
             .iter()
             .filter_map(|c| {
-                let frame = c.frame(screens)?;
+                let frame = c.frame(&screens)?;
                 Some((c.id, frame, CardModel { content: c.content.clone(), pinned: c.pinned, width: frame.w as f32, theme: theme.clone() }))
             })
             .collect();
         let gone: Vec<u32> = self.desktop.deck.windows.keys().copied().filter(|id| board.get(*id).is_none()).collect();
+        let mut projection_cancelled = false;
         for id in gone {
+            projection_cancelled |= self.desktop.overlays.cancel_projection(id);
             if let Some(window) = self.desktop.deck.windows.remove(&id) {
                 close_window(window.handle, cx);
             }
             self.desktop.deck.drag.take_if(|d| d.0 == id);
         }
+        if projection_cancelled { self.sync_overlays(cx) }
         let dragged = self.desktop.deck.drag.as_ref().map(|d| d.0);
         for (id, frame, model) in wanted {
             match self.desktop.deck.windows.get_mut(&id) {
@@ -349,6 +360,11 @@ impl Root {
                     window.view.update(cx, |v, cx| v.set(model, cx));
                 }
                 None => {
+                    let bubble = self.desktop.bubble.as_ref().map(|b| b.frame);
+                    if let Some(screen) = place::screen_of(&screens, frame) {
+                        self.desktop.overlays.spawn_projection(id, screen.id.clone(), projection_source(screen, frame, bubble), screen.rect_to_local(frame), now());
+                        self.sync_overlays(cx);
+                    }
                     let link = link.clone();
                     if let Some(window) = open_companion(frame, desktop::Float::Card, cx, move |_, cx| cx.new(|_| CardView::new(link, id, model)), false) {
                         self.desktop.deck.windows.insert(id, window);
