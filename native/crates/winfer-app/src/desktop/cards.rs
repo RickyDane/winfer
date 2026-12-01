@@ -16,8 +16,8 @@ pub const LIMIT: usize = 8;
 /// How long an unpinned card stays, in seconds.
 pub const DEFAULT_TTL: u64 = 600;
 const TTL_RANGE: (u64, u64) = (5, 24 * 3600);
-/// A card's size limits in points; the screen's usable area limits it further when it's placed.
-const WIDTHS: (f64, f64) = (200.0, 10_000.0);
+/// A card's size limits in points; the screen's area limits it further when it's placed.
+const WIDTHS: (f64, f64) = (100.0, 10_000.0);
 const HEIGHTS: (f64, f64) = (100.0, 10_000.0);
 /// The most characters a text card holds.
 const MAX_TEXT: usize = 20_000;
@@ -93,7 +93,11 @@ impl Content {
             }
             Kind::Html => {
                 let page = HtmlSpec::parse(&spec)?;
-                json!({ "html": page.html, "title": page.title, "height": page.height })
+                let mut obj = json!({ "html": page.html, "title": page.title, "height": page.height });
+                if let Some(w) = number_px(&spec["width"]) {
+                    obj["width"] = json!(w.round().clamp(WIDTHS.0, WIDTHS.1));
+                }
+                obj
             }
             Kind::Image => {
                 let file = text_of(&spec, "file").ok_or("an image card needs its `file`")?;
@@ -167,6 +171,10 @@ pub struct Options {
     pub pin: bool,
     /// Seconds an unpinned card stays.
     pub ttl: u64,
+    /// Cover the entire target screen (`screen.frame`) with zero card chrome.
+    pub fullscreen: bool,
+    /// Let mouse clicks pass straight through to apps underneath.
+    pub click_through: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -184,8 +192,20 @@ pub(super) fn number(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n| n.is_finite())
 }
 
+fn number_px(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str()?.trim().trim_end_matches("px").trim().parse().ok()).filter(|n| n.is_finite())
+}
+
+pub(super) fn opt_flag(v: &Value) -> Option<bool> {
+    v.as_bool().or_else(|| match v.as_str().map(str::trim) {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    })
+}
+
 pub(super) fn flag(v: &Value) -> bool {
-    v.as_bool().unwrap_or_else(|| v.as_str() == Some("true"))
+    opt_flag(v).unwrap_or(false)
 }
 
 fn spot(v: &Value) -> Result<Spot, String> {
@@ -223,11 +243,16 @@ pub fn parse_placing(a: &Value) -> Result<Placing, String> {
         v => v.clone(),
     };
     let side = |short: &str, long: &str, (min, max): (f64, f64)| -> Result<Option<f64>, String> {
-        let v = if given(&size[short]) { &size[short] } else { &size[long] };
-        if !given(v) {
+        let v = if given(&size[short]) {
+            &size[short]
+        } else if given(&size[long]) {
+            &size[long]
+        } else if given(&a[long]) {
+            &a[long]
+        } else {
             return Ok(None);
-        }
-        number(v).map(|n| Some(n.round().clamp(min, max))).ok_or_else(|| format!("`size.{short}` is a number of points"))
+        };
+        number_px(v).map(|n| Some(n.round().clamp(min, max))).ok_or_else(|| format!("`size.{short}` is a number of points"))
     };
     if given(&size) && !size.is_object() {
         return Err("`size` is { w, h } in points, or \"full\" for the whole screen".into());
@@ -245,7 +270,9 @@ pub fn parse_options(a: &Value) -> Result<Options, String> {
         Some(v) => (number(v).filter(|n| *n > 0.0).ok_or("`ttl` is a number of seconds above 0")?.round() as u64).clamp(TTL_RANGE.0, TTL_RANGE.1),
         None => DEFAULT_TTL,
     };
-    Ok(Options { placing: parse_placing(a)?, pin: flag(&a["pin"]), ttl })
+    let fullscreen = flag(&a["fullscreen"]);
+    let click_through = opt_flag(&a["click_through"]).unwrap_or(fullscreen);
+    Ok(Options { placing: parse_placing(a)?, pin: flag(&a["pin"]), ttl, fullscreen, click_through })
 }
 
 /// A `desktop_show` call.
@@ -314,7 +341,10 @@ pub fn chat_calls(items: &[Item], since: u64) -> impl Iterator<Item = ((String, 
 pub fn of_chat(item: &Item) -> Option<(Result<Wanted, String>, Options)> {
     let Item::Tool { name, input, output, ok, .. } = item else { return None };
     let args = desktop_args(input)?;
-    let options = parse_options(args).unwrap_or(Options { placing: Placing::default(), pin: flag(&args["pin"]), ttl: DEFAULT_TTL });
+    let options = parse_options(args).unwrap_or_else(|_| {
+        let fullscreen = flag(&args["fullscreen"]);
+        Options { placing: Placing::default(), pin: flag(&args["pin"]), ttl: DEFAULT_TTL, fullscreen, click_through: opt_flag(&args["click_through"]).unwrap_or(fullscreen) }
+    });
     let wanted = if viz::is_visualize(name) {
         Content::new(Kind::Chart, input).map(Wanted::Content)
     } else if let Some(shown) = crate::code::media::image_of(name, input, output, *ok, None) {
@@ -367,8 +397,9 @@ pub fn default_size(content: &Content, image: Option<(u32, u32)>) -> (f64, f64) 
             ((f64::from(w) + 2.0 * PADDING + 2.0).clamp(WIDTHS.0, WIDTHS.1).round(), (f64::from(h) + frame + 16.0 + caption).max(HEIGHTS.0).round())
         }
         Kind::Html => {
+            let w = content.spec["width"].as_f64().unwrap_or(520.0).clamp(WIDTHS.0, WIDTHS.1).round();
             let page = content.spec["height"].as_f64().unwrap_or(340.0);
-            (520.0, (page + frame + 40.0).clamp(180.0, 720.0).round())
+            (w, (page + frame).clamp(180.0, HEIGHTS.1).round())
         }
     }
 }
@@ -380,6 +411,10 @@ pub struct Card {
     pub content: Content,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub click_through: bool,
     /// The screen it was put on, and where from the top left of that screen's usable area.
     pub screen: String,
     pub x: f64,
@@ -402,9 +437,12 @@ fn default_ttl() -> u64 {
 
 impl Card {
     /// Where it is with the screens as they are: on its own, else (until that one is back) on the
-    /// primary one; always fully on it.
+    /// primary one; fullscreen cards cover `screen.frame`, normal cards stay within `screen.visible`.
     pub fn frame(&self, screens: &[Screen]) -> Option<Rect> {
         let screen = super::place::home_screen(screens, Some(&self.screen))?;
+        if self.fullscreen {
+            return Some(screen.frame);
+        }
         let v = screen.visible;
         Some(Rect { x: v.x + self.x, y: v.y + self.y, w: self.w.min(v.w), h: self.h.min(v.h) }.within(v))
     }
@@ -412,8 +450,13 @@ impl Card {
     /// Put at `frame`: remembered for the screen that's on.
     pub fn put(&mut self, screens: &[Screen], frame: Rect) {
         let Some(screen) = screen_of(screens, frame) else { return };
-        let frame = frame.within(screen.visible);
         self.screen = screen.id.clone();
+        if self.fullscreen {
+            (self.x, self.y) = (0.0, 0.0);
+            (self.w, self.h) = (screen.frame.w, screen.frame.h);
+            return;
+        }
+        let frame = frame.within(screen.visible);
         (self.x, self.y) = (frame.x - screen.visible.x, frame.y - screen.visible.y);
         (self.w, self.h) = (frame.w, frame.h);
     }
@@ -429,7 +472,13 @@ pub struct Board {
 
 impl Board {
     /// Adds a card (not yet placed), closing the oldest unpinned one when full. Its id.
+    #[cfg(test)]
     pub fn add(&mut self, content: Content, pin: bool, ttl: u64, now: u64) -> Result<u32, String> {
+        self.add_with_flags(content, pin, ttl, false, false, now)
+    }
+
+    /// Adds a card with explicit `fullscreen` and `click_through` flags.
+    pub fn add_with_flags(&mut self, content: Content, pin: bool, ttl: u64, fullscreen: bool, click_through: bool, now: u64) -> Result<u32, String> {
         while self.cards.len() >= LIMIT {
             let oldest = self.cards.iter().enumerate().filter(|(_, c)| !c.pinned).min_by_key(|(_, c)| (c.created, c.id)).map(|(at, _)| at);
             let at = oldest.ok_or_else(|| format!("All {LIMIT} desktop cards are pinned: close one first (desktop_close)."))?;
@@ -437,7 +486,7 @@ impl Board {
         }
         self.last += 1;
         let expires = (!pin).then(|| now + ttl * 1000);
-        self.cards.push(Card { id: self.last, content, pinned: pin, screen: String::new(), x: 0.0, y: 0.0, w: 0.0, h: 0.0, created: now, ttl, expires });
+        self.cards.push(Card { id: self.last, content, pinned: pin, fullscreen, click_through, screen: String::new(), x: 0.0, y: 0.0, w: 0.0, h: 0.0, created: now, ttl, expires });
         Ok(self.last)
     }
 
@@ -537,7 +586,7 @@ mod tests {
     fn a_show_call_is_parsed_with_its_options() {
         let (wanted, o) = parse_show(&json!({ "kind": "text", "spec": { "text": "hi" } })).unwrap();
         assert_eq!(wanted, Wanted::Content(text("hi")));
-        assert_eq!(o, Options { placing: Placing::default(), pin: false, ttl: DEFAULT_TTL });
+        assert_eq!(o, Options { placing: Placing::default(), pin: false, ttl: DEFAULT_TTL, fullscreen: false, click_through: false });
         let (wanted, o) = parse_show(&json!({ "kind": "image", "spec": "shot.png", "position": "top-right", "screen": "2", "size": { "w": 9000, "height": "300" }, "pin": true, "ttl": 1 })).unwrap();
         assert!(matches!(wanted, Wanted::Image(i) if i.shown() == "shot.png"));
         assert_eq!(o.placing, Placing { spot: Some(Spot::Anchor(Anchor { x: 1, y: -1 })), screen: Some(ScreenRef::Number(2)), width: Some(9000.0), height: Some(300.0) });
@@ -547,6 +596,72 @@ mod tests {
         for bad in [json!({}), json!({ "kind": "movie", "spec": "x" }), json!({ "kind": "text" }), json!({ "kind": "text", "spec": "x", "ttl": -3 }), json!({ "kind": "text", "spec": "x", "position": "middle-ish" }), json!({ "kind": "text", "spec": "x", "size": "big" })] {
             assert!(parse_show(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn fullscreen_and_click_through_defaults_and_overrides() {
+        // Normal card: both default to false.
+        let (_, normal) = parse_show(&json!({ "kind": "html", "spec": "<canvas></canvas>" })).unwrap();
+        assert!(!normal.fullscreen && !normal.click_through);
+        // Normal card with explicit click_through: true and large custom width/height.
+        let (_, floating) = parse_show(&json!({ "kind": "html", "spec": "<canvas></canvas>", "width": 1600, "height": "950px", "click_through": true })).unwrap();
+        assert!(!floating.fullscreen && floating.click_through);
+        assert_eq!((floating.placing.width, floating.placing.height), (Some(1600.0), Some(950.0)));
+        // Fullscreen defaults click_through to true.
+        let (_, fs_default) = parse_show(&json!({ "kind": "html", "spec": "<canvas></canvas>", "fullscreen": true })).unwrap();
+        assert!(fs_default.fullscreen && fs_default.click_through);
+        // Explicit click_through: false overrides fullscreen's default for interactive fullscreen graphics.
+        let (_, fs_interactive) = parse_show(&json!({ "kind": "html", "spec": "<canvas></canvas>", "fullscreen": true, "click_through": false })).unwrap();
+        assert!(fs_interactive.fullscreen && !fs_interactive.click_through);
+        // show_html with target: "desktop" honors fullscreen, click_through, width, height.
+        let chat_fs = tool("fs", "winfer · show_html", json!({ "html": "<canvas></canvas>", "target": "desktop", "fullscreen": true }), "", Some(true), 1);
+        let (wanted, opts) = of_chat(&chat_fs).unwrap();
+        assert!(matches!(wanted, Ok(Wanted::Content(Content { kind: Kind::Html, .. }))));
+        assert!(opts.fullscreen && opts.click_through);
+        let chat_inter = tool("fs2", "winfer · show_html", json!({ "html": "<canvas></canvas>", "target": "desktop", "fullscreen": true, "click_through": false }), "", Some(true), 2);
+        let (_, opts) = of_chat(&chat_inter).unwrap();
+        assert!(opts.fullscreen && !opts.click_through);
+        // Large HTML spec dimensions are not clamped to a small card size.
+        let big_html = Content::new(Kind::Html, &json!({ "html": "<canvas></canvas>", "width": 1400, "height": 1100 })).unwrap();
+        let (w, h) = default_size(&big_html, None);
+        assert_eq!(w, 1400.0);
+        assert!(h >= 1100.0, "expected >= 1100, got {h}");
+    }
+
+    #[test]
+    fn fullscreen_card_covers_target_screen_frame_without_clamping() {
+        let screens = vec![
+            Screen {
+                id: "primary".into(),
+                frame: Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 },
+                visible: Rect { x: 0.0, y: 25.0, w: 1440.0, h: 830.0 },
+                primary: true,
+                scale: 2.0,
+            },
+            Screen {
+                id: "ext".into(),
+                frame: Rect { x: 1440.0, y: 0.0, w: 2560.0, h: 1440.0 },
+                visible: Rect { x: 1440.0, y: 25.0, w: 2560.0, h: 1380.0 },
+                primary: false,
+                scale: 2.0,
+            },
+        ];
+        let mut board = Board::default();
+        let html = Content::new(Kind::Html, &json!("<canvas></canvas>")).unwrap();
+        let id = board.add_with_flags(html, true, DEFAULT_TTL, true, true, 100).unwrap();
+        board.get_mut(id).unwrap().put(&screens, screens[1].frame);
+        // Covers the entire target screen.frame (including menu bar / dock area), not screen.visible.
+        assert_eq!(board.get(id).unwrap().frame(&screens), Some(screens[1].frame));
+        // Saved and reloaded pinned fullscreen cards retain fullscreen and click_through.
+        let restored = Board::load(&serde_json::from_str(&board.saved().to_string()).unwrap());
+        let card = restored.get(id).unwrap();
+        assert!(card.fullscreen && card.click_through);
+        assert_eq!(card.frame(&screens), Some(screens[1].frame));
+        // Unpinned fullscreen cards are cleanly dismissed by close_unpinned.
+        let mut b2 = Board::default();
+        let u = b2.add_with_flags(Content::new(Kind::Html, &json!("<svg/>")).unwrap(), false, DEFAULT_TTL, true, true, 1).unwrap();
+        assert_eq!(b2.close_unpinned(), 1);
+        assert!(b2.get(u).is_none());
     }
 
     #[test]

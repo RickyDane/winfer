@@ -210,13 +210,18 @@ public func wfDeskReleaseOverlays(_ force: Bool) {
 }
 
 @_cdecl("wf_desk_click_through")
-public func wfDeskClickThrough(_ view: UnsafeMutableRawPointer?, _ through: Bool) {
-    guard let window = window(of: view) else { return }
+public func wfDeskClickThrough(_ rawView: UnsafeMutableRawPointer?, _ through: Bool) {
+    guard let view = nsView(of: rawView), let window = view.window else { return }
     later {
         window.ignoresMouseEvents = through
+        if through {
+            hoverTracker(of: view)?.clearNow()
+        }
         // Overlays only. Taking the mouse, it goes under the menu bar: the menu bar item (and
-        // its "Stop Drawing") stays clickable.
-        window.level = through ? .statusBar : NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+        // its "Stop Drawing") stays clickable. Cards stay at `.floating`.
+        if overlays.contains(window) {
+            window.level = through ? .statusBar : NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+        }
     }
 }
 
@@ -247,10 +252,14 @@ public func wfDeskOrder(_ rawView: UnsafeMutableRawPointer?, _ how: Int32) {
             window.orderOut(nil)
         case 1:
             window.orderFrontRegardless()
-            hoverTracker(of: view)?.noteIfInside()
+            if !window.ignoresMouseEvents {
+                hoverTracker(of: view)?.noteIfInside()
+            }
         default:
             window.makeKeyAndOrderFront(nil)
-            hoverTracker(of: view)?.noteIfInside()
+            if !window.ignoresMouseEvents {
+                hoverTracker(of: view)?.noteIfInside()
+            }
         }
     }
 }

@@ -65,6 +65,15 @@ pub(super) fn page_theme(c: &Colors, sans: &str, mono: &str) -> (String, bool) {
     (media::theme_css(&calc::theme_vars(&t, sans, mono), dark), dark)
 }
 
+/// The theme desktop HTML cards get: same CSS variables, but `html, body` default to a transparent
+/// background so graphics float directly over the desktop.
+pub(super) fn desktop_page_theme(c: &Colors, sans: &str, mono: &str) -> (String, bool) {
+    let (bg, card, fg, muted, accent, border, good, warn, bad) = (hex(c.panel), hex(c.raised), hex(c.fg), hex(c.muted), hex(c.accent), hex(c.edge), hex(c.success), hex(c.warning), hex(c.danger));
+    let t = calc::ThemeColors { bg: &bg, card: &card, fg: &fg, muted: &muted, accent: &accent, border: &border, good: &good, warn: &warn, bad: &bad };
+    let dark = !c.light;
+    (calc::transparent_theme_css(&calc::theme_vars(&t, sans, mono), dark), dark)
+}
+
 fn page_id(key: &str, spec: &HtmlSpec) -> String {
     IDS.with(|ids| {
         let mut ids = ids.borrow_mut();

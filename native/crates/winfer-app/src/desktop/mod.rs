@@ -87,9 +87,9 @@ pub trait Platform: Sync {
     fn screens(&self) -> Vec<Screen>;
     fn pointer(&self) -> Option<Point>;
     fn float(&self, window: NativeWindow, kind: Float);
-    /// Lets clicks go through the window to whatever is under it, or takes them (the drawing
-    /// overlay's only; taking them it stays under the menu bar, so the menu bar item can end it).
-    /// Whoever turns this off needs [`guard`].
+    /// Lets clicks go through the window to whatever is under it, or takes them. On drawing
+    /// overlays, taking clicks also moves the window under the menu bar so the menu bar item can
+    /// end it (and needs [`guard`]); on desktop cards it keeps the card's floating level.
     fn set_click_through(&self, window: NativeWindow, through: bool);
     fn frame(&self, window: NativeWindow) -> Option<Rect>;
     fn set_frame(&self, window: NativeWindow, frame: Rect);

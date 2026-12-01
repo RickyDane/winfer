@@ -103,6 +103,15 @@ pub fn theme_vars(t: &ThemeColors, font: &str, mono: &str) -> Vec<(&'static str,
     ]
 }
 
+/// Like `media::theme_css`, but for desktop HTML cards: keeps all theme CSS variables (including
+/// `--bg` if an element explicitly uses it) while defaulting `html, body` to `background: transparent`
+/// and zero padding so graphics float directly on the desktop.
+pub fn transparent_theme_css(vars: &[(&str, String)], dark: bool) -> String {
+    let scheme = if dark { "dark" } else { "light" };
+    let vars: String = vars.iter().map(|(k, v)| format!("--{k}:{v};")).collect();
+    format!(":root{{{vars}color-scheme:{scheme}}}html,body{{margin:0;padding:0;background:transparent;color:var(--fg);font-family:var(--font);font-size:13px;line-height:1.5}}a{{color:var(--accent)}}*{{box-sizing:border-box}}")
+}
+
 /// The name of a page's snapshot: its content, the theme and the width it rendered at.
 pub fn snapshot_key(html_id: &str, theme_css: &str, width: u32) -> String {
     format!("{html_id}-{}-{width}", &media::hash(theme_css.as_bytes())[..8])
@@ -163,5 +172,7 @@ mod tests {
         let vars = theme_vars(&t, "Inter", "JetBrains Mono");
         let css = media::theme_css(&vars.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(), true);
         assert!(css.contains("--accent:#7aa2f7;") && css.contains("--font:\"Inter\"") && css.contains("--mono:\"JetBrains Mono\""));
+        let desktop_css = transparent_theme_css(&vars.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>(), true);
+        assert!(desktop_css.contains("--bg:#101010;") && desktop_css.contains("background:transparent;") && !desktop_css.contains("background:var(--bg)"));
     }
 }

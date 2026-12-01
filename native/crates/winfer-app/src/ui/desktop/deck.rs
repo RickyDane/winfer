@@ -20,12 +20,16 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
     let screen = json!({ "type": "string", "description": "Screen number from desktop_list (1 = primary), or \"primary\"" });
     let id = json!({ "type": "string", "description": "Card id from desktop_list (c1, …)" });
     vec![
-        json!({ "name": "desktop_show", "description": format!("Show a card on the user's desktop: a small window floating over their apps, movable, with pin and close. Use it when they want something on their screen or desktop rather than in the chat. kind and spec: chart (visualize's input: title, blocks), card (title, text as markdown), text (text), image (path or url, caption), html (html, title, height; as show_html). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, pin, ttl) to make a card from that call. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
+        json!({ "name": "desktop_show", "description": format!("Show a card or independent graphic on the user's desktop: a transparent, borderless window floating over their apps. Use it when they want something on their screen or desktop rather than in the chat. kind and spec: chart (visualize's input: title, blocks), card (title, text as markdown), text (text), image (path or url, caption), html (html, title, height; as show_html). Desktop HTML cards are transparent by default (html, body {{ background: transparent; }} — don't add an opaque dark background unless requested, so the graphics float directly on the desktop). Set fullscreen: true when the user wants independent graphics, particles, HUDs, or visualizations drawn freely across the whole desktop rather than inside a small window (click_through defaults to true for fullscreen so clicks pass straight through to apps; set click_through: false for interactive fullscreen graphics). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, size, width, height, fullscreen, click_through, pin, ttl) to show on the desktop. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
             "kind": { "type": "string", "enum": ["chart", "card", "image", "html", "text"] },
             "spec": { "type": "object", "description": "The content, by kind" },
             "position": position.clone(),
             "screen": screen.clone(),
-            "size": { "description": "{ w, h } in points (limited to the screen), or \"full\" to fill the screen's usable area (maximize); default: fits the content", "anyOf": [{ "type": "object", "properties": { "w": { "type": "number" }, "h": { "type": "number" } } }, { "type": "string", "enum": ["full"] }] },
+            "size": { "description": "{ w, h } in points (up to the screen's full size), or \"full\" to fill the screen's usable area (maximize); default: fits the content", "anyOf": [{ "type": "object", "properties": { "w": { "type": "number" }, "h": { "type": "number" } } }, { "type": "string", "enum": ["full"] }] },
+            "width": { "type": "number", "description": "Custom width in points (up to the screen's full width)" },
+            "height": { "type": "number", "description": "Custom height in points (up to the screen's full height)" },
+            "fullscreen": { "type": "boolean", "description": "Cover the entire target screen with zero padding, header, or card frame for independent desktop graphics, particles, HUDs, or visualizations (default false)" },
+            "click_through": { "type": "boolean", "description": "Let mouse events pass straight through to apps underneath (default true when fullscreen is true, false otherwise)" },
             "pin": { "type": "boolean", "description": "Keep it until closed, also after a restart" },
             "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) }
         }, "required": ["kind", "spec"] } }),
@@ -45,11 +49,16 @@ pub(in crate::ui) fn is_desktop_tool(name: &str) -> bool {
     matches!(name, "desktop_show" | "desktop_list" | "desktop_close" | "desktop_move")
 }
 
+struct CardWindow {
+    window: Companion<CardView>,
+    click_through: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Deck {
     /// `None` until read from disk.
     board: Option<Board>,
-    windows: HashMap<u32, Companion<CardView>>,
+    windows: HashMap<u32, CardWindow>,
     drag: Option<(u32, Dragging)>,
     /// What the file holds.
     saved: Option<Value>,
@@ -222,19 +231,23 @@ impl Root {
         let (w, h) = cards::default_size(&content, image);
         let size = (placing.width.unwrap_or(w).min(screen.visible.w), placing.height.unwrap_or(h).min(screen.visible.h));
         let board = self.desktop.deck.board.as_mut().ok_or("The cards aren't loaded yet.")?;
-        let id = board.add(content, options.pin, options.ttl, now())?;
-        let frame = match placing.spot {
-            Some(spot) => spot_on(screen, size, spot),
-            None => {
-                let mut taken: Vec<Rect> = board.cards.iter().filter(|c| c.id != id).filter_map(|c| c.frame(&screens)).collect();
-                let corner = match bubble {
-                    Some(b) => {
-                        taken.extend([b, place::beside(b, (PANEL_WIDTH, PANEL_ROOM), screen)]);
-                        place::corner_of(screen, b)
-                    }
-                    None => place::Anchor { x: 1, y: 1 },
-                };
-                place::free_spot(screen, size, corner, &taken)
+        let id = board.add_with_flags(content, options.pin, options.ttl, options.fullscreen, options.click_through, now())?;
+        let frame = if options.fullscreen {
+            screen.frame
+        } else {
+            match placing.spot {
+                Some(spot) => spot_on(screen, size, spot),
+                None => {
+                    let mut taken: Vec<Rect> = board.cards.iter().filter(|c| c.id != id && !c.fullscreen).filter_map(|c| c.frame(&screens)).collect();
+                    let corner = match bubble {
+                        Some(b) => {
+                            taken.extend([b, place::beside(b, (PANEL_WIDTH, PANEL_ROOM), screen)]);
+                            place::corner_of(screen, b)
+                        }
+                        None => place::Anchor { x: 1, y: 1 },
+                    };
+                    place::free_spot(screen, size, corner, &taken)
+                }
             }
         };
         if let Some(card) = board.get_mut(id) {
@@ -243,7 +256,8 @@ impl Root {
         self.save_cards(cx);
         self.sync_cards(cx);
         let stays = if options.pin { "pinned".to_string() } else { format!("closes in {} unless pinned", duration(options.ttl)) };
-        Ok(format!("Shown on the desktop as card {} ({stays}). Don't repeat what it shows.", id_text(id)))
+        let mode = if options.fullscreen { " fullscreen" } else { "" };
+        Ok(format!("Shown{mode} on the desktop as card {} ({stays}). Don't repeat what it shows.", id_text(id)))
     }
 
     fn move_card(&mut self, id: u32, placing: &Placing, cx: &mut Context<Self>) -> Result<String, String> {
@@ -257,10 +271,17 @@ impl Root {
             Some(wanted) => cards::screen(&screens, wanted)?,
             None => from,
         };
-        let size = (placing.width.unwrap_or(old.w).min(to.visible.w), placing.height.unwrap_or(old.h).min(to.visible.h));
-        let frame = match placing.spot {
-            Some(spot) => spot_on(to, size, spot),
-            None => place::carried(Rect { w: size.0, h: size.1, ..old }, from, to),
+        let frame = if card.fullscreen && placing.width.is_none() && placing.height.is_none() && placing.spot.is_none() {
+            to.frame
+        } else {
+            if placing.width.is_some() || placing.height.is_some() || placing.spot.is_some() {
+                card.fullscreen = false;
+            }
+            let size = (placing.width.unwrap_or(old.w).min(to.visible.w), placing.height.unwrap_or(old.h).min(to.visible.h));
+            match placing.spot {
+                Some(spot) => spot_on(to, size, spot),
+                None => place::carried(Rect { w: size.0, h: size.1, ..old }, from, to),
+            }
         };
         card.put(&screens, frame);
         self.save_cards(cx);
@@ -289,7 +310,13 @@ impl Root {
                 Some(t) => format!("closes in {}", duration(t.saturating_sub(now) / 1000)),
                 None => "pinned".into(),
             };
-            out.push(format!("{} {} \"{}\": screen {} at {},{}, {}×{}, {stays}", id_text(card.id), card.content.kind.name(), card.content.title(), number(&screen.id), f.x - screen.visible.x, f.y - screen.visible.y, f.w, f.h));
+            let place = if card.fullscreen {
+                format!("fullscreen, {}×{}", f.w, f.h)
+            } else {
+                format!("at {},{}, {}×{}", f.x - screen.visible.x, f.y - screen.visible.y, f.w, f.h)
+            };
+            let through = if card.click_through { ", click-through" } else { "" };
+            out.push(format!("{} {} \"{}\": screen {} {place}{through}, {stays}", id_text(card.id), card.content.kind.name(), card.content.title(), number(&screen.id)));
         }
         out.join("\n")
     }
@@ -322,16 +349,17 @@ impl Root {
         if !first && !second {
             return;
         }
-        // A card being dragged or under the pointer stays while it is.
+        // A card being dragged or under the pointer stays while it is (click-through cards let
+        // mouse events pass straight through, so the pointer never holds them open).
         let platform = desktop::platform();
         let pointer = platform.pointer();
         let dragged = self.desktop.deck.drag.as_ref().map(|d| d.0);
-        for id in hover_clear_candidates(self.desktop.deck.windows.iter().map(|(id, w)| (*id, w.frame)), pointer, dragged) {
-            if let Some(native) = self.desktop.deck.windows.get(&id).and_then(|w| w.native) {
+        for id in hover_clear_candidates(self.desktop.deck.windows.iter().filter(|(_, w)| !w.click_through).map(|(id, w)| (*id, w.window.frame)), pointer, dragged) {
+            if let Some(native) = self.desktop.deck.windows.get(&id).and_then(|w| w.window.native) {
                 platform.clear_hover(native);
             }
         }
-        let under = self.desktop.deck.windows.iter().filter(|(_, w)| pointer.is_some_and(|p| w.frame.contains(p))).map(|(id, _)| *id);
+        let under = self.desktop.deck.windows.iter().filter(|(_, w)| !w.click_through && pointer.is_some_and(|p| w.window.frame.contains(p))).map(|(id, _)| *id);
         let held: Vec<u32> = under.chain(dragged).collect();
         if let Some(board) = self.desktop.deck.board.as_mut() {
             board.expire(now(), &held);
@@ -350,15 +378,15 @@ impl Root {
             .iter()
             .filter_map(|c| {
                 let frame = c.frame(&screens)?;
-                Some((c.id, frame, CardModel { content: c.content.clone(), pinned: c.pinned, width: frame.w as f32, theme: theme.clone() }))
+                Some((c.id, frame, CardModel { content: c.content.clone(), pinned: c.pinned, fullscreen: c.fullscreen, click_through: c.click_through, width: frame.w as f32, theme: theme.clone() }))
             })
             .collect();
         let gone: Vec<u32> = self.desktop.deck.windows.keys().copied().filter(|id| board.get(*id).is_none()).collect();
         let mut projection_cancelled = false;
         for id in gone {
             projection_cancelled |= self.desktop.overlays.cancel_projection(id);
-            if let Some(window) = self.desktop.deck.windows.remove(&id) {
-                close_window(window.handle, cx);
+            if let Some(card) = self.desktop.deck.windows.remove(&id) {
+                close_window(card.window.handle, cx);
             }
             self.desktop.deck.drag.take_if(|d| d.0 == id);
         }
@@ -366,24 +394,37 @@ impl Root {
         let dragged = self.desktop.deck.drag.as_ref().map(|d| d.0);
         for (id, frame, model) in wanted {
             match self.desktop.deck.windows.get_mut(&id) {
-                Some(window) => {
-                    if window.frame != frame && dragged != Some(id) {
-                        window.frame = frame;
-                        if let Some(native) = window.native {
+                Some(entry) => {
+                    if entry.window.frame != frame && dragged != Some(id) {
+                        entry.window.frame = frame;
+                        if let Some(native) = entry.window.native {
                             desktop::platform().set_frame(native, frame);
                         }
                     }
-                    window.view.update(cx, |v, cx| v.set(model, cx));
+                    if entry.click_through != model.click_through {
+                        entry.click_through = model.click_through;
+                        if let Some(native) = entry.window.native {
+                            desktop::platform().set_click_through(native, model.click_through);
+                        }
+                    }
+                    entry.window.view.update(cx, |v, cx| v.set(model, cx));
                 }
                 None => {
-                    let bubble = self.desktop.bubble.as_ref().map(|b| b.frame);
-                    if let Some(screen) = place::screen_of(&screens, frame) {
-                        self.desktop.overlays.spawn_projection(id, screen.id.clone(), projection_source(screen, frame, bubble), screen.rect_to_local(frame), now());
-                        self.sync_overlays(cx);
+                    let click_through = model.click_through;
+                    let fullscreen = model.fullscreen;
+                    if !fullscreen {
+                        let bubble = self.desktop.bubble.as_ref().map(|b| b.frame);
+                        if let Some(screen) = place::screen_of(&screens, frame) {
+                            self.desktop.overlays.spawn_projection(id, screen.id.clone(), projection_source(screen, frame, bubble), screen.rect_to_local(frame), now());
+                            self.sync_overlays(cx);
+                        }
                     }
                     let link = link.clone();
                     if let Some(window) = open_companion(frame, desktop::Float::Card, cx, move |_, cx| cx.new(|_| CardView::new(link, id, model)), false) {
-                        self.desktop.deck.windows.insert(id, window);
+                        if click_through && let Some(native) = window.native {
+                            desktop::platform().set_click_through(native, true);
+                        }
+                        self.desktop.deck.windows.insert(id, CardWindow { window, click_through });
                     }
                 }
             }
@@ -394,7 +435,7 @@ impl Root {
         let platform = desktop::platform();
         match act {
             CardAct::Press => {
-                let native = self.desktop.deck.windows.get(&id).and_then(|w| w.native);
+                let native = self.desktop.deck.windows.get(&id).and_then(|w| w.window.native);
                 if let (Some(from), Some(start)) = (platform.pointer(), native.and_then(|n| platform.frame(n))) {
                     self.desktop.deck.drag = Some((id, Dragging { from, start, moved: false }));
                 }
@@ -408,15 +449,15 @@ impl Root {
                 }
                 let frame = place::dragged(drag.start, drag.from, now);
                 if let Some(card) = self.desktop.deck.windows.get_mut(&id) {
-                    card.frame = frame;
-                    if let Some(native) = card.native {
+                    card.window.frame = frame;
+                    if let Some(native) = card.window.native {
                         platform.set_frame(native, frame);
                     }
                 }
             }
             CardAct::Release => {
                 let Some((id, drag)) = self.desktop.deck.drag.take() else { return };
-                if let Some(native) = self.desktop.deck.windows.get(&id).and_then(|w| w.native) {
+                if let Some(native) = self.desktop.deck.windows.get(&id).and_then(|w| w.window.native) {
                     platform.clear_hover(native);
                 }
                 let Some(now) = platform.pointer().filter(|_| drag.moved) else { return };
@@ -461,8 +502,8 @@ impl Root {
     /// The windows go, the cards stay (winfer's main window closed for good).
     pub(super) fn close_card_windows(&mut self, cx: &mut App) {
         self.desktop.deck.drag = None;
-        for (_, window) in self.desktop.deck.windows.drain() {
-            close_window(window.handle, cx);
+        for (_, card) in self.desktop.deck.windows.drain() {
+            close_window(card.window.handle, cx);
         }
     }
 }
@@ -530,7 +571,20 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{At, Rect, hover_clear_candidates};
+    use super::{At, Rect, agent_tools, hover_clear_candidates};
+
+    #[test]
+    fn desktop_show_schema_exposes_fullscreen_click_through_and_dimensions() {
+        let tools = agent_tools();
+        let show = tools.iter().find(|t| t["name"] == "desktop_show").unwrap();
+        let desc = show["description"].as_str().unwrap();
+        assert!(desc.contains("background: transparent"), "{desc}");
+        assert!(desc.contains("fullscreen: true"), "{desc}");
+        let props = &show["inputSchema"]["properties"];
+        for key in ["fullscreen", "click_through", "width", "height"] {
+            assert!(props.get(key).is_some(), "missing property {key}");
+        }
+    }
 
     #[test]
     fn hover_clear_candidates_skips_hovered_and_dragged_cards() {

@@ -35,8 +35,17 @@ pub(in crate::ui) enum CardAct {
 pub(super) struct CardModel {
     pub content: Content,
     pub pinned: bool,
+    pub fullscreen: bool,
+    pub click_through: bool,
     pub width: f32,
     pub theme: String,
+}
+
+/// Wraps a desktop HTML card's markup with transparent-by-default wrapper CSS so graphics float
+/// directly over the desktop unless the HTML sets its own background.
+pub(super) fn desktop_html_page(html: &str, c: &Colors, sans: &str, mono: &str) -> String {
+    let (css, dark) = crate::ui::media::desktop_page_theme(c, sans, mono);
+    winfer_backend::media::page(html, &css, dark)
 }
 
 /// The content, read once.
@@ -168,8 +177,7 @@ impl CardView {
     fn sync_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Body::Html(spec) = &self.body else { return };
         let c = theme::colors(&self.model.theme);
-        let (css, dark) = crate::ui::media::page_theme(&c, &crate::fonts::sans(cx), &crate::fonts::mono(cx));
-        let page = winfer_backend::media::page(&spec.html, &css, dark);
+        let page = desktop_html_page(&spec.html, &c, &crate::fonts::sans(cx), &crate::fonts::mono(cx));
         if let Some(webview) = &self.web.webview {
             if self.web.loaded.as_ref() != Some(&page) {
                 let _ = webview.load_html(&page);
@@ -193,6 +201,7 @@ impl CardView {
                     .with_navigation_handler(move |_| first.swap(false, std::sync::atomic::Ordering::SeqCst))
                     .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                     .with_transparent(true)
+                    .with_background_color((0, 0, 0, 0))
                     .with_focused(false)
                     .with_devtools(cfg!(debug_assertions))
                     .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(), size: wry::dpi::LogicalSize::new(1.0, 1.0).into() })
@@ -203,6 +212,9 @@ impl CardView {
                 this.web.starting = false;
                 match built {
                     Ok(webview) => {
+                        // Also disables `drawsBackground` on the WKWebView instance itself and
+                        // keeps `underPageBackgroundColor` clear on macOS.
+                        let _ = webview.set_background_color((0, 0, 0, 0));
                         this.web.webview = Some(webview);
                         this.web.loaded = Some(page);
                     }
@@ -230,12 +242,10 @@ impl CardView {
         });
     }
 
-    /// An HTML card's body: the title, then the room the live page fills.
-    fn live_page(&self, c: Colors, spec: &HtmlSpec, cx: &mut Context<Self>) -> AnyElement {
+    /// An HTML card's body: just the transparent room the live webview fills (no permanent chrome).
+    fn live_page(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let measure = cx.entity();
-        let title = spec.title.clone().unwrap_or_else(|| "HTML".into());
-        let head = div().flex().items_center().gap_1p5().pb_1p5().text_size(px(12.5)).text_color(c.muted).child(Icon::new(IconName::Code).size(px(13.0))).child(div().text_color(c.fg).truncate().child(title));
-        let room = div().relative().flex_1().min_h_0().w_full().rounded_lg().overflow_hidden().border_1().border_color(c.edge)
+        div().relative().size_full().min_h_0().overflow_hidden()
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -251,8 +261,8 @@ impl CardView {
                 .absolute()
                 .size_full(),
             )
-            .when_some(self.web.failed.clone(), |d, e| d.p_3().text_size(px(12.0)).text_color(c.danger).child(e));
-        div().size_full().flex().flex_col().child(head).child(room).into_any_element()
+            .when_some(self.web.failed.clone(), |d, e| d.p_3().text_size(px(12.0)).text_color(c.danger).child(e))
+            .into_any_element()
     }
 
     /// What the chat's picture and page rows need, outside a chat.
@@ -311,7 +321,7 @@ impl CardView {
         }
     }
 
-    fn draw_overlay(phase: DrawPhase, label: String, cx: &mut Context<Self>) -> impl IntoElement {
+    fn draw_overlay(phase: DrawPhase, fullscreen: bool, label: Option<String>, cx: &mut Context<Self>) -> impl IntoElement {
         let label_alpha = fade(phase.t, 0.72, 1.0);
         let ink = canvas(|_, _, _| {}, move |bounds, _, window, _| {
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
@@ -326,7 +336,7 @@ impl CardView {
                 }
                 if let Ok(path) = path.build() { window.paint_path(path, color) }
             };
-            if phase.brackets > 0.01 {
+            if !fullscreen && phase.brackets > 0.01 {
                 let (bw, bh) = (w * (0.45 + 0.55 * phase.brackets), h * (0.45 + 0.55 * phase.brackets));
                 let (x, y, arm) = ((w - bw) / 2.0, (h - bh) / 2.0, 14.0);
                 let color = Hsla { a: 0.95 * phase.brackets, ..cyan };
@@ -334,7 +344,7 @@ impl CardView {
                     line(window, &ps, 5.0, Hsla { a: 0.18 * phase.brackets, ..cyan }); line(window, &ps, 1.8, color);
                 }
             }
-            if phase.trace > 0.0 && phase.trace_alpha > 0.01 {
+            if !fullscreen && phase.trace > 0.0 && phase.trace_alpha > 0.01 {
                 let color = Hsla { a: 0.95 * phase.trace_alpha, ..cyan };
                 for (from, to) in [(0.0, 0.5 * phase.trace), (1.0 - 0.5 * phase.trace, 1.0)] {
                     let ps: Vec<_> = (0..=48).map(|n| { let mut p = perimeter_point(w - 2.0, h - 2.0, from + (to - from) * n as f32 / 48.0); p.x += 1.0; p.y += 1.0; p }).collect();
@@ -342,18 +352,21 @@ impl CardView {
                 }
                 if phase.trace < 0.99 { for f in [0.5 * phase.trace, 1.0 - 0.5 * phase.trace] { let mut p = perimeter_point(w - 2.0, h - 2.0, f); p.x += 1.0; p.y += 1.0; window.paint_quad(fill(Bounds::new(point(o.x + px(p.x - 2.0), o.y + px(p.y - 2.0)), size(px(4.0), px(4.0))), Hsla { h: 0.53, s: 1.0, l: 0.95, a: phase.trace_alpha }).corner_radii(Corners::all(px(2.0)))); } }
             }
-            if phase.header > 0.0 { line(window, &[FxPoint { x: 8.0, y: HEADER as f32 }, FxPoint { x: 8.0 + (w - 16.0).max(0.0) * phase.header, y: HEADER as f32 }], 1.0, Hsla { a: 0.7 * phase.header_alpha, ..cyan }) }
+            if !fullscreen && phase.header > 0.0 { line(window, &[FxPoint { x: 8.0, y: HEADER as f32 }, FxPoint { x: 8.0 + (w - 16.0).max(0.0) * phase.header, y: HEADER as f32 }], 1.0, Hsla { a: 0.7 * phase.header_alpha, ..cyan }) }
             if phase.scan > 0.0 && phase.scan < 0.995 {
                 let sy = h * phase.scan;
-                for n in 0..8 { let y = sy - n as f32 * 3.5; if y >= 0.0 { line(window, &[FxPoint { x: 2.0, y }, FxPoint { x: w - 2.0, y }], 3.5, Hsla { a: 0.025 * (8 - n) as f32, ..cyan }) } }
-                line(window, &[FxPoint { x: 2.0, y: sy }, FxPoint { x: w - 2.0, y: sy }], 5.0, Hsla { a: 0.16, ..cyan });
-                line(window, &[FxPoint { x: 2.0, y: sy }, FxPoint { x: w - 2.0, y: sy }], 1.5, Hsla { h: 0.53, s: 1.0, l: 0.9, a: 0.95 });
+                let (x0, x1) = if fullscreen { (0.0, w) } else { (2.0, w - 2.0) };
+                for n in 0..8 { let y = sy - n as f32 * 3.5; if y >= 0.0 { line(window, &[FxPoint { x: x0, y }, FxPoint { x: x1, y }], 3.5, Hsla { a: 0.025 * (8 - n) as f32, ..cyan }) } }
+                line(window, &[FxPoint { x: x0, y: sy }, FxPoint { x: x1, y: sy }], 5.0, Hsla { a: 0.16, ..cyan });
+                line(window, &[FxPoint { x: x0, y: sy }, FxPoint { x: x1, y: sy }], 1.5, Hsla { h: 0.53, s: 1.0, l: 0.9, a: 0.95 });
             }
         }).absolute().top_0().left_0().size_full();
-        div().absolute().top_0().left_0().size_full().child(ink).child(
-            div().absolute().top(px(4.0)).left(px(18.0)).text_size(px(10.0)).font_family(crate::fonts::mono(cx))
-                .text_color(Hsla { h: 0.53, s: 0.93, l: 0.72, a: 0.7 * label_alpha }).child(label),
-        )
+        div().absolute().top_0().left_0().size_full().child(ink).when_some(label, |d, label| {
+            d.child(
+                div().absolute().top(px(4.0)).left(px(18.0)).text_size(px(10.0)).font_family(crate::fonts::mono(cx))
+                    .text_color(Hsla { h: 0.53, s: 0.93, l: 0.72, a: 0.7 * label_alpha }).child(label),
+            )
+        })
     }
 }
 
@@ -363,38 +376,12 @@ impl Render for CardView {
         let window_h = f32::from(window.viewport_size().height);
         let phase = self.draw_started.map(|t| draw_phase(t.elapsed().as_secs_f32() * 1000.0));
         if phase.is_some_and(|p| p.t < 1.0) { window.request_animation_frame() } else { self.draw_started = None }
-        let pinned = self.model.pinned;
-        // Reports, pages and pictures say what they are themselves.
-        let title = matches!(self.model.content.kind, Kind::Card | Kind::Text).then(|| self.model.content.title());
-        let pin = self.button(c, "card-pin", (IconName::Pin, if pinned { c.accent } else { c.muted }), if pinned { "Unpin" } else { "Pin" }, CardAct::Pin, cx)
-            .opacity(0.0).group_hover("card", |s| s.opacity(1.0));
-        let close = self.button(c, "card-close", (IconName::X, c.muted), "Close", CardAct::Close, cx).opacity(0.0).group_hover("card", |s| s.opacity(1.0));
-        let header = div()
-            .id("card-header")
-            .h(px(HEADER as f32))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_1()
-            .pl(px(PADDING as f32))
-            .pr_1()
-            .rounded_lg()
-            .group_hover("card", move |s| s.bg(alpha(c.panel, 0.82)))
-            .cursor(CursorStyle::OpenHand)
-            .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c.muted).opacity(0.0).group_hover("card", |s| s.opacity(1.0)).children(title))
-            .child(pin)
-            .child(close)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.pressed = true;
-                this.send(CardAct::Press, cx);
-            }));
         let live = match &self.body {
-            Body::Html(spec) => {
-                let spec = spec.clone();
+            Body::Html(_) => {
                 if self.draw_started.is_none() {
                     self.sync_web(window, cx);
                 }
-                Some(self.live_page(c, &spec, cx))
+                Some(self.live_page(c, cx))
             }
             _ => None,
         };
@@ -403,36 +390,92 @@ impl Render for CardView {
             Some(page) => page,
             None => self.content(c, window_h, cx),
         };
-        let card = div()
-            .id("card")
-            .group("card")
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded_xl()
-            .hover(move |s| s.bg(alpha(c.panel, 0.06)))
-            .font_family(crate::fonts::sans(cx))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button != Some(MouseButton::Left) {
-                    this.release(cx);
-                } else if this.pressed {
-                    this.send(CardAct::Drag, cx);
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
-            .child(header)
-            .child(div().id("card-body").flex_1().min_h_0().when(scroll, |d| d.overflow_y_scroll()).when(!scroll, |d| d.flex().flex_col()).px(px(PADDING as f32)).pb(px(PADDING as f32)).child(content));
+        let frameless = self.model.fullscreen || self.model.click_through;
+        let card = if frameless {
+            div()
+                .id("card")
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .font_family(crate::fonts::sans(cx))
+                .child(div().id("card-body").size_full().when(scroll, |d| d.overflow_y_scroll()).when(!scroll, |d| d.flex().flex_col()).child(content))
+        } else {
+            let pinned = self.model.pinned;
+            // Reports and pictures say what they are themselves; HTML cards have no permanent chrome,
+            // so their title appears in the hover header.
+            let title = matches!(self.model.content.kind, Kind::Card | Kind::Text | Kind::Html).then(|| self.model.content.title());
+            let pin = self.button(c, "card-pin", (IconName::Pin, if pinned { c.accent } else { c.muted }), if pinned { "Unpin" } else { "Pin" }, CardAct::Pin, cx)
+                .opacity(0.0).group_hover("card", |s| s.opacity(1.0));
+            let close = self.button(c, "card-close", (IconName::X, c.muted), "Close", CardAct::Close, cx).opacity(0.0).group_hover("card", |s| s.opacity(1.0));
+            let header = div()
+                .id("card-header")
+                .h(px(HEADER as f32))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pl(px(PADDING as f32))
+                .pr_1()
+                .rounded_lg()
+                .group_hover("card", move |s| s.bg(alpha(c.panel, 0.82)))
+                .cursor(CursorStyle::OpenHand)
+                .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c.muted).opacity(0.0).group_hover("card", |s| s.opacity(1.0)).children(title))
+                .child(pin)
+                .child(close)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.pressed = true;
+                    this.send(CardAct::Press, cx);
+                }));
+            div()
+                .id("card")
+                .group("card")
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded_xl()
+                .hover(move |s| s.bg(alpha(c.panel, 0.06)))
+                .font_family(crate::fonts::sans(cx))
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.release(cx);
+                    } else if this.pressed {
+                        this.send(CardAct::Drag, cx);
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+                .child(header)
+                .child(div().id("card-body").flex_1().min_h_0().when(scroll, |d| d.overflow_y_scroll()).when(!scroll, |d| d.flex().flex_col()).px(px(PADDING as f32)).pb(px(PADDING as f32)).child(content))
+        };
         let height = (window.viewport_size().height / px(1.0)).round() as i32;
+        let label = (!self.model.fullscreen).then(|| format!("LOCK {}×{height}", self.model.width.round() as i32));
         div().id("card-draw-stage").size_full().relative().child(card.opacity(phase.map_or(1.0, |p| clamp01(p.scan * 1.4))))
-            .children(phase.map(|p| Self::draw_overlay(p, format!("LOCK {}×{height}", self.model.width.round() as i32), cx)))
+            .children(phase.map(|p| Self::draw_overlay(p, self.model.fullscreen, label, cx)))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{draw_phase, perimeter_point, FxPoint, DRAW_IN_MS};
+    use super::{DRAW_IN_MS, FxPoint, desktop_html_page, draw_phase, perimeter_point};
+    use crate::theme;
+
+    #[test]
+    fn desktop_html_page_defaults_to_transparent_background() {
+        let c = theme::colors("dark");
+        let html = desktop_html_page("<style>#x{color:var(--fg)}</style><canvas id='g'></canvas>", &c, "Inter", "JetBrains Mono");
+        assert!(html.contains("html,body{margin:0;padding:0;background:transparent;"), "{html}");
+        assert!(!html.contains("background:var(--bg)"), "must not force opaque var(--bg) on body: {html}");
+        for var in ["--bg:", "--fg:", "--muted:", "--accent:", "--border:", "--card:"] {
+            assert!(html.contains(var), "missing theme variable {var}: {html}");
+        }
+        // Injected transparent style comes before the page's own styles so the page can opt into a background if desired.
+        let injected = html.find("background:transparent").unwrap();
+        let user_style = html.find("#x{color:var(--fg)}").unwrap();
+        assert!(injected < user_style, "{html}");
+    }
+
     #[test]
     fn draw_timeline_seals_then_settles() {
         let early = draw_phase(600.0);
