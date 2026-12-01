@@ -255,9 +255,11 @@ fn stopped(shared: &Shared, sub: Option<&Sub>) -> bool {
 
 /// Adds items to the conversation of `sub`, or the main one.
 fn push_items(shared: &Shared, sub: Option<&Sub>, items: impl IntoIterator<Item = Value>) {
+    let raw: Vec<Value> = items.into_iter().collect();
+    let clean = crate::local_llm::sanitize_responses_input(&raw);
     match sub {
-        Some(s) => s.items.lock().unwrap().extend(items),
-        None => shared.state.lock().unwrap().items.extend(items),
+        Some(s) => s.items.lock().unwrap().extend(clean),
+        None => shared.state.lock().unwrap().items.extend(clean),
     }
 }
 
@@ -509,7 +511,8 @@ pub(crate) fn session_path(id: &str) -> PathBuf {
 }
 
 fn load_items(id: &str) -> Vec<Value> {
-    std::fs::read_to_string(session_path(id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let raw: Vec<Value> = std::fs::read_to_string(session_path(id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    crate::local_llm::sanitize_responses_input(&raw)
 }
 
 /// Beside the items: how big the instructions and tools sent with them are, for winfer's
@@ -693,17 +696,117 @@ const MAX_CONTINUES: usize = 3;
 /// Sent when an answer hit the output limit, so the model picks up where it stopped.
 const CONTINUE: &str = "[winfer] Your last answer hit the output token limit and was cut off. Continue where you left off; keep reasoning brief and act (call tools or answer) sooner.";
 
-/// Tracks `function_call` items streaming arguments inside one Responses API request, emitting
-/// an early `Ev::ToolStart` on `output_item.added` and updating it as metadata fields stream in.
+/// Parses a `function_call`'s `arguments` field into a JSON object, tolerating local-model
+/// quirks: already-parsed JSON objects, double-encoded JSON strings, and extra trailing braces.
+fn parse_call_args(raw: &Value) -> Value {
+    match raw {
+        Value::Object(_) => raw.clone(),
+        Value::String(s) => parse_call_args_str(s),
+        _ => json!({}),
+    }
+}
+
+fn parse_call_args_str(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return json!({});
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(m)) => return Value::Object(m),
+        Ok(Value::String(inner)) => {
+            let inner = inner.trim();
+            if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(inner) {
+                return Value::Object(m);
+            }
+        }
+        Ok(_) => return json!({}),
+        Err(_) => {}
+    }
+    // Tolerate trailing extra braces/brackets/whitespace (common with local Qwen models).
+    let mut de = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+    if let Some(Ok(Value::Object(m))) = de.next() {
+        let rest = &trimmed[de.byte_offset()..];
+        if rest.chars().all(|c| c.is_whitespace() || matches!(c, '}' | ']')) {
+            return Value::Object(m);
+        }
+    }
+    json!({})
+}
+
+fn stringify_arguments(raw: &Value) -> String {
+    match raw {
+        Value::String(s) => s.clone(),
+        Value::Object(_) => raw.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn normalize_non_empty_args(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(trimmed) {
+        return (!m.is_empty()).then(|| raw.to_string());
+    }
+    let parsed = parse_call_args_str(trimmed);
+    parsed.as_object().is_some_and(|m| !m.is_empty()).then(|| parsed.to_string())
+}
+
+/// Returns true when `args` has the shape of an `mcp` meta-tool call (`server` + optional
+/// `tool`/`args`), allowing recovery when a local model emits an empty function name.
+fn looks_like_mcp_args(args: &Value) -> bool {
+    let Some(obj) = args.as_object() else { return false };
+    let has_server = obj.get("server").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    if !has_server {
+        return false;
+    }
+    let has_tool = obj.get("tool").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    has_tool || obj.keys().all(|k| matches!(k.as_str(), "server" | "tool" | "args" | "arguments"))
+}
+
+fn recover_tool_name<'a>(name: &'a str, args: &Value) -> &'a str {
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        return trimmed;
+    }
+    if looks_like_mcp_args(args) {
+        return "mcp";
+    }
+    ""
+}
+
+fn parse_mcp_call(args: &Value) -> (String, String, Value) {
+    let server = args["server"].as_str().unwrap_or("").trim().to_string();
+    let tool = args["tool"].as_str().unwrap_or("").trim().to_string();
+    let raw_tool_args = args.get("args").or_else(|| args.get("arguments")).unwrap_or(&Value::Null);
+    let tool_args = match raw_tool_args {
+        Value::Object(_) => raw_tool_args.clone(),
+        Value::String(s) if !s.trim().is_empty() => parse_call_args_str(s),
+        _ => json!({}),
+    };
+    (server, tool, tool_args)
+}
+
+/// Tracks `function_call` items across Responses API SSE events (`output_item.added`,
+/// `function_call_arguments.delta`, `function_call_arguments.done`, `output_item.done`,
+/// `response.completed`), preserving `name`/`call_id`/`arguments` when local servers omit or
+/// blank fields in later events, and streaming early `Ev::ToolStart` updates to the UI.
 #[derive(Default)]
 struct StreamedCalls {
-    by_item: HashMap<String, StreamedCall>,
+    calls: Vec<StreamedCall>,
     emitted: Vec<String>,
+    next_call_seq: usize,
 }
 
 struct StreamedCall {
+    output_index: Option<u64>,
+    item_id: String,
     call_id: String,
     raw_name: String,
+    raw_args: String,
+    done_args: Option<String>,
+    emitted_ui: bool,
     last_display: String,
     last_title: String,
     last_desc: String,
@@ -711,51 +814,322 @@ struct StreamedCall {
 }
 
 impl StreamedCalls {
-    fn on_added(&mut self, item: &Value, emit: &mut impl FnMut(Ev)) {
-        if item["type"] != "function_call" {
-            return;
+    fn find_idx(&self, output_index: Option<u64>, item_id: &str, call_id: &str) -> Option<usize> {
+        if !item_id.is_empty()
+            && let Some(i) = self.calls.iter().position(|c| c.item_id == item_id || c.call_id == item_id)
+        {
+            return Some(i);
         }
-        let item_id = item["id"].as_str().unwrap_or("").to_string();
-        let call_id = item["call_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&item_id).to_string();
-        let raw_name = item["name"].as_str().unwrap_or("").to_string();
-        if call_id.is_empty() || raw_name.is_empty() {
-            return;
+        if !call_id.is_empty()
+            && let Some(i) = self.calls.iter().position(|c| c.call_id == call_id || c.item_id == call_id)
+        {
+            return Some(i);
         }
-        let key = if item_id.is_empty() { call_id.clone() } else { item_id };
-        let mut sc = StreamedCall {
-            call_id: call_id.clone(),
-            raw_name: raw_name.clone(),
-            last_display: if raw_name == "mcp" { "MCP".to_string() } else { display_name(&raw_name).to_string() },
+        if let Some(idx) = output_index {
+            return self.calls.iter().position(|c| c.output_index == Some(idx));
+        }
+        None
+    }
+
+    fn ensure_call(&mut self, output_index: Option<u64>, item_id: &str, call_id: &str) -> usize {
+        if let Some(i) = self.find_idx(output_index, item_id, call_id) {
+            let sc = &mut self.calls[i];
+            if sc.output_index.is_none() && output_index.is_some() {
+                sc.output_index = output_index;
+            }
+            if sc.item_id.is_empty() && !item_id.is_empty() {
+                sc.item_id = item_id.to_string();
+            }
+            if sc.call_id.is_empty() && !call_id.is_empty() {
+                sc.call_id = call_id.to_string();
+            }
+            return i;
+        }
+        self.calls.push(StreamedCall {
+            output_index,
+            item_id: item_id.to_string(),
+            call_id: if call_id.is_empty() { item_id.to_string() } else { call_id.to_string() },
+            raw_name: String::new(),
+            raw_args: String::new(),
+            done_args: None,
+            emitted_ui: false,
+            last_display: String::new(),
             last_title: String::new(),
             last_desc: String::new(),
             parser: Default::default(),
-        };
-        if let Some(args) = item["arguments"].as_str().filter(|s| !s.is_empty()) {
-            sc.parser.feed(args);
-        }
-        let partial = sc.parser.value();
-        let (display, title, desc) = Self::describe(&sc.raw_name, &partial);
-        sc.last_display = display.clone();
-        sc.last_title = title.clone();
-        sc.last_desc = desc;
-        self.emitted.push(call_id.clone());
-        emit(Ev::ToolStart { id: call_id, name: display, title, input: partial });
-        self.by_item.insert(key, sc);
+        });
+        self.calls.len() - 1
     }
 
-    fn on_delta(&mut self, item_id: &str, delta: &str, emit: &mut impl FnMut(Ev)) {
-        let Some(sc) = self.by_item.get_mut(item_id) else { return };
-        if !sc.parser.feed(delta) {
+    fn maybe_emit_ui(&mut self, idx: usize, force_initial: bool, emit: &mut impl FnMut(Ev)) {
+        let sc = &mut self.calls[idx];
+        let partial = sc.parser.value();
+        let eff_name = recover_tool_name(&sc.raw_name, &partial);
+        if sc.call_id.is_empty() || eff_name.is_empty() {
             return;
         }
-        let partial = sc.parser.value();
-        let (display, title, desc) = Self::describe(&sc.raw_name, &partial);
-        if display != sc.last_display || title != sc.last_title || desc != sc.last_desc {
+        let (display, title, desc) = Self::describe(eff_name, &partial);
+        if !sc.emitted_ui {
+            if !force_initial && display.is_empty() {
+                return;
+            }
+            sc.emitted_ui = true;
+            sc.last_display = display.clone();
+            sc.last_title = title.clone();
+            sc.last_desc = desc;
+            let cid = sc.call_id.clone();
+            self.emitted.push(cid.clone());
+            emit(Ev::ToolStart { id: cid, name: display, title, input: partial });
+        } else if display != sc.last_display || title != sc.last_title || desc != sc.last_desc {
             sc.last_display = display.clone();
             sc.last_title = title.clone();
             sc.last_desc = desc;
             emit(Ev::ToolStart { id: sc.call_id.clone(), name: display, title, input: partial });
         }
+    }
+
+    #[cfg(test)]
+    fn on_added(&mut self, item: &Value, emit: &mut impl FnMut(Ev)) {
+        self.on_added_at(None, item, true, emit);
+    }
+
+    fn on_added_event(&mut self, ev: &Value, emit_ui: bool, emit: &mut impl FnMut(Ev)) {
+        self.on_added_at(ev["output_index"].as_u64(), &ev["item"], emit_ui, emit);
+    }
+
+    fn on_added_at(&mut self, output_index: Option<u64>, item: &Value, emit_ui: bool, emit: &mut impl FnMut(Ev)) {
+        if item["type"] != "function_call" {
+            return;
+        }
+        let item_id = item["id"].as_str().map(str::trim).unwrap_or("");
+        let call_id = item["call_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(item_id);
+        let raw_name = item["name"].as_str().map(str::trim).unwrap_or("");
+        if item_id.is_empty() && call_id.is_empty() && output_index.is_none() {
+            return;
+        }
+        let idx = self.ensure_call(output_index, item_id, call_id);
+        let init_args = stringify_arguments(&item["arguments"]);
+        {
+            let sc = &mut self.calls[idx];
+            if !raw_name.is_empty() && sc.raw_name.is_empty() {
+                sc.raw_name = raw_name.to_string();
+            }
+            if !init_args.is_empty() && sc.raw_args.is_empty() {
+                sc.raw_args.push_str(&init_args);
+                sc.parser.feed(&init_args);
+            }
+        }
+        if emit_ui {
+            self.maybe_emit_ui(idx, true, emit);
+        }
+    }
+
+    #[cfg(test)]
+    fn on_delta(&mut self, item_id: &str, delta: &str, emit: &mut impl FnMut(Ev)) {
+        self.on_delta_at(None, item_id, "", "", delta, true, emit);
+    }
+
+    fn on_delta_event(&mut self, ev: &Value, emit_ui: bool, emit: &mut impl FnMut(Ev)) {
+        self.on_delta_at(
+            ev["output_index"].as_u64(),
+            ev["item_id"].as_str().map(str::trim).unwrap_or(""),
+            ev["call_id"].as_str().map(str::trim).unwrap_or(""),
+            ev["name"].as_str().map(str::trim).unwrap_or(""),
+            ev["delta"].as_str().unwrap_or(""),
+            emit_ui,
+            emit,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_delta_at(&mut self, output_index: Option<u64>, item_id: &str, call_id: &str, name: &str, delta: &str, emit_ui: bool, emit: &mut impl FnMut(Ev)) {
+        let Some(idx) = self.find_idx(output_index, item_id, call_id).or_else(|| {
+            (!item_id.is_empty() || !call_id.is_empty() || output_index.is_some()).then(|| self.ensure_call(output_index, item_id, call_id))
+        }) else {
+            return;
+        };
+        let changed = {
+            let sc = &mut self.calls[idx];
+            if !name.is_empty() && sc.raw_name.is_empty() {
+                sc.raw_name = name.to_string();
+            }
+            sc.raw_args.push_str(delta);
+            sc.parser.feed(delta)
+        };
+        if emit_ui && (changed || !self.calls[idx].emitted_ui) {
+            self.maybe_emit_ui(idx, false, emit);
+        }
+    }
+
+    fn on_arguments_done_event(&mut self, ev: &Value, emit_ui: bool, emit: &mut impl FnMut(Ev)) {
+        let output_index = ev["output_index"].as_u64();
+        let item_id = ev["item_id"].as_str().map(str::trim).unwrap_or("");
+        let call_id = ev["call_id"].as_str().map(str::trim).unwrap_or("");
+        let name = ev["name"].as_str().map(str::trim).unwrap_or("");
+        let args = stringify_arguments(&ev["arguments"]);
+        if item_id.is_empty() && call_id.is_empty() && output_index.is_none() {
+            return;
+        }
+        let idx = self.ensure_call(output_index, item_id, call_id);
+        let changed = {
+            let sc = &mut self.calls[idx];
+            if !name.is_empty() && sc.raw_name.is_empty() {
+                sc.raw_name = name.to_string();
+            }
+            let fed = if sc.raw_args.is_empty() && !args.is_empty() {
+                sc.parser.feed(&args)
+            } else {
+                false
+            };
+            if !args.is_empty() {
+                sc.done_args = Some(args);
+            }
+            fed
+        };
+        if emit_ui && (changed || !self.calls[idx].emitted_ui) {
+            self.maybe_emit_ui(idx, false, emit);
+        }
+    }
+
+    fn on_done_event(&mut self, ev: &Value) -> Value {
+        self.merge_function_call(ev["output_index"].as_u64(), &ev["item"])
+    }
+
+    /// Merges a `function_call` item from `output_item.done` (or `response.completed.output`)
+    /// with any non-empty `name`, `call_id`, and streamed `arguments` seen in earlier SSE events.
+    fn merge_function_call(&mut self, output_index: Option<u64>, item: &Value) -> Value {
+        let item_id = item["id"].as_str().map(str::trim).unwrap_or("");
+        let item_call_id = item["call_id"].as_str().map(str::trim).unwrap_or("");
+        let idx = self.find_idx(output_index, item_id, item_call_id);
+
+        let item_name = item["name"].as_str().map(str::trim).unwrap_or("");
+        let tracked_name = idx.map(|i| self.calls[i].raw_name.as_str()).unwrap_or("").trim();
+        let mut name = if !item_name.is_empty() { item_name.to_string() } else { tracked_name.to_string() };
+
+        let tracked_call_id = idx.map(|i| self.calls[i].call_id.as_str()).unwrap_or("").trim();
+        let tracked_item_id = idx.map(|i| self.calls[i].item_id.as_str()).unwrap_or("").trim();
+        let mut call_id = [item_call_id, tracked_call_id, item_id, tracked_item_id]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+
+        let done_item_args = stringify_arguments(&item["arguments"]);
+        let args_done = idx.and_then(|i| self.calls[i].done_args.as_deref()).unwrap_or("");
+        let streamed_args = idx.map(|i| self.calls[i].raw_args.as_str()).unwrap_or("");
+
+        let arguments = normalize_non_empty_args(&done_item_args)
+            .or_else(|| normalize_non_empty_args(args_done))
+            .or_else(|| normalize_non_empty_args(streamed_args))
+            .or_else(|| {
+                [done_item_args.as_str(), args_done, streamed_args]
+                    .into_iter()
+                    .find(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "{}".to_string());
+
+        let parsed = parse_call_args_str(&arguments);
+        let recovered = recover_tool_name(&name, &parsed);
+        if !recovered.is_empty() {
+            name = recovered.to_string();
+        }
+        if call_id.is_empty() && !name.is_empty() {
+            self.next_call_seq += 1;
+            call_id = format!("call_{}", self.next_call_seq);
+        }
+
+        if let Some(i) = idx {
+            let sc = &mut self.calls[i];
+            if sc.raw_name.is_empty() && !name.is_empty() {
+                sc.raw_name = name.clone();
+            }
+            if sc.call_id.is_empty() && !call_id.is_empty() {
+                sc.call_id = call_id.clone();
+            }
+        }
+
+        let mut merged = item.clone();
+        if let Some(o) = merged.as_object_mut() {
+            o.insert("name".into(), json!(name));
+            if !call_id.is_empty() {
+                o.insert("call_id".into(), json!(call_id));
+            }
+            o.insert("arguments".into(), json!(arguments));
+        }
+        merged
+    }
+
+    /// Reconciles `out` with `response.completed` / `response.incomplete`'s `response.output`
+    /// (recovering any missing `name`/`arguments` or calls emitted only in `response.output`),
+    /// then drops any still-unrecoverable empty-name `function_call` items. Returns the count
+    /// of dropped empty-name calls.
+    fn reconcile_completed(&mut self, response: &Value, out: &mut Vec<Value>) -> usize {
+        if let Some(resp_out) = response["output"].as_array() {
+            let mut fc_pos = 0usize;
+            for resp_item in resp_out {
+                if resp_item["type"] != "function_call" {
+                    continue;
+                }
+                let resp_call_id = resp_item["call_id"].as_str().map(str::trim).unwrap_or("");
+                let resp_id = resp_item["id"].as_str().map(str::trim).unwrap_or("");
+                let existing_idx = (!resp_call_id.is_empty())
+                    .then(|| out.iter().position(|o| o["type"] == "function_call" && o["call_id"].as_str().map(str::trim) == Some(resp_call_id)))
+                    .flatten()
+                    .or_else(|| {
+                        out.iter()
+                            .enumerate()
+                            .filter(|(_, o)| o["type"] == "function_call")
+                            .nth(fc_pos)
+                            .filter(|(_, o)| {
+                                let existing_cid = o["call_id"].as_str().map(str::trim).unwrap_or("");
+                                existing_cid.is_empty() || resp_call_id.is_empty() || existing_cid == resp_call_id || existing_cid == resp_id
+                            })
+                            .map(|(i, _)| i)
+                    });
+                if let Some(out_item) = existing_idx.map(|i| &mut out[i]) {
+                    let cur_name = out_item["name"].as_str().map(str::trim).unwrap_or("");
+                    let resp_name = resp_item["name"].as_str().map(str::trim).unwrap_or("");
+                    if cur_name.is_empty() && !resp_name.is_empty() {
+                        out_item["name"] = json!(resp_name);
+                    }
+                    let cur_cid = out_item["call_id"].as_str().map(str::trim).unwrap_or("");
+                    if cur_cid.is_empty() {
+                        let cid = if !resp_call_id.is_empty() { resp_call_id } else { resp_id };
+                        if !cid.is_empty() {
+                            out_item["call_id"] = json!(cid);
+                        }
+                    }
+                    let cur_args = stringify_arguments(&out_item["arguments"]);
+                    if normalize_non_empty_args(&cur_args).is_none() {
+                        let resp_args = stringify_arguments(&resp_item["arguments"]);
+                        if let Some(norm) = normalize_non_empty_args(&resp_args) {
+                            out_item["arguments"] = json!(norm);
+                        }
+                    }
+                    let cur_name = out_item["name"].as_str().map(str::trim).unwrap_or("");
+                    if cur_name.is_empty() {
+                        let parsed = parse_call_args(&out_item["arguments"]);
+                        let recovered = recover_tool_name("", &parsed);
+                        if !recovered.is_empty() {
+                            out_item["name"] = json!(recovered);
+                        }
+                    }
+                } else {
+                    let merged = self.merge_function_call(None, resp_item);
+                    out.push(replayable(merged));
+                }
+                fc_pos += 1;
+            }
+        }
+        let before = out.len();
+        out.retain(|item| {
+            if item["type"] != "function_call" {
+                return true;
+            }
+            !item["name"].as_str().map(str::trim).unwrap_or("").is_empty()
+        });
+        before - out.len()
     }
 
     fn close_unrun(&mut self, completed_items: &[Value], emit: &mut impl FnMut(Ev)) {
@@ -765,22 +1139,25 @@ impl StreamedCalls {
                 emit(Ev::ToolEnd { id: call_id, ok: false, output: String::new(), diff: None });
             }
         }
-        self.by_item.clear();
+        self.calls.clear();
     }
 
     fn describe(raw_name: &str, partial: &Value) -> (String, String, String) {
         let desc = partial["description"].as_str().unwrap_or("").to_string();
         if raw_name == "mcp" {
-            let server = partial["server"].as_str().unwrap_or("");
-            let tool = partial["tool"].as_str().unwrap_or("");
-            let display = if server.is_empty() {
+            let server = partial["server"].as_str().unwrap_or("").trim();
+            let tool = partial["tool"].as_str().unwrap_or("").trim();
+            let mcp_args = partial.get("args").or_else(|| partial.get("arguments")).unwrap_or(&Value::Null);
+            let display = if server.is_empty() && tool.is_empty() {
                 "MCP".to_string()
+            } else if server.is_empty() {
+                format!("MCP · {tool}")
             } else if tool.is_empty() {
                 format!("{server} · tools")
             } else {
                 format!("{server} · {tool}")
             };
-            let title = if tool.is_empty() { String::new() } else { tools::title("", &partial["args"]) };
+            let title = if tool.is_empty() { String::new() } else { tools::title("", mcp_args) };
             return (display, title, desc);
         }
         (display_name(raw_name).to_string(), tools::title(raw_name, partial), desc)
@@ -814,10 +1191,12 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
             Some(s) => {
                 let mut items = s.items.lock().unwrap();
                 expire_pictures(shared, &mut items);
+                *items = crate::local_llm::sanitize_responses_input(&items);
                 (s.instructions.as_str(), json!(*items), format!("{}-agents-{}", shared.session, s.model))
             }
             None => {
                 expire_pictures(shared, &mut st.items);
+                st.items = crate::local_llm::sanitize_responses_input(&st.items);
                 (shared.instructions.as_str(), json!(st.items), shared.session.clone())
             }
         };
@@ -965,18 +1344,17 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
                 stream(Ev::ReasoningDelta { id, text: d.into() });
             }
             "response.output_item.added" => {
-                if sub.is_none() {
-                    streamed_calls.on_added(&ev["item"], &mut |e| emit(e));
-                }
+                streamed_calls.on_added_event(&ev, sub.is_none(), &mut |e| emit(e));
             }
             // A tool call's arguments are generated tokens too: they count toward the turn's output
             // and its pace, and early metadata fields update the active tool step while streaming.
             "response.function_call_arguments.delta" => {
                 let d = ev["delta"].as_str().unwrap_or("");
                 streamed(d);
-                if sub.is_none() {
-                    streamed_calls.on_delta(&id, d, &mut |e| emit(e));
-                }
+                streamed_calls.on_delta_event(&ev, sub.is_none(), &mut |e| emit(e));
+            }
+            "response.function_call_arguments.done" => {
+                streamed_calls.on_arguments_done_event(&ev, sub.is_none(), &mut |e| emit(e));
             }
             "response.reasoning_summary_part.added" if ev["summary_index"].as_u64().unwrap_or(0) > 0 => {
                 stream(Ev::ReasoningDelta { id, text: "\n\n".into() })
@@ -1000,11 +1378,20 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
                         stream(Ev::Text { id: if id.is_empty() { new_id() } else { id }, text });
                     }
                 }
-                out.push(replayable(item.clone()));
+                if item["type"] == "function_call" {
+                    let merged = streamed_calls.on_done_event(&ev);
+                    out.push(replayable(merged));
+                } else {
+                    out.push(replayable(item.clone()));
+                }
             }
             "response.completed" | "response.incomplete" => {
+                let dropped_calls = streamed_calls.reconcile_completed(&ev["response"], &mut out);
                 if sub.is_none() {
                     streamed_calls.close_unrun(&out, &mut |e| emit(e));
+                    if dropped_calls > 0 {
+                        emit(Ev::Notice("Ignored a malformed tool call with an empty name.".into()));
+                    }
                 }
                 let r = &ev["response"];
                 let u = &r["usage"];
@@ -1151,6 +1538,7 @@ fn turn(shared: &Arc<Shared>, msg: Option<UserMsg>) {
                 break;
             }
         };
+        let out = crate::local_llm::sanitize_responses_input(&out);
         let calls: Vec<Value> = out.iter().filter(|i| i["type"] == "function_call").cloned().collect();
         let cut = {
             let mut st = shared.state.lock().unwrap();
@@ -1250,9 +1638,14 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
             emit(e);
         }
     };
-    let name = call["name"].as_str().unwrap_or("");
     let id = call["call_id"].as_str().unwrap_or("").to_string();
-    let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+    let args: Value = parse_call_args(&call["arguments"]);
+    let name = recover_tool_name(call["name"].as_str().unwrap_or(""), &args);
+    if name.is_empty() {
+        let msg = "Malformed tool call: missing tool name.".to_string();
+        card(Ev::ToolEnd { id, ok: false, output: msg.clone(), diff: None });
+        return msg;
+    }
     // Not offered, called anyway.
     if !tools::offered(name) {
         return format!("{name} isn't available when everything runs locally.");
@@ -1263,10 +1656,12 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
     if name == tools::ASK_USER && sub.is_none() {
         return ask_user(shared, &id, &args);
     }
-    let mcp = (name == "mcp").then(|| (args["server"].as_str().unwrap_or("").to_string(), args["tool"].as_str().unwrap_or("").to_string()));
+    let mcp = (name == "mcp").then(|| parse_mcp_call(&args));
     let (display, title) = match &mcp {
-        Some((server, tool)) if tool.is_empty() => (format!("{server} · tools"), String::new()),
-        Some((server, tool)) => (format!("{server} · {tool}"), tools::title("", &args["args"])),
+        Some((server, tool, _)) if server.is_empty() && tool.is_empty() => ("MCP".to_string(), String::new()),
+        Some((server, tool, mcp_args)) if server.is_empty() => (format!("MCP · {tool}"), tools::title("", mcp_args)),
+        Some((server, tool, _)) if tool.is_empty() => (format!("{server} · tools"), String::new()),
+        Some((server, tool, mcp_args)) => (format!("{server} · {tool}"), tools::title("", mcp_args)),
         None => (display_name(name).to_string(), tools::title(name, &args)),
     };
     match sub {
@@ -1278,9 +1673,9 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
     }
 
     let risk = match &mcp {
-        Some((_, tool)) if tool.is_empty() => Risk::Read,
+        Some((_, tool, _)) if tool.is_empty() => Risk::Read,
         // `visualize`, `show_image` and `show_html` only draw in the chat.
-        Some((server, tool)) if server == "winfer" && crate::media::only_shows(tool) => Risk::Read,
+        Some((server, tool, _)) if server == "winfer" && crate::media::only_shows(tool) => Risk::Read,
         Some(_) => Risk::Exec,
         None => tools::risk(name, &args),
     };
@@ -1290,7 +1685,10 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
             "bash" => format!("bash:{}", args["cmd"].as_str().or(args["command"].as_str()).unwrap_or("").split_whitespace().next().unwrap_or("")),
             // Allowing one program in the background doesn't allow every other one.
             "bg" => format!("bg:{}", args["cmd"].as_str().unwrap_or("").split_whitespace().next().unwrap_or("")),
-            "mcp" => format!("mcp:{}:{}", args["server"].as_str().unwrap_or(""), args["tool"].as_str().unwrap_or("")),
+            "mcp" => match &mcp {
+                Some((server, tool, _)) => format!("mcp:{server}:{tool}"),
+                None => "mcp::".to_string(),
+            },
             _ => name.to_string(),
         };
         // Plan mode refuses file edits even when they were always-allowed; commands and MCP tools
@@ -1316,7 +1714,10 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
             title,
             detail: sub.map(|s| format!("Asked by subagent “{}”.", s.title)).unwrap_or_default(),
             diff: tools::preview(&shared.cwd, name, &args),
-            input: Some(if mcp.is_some() { args["args"].clone() } else { args.clone() }),
+            input: Some(match &mcp {
+                Some((_, _, mcp_args)) => mcp_args.clone(),
+                None => args.clone(),
+            }),
             ..Default::default()
         }));
         shared.asking.lock().unwrap().insert(approval_id.clone());
@@ -1361,12 +1762,28 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
         }
     }
 
-    if let Some((server, tool)) = mcp {
+    if let Some((server, tool, mcp_args)) = mcp {
         let mut servers = shared.mcp.lock().unwrap();
-        let (ok, text, images) = match servers.iter_mut().find(|s| s.name == server) {
-            Some(s) if tool.is_empty() => (true, s.schemas(), Vec::new()),
-            Some(s) => s.call_tool_content(&tool, args["args"].clone()),
-            None => (false, format!("no MCP server {server}"), Vec::new()),
+        let (ok, text, images) = if server.is_empty() {
+            if !tool.is_empty()
+                && let Some(s) = servers.iter_mut().find(|s| s.tools.iter().any(|t| t["name"].as_str() == Some(tool.as_str())))
+            {
+                s.call_tool_content(&tool, mcp_args)
+            } else {
+                let avail: Vec<&str> = servers.iter().map(|s| s.name.as_str()).collect();
+                let msg = if avail.is_empty() {
+                    "no MCP servers configured".to_string()
+                } else {
+                    format!("mcp requires a server name (available: {})", avail.join(", "))
+                };
+                (false, msg, Vec::new())
+            }
+        } else {
+            match servers.iter_mut().find(|s| s.name == server) {
+                Some(s) if tool.is_empty() => (true, s.schemas(), Vec::new()),
+                Some(s) => s.call_tool_content(&tool, mcp_args),
+                None => (false, format!("no MCP server {server}"), Vec::new()),
+            }
         };
         if !images.is_empty() {
             shared.pictures.lock().unwrap().insert(id.clone(), images);
@@ -1552,6 +1969,7 @@ fn agent_loop(shared: &Arc<Shared>, sub: &Sub) -> Result<String, Option<String>>
             Ok(None) => return Err(None),
             Err(e) => return Err(Some(e)),
         };
+        let out = crate::local_llm::sanitize_responses_input(&out);
         let calls: Vec<Value> = out.iter().filter(|i| i["type"] == "function_call").cloned().collect();
         let text = output_text(&out);
         push_items(shared, Some(sub), out);
@@ -1625,13 +2043,11 @@ fn prefix_hash(body: &Value) -> String {
 /// Calls that can run alongside others: read-only tools, subagents and `bg` (its tasks are
 /// separate processes, and a start waiting for its marker shouldn't hold up the next one).
 fn parallel(call: &Value) -> bool {
-    match call["name"].as_str().unwrap_or("") {
-        "mcp" => false,
+    let args = parse_call_args(&call["arguments"]);
+    match recover_tool_name(call["name"].as_str().unwrap_or(""), &args) {
+        "mcp" | "" => false,
         "agent" | "bg" => true,
-        name => {
-            let args: Value = serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
-            tools::risk(name, &args) == Risk::Read
-        }
+        name => tools::risk(name, &args) == Risk::Read,
     }
 }
 
@@ -2329,6 +2745,209 @@ mod tests {
         let res = handle.join().unwrap();
         assert!(!res.contains("declined"), "{res}");
         assert_eq!(std::fs::read_to_string(dir.join("c.txt")).unwrap(), "hi\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_function_call_name_and_args_when_output_item_done_blanks_them() {
+        let mut sc = StreamedCalls::default();
+        let mut evs = Vec::new();
+        let mut push = |e: Ev| evs.push(e);
+
+        // Local server sends name in output_item.added, streams args via delta, then sends
+        // output_item.done with empty name and empty arguments.
+        sc.on_added_event(
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "mcp", "arguments": "" }
+            }),
+            true,
+            &mut push,
+        );
+        sc.on_delta_event(
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_1",
+                "delta": r#"{"server":"winfer","tool":"desktop_close","args":{"id":"c76"}}"#
+            }),
+            true,
+            &mut push,
+        );
+        let merged = sc.on_done_event(&json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "", "arguments": "" }
+        }));
+        let mut out = vec![replayable(merged)];
+        let dropped = sc.reconcile_completed(&json!({}), &mut out);
+        assert_eq!(dropped, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["name"], "mcp");
+        assert_eq!(out[0]["call_id"], "call_1");
+        let args = parse_call_args(&out[0]["arguments"]);
+        assert_eq!(args["server"], "winfer");
+        assert_eq!(args["tool"], "desktop_close");
+        assert_eq!(args["args"]["id"], "c76");
+
+        // Also when output_item.done omits `name` and uses a different `id` while keeping `output_index`.
+        let mut sc2 = StreamedCalls::default();
+        sc2.on_added_event(
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": { "type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "mcp", "arguments": "" }
+            }),
+            false,
+            &mut push,
+        );
+        sc2.on_arguments_done_event(
+            &json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 1,
+                "item_id": "fc_a",
+                "arguments": r#"{"server":"winfer","tool":"desktop_close","args":{"id":"c76"}}"#
+            }),
+            false,
+            &mut push,
+        );
+        let merged2 = sc2.on_done_event(&json!({
+            "type": "response.output_item.done",
+            "output_index": 1,
+            "item": { "type": "function_call", "id": "fc_other" }
+        }));
+        assert_eq!(merged2["name"], "mcp");
+        assert_eq!(merged2["call_id"], "call_a");
+        assert_eq!(parse_call_args(&merged2["arguments"])["tool"], "desktop_close");
+
+        // Also when response.completed carries the non-empty name omitted in earlier events.
+        let mut sc3 = StreamedCalls::default();
+        let done3 = sc3.on_done_event(&json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": { "type": "function_call", "id": "fc_3", "call_id": "call_3", "name": "", "arguments": r#"{"path":"a.txt"}"# }
+        }));
+        let mut out3 = vec![replayable(done3)];
+        let dropped3 = sc3.reconcile_completed(
+            &json!({ "output": [{ "type": "function_call", "call_id": "call_3", "name": "read", "arguments": r#"{"path":"a.txt"}"# }] }),
+            &mut out3,
+        );
+        assert_eq!(dropped3, 0);
+        assert_eq!(out3.len(), 1);
+        assert_eq!(out3[0]["name"], "read");
+    }
+
+    #[test]
+    fn recovers_empty_name_mcp_call_and_tolerates_malformed_mcp_arguments() {
+        // 1. SSE path: empty `name` in both added & done with valid MCP arguments recovers `name = "mcp"`.
+        let mut sc = StreamedCalls::default();
+        let mut evs = Vec::new();
+        let mut push = |e: Ev| evs.push(e);
+        sc.on_added_event(
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_1", "call_id": "call_mcp", "name": "", "arguments": "" }
+            }),
+            true,
+            &mut push,
+        );
+        sc.on_delta_event(
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_1",
+                "delta": r#"{"server":"winfer","tool":"desktop_close","args":{"id":"c76"}}"#
+            }),
+            true,
+            &mut push,
+        );
+        let merged = sc.on_done_event(&json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_mcp",
+                "name": "",
+                "arguments": r#"{"server":"winfer","tool":"desktop_close","args":{"id":"c76"}}"#
+            }
+        }));
+        assert_eq!(merged["name"], "mcp");
+        assert!(evs.iter().any(|e| matches!(e, Ev::ToolStart { name, title, .. } if name == "winfer · desktop_close" && title == "c76")), "{evs:?}");
+
+        // 2. Direct run_call with empty `name` and MCP arguments recovers `mcp` and extracts `server: "winfer"`.
+        let (shared, rx, dir) = shared(Mode::Yolo);
+        let malformed = json!({
+            "type": "function_call",
+            "call_id": "call_mcp",
+            "name": "",
+            "arguments": r#"{"server":"winfer","tool":"desktop_close","args":{"id":"c76"}}"#
+        });
+        let out = run_call(&shared, &malformed, None);
+        assert_eq!(out, "no MCP server winfer");
+        let events: Vec<Ev> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(e, Ev::ToolStart { name, title, .. } if name == "winfer · desktop_close" && title == "c76")),
+            "{events:?}"
+        );
+
+        // 3. Tolerates extra trailing brace (Qwen quirk), object arguments, and double-encoded JSON strings.
+        for raw_args in [
+            json!(r#"{"server":"winfer","tool":"desktop_close","args":{"id":"c76"}}}"#),
+            json!({ "server": "winfer", "tool": "desktop_close", "args": { "id": "c76" } }),
+            json!(r#""{\"server\":\"winfer\",\"tool\":\"desktop_close\",\"args\":{\"id\":\"c76\"}}""#),
+        ] {
+            let parsed = parse_call_args(&raw_args);
+            let (server, tool, mcp_args) = parse_mcp_call(&parsed);
+            assert_eq!((server.as_str(), tool.as_str(), mcp_args["id"].as_str()), ("winfer", "desktop_close", Some("c76")), "raw: {raw_args}");
+        }
+
+        // 4. Empty MCP server never displays " · tools" or "no MCP server ".
+        let empty_mcp = call("call_empty_mcp", "mcp", json!({}));
+        let err = run_call(&shared, &empty_mcp, None);
+        assert!(!err.ends_with("no MCP server "), "{err}");
+        let events: Vec<Ev> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e, Ev::ToolStart { name, .. } if name == "MCP")), "{events:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unrecoverable_empty_name_function_call_is_dropped_and_never_poisons_input() {
+        let mut sc = StreamedCalls::default();
+        let bad = sc.on_done_event(&json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": { "type": "function_call", "id": "fc_bad", "call_id": "call_bad", "name": "", "arguments": "{}" }
+        }));
+        let good = sc.on_done_event(&json!({
+            "type": "response.output_item.done",
+            "output_index": 1,
+            "item": { "type": "function_call", "id": "fc_ok", "call_id": "call_ok", "name": "read", "arguments": r#"{"path":"a.txt"}"# }
+        }));
+        let mut out = vec![replayable(bad), replayable(good)];
+        let dropped = sc.reconcile_completed(&json!({}), &mut out);
+        assert_eq!(dropped, 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["name"], "read");
+
+        // push_items also guarantees empty-name function_calls never enter conversation history.
+        let (shared, _rx, dir) = shared(Mode::Yolo);
+        push_items(
+            &shared,
+            None,
+            vec![
+                json!({ "type": "function_call", "call_id": "c_bad", "name": "", "arguments": "{}" }),
+                json!({ "type": "function_call_output", "call_id": "c_bad", "output": "err" }),
+                json!({ "type": "function_call", "call_id": "c_ok", "name": "read", "arguments": "{}" }),
+                json!({ "type": "function_call_output", "call_id": "c_ok", "output": "hi" }),
+            ],
+        );
+        let items = shared.state.lock().unwrap().items.clone();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i["type"] != "function_call" || !i["name"].as_str().unwrap_or("").is_empty()));
+        assert!(!items.iter().any(|i| i["call_id"] == "c_bad"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

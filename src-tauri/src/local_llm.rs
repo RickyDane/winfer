@@ -834,6 +834,78 @@ fn anthropic_content_blocks_from_parts(parts: &[Value]) -> Vec<Value> {
     out
 }
 
+/// Filters out malformed `function_call` items with an empty/missing `name` along with their
+/// paired `function_call_output` items, and ensures kept `function_call` items carry a trimmed
+/// `name` and string `arguments`. Prevents `400: input[N].name is required` from poisoning a
+/// conversation across Responses, Chat Completions, and Anthropic APIs.
+pub(crate) fn sanitize_responses_input(items: &[Value]) -> Vec<Value> {
+    let mut dropped_ids: HashSet<String> = HashSet::new();
+    let mut drop_empty_id = false;
+    for item in items {
+        if item["type"].as_str() == Some("function_call") {
+            let name = item["name"].as_str().map(str::trim).unwrap_or("");
+            if name.is_empty() {
+                let call_id = item["call_id"].as_str().map(str::trim).unwrap_or("");
+                if call_id.is_empty() {
+                    drop_empty_id = true;
+                } else {
+                    dropped_ids.insert(call_id.to_string());
+                }
+                if let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    dropped_ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item["type"].as_str() {
+            Some("function_call") => {
+                let name = item["name"].as_str().map(str::trim).unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let mut clean = item.clone();
+                if let Some(o) = clean.as_object_mut() {
+                    if o.get("name").and_then(Value::as_str) != Some(name) {
+                        o.insert("name".into(), json!(name));
+                    }
+                    match o.get("arguments") {
+                        Some(Value::String(_)) => {}
+                        Some(Value::Null) | None => {
+                            o.insert("arguments".into(), json!("{}"));
+                        }
+                        Some(other) => {
+                            let serialized = other.to_string();
+                            o.insert("arguments".into(), json!(serialized));
+                        }
+                    }
+                }
+                out.push(clean);
+            }
+            Some("function_call_output") => {
+                let call_id = item["call_id"].as_str().map(str::trim).unwrap_or("");
+                if (call_id.is_empty() && drop_empty_id) || dropped_ids.contains(call_id) {
+                    continue;
+                }
+                out.push(item.clone());
+            }
+            _ => out.push(item.clone()),
+        }
+    }
+    out
+}
+
+/// Returns a copy of a Responses API request body with its `input` sanitized via
+/// [`sanitize_responses_input`].
+pub(crate) fn sanitize_responses_body(body: &Value) -> Value {
+    let mut clean = body.clone();
+    if let Some(items) = body["input"].as_array() {
+        clean["input"] = Value::Array(sanitize_responses_input(items));
+    }
+    clean
+}
+
 /// Converts a Responses API request body into an Anthropic `/v1/messages` request body.
 pub fn to_anthropic_body(body: &Value, is_official_anthropic: bool) -> Value {
     let mut out = Map::new();
@@ -914,8 +986,9 @@ pub fn to_anthropic_body(body: &Value, is_official_anthropic: bool) -> Value {
     // Messages: merge consecutive blocks of the same role to satisfy Anthropic's strict alternation.
     let mut messages: Vec<Value> = Vec::new();
     let mut call_seq = 0usize;
-    if let Some(input) = body["input"].as_array() {
-        for item in input {
+    if let Some(raw_input) = body["input"].as_array() {
+        let input = sanitize_responses_input(raw_input);
+        for item in &input {
             let item_type = item["type"].as_str().unwrap_or("");
             if item_type == "function_call" {
                 call_seq += 1;
@@ -1055,8 +1128,9 @@ pub fn to_chat_completions_body(body: &Value, proto: Protocol, is_cloud: bool, h
     }
 
     let mut call_seq = 0usize;
-    if let Some(input) = body["input"].as_array() {
-        for item in input {
+    if let Some(raw_input) = body["input"].as_array() {
+        let input = sanitize_responses_input(raw_input);
+        for item in &input {
             let item_type = item["type"].as_str().unwrap_or("");
             if item_type == "function_call" {
                 call_seq += 1;
@@ -1551,7 +1625,9 @@ impl SseTranslator for ChatCompletionsTranslator {
                 if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
                     slot.call_id = id.to_string();
                 }
-                if let Some(name) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(name) = tc["function"]["name"].as_str().filter(|s| !s.is_empty())
+                    && slot.name != name
+                {
                     slot.name.push_str(name);
                 }
                 if let Some(extra) = tc.get("extra_content").filter(|e| !e.is_null()) {
@@ -1636,7 +1712,8 @@ fn open_responses_stream(c: &LocalLlm, api_base: &str, body: &Value) -> Result<B
     if !c.api_key.trim().is_empty() {
         req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
     }
-    let mut res = req.send_json(body).map_err(|e| ResponsesErr::Other(format!("couldn't reach the API server at {url}: {e}")))?;
+    let payload = sanitize_responses_body(body);
+    let mut res = req.send_json(&payload).map_err(|e| ResponsesErr::Other(format!("couldn't reach the API server at {url}: {e}")))?;
     let status = res.status().as_u16();
     if matches!(status, 404 | 405 | 501) {
         return Err(ResponsesErr::UnsupportedEndpoint);
@@ -2252,6 +2329,67 @@ mod tests {
         assert!(err.contains("Disable Fast mode"), "expected hint in error: {err}");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn sanitizes_empty_name_function_calls_across_all_api_payloads() {
+        let body = json!({
+            "model": "qwen3.8-27b",
+            "instructions": "Help",
+            "input": [
+                { "role": "user", "content": [{ "type": "input_text", "text": "Close card" }] },
+                { "type": "function_call", "call_id": "call_bad", "name": "", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call_bad", "output": "no MCP server " },
+                { "type": "function_call", "call_id": "call_missing", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "call_missing", "output": "err" },
+                { "type": "function_call", "call_id": "call_ok", "name": "mcp", "arguments": { "server": "winfer", "tool": "desktop_close", "args": { "id": "c76" } } },
+                { "type": "function_call_output", "call_id": "call_ok", "output": "closed" }
+            ]
+        });
+
+        // 1. Responses API body sanitization drops empty/missing-name calls + paired outputs and stringifies object arguments.
+        let clean = sanitize_responses_body(&body);
+        let input = clean["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3, "{input:?}");
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(input[1]["call_id"], "call_ok");
+        assert_eq!(input[1]["name"], "mcp");
+        assert!(input[1]["arguments"].is_string(), "expected stringified arguments: {:?}", input[1]["arguments"]);
+        assert_eq!(input[2]["type"], "function_call_output");
+        assert_eq!(input[2]["call_id"], "call_ok");
+
+        // 2. Chat Completions body drops malformed calls and paired tool results cleanly.
+        let chat = to_chat_completions_body(&body, Protocol::OpenaiChat, false, "127.0.0.1");
+        let msgs = chat["messages"].as_array().unwrap();
+        let tool_calls: Vec<&Value> = msgs.iter().filter_map(|m| m["tool_calls"].as_array()).flatten().collect();
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0]["function"]["name"], "mcp");
+        let tool_results: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(tool_results.len(), 1);
+        assert_eq!(tool_results[0]["tool_call_id"], "call_ok");
+
+        // 3. Anthropic body drops malformed calls and paired tool_results cleanly.
+        let anth = to_anthropic_body(&body, false);
+        let blocks: Vec<&Value> = anth["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_array()).flatten().collect();
+        let tool_uses: Vec<&Value> = blocks.iter().copied().filter(|b| b["type"] == "tool_use").collect();
+        assert_eq!(tool_uses.len(), 1);
+        assert_eq!(tool_uses[0]["name"], "mcp");
+        let anth_results: Vec<&Value> = blocks.iter().copied().filter(|b| b["type"] == "tool_result").collect();
+        assert_eq!(anth_results.len(), 1);
+        assert_eq!(anth_results[0]["tool_use_id"], "call_ok");
+    }
+
+    #[test]
+    fn chat_completions_translator_does_not_duplicate_repeated_function_name() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"mcp\",\"arguments\":\"{\\\"server\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"mcp\",\"arguments\":\"\\\"winfer\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = read_sse_events(SseAdapter::new(Cursor::new(sse), ChatCompletionsTranslator::default()));
+        let done = events.iter().find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "function_call").unwrap();
+        assert_eq!(done["item"]["name"], "mcp");
+        assert_eq!(done["item"]["arguments"], r#"{"server":"winfer"}"#);
     }
 }
 
