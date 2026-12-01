@@ -1593,10 +1593,22 @@ fn speaker() -> &'static Speaker {
 }
 
 /// What the output stream plays: the current clip, at the device's rate.
-#[derive(Default)]
 struct Current {
     samples: Arc<Vec<f32>>,
     pos: usize,
+    mark: u64,
+    meter: crate::playback::AudioMeter,
+}
+
+impl Current {
+    fn new(rate: u32) -> Self {
+        Self {
+            samples: Arc::new(Vec::new()),
+            pos: 0,
+            mark: crate::playback::stops(),
+            meter: crate::playback::AudioMeter::new(rate),
+        }
+    }
 }
 
 /// The default output, kept open while clips follow each other (no gap between a reply's pieces).
@@ -1613,19 +1625,40 @@ impl Output {
         let speaker = cpal::default_host().default_output_device().ok_or("no audio output")?;
         let config = speaker.default_output_config().map_err(|e| e.to_string())?;
         let (rate, channels) = (config.sample_rate().0, (config.channels() as usize).max(1));
-        let current = Arc::new(Mutex::new(Current::default()));
+        let current = Arc::new(Mutex::new(Current::new(rate)));
         let shared = current.clone();
         // The audio callback: a short lock, no allocation.
         let next = move |frames: &mut dyn FnMut(f32) -> bool| {
             let Ok(mut c) = shared.lock() else { return };
+            if c.pos >= c.samples.len() || crate::playback::stopped_since(c.mark) {
+                c.meter.reset();
+                crate::playback::reset_level();
+                while frames(0.0) {}
+                return;
+            }
+            let mut played = false;
             loop {
-                let s = c.samples.get(c.pos).copied();
-                if s.is_some() {
-                    c.pos += 1;
-                }
-                if !frames(s.unwrap_or(0.0)) {
+                let s = if !crate::playback::stopped_since(c.mark) {
+                    c.samples.get(c.pos).copied()
+                } else {
+                    None
+                };
+                let out = s.unwrap_or(0.0);
+                if !frames(out) {
                     break;
                 }
+                if s.is_some() {
+                    c.pos += 1;
+                    played = true;
+                }
+                c.meter.feed_sample(out);
+            }
+            if played && !crate::playback::stopped_since(c.mark) {
+                let levels = c.meter.commit_block();
+                crate::playback::publish_levels(levels);
+            } else {
+                c.meter.reset();
+                crate::playback::reset_level();
             }
         };
         let on_error = |e| eprintln!("spoken updates: audio output: {e}");
@@ -1656,9 +1689,11 @@ impl Output {
         Ok(Self { _stream: stream, current, rate })
     }
 
-    fn play(&self, samples: Vec<f32>) {
+    fn play(&self, samples: Vec<f32>, mark: u64) {
         if let Ok(mut c) = self.current.lock() {
-            *c = Current { samples: Arc::new(samples), pos: 0 };
+            c.samples = Arc::new(samples);
+            c.pos = 0;
+            c.mark = mark;
         }
     }
 
@@ -1669,7 +1704,9 @@ impl Output {
     fn cut(&self) {
         if let Ok(mut c) = self.current.lock() {
             c.pos = c.samples.len();
+            c.meter.reset();
         }
+        crate::playback::reset_level();
     }
 }
 
@@ -1716,7 +1753,7 @@ fn speak_loop() {
         let secs = samples.len() as f64 / out.rate.max(1) as f64;
         let overlapping = crate::playback::is_playing();
         let audible = crate::playback::playing();
-        out.play(samples);
+        out.play(samples, mark);
         trace(|| format!("playback start ({lane:?}, {secs:.1} s of audio{})", if overlapping { ", WHILE OTHER AUDIO PLAYS" } else { "" }));
         let started = Instant::now();
         let mut why = "";
