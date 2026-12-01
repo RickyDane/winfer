@@ -340,6 +340,13 @@ impl Root {
                 if url.is_empty() {
                     return Outcome::Done(Err("url is empty".to_string()));
                 }
+                if home == Some(HomePane::Conductor) && self.bubble_routes_to_desktop() {
+                    let result = self.desktop_open_url(&url, a, cx);
+                    if result.is_ok() {
+                        self.update_state(cx, |s| s.log_activity(&ws.id, format!("{who} opened {url} on the desktop"), Some(me.provider.clone())));
+                    }
+                    return Outcome::Done(result);
+                }
                 self.tool_open_url(call.to_string(), url, a["new_tab"] == true, &ws.id, who, me.provider.clone(), cx);
                 Outcome::Later
             }
@@ -388,7 +395,8 @@ impl Root {
                     .detach();
                     return Outcome::Later;
                 }
-                self.tool_open_file(call.to_string(), path, me.cwd.clone(), line, on_screen, ws.id.clone(), who, me.provider.clone(), cx);
+                let route_desktop = home == Some(HomePane::Conductor) && self.bubble_routes_to_desktop();
+                self.tool_open_file(call.to_string(), path, me.cwd.clone(), line, on_screen, route_desktop, ws.id.clone(), who, me.provider.clone(), cx);
                 Outcome::Later
             }
             // Only orchestrators answer for the user, and only here: it may redraw the dialog.
@@ -654,7 +662,7 @@ impl Root {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tool_open_file(&mut self, call: String, path: String, cwd: String, line: Option<usize>, on_screen: bool, workspace: String, who: String, provider: String, cx: &mut Context<Self>) {
+    fn tool_open_file(&mut self, call: String, path: String, cwd: String, line: Option<usize>, on_screen: bool, route_desktop: bool, workspace: String, who: String, provider: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let (query, base) = (path.clone(), cwd.clone());
             let found = tauri::async_runtime::spawn(async move { winfer_backend::files::files_resolve(base, vec![query], None).await }).await.ok().and_then(|r| r.into_iter().next().flatten());
@@ -662,7 +670,33 @@ impl Root {
                 respond(&call, false, format!("No file at {path} (relative paths start from {cwd})."));
                 return;
             };
+            let desktop_wanted = if route_desktop {
+                let path_copy = found.clone();
+                tauri::async_runtime::spawn(async move { crate::desktop::cards::wanted_from_file(&path_copy) }).await.ok().flatten()
+            } else {
+                None
+            };
             let _ = this.update(cx, |this, cx| {
+                if let Some(wanted) = desktop_wanted {
+                    match wanted {
+                        Ok(wanted) => {
+                            let ws_id = workspace.clone();
+                            let found_log = found.clone();
+                            this.desktop_show_wanted(wanted, cx, move |this, result, cx| {
+                                let ok = result.is_ok();
+                                if ok {
+                                    this.update_state(cx, |s| s.log_activity(&ws_id, format!("{who} opened {found_log} on the desktop"), Some(provider)));
+                                }
+                                respond(&call, ok, result.unwrap_or_else(|e| e));
+                            });
+                            return;
+                        }
+                        Err(e) => {
+                            respond(&call, false, e);
+                            return;
+                        }
+                    }
+                }
                 this.viewer.update(cx, |v, cx| v.open(found.clone(), line, !on_screen, cx));
                 this.update_state(cx, |s| s.log_activity(&workspace, format!("{who} opened {found}"), Some(provider)));
                 respond(&call, true, if on_screen { format!("Showing {found} in the file viewer.") } else { format!("Added {found} to the file viewer (the user is in another workspace).") });

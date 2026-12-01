@@ -863,6 +863,18 @@ impl Root {
         self.desktop.main_hidden
     }
 
+    /// Whether Jarvis desktop/bubble mode is active and the main winfer UI window is hidden or not
+    /// focused, so web pages, visuals, and visual files should route to the desktop instead of the
+    /// hidden browser panel, file viewer, or chat-only preview.
+    pub(super) fn bubble_routes_to_desktop(&self) -> bool {
+        crate::desktop::cards::bubble_routes_to_desktop(
+            desktop::platform().supported(),
+            self.desktop.active,
+            self.desktop.main_hidden,
+            crate::status::window_focused(),
+        )
+    }
+
     /// The conductor takes the user somewhere (they asked to see it): in desktop mode the main
     /// window comes up for it.
     pub(super) fn reveal_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {

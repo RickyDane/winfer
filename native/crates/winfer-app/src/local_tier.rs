@@ -86,8 +86,16 @@ pub fn admits(tool: &str, args: &Value, panes: &[bool]) -> Result<(), String> {
         return Err("everything runs locally: agents only on this computer".into());
     }
     // Opening a program is fine, opening a web page isn't.
+    let is_http = |s: &str| {
+        let s = s.trim().to_ascii_lowercase();
+        s.starts_with("http://") || s.starts_with("https://")
+    };
+    let spec_has_http = args["spec"].as_str().is_some_and(is_http)
+        || ["url", "path"].iter().any(|k| args["spec"][k].as_str().is_some_and(is_http));
     if (tool.starts_with("computer_") || tool.starts_with("desktop_") || tool == "open_file")
-        && ["url", "path", "target"].iter().map(|k| text(k)).any(|v| v.starts_with("http://") || v.starts_with("https://"))
+        && (text("kind") == "web"
+            || ["url", "path", "target"].iter().map(|k| text(k)).any(|v| is_http(&v))
+            || spec_has_http)
     {
         return Err("everything runs locally: no web pages".into());
     }
@@ -219,6 +227,9 @@ mod tests {
         assert!(admits("send_to_pane", &json!({}), &[false]).is_err());
         assert!(admits("send_to_pane", &json!({}), &[]).is_err());
         assert!(admits("open_file", &json!({ "path": "https://example.com" }), &[]).is_err());
+        assert!(admits("desktop_show", &json!({ "kind": "web", "spec": { "url": "https://fast.com" } }), &[]).is_err());
+        assert!(admits("desktop_show", &json!({ "kind": "image", "spec": { "url": "https://example.com/a.png" } }), &[]).is_err());
+        assert!(admits("desktop_show", &json!({ "kind": "text", "spec": { "text": "local note" } }), &[]).is_ok());
         let listed = CapabilityProfile::local(false).allow_list().join(",");
         for (tool, offered) in [("ask_user", true), ("memory_search", true), ("calendar_events", true), ("calendar_create_event", false), ("bg", false), ("run_with_secrets", false)] {
             assert_eq!(net_lock::listed(&listed, tool), offered, "{tool}");

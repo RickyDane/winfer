@@ -808,6 +808,9 @@ impl Root {
         if url.is_empty() {
             return Checked::Done(Err("Which URL?".into()));
         }
+        if self.bubble_routes_to_desktop() {
+            return Checked::Done(self.desktop_open_url(&url, &Value::Null, cx));
+        }
         self.update_state(cx, |s| {
             s.browser_open = true;
             s.side_panel = Some(SidePanel::Browser);
@@ -844,17 +847,33 @@ impl Root {
         Checked::Done(summarize(results))
     }
 
-    /// Shows a file in the viewer once it's found (relative paths from the workspace folder).
+    /// Shows a file in the viewer once it's found (relative paths from the workspace folder), or
+    /// on the desktop for visual files when Jarvis bubble mode is active.
     pub(in crate::ui) fn open_file_checked(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) -> Checked {
         let path = path.trim().to_string();
         if path.is_empty() {
             return Checked::Done(Err("Which file? The path is empty.".into()));
         }
         let root = self.state.read(cx).active().map(|w| w.root_dir.clone()).unwrap_or_default();
+        let route_desktop = self.bubble_routes_to_desktop();
         Checked::Later(cx.spawn(async move |this, cx| {
             let (query, base) = (path.clone(), root.clone());
             let found = tauri::async_runtime::spawn(async move { winfer_backend::files::files_resolve(base, vec![query], None).await }).await.ok().and_then(|r| r.into_iter().next().flatten());
             let Some(found) = found else { return Err(format!("No file at {path} (relative paths start from {root})."))};
+            if route_desktop {
+                let path_copy = found.clone();
+                if let Some(wanted) = tauri::async_runtime::spawn(async move { crate::desktop::cards::wanted_from_file(&path_copy) }).await.ok().flatten() {
+                    let wanted = wanted?;
+                    let (tx, rx) = async_channel::bounded(1);
+                    this.update(cx, |this, cx| {
+                        this.desktop_show_wanted(wanted, cx, move |_, result, _| {
+                            let _ = tx.try_send(result);
+                        });
+                    })
+                    .map_err(|e| e.to_string())?;
+                    return rx.recv().await.map_err(|e| e.to_string())?;
+                }
+            }
             this.update(cx, |this, cx| this.viewer.update(cx, |v, cx| v.open(found.clone(), line, false, cx))).map_err(|e| e.to_string())?;
             Ok(format!("Showing {found} in the file viewer{}.", line.map(|l| format!(" at line {l}")).unwrap_or_default()))
         }))

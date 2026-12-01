@@ -33,10 +33,11 @@ pub enum Kind {
     Image,
     Html,
     Text,
+    Web,
 }
 
 impl Kind {
-    const ALL: [Kind; 5] = [Kind::Chart, Kind::Card, Kind::Image, Kind::Html, Kind::Text];
+    const ALL: [Kind; 6] = [Kind::Chart, Kind::Card, Kind::Image, Kind::Html, Kind::Text, Kind::Web];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -45,12 +46,61 @@ impl Kind {
             Kind::Image => "image",
             Kind::Html => "html",
             Kind::Text => "text",
+            Kind::Web => "web",
         }
     }
 
     fn of(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.name() == name)
     }
+}
+
+/// Checks that `raw` is a syntactically valid `http://` or `https://` URL with a host.
+pub fn validate_web_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("`url` is empty".into());
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("`url` must not contain whitespace".into());
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("`url` must be an http:// or https:// URL".into());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err("`url` must be an http:// or https:// URL".into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    if host.is_empty() {
+        return Err("`url` needs a host name".into());
+    }
+    Ok(format!("{}://{rest}", scheme.to_ascii_lowercase()))
+}
+
+/// Validates a web card URL and checks the "Alles lokal" network lock.
+pub fn check_web_url(raw: &str) -> Result<String, String> {
+    let url = validate_web_url(raw)?;
+    winfer_backend::net_lock::check(&url, "a desktop web page")?;
+    Ok(url)
+}
+
+/// Hostname of an `http://` or `https://` URL, for a web card's default title.
+pub fn web_host(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h)?
+    } else {
+        host_port.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 /// What a card shows: a spec that passed its kind's check. An image's names the app's copy of it
@@ -77,6 +127,7 @@ fn spec_value(kind: Kind, spec: &Value) -> Value {
     match kind {
         Kind::Html => json!({ "html": s }),
         Kind::Image => json!({ "path": s }),
+        Kind::Web => json!({ "url": s }),
         Kind::Card | Kind::Text => json!({ "text": s }),
         Kind::Chart => spec.clone(),
     }
@@ -103,6 +154,18 @@ impl Content {
                 let file = text_of(&spec, "file").ok_or("an image card needs its `file`")?;
                 json!({ "file": file, "caption": text_of(&spec, "caption"), "alt": text_of(&spec, "alt") })
             }
+            Kind::Web => {
+                let raw = text_of(&spec, "url").ok_or("a web card needs `url` (http:// or https://)")?;
+                let url = validate_web_url(&raw)?;
+                let mut obj = json!({ "url": url, "title": text_of(&spec, "title") });
+                if let Some(w) = number_px(&spec["width"]) {
+                    obj["width"] = json!(w.round().clamp(WIDTHS.0, WIDTHS.1));
+                }
+                if let Some(h) = number_px(&spec["height"]) {
+                    obj["height"] = json!(h.round().clamp(HEIGHTS.0, HEIGHTS.1));
+                }
+                obj
+            }
             Kind::Card | Kind::Text => {
                 let title = text_of(&spec, "title");
                 let body = ["text", "markdown", "body"].iter().find_map(|k| text_of(&spec, k)).unwrap_or_default();
@@ -125,6 +188,7 @@ impl Content {
             Kind::Chart => "Report".into(),
             Kind::Image => "Image".into(),
             Kind::Html => "Page".into(),
+            Kind::Web => self.spec["url"].as_str().and_then(web_host).unwrap_or_else(|| "Web".into()),
             Kind::Card | Kind::Text => text_of(&self.spec, "text").and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default(),
         });
         title.chars().take(60).collect()
@@ -277,11 +341,16 @@ pub fn parse_options(a: &Value) -> Result<Options, String> {
 
 /// A `desktop_show` call.
 pub fn parse_show(a: &Value) -> Result<(Wanted, Options), String> {
-    let kind = a["kind"].as_str().and_then(|k| Kind::of(k.trim())).ok_or("`kind` is chart, card, image, html or text")?;
-    let spec = &a["spec"];
-    if !given(spec) {
+    let kind = a["kind"].as_str().and_then(|k| Kind::of(k.trim())).ok_or("`kind` is chart, card, image, html, web or text")?;
+    let synthesized;
+    let spec = if given(&a["spec"]) {
+        &a["spec"]
+    } else if kind == Kind::Web && given(&a["url"]) {
+        synthesized = json!({ "url": a["url"], "title": a["title"] });
+        &synthesized
+    } else {
         return Err("`spec` is missing".into());
-    }
+    };
     let wanted = match kind {
         Kind::Image => Wanted::Image(ImageSpec::parse(&spec_value(kind, spec))?),
         _ => Wanted::Content(Content::new(kind, spec)?),
@@ -321,26 +390,53 @@ pub fn parse_move(a: &Value) -> Result<(u32, Placing), String> {
     Ok((id, placing))
 }
 
-/// The arguments of a chat's tool call that asked for the desktop.
-fn desktop_args(input: &Value) -> Option<&Value> {
-    Some(args_of(input, &["target"])).filter(|a| a["target"] == "desktop")
+/// Whether Jarvis's visuals, web pages, and visual files should route to the desktop instead of
+/// winfer's main window (browser panel, file viewer, or chat-only preview): true when desktop
+/// bubble mode is active and the main winfer UI window is hidden or not focused.
+pub fn bubble_routes_to_desktop(desktop_supported: bool, desktop_active: bool, main_hidden: bool, main_focused: bool) -> bool {
+    desktop_supported && desktop_active && (main_hidden || !main_focused)
 }
 
-/// The successful `visualize`, `show_image` and `show_html` calls with `target: "desktop"` that
-/// started at `since` (ms) or later, so a restored transcript shows nothing again: each with a
-/// key that names it once.
-pub fn chat_calls(items: &[Item], since: u64) -> impl Iterator<Item = ((String, u64), &Item)> {
+/// The arguments of a chat's visual tool call that should become a desktop card.
+/// When `default_to_desktop` is true (Jarvis bubble mode with main UI inactive), omitting `target`
+/// routes to the desktop automatically; an explicit `target: "chat"` still opts out.
+fn desktop_args_with(input: &Value, default_to_desktop: bool) -> Option<&Value> {
+    let a = args_of(input, &["target", "html", "path", "url", "blocks", "title"]);
+    match a["target"].as_str().map(str::trim) {
+        Some("desktop") => Some(a),
+        Some(_) => None,
+        None if default_to_desktop => Some(a),
+        None => None,
+    }
+}
+
+fn is_visual_tool(name: &str) -> bool {
+    viz::is_visualize(name) || winfer_backend::media::is_show_image(name) || winfer_backend::media::is_show_html(name)
+}
+
+/// Every completed visual chat tool call from `since` (ms) onwards: callers mark all of these seen
+/// so earlier in-window visuals never pop up retroactively when switching to bubble mode.
+pub fn visual_calls(items: &[Item], since: u64) -> impl Iterator<Item = ((String, u64), &Item)> {
     items.iter().filter_map(move |item| {
-        let Item::Tool { key, name, input, ok: Some(true), started, .. } = item else { return None };
-        let visual = viz::is_visualize(name) || winfer_backend::media::is_show_image(name) || winfer_backend::media::is_show_html(name);
-        (visual && *started >= since && desktop_args(input).is_some()).then(|| ((key.clone(), *started), item))
+        let Item::Tool { key, name, ok: Some(true), started, .. } = item else { return None };
+        (is_visual_tool(name) && *started >= since).then(|| ((key.clone(), *started), item))
+    })
+}
+
+/// The successful `visualize`, `show_image` and `show_html` calls for the desktop that started at
+/// `since` (ms) or later, so a restored transcript shows nothing again: each with a key that names
+/// it once.
+pub fn chat_calls(items: &[Item], since: u64, default_to_desktop: bool) -> impl Iterator<Item = ((String, u64), &Item)> {
+    visual_calls(items, since).filter(move |(_, item)| {
+        let Item::Tool { input, .. } = item else { return false };
+        desktop_args_with(input, default_to_desktop).is_some()
     })
 }
 
 /// The card such a call asks for; placement it got wrong is left to the defaults.
-pub fn of_chat(item: &Item) -> Option<(Result<Wanted, String>, Options)> {
+pub fn of_chat_with(item: &Item, default_to_desktop: bool) -> Option<(Result<Wanted, String>, Options)> {
     let Item::Tool { name, input, output, ok, .. } = item else { return None };
-    let args = desktop_args(input)?;
+    let args = desktop_args_with(input, default_to_desktop)?;
     let options = parse_options(args).unwrap_or_else(|_| {
         let fullscreen = flag(&args["fullscreen"]);
         Options { placing: Placing::default(), pin: flag(&args["pin"]), ttl: DEFAULT_TTL, fullscreen, click_through: opt_flag(&args["click_through"]).unwrap_or(fullscreen) }
@@ -358,6 +454,65 @@ pub fn of_chat(item: &Item) -> Option<(Result<Wanted, String>, Options)> {
         return None;
     };
     Some((wanted, options))
+}
+
+#[cfg(test)]
+pub fn of_chat(item: &Item) -> Option<(Result<Wanted, String>, Options)> {
+    of_chat_with(item, false)
+}
+
+/// Visual file types that `open_file` routes directly to desktop cards in bubble mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualFile {
+    Image,
+    Html,
+    Svg,
+    Markdown,
+}
+
+pub fn visual_file_kind(path: &str) -> Option<VisualFile> {
+    let ext = std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" => Some(VisualFile::Image),
+        "html" | "htm" => Some(VisualFile::Html),
+        "svg" => Some(VisualFile::Svg),
+        "md" | "markdown" => Some(VisualFile::Markdown),
+        _ => None,
+    }
+}
+
+/// Builds a desktop card's [`Wanted`] from a local visual file; returns `None` for non-visual
+/// files or oversized/unreadable documents so the caller falls back to the file viewer.
+pub fn wanted_from_file(path: &str) -> Option<Result<Wanted, String>> {
+    let kind = visual_file_kind(path)?;
+    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned());
+    match kind {
+        VisualFile::Image => Some(ImageSpec::parse(&json!({ "path": path })).map(Wanted::Image)),
+        VisualFile::Html | VisualFile::Svg => {
+            let meta = std::fs::metadata(path).ok()?;
+            if !meta.is_file() || meta.len() as usize > winfer_backend::media::MAX_HTML {
+                return None;
+            }
+            let text = std::fs::read_to_string(path).ok()?;
+            let html = if kind == VisualFile::Svg {
+                format!("<div style=\"width:100%;height:100%;display:flex;align-items:center;justify-content:center\">{text}</div>")
+            } else {
+                text
+            };
+            Some(Content::new(Kind::Html, &json!({ "html": html, "title": name })).map(Wanted::Content))
+        }
+        VisualFile::Markdown => {
+            let meta = std::fs::metadata(path).ok()?;
+            if !meta.is_file() || meta.len() as usize > MAX_TEXT * 4 {
+                return None;
+            }
+            let text = std::fs::read_to_string(path).ok()?;
+            if text.chars().count() > MAX_TEXT {
+                return None;
+            }
+            Some(Content::new(Kind::Card, &json!({ "title": name, "text": text })).map(Wanted::Content))
+        }
+    }
 }
 
 /// A chart block's height, roughly: the card scrolls what doesn't fit.
@@ -400,6 +555,11 @@ pub fn default_size(content: &Content, image: Option<(u32, u32)>) -> (f64, f64) 
             let w = content.spec["width"].as_f64().unwrap_or(520.0).clamp(WIDTHS.0, WIDTHS.1).round();
             let page = content.spec["height"].as_f64().unwrap_or(340.0);
             (w, (page + frame).clamp(180.0, HEIGHTS.1).round())
+        }
+        Kind::Web => {
+            let w = content.spec["width"].as_f64().unwrap_or(900.0).clamp(WIDTHS.0, WIDTHS.1).round();
+            let h = content.spec["height"].as_f64().unwrap_or(620.0).clamp(HEIGHTS.0, HEIGHTS.1).round();
+            (w, h)
         }
     }
 }
@@ -773,10 +933,76 @@ mod tests {
             tool("other", "Bash", json!({ "target": "desktop" }), "", Some(true), 20),
             tool("new", "mcp__winfer__visualize", json!({ "arguments": desktop }), "", Some(true), 20),
         ];
-        let found: Vec<_> = chat_calls(&items, 10).collect();
+        let found: Vec<_> = chat_calls(&items, 10, false).collect();
         assert_eq!(found.iter().map(|(k, _)| k.0.as_str()).collect::<Vec<_>>(), ["new"]);
         let (wanted, _) = of_chat(found[0].1).unwrap();
         assert!(matches!(wanted, Ok(Wanted::Content(Content { kind: Kind::Chart, .. }))));
+    }
+
+    #[test]
+    fn web_cards_validate_urls_titles_and_sizes() {
+        let (wanted, _) = parse_show(&json!({ "kind": "web", "spec": { "url": "https://fast.com" } })).unwrap();
+        let Wanted::Content(c) = wanted else { panic!("expected content") };
+        assert_eq!((c.kind, c.spec["url"].as_str(), c.title().as_str()), (Kind::Web, Some("https://fast.com"), "fast.com"));
+        assert_eq!(default_size(&c, None), (900.0, 620.0));
+        // Top-level url shortcut and plain string spec work too, plus custom title/size.
+        let (Wanted::Content(short), _) = parse_show(&json!({ "kind": "web", "url": "HTTPS://Example.com/speed", "title": "Speed" })).unwrap() else { panic!() };
+        assert_eq!((short.spec["url"].as_str(), short.title().as_str()), (Some("https://Example.com/speed"), "Speed"));
+        let (Wanted::Content(sized), _) = parse_show(&json!({ "kind": "web", "spec": { "url": "http://localhost:3000/app", "width": 1200, "height": 800 } })).unwrap() else { panic!() };
+        assert_eq!((sized.title().as_str(), default_size(&sized, None)), ("localhost", (1200.0, 800.0)));
+        // Reject non-http(s), empty, whitespace, and hostless URLs.
+        for bad in ["", "fast.com", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,<b>x</b>", "ftp://example.com", "https://", "https://fast.com/a b"] {
+            assert!(validate_web_url(bad).is_err(), "{bad}");
+            assert!(parse_show(&json!({ "kind": "web", "spec": { "url": bad } })).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bubble_mode_routes_visuals_and_visual_files_to_desktop() {
+        // Only routes when desktop is supported, bubble mode is active, and main window is hidden or unfocused.
+        assert!(!bubble_routes_to_desktop(false, true, true, false));
+        assert!(!bubble_routes_to_desktop(true, false, true, false));
+        assert!(!bubble_routes_to_desktop(true, true, false, true));
+        assert!(bubble_routes_to_desktop(true, true, true, false));
+        assert!(bubble_routes_to_desktop(true, true, false, false));
+        assert!(bubble_routes_to_desktop(true, true, true, true));
+
+        // Without target: "desktop", visuals route to desktop in bubble mode (default_to_desktop = true)
+        // and stay in chat when main UI is focused (default_to_desktop = false); explicit target: "chat" opts out.
+        let items = [
+            tool("viz", "winfer · visualize", chart(), "", Some(true), 10),
+            tool("html", "winfer · show_html", json!({ "html": "<canvas/>" }), "", Some(true), 11),
+            tool("img", "winfer · show_image", json!({ "path": "a.png" }), "Shown.\nStored at: /data/a.png", Some(true), 12),
+            tool("chat_only", "winfer · show_html", json!({ "html": "<p>x</p>", "target": "chat" }), "", Some(true), 13),
+        ];
+        assert!(chat_calls(&items, 1, false).next().is_none());
+        let bubble_keys: Vec<_> = chat_calls(&items, 1, true).map(|((k, _), _)| k).collect();
+        assert_eq!(bubble_keys, ["viz", "html", "img"]);
+        assert!(matches!(of_chat_with(&items[0], true), Some((Ok(Wanted::Content(Content { kind: Kind::Chart, .. })), _))));
+        assert!(matches!(of_chat_with(&items[1], true), Some((Ok(Wanted::Content(Content { kind: Kind::Html, .. })), _))));
+        assert!(matches!(of_chat_with(&items[2], true), Some((Ok(Wanted::Content(Content { kind: Kind::Image, .. })), _))));
+        assert!(of_chat_with(&items[3], true).is_none());
+
+        // Visual files (images, HTML, SVG, markdown) convert to desktop cards; code files fall back (None).
+        let dir = std::env::temp_dir().join(format!("winfer-cards-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        let html = dir.join("demo.html");
+        let svg = dir.join("logo.svg");
+        let md = dir.join("notes.md");
+        let rs = dir.join("main.rs");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&html, "<h1>Hi</h1>").unwrap();
+        std::fs::write(&svg, "<svg viewBox='0 0 10 10'></svg>").unwrap();
+        std::fs::write(&md, "# Notes\n\nHello").unwrap();
+        std::fs::write(&rs, "fn main() {}").unwrap();
+        assert!(matches!(wanted_from_file(png.to_str().unwrap()), Some(Ok(Wanted::Image(_)))));
+        assert!(matches!(wanted_from_file(html.to_str().unwrap()), Some(Ok(Wanted::Content(Content { kind: Kind::Html, .. })))));
+        assert!(matches!(wanted_from_file(svg.to_str().unwrap()), Some(Ok(Wanted::Content(Content { kind: Kind::Html, .. })))));
+        assert!(matches!(wanted_from_file(md.to_str().unwrap()), Some(Ok(Wanted::Content(Content { kind: Kind::Card, .. })))));
+        assert!(wanted_from_file(rs.to_str().unwrap()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

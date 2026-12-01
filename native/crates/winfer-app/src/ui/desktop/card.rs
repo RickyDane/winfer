@@ -53,6 +53,7 @@ enum Body {
     Chart(Report),
     Image(Shown),
     Html(HtmlSpec),
+    Web(String),
     Text(SharedString),
     Broken(String),
 }
@@ -89,6 +90,7 @@ fn body_of(content: &Content) -> Body {
     match content.kind {
         Kind::Chart => Report::parse(&content.spec).map_or_else(Body::Broken, Body::Chart),
         Kind::Html => HtmlSpec::parse(&content.spec).map_or_else(Body::Broken, Body::Html),
+        Kind::Web => text("url").map_or_else(|| Body::Broken("missing URL".into()), |u| crate::desktop::cards::validate_web_url(&u).map_or_else(Body::Broken, Body::Web)),
         Kind::Image => {
             let file = text("file").map(PathBuf::from);
             let label = file.as_ref().and_then(|f| f.file_name()).map_or_else(|| "The image".into(), |n| n.to_string_lossy().into_owned());
@@ -140,9 +142,12 @@ impl CardView {
     pub fn set(&mut self, model: CardModel, cx: &mut Context<Self>) {
         if self.model != model {
             if self.model.content != model.content {
+                let kind_changed = self.model.content.kind != model.content.kind;
                 self.body = body_of(&model.content);
-                if !matches!(self.body, Body::Html(_)) {
+                if kind_changed || !matches!(self.body, Body::Html(_) | Body::Web(_)) {
                     self.web = LiveWeb::default();
+                } else {
+                    self.web.failed = None;
                 }
             }
             self.model = model;
@@ -173,15 +178,33 @@ impl CardView {
             }))
     }
 
-    /// Starts the page's webview, or loads a changed page into it.
+    /// Starts the page's or live website's webview, or loads a changed target into it.
     fn sync_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Body::Html(spec) = &self.body else { return };
-        let c = theme::colors(&self.model.theme);
-        let page = desktop_html_page(&spec.html, &c, &crate::fonts::sans(cx), &crate::fonts::mono(cx));
+        let (target_key, html_page, live_url) = match &self.body {
+            Body::Html(spec) => {
+                let c = theme::colors(&self.model.theme);
+                let page = desktop_html_page(&spec.html, &c, &crate::fonts::sans(cx), &crate::fonts::mono(cx));
+                (page.clone(), Some(page), None)
+            }
+            Body::Web(url) => match crate::desktop::cards::check_web_url(url) {
+                Ok(checked) => (checked.clone(), None, Some(checked)),
+                Err(why) => {
+                    self.web.webview = None;
+                    self.web.loaded = None;
+                    self.web.failed = Some(why);
+                    return;
+                }
+            },
+            _ => return,
+        };
         if let Some(webview) = &self.web.webview {
-            if self.web.loaded.as_ref() != Some(&page) {
-                let _ = webview.load_html(&page);
-                self.web.loaded = Some(page);
+            if self.web.loaded.as_ref() != Some(&target_key) {
+                if let Some(page) = &html_page {
+                    let _ = webview.load_html(page);
+                } else if let Some(url) = &live_url {
+                    let _ = webview.load_url(url);
+                }
+                self.web.loaded = Some(target_key);
             }
             return;
         }
@@ -189,22 +212,35 @@ impl CardView {
             return;
         }
         self.web.starting = true;
+        let transparent = html_page.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(parent) = cx.update(|window, _| wry::raw_window_handle::HasWindowHandle::window_handle(window).map(|h| ParentWindow(h.as_raw()))) else {
                 return;
             };
-            // Sandboxed as in the chat (the page's own CSP): it never navigates away or opens windows.
-            let first = std::sync::atomic::AtomicBool::new(true);
             let built = parent.map_err(|e| e.to_string()).and_then(|parent| {
-                wry::WebViewBuilder::new()
-                    .with_html(page.clone())
-                    .with_navigation_handler(move |_| first.swap(false, std::sync::atomic::Ordering::SeqCst))
-                    .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-                    .with_transparent(true)
-                    .with_background_color((0, 0, 0, 0))
+                let bounds = wry::Rect { position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(), size: wry::dpi::LogicalSize::new(1.0, 1.0).into() };
+                let builder = if let Some(page) = html_page {
+                    // Sandboxed as in the chat (the page's own CSP): never navigates away or opens windows.
+                    let first = std::sync::atomic::AtomicBool::new(true);
+                    wry::WebViewBuilder::new()
+                        .with_html(page)
+                        .with_navigation_handler(move |_| first.swap(false, std::sync::atomic::Ordering::SeqCst))
+                        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                        .with_transparent(true)
+                        .with_background_color((0, 0, 0, 0))
+                } else {
+                    // Live website: allow normal http(s) navigation inside the card while respecting "Alles lokal".
+                    let url = live_url.unwrap_or_default();
+                    wry::WebViewBuilder::new()
+                        .with_url(url)
+                        .with_navigation_handler(|nav| crate::desktop::cards::check_web_url(&nav).is_ok())
+                        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                        .with_transparent(false)
+                };
+                builder
                     .with_focused(false)
                     .with_devtools(cfg!(debug_assertions))
-                    .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(), size: wry::dpi::LogicalSize::new(1.0, 1.0).into() })
+                    .with_bounds(bounds)
                     .build_as_child(&parent)
                     .map_err(|e| e.to_string())
             });
@@ -212,11 +248,13 @@ impl CardView {
                 this.web.starting = false;
                 match built {
                     Ok(webview) => {
-                        // Also disables `drawsBackground` on the WKWebView instance itself and
-                        // keeps `underPageBackgroundColor` clear on macOS.
-                        let _ = webview.set_background_color((0, 0, 0, 0));
+                        if transparent {
+                            // Also disables `drawsBackground` on the WKWebView instance itself and
+                            // keeps `underPageBackgroundColor` clear on macOS.
+                            let _ = webview.set_background_color((0, 0, 0, 0));
+                        }
                         this.web.webview = Some(webview);
-                        this.web.loaded = Some(page);
+                        this.web.loaded = Some(target_key);
                     }
                     Err(e) => this.web.failed = Some(format!("Can't show the page here: {e}")),
                 }
@@ -242,10 +280,12 @@ impl CardView {
         });
     }
 
-    /// An HTML card's body: just the transparent room the live webview fills (no permanent chrome).
+    /// An HTML or live web card's body: transparent with zero chrome for `Html`, framed opaque surface for `Web`.
     fn live_page(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let measure = cx.entity();
+        let is_web = matches!(self.body, Body::Web(_));
         div().relative().size_full().min_h_0().overflow_hidden()
+            .when(is_web, |d| d.bg(c.panel).when(!self.model.fullscreen, |d| d.rounded_lg().border_1().border_color(c.edge)))
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -310,6 +350,7 @@ impl CardView {
                 crate::ui::media::request_snapshot(&key, page, width, theme, cx);
                 crate::ui::media::html_row(&self.env(c, width, height, cx), &key, page, true)
             }
+            Body::Web(_) => div().into_any_element(),
             Body::Text(markdown) => {
                 let heading = self.model.content.spec["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                 div().w_full().rounded_lg().px_2p5().py_2().bg(alpha(c.panel, 0.72)).text_size(px(13.0)).text_color(c.fg)
@@ -377,7 +418,7 @@ impl Render for CardView {
         let phase = self.draw_started.map(|t| draw_phase(t.elapsed().as_secs_f32() * 1000.0));
         if phase.is_some_and(|p| p.t < 1.0) { window.request_animation_frame() } else { self.draw_started = None }
         let live = match &self.body {
-            Body::Html(_) => {
+            Body::Html(_) | Body::Web(_) => {
                 if self.draw_started.is_none() {
                     self.sync_web(window, cx);
                 }
@@ -402,9 +443,17 @@ impl Render for CardView {
                 .child(div().id("card-body").size_full().when(scroll, |d| d.overflow_y_scroll()).when(!scroll, |d| d.flex().flex_col()).child(content))
         } else {
             let pinned = self.model.pinned;
-            // Reports and pictures say what they are themselves; HTML cards have no permanent chrome,
-            // so their title appears in the hover header.
-            let title = matches!(self.model.content.kind, Kind::Card | Kind::Text | Kind::Html).then(|| self.model.content.title());
+            let web_url = match &self.body {
+                Body::Web(url) => Some(url.clone()),
+                _ => None,
+            };
+            // Reports and pictures say what they are themselves; HTML and web cards show their
+            // title/domain in the hover header.
+            let title = matches!(self.model.content.kind, Kind::Card | Kind::Text | Kind::Html | Kind::Web).then(|| self.model.content.title());
+            let open_ext = web_url.map(|url| {
+                self.button(c, "card-open", (IconName::ExternalLink, c.muted), "Open in browser", CardAct::Open(url), cx)
+                    .opacity(0.0).group_hover("card", |s| s.opacity(1.0))
+            });
             let pin = self.button(c, "card-pin", (IconName::Pin, if pinned { c.accent } else { c.muted }), if pinned { "Unpin" } else { "Pin" }, CardAct::Pin, cx)
                 .opacity(0.0).group_hover("card", |s| s.opacity(1.0));
             let close = self.button(c, "card-close", (IconName::X, c.muted), "Close", CardAct::Close, cx).opacity(0.0).group_hover("card", |s| s.opacity(1.0));
@@ -420,7 +469,9 @@ impl Render for CardView {
                 .rounded_lg()
                 .group_hover("card", move |s| s.bg(alpha(c.panel, 0.82)))
                 .cursor(CursorStyle::OpenHand)
+                .when(self.model.content.kind == Kind::Web, |d| d.child(div().flex().items_center().text_color(c.muted).opacity(0.0).group_hover("card", |s| s.opacity(1.0)).child(Icon::new(IconName::Globe).size(px(12.0)))))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c.muted).opacity(0.0).group_hover("card", |s| s.opacity(1.0)).children(title))
+                .children(open_ext)
                 .child(pin)
                 .child(close)
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {

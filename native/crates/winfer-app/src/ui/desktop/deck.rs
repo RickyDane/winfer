@@ -20,9 +20,10 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
     let screen = json!({ "type": "string", "description": "Screen number from desktop_list (1 = primary), or \"primary\"" });
     let id = json!({ "type": "string", "description": "Card id from desktop_list (c1, …)" });
     vec![
-        json!({ "name": "desktop_show", "description": format!("Show a card or independent graphic on the user's desktop: a transparent, borderless window floating over their apps. Use it when they want something on their screen or desktop rather than in the chat. kind and spec: chart (visualize's input: title, blocks), card (title, text as markdown), text (text), image (path or url, caption), html (html, title, height; as show_html). Desktop HTML cards are transparent by default (html, body {{ background: transparent; }} — don't add an opaque dark background unless requested, so the graphics float directly on the desktop). Set fullscreen: true when the user wants independent graphics, particles, HUDs, or visualizations drawn freely across the whole desktop rather than inside a small window (click_through defaults to true for fullscreen so clicks pass straight through to apps; set click_through: false for interactive fullscreen graphics). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, size, width, height, fullscreen, click_through, pin, ttl) to show on the desktop. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
-            "kind": { "type": "string", "enum": ["chart", "card", "image", "html", "text"] },
-            "spec": { "type": "object", "description": "The content, by kind" },
+        json!({ "name": "desktop_show", "description": format!("Show a card, live web page, or independent graphic on the user's desktop: a borderless window floating over their apps. Use it when they want something on their screen or desktop rather than in the chat. kind and spec: web (url: \"https://...\", optional title/width/height — opens a real live web page; NEVER wrap external URLs in a sandboxed html card or iframe), chart (visualize's input: title, blocks), card (title, text as markdown), text (text), image (path or url, caption), html (html, title, height; sandboxed inline HTML/CSS/JS as show_html). Desktop HTML cards are transparent by default (html, body {{ background: transparent; }} — don't add an opaque dark background unless requested, so the graphics float directly on the desktop). Set fullscreen: true when the user wants independent graphics, particles, HUDs, or visualizations drawn freely across the whole desktop rather than inside a small window (click_through defaults to true for fullscreen so clicks pass straight through to apps; set click_through: false for interactive fullscreen graphics). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, size, width, height, fullscreen, click_through, pin, ttl) and automatically route to the desktop in Jarvis bubble mode. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
+            "kind": { "type": "string", "enum": ["chart", "card", "image", "html", "web", "text"] },
+            "spec": { "type": "object", "description": "The content, by kind (for kind: \"web\", { url: \"https://...\", title? })" },
+            "url": { "type": "string", "description": "Shortcut URL for kind: \"web\" (http:// or https://)" },
             "position": position.clone(),
             "screen": screen.clone(),
             "size": { "description": "{ w, h } in points (up to the screen's full size), or \"full\" to fill the screen's usable area (maximize); default: fits the content", "anyOf": [{ "type": "object", "properties": { "w": { "type": "number" }, "h": { "type": "number" } } }, { "type": "string", "enum": ["full"] }] },
@@ -147,19 +148,68 @@ impl Root {
         })
     }
 
-    /// Makes cards of the conductor's new visual calls with `target: "desktop"`.
+    /// Opens a live URL on the desktop as a floating `Kind::Web` card (used by `open_url` in
+    /// Jarvis bubble mode when the main winfer UI isn't active).
+    pub(in crate::ui) fn desktop_open_url(&mut self, url: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+        if !desktop::platform().supported() {
+            return Err(UNAVAILABLE.into());
+        }
+        self.load_cards();
+        let url = cards::check_web_url(url)?;
+        let content = Content::new(Kind::Web, &json!({ "url": url, "title": a["title"] }))?;
+        let options = cards::parse_options(a).unwrap_or(Options {
+            placing: Placing::default(),
+            pin: false,
+            ttl: cards::DEFAULT_TTL,
+            fullscreen: false,
+            click_through: false,
+        });
+        self.add_card(content, &options, cx)
+    }
+
+    /// Shows a visual file's [`Wanted`] as a desktop card (used by `open_file` in Jarvis bubble mode).
+    pub(in crate::ui) fn desktop_show_wanted(&mut self, wanted: Wanted, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Result<String, String>, &mut Context<Self>) + 'static) {
+        if !desktop::platform().supported() {
+            done(self, Err(UNAVAILABLE.into()), cx);
+            return;
+        }
+        self.load_cards();
+        let options = Options {
+            placing: Placing::default(),
+            pin: false,
+            ttl: cards::DEFAULT_TTL,
+            fullscreen: false,
+            click_through: false,
+        };
+        match wanted {
+            Wanted::Content(content) => {
+                let result = self.add_card(content, &options, cx);
+                done(self, result, cx);
+            }
+            Wanted::Image(spec) => self.add_image(spec, options, cx, done),
+        }
+    }
+
+    /// Makes cards of the conductor's new visual calls with `target: "desktop"`, or ALL visual
+    /// calls (`visualize`, `show_image`, `show_html`) automatically while Jarvis bubble mode is
+    /// active and the main winfer UI isn't focused.
     pub(in crate::ui) fn cards_from_chat(&mut self, cx: &mut Context<Self>) {
         if !desktop::platform().supported() {
             return;
         }
         let Some(model) = self.home_model(CONDUCTOR) else { return };
         let since = self.desktop.deck.since;
-        let new: Vec<_> = cards::chat_calls(&model.read(cx).state.items, since)
+        let default_desktop = self.bubble_routes_to_desktop();
+        let items = &model.read(cx).state.items;
+        let seen_now: Vec<(String, u64)> = cards::visual_calls(items, since).map(|(k, _)| k).filter(|k| !self.desktop.deck.seen.contains(k)).collect();
+        let new: Vec<_> = cards::chat_calls(items, since, default_desktop)
             .filter(|(key, _)| !self.desktop.deck.seen.contains(key))
-            .filter_map(|(key, item)| Some((key, cards::of_chat(item)?)))
+            .filter_map(|(key, item)| Some((key, cards::of_chat_with(item, default_desktop)?)))
             .collect();
-        for (key, (wanted, options)) in new {
+        for key in seen_now {
             self.desktop.deck.seen.insert(key);
+        }
+        for (_, (wanted, options)) in new {
             self.load_cards();
             let failed = |this: &mut Self, result: Result<String, String>, cx: &mut Context<Self>| {
                 if let Err(e) = result {
@@ -215,6 +265,10 @@ impl Root {
     }
 
     fn add_card(&mut self, content: Content, options: &Options, cx: &mut Context<Self>) -> Result<String, String> {
+        if content.kind == Kind::Web {
+            let url = content.spec["url"].as_str().unwrap_or_default();
+            cards::check_web_url(url)?;
+        }
         self.refresh_screens(cx);
         let screens = self.desktop.screens.clone();
         let prefs = self.desktop_prefs(cx);
@@ -581,7 +635,9 @@ mod tests {
         assert!(desc.contains("background: transparent"), "{desc}");
         assert!(desc.contains("fullscreen: true"), "{desc}");
         let props = &show["inputSchema"]["properties"];
-        for key in ["fullscreen", "click_through", "width", "height"] {
+        let kinds = props["kind"]["enum"].as_array().unwrap();
+        assert!(kinds.iter().any(|k| k == "web"), "missing web kind: {kinds:?}");
+        for key in ["url", "fullscreen", "click_through", "width", "height"] {
             assert!(props.get(key).is_some(), "missing property {key}");
         }
     }
