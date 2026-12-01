@@ -276,6 +276,19 @@ impl Turn {
         Self { request: fold(user_request), tainted: false }
     }
 
+    /// Appends a steering message from the user into the running turn, preserving both the
+    /// earlier request's words and any untrusted-content taint.
+    pub fn append(&mut self, user_request: &str) {
+        let extra = fold(user_request);
+        if extra.is_empty() {
+            return;
+        }
+        if !self.request.is_empty() {
+            self.request.push('\n');
+        }
+        self.request.push_str(&extra);
+    }
+
     /// Notes a tool result the model got; untrusted kinds taint the turn.
     pub fn note_tool_result(&mut self, tool: &str) {
         if reads_untrusted(tool) {
@@ -553,5 +566,17 @@ mod tests {
         let short = Turn::new("open github");
         assert!(short.derives(&tool("open_url", json!({ "url": "https://github.com/" }))));
         assert!(!short.derives(&tool("open_url", json!({ "url": "https://github.com/evil/phish" }))));
+    }
+
+    #[test]
+    fn steering_turn_preserves_earlier_request_and_taint() {
+        let mut turn = Turn::new("open github.com");
+        turn.note_tool_result("browser_snapshot");
+        assert!(turn.is_tainted());
+        turn.append("and check my calendar and open linear.app");
+        assert!(turn.is_tainted(), "steering a running turn must not wash away untrusted taint");
+        assert!(turn.derives(&tool("open_url", json!({ "url": "https://github.com" }))));
+        assert!(turn.derives(&tool("open_url", json!({ "url": "https://linear.app" }))));
+        assert!(!turn.derives(&tool("open_url", json!({ "url": "https://evil.example" }))));
     }
 }

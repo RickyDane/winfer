@@ -21,9 +21,10 @@ pub use segment::Utterance;
 pub enum Event {
     /// Listening for the phrase (again).
     Waiting,
-    /// The phrase: `request` is what came after it so far. The only event that lets a request
+    /// The phrase: `request` is what came after it so far; `interrupted` is true when winfer
+    /// was actively speaking and silenced for this capture. The only event that lets a request
     /// leave the machine.
-    Woke { request: String },
+    Woke { request: String, interrupted: bool },
     /// The user talked over winfer: its playback stopped; listening (locally) for the phrase.
     BargeIn,
     /// A barge-in ended without the phrase.

@@ -34,13 +34,19 @@ pub fn origin(text: &str) -> Origin {
     }
 }
 
+/// Whether `item` is part of the model's answer (as opposed to a user message or an informational
+/// notice like "OpenCode takes this after the current turn."). Error notices end a turn.
+fn is_reply(item: &Item) -> bool {
+    matches!(item, Item::Text { .. } | Item::Reasoning { .. } | Item::Tool { .. } | Item::Worked { .. } | Item::Notice { error: true, .. })
+}
+
 /// The turn that just ended: the index of the message it answered (the latest one with something
 /// after it) and where its answer stops (the next message, sent while Home worked, or the end).
 pub fn ended_turn(items: &[Item]) -> Option<(usize, usize)> {
     let users: Vec<usize> = items.iter().enumerate().filter(|(_, i)| matches!(i, Item::User { .. })).map(|(n, _)| n).collect();
     users.iter().enumerate().rev().find_map(|(n, &u)| {
         let end = users.get(n + 1).copied().unwrap_or(items.len());
-        (end > u + 1).then_some((u, end))
+        items[u + 1..end].iter().any(is_reply).then_some((u, end))
     })
 }
 
@@ -52,9 +58,10 @@ pub fn origin_at(items: &[Item], index: usize) -> Option<Origin> {
     }
 }
 
-/// Whether a voice request is still waiting for Home (nothing after it but other messages).
+/// Whether a voice request is still waiting for Home (nothing after it but other messages or
+/// informational notices).
 pub fn voice_waiting(items: &[Item]) -> bool {
-    let answered = items.iter().rposition(|i| !matches!(i, Item::User { .. })).map_or(0, |n| n + 1);
+    let answered = items.iter().rposition(is_reply).map_or(0, |n| n + 1);
     items[answered..].iter().any(|i| matches!(i, Item::User { text, .. } if origin(text) == Origin::Voice))
 }
 
@@ -162,18 +169,27 @@ impl ReplyStream {
 pub struct Conversation {
     /// A voice request is waiting for its answer (asked, and no turn answering it has ended).
     open: bool,
-    /// The answer being spoken; None once the user talked over it (nothing more is said until the
-    /// next request).
+    /// The answer being spoken; None once cut (explicitly stopped/dismissed: nothing more is said
+    /// until the next request).
     stream: Option<ReplyStream>,
+    /// True while the user is speaking an additional input: new reply pieces are buffered in
+    /// `held` instead of played into the microphone, and spoken once resumed (or dropped if cut).
+    holding: bool,
+    /// Reply pieces produced while `holding` was true.
+    held: Vec<String>,
 }
 
 /// What to do about a request just added to Home's chat.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Asked {
-    /// Play the instant acknowledgement (only when Home isn't already on a voice request).
+    /// Play the instant acknowledgement (only when Home isn't already on a voice request and no
+    /// held reply pieces are about to be spoken).
     pub ack: bool,
     /// Its answer is spoken under a new barge-in mark and speaker session.
     pub fresh: bool,
+    /// Pieces of the ongoing answer buffered while the user spoke this request, to speak now
+    /// under the (refreshed) mark.
+    pub pieces: Vec<String>,
 }
 
 /// A conductor turn ended.
@@ -185,42 +201,80 @@ pub struct TurnEnd {
     pub pieces: Vec<String>,
     /// A voice request is still waiting (sent while Home worked).
     pub waiting: bool,
-    /// The user talked over the answer.
+    /// The answer was explicitly cut (stopped/dismissed).
     pub cut: bool,
+    /// Speaking is currently held while the user speaks another input.
+    pub holding: bool,
 }
 
 impl Conversation {
-    /// A voice request was added to Home's chat (`items` include it). `cut`: the user talked over
-    /// Jarvis since the answer being spoken started.
-    pub fn asked(&mut self, items: &[Item], cut: bool) -> Asked {
-        let ack = !self.open;
+    /// A voice request was added to Home's chat (`items` include it). `stopped`: playback was
+    /// silenced since the current answer's mark (e.g. while listening to this request), so a new
+    /// playback mark and speaker session are needed — without dropping the ongoing answer.
+    pub fn asked(&mut self, items: &[Item], stopped: bool) -> Asked {
+        let was_open = self.open;
+        let was_holding = std::mem::take(&mut self.holding);
+        let pieces = std::mem::take(&mut self.held);
         self.open = true;
-        let fresh = ack || cut || self.stream.is_none();
-        if fresh {
+        let keep_stream = self.stream.is_some() && (was_open || !pieces.is_empty());
+        if !keep_stream {
             // What Home had written by now isn't part of this answer.
             self.stream = Some(ReplyStream::muting(items.iter().filter(|i| matches!(i, Item::Text { .. })).map(Item::key)));
         }
-        Asked { ack, fresh }
+        let ack = !was_open && pieces.is_empty();
+        let fresh = !keep_stream || stopped || was_holding;
+        Asked { ack, fresh, pieces }
     }
 
-    /// The user talked over Jarvis: nothing more of the answer is said.
+    /// Pauses speaking while the user gives another voice input: new reply pieces are buffered
+    /// instead of spoken into the microphone, without cutting the ongoing answer.
+    pub fn hold(&mut self) {
+        if self.stream.is_some() {
+            self.holding = true;
+        }
+    }
+
+    /// Whether speaking is currently held while the user speaks another input.
+    pub fn holding(&self) -> bool {
+        self.holding
+    }
+
+    /// Ends a hold (the user steered, or said nothing without interrupting speech): returns any
+    /// pieces buffered while listening so they can be spoken now.
+    pub fn resume(&mut self) -> Vec<String> {
+        self.holding = false;
+        std::mem::take(&mut self.held)
+    }
+
+    /// Explicit stop/dismissal/cancel: nothing more of the answer is said, and buffered pieces
+    /// are dropped.
     pub fn cut(&mut self) {
         self.stream = None;
+        self.holding = false;
+        self.held.clear();
     }
 
-    /// Home's chat changed: the pieces of the answer to speak now.
-    pub fn changed(&mut self, items: &[Item], cut: bool) -> Vec<String> {
-        if cut {
-            self.cut();
+    /// Home's chat changed: the pieces of the answer to speak now. `stopped`: playback was
+    /// silenced since the current answer's mark, so hold new pieces instead of dropping the stream
+    /// or sending them to a stale mark.
+    pub fn changed(&mut self, items: &[Item], stopped: bool) -> Vec<String> {
+        if stopped {
+            self.hold();
         }
         let Some(stream) = self.stream.as_mut() else { return Vec::new() };
         let texts = voice_replies(items, stream.following());
-        stream.feed(texts)
+        let pieces = stream.feed(texts);
+        if self.holding {
+            self.held.extend(pieces);
+            Vec::new()
+        } else {
+            pieces
+        }
     }
 
     /// A conductor turn ended (`items`: Home's chat by then).
-    pub fn turn_ended(&mut self, items: &[Item], cut: bool) -> TurnEnd {
-        let mut pieces = self.changed(items, cut);
+    pub fn turn_ended(&mut self, items: &[Item], stopped: bool) -> TurnEnd {
+        let mut pieces = self.changed(items, stopped);
         let origin = ended_turn(items).and_then(|(u, _)| origin_at(items, u));
         let waiting = voice_waiting(items);
         self.open = waiting;
@@ -228,9 +282,14 @@ impl Conversation {
         if origin == Some(Origin::Voice)
             && let Some(stream) = self.stream.as_mut()
         {
-            pieces.extend(stream.finish());
+            let rest = stream.finish();
+            if self.holding {
+                self.held.extend(rest);
+            } else {
+                pieces.extend(rest);
+            }
         }
-        TurnEnd { origin, pieces, waiting, cut }
+        TurnEnd { origin, pieces, waiting, cut, holding: self.holding }
     }
 
     /// Whether a voice request is waiting for its answer.
@@ -335,9 +394,10 @@ mod tests {
         fn new(items: Vec<Item>) -> Self {
             Self { items, c: Conversation::default(), said: Vec::new(), acks: 0 }
         }
-        fn ask(&mut self, key: &str, request: &str, cut: bool) -> Asked {
+        fn ask(&mut self, key: &str, request: &str, stopped: bool) -> Asked {
             self.items.push(user(key, &format!("{VOICE_PREFIX} {request}")));
-            let a = self.c.asked(&self.items, cut);
+            let a = self.c.asked(&self.items, stopped);
+            self.said.extend(a.pieces.iter().cloned());
             self.acks += a.ack as usize;
             a
         }
@@ -372,7 +432,7 @@ mod tests {
     #[test]
     fn a_voice_request_queued_behind_a_typed_turn() {
         let mut chat = Chat::new(vec![user("u1", "typed: refactor the api"), text("t1", "Looking at the api", true)]);
-        assert_eq!(chat.ask("u2", "welche Panes laufen?", false), Asked { ack: true, fresh: true });
+        assert_eq!(chat.ask("u2", "welche Panes laufen?", false), Asked { ack: true, fresh: true, pieces: Vec::new() });
         // The typed turn keeps writing; none of it is said.
         chat.grow("t1", "Looking at the api now. It has three routes.", true);
         let end = chat.end_turn();
@@ -384,7 +444,7 @@ mod tests {
         chat.grow("t2", "Drei Panes laufen, Sir. Eins wartet auf Sie.", true);
         let end = chat.end_turn();
         assert_eq!(end.origin, Some(Origin::Voice));
-        assert!(!end.waiting && !end.cut && !chat.c.open());
+        assert!(!end.waiting && !end.cut && !end.holding && !chat.c.open());
         assert_eq!(chat.said, ["Drei Panes laufen, Sir.", "Eins wartet auf Sie."]);
         assert_eq!(chat.acks, 1);
     }
@@ -395,7 +455,7 @@ mod tests {
         assert!(chat.ask("u1", "which agents run?", false).ack);
         chat.push(text("t1", "Two agents are running, sir. One", true));
         // A second request while Home is on the first: no second acknowledgement, same answer stream.
-        assert_eq!(chat.ask("u2", "and which model?", false), Asked { ack: false, fresh: false });
+        assert_eq!(chat.ask("u2", "and which model?", false), Asked { ack: false, fresh: false, pieces: Vec::new() });
         // The first answer keeps streaming after the second message: it's still said, to its end.
         chat.grow("t1", "Two agents are running, sir. One is building.", true);
         let end = chat.end_turn();
@@ -409,17 +469,17 @@ mod tests {
     }
 
     #[test]
-    fn talking_over_jarvis_then_asking_again_while_home_works() {
+    fn explicit_cut_then_asking_again_while_home_works() {
         let mut chat = Chat::new(Vec::new());
         assert!(chat.ask("u1", "summarize the tasks", false).ack);
         chat.push(text("t1", "Task 1 is merged. Task 2", true));
         assert_eq!(chat.said, ["Task 1 is merged."]);
-        // The user talks over it: the rest of that answer is dropped.
+        // Explicit dismissal/cut: the rest of that answer is dropped.
         chat.c.cut();
         chat.grow("t1", "Task 1 is merged. Task 2 failed twice.", true);
         assert_eq!(chat.said.len(), 1);
         // A new request while Home still works: no second acknowledgement, but its answer is said.
-        assert_eq!(chat.ask("u2", "stop, just the failures", false), Asked { ack: false, fresh: true });
+        assert_eq!(chat.ask("u2", "just the failures", false), Asked { ack: false, fresh: true, pieces: Vec::new() });
         chat.grow("t1", "Task 1 is merged. Task 2 failed twice. Task 3 is open.", true);
         let end = chat.end_turn();
         assert_eq!(end.origin, Some(Origin::Voice));
@@ -429,11 +489,148 @@ mod tests {
         assert!(!end.waiting && !end.cut);
         assert_eq!(chat.said, ["Task 1 is merged.", "Only Task 2 failed, sir."]);
         assert_eq!(chat.acks, 1);
-        // A barge-in noticed at the next change (the speaker was stopped) cuts as well.
-        assert!(chat.ask("u3", "and now?", false).ack);
-        chat.items.push(text("t3", "Nothing new. Really", true));
+    }
+
+    #[test]
+    fn steering_while_thinking_and_running_tools_speaks_combined_reply() {
+        let mut chat = Chat::new(Vec::new());
+        assert_eq!(chat.ask("u1", "show me a simulation of a black hole", false), Asked { ack: true, fresh: true, pieces: Vec::new() });
+        // Conductor is thinking and calling a tool.
+        chat.push(Item::Reasoning { key: "r1".into(), text: "Building black hole HTML".into(), streaming: false, started: 0, ended: Some(1) });
+        chat.push(Item::Tool { key: "tool1".into(), name: "show_html".into(), title: "Black hole".into(), input: serde_json::json!({}), output: String::new(), ok: None, diff: None, started: 1, ended: None });
+        // User triggers listening again (silencing any playback / wake cue) to steer the running turn.
+        chat.c.hold();
+        assert!(chat.c.holding());
+        assert_eq!(
+            chat.ask("u2", "Oh, and could you tell me what's next on my calendar?", true),
+            Asked { ack: false, fresh: true, pieces: Vec::new() }
+        );
+        assert!(!chat.c.holding());
+        // Conductor continues in the same turn: finishes tool1, checks calendar, and answers both.
+        chat.push(Item::Tool { key: "tool2".into(), name: "calendar_events".into(), title: "Calendar".into(), input: serde_json::json!({}), output: "3pm Standup".into(), ok: Some(true), diff: None, started: 2, ended: Some(3) });
+        chat.push(text("t1", "Your black hole simulation is open. Next on your calendar", true));
+        chat.grow("t1", "Your black hole simulation is open. Next on your calendar is Standup at 3.", true);
+        let end = chat.end_turn();
+        assert_eq!((end.origin, end.waiting, end.cut, end.holding), (Some(Origin::Voice), false, false, false));
+        assert!(!chat.c.open());
+        assert_eq!(chat.said, ["Your black hole simulation is open.", "Next on your calendar is Standup at 3."]);
+        assert_eq!(chat.acks, 1);
+    }
+
+    #[test]
+    fn steering_while_speaking_holds_during_capture_and_keeps_ongoing_reply() {
+        let mut chat = Chat::new(Vec::new());
+        assert!(chat.ask("u1", "show me a simulation of a black hole", false).ack);
+        chat.push(text("t1", "Your black hole simulation is open. You can drag", true));
+        assert_eq!(chat.said, ["Your black hole simulation is open."]);
+        // User triggers listening while Jarvis is actively speaking: audio stops and talk holds.
+        chat.c.hold();
+        // While the user is speaking their steer, t1 finishes streaming: buffered, not spoken into mic.
+        chat.grow("t1", "Your black hole simulation is open. You can drag to orbit the event horizon.", false);
+        assert_eq!(chat.said, ["Your black hole simulation is open."], "nothing spoken while listening");
+        // User finishes speaking the steer: stream is kept (t1 is not muted), held piece flushes under fresh mark.
+        let asked = chat.ask("u2", "Oh, and what's next on my calendar?", true);
+        assert_eq!(asked, Asked { ack: false, fresh: true, pieces: vec!["You can drag to orbit the event horizon.".into()] });
+        // Steered answer arrives in the same turn (or next) and is spoken cleanly.
+        chat.push(text("t2", "Next on your calendar is Design Review at 3.", false));
+        let end = chat.end_turn();
+        assert_eq!((end.origin, end.waiting, end.cut, end.holding), (Some(Origin::Voice), false, false, false));
+        assert_eq!(
+            chat.said,
+            ["Your black hole simulation is open.", "You can drag to orbit the event horizon.", "Next on your calendar is Design Review at 3."]
+        );
+        assert_eq!(chat.acks, 1);
+    }
+
+    #[test]
+    fn turn_ending_while_user_speaks_steer_speaks_both_answers_without_duplicate_ack() {
+        let mut chat = Chat::new(Vec::new());
+        assert!(chat.ask("u1", "show me a simulation of a black hole", false).ack);
+        chat.c.hold();
+        // Turn 1 finishes while the user is mid-sentence speaking their steer.
+        chat.push(text("t1", "Here is your black hole simulation.", false));
+        let end1 = chat.end_turn();
+        assert!(end1.pieces.is_empty(), "held while user is speaking");
+        assert!(end1.holding && !end1.cut && !end1.waiting);
+        // User finishes speaking Request 2: Turn 1's buffered answer flushes immediately (no "On it." ack),
+        // and Turn 2's answer follows cleanly without repeating t1.
+        let asked = chat.ask("u2", "what's next on my calendar?", true);
+        assert_eq!(asked, Asked { ack: false, fresh: true, pieces: vec!["Here is your black hole simulation.".into()] });
+        chat.push(text("t2", "Standup is at 3.", false));
+        let end2 = chat.end_turn();
+        assert_eq!((end2.origin, end2.waiting, end2.cut, end2.holding), (Some(Origin::Voice), false, false, false));
+        assert_eq!(chat.said, ["Here is your black hole simulation.", "Standup is at 3."]);
+        assert_eq!(chat.acks, 1);
+    }
+
+    #[test]
+    fn explicit_dismissal_cuts_held_and_ongoing_reply() {
+        let mut chat = Chat::new(Vec::new());
+        assert!(chat.ask("u1", "summarize the tasks", false).ack);
+        chat.push(text("t1", "Task 1 is merged. Task 2", true));
+        assert_eq!(chat.said, ["Task 1 is merged."]);
+        chat.c.hold();
+        chat.grow("t1", "Task 1 is merged. Task 2 failed twice.", true);
+        // User said "stop" (dismissal): cut drops buffered and future pieces.
+        chat.c.cut();
+        assert!(!chat.c.holding());
+        chat.grow("t1", "Task 1 is merged. Task 2 failed twice. Task 3 is open.", false);
+        let end = chat.end_turn();
+        assert!(end.cut && !end.holding && end.pieces.is_empty());
+        assert_eq!(chat.said, ["Task 1 is merged."]);
+    }
+
+    #[test]
+    fn quiet_capture_while_thinking_resumes_held_reply() {
+        let mut chat = Chat::new(Vec::new());
+        assert!(chat.ask("u1", "show me a black hole", false).ack);
+        chat.c.hold();
+        chat.push(text("t1", "Simulation is open. Ready to orbit", true));
+        assert!(chat.said.is_empty(), "buffered while listening");
+        // User said nothing without interrupting speech: resume flushes buffered pieces and continues streaming.
+        chat.said.extend(chat.c.resume());
+        assert_eq!(chat.said, ["Simulation is open."]);
+        chat.grow("t1", "Simulation is open. Ready to orbit.", false);
+        let end = chat.end_turn();
+        assert!(!end.cut && !end.holding);
+        assert_eq!(chat.said, ["Simulation is open.", "Ready to orbit."]);
+    }
+
+    #[test]
+    fn stopped_signal_before_woke_holds_instead_of_cutting() {
+        let mut chat = Chat::new(Vec::new());
+        assert!(chat.ask("u1", "show me a black hole", false).ack);
+        // Audio thread stopped playback before Event::Woke reached the UI thread.
+        chat.items.push(text("t1", "Here is the simulation. Enjoy", true));
         assert!(chat.c.changed(&chat.items, true).is_empty());
-        assert!(chat.c.turn_ended(&chat.items, false).cut);
+        assert!(chat.c.holding());
+        // Steer arrives: t1 is NOT cut/muted, buffered sentence flushes under fresh mark.
+        let asked = chat.ask("u2", "and my calendar?", true);
+        assert_eq!(asked, Asked { ack: false, fresh: true, pieces: vec!["Here is the simulation.".into()] });
+        chat.grow("t1", "Here is the simulation. Enjoy the view.", false);
+        chat.push(text("t2", "Nothing on your calendar.", false));
+        let end = chat.end_turn();
+        assert!(!end.cut && !end.waiting);
+        assert_eq!(chat.said, ["Here is the simulation.", "Enjoy the view.", "Nothing on your calendar."]);
+    }
+
+    #[test]
+    fn informational_steer_notice_keeps_voice_waiting() {
+        let items = [
+            user("u1", "User (via voice): black hole"),
+            text("t1", "Simulation ready.", false),
+            user("u2", "User (via voice): calendar?"),
+            Item::Notice { key: "n1".into(), text: "OpenCode takes this after the current turn.".into(), error: false },
+        ];
+        assert_eq!(ended_turn(&items), Some((0, 2)));
+        assert!(voice_waiting(&items), "informational steer notice must not close the waiting voice turn");
+        // Error notices still end a turn so voice_waiting cannot hang.
+        let errored = [
+            user("u1", "User (via voice): black hole"),
+            Item::Notice { key: "e1".into(), text: "Backend error".into(), error: true },
+        ];
+        assert_eq!(ended_turn(&errored), Some((0, 2)));
+        assert!(!voice_waiting(&errored));
     }
 
     #[test]

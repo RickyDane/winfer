@@ -175,6 +175,10 @@ impl Root {
         }
     }
 
+    pub(super) fn listen_following(&self) -> bool {
+        self.listen.session.following(Instant::now())
+    }
+
     /// Continuous listening heard something.
     pub(super) fn listen_heard(&mut self, u: crate::wake::Utterance, cx: &mut Context<Self>) {
         if self.listen_mode(cx) != Mode::Continuous || mic::muted() || self.listen_held().is_some() {
@@ -201,20 +205,24 @@ impl Root {
             eprintln!("[listen] {:.1} s of speech → {what} (threshold {})", u.elapsed, prefs.threshold(context.clock));
         }
         match heard {
-            Heard::Nothing => {}
+            Heard::Nothing => self.voice_capture_empty(cx),
             Heard::Command(Spoken::Switch(mode)) => {
+                self.voice_capture_empty(cx);
                 if mode != Mode::Continuous {
                     self.set_listen_mode(mode, cx);
                     crate::wake::cue();
                 }
             }
             Heard::Command(Spoken::Unwatch(how)) => {
+                self.voice_capture_empty(cx);
                 self.pause_watching(how, cx);
                 crate::wake::cue();
             }
             Heard::Command(Spoken::NotYou) => {
                 if self.listen_correctable() || self.listen.session.offer.is_some() {
                     self.listen_not_you(cx);
+                } else {
+                    self.voice_capture_empty(cx);
                 }
             }
             Heard::Stop => {
@@ -223,7 +231,7 @@ impl Root {
                 }
             }
             Heard::Attention => {
-                crate::playback::stop_all();
+                self.voice_attention();
                 crate::wake::cue();
             }
             Heard::Answer { text, score, signals } => {
@@ -232,18 +240,20 @@ impl Root {
                 if authority == Authority::Full
                     && let Some(command) = winfer_core::observe::command::command(&text)
                 {
+                    self.voice_capture_empty(cx);
                     self.observe_command(command, cx);
                     crate::wake::cue();
                     return cx.notify();
                 }
                 // Something overheard never joins (or narrows) work already running: offered.
-                if authority == Authority::AnswerOnly && self.orchestrator_step(cx).is_some() {
+                if authority == Authority::AnswerOnly && (self.orchestrator_step(cx).is_some() || self.voice_facts().waiting) {
+                    self.voice_capture_empty(cx);
                     self.listen.session.offer = Some(Offer { text, score, signals, shadow: false, at: Instant::now() });
                 } else {
                     self.listen_submit(&text, score, signals, authority, cx);
                 }
             }
-            Heard::Offered => {}
+            Heard::Offered => self.voice_capture_empty(cx),
         }
         cx.notify();
     }

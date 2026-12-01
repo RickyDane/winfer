@@ -1005,7 +1005,10 @@ impl Root {
         }
         let model = self.conductor(cx)?;
         self.memory_context(cx);
-        let busy = model.read(cx).state.busy;
+        let busy = {
+            let st = &model.read(cx).state;
+            st.busy || crate::voice::stream::voice_waiting(&st.items)
+        };
         match authority {
             // Asked in the user's own right: a narrowed turn it joins may act again.
             Authority::Full => self.listen_unrestrict(cx),

@@ -128,17 +128,23 @@ impl Root {
                 self.wake_request(None, window, cx);
                 self.wake.state = WakeState::Paused(why);
             }
-            // Playback stopped; nothing is handed on unless the phrase follows (then `Woke`).
-            Event::BargeIn => self.wake.state = WakeState::Heard,
+            // Playback stopped; nothing is handed on unless a request follows.
+            Event::BargeIn => {
+                if !self.wake.running.as_ref().is_some_and(|w| w.continuous) {
+                    self.wake.state = WakeState::Heard;
+                }
+                self.voice_wake_barge_in();
+            }
             Event::Released => {
                 if !self.wake.woke {
                     self.wake.state = WakeState::Waiting;
+                    self.voice_capture_empty(cx);
                 }
             }
-            Event::Woke { request } => {
+            Event::Woke { request, interrupted } => {
                 self.wake.state = WakeState::Heard;
                 self.wake.woke = true;
-                self.voice_woke(&request, cx);
+                self.voice_woke(&request, interrupted, cx);
                 self.wake.heard = request;
             }
             Event::Heard(text) => {
@@ -165,12 +171,16 @@ impl Root {
     /// The request after the phrase is over (`None`: cut short, with what was heard so far): to
     /// Jarvis, which hands it to Home.
     fn wake_request(&mut self, text: Option<String>, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.wake.state == WakeState::Heard {
+        let was_heard = self.wake.state == WakeState::Heard;
+        if was_heard {
             self.wake.state = WakeState::Waiting;
         }
         let heard = std::mem::take(&mut self.wake.heard);
         // A barge-in without the phrase is never handed on.
         if !std::mem::take(&mut self.wake.woke) {
+            if was_heard {
+                self.voice_capture_empty(cx);
+            }
             return;
         }
         let text = text.unwrap_or(heard);
