@@ -25,7 +25,7 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
             "spec": { "type": "object", "description": "The content, by kind" },
             "position": position.clone(),
             "screen": screen.clone(),
-            "size": { "type": "object", "properties": { "w": { "type": "number" }, "h": { "type": "number" } }, "description": "In points; default: fits the content" },
+            "size": { "description": "{ w, h } in points (limited to the screen), or \"full\" to fill the screen's usable area (maximize); default: fits the content", "anyOf": [{ "type": "object", "properties": { "w": { "type": "number" }, "h": { "type": "number" } } }, { "type": "string", "enum": ["full"] }] },
             "pin": { "type": "boolean", "description": "Keep it until closed, also after a restart" },
             "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) }
         }, "required": ["kind", "spec"] } }),
@@ -34,8 +34,9 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
             "id": id.clone(),
             "all_unpinned": { "type": "boolean" }
         } } }),
-        json!({ "name": "desktop_move", "description": "Move a desktop card to a position, another screen (\"put the chart on the second screen\") or both.", "inputSchema": { "type": "object", "properties": {
-            "id": id, "position": position, "screen": screen
+        json!({ "name": "desktop_move", "description": "Move or resize a desktop card: a position, another screen (\"put the chart on the second screen\"), a size; size \"full\" with position \"center\" maximizes it.", "inputSchema": { "type": "object", "properties": {
+            "id": id, "position": position, "screen": screen,
+            "size": { "description": "{ w, h } in points (limited to the screen), or \"full\" to fill the screen's usable area", "anyOf": [{ "type": "object", "properties": { "w": { "type": "number" }, "h": { "type": "number" } } }, { "type": "string", "enum": ["full"] }] }
         }, "required": ["id"] } }),
     ]
 }

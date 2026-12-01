@@ -16,8 +16,9 @@ pub const LIMIT: usize = 8;
 /// How long an unpinned card stays, in seconds.
 pub const DEFAULT_TTL: u64 = 600;
 const TTL_RANGE: (u64, u64) = (5, 24 * 3600);
-const WIDTHS: (f64, f64) = (200.0, 1200.0);
-const HEIGHTS: (f64, f64) = (100.0, 1000.0);
+/// A card's size limits in points; the screen's usable area limits it further when it's placed.
+const WIDTHS: (f64, f64) = (200.0, 10_000.0);
+const HEIGHTS: (f64, f64) = (100.0, 10_000.0);
 /// The most characters a text card holds.
 const MAX_TEXT: usize = 20_000;
 /// A card's title bar, and the space around its content.
@@ -216,6 +217,8 @@ pub(super) fn screen_ref(v: &Value) -> Result<ScreenRef, String> {
 
 pub fn parse_placing(a: &Value) -> Result<Placing, String> {
     let size = match &a["size"] {
+        // As big as the screen's usable area (placing makes it fit).
+        Value::String(s) if ["full", "max", "maximized", "maximize", "fullscreen", "screen"].contains(&s.trim().to_ascii_lowercase().as_str()) => json!({ "w": WIDTHS.1, "h": HEIGHTS.1 }),
         Value::String(s) if s.trim_start().starts_with('{') => serde_json::from_str(s).unwrap_or(Value::Null),
         v => v.clone(),
     };
@@ -227,7 +230,7 @@ pub fn parse_placing(a: &Value) -> Result<Placing, String> {
         number(v).map(|n| Some(n.round().clamp(min, max))).ok_or_else(|| format!("`size.{short}` is a number of points"))
     };
     if given(&size) && !size.is_object() {
-        return Err("`size` is { w, h } in points".into());
+        return Err("`size` is { w, h } in points, or \"full\" for the whole screen".into());
     }
     Ok(Placing {
         spot: Some(&a["position"]).filter(|v| given(v)).map(spot).transpose()?,
@@ -285,8 +288,8 @@ pub fn parse_close(a: &Value) -> Result<Close, String> {
 pub fn parse_move(a: &Value) -> Result<(u32, Placing), String> {
     let id = parse_id(&a["id"]).ok_or("`id` is a card from desktop_list")?;
     let placing = parse_placing(a)?;
-    if placing.spot.is_none() && placing.screen.is_none() {
-        return Err("Give `position`, `screen` or both.".into());
+    if placing.spot.is_none() && placing.screen.is_none() && placing.width.is_none() && placing.height.is_none() {
+        return Err("Give `position`, `screen`, `size` or more of them.".into());
     }
     Ok((id, placing))
 }
@@ -537,7 +540,9 @@ mod tests {
         assert_eq!(o, Options { placing: Placing::default(), pin: false, ttl: DEFAULT_TTL });
         let (wanted, o) = parse_show(&json!({ "kind": "image", "spec": "shot.png", "position": "top-right", "screen": "2", "size": { "w": 9000, "height": "300" }, "pin": true, "ttl": 1 })).unwrap();
         assert!(matches!(wanted, Wanted::Image(i) if i.shown() == "shot.png"));
-        assert_eq!(o.placing, Placing { spot: Some(Spot::Anchor(Anchor { x: 1, y: -1 })), screen: Some(ScreenRef::Number(2)), width: Some(1200.0), height: Some(300.0) });
+        assert_eq!(o.placing, Placing { spot: Some(Spot::Anchor(Anchor { x: 1, y: -1 })), screen: Some(ScreenRef::Number(2)), width: Some(9000.0), height: Some(300.0) });
+        let full = parse_placing(&json!({ "size": "full", "position": "center" })).unwrap();
+        assert_eq!((full.width, full.height), (Some(WIDTHS.1), Some(HEIGHTS.1)));
         assert_eq!((o.pin, o.ttl), (true, TTL_RANGE.0));
         for bad in [json!({}), json!({ "kind": "movie", "spec": "x" }), json!({ "kind": "text" }), json!({ "kind": "text", "spec": "x", "ttl": -3 }), json!({ "kind": "text", "spec": "x", "position": "middle-ish" }), json!({ "kind": "text", "spec": "x", "size": "big" })] {
             assert!(parse_show(&bad).is_err(), "{bad}");
