@@ -41,6 +41,14 @@ public func wfSpeechRequireLocal(_ require: Bool) {
     audioQueue.async { speechRequireLocal = require }
 }
 
+@_cdecl("wf_system_locale_is_german")
+public func wfSystemLocaleIsGerman() -> Bool {
+    if let first = Locale.preferredLanguages.first?.lowercased() {
+        return first.hasPrefix("de")
+    }
+    return Locale.current.identifier.lowercased().hasPrefix("de")
+}
+
 /// The speech language's recognizers, the one to hear live first: two in auto when this Mac has
 /// both languages on the device, else one. For the wake listener (`wake`) they must work on the
 /// device; dictation may fall back to Apple's service. Empty when there's none. On `audioQueue`.

@@ -192,6 +192,10 @@ impl Root {
         if (mode != Mode::Continuous && !mid_turn_wake) || mic::muted() || self.listen_held().is_some() {
             return;
         }
+        let wake_reply_recent = self.voice_wake_reply_recent();
+        let Some(u) = sanitize_listen_utterance(u, wake_reply_recent) else {
+            return;
+        };
         let prefs = self.listen_prefs(cx);
         let (phrase, terms) = (self.wake_phrase(cx), self.speech_terms(cx));
         // What Jarvis said last and what he's writing (and saying) now: his own voice coming back.
@@ -199,7 +203,8 @@ impl Root {
             let items = &m.read(cx).state.items;
             super::home::answer_of(items).or_else(|| super::home::ended_answer(items).1)
         });
-        let said = [self.voice_facts().answered, writing].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let answered = self.voice_facts().answered;
+        let said = build_said_by_jarvis(answered.as_deref(), writing.as_deref(), wake_reply_recent);
         let context = listen::Context { now: Instant::now(), clock: super::home::now_secs(), phrase: &phrase, terms: &terms, said_by_jarvis: &said, active_turn };
         let heard = self.listen.session.hear(&u, &prefs, &context);
         // Development aid: the decision and its latency, never the words.
@@ -242,8 +247,7 @@ impl Root {
                 }
             }
             Heard::Attention => {
-                self.voice_attention();
-                crate::wake::cue();
+                self.voice_attention(cx);
             }
             Heard::Answer { text, score, signals } => {
                 let authority = Authority::of(&signals);
@@ -505,4 +509,73 @@ impl Root {
 /// What an offer is headed with, here and in the bubble's panel.
 pub(super) fn offer_title(shadow: bool) -> &'static str {
     if shadow { "Shadow run: Jarvis would have answered" } else { "Was that for Jarvis?" }
+}
+
+/// Drops an utterance that is purely Jarvis's own wake-reply echo ("Hmm?", "Yes, sir?", "Hm?",
+/// "Ja, Sir?") and strips a leading wake-reply echo when the user started talking right over it.
+fn sanitize_listen_utterance(mut u: crate::wake::Utterance, wake_reply_recent: bool) -> Option<crate::wake::Utterance> {
+    if crate::spoken::is_wake_reply_echo(&u.text) {
+        return None;
+    }
+    if wake_reply_recent {
+        let stripped = crate::spoken::strip_wake_reply_echo(&u.text);
+        if stripped.is_empty() {
+            return None;
+        }
+        u.text = stripped;
+    }
+    Some(u)
+}
+
+/// What Jarvis said recently (including wake-reply phrases when a wake reply just played) for
+/// addressee echo filtering.
+fn build_said_by_jarvis(answered: Option<&str>, writing: Option<&str>, wake_reply_recent: bool) -> String {
+    let mut parts: Vec<&str> = [answered, writing].into_iter().flatten().filter(|s| !s.is_empty()).collect();
+    if wake_reply_recent {
+        parts.extend(crate::spoken::all_wake_reply_phrases().iter().copied());
+    }
+    parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_said_by_jarvis, sanitize_listen_utterance};
+    use crate::listen::{Context, Heard, Prefs, Session};
+    use crate::wake::Utterance;
+    use std::time::{Duration, Instant};
+
+    fn utt(text: &str) -> Utterance {
+        Utterance { text: text.into(), elapsed: 0.6, rms: 0.08, playback: false, gap: Some(1.0) }
+    }
+
+    #[test]
+    fn listen_ui_ignores_wake_reply_echo_and_preserves_follow_up() {
+        let mut session = Session::default();
+        let prefs = Prefs::default();
+        let now = Instant::now();
+        let clock = 1000 * 24 * 3600;
+        let terms: Vec<String> = Vec::new();
+
+        // 1. User calls Jarvis by name -> Heard::Attention opens follow-up window (and plays wake_reply).
+        let ctx = Context { now, clock, phrase: "Hey Jarvis", terms: &terms, said_by_jarvis: "", active_turn: false };
+        assert_eq!(session.hear(&utt("Jarvis"), &prefs, &ctx), Heard::Attention);
+        assert!(session.following(now));
+
+        // 2. Jarvis's own wake reply echoes back: dropped by sanitize_listen_utterance AND flagged as echo by Session::hear.
+        let said = build_said_by_jarvis(None, None, true);
+        assert!(said.contains("Hmm?") && said.contains("Yes, sir?") && said.contains("Hm?") && said.contains("Ja, Sir?"));
+        for reply in ["Hmm?", "Yes, sir?", "Hm?", "Ja, Sir?"] {
+            assert!(sanitize_listen_utterance(utt(reply), true).is_none(), "{reply:?}");
+            let echo_ctx = Context { now: now + Duration::from_secs(1), clock, phrase: "Hey Jarvis", terms: &terms, said_by_jarvis: &said, active_turn: false };
+            assert_eq!(session.hear(&utt(reply), &prefs, &echo_ctx), Heard::Nothing, "{reply:?}");
+        }
+        // Follow-up window stayed open through the echo!
+        assert!(session.following(now + Duration::from_secs(2)));
+
+        // 3. User starts speaking right over Jarvis's wake reply -> leading echo is stripped and command is answered.
+        let cleaned = sanitize_listen_utterance(utt("Yes, sir? open the browser"), true).unwrap();
+        assert_eq!(cleaned.text, "open the browser");
+        let cmd_ctx = Context { now: now + Duration::from_secs(2), clock, phrase: "Hey Jarvis", terms: &terms, said_by_jarvis: &said, active_turn: false };
+        assert!(matches!(session.hear(&cleaned, &prefs, &cmd_ctx), Heard::Answer { ref text, .. } if text == "open the browser"));
+    }
 }

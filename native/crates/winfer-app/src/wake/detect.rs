@@ -185,6 +185,9 @@ impl Barge {
 struct Capture {
     /// The phrase was heard. A barge-in's capture isn't, until the phrase shows up in it.
     woken: bool,
+    /// Woken with no request yet: Jarvis may speak a short wake reply ("Hmm?" / "Yes, sir?"),
+    /// so any leading wake-reply echo in the mic transcript is stripped before the user speaks.
+    bare_wake: bool,
     /// The recognition task the wake came in, and how many of its words were the phrase.
     task: Option<u64>,
     skip: usize,
@@ -330,7 +333,7 @@ impl Detector {
                 let skip = self.phrase.find(text)?;
                 self.fired = true;
                 let rest = after_words(text, skip);
-                self.capture = Some(Capture { woken: true, task: Some(task), skip, text: rest.clone(), settled: last, ..Default::default() });
+                self.capture = Some(Capture { woken: true, bare_wake: rest.is_empty(), task: Some(task), skip, text: rest.clone(), settled: last, ..Default::default() });
                 Some(Action::Woke(rest))
             }
             // A barge-in: only the phrase turns it into a request (even while it's finishing).
@@ -338,12 +341,13 @@ impl Detector {
                 let skip = self.phrase.find(text)?;
                 self.fired = true;
                 let rest = after_words(text, skip);
-                *c = Capture { woken: true, task: Some(task), skip, text: rest.clone(), quiet: 0.0, finishing: c.finishing, elapsed: c.elapsed, prior: String::new(), settled: last };
+                *c = Capture { woken: true, bare_wake: rest.is_empty(), task: Some(task), skip, text: rest.clone(), quiet: 0.0, finishing: c.finishing, elapsed: c.elapsed, prior: String::new(), settled: last };
                 Some(Action::Woke(rest))
             }
             Some(c) => {
                 // The recognizer may respell the phrase as it goes: skip as many words as it had.
-                let rest = if c.task == Some(task) { self.phrase.after(text).unwrap_or_else(|| after_words(text, c.skip)) } else { self.phrase.after(text).unwrap_or_else(|| text.trim().to_string()) };
+                let raw = if c.task == Some(task) { self.phrase.after(text).unwrap_or_else(|| after_words(text, c.skip)) } else { self.phrase.after(text).unwrap_or_else(|| text.trim().to_string()) };
+                let rest = if c.bare_wake && c.prior.is_empty() { crate::spoken::strip_wake_reply_echo(&raw) } else { raw };
                 c.task.get_or_insert(task);
                 c.settled = false;
                 let changed = rest != c.text;
@@ -604,5 +608,26 @@ mod tests {
         assert_eq!(d.text(1, "Hey Jarvis, open settings", true), Some(Action::Woke("open settings".into())));
         // Quiet ends it, without waiting for another final transcript.
         assert_eq!(run(&mut d, 26, 0.0, false), vec![Action::Request("open settings".into())]);
+    }
+
+    #[test]
+    fn bare_wake_strips_jarvis_wake_reply_echo_without_cutting_capture_short() {
+        let mut d = Detector::new(DEFAULT_PHRASE);
+        assert_eq!(d.text(1, "Hey Jarvis", false), Some(Action::Woke(String::new())));
+        // Mic picks up Jarvis's own "Yes, sir?" / "Ja, Sir?" / "Hmm?" right after the bare wake:
+        // ignored (no Heard emitted) and capture does not treat it as user speech or end after 2s.
+        assert_eq!(d.text(1, "Hey Jarvis Yes, sir?", false), None);
+        assert!(run(&mut d, 30, 0.0, false).is_empty(), "echo alone must not end capture after short pause");
+        // Same if it arrives on the next recognition task in German.
+        assert_eq!(d.text(2, "Ja, Sir?", false), None);
+        // When the user speaks after the echo, the leading echo is stripped cleanly.
+        assert_eq!(d.text(2, "Ja, Sir? Öffne den Browser", false), Some(Action::Heard("Öffne den Browser".into())));
+        assert_eq!(run(&mut d, 26, 0.0, false), vec![]);
+        assert_eq!(d.text(2, "Ja, Sir? Öffne den Browser", true), Some(Action::Request("Öffne den Browser".into())));
+
+        // A real "yes" (without "sir") after bare wake is preserved.
+        let mut d2 = Detector::new(DEFAULT_PHRASE);
+        assert_eq!(d2.text(1, "Hey Jarvis", false), Some(Action::Woke(String::new())));
+        assert_eq!(d2.text(1, "Hey Jarvis yes", false), Some(Action::Heard("yes".into())));
     }
 }

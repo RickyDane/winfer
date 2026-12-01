@@ -45,6 +45,9 @@ enum ToggleAction {
     Ignore,
 }
 
+/// How long after Jarvis speaks a wake reply ("Hmm?" / "Yes, sir?") STT echo of that phrase is stripped.
+const WAKE_REPLY_ECHO_WINDOW: Duration = Duration::from_secs(15);
+
 impl VoiceUi {
     /// Decides what `toggle_voice` does: while idle, thinking, working, or speaking it starts
     /// listening (steering if a turn is running); while actively listening (or mid-utterance in
@@ -62,6 +65,30 @@ impl VoiceUi {
     /// before the post-answer follow-up window opens).
     fn active_turn(&self, audible: bool) -> bool {
         self.talk.open() || self.follow.armed() || (self.active && audible)
+    }
+
+    /// Whether `voice_start_listening` should silence playback before starting capture: never
+    /// cuts off a brief wake reply ("Hmm?" / "Yes, sir?" / "Hm?" / "Ja, Sir?") that just started.
+    fn should_silence_on_start_listening(&self, follow_up: bool, wake_reply_active: bool) -> bool {
+        !follow_up && !wake_reply_active
+    }
+
+    /// Only speak a wake reply when the wake phrase wasn't already followed by a request in the
+    /// same breath (otherwise `voice_request` -> `spoken::ack` handles it without double-speaking).
+    fn should_play_wake_reply(request: &str) -> bool {
+        request.trim().is_empty()
+    }
+
+    fn wake_reply_recent(&self, now: Instant, wake_reply_active: bool) -> bool {
+        wake_reply_active || self.wake_replied_at.is_some_and(|at| now.duration_since(at) < WAKE_REPLY_ECHO_WINDOW)
+    }
+
+    fn filter_wake_echo<'a>(&self, text: &'a str, now: Instant, wake_reply_active: bool) -> std::borrow::Cow<'a, str> {
+        if self.wake_reply_recent(now, wake_reply_active) {
+            std::borrow::Cow::Owned(crate::spoken::strip_wake_reply_echo(text))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        }
     }
 }
 #[derive(Default)]
@@ -92,6 +119,8 @@ pub(super) struct VoiceUi {
     /// True when the current listening/wake/barge-in capture silenced active speech playback, so
     /// saying nothing (quiet timeout / bare wake / released barge-in) cuts the interrupted reply.
     interrupted_speech: bool,
+    /// When Jarvis last spoke a wake-activation reply ("Hmm?" / "Yes, sir?" / "Hm?" / "Ja, Sir?").
+    wake_replied_at: Option<Instant>,
 }
 
 impl Root {
@@ -113,10 +142,35 @@ impl Root {
         crate::local_voice::apply_settings(self.state.read(cx).rest.get("voice"));
     }
 
-    fn warm_acks(&self, cx: &App) {
+    pub(super) fn warm_acks(&self, cx: &App) {
         self.apply_voice_engine(cx);
         let voices = self.fish_voices(cx);
         crate::spoken::warm_acks_for(voices.for_language("en"), voices.for_language("de"), &self.voice_setting("fishModel", cx));
+    }
+
+    pub(super) fn wake_reply_language(&self, cx: &App) -> &'static str {
+        crate::spoken::resolve_wake_language(
+            &self.voice_setting("language", cx),
+            self.voice.asked.as_deref(),
+            self.voice.answered.as_deref(),
+            &self.wake_phrase(cx),
+        )
+    }
+
+    pub(super) fn voice_wake_reply_recent(&self) -> bool {
+        self.voice.wake_reply_recent(Instant::now(), crate::spoken::wake_reply_active())
+    }
+
+    fn voice_play_wake_reply(&mut self, cx: &App) -> bool {
+        let lang = self.wake_reply_language(cx);
+        self.apply_voice_engine(cx);
+        let played = crate::spoken::wake_reply(lang, self.fish_voices(cx).for_language(lang), &self.voice_setting("fishModel", cx));
+        if played {
+            self.voice.wake_replied_at = Some(Instant::now());
+        } else {
+            crate::wake::cue();
+        }
+        played
     }
 
     pub(super) fn voice_context(&self, cx: &App) -> voice_tools::Context {
@@ -211,7 +265,7 @@ impl Root {
     /// Whether a voice turn is actively running or speaking (for continuous/wake mid-turn
     /// steering, when the turn was addressed to Jarvis).
     pub(super) fn voice_active_turn(&self) -> bool {
-        let audible = crate::spoken::live_active() || crate::playback::is_playing();
+        let audible = (crate::spoken::live_active() || crate::playback::is_playing()) && !crate::spoken::wake_reply_active();
         self.voice.active_turn(audible)
     }
 
@@ -234,7 +288,8 @@ impl Root {
 
     /// Starts hearing a request.
     fn voice_start_listening(&mut self, follow_up: bool, cx: &mut Context<Self>) {
-        let was_speaking = !follow_up && (crate::spoken::live_active() || crate::playback::is_playing());
+        let wake_reply = crate::spoken::wake_reply_active();
+        let was_speaking = !follow_up && !wake_reply && (crate::spoken::live_active() || crate::playback::is_playing());
         if crate::voice::mic::muted() {
             if was_speaking {
                 self.voice_barge_in();
@@ -244,10 +299,14 @@ impl Root {
             }
             return;
         }
-        if !follow_up {
+        if self.voice.should_silence_on_start_listening(follow_up, wake_reply) {
             // Talking while Jarvis works or speaks: quiet playback so the mic doesn't hear him,
             // without cutting the ongoing turn if the user steers.
             self.voice_silence_for_listening(was_speaking);
+        } else if !follow_up {
+            // A wake reply ("Hmm?" / "Yes, sir?") is playing: hold any ongoing turn without
+            // stopping our own wake reply.
+            self.voice.talk.hold();
         }
         self.voice_end_capture();
         self.voice.epoch += 1;
@@ -331,6 +390,7 @@ impl Root {
         let now = Instant::now();
         let ended = match ev {
             Some(crate::dictation::Event::Text { text, .. }) => {
+                let text = self.voice.filter_wake_echo(&text, now, crate::spoken::wake_reply_active());
                 if let Some(e) = self.voice.endpoint.as_mut() {
                     e.text(now, &text);
                     self.voice.heard = e.heard().to_string();
@@ -511,7 +571,8 @@ impl Root {
     }
 
     /// The wake phrase was heard: the HUD shows what follows it. Playback is silenced without
-    /// cutting an ongoing turn so the request can steer it.
+    /// cutting an ongoing turn so the request can steer it. For a bare wake phrase, Jarvis replies
+    /// aloud ("Hmm?" / "Yes, sir?" in EN; "Hm?" / "Ja, Sir?" in DE) after silencing any prior speech.
     pub(super) fn voice_woke(&mut self, request: &str, interrupted: bool, cx: &mut Context<Self>) {
         self.voice_end_capture();
         self.voice.epoch += 1;
@@ -521,6 +582,9 @@ impl Root {
         self.voice_silence_for_listening(interrupted);
         self.voice.heard = request.to_string();
         self.warm_acks(cx);
+        if VoiceUi::should_play_wake_reply(request) {
+            self.voice_play_wake_reply(cx);
+        }
         cx.notify();
     }
 
@@ -530,15 +594,18 @@ impl Root {
         self.voice_silence_for_listening(true);
     }
 
-    /// Continuous listening heard just Jarvis's name ("Jarvis"): quiet any active playback and
-    /// hold the ongoing reply stream while waiting for what follows.
-    pub(super) fn voice_attention(&mut self) {
-        let was_speaking = crate::spoken::live_active() || crate::playback::is_playing();
+    /// Continuous listening heard just Jarvis's name ("Jarvis"): quiet any prior playback, hold
+    /// the ongoing reply stream, and answer aloud ("Hmm?" / "Yes, sir?" or German equivalent).
+    pub(super) fn voice_attention(&mut self, cx: &mut Context<Self>) {
+        let was_speaking = (crate::spoken::live_active() || crate::playback::is_playing()) && !crate::spoken::wake_reply_active();
         self.voice_silence_for_listening(was_speaking);
+        self.warm_acks(cx);
+        self.voice_play_wake_reply(cx);
     }
 
     pub(super) fn voice_hearing(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.voice.heard = text.to_string();
+        let filtered = self.voice.filter_wake_echo(text, Instant::now(), crate::spoken::wake_reply_active());
+        self.voice.heard = filtered.into_owned();
         cx.notify();
     }
 
@@ -546,6 +613,11 @@ impl Root {
     /// Home works it's passed on the way a typed message is), acknowledged aloud unless Home is
     /// already on a voice request.
     pub(super) fn voice_submit(&mut self, text: &str, cx: &mut Context<Self>) {
+        let filtered = self.voice.filter_wake_echo(text, Instant::now(), crate::spoken::wake_reply_active()).into_owned();
+        let text = filtered.as_str();
+        if !text.trim().is_empty() {
+            self.voice.wake_replied_at = None;
+        }
         if let Some(on) = crate::local_tier::command(text) {
             self.voice.heard.clear();
             self.set_all_local(on, cx);
@@ -1001,5 +1073,39 @@ mod tests {
         state.apply(Ev::TurnDone);
         let end = voice.talk.turn_ended(&state.items, false);
         assert!(end.cut && end.pieces.is_empty());
+    }
+
+    #[test]
+    fn wake_reply_is_not_cut_off_by_voice_start_listening_and_echo_is_filtered() {
+        let mut voice = VoiceUi::default();
+
+        // Bare wake phrase triggers a wake reply; an inline request skips it (no double-speaking with ack).
+        assert!(VoiceUi::should_play_wake_reply(""));
+        assert!(VoiceUi::should_play_wake_reply("   "));
+        assert!(!VoiceUi::should_play_wake_reply("check my calendar"));
+
+        // `voice_start_listening` stops prior speech normally, but must NOT stop a playing wake reply.
+        assert!(voice.should_silence_on_start_listening(false, false));
+        assert!(!voice.should_silence_on_start_listening(false, true));
+        assert!(!voice.should_silence_on_start_listening(true, false));
+        assert!(!voice.should_silence_on_start_listening(true, true));
+
+        // While a wake reply is playing or recently played, echo filtering strips it cleanly.
+        let now = std::time::Instant::now();
+        voice.wake_replied_at = Some(now);
+        assert!(voice.wake_reply_recent(now, false));
+        assert_eq!(voice.filter_wake_echo("Yes, sir?", now, false), "");
+        assert_eq!(voice.filter_wake_echo("Ja, Sir?", now, false), "");
+        assert_eq!(voice.filter_wake_echo("Hmm?", now, false), "");
+        assert_eq!(voice.filter_wake_echo("Hm?", now, false), "");
+        assert_eq!(voice.filter_wake_echo("Yes, sir? open the browser", now, false), "open the browser");
+        assert_eq!(voice.filter_wake_echo("Ja, Sir? Öffne den Browser", now, false), "Öffne den Browser");
+        assert_eq!(voice.filter_wake_echo("Yes", now, false), "Yes");
+
+        // Once the echo window has elapsed and no wake reply is active, text passes through untouched.
+        let later = now + super::WAKE_REPLY_ECHO_WINDOW + std::time::Duration::from_secs(1);
+        assert!(!voice.wake_reply_recent(later, false));
+        assert_eq!(voice.filter_wake_echo("Hmm? interesting", later, false), "Hmm? interesting");
+        assert!(voice.wake_reply_recent(later, true));
     }
 }

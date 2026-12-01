@@ -390,6 +390,15 @@ pub fn sanitize(text: &str) -> String {
     if out.chars().any(char::is_alphabetic) { out } else { String::new() }
 }
 
+/// "de" or "en" when `samples` clearly lean one way; `None` when neutral or empty.
+pub fn detect_language<'a>(samples: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    match language_words(samples) {
+        (de, en) if de > en => Some("de"),
+        (de, en) if en > de => Some("en"),
+        _ => None,
+    }
+}
+
 /// "de" when the user's own words look German, else "en".
 pub fn language<'a>(samples: impl IntoIterator<Item = &'a str>) -> &'static str {
     let (de, en) = language_words(samples);
@@ -399,10 +408,69 @@ pub fn language<'a>(samples: impl IntoIterator<Item = &'a str>) -> &'static str 
 /// The language to say `text` in ("de" or "en"): the one more of its words are in; when they
 /// don't tell, that of `context` (what was asked).
 pub fn language_of(text: &str, context: Option<&str>) -> &'static str {
-    match language_words([text]) {
-        (de, en) if de > en => "de",
-        (de, en) if en > de => "en",
-        _ => language(context),
+    detect_language([text]).unwrap_or_else(|| language(context))
+}
+
+/// Language for a bare wake-phrase reply ("Hmm?" / "Yes, sir?" vs "Hm?" / "Ja, Sir?"):
+/// 1. Explicit speech language setting (`de*` or `en*`),
+/// 2. Recent spoken conversation (`asked`, then `answered`),
+/// 3. Language hint in a custom wake phrase (default `"Hey Jarvis"` is neutral),
+/// 4. System locale fallback (env or macOS preferred language).
+pub fn resolve_wake_language(setting: &str, asked: Option<&str>, answered: Option<&str>, wake_phrase: &str) -> &'static str {
+    resolve_wake_language_with_fallback(setting, asked, answered, wake_phrase, locale_language())
+}
+
+pub(crate) fn resolve_wake_language_with_fallback(
+    setting: &str,
+    asked: Option<&str>,
+    answered: Option<&str>,
+    wake_phrase: &str,
+    fallback: &'static str,
+) -> &'static str {
+    if let Some(lang) = explicit_language_setting(setting) {
+        return lang;
+    }
+    if let Some(lang) = asked.and_then(|s| detect_language([s])) {
+        return lang;
+    }
+    if let Some(lang) = answered.and_then(|s| detect_language([s])) {
+        return lang;
+    }
+    if let Some(lang) = wake_phrase_language_hint(wake_phrase) {
+        return lang;
+    }
+    if fallback == "de" { "de" } else { "en" }
+}
+
+fn explicit_language_setting(setting: &str) -> Option<&'static str> {
+    let s = setting.trim().to_lowercase();
+    if s == "de" || s.starts_with("de-") || s.starts_with("de_") {
+        Some("de")
+    } else if s == "en" || s.starts_with("en-") || s.starts_with("en_") {
+        Some("en")
+    } else {
+        None
+    }
+}
+
+fn wake_phrase_language_hint(phrase: &str) -> Option<&'static str> {
+    const DE_HINTS: &[&str] = &["hallo", "moin", "servus", "guten", "tach", "grüß", "gruß", "na"];
+    const EN_HINTS: &[&str] = &["hello", "good", "excuse"];
+    if let Some(lang) = detect_language([phrase]) {
+        return Some(lang);
+    }
+    let (mut de, mut en) = (0usize, 0usize);
+    for w in phrase.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()) {
+        let w = w.to_lowercase();
+        de += usize::from(DE_HINTS.contains(&w.as_str()));
+        en += usize::from(EN_HINTS.contains(&w.as_str()));
+    }
+    if de > en {
+        Some("de")
+    } else if en > de {
+        Some("en")
+    } else {
+        None
     }
 }
 
@@ -421,9 +489,32 @@ fn language_words<'a>(samples: impl IntoIterator<Item = &'a str>) -> (usize, usi
     (de, en)
 }
 
+#[cfg(target_os = "macos")]
+fn system_locale_is_german() -> bool {
+    unsafe extern "C" {
+        fn wf_system_locale_is_german() -> bool;
+    }
+    unsafe { wf_system_locale_is_german() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_locale_is_german() -> bool {
+    false
+}
+
+fn locale_from_env_or_system(env: Option<&str>, system_is_german: bool) -> &'static str {
+    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_lowercase();
+        if !matches!(lower.as_str(), "c" | "posix") && !lower.starts_with("c.") && !lower.starts_with("posix.") {
+            return if lower.starts_with("de") { "de" } else { "en" };
+        }
+    }
+    if system_is_german { "de" } else { "en" }
+}
+
 fn locale_language() -> &'static str {
-    let lang = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_default();
-    if lang.to_lowercase().starts_with("de") { "de" } else { "en" }
+    let env = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    locale_from_env_or_system(env.as_deref(), system_locale_is_german())
 }
 
 fn who(e: &Event, lang: &str) -> String {
@@ -557,7 +648,7 @@ pub fn prompt(batch: &[Event], lang: &str) -> String {
 // ───────────────────────── the worker ─────────────────────────
 
 enum Msg {
-    Event(Event, Config),
+    Event(Box<(Event, Config)>),
     Clear,
 }
 
@@ -576,7 +667,8 @@ fn worker() -> &'static Mutex<Sender<Msg>> {
                     Some(d) => rx.recv_timeout(d),
                 };
                 match msg {
-                    Ok(Msg::Event(e, c)) => {
+                    Ok(Msg::Event(payload)) => {
+                        let (e, c) = *payload;
                         config = c;
                         queue.push(e, Instant::now());
                     }
@@ -608,7 +700,7 @@ pub fn set_enabled(on: bool) {
 /// Queues an event to be spoken (when enabled). Never blocks.
 pub fn push(event: Event, config: Config) {
     if ENABLED.load(Ordering::Relaxed) {
-        let _ = worker().lock().map(|tx| tx.send(Msg::Event(event, config)));
+        let _ = worker().lock().map(|tx| tx.send(Msg::Event(Box::new((event, config)))));
     }
 }
 
@@ -715,6 +807,9 @@ mod key_store {
     pub use winfer_backend::vault::values::{delete, get, set};
 
     #[cfg(test)]
+    pub use memory::{delete, get, set};
+
+    #[cfg(test)]
     mod memory {
         use std::collections::HashMap;
         use std::sync::Mutex;
@@ -731,8 +826,6 @@ mod key_store {
             Ok(())
         }
     }
-    #[cfg(test)]
-    pub use memory::{delete, get, set};
 }
 
 static KEY_CACHE: Mutex<Option<(Option<String>, Instant)>> = Mutex::new(None);
@@ -923,11 +1016,7 @@ pub fn decode_mp3(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
     let id = track.id;
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| e.to_string())?;
     let (mut samples, mut rate) = (Vec::new(), 0);
-    loop {
-        let packet = match format.next_packet() {
-            Ok(p) => p,
-            Err(_) => break,
-        };
+    while let Ok(packet) = format.next_packet() {
         if packet.track_id() != id {
             continue;
         }
@@ -962,7 +1051,7 @@ fn play(mp3: &[u8], mark: u64) -> Result<(), String> {
 /// is disconnected once it's over.
 fn queue_update(samples: Vec<f32>, rate: u32, mark: u64) -> mpsc::Receiver<()> {
     let (done_tx, done) = mpsc::channel::<()>();
-    speaker().push_update(Clip { samples, rate, epoch: 0, done: Some(done_tx), ack: false }, mark);
+    speaker().push_update(Clip { samples, rate, epoch: 0, done: Some(done_tx), ack: false, wake_reply: false }, mark);
     done
 }
 
@@ -1166,6 +1255,8 @@ static LIVE_OPEN: AtomicBool = AtomicBool::new(false);
 /// A live clip is playing (set with the queue locked as it's taken, so `live_active` never dips
 /// between taking it and hearing it).
 static LIVE_PLAYING: AtomicBool = AtomicBool::new(false);
+/// The currently playing live clip is a wake-activation reply ("Hmm?" / "Yes, sir?" / "Hm?" / "Ja, Sir?").
+static WAKE_REPLY_PLAYING: AtomicBool = AtomicBool::new(false);
 /// Bumped by [`live_cut`]: what live voice had queued from before is dropped.
 static LIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The live voice session that may cut and hold (an old one's late calls do nothing).
@@ -1230,7 +1321,7 @@ fn fetch_piece(agent: &ureq::Agent, job: &Job) -> Option<Clip> {
         return None;
     }
     trace(|| format!("live piece in {} ms ({:.1} s): {}", started.elapsed().as_millis(), samples.len() as f64 / rate.max(1) as f64, job.text));
-    Some(Clip { samples, rate, epoch: job.epoch, done: None, ack: false })
+    Some(Clip { samples, rate, epoch: job.epoch, done: None, ack: false, wake_reply: false })
 }
 
 /// The piece from whoever is to say it: Fish Audio, with the local voice behind it, or that alone.
@@ -1287,6 +1378,12 @@ pub fn live_active() -> bool {
     LIVE_PLAYING.load(Ordering::SeqCst) || speaker().queue.lock().is_ok_and(|q| q.live_pending(stale))
 }
 
+/// A wake-activation reply ("Hmm?" / "Yes, sir?" / "Hm?" / "Ja, Sir?") is queued or playing right now.
+pub fn wake_reply_active() -> bool {
+    WAKE_REPLY_PLAYING.load(Ordering::SeqCst)
+        || speaker().queue.lock().is_ok_and(|q| q.live.iter().any(|s| !stale(s.mark, s.epoch) && s.clip.as_ref().is_some_and(|c| c.wake_reply)))
+}
+
 /// Drops whatever live voice has queued or playing.
 pub fn live_cut() {
     LIVE_EPOCH.fetch_add(1, Ordering::SeqCst);
@@ -1297,15 +1394,72 @@ pub fn live_cut() {
     speaker().wake.notify_all();
 }
 
-// ───────────────────────── instant acknowledgements ─────────────────────────
+// ───────────────────────── instant acknowledgements & wake replies ─────────────────────────
 
 /// What Jarvis says the moment it has a request, before Home answers (rendered once in the Fish
 /// voice and kept on disk).
 const ACKS_EN: &[&str] = &["On it.", "One moment.", "Right away."];
 const ACKS_DE: &[&str] = &["Einen Moment.", "Bin dran.", "Sofort."];
 
+/// What Jarvis says the moment the user activates him via the wake phrase (pre-cached alongside `ACKS`).
+const WAKE_REPLIES_EN: &[&str] = &["Hmm?", "Yes, sir?"];
+const WAKE_REPLIES_DE: &[&str] = &["Hm?", "Ja, Sir?"];
+const WAKE_REPLIES_ALL: &[&str] = &["Hmm?", "Yes, sir?", "Hm?", "Ja, Sir?"];
+
 fn acks(lang: &str) -> &'static [&'static str] {
     if lang == "de" { ACKS_DE } else { ACKS_EN }
+}
+
+/// The wake-activation reply phrases Jarvis uses in `lang` ("de" or "en").
+pub fn wake_reply_phrases(lang: &str) -> &'static [&'static str] {
+    if lang == "de" { WAKE_REPLIES_DE } else { WAKE_REPLIES_EN }
+}
+
+/// All wake-activation reply phrases across languages (for STT echo filtering).
+pub fn all_wake_reply_phrases() -> &'static [&'static str] {
+    WAKE_REPLIES_ALL
+}
+
+/// All pre-cached phrases for `lang`: wake replies first (needed on activation), then acks.
+fn cached_phrases(lang: &str) -> impl Iterator<Item = &'static str> {
+    wake_reply_phrases(lang).iter().chain(acks(lang).iter()).copied()
+}
+
+/// Strips any leading wake-reply echo ("Hmm?", "Yes, sir?", "Hm?", "Ja, Sir?") from an STT
+/// transcript so Jarvis never mistakes his own wake greeting for user speech.
+pub fn strip_wake_reply_echo(text: &str) -> String {
+    const PATTERNS: &[&[&str]] = &[
+        &["yes", "sir"],
+        &["ja", "sir"],
+        &["hmm"],
+        &["hm"],
+        &["hmmm"],
+        &["hmmmm"],
+        &["mhm"],
+        &["mm"],
+        &["mh"],
+    ];
+    let mut rest = text.trim();
+    loop {
+        let tokens = crate::wake::detect::words(rest);
+        let matched = PATTERNS.iter().find(|pat| {
+            tokens.len() >= pat.len() && tokens.iter().zip(pat.iter()).all(|((w, ..), p)| w == p)
+        });
+        let Some(pat) = matched else {
+            return rest.to_string();
+        };
+        let end = tokens[pat.len() - 1].2;
+        let next = rest[end..].trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
+        if next.len() == rest.len() {
+            return rest.to_string();
+        }
+        rest = next;
+    }
+}
+
+/// True when `text` consists solely of Jarvis's own wake-activation reply echoing back into STT.
+pub fn is_wake_reply_echo(text: &str) -> bool {
+    !crate::wake::detect::words(text).is_empty() && strip_wake_reply_echo(text).is_empty()
 }
 
 /// Where an acknowledgement is kept: one file per voice, model, language and phrase.
@@ -1326,14 +1480,17 @@ fn ack_dir() -> std::path::PathBuf {
     crate::backend::data_dir().join("voice-acks")
 }
 
+type CachedClip = (Arc<Vec<f32>>, u32);
+type CachedClipMap = HashMap<std::path::PathBuf, CachedClip>;
+
 /// Acknowledgements decoded and ready to play, by file (filled off the UI thread).
-fn ack_clips() -> &'static Mutex<HashMap<std::path::PathBuf, (Arc<Vec<f32>>, u32)>> {
-    static CLIPS: OnceLock<Mutex<HashMap<std::path::PathBuf, (Arc<Vec<f32>>, u32)>>> = OnceLock::new();
+fn ack_clips() -> &'static Mutex<CachedClipMap> {
+    static CLIPS: OnceLock<Mutex<CachedClipMap>> = OnceLock::new();
     CLIPS.get_or_init(Default::default)
 }
 
 /// A decoded acknowledgement, if it's in memory (never touches the disk).
-fn ack_clip(path: &std::path::Path) -> Option<(Arc<Vec<f32>>, u32)> {
+fn ack_clip(path: &std::path::Path) -> Option<CachedClip> {
     ack_clips().lock().ok()?.get(path).cloned()
 }
 
@@ -1347,43 +1504,91 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
-/// Plays an acknowledgement in `lang` at once, on the live lane (it gives way to the answer and
-/// to a barge-in). False when none is ready yet (they're loaded or rendered meanwhile, in the
-/// background). Called on the UI thread: it only looks in memory.
-pub fn ack(lang: &str, voice: &str, model: &str) -> bool {
+/// Picks the next cached clip from `phrases`, cycling through them. Returns `(selected, needs_warm)`.
+fn select_cached_clip(
+    phrases: &'static [&'static str],
+    next: &AtomicU64,
+    plan: Plan,
+    dir: &std::path::Path,
+    lang: &str,
+    voice: &str,
+    model: &str,
+) -> (Option<(&'static str, CachedClip)>, bool) {
+    if plan == Plan::Silent || phrases.is_empty() {
+        return (None, false);
+    }
+    let idx = next.fetch_add(1, Ordering::Relaxed) as usize % phrases.len();
+    let path_for = |phrase: &str| match plan {
+        Plan::Local => local_ack(lang, phrase),
+        Plan::Fish { .. } => ack_file(dir, voice, model, lang, phrase),
+        Plan::Silent => unreachable!(),
+    };
+    let chosen = phrases[idx];
+    if let Some(clip) = ack_clip(&path_for(chosen)) {
+        return (Some((chosen, clip)), false);
+    }
+    // Chosen clip isn't loaded yet: fall back to any other ready clip in the set while asking to warm.
+    let fallback = phrases
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != idx)
+        .find_map(|(_, &p)| ack_clip(&path_for(p)).map(|clip| (p, clip)));
+    (fallback, true)
+}
+
+fn play_cached(
+    phrases: &'static [&'static str],
+    next: &AtomicU64,
+    lang: &str,
+    voice: &str,
+    model: &str,
+    wake_reply: bool,
+) -> bool {
     let (voice, model) = (voice_or_default(voice).to_string(), model_or_default(model).to_string());
     let dir = ack_dir();
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let phrases = acks(lang);
-    let phrase = phrases[NEXT.fetch_add(1, Ordering::Relaxed) as usize % phrases.len()];
-    let path = match local_voice::plan_for(lang, has_api_key()) {
-        Plan::Local => local_ack(lang, phrase),
-        Plan::Fish { .. } => ack_file(&dir, &voice, &model, lang, phrase),
-        Plan::Silent => return false,
-    };
-    let Some((samples, rate)) = ack_clip(&path) else {
+    let plan = local_voice::plan_for(lang, has_api_key());
+    let (selected, needs_warm) = select_cached_clip(phrases, next, plan, &dir, lang, &voice, &model);
+    if needs_warm {
         warm_acks(dir, model, vec![(lang.to_string(), voice)]);
+    }
+    let Some((_, (samples, rate))) = selected else {
         return false;
     };
     let epoch = LIVE_EPOCH.load(Ordering::SeqCst);
     let s = speaker();
     if let Ok(mut q) = s.queue.lock() {
         let slot = q.reserve(crate::playback::stops(), epoch, Instant::now());
-        q.fill(slot, Some(Clip { samples: samples.to_vec(), rate, epoch, done: None, ack: true }));
+        q.fill(slot, Some(Clip { samples: samples.to_vec(), rate, epoch, done: None, ack: true, wake_reply }));
     }
     s.wake.notify_all();
     true
 }
 
-/// Gets the acknowledgements ready ahead of a request (in the background), each language's in
-/// its voice.
+/// Plays an acknowledgement in `lang` at once, on the live lane (it gives way to the answer and
+/// to a barge-in). False when none is ready yet (they're loaded or rendered meanwhile, in the
+/// background). Called on the UI thread: it only looks in memory.
+pub fn ack(lang: &str, voice: &str, model: &str) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    play_cached(acks(lang), &NEXT, lang, voice, model, false)
+}
+
+/// Plays a pre-cached wake-activation reply ("Hmm?" / "Yes, sir?" in English; "Hm?" / "Ja, Sir?"
+/// in German) at once on the live lane. Returns `false` if not yet cached or TTS is unavailable
+/// (warming the cache in the background) so callers can fall back to `crate::wake::cue()`.
+pub fn wake_reply(lang: &str, voice: &str, model: &str) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    play_cached(wake_reply_phrases(lang), &NEXT, lang, voice, model, true)
+}
+
+/// Gets the wake replies and acknowledgements ready ahead of a request (in the background), each
+/// language's in its voice.
 pub fn warm_acks_for(voice_en: &str, voice_de: &str, model: &str) {
     let langs = [("en", voice_en), ("de", voice_de)].map(|(lang, voice)| (lang.to_string(), voice_or_default(voice).to_string())).to_vec();
     warm_acks(ack_dir(), model_or_default(model).to_string(), langs);
 }
 
-/// Loads the acknowledgements into memory, rendering those not there yet (once at a time; Fish's
-/// none without a key). With the local voice this also loads it, ahead of the first reply.
+/// Loads wake replies and acknowledgements into memory, rendering those not there yet (once at a
+/// time; Fish's none without a key). With the local voice this also loads it, ahead of the first reply.
 fn warm_acks(dir: std::path::PathBuf, model: String, langs: Vec<(String, String)>) {
     static WARMING: AtomicBool = AtomicBool::new(false);
     if WARMING.swap(true, Ordering::SeqCst) {
@@ -1391,7 +1596,7 @@ fn warm_acks(dir: std::path::PathBuf, model: String, langs: Vec<(String, String)
     }
     std::thread::spawn(move || {
         let mut key = None;
-        for (lang, voice, phrase) in langs.iter().flat_map(|(l, v)| acks(l).iter().map(move |p| (l.as_str(), v.as_str(), *p))) {
+        for (lang, voice, phrase) in langs.iter().flat_map(|(l, v)| cached_phrases(l).map(move |p| (l.as_str(), v.as_str(), p))) {
             let plan = local_voice::plan_for(lang, has_api_key());
             if plan == Plan::Local {
                 let path = local_ack(lang, phrase);
@@ -1527,9 +1732,7 @@ impl<T> Queue<T> {
         self.prune(now, &stale, &stopped);
         if let Some(front) = self.live.front() {
             // In order: the first piece still on its way holds up the rest (and the updates).
-            if front.clip.is_none() {
-                return None;
-            }
+            front.clip.as_ref()?;
             let slot = self.live.pop_front()?;
             return Some((Lane::Live, slot.clip?, slot.mark));
         }
@@ -1562,8 +1765,10 @@ struct Clip {
     /// Told when the clip is cut off while playing, dropped when it's over (a spoken update waits
     /// on it).
     done: Option<Sender<()>>,
-    /// An instant acknowledgement: it gives way once the answer is ready to play.
+    /// An instant acknowledgement or wake reply: it gives way once the answer is ready to play.
     ack: bool,
+    /// A wake-activation reply ("Hmm?" / "Yes, sir?" / "Hm?" / "Ja, Sir?").
+    wake_reply: bool,
 }
 
 struct Speaker {
@@ -1722,8 +1927,9 @@ fn speak_loop() {
             let Ok(mut q) = s.queue.lock() else { return };
             loop {
                 if let Some(n) = q.next(Instant::now(), LIVE_OPEN.load(Ordering::SeqCst), stale, crate::playback::stopped_since) {
-                    // Still under the lock: `live_active` sees it playing from here on.
+                    // Still under the lock: `live_active` / `wake_reply_active` see it playing from here on.
                     LIVE_PLAYING.store(n.0 == Lane::Live, Ordering::SeqCst);
+                    WAKE_REPLY_PLAYING.store(n.0 == Lane::Live && n.1.wake_reply, Ordering::SeqCst);
                     break Some(n);
                 }
                 if output.is_some() && idle_since.elapsed() > KEEP_OPEN && !live_coming_locked(&q) {
@@ -1744,6 +1950,7 @@ fn speak_loop() {
                 Err(e) => {
                     eprintln!("spoken updates: {e}");
                     LIVE_PLAYING.store(false, Ordering::SeqCst);
+                    WAKE_REPLY_PLAYING.store(false, Ordering::SeqCst);
                     continue;
                 }
             }
@@ -1784,6 +1991,7 @@ fn speak_loop() {
             output = None;
         }
         LIVE_PLAYING.store(false, Ordering::SeqCst);
+        WAKE_REPLY_PLAYING.store(false, Ordering::SeqCst);
         drop(audible);
         drop(clip.done);
         idle_since = Instant::now();
@@ -2234,6 +2442,103 @@ mod tests {
             .starts_with("de-"));
         assert!(acks("de").iter().chain(acks("en")).all(|a| !a.to_lowercase().contains("sir")));
         assert!(acks("en").iter().all(|a| speakable(a) == *a));
+    }
+
+    #[test]
+    fn wake_reply_phrases_and_cycling_en_and_de() {
+        assert_eq!(wake_reply_phrases("en"), &["Hmm?", "Yes, sir?"]);
+        assert_eq!(wake_reply_phrases("de"), &["Hm?", "Ja, Sir?"]);
+        assert_eq!(all_wake_reply_phrases(), &["Hmm?", "Yes, sir?", "Hm?", "Ja, Sir?"]);
+        assert!(all_wake_reply_phrases().iter().all(|p| speakable(p) == *p));
+        // Warming warms wake replies alongside (and before) acks for both languages.
+        let warmed_en: Vec<&str> = cached_phrases("en").collect();
+        let warmed_de: Vec<&str> = cached_phrases("de").collect();
+        assert!(warmed_en.starts_with(&["Hmm?", "Yes, sir?"]));
+        assert!(warmed_en.contains(&"On it."));
+        assert!(warmed_de.starts_with(&["Hm?", "Ja, Sir?"]));
+        assert!(warmed_de.contains(&"Bin dran."));
+
+        let dir = std::env::temp_dir().join(format!("winfer-wake-replies-{}", std::process::id()));
+        let voice = "wake-test-voice";
+        let model = "wake-test-model";
+        // Uncached or Silent returns None / false so callers fall back to wake::cue().
+        let counter = AtomicU64::new(0);
+        let (sel, needs_warm) = select_cached_clip(wake_reply_phrases("en"), &counter, Plan::Fish { or_local: false }, &dir, "en", voice, model);
+        assert!(sel.is_none() && needs_warm);
+        let (sel, needs_warm) = select_cached_clip(wake_reply_phrases("en"), &counter, Plan::Silent, &dir, "en", voice, model);
+        assert!(sel.is_none() && !needs_warm);
+
+        // Populate memory cache for EN and DE and verify clean cycling between phrases.
+        let mut inserted = Vec::new();
+        for (lang, phrases) in [("en", wake_reply_phrases("en")), ("de", wake_reply_phrases("de"))] {
+            for &phrase in phrases {
+                let path = ack_file(&dir, voice, model, lang, phrase);
+                ack_clips().lock().unwrap().insert(path.clone(), (Arc::new(vec![0.1; 8]), 24_000));
+                inserted.push(path);
+            }
+        }
+        let en_counter = AtomicU64::new(0);
+        let en_seq: Vec<&str> = (0..4)
+            .map(|_| select_cached_clip(wake_reply_phrases("en"), &en_counter, Plan::Fish { or_local: false }, &dir, "en", voice, model).0.unwrap().0)
+            .collect();
+        assert_eq!(en_seq, ["Hmm?", "Yes, sir?", "Hmm?", "Yes, sir?"]);
+
+        let de_counter = AtomicU64::new(0);
+        let de_seq: Vec<&str> = (0..4)
+            .map(|_| select_cached_clip(wake_reply_phrases("de"), &de_counter, Plan::Fish { or_local: false }, &dir, "de", voice, model).0.unwrap().0)
+            .collect();
+        assert_eq!(de_seq, ["Hm?", "Ja, Sir?", "Hm?", "Ja, Sir?"]);
+
+        for path in inserted {
+            ack_clips().lock().unwrap().remove(&path);
+        }
+    }
+
+    #[test]
+    fn wake_language_resolution_checks_setting_recent_turn_phrase_and_fallback() {
+        // Explicit speech language setting wins over everything.
+        assert_eq!(resolve_wake_language_with_fallback("de-DE", Some("Please run the tests"), Some("All tests passed."), "Hey Jarvis", "en"), "de");
+        assert_eq!(resolve_wake_language_with_fallback("en-US", Some("Mach bitte die Tests grün"), Some("Alle Tests sind grün."), "Hallo Jarvis", "de"), "en");
+        assert_eq!(resolve_wake_language_with_fallback("de", None, None, "Hey Jarvis", "en"), "de");
+        assert_eq!(resolve_wake_language_with_fallback("en", None, None, "Hey Jarvis", "de"), "en");
+
+        // In auto/system/empty, recent spoken turn (`asked`, then `answered`) decides.
+        assert_eq!(resolve_wake_language_with_fallback("auto", Some("Mach bitte die Tests grün"), None, "Hey Jarvis", "en"), "de");
+        assert_eq!(resolve_wake_language_with_fallback("auto", Some("Please check the build"), None, "Hey Jarvis", "de"), "en");
+        // Neutral `asked` falls back to `answered`.
+        assert_eq!(resolve_wake_language_with_fallback("auto", Some("Status?"), Some("Alle Tests sind grün, Sir."), "Hey Jarvis", "en"), "de");
+        assert_eq!(resolve_wake_language_with_fallback("auto", Some("Status?"), Some("The build is green, sir."), "Hey Jarvis", "de"), "en");
+
+        // Custom wake-phrase hints work when no explicit setting or recent turn tells; "Hey Jarvis" stays neutral.
+        assert_eq!(resolve_wake_language_with_fallback("auto", None, None, "Hallo Jarvis", "en"), "de");
+        assert_eq!(resolve_wake_language_with_fallback("auto", None, None, "Moin Jarvis", "en"), "de");
+        assert_eq!(resolve_wake_language_with_fallback("auto", None, None, "Hello Jarvis", "de"), "en");
+        assert_eq!(resolve_wake_language_with_fallback("auto", None, None, "Hey Jarvis", "de"), "de");
+        assert_eq!(resolve_wake_language_with_fallback("auto", None, None, "Hey Jarvis", "en"), "en");
+
+        // System locale fallback handles env vars and falls back to macOS locale when env is empty or C/POSIX.
+        assert_eq!(locale_from_env_or_system(Some("de_DE.UTF-8"), false), "de");
+        assert_eq!(locale_from_env_or_system(Some("en_US.UTF-8"), true), "en");
+        assert_eq!(locale_from_env_or_system(None, true), "de");
+        assert_eq!(locale_from_env_or_system(None, false), "en");
+        assert_eq!(locale_from_env_or_system(Some("C.UTF-8"), true), "de");
+        assert_eq!(locale_from_env_or_system(Some("POSIX"), true), "de");
+    }
+
+    #[test]
+    fn wake_reply_echo_detection_and_stripping() {
+        for echo in ["Hmm?", "Hmm", "Hm?", "Hm", "Yes, sir?", "Yes sir", "Ja, Sir?", "Ja sir", "Hmm? Yes, sir?"] {
+            assert!(is_wake_reply_echo(echo), "expected wake reply echo: {echo:?}");
+            assert_eq!(strip_wake_reply_echo(echo), "", "{echo:?}");
+        }
+        assert_eq!(strip_wake_reply_echo("Yes, sir? open the browser"), "open the browser");
+        assert_eq!(strip_wake_reply_echo("Ja, Sir? Öffne den Browser."), "Öffne den Browser.");
+        assert_eq!(strip_wake_reply_echo("Hmm? Check the build"), "Check the build");
+        // Plain user answers ("Yes", "Ja") are never mistaken for wake-reply echo.
+        for user in ["", "Yes", "Ja", "Yes, please", "Ja, bitte", "Open the browser"] {
+            assert!(!is_wake_reply_echo(user), "must not treat user speech as echo: {user:?}");
+            assert_eq!(strip_wake_reply_echo(user), user.trim());
+        }
     }
 
     #[test]

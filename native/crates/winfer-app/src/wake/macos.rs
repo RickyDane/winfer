@@ -30,9 +30,13 @@ impl Listener {
     fn act(&self, action: Action) {
         let ev = match action {
             Action::Woke(request) => {
-                let interrupted = crate::playback::is_playing() || crate::spoken::live_active();
+                let interrupted = (crate::playback::is_playing() || crate::spoken::live_active()) && !crate::spoken::wake_reply_active();
                 crate::playback::stop_all();
-                unsafe { wf_wake_cue() };
+                // For a bare wake phrase, `voice_woke` speaks Jarvis's wake reply ("Hmm?" / "Yes, sir?")
+                // and falls back to `wf_wake_cue()` only when TTS isn't cached or available.
+                if !request.trim().is_empty() {
+                    unsafe { wf_wake_cue() };
+                }
                 Event::Woke { request, interrupted }
             }
             // No cue: the sound means "heard the phrase".
@@ -88,10 +92,13 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
     }
     let l = unsafe { &*(ctx as *const Listener) };
     let playing = crate::playback::is_playing();
+    let wake_reply = crate::spoken::wake_reply_active();
     let mut ears = l.ears.lock();
-    let (feed, action) = ears.level(rms, secs, playing, super::active_turn());
+    // Don't treat Jarvis's own brief wake reply ("Hmm?" / "Yes, sir?") as speech to barge in over,
+    // and don't let the capture that just woke Jarvis stop its own wake reply.
+    let (feed, action) = ears.level(rms, secs, playing && !wake_reply, super::active_turn());
     // The user is saying what they need: whatever starts playing now (a spoken update) waits.
-    if playing && ears.capturing() {
+    if playing && ears.capturing() && !wake_reply {
         crate::playback::stop_all();
     }
     drop(ears);

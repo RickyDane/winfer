@@ -94,6 +94,7 @@ impl Root {
             eprintln!("[wake] listening for {:?} ({}) on {:?}", wanted.phrase, wanted.language, wanted.input_device);
         }
         crate::dictation::set_context(&self.speech_terms(cx));
+        self.warm_acks(cx);
         wake::start(&wanted.phrase, wanted.language, wanted.input_device.as_deref(), wanted.pause, wanted.continuous, tx);
         self.wake.running = Some(wanted);
         self.wake.state = WakeState::Starting;
@@ -262,4 +263,22 @@ fn badge(c: Colors, label: String, tip: String, color: Hsla, dot: Hsla, cx: &mut
         .child(div().size_1p5().rounded_full().bg(dot))
         .child(label)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::wake::detect::{Action, DEFAULT_PHRASE, Detector};
+
+    #[test]
+    fn bare_wake_activation_ignores_wake_reply_echo_and_accepts_following_request() {
+        let mut detector = Detector::new(DEFAULT_PHRASE);
+        // Bare wake activation emits empty request -> triggers spoken::wake_reply.
+        assert_eq!(detector.text(1, "Hey Jarvis", false), Some(Action::Woke(String::new())));
+        // Jarvis replies "Hmm?" / "Yes, sir?" / "Hm?" / "Ja, Sir?": mic echo is filtered out.
+        assert_eq!(detector.text(1, "Hey Jarvis Hmm?", false), None);
+        assert_eq!(detector.text(1, "Hey Jarvis Yes, sir?", false), None);
+        assert_eq!(detector.text(1, "Hey Jarvis Ja, Sir?", false), None);
+        // User's real command after the wake reply is captured cleanly.
+        assert_eq!(detector.text(1, "Hey Jarvis Yes, sir? check my calendar", false), Some(Action::Heard("check my calendar".into())));
+    }
 }

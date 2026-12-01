@@ -28,7 +28,7 @@ impl Root {
         let chosen = self.voice_setting("tts", cx) == "local";
         let engine = self.seg_control("voice-tts", vec![(false, "Fish Audio"), (true, "On this computer")], chosen, c, cx, |this, local, cx| {
             this.set_rest("voice", "tts", json!(if local { "local" } else { "fish" }), cx);
-            this.apply_voice_engine(cx);
+            this.warm_acks(cx);
         });
         let hint = if chosen {
             "Jarvis speaks with the voices below, and nothing it says is sent anywhere to be spoken. Without a language's voice it stays silent in that language."
@@ -113,6 +113,9 @@ impl Root {
                 let more = downloading();
                 let alive = this.update(cx, |this, cx| {
                     this.more.local_voice.watching = more;
+                    if !more {
+                        this.warm_acks(cx);
+                    }
                     cx.notify();
                 });
                 if !more || alive.is_err() {

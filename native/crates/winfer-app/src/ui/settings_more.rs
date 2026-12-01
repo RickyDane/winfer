@@ -165,6 +165,7 @@ impl Root {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                 let model = input.read(cx).value().trim().to_string();
                 this.set_rest("voice", "fishModel", if model.is_empty() || model == crate::spoken::FISH_MODEL { Value::Null } else { json!(model) }, cx);
+                this.warm_acks(cx);
             }
         })
         .detach();
@@ -173,6 +174,7 @@ impl Root {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                 let id = input.read(cx).value().trim().to_string();
                 this.set_rest("voice", "fishVoice", if id.is_empty() || id == crate::spoken::DEFAULT_VOICE { Value::Null } else { json!(id) }, cx);
+                this.warm_acks(cx);
             }
         })
         .detach();
@@ -183,6 +185,7 @@ impl Root {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     let id = input.read(cx).value().trim().to_string();
                     this.set_rest("voice", key, if id.is_empty() { Value::Null } else { json!(id) }, cx);
+                    this.warm_acks(cx);
                 }
             })
             .detach();
@@ -273,6 +276,9 @@ impl Root {
                 self.more.has_fish_key = Some(saved);
                 if let Some(i) = &self.more.inputs {
                     i.fish_key.update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                if saved {
+                    self.warm_acks(cx);
                 }
                 Ok(if saved { "Saved".into() } else { "Removed".into() })
             }

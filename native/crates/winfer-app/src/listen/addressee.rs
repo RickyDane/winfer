@@ -193,6 +193,11 @@ fn other_name(h: &Heard, name: &str) -> bool {
 
 /// Whether most of what was heard is what Jarvis just said.
 fn echo(h: &Heard, said: &str) -> bool {
+    // Jarvis's own brief wake replies ("Hmm?", "Yes, sir?", "Hm?", "Ja, Sir?") are 1–2 words:
+    // recognize them explicitly so STT never mistakes them for user speech.
+    if crate::spoken::is_wake_reply_echo(h.text) {
+        return true;
+    }
     // Short ones share their words with any answer ("which agents are running").
     if h.words.len() < 5 || said.is_empty() {
         return false;
@@ -356,5 +361,17 @@ mod tests {
         assert!(s.echo);
         assert_eq!(score, 0.0);
         assert!(!judge("which agents are running", "follow", &[]).0.echo);
+    }
+
+    #[test]
+    fn wake_reply_echo_is_ignored_even_during_follow_up() {
+        for phrase in ["Hmm?", "Yes, sir?", "Yes sir", "Hm?", "Ja, Sir?", "Ja sir"] {
+            let (s, score) = judge(phrase, "follow", &[]);
+            assert!(s.echo, "expected echo for wake reply {phrase:?}: {s:?}");
+            assert_eq!(score, 0.0, "wake reply {phrase:?} must score 0.0");
+        }
+        for user in ["Yes", "Ja", "Open the browser"] {
+            assert!(!judge(user, "follow", &[]).0.echo, "must not flag {user:?} as echo");
+        }
     }
 }
