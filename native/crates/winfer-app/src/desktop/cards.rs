@@ -21,8 +21,7 @@ const WIDTHS: (f64, f64) = (100.0, 10_000.0);
 const HEIGHTS: (f64, f64) = (100.0, 10_000.0);
 /// The most characters a text card holds.
 const MAX_TEXT: usize = 20_000;
-/// A card's title bar, and the space around its content.
-pub const HEADER: f64 = 30.0;
+/// The space around padded card content (`Chart`, `Card`, `Text`).
 pub const PADDING: f64 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,27 +533,27 @@ fn lines(text: &str, per_line: usize) -> usize {
     text.lines().map(|l| l.chars().count().div_ceil(per_line).max(1)).sum()
 }
 
-/// A new card's size (title bar included); `image`: an image card's pixels.
+/// A new card's size; `image`: an image card's pixels.
 pub fn default_size(content: &Content, image: Option<(u32, u32)>) -> (f64, f64) {
-    let frame = HEADER + PADDING;
+    let padded = 2.0 * PADDING;
     match content.kind {
         Kind::Chart => {
             let body = Report::parse(&content.spec).map_or(0.0, |r| r.blocks.iter().map(block_height).sum::<f64>() + if r.title.is_some() { 60.0 } else { 0.0 });
-            (460.0, (body + frame + 12.0).clamp(180.0, 640.0).round())
+            (460.0, (body + padded + 12.0).clamp(180.0, 640.0).round())
         }
         Kind::Card | Kind::Text => {
             let body = text_of(&content.spec, "text").map_or(0, |t| lines(&t, 44));
-            (340.0, (frame + 12.0 + 20.0 * body as f64).clamp(110.0, 520.0).round())
+            (340.0, (padded + 12.0 + 20.0 * body as f64).clamp(100.0, 520.0).round())
         }
         Kind::Image => {
             let (w, h) = image.map_or((480.0, 300.0), |(w, h)| crate::code::media::fit((w as f32, h as f32), (520.0, 420.0)));
             let caption = if text_of(&content.spec, "caption").is_some() { 28.0 } else { 0.0 };
-            ((f64::from(w) + 2.0 * PADDING).clamp(WIDTHS.0, WIDTHS.1).round(), (f64::from(h) + frame + caption).max(HEIGHTS.0).round())
+            (f64::from(w).clamp(WIDTHS.0, WIDTHS.1).round(), (f64::from(h) + caption).max(HEIGHTS.0).round())
         }
         Kind::Html => {
             let w = content.spec["width"].as_f64().unwrap_or(520.0).clamp(WIDTHS.0, WIDTHS.1).round();
             let page = content.spec["height"].as_f64().unwrap_or(340.0);
-            (w, (page + frame).clamp(180.0, HEIGHTS.1).round())
+            (w, page.clamp(180.0, HEIGHTS.1).round())
         }
         Kind::Web => {
             let w = content.spec["width"].as_f64().unwrap_or(900.0).clamp(WIDTHS.0, WIDTHS.1).round();
@@ -1025,14 +1024,14 @@ mod tests {
         assert_eq!(default_size(&text(&"line\n".repeat(500)), None).1, 520.0);
         let image = Content::new(Kind::Image, &json!({ "file": "/a.png" })).unwrap();
         let (w, h) = default_size(&image, Some((2000, 1000)));
-        assert_eq!((w, h), (544.0, 302.0));
-        // Body matches the image's exact 2:1 aspect ratio without extra chat-row padding.
-        assert_eq!((w - 2.0 * PADDING) / (h - HEADER - PADDING), 2.0);
+        assert_eq!((w, h), (520.0, 260.0));
+        // No top title bar reserved: card dimensions match the image's exact 2:1 aspect ratio.
+        assert_eq!(w / h, 2.0);
         let captioned = Content::new(Kind::Image, &json!({ "file": "/a.png", "caption": "Gargantua" })).unwrap();
-        assert_eq!(default_size(&captioned, Some((2000, 1000))), (544.0, 330.0));
+        assert_eq!(default_size(&captioned, Some((2000, 1000))), (520.0, 288.0));
         let portrait = default_size(&image, Some((1000, 2000)));
-        assert_eq!(portrait, (234.0, 462.0));
-        assert_eq!((portrait.0 - 2.0 * PADDING) / (portrait.1 - HEADER - PADDING), 0.5);
+        assert_eq!(portrait, (210.0, 420.0));
+        assert_eq!(portrait.0 / portrait.1, 0.5);
         let chart = Content::new(Kind::Chart, &chart()).unwrap();
         assert!((180.0..=640.0).contains(&default_size(&chart, None).1));
     }

@@ -19,6 +19,7 @@ unsafe extern "C" {
     /// 0 hide, 1 show, 2 show with the keyboard.
     fn wf_desk_order(view: *mut c_void, how: i32);
     fn wf_desk_clear_hover(view: *mut c_void);
+    fn wf_desk_card_controls(view: *mut c_void, id: u32, visible: bool, pinned: bool, has_open: bool);
     /// `titles`: one line per item, in the order of `ids` and `flags` (1 checked, 2 separator).
     fn wf_desk_tray(ids: *const u32, flags: *const u8, count: usize, titles: *const c_char, mark: i32);
     fn wf_desk_input_idle() -> f64;
@@ -34,14 +35,23 @@ unsafe extern "C" {
 
 static EVENTS: parking_lot::Mutex<Option<async_channel::Sender<Event>>> = parking_lot::Mutex::new(None);
 
-/// kind: 0 a menu item, 1 a global shortcut, 2 the overlays let go (see `confirm_release`).
+/// kind: 0 a menu item, 1 a global shortcut, 2 the overlays let go (see `confirm_release`),
+/// 3 card pin, 4 card close, 5 card open.
 extern "C" fn on_event(kind: i32, id: u32) {
     // Not through the event loop: the watchdog must hear of it even if that is stuck.
     if kind == 2 {
         return super::guard::watch().released();
     }
     if let Some(tx) = EVENTS.lock().as_ref() {
-        let _ = tx.try_send(if kind == 0 { Event::Menu(id) } else { Event::Hotkey(id) });
+        let ev = match kind {
+            0 => Event::Menu(id),
+            1 => Event::Hotkey(id),
+            3 => Event::CardPin(id),
+            4 => Event::CardClose(id),
+            5 => Event::CardOpen(id),
+            _ => return,
+        };
+        let _ = tx.try_send(ev);
     }
 }
 
@@ -130,6 +140,10 @@ impl Platform for MacOs {
 
     fn clear_hover(&self, window: NativeWindow) {
         unsafe { wf_desk_clear_hover(window.0) };
+    }
+
+    fn set_card_controls(&self, window: NativeWindow, id: u32, visible: bool, pinned: bool, has_open: bool) {
+        unsafe { wf_desk_card_controls(window.0, id, visible, pinned, has_open) };
     }
 
     fn set_tray(&self, menu: Option<&[MenuLine]>, mark: TrayMark) {

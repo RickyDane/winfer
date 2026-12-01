@@ -447,6 +447,9 @@ impl Root {
         if projection_cancelled { self.sync_overlays(cx) }
         let dragged = self.desktop.deck.drag.as_ref().map(|d| d.0);
         for (id, frame, model) in wanted {
+            let native_controls = matches!(model.content.kind, Kind::Html | Kind::Web) && !(model.fullscreen || model.click_through);
+            let pinned = model.pinned;
+            let has_open = model.content.kind == Kind::Web;
             match self.desktop.deck.windows.get_mut(&id) {
                 Some(entry) => {
                     if entry.window.frame != frame && dragged != Some(id) {
@@ -460,6 +463,9 @@ impl Root {
                         if let Some(native) = entry.window.native {
                             desktop::platform().set_click_through(native, model.click_through);
                         }
+                    }
+                    if let Some(native) = entry.window.native {
+                        desktop::platform().set_card_controls(native, id, native_controls, pinned, has_open);
                     }
                     entry.window.view.update(cx, |v, cx| v.set(model, cx));
                 }
@@ -475,13 +481,28 @@ impl Root {
                     }
                     let link = link.clone();
                     if let Some(window) = open_companion(frame, desktop::Float::Card, cx, move |_, cx| cx.new(|_| CardView::new(link, id, model)), false) {
-                        if click_through && let Some(native) = window.native {
-                            desktop::platform().set_click_through(native, true);
+                        if let Some(native) = window.native {
+                            if click_through {
+                                desktop::platform().set_click_through(native, true);
+                            }
+                            if native_controls {
+                                desktop::platform().set_card_controls(native, id, true, pinned, has_open);
+                            }
                         }
                         self.desktop.deck.windows.insert(id, CardWindow { window, click_through });
                     }
                 }
             }
+        }
+    }
+
+    /// URL or file opened by a card's native hover "open" button.
+    pub(super) fn card_open_target(&self, id: u32) -> Option<String> {
+        let card = self.desktop.deck.board.as_ref()?.get(id)?;
+        match card.content.kind {
+            Kind::Web => card.content.spec["url"].as_str().map(str::to_string),
+            Kind::Image => card.content.spec["file"].as_str().map(str::to_string),
+            _ => None,
         }
     }
 

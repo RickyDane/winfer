@@ -235,10 +235,18 @@ impl Root {
         platform.listen(tx);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = rx.recv().await {
-                let done = this.update_in(cx, |this, window, cx| {
-                    let (Event::Menu(id) | Event::Hotkey(id)) = event;
-                    if let Some(pick) = Pick::of(id) {
-                        this.desktop_pick(pick, window, cx);
+                let done = this.update_in(cx, |this, window, cx| match event {
+                    Event::Menu(id) | Event::Hotkey(id) => {
+                        if let Some(pick) = Pick::of(id) {
+                            this.desktop_pick(pick, window, cx);
+                        }
+                    }
+                    Event::CardPin(id) => this.card_act(id, card::CardAct::Pin, window, cx),
+                    Event::CardClose(id) => this.card_act(id, card::CardAct::Close, window, cx),
+                    Event::CardOpen(id) => {
+                        if let Some(target) = this.card_open_target(id) {
+                            this.card_act(id, card::CardAct::Open(target), window, cx);
+                        }
                     }
                 });
                 if done.is_err() {

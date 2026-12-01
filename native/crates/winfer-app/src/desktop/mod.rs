@@ -75,6 +75,10 @@ pub enum Event {
     /// An item of the menu bar item's menu or of a popup menu, by its id.
     Menu(u32),
     Hotkey(u32),
+    /// Native floating hover corner buttons over a card's child `WKWebView`.
+    CardPin(u32),
+    CardClose(u32),
+    CardOpen(u32),
 }
 
 /// Called from the UI thread; changes to windows and menus take effect right after the caller
@@ -100,6 +104,8 @@ pub trait Platform: Sync {
     fn focus(&self, window: NativeWindow);
     /// Clears any lingering hover state if the pointer is already outside the floating window.
     fn clear_hover(&self, window: NativeWindow);
+    /// Configures the native floating top-right hover buttons kept above a card's child `WKWebView`.
+    fn set_card_controls(&self, window: NativeWindow, id: u32, visible: bool, pinned: bool, has_open: bool);
     /// The menu bar item with this menu; `None` removes it. `mark`: it shows that an overlay
     /// takes the mouse, or that Jarvis controls the computer.
     fn set_tray(&self, menu: Option<&[MenuLine]>, mark: TrayMark);
@@ -157,6 +163,7 @@ impl Platform for Unsupported {
     fn hide(&self, _: NativeWindow) {}
     fn focus(&self, _: NativeWindow) {}
     fn clear_hover(&self, _: NativeWindow) {}
+    fn set_card_controls(&self, _: NativeWindow, _: u32, _: bool, _: bool, _: bool) {}
     fn set_tray(&self, _: Option<&[MenuLine]>, _: TrayMark) {}
     fn popup_menu(&self, _: &[MenuLine]) {}
     fn set_hotkeys(&self, keys: &[Hotkey]) -> Vec<u32> {

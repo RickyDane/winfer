@@ -29,6 +29,174 @@ private func window(of view: UnsafeMutableRawPointer?) -> NSWindow? {
 }
 
 private var hoverTrackerKey: UInt8 = 0
+private var cardControlsKey: UInt8 = 0
+/// Desktop card windows (`kind == 1`) mapped to their GPUI root `NSView`, so right-click drags
+/// over child `WKWebView`s are intercepted before WebKit opens a context menu and forwarded to GPUI.
+private let cardViews = NSMapTable<NSWindow, NSView>.weakToWeakObjects()
+private var rightDragMonitor: Any?
+private weak var forwardingRightDrag: NSView?
+
+private func installRightDragMonitor() {
+    guard rightDragMonitor == nil else { return }
+    rightDragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .rightMouseDragged, .rightMouseUp]) { event in
+        switch event.type {
+        case .rightMouseDown:
+            forwardingRightDrag = nil
+            guard let win = event.window, !win.ignoresMouseEvents, let rootView = cardViews.object(forKey: win) else {
+                return event
+            }
+            let hit = win.contentView?.hitTest(event.locationInWindow)
+            // If the right-click landed inside a child subview (such as a WKWebView or native
+            // corner button), consume it before WebKit can open a context menu and forward it to
+            // GPUI's root view so right-click-drag moves the card smoothly.
+            if let hit, hit !== rootView {
+                forwardingRightDrag = rootView
+                rootView.rightMouseDown(with: event)
+                return nil
+            }
+            return event
+        case .rightMouseDragged:
+            if let rootView = forwardingRightDrag {
+                rootView.rightMouseDragged(with: event)
+                return nil
+            }
+            return event
+        case .rightMouseUp:
+            if let rootView = forwardingRightDrag {
+                forwardingRightDrag = nil
+                rootView.rightMouseUp(with: event)
+                return nil
+            }
+            return event
+        default:
+            return event
+        }
+    }
+}
+
+/// Minimal floating top-right hover icon buttons kept above a card's child `WKWebView` (since
+/// AppKit subviews composite above GPUI's Metal layer). Hidden unless hovered.
+private final class CardCornerControls: NSView {
+    private var cardId: UInt32
+    private var enabled = false
+    private var hovered = false
+    private var pinned = false
+    private var hasOpen = false
+    private let openBtn = NSButton()
+    private let pinBtn = NSButton()
+    private let closeBtn = NSButton()
+
+    init(cardId: UInt32) {
+        self.cardId = cardId
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(white: 0.10, alpha: 0.84).cgColor
+        layer?.cornerRadius = 8
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor(white: 1.0, alpha: 0.14).cgColor
+        isHidden = true
+        alphaValue = 0
+
+        setupButton(openBtn, symbol: "arrow.up.right.square", fallback: "↗", tip: "Open in browser", action: #selector(onOpen))
+        setupButton(pinBtn, symbol: "pin", fallback: "P", tip: "Pin", action: #selector(onPin))
+        setupButton(closeBtn, symbol: "xmark", fallback: "×", tip: "Close", action: #selector(onClose))
+        addSubview(openBtn)
+        addSubview(pinBtn)
+        addSubview(closeBtn)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupButton(_ btn: NSButton, symbol: String, fallback: String, tip: String, action: Selector) {
+        btn.isBordered = false
+        btn.bezelStyle = .regularSquare
+        btn.setButtonType(.momentaryChange)
+        btn.target = self
+        btn.action = action
+        btn.toolTip = tip
+        setSymbol(btn, symbol: symbol, fallback: fallback, tint: NSColor(white: 0.86, alpha: 1.0))
+    }
+
+    private func setSymbol(_ btn: NSButton, symbol: String, fallback: String, tint: NSColor) {
+        if #available(macOS 11, *), let img = NSImage(systemSymbolName: symbol, accessibilityDescription: btn.toolTip) {
+            img.isTemplate = true
+            btn.image = img
+            btn.title = ""
+            btn.contentTintColor = tint
+        } else {
+            btn.image = nil
+            btn.title = fallback
+        }
+    }
+
+    func configure(cardId: UInt32, enabled: Bool, pinned: Bool, hasOpen: Bool, in parent: NSView) {
+        self.cardId = cardId
+        self.enabled = enabled
+        self.pinned = pinned
+        self.hasOpen = hasOpen
+        pinBtn.toolTip = pinned ? "Unpin" : "Pin"
+        setSymbol(
+            pinBtn,
+            symbol: pinned ? "pin.fill" : "pin",
+            fallback: pinned ? "●" : "○",
+            tint: pinned ? NSColor.controlAccentColor : NSColor(white: 0.86, alpha: 1.0)
+        )
+        openBtn.isHidden = !hasOpen
+        layoutIn(parent)
+        if enabled {
+            // Keep strictly above any child WKWebView subview.
+            parent.addSubview(self, positioned: .above, relativeTo: nil)
+        }
+        updateVisibility()
+    }
+
+    func layoutIn(_ parent: NSView) {
+        let btnSize: CGFloat = 22
+        let pad: CGFloat = 3
+        let gap: CGFloat = 2
+        let count: CGFloat = hasOpen ? 3 : 2
+        let w = pad * 2 + btnSize * count + gap * (count - 1)
+        let h = pad * 2 + btnSize
+        let x = max(8, parent.bounds.width - w - 8)
+        let y = parent.isFlipped ? 8 : max(8, parent.bounds.height - h - 8)
+        frame = NSRect(x: x, y: y, width: w, height: h)
+        autoresizingMask = parent.isFlipped ? [.minXMargin, .maxYMargin] : [.minXMargin, .minYMargin]
+        var bx = pad
+        if hasOpen {
+            openBtn.frame = NSRect(x: bx, y: pad, width: btnSize, height: btnSize)
+            bx += btnSize + gap
+        }
+        pinBtn.frame = NSRect(x: bx, y: pad, width: btnSize, height: btnSize)
+        bx += btnSize + gap
+        closeBtn.frame = NSRect(x: bx, y: pad, width: btnSize, height: btnSize)
+    }
+
+    func setHovered(_ isHovered: Bool) {
+        hovered = isHovered
+        if hovered, enabled, let parent = superview {
+            layoutIn(parent)
+            parent.addSubview(self, positioned: .above, relativeTo: nil)
+        }
+        updateVisibility()
+    }
+
+    private func updateVisibility() {
+        let show = enabled && hovered
+        isHidden = !show
+        alphaValue = show ? 1.0 : 0.0
+    }
+
+    @objc private func onOpen() { deskEvents?(5, cardId) }
+    @objc private func onPin() { deskEvents?(3, cardId) }
+    @objc private func onClose() { deskEvents?(4, cardId) }
+}
+
+private func cardCornerControls(of view: NSView) -> CardCornerControls? {
+    objc_getAssociatedObject(view, &cardControlsKey) as? CardCornerControls
+}
 
 /// GPUI's `.hover` and `.group_hover` listeners only update on `MouseMoveEvent`, not
 /// `MouseExitEvent`, so leaving a floating window leaves `mouse_position` inside the window and
@@ -52,11 +220,13 @@ private final class HoverExitTracker: NSResponder {
     override func mouseEntered(with event: NSEvent) {
         inside = true
         needsClear = true
+        if let view { cardCornerControls(of: view)?.setHovered(true) }
     }
 
     override func mouseExited(with event: NSEvent) {
         inside = false
         needsClear = true
+        if let view { cardCornerControls(of: view)?.setHovered(false) }
         let flags = event.modifierFlags
         let timestamp = event.timestamp
         later { [weak self] in
@@ -66,23 +236,26 @@ private final class HoverExitTracker: NSResponder {
     }
 
     func noteIfInside() {
-        guard let window = view?.window else { return }
+        guard let view, let window = view.window else { return }
         if window.frame.contains(NSEvent.mouseLocation) {
             inside = true
             needsClear = true
+            cardCornerControls(of: view)?.setHovered(true)
         }
     }
 
     func clearIfOutside() {
-        guard needsClear, NSEvent.pressedMouseButtons == 0, let window = view?.window else { return }
+        guard needsClear, NSEvent.pressedMouseButtons == 0, let view, let window = view.window else { return }
         if !window.frame.contains(NSEvent.mouseLocation) {
             inside = false
+            cardCornerControls(of: view)?.setHovered(false)
             sendOffscreenMove(modifierFlags: NSEvent.modifierFlags, timestamp: ProcessInfo.processInfo.systemUptime)
         }
     }
 
     func clearNow() {
         inside = false
+        if let view { cardCornerControls(of: view)?.setHovered(false) }
         guard needsClear else { return }
         sendOffscreenMove(modifierFlags: NSEvent.modifierFlags, timestamp: ProcessInfo.processInfo.systemUptime)
     }
@@ -183,6 +356,10 @@ public func wfDeskFloat(_ rawView: UnsafeMutableRawPointer?, _ kind: Int32) {
             overlays.add(window)
         } else {
             installHoverExitTracker(on: view)
+            if card {
+                cardViews.setObject(view, forKey: window)
+                installRightDragMonitor()
+            }
         }
         if let panel = window as? NSPanel {
             // A click on it leaves the keyboard where it is.
@@ -269,6 +446,26 @@ public func wfDeskClearHover(_ rawView: UnsafeMutableRawPointer?) {
     guard let view = nsView(of: rawView) else { return }
     later {
         hoverTracker(of: view)?.clearIfOutside()
+    }
+}
+
+@_cdecl("wf_desk_card_controls")
+public func wfDeskCardControls(_ rawView: UnsafeMutableRawPointer?, _ cardId: UInt32, _ visible: Bool, _ pinned: Bool, _ hasOpen: Bool) {
+    guard let view = nsView(of: rawView) else { return }
+    later {
+        let controls: CardCornerControls
+        if let existing = cardCornerControls(of: view) {
+            controls = existing
+        } else if visible {
+            controls = CardCornerControls(cardId: cardId)
+            objc_setAssociatedObject(view, &cardControlsKey, controls, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        } else {
+            return
+        }
+        controls.configure(cardId: cardId, enabled: visible, pinned: pinned, hasOpen: hasOpen, in: view)
+        if let window = view.window, !window.ignoresMouseEvents, window.frame.contains(NSEvent.mouseLocation) {
+            controls.setHovered(true)
+        }
     }
 }
 

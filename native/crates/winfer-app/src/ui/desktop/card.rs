@@ -1,9 +1,9 @@
-//! A desktop card's window: its title bar (which moves it, with pin and close on hover) over a
-//! report, picture, page or text, drawn as in the chat.
+//! A desktop card's window: borderless floating content (report, picture, live HTML, live web
+//! page, or text) draggable by holding right-click, with minimal top-right corner controls on hover.
 
 use super::{Act, Link};
 use crate::code::media::Shown;
-use crate::desktop::cards::{Content, HEADER, Kind, PADDING};
+use crate::desktop::cards::{Content, Kind, PADDING};
 use crate::theme::{self, Colors};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -75,10 +75,10 @@ fn perimeter_point(w: f32, h: f32, fraction: f32) -> FxPoint {
     FxPoint { x: 0.0, y: h - d }
 }
 #[derive(Clone, Copy)]
-struct DrawPhase { t: f32, brackets: f32, trace: f32, trace_alpha: f32, header: f32, header_alpha: f32, scan: f32 }
+struct DrawPhase { t: f32, brackets: f32, trace: f32, trace_alpha: f32, scan: f32 }
 fn draw_phase(ms: f32) -> DrawPhase {
     let t = clamp01(ms / DRAW_IN_MS);
-    DrawPhase { t, brackets: ease_quart(t / 0.26) * fade(t, 0.72, 1.0), trace: ease_both((t - 0.12) / 0.44), trace_alpha: fade(t, 0.68, 1.0), header: ease_out((t - 0.34) / 0.26), header_alpha: fade(t, 0.70, 0.98), scan: ease_out((t - 0.42) / 0.52) }
+    DrawPhase { t, brackets: ease_quart(t / 0.26) * fade(t, 0.72, 1.0), trace: ease_both((t - 0.12) / 0.44), trace_alpha: fade(t, 0.68, 1.0), scan: ease_out((t - 0.42) / 0.52) }
 }
 
 /// Whether a card kind scrolls its body (charts/markdown/text) rather than filling the window
@@ -216,7 +216,12 @@ impl CardView {
         self.web.starting = true;
         let transparent = html_page.is_some();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(parent) = cx.update(|window, _| wry::raw_window_handle::HasWindowHandle::window_handle(window).map(|h| ParentWindow(h.as_raw()))) else {
+            let Ok((parent, native)) = cx.update(|window, _| {
+                (
+                    wry::raw_window_handle::HasWindowHandle::window_handle(window).map(|h| ParentWindow(h.as_raw())),
+                    crate::desktop::NativeWindow::of(window),
+                )
+            }) else {
                 return;
             };
             let built = parent.map_err(|e| e.to_string()).and_then(|parent| {
@@ -257,6 +262,11 @@ impl CardView {
                         }
                         this.web.webview = Some(webview);
                         this.web.loaded = Some(target_key);
+                        if let Some(native) = native {
+                            let show_controls = !(this.model.fullscreen || this.model.click_through);
+                            let has_open = matches!(this.body, Body::Web(_));
+                            crate::desktop::platform().set_card_controls(native, this.id, show_controls, this.model.pinned, has_open);
+                        }
                     }
                     Err(e) => this.web.failed = Some(format!("Can't show the page here: {e}")),
                 }
@@ -315,10 +325,8 @@ impl CardView {
         let media = match (&shown.file, &shown.url) {
             (Some(file), _) => {
                 let target = file.display().to_string();
-                let open_target = target.clone();
                 div()
                     .id("card-img")
-                    .group("card-img")
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -334,35 +342,6 @@ impl CardView {
                             .on_click(cx.listener(move |this, _, _, cx| this.send(CardAct::Open(target.clone()), cx)))
                     })
                     .child(img(file.clone()).size_full().object_fit(ObjectFit::Contain))
-                    .when(interactive, |d| {
-                        d.child(
-                            div()
-                                .id("card-img-open")
-                                .absolute()
-                                .top(px(8.0))
-                                .right(px(8.0))
-                                .size(px(26.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(alpha(c.panel, 0.88))
-                                .border_1()
-                                .border_color(c.edge)
-                                .text_color(c.fg)
-                                .opacity(0.0)
-                                .group_hover("card-img", |s| s.opacity(1.0))
-                                .hover(move |d| d.bg(c.hover))
-                                .tooltip(crate::ui::code_view::tip("Open in the file viewer".to_string()))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.send(CardAct::Open(open_target.clone()), cx);
-                                }))
-                                .child(Icon::new(IconName::PanelRight).size(px(14.0))),
-                        )
-                    })
                     .into_any_element()
             }
             (None, Some(url)) => {
@@ -482,7 +461,6 @@ impl CardView {
                 }
                 if phase.trace < 0.99 { for f in [0.5 * phase.trace, 1.0 - 0.5 * phase.trace] { let mut p = perimeter_point(w - 2.0, h - 2.0, f); p.x += 1.0; p.y += 1.0; window.paint_quad(fill(Bounds::new(point(o.x + px(p.x - 2.0), o.y + px(p.y - 2.0)), size(px(4.0), px(4.0))), Hsla { h: 0.53, s: 1.0, l: 0.95, a: phase.trace_alpha }).corner_radii(Corners::all(px(2.0)))); } }
             }
-            if !fullscreen && phase.header > 0.0 { line(window, &[FxPoint { x: 8.0, y: HEADER as f32 }, FxPoint { x: 8.0 + (w - 16.0).max(0.0) * phase.header, y: HEADER as f32 }], 1.0, Hsla { a: 0.7 * phase.header_alpha, ..cyan }) }
             if phase.scan > 0.0 && phase.scan < 0.995 {
                 let sy = h * phase.scan;
                 let (x0, x1) = if fullscreen { (0.0, w) } else { (2.0, w - 2.0) };
@@ -515,6 +493,7 @@ impl Render for CardView {
             _ => None,
         };
         let scroll = body_scrolls(self.model.content.kind);
+        let is_live_web = live.is_some();
         let content = match live {
             Some(page) => page,
             None => self.content(c, cx),
@@ -531,62 +510,67 @@ impl Render for CardView {
                 .child(div().id("card-body").size_full().when(scroll, |d| d.overflow_y_scroll()).when(!scroll, |d| d.flex().flex_col()).child(content))
         } else {
             let pinned = self.model.pinned;
-            let web_url = match &self.body {
-                Body::Web(url) => Some(url.clone()),
-                _ => None,
-            };
-            // Reports and pictures say what they are themselves; HTML and web cards show their
-            // title/domain in the hover header.
-            let title = matches!(self.model.content.kind, Kind::Card | Kind::Text | Kind::Html | Kind::Web).then(|| self.model.content.title());
-            let open_ext = web_url.map(|url| {
-                self.button(c, "card-open", (IconName::ExternalLink, c.muted), "Open in browser", CardAct::Open(url), cx)
-                    .opacity(0.0).group_hover("card", |s| s.opacity(1.0))
+            // Minimal floating top-right hover buttons (no top title bar). Live webviews (`Html` /
+            // `Web`) show the same corner pill natively above `WKWebView` via `companion.swift`.
+            let corner_controls = (!is_live_web).then(|| {
+                let open_file = match &self.body {
+                    Body::Image(shown) => shown.file.as_ref().map(|f| f.display().to_string()).or_else(|| shown.url.clone()),
+                    _ => None,
+                };
+                let open_btn = open_file.map(|target| self.button(c, "card-open", (IconName::PanelRight, c.muted), "Open in the file viewer", CardAct::Open(target), cx));
+                let pin = self.button(c, "card-pin", (IconName::Pin, if pinned { c.accent } else { c.muted }), if pinned { "Unpin" } else { "Pin" }, CardAct::Pin, cx);
+                let close = self.button(c, "card-close", (IconName::X, c.muted), "Close", CardAct::Close, cx);
+                div()
+                    .id("card-controls")
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded_lg()
+                    .bg(alpha(c.panel, 0.84))
+                    .border_1()
+                    .border_color(c.edge)
+                    .opacity(0.0)
+                    .group_hover("card", |s| s.opacity(1.0))
+                    .children(open_btn)
+                    .child(pin)
+                    .child(close)
             });
-            let pin = self.button(c, "card-pin", (IconName::Pin, if pinned { c.accent } else { c.muted }), if pinned { "Unpin" } else { "Pin" }, CardAct::Pin, cx)
-                .opacity(0.0).group_hover("card", |s| s.opacity(1.0));
-            let close = self.button(c, "card-close", (IconName::X, c.muted), "Close", CardAct::Close, cx).opacity(0.0).group_hover("card", |s| s.opacity(1.0));
-            let header = div()
-                .id("card-header")
-                .h(px(HEADER as f32))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap_1()
-                .pl(px(PADDING as f32))
-                .pr_1()
-                .rounded_lg()
-                .group_hover("card", move |s| s.bg(alpha(c.panel, 0.82)))
-                .cursor(CursorStyle::OpenHand)
-                .when(self.model.content.kind == Kind::Web, |d| d.child(div().flex().items_center().text_color(c.muted).opacity(0.0).group_hover("card", |s| s.opacity(1.0)).child(Icon::new(IconName::Globe).size(px(12.0)))))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c.muted).opacity(0.0).group_hover("card", |s| s.opacity(1.0)).children(title))
-                .children(open_ext)
-                .child(pin)
-                .child(close)
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.pressed = true;
-                    this.send(CardAct::Press, cx);
-                }));
             div()
                 .id("card")
                 .group("card")
+                .relative()
                 .size_full()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
                 .rounded_xl()
-                .hover(move |s| s.bg(alpha(c.panel, 0.06)))
                 .font_family(crate::fonts::sans(cx))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                    this.pressed = true;
+                    this.send(CardAct::Press, cx);
+                }))
                 .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                    if event.pressed_button != Some(MouseButton::Left) {
+                    if event.pressed_button != Some(MouseButton::Right) {
                         this.release(cx);
                     } else if this.pressed {
                         this.send(CardAct::Drag, cx);
                     }
                 }))
-                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
-                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
-                .child(header)
-                .child(div().id("card-body").flex_1().min_h_0().when(scroll, |d| d.overflow_y_scroll()).when(!scroll, |d| d.flex().flex_col()).px(px(PADDING as f32)).pb(px(PADDING as f32)).child(content))
+                .on_mouse_up(MouseButton::Right, cx.listener(|this, _, _, cx| this.release(cx)))
+                .on_mouse_up_out(MouseButton::Right, cx.listener(|this, _, _, cx| this.release(cx)))
+                .child(
+                    div()
+                        .id("card-body")
+                        .size_full()
+                        .when(scroll, |d| d.overflow_y_scroll().p(px(PADDING as f32)))
+                        .when(!scroll, |d| d.flex().flex_col())
+                        .child(content),
+                )
+                .children(corner_controls)
         };
         let height = (window.viewport_size().height / px(1.0)).round() as i32;
         let label = (!self.model.fullscreen).then(|| format!("LOCK {}×{height}", self.model.width.round() as i32));
@@ -631,8 +615,8 @@ mod tests {
         let mid = draw_phase(DRAW_IN_MS * 0.56);
         let done = draw_phase(DRAW_IN_MS);
         assert!(early.t < 0.6 && early.trace > 0.5 && early.scan > 0.0 && early.scan < 0.5);
-        assert!(mid.trace > 0.98 && mid.header > 0.98 && mid.scan > 0.0);
-        assert_eq!((done.brackets, done.trace_alpha, done.header_alpha, done.scan), (0.0, 0.0, 0.0, 1.0));
+        assert!(mid.trace > 0.98 && mid.scan > 0.0);
+        assert_eq!((done.brackets, done.trace_alpha, done.scan), (0.0, 0.0, 1.0));
     }
     #[test]
     fn perimeter_sampling_is_clockwise_and_wraps() {
