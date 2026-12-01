@@ -20,19 +20,6 @@ pub enum Look {
     Muted,
 }
 
-impl Look {
-    pub fn label(self) -> &'static str {
-        match self {
-            Look::Ready => "Ready",
-            Look::Listening => "Listening…",
-            Look::Thinking => "Thinking…",
-            Look::Speaking => "Speaking",
-            Look::NeedsYou => "Needs you",
-            Look::Muted => "Muted",
-        }
-    }
-}
-
 /// What's going on, for [`look`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Facts {

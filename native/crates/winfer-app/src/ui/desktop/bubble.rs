@@ -2,7 +2,7 @@
 //! it, a right click opens its menu, and the small button on it mutes the microphone. A ring
 //! around it shows while the microphone is open.
 
-use super::model::{Look, Pick, Watching, shortcut};
+use super::model::{Look, Pick, Watching};
 use super::{Act, Link};
 use crate::theme;
 use gpui_kit::assets::IconName;
@@ -89,7 +89,6 @@ impl Render for BubbleView {
             .border_color(if matches!(look, Look::Ready | Look::Muted) { c.border_strong } else { color })
             .cursor_pointer()
             .hover(move |d| d.bg(c.panel))
-            .tooltip(crate::ui::code_view::tip(look.label().to_string()))
             .child(center)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.pressed = true;
@@ -111,7 +110,6 @@ impl Render for BubbleView {
             .border_color(c.border_strong)
             .cursor_pointer()
             .occlude()
-            .tooltip(crate::ui::code_view::tip(format!("{} ({})", if muted { "Unmute" } else { "Mute" }, shortcut(Pick::ToggleMute))))
             .child(Icon::new(if muted { IconName::MicOff } else { IconName::Mic }).size(px(13.0)).text_color(if muted { c.on_accent } else { c.muted }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
@@ -133,7 +131,6 @@ impl Render for BubbleView {
                 .border_color(c.border_strong)
                 .cursor_pointer()
                 .occlude()
-                .tooltip(crate::ui::code_view::tip("Not you: stop and forget that".to_string()))
                 .child(Icon::new(IconName::X).size(px(13.0)).text_color(c.muted))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
@@ -167,7 +164,6 @@ impl Render for BubbleView {
                 .bg(c.warning)
                 .cursor_pointer()
                 .occlude()
-                .tooltip(crate::ui::code_view::tip("Drawing on the screen: stop (Esc)".to_string()))
                 .child(Icon::new(IconName::Pencil).size(px(13.0)).text_color(c.on_accent))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
@@ -188,7 +184,6 @@ impl Render for BubbleView {
                 .bg(c.danger)
                 .cursor_pointer()
                 .occlude()
-                .tooltip(crate::ui::code_view::tip("Jarvis steuert: stop (Esc)".to_string()))
                 .child(Icon::new(IconName::Square).size(px(11.0)).text_color(c.on_accent))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
@@ -196,7 +191,6 @@ impl Render for BubbleView {
                 }))
         });
         let eye = self.model.eye.map(|w| {
-            let tip = if w.paused { format!("Watching paused ({} resumes)", shortcut(Pick::Privacy)) } else { format!("Watching: level {} ({}). {} pauses", w.level.number(), w.level.name(), shortcut(Pick::Privacy)) };
             div()
                 .id("bubble-eye")
                 .absolute()
@@ -214,7 +208,6 @@ impl Render for BubbleView {
                 .border_color(if w.paused { c.border_strong } else { c.accent })
                 .cursor_pointer()
                 .occlude()
-                .tooltip(crate::ui::code_view::tip(tip))
                 .child(Icon::new(if w.paused { IconName::EyeOff } else { IconName::Eye }).size(px(12.0)).text_color(if w.paused { c.subtle } else { c.accent }))
                 .child(div().text_size(px(10.0)).text_color(c.muted).child(w.level.number().to_string()))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {

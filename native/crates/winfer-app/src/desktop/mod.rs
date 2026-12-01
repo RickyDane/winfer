@@ -98,6 +98,8 @@ pub trait Platform: Sync {
     fn hide(&self, window: NativeWindow);
     /// Shows it and gives it the keyboard, without activating winfer.
     fn focus(&self, window: NativeWindow);
+    /// Clears any lingering hover state if the pointer is already outside the floating window.
+    fn clear_hover(&self, window: NativeWindow);
     /// The menu bar item with this menu; `None` removes it. `mark`: it shows that an overlay
     /// takes the mouse, or that Jarvis controls the computer.
     fn set_tray(&self, menu: Option<&[MenuLine]>, mark: TrayMark);
@@ -154,6 +156,7 @@ impl Platform for Unsupported {
     fn show(&self, _: NativeWindow) {}
     fn hide(&self, _: NativeWindow) {}
     fn focus(&self, _: NativeWindow) {}
+    fn clear_hover(&self, _: NativeWindow) {}
     fn set_tray(&self, _: Option<&[MenuLine]>, _: TrayMark) {}
     fn popup_menu(&self, _: &[MenuLine]) {}
     fn set_hotkeys(&self, keys: &[Hotkey]) -> Vec<u32> {
