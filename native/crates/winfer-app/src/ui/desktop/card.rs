@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 use winfer_backend::media::HtmlSpec;
 use winfer_backend::viz::Report;
 
@@ -47,6 +48,32 @@ enum Body {
     Broken(String),
 }
 
+const DRAW_IN_MS: f32 = 680.0;
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FxPoint { x: f32, y: f32 }
+fn clamp01(t: f32) -> f32 { t.clamp(0.0, 1.0) }
+fn ease_out(t: f32) -> f32 { 1.0 - (1.0 - clamp01(t)).powi(3) }
+fn ease_quart(t: f32) -> f32 { 1.0 - (1.0 - clamp01(t)).powi(4) }
+fn ease_both(t: f32) -> f32 { let t = clamp01(t); if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 } }
+fn fade(t: f32, from: f32, until: f32) -> f32 { 1.0 - clamp01((t - from) / (until - from)) }
+/// A point around a rectangular perimeter, clockwise from its top-left corner.
+fn perimeter_point(w: f32, h: f32, fraction: f32) -> FxPoint {
+    let mut d = fraction.rem_euclid(1.0) * 2.0 * (w + h);
+    if d <= w { return FxPoint { x: d, y: 0.0 } }
+    d -= w;
+    if d <= h { return FxPoint { x: w, y: d } }
+    d -= h;
+    if d <= w { return FxPoint { x: w - d, y: h } }
+    d -= w;
+    FxPoint { x: 0.0, y: h - d }
+}
+#[derive(Clone, Copy)]
+struct DrawPhase { t: f32, brackets: f32, trace: f32, trace_alpha: f32, header: f32, header_alpha: f32, scan: f32 }
+fn draw_phase(ms: f32) -> DrawPhase {
+    let t = clamp01(ms / DRAW_IN_MS);
+    DrawPhase { t, brackets: ease_quart(t / 0.26) * fade(t, 0.72, 1.0), trace: ease_both((t - 0.12) / 0.44), trace_alpha: fade(t, 0.68, 1.0), header: ease_out((t - 0.34) / 0.26), header_alpha: fade(t, 0.70, 0.98), scan: ease_out((t - 0.42) / 0.52) }
+}
+
 fn body_of(content: &Content) -> Body {
     let text = |key: &str| content.spec[key].as_str().map(str::to_string);
     match content.kind {
@@ -67,12 +94,13 @@ pub(super) struct CardView {
     model: CardModel,
     body: Body,
     pressed: bool,
+    draw_started: Option<Instant>,
 }
 
 impl CardView {
     pub fn new(link: Link, id: u32, model: CardModel) -> Self {
         let body = body_of(&model.content);
-        Self { link, id, model, body, pressed: false }
+        Self { link, id, model, body, pressed: false, draw_started: Some(Instant::now()) }
     }
 
     pub fn set(&mut self, model: CardModel, cx: &mut Context<Self>) {
@@ -155,11 +183,55 @@ impl CardView {
             Body::Broken(why) => div().text_size(px(12.0)).text_color(c.muted).child(why.clone()).into_any_element(),
         }
     }
+
+    fn draw_overlay(phase: DrawPhase, label: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let label_alpha = fade(phase.t, 0.72, 1.0);
+        let ink = canvas(|_, _, _| {}, move |bounds, _, window, _| {
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let o = bounds.origin;
+            let cyan = Hsla { h: 0.53, s: 0.93, l: 0.68, a: 1.0 };
+            let line = |window: &mut Window, ps: &[FxPoint], stroke: f32, color: Hsla| {
+                if ps.len() < 2 || color.a <= 0.0 { return }
+                let mut path = PathBuilder::stroke(px(stroke));
+                for (n, p) in ps.iter().enumerate() {
+                    let p = point(o.x + px(p.x), o.y + px(p.y));
+                    if n == 0 { path.move_to(p) } else { path.line_to(p) }
+                }
+                if let Ok(path) = path.build() { window.paint_path(path, color) }
+            };
+            if phase.brackets > 0.01 {
+                let (bw, bh) = (w * (0.45 + 0.55 * phase.brackets), h * (0.45 + 0.55 * phase.brackets));
+                let (x, y, arm) = ((w - bw) / 2.0, (h - bh) / 2.0, 14.0);
+                let color = Hsla { a: 0.95 * phase.brackets, ..cyan };
+                for ps in [[FxPoint { x, y: y + arm }, FxPoint { x, y }, FxPoint { x: x + arm, y }], [FxPoint { x: x + bw, y: y + arm }, FxPoint { x: x + bw, y }, FxPoint { x: x + bw - arm, y }], [FxPoint { x, y: y + bh - arm }, FxPoint { x, y: y + bh }, FxPoint { x: x + arm, y: y + bh }], [FxPoint { x: x + bw, y: y + bh - arm }, FxPoint { x: x + bw, y: y + bh }, FxPoint { x: x + bw - arm, y: y + bh }]] {
+                    line(window, &ps, 5.0, Hsla { a: 0.18 * phase.brackets, ..cyan }); line(window, &ps, 1.8, color);
+                }
+            }
+            if phase.trace > 0.0 && phase.trace_alpha > 0.01 {
+                let color = Hsla { a: 0.95 * phase.trace_alpha, ..cyan };
+                for (from, to) in [(0.0, 0.5 * phase.trace), (1.0 - 0.5 * phase.trace, 1.0)] {
+                    let ps: Vec<_> = (0..=48).map(|n| { let mut p = perimeter_point(w - 2.0, h - 2.0, from + (to - from) * n as f32 / 48.0); p.x += 1.0; p.y += 1.0; p }).collect();
+                    line(window, &ps, 5.0, Hsla { a: 0.18 * phase.trace_alpha, ..cyan }); line(window, &ps, 1.7, color);
+                }
+                if phase.trace < 0.99 { for f in [0.5 * phase.trace, 1.0 - 0.5 * phase.trace] { let mut p = perimeter_point(w - 2.0, h - 2.0, f); p.x += 1.0; p.y += 1.0; window.paint_quad(fill(Bounds::new(point(o.x + px(p.x - 2.0), o.y + px(p.y - 2.0)), size(px(4.0), px(4.0))), Hsla { h: 0.53, s: 1.0, l: 0.95, a: phase.trace_alpha }).corner_radii(Corners::all(px(2.0)))); } }
+            }
+            if phase.header > 0.0 { line(window, &[FxPoint { x: 8.0, y: HEADER as f32 }, FxPoint { x: 8.0 + (w - 16.0).max(0.0) * phase.header, y: HEADER as f32 }], 1.0, Hsla { a: 0.7 * phase.header_alpha, ..cyan }) }
+            if phase.scan > 0.0 && phase.scan < 0.995 {
+                let sy = h * phase.scan;
+                for n in 0..8 { let y = sy - n as f32 * 3.5; if y >= 0.0 { line(window, &[FxPoint { x: 2.0, y }, FxPoint { x: w - 2.0, y }], 3.5, Hsla { a: 0.025 * (8 - n) as f32, ..cyan }) } }
+                line(window, &[FxPoint { x: 2.0, y: sy }, FxPoint { x: w - 2.0, y: sy }], 5.0, Hsla { a: 0.16, ..cyan });
+                line(window, &[FxPoint { x: 2.0, y: sy }, FxPoint { x: w - 2.0, y: sy }], 1.5, Hsla { h: 0.53, s: 1.0, l: 0.9, a: 0.95 });
+            }
+        }).absolute().top_0().left_0().size_full();
+        div().absolute().top(px(4.0)).left(px(18.0)).text_size(px(10.0)).font_family(crate::fonts::mono(cx)).text_color(Hsla { h: 0.53, s: 0.93, l: 0.72, a: 0.7 * label_alpha }).child(label).child(ink)
+    }
 }
 
 impl Render for CardView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(&self.model.theme);
+        let phase = self.draw_started.map(|t| draw_phase(t.elapsed().as_secs_f32() * 1000.0));
+        if phase.is_some_and(|p| p.t < 1.0) { window.request_animation_frame() } else { self.draw_started = None }
         let pinned = self.model.pinned;
         // Reports, pages and pictures say what they are themselves.
         let title = matches!(self.model.content.kind, Kind::Card | Kind::Text).then(|| self.model.content.title());
@@ -184,7 +256,7 @@ impl Render for CardView {
                 this.send(CardAct::Press, cx);
             }));
         let content = self.content(c, cx);
-        div()
+        let card = div()
             .id("card")
             .group("card")
             .size_full()
@@ -206,6 +278,25 @@ impl Render for CardView {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .child(header)
-            .child(div().id("card-body").flex_1().min_h_0().overflow_y_scroll().px(px(PADDING as f32)).pb(px(PADDING as f32)).child(content))
+            .child(div().id("card-body").flex_1().min_h_0().overflow_y_scroll().px(px(PADDING as f32)).pb(px(PADDING as f32)).child(content));
+        let height = (window.viewport_size().height / px(1.0)).round() as i32;
+        div().id("card-draw-stage").size_full().relative().child(card.opacity(phase.map_or(1.0, |p| clamp01(p.scan * 1.4))))
+            .children(phase.map(|p| Self::draw_overlay(p, format!("LOCK {}×{height}", self.model.width.round() as i32), cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{draw_phase, perimeter_point, FxPoint, DRAW_IN_MS};
+    #[test]
+    fn draw_timeline_seals_then_settles() {
+        let mid = draw_phase(DRAW_IN_MS * 0.56); let done = draw_phase(DRAW_IN_MS);
+        assert!(mid.trace > 0.98 && mid.header > 0.98 && mid.scan > 0.0);
+        assert_eq!((done.brackets, done.trace_alpha, done.header_alpha, done.scan), (0.0, 0.0, 0.0, 1.0));
+    }
+    #[test]
+    fn perimeter_sampling_is_clockwise_and_wraps() {
+        let p = |t| perimeter_point(100.0, 50.0, t);
+        assert_eq!(p(0.0), FxPoint { x: 0.0, y: 0.0 }); assert_eq!(p(0.5), FxPoint { x: 100.0, y: 50.0 }); assert_eq!(p(0.75), FxPoint { x: 25.0, y: 50.0 }); assert_eq!(p(-0.25), p(0.75));
     }
 }

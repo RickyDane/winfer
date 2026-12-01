@@ -17,6 +17,7 @@ use serde_json::json;
 const UNAVAILABLE: &str = "Drawing on the screen isn't available here (macOS only so far).";
 /// A hidden overlay window is closed after this long, and its memory with it.
 const KEEP_HIDDEN: Duration = Duration::from_secs(30);
+const PROJECTION_MS: u64 = 680;
 
 /// The conductor's drawing tools.
 pub(super) fn agent_tools() -> Vec<Value> {
@@ -97,6 +98,15 @@ struct Drawing {
     session: Session,
 }
 
+/// A transient, screen-local beam for one newly opened card.
+#[derive(Clone, Debug, PartialEq)]
+struct Projection { card: u32, screen: String, from: At, card_frame: Rect, born: u64 }
+impl Projection {
+    fn phase(&self, now: u64) -> f32 { (now.saturating_sub(self.born) as f32 / PROJECTION_MS as f32).clamp(0.0, 1.0) }
+    fn opacity(&self, now: u64) -> f32 { let t = self.phase(now); (1.0 - (1.0 - (t / 0.22).clamp(0.0, 1.0)).powi(3)) * (1.0 - ((t - 0.52) / 0.34).clamp(0.0, 1.0)) }
+    fn active(&self, now: u64) -> bool { self.phase(now) < 0.86 }
+}
+
 struct Overlay {
     window: Companion<OverlayView>,
     shown: bool,
@@ -113,6 +123,7 @@ pub(super) struct Overlays {
     windows: HashMap<String, Overlay>,
     drawing: Option<Drawing>,
     pointing: Option<Pointing>,
+    projections: Vec<Projection>,
     /// Pictures of marked areas (memory only, 60 s).
     pictures: draw::Pictures,
 }
@@ -124,8 +135,11 @@ impl Overlays {
 
     /// Anything shown or about to go.
     pub fn busy(&self) -> bool {
-        !self.windows.is_empty() || !self.sketch.shapes.is_empty() || self.pointing.is_some() || self.drawing.is_some()
+        !self.windows.is_empty() || !self.sketch.shapes.is_empty() || self.pointing.is_some() || self.drawing.is_some() || !self.projections.is_empty()
     }
+    pub fn spawn_projection(&mut self, card: u32, screen: String, from: At, card_frame: Rect, born: u64) { self.projections.retain(|p| p.card != card); self.projections.push(Projection { card, screen, from, card_frame, born }) }
+    pub fn cancel_projection(&mut self, card: u32) -> bool { let n = self.projections.len(); self.projections.retain(|p| p.card != card); n != self.projections.len() }
+    fn expire_projections(&mut self, now: u64) -> bool { let n = self.projections.len(); self.projections.retain(|p| p.active(now)); n != self.projections.len() }
 }
 
 impl Root {
@@ -152,7 +166,7 @@ impl Root {
                 let ids = self.desktop.overlays.sketch.add(&d.screen, d.shapes, Owner::Jarvis, d.ttl, deck::now());
                 let ids_text: Vec<String> = ids.iter().map(|id| draw::id_text(*id)).collect();
                 let stays = match d.ttl {
-                    Some(ms) => format!("they fade after {:.1} s", ms as f64 / 1000.0),
+                    Some(ms) => format!("they fade after {:0.1} s", ms as f64 / 1000.0),
                     None => "they stay until desktop_draw_clear".into(),
                 };
                 Ok(format!("Drew {} shape(s) on screen {} ({}); {stays}.", ids.len(), d.number, ids_text.join(", ")))
@@ -379,7 +393,7 @@ impl Root {
             return;
         }
         let now = deck::now();
-        let mut changed = o.sketch.expire(now);
+        let mut changed = o.sketch.expire(now) || o.expire_projections(now);
         if o.pointing.as_ref().is_some_and(|p| !p.active(now)) {
             o.pointing = None;
             changed = true;
@@ -418,9 +432,10 @@ impl Root {
             let shapes: Vec<Shape> = o.sketch.on(&screen.id).cloned().collect();
             let pointing = o.pointing.clone().filter(|p| p.screen == screen.id && p.active(now));
             let drawing = o.drawing.as_ref().map(|d| ToolbarModel { tool: d.tool, toolbar: d.screen == screen.id, asking: d.asking, marked });
-            let wanted = !shapes.is_empty() || pointing.is_some() || drawing.is_some();
+            let projections: Vec<_> = o.projections.iter().filter(|p| p.screen == screen.id && p.active(now)).cloned().collect();
+            let wanted = !shapes.is_empty() || pointing.is_some() || drawing.is_some() || !projections.is_empty();
             let interactive = drawing.is_some();
-            let model = OverlayModel { screen: screen.id.clone(), shapes, pointing, drawing, theme: theme.clone() };
+            let model = OverlayModel { screen: screen.id.clone(), shapes, pointing, drawing, projections, theme: theme.clone() };
             let frame = screen.frame;
             match o.windows.get_mut(&screen.id) {
                 Some(w) => {
@@ -494,6 +509,7 @@ pub(super) struct OverlayModel {
     pointing: Option<Pointing>,
     /// The user draws.
     drawing: Option<ToolbarModel>,
+    projections: Vec<Projection>,
     theme: String,
 }
 
@@ -732,18 +748,36 @@ fn paint_pointing(window: &mut Window, origin: gpui_kit::Point<Pixels>, p: &Poin
     line(window, origin, &outline, 1.5, Hsla { h: 0.0, s: 0.0, l: 1.0, a: opacity });
 }
 
+fn dashed_ray(window: &mut Window, origin: gpui_kit::Point<Pixels>, from: At, to: At, color: Hsla) {
+    let (dx, dy) = (to.x - from.x, to.y - from.y); let len = dx.hypot(dy); if len <= f64::EPSILON { return }
+    let mut at = 0.0; while at < len { let end = (at + 5.0).min(len); line(window, origin, &[At { x: from.x + dx * at / len, y: from.y + dy * at / len }, At { x: from.x + dx * end / len, y: from.y + dy * end / len }], 1.0, color); at += 9.0; }
+}
+/// A translucent cyan projection fan and dashed construction rays, painted in the click-through overlay.
+fn paint_projection(window: &mut Window, origin: gpui_kit::Point<Pixels>, p: &Projection, now: u64) {
+    let (t, a) = (p.phase(now), p.opacity(now)); if a <= 0.01 { return }
+    let shoot = 1.0 - (1.0 - (t / 0.22).clamp(0.0, 1.0)).powi(3);
+    let unfold = 1.0 - (1.0 - ((t - 0.16) / 0.42).clamp(0.0, 1.0)).powi(4);
+    let mid = p.card_frame.y + p.card_frame.h / 2.0; let half = p.card_frame.h * 0.5 * f64::from(unfold.max(0.02));
+    let corners = [At { x: p.card_frame.x, y: mid - half }, At { x: p.card_frame.right(), y: mid - half }, At { x: p.card_frame.right(), y: mid + half }, At { x: p.card_frame.x, y: mid + half }];
+    let cyan = Hsla { h: 0.53, s: 0.93, l: 0.68, a };
+    for pair in corners.windows(2) { fill(window, origin, &[p.from, pair[0], pair[1]], Hsla { a: 0.075 * a, ..cyan }) }
+    fill(window, origin, &[p.from, corners[3], corners[0]], Hsla { a: 0.055 * a, ..cyan });
+    for corner in corners { dashed_ray(window, origin, p.from, At { x: p.from.x + (corner.x - p.from.x) * f64::from(shoot), y: p.from.y + (corner.y - p.from.y) * f64::from(shoot) }, Hsla { a: 0.62 * a, ..cyan }) }
+}
+
 impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_input(window, cx);
         let c = theme::colors(&self.model.theme);
         let now = deck::now();
         let m = &self.model;
-        if m.shapes.iter().any(|s| s.fading(now)) || m.pointing.as_ref().is_some_and(|p| p.active(now)) {
+        if m.shapes.iter().any(|s| s.fading(now)) || m.pointing.as_ref().is_some_and(|p| p.active(now)) || m.projections.iter().any(|p| p.active(now)) {
             window.request_animation_frame();
         }
         let shapes: Vec<(Geometry, draw::Color, f64, f32)> = m.shapes.iter().map(|s| (s.geometry.clone(), s.color, s.width, s.opacity(now))).filter(|s| s.3 > 0.0).collect();
         let preview = self.stroke.as_ref().and_then(|s| s.finish());
         let pointing = m.pointing.clone();
+        let projections = m.projections.clone();
         let accent = c.accent;
         let labels: Vec<_> = m
             .shapes
@@ -775,6 +809,7 @@ impl Render for OverlayView {
                 if let Some(p) = &pointing {
                     paint_pointing(window, origin, p, accent, now);
                 }
+                for p in &projections { paint_projection(window, origin, p, now); }
             },
         )
         .absolute()
@@ -826,7 +861,8 @@ impl Render for OverlayView {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_tool, picture_reply};
+    use super::{is_tool, picture_reply, Overlays, Projection};
+    use crate::desktop::{Point, Rect};
 
     #[test]
     fn a_marked_picture_goes_out_as_an_image_and_untrusted() {
@@ -835,5 +871,17 @@ mod tests {
         let (text, (mime, data)) = winfer_backend::mcp::split_image(&reply).unwrap();
         assert!(text.starts_with(crate::desktop::control::UNTRUSTED) && text.contains("(m2)"));
         assert_eq!((mime.as_str(), data.as_str()), ("image/png", "iVBORw=="));
+    }
+
+    #[test]
+    fn projection_lifecycle_spawns_expires_and_cancels() {
+        let mut o = Overlays::default(); o.spawn_projection(7, "a".into(), Point::default(), Rect::default(), 1_000);
+        assert!(o.busy() && o.projections[0].active(1_200)); assert!(o.cancel_projection(7)); assert!(!o.cancel_projection(7));
+        o.spawn_projection(8, "a".into(), Point::default(), Rect::default(), 1_000); assert!(o.expire_projections(1_600) && o.projections.is_empty());
+    }
+    #[test]
+    fn projection_shoots_then_retracts() {
+        let p = Projection { card: 1, screen: "a".into(), from: Point::default(), card_frame: Rect::default(), born: 0 };
+        assert!(p.opacity(150) > 0.9 && p.opacity(600) < 0.2 && !p.active(600));
     }
 }
