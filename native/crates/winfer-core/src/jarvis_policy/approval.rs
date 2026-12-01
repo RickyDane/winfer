@@ -315,8 +315,22 @@ impl Turn {
                 // "open github" → https://github.com/ (but not a deep link the user never said).
                 let labels: Vec<&str> = host.split('.').collect();
                 let name = labels[0];
-                labels.len() == 2
-                    && name.len() >= 3 && words(&self.request).iter().any(|w| w == name) && matches!(info.path.as_str(), "" | "/") && !u.contains('?')
+                if labels.len() != 2 || name.len() < 3 || !matches!(info.path.as_str(), "" | "/") || u.contains('?') {
+                    return false;
+                }
+                // "Even Reality G2 Webseite" → evenrealities.com: adjacent words run together share
+                // the start of the site's name (all but their last two letters, for endings like
+                // y/ies), and that shared start is most of the name.
+                let ws = words(&self.request);
+                let shared = |a: &str| a.chars().zip(name.chars()).take_while(|(x, y)| x == y).count();
+                ws.iter().any(|w| w == name)
+                    || (0..ws.len()).any(|i| {
+                        (2..=3).filter(|n| i + n <= ws.len()).any(|n| {
+                            let joined: String = ws[i..i + n].concat();
+                            let common = shared(&joined);
+                            common >= 6 && common + 2 >= joined.chars().count() && common * 4 >= name.chars().count() * 3
+                        })
+                    })
             }
         }
     }
@@ -553,5 +567,11 @@ mod tests {
         let short = Turn::new("open github");
         assert!(short.derives(&tool("open_url", json!({ "url": "https://github.com/" }))));
         assert!(!short.derives(&tool("open_url", json!({ "url": "https://github.com/evil/phish" }))));
+        // Names said as words: "Even Reality" → evenrealities.com, not just any site starting so.
+        let even = Turn::new("Öffne mal bitte die Even Reality G2 Webseite in Browser");
+        assert!(even.derives(&tool("open_url", json!({ "url": "https://www.evenrealities.com/" }))));
+        assert!(!even.derives(&tool("open_url", json!({ "url": "https://evenrealities.com/login?next=x" }))));
+        assert!(!even.derives(&tool("open_url", json!({ "url": "https://evenrealityphishingsite.com/" }))));
+        assert!(!Turn::new("open even the reality show").derives(&tool("open_url", json!({ "url": "https://evenrealities.com/" }))));
     }
 }
