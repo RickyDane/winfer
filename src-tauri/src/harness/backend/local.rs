@@ -3,7 +3,7 @@
 //! Google Gemini, OpenRouter, DeepSeek, Groq, Mistral, xAI, and local servers (Ollama, LM Studio,
 //! oMLX, vLLM, llama.cpp).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::Receiver;
 
 use serde_json::{Map, Value, json};
@@ -117,7 +117,15 @@ pub fn models() -> Vec<ModelInfo> {
     }
     let address = crate::local_llm::address();
     let local = crate::harness::config::Config::load().local;
-    let provider = crate::local_llm::provider_label(&local);
+    let listed = crate::local_llm::list(&local).unwrap_or_default();
+    models_from(&local, &address, listed)
+}
+
+/// Builds `ModelInfo` entries from a server's model list, emitting `-fast` twins for
+/// fast-mode-capable Anthropic models when the endpoint resolves to Anthropic Messages.
+pub(crate) fn models_from(local: &LocalLlm, address: &str, listed: Vec<crate::local_llm::Model>) -> Vec<ModelInfo> {
+    let proto = crate::local_llm::detect_protocol(local);
+    let provider = crate::local_llm::provider_label(local);
     // The levels each model's chat template takes when the server shows it, else the configured ones.
     let configured: Vec<String> = local
         .efforts
@@ -128,19 +136,37 @@ pub fn models() -> Vec<ModelInfo> {
         })
         .filter(|e| !e.is_empty())
         .collect();
-    crate::local_llm::list(&local)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|m| ModelInfo {
+    let existing: HashSet<&str> = listed.iter().map(|m| m.id.as_str()).collect();
+    let mut out = Vec::with_capacity(listed.len());
+    for m in &listed {
+        let efforts = Some(crate::local_llm::template_levels(local, &m.id).unwrap_or_else(|| configured.clone()));
+        let detail = match m.context {
+            Some(c) => format!("{provider} · {address} · {}k context · winfer tools", c / 1000),
+            None => format!("{provider} · {address} · winfer tools"),
+        };
+        out.push(ModelInfo {
             spec: format!("local/{}", m.id),
-            efforts: Some(crate::local_llm::template_levels(&local, &m.id).unwrap_or_else(|| configured.clone())),
-            label: m.id,
-            detail: match m.context {
-                Some(c) => format!("{provider} · {address} · {}k context · winfer tools", c / 1000),
-                None => format!("{provider} · {address} · winfer tools"),
-            },
-        })
-        .collect()
+            efforts: efforts.clone(),
+            label: m.id.clone(),
+            detail,
+        });
+        if proto == Protocol::Anthropic && crate::local_llm::supports_anthropic_fast_mode(&m.id) {
+            let fast_id = format!("{}{}", m.id, crate::local_llm::FAST_SUFFIX);
+            if !existing.contains(fast_id.as_str()) {
+                let fast_detail = match m.context {
+                    Some(c) => format!("{provider} · up to 2.5x speed, higher usage · {address} · {}k context · winfer tools", c / 1000),
+                    None => format!("{provider} · up to 2.5x speed, higher usage · {address} · winfer tools"),
+                };
+                out.push(ModelInfo {
+                    spec: format!("local/{fast_id}"),
+                    efforts,
+                    label: format!("{} (Fast)", m.id),
+                    detail: fast_detail,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// The same agent loop on the configured custom or local API server.
@@ -265,5 +291,68 @@ mod tests {
         assert!(!o.contains_key("chat_template_kwargs"));
         assert!(!o.contains_key("thinking_budget"));
         assert!(!o.contains_key("reasoning"));
+    }
+
+    #[test]
+    fn emits_fast_twins_only_for_supported_anthropic_models() {
+        use crate::harness::config::ApiFormat;
+        use crate::local_llm::Model;
+
+        let sample = || {
+            vec![
+                Model { id: "claude-opus-4-6".into(), context: Some(200_000) },
+                Model { id: "claude-opus-5-5-20261001".into(), context: None },
+                Model { id: "claude-fable-5-2".into(), context: None },
+                Model { id: "claude-sonnet-4-6".into(), context: None },
+                Model { id: "claude-opus-4-5".into(), context: None },
+                Model { id: "claude-haiku-4-5".into(), context: None },
+            ]
+        };
+
+        // Explicit Anthropic format emits `-fast` twins only for fast-mode-capable models.
+        let anthropic = LocalLlm { host: "https://api.anthropic.com".into(), format: ApiFormat::Anthropic, ..Default::default() };
+        let infos = models_from(&anthropic, "https://api.anthropic.com", sample());
+        let specs: Vec<&str> = infos.iter().map(|m| m.spec.as_str()).collect();
+        assert_eq!(
+            specs,
+            [
+                "local/claude-opus-4-6",
+                "local/claude-opus-4-6-fast",
+                "local/claude-opus-5-5-20261001",
+                "local/claude-opus-5-5-20261001-fast",
+                "local/claude-fable-5-2",
+                "local/claude-fable-5-2-fast",
+                "local/claude-sonnet-4-6",
+                "local/claude-opus-4-5",
+                "local/claude-haiku-4-5",
+            ]
+        );
+        let fast = infos.iter().find(|m| m.spec == "local/claude-opus-4-6-fast").unwrap();
+        assert_eq!(fast.label, "claude-opus-4-6 (Fast)");
+        assert!(fast.detail.contains("2.5x speed"));
+        assert!(fast.detail.contains("200k context"));
+
+        // Auto-detected Anthropic (via host or sk-ant- key) emits the same twins.
+        let auto_ant = LocalLlm { host: "https://api.anthropic.com".into(), format: ApiFormat::Auto, ..Default::default() };
+        let auto_specs: Vec<String> = models_from(&auto_ant, "https://api.anthropic.com", sample()).into_iter().map(|m| m.spec).collect();
+        assert!(auto_specs.iter().any(|s| s == "local/claude-opus-4-6-fast"));
+
+        // Does not duplicate `-fast` when the endpoint already lists a `-fast` deployment.
+        let already = vec![
+            Model { id: "claude-opus-5-5".into(), context: None },
+            Model { id: "claude-opus-5-5-fast".into(), context: None },
+        ];
+        let deduped: Vec<String> = models_from(&anthropic, "https://api.anthropic.com", already).into_iter().map(|m| m.spec).collect();
+        assert_eq!(deduped, ["local/claude-opus-5-5", "local/claude-opus-5-5-fast"]);
+
+        // Non-Anthropic providers must NOT emit Anthropic `-fast` twins.
+        for cfg in [
+            LocalLlm { host: "https://api.openai.com/v1".into(), format: ApiFormat::Auto, ..Default::default() },
+            LocalLlm { host: "https://openrouter.ai/api/v1".into(), format: ApiFormat::OpenaiChat, ..Default::default() },
+            LocalLlm { host: "https://generativelanguage.googleapis.com".into(), format: ApiFormat::Gemini, ..Default::default() },
+        ] {
+            let specs: Vec<String> = models_from(&cfg, &cfg.host, sample()).into_iter().map(|m| m.spec).collect();
+            assert!(!specs.iter().any(|s| s.ends_with("-fast")), "unexpected -fast twin for {:?}: {specs:?}", cfg.host);
+        }
     }
 }

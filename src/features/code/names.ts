@@ -65,7 +65,7 @@ export const fastSpec = (spec: string, models: { spec: string }[]) => {
 export type ModelTier = "fast" | "balanced" | "frontier";
 
 const FAST_RE = /\b(haiku|mini|nano|flash|lite|small|spark|instant|fast|fastest|cheap)\b/;
-const FRONTIER_RE = /\b(fable|opus|pro|max|ultra|most capable|frontier|flagship|complex|deep|hardest)\b/;
+const FRONTIER_RE = /\b(fable|mythos|opus|pro|max|ultra|most capable|frontier|flagship|complex|deep|hardest)\b/;
 
 export function modelTier(spec: string, detail = ""): ModelTier {
   const name = baseSpec(spec).split("/").slice(1).join(" ").replace(/[-_.:[\]]/g, " ").toLowerCase();

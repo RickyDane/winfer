@@ -864,7 +864,7 @@ pub enum ModelTier {
 impl ModelTier {
     pub fn of(spec: &str, detail: &str) -> Self {
         const FAST: [&str; 11] = ["haiku", "mini", "nano", "flash", "lite", "small", "spark", "instant", "fast", "fastest", "cheap"];
-        const FRONTIER: [&str; 10] = ["fable", "opus", "pro", "max", "ultra", "capable", "frontier", "flagship", "complex", "hardest"];
+        const FRONTIER: [&str; 11] = ["fable", "mythos", "opus", "pro", "max", "ultra", "capable", "frontier", "flagship", "complex", "hardest"];
         let words = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>();
         let model = spec.split_once('/').map_or(spec, |(_, m)| m);
         let model = model.strip_suffix("-fast").unwrap_or(model);
@@ -1428,6 +1428,8 @@ mod model_name_tests {
         let t = super::ModelTier::of;
         assert_eq!([t("claude/haiku", ""), t("claude/sonnet", ""), t("claude/opus", ""), t("codex/gpt-6-mini", "")], [Fast, Balanced, Frontier, Fast]);
         assert_eq!(t("codex/gpt-6.1-pro-fast", ""), Frontier);
+        assert_eq!(t("local/claude-opus-4-6-fast", "Anthropic · up to 2.5x speed, higher usage"), Frontier);
+        assert_eq!(t("local/claude-mythos-5-2-fast", "Anthropic · up to 2.5x speed, higher usage"), Frontier);
         assert_eq!(t("codex/gpt-6.1-sol", "Codex · Frontier agentic coding model"), Frontier);
         assert_eq!(t("claude/haiku", "most capable"), Fast);
         assert_eq!(t("chatgpt/gpt-6.1-sol", "ChatGPT account · winfer tools"), Balanced);
@@ -1438,6 +1440,10 @@ mod model_name_tests {
     fn friendly_model_names() {
         for (input, want) in [
             ("codex/gpt-6.1-sol-fast", "GPT 6.1 Sol"),
+            ("local/claude-opus-4-6-fast", "Opus 4.6"),
+            ("local/claude-opus-5-5-fast", "Opus 5.5"),
+            ("local/claude-opus-5-5-20261001-fast", "Opus 5.5"),
+            ("local/claude-fable-5-2-fast", "Fable 5.2"),
             ("openai/gpt-6.1-sol", "GPT 6.1 Sol"),
             ("gpt-6.1-sol", "GPT 6.1 Sol"),
             ("claude-opus-4-7", "Opus 4.7"),

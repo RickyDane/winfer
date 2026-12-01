@@ -3223,13 +3223,18 @@ impl CodeView {
         let busy = st.busy;
         let attachments = m.attachments.clone();
         let animate_send = self.app.read(cx).rest.get("codeWeb").and_then(|v| v["sendAnimation"].as_bool()).unwrap_or(true);
-        // Fast mode: the model's fast twin, on the backends that list one (the GPT/Codex models).
+        // Fast mode: the model's fast twin, on the backends that list one (Codex, Cursor, Anthropic API).
         // Codex lists a twin only for models with a fast tier; the button still shows on every Codex
         // model (dimmed when unlisted), since Codex maps any `-fast` model to its fast service tier.
-        let fast = crate::code::names::fast_spec(&st.model, &st.models).map(|twin| (twin, true)).or_else(|| crate::code::names::fast_twin(&st.model).map(|t| (t, false))).map(|(twin, listed)| {
-            let on = crate::code::names::is_fast(&st.model);
-            (on, listed, if on { crate::code::names::base_spec(&st.model) } else { twin })
-        });
+        // Always show the toggle when already on a `-fast` model so it can be turned off before the list arrives.
+        let fast = crate::code::names::fast_spec(&st.model, &st.models)
+            .map(|twin| (twin, true))
+            .or_else(|| crate::code::names::is_fast(&st.model).then(|| (st.model.clone(), true)))
+            .or_else(|| crate::code::names::fast_twin(&st.model).map(|t| (t, false)))
+            .map(|(twin, listed)| {
+                let on = crate::code::names::is_fast(&st.model);
+                (on, listed, if on { crate::code::names::base_spec(&st.model) } else { twin })
+            });
         let model_label = if st.model.is_empty() { "model".to_string() } else { model_name(&st.model, st.actual_model.as_deref()) };
         let effort = if st.effort.is_empty() || st.effort == "default" { "default".to_string() } else { st.effort.clone() };
         let (mode, branch, cost, pct, window_tokens, context, total_in, total_cached, total_out) = (
@@ -3284,12 +3289,13 @@ impl CodeView {
                 .when(open_sheet == Some(Sheet::Model), |d| d.bg(c.hover).text_color(c.fg))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Model, cx))),
         );
+        let fast_speed = if model_backend == Some("local") { "up to 2.5x speed" } else { "about 2x speed" };
         let fast_btn = fast.map(|(on, listed, target)| {
             pill(c, "cw-fast", Some(Icon::new(IconName::Zap).size(px(13.0)).text_color(if on { c.warning } else { c.subtle }).into_any_element()), lay.show_labels.then(|| SharedString::from("Fast")), pill_h)
                 .flex_shrink_0()
                 .when(on, |d| d.text_color(c.warning).bg(alpha(c.warning, 0.12)))
                 .when(!on && !listed, |d| d.opacity(0.6))
-                .tooltip(tip(if on { "Fast mode is on: about 2x speed, higher usage. Click to turn off" } else if listed { "Turn on fast mode: about 2x speed, higher usage" } else { "Try fast mode. Codex doesn't list a fast tier for this model, so it may not apply" }))
+                .tooltip(tip(if on { format!("Fast mode is on: {fast_speed}, higher usage. Click to turn off") } else if listed { format!("Turn on fast mode: {fast_speed}, higher usage") } else { "Try fast mode. Codex doesn't list a fast tier for this model, so it may not apply".to_string() }))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_model(&target, window, cx)))
         });
         let effort_tip = if ultra_on {
