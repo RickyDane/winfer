@@ -548,8 +548,8 @@ pub fn default_size(content: &Content, image: Option<(u32, u32)>) -> (f64, f64) 
         }
         Kind::Image => {
             let (w, h) = image.map_or((480.0, 300.0), |(w, h)| crate::code::media::fit((w as f32, h as f32), (520.0, 420.0)));
-            let caption = if text_of(&content.spec, "caption").is_some() { 30.0 } else { 0.0 };
-            ((f64::from(w) + 2.0 * PADDING + 2.0).clamp(WIDTHS.0, WIDTHS.1).round(), (f64::from(h) + frame + 16.0 + caption).max(HEIGHTS.0).round())
+            let caption = if text_of(&content.spec, "caption").is_some() { 28.0 } else { 0.0 };
+            ((f64::from(w) + 2.0 * PADDING).clamp(WIDTHS.0, WIDTHS.1).round(), (f64::from(h) + frame + caption).max(HEIGHTS.0).round())
         }
         Kind::Html => {
             let w = content.spec["width"].as_f64().unwrap_or(520.0).clamp(WIDTHS.0, WIDTHS.1).round();
@@ -1025,7 +1025,14 @@ mod tests {
         assert_eq!(default_size(&text(&"line\n".repeat(500)), None).1, 520.0);
         let image = Content::new(Kind::Image, &json!({ "file": "/a.png" })).unwrap();
         let (w, h) = default_size(&image, Some((2000, 1000)));
-        assert_eq!((w, h), (546.0, 318.0));
+        assert_eq!((w, h), (544.0, 302.0));
+        // Body matches the image's exact 2:1 aspect ratio without extra chat-row padding.
+        assert_eq!((w - 2.0 * PADDING) / (h - HEADER - PADDING), 2.0);
+        let captioned = Content::new(Kind::Image, &json!({ "file": "/a.png", "caption": "Gargantua" })).unwrap();
+        assert_eq!(default_size(&captioned, Some((2000, 1000))), (544.0, 330.0));
+        let portrait = default_size(&image, Some((1000, 2000)));
+        assert_eq!(portrait, (234.0, 462.0));
+        assert_eq!((portrait.0 - 2.0 * PADDING) / (portrait.1 - HEADER - PADDING), 0.5);
         let chart = Content::new(Kind::Chart, &chart()).unwrap();
         assert!((180.0..=640.0).contains(&default_size(&chart, None).1));
     }

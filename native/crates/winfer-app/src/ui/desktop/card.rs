@@ -5,16 +5,12 @@ use super::{Act, Link};
 use crate::code::media::Shown;
 use crate::desktop::cards::{Content, HEADER, Kind, PADDING};
 use crate::theme::{self, Colors};
-use crate::ui::code_view::{CodeView, Env, OpenWith};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Instant;
 use winfer_backend::media::HtmlSpec;
 use winfer_backend::viz::Report;
@@ -83,6 +79,12 @@ struct DrawPhase { t: f32, brackets: f32, trace: f32, trace_alpha: f32, header: 
 fn draw_phase(ms: f32) -> DrawPhase {
     let t = clamp01(ms / DRAW_IN_MS);
     DrawPhase { t, brackets: ease_quart(t / 0.26) * fade(t, 0.72, 1.0), trace: ease_both((t - 0.12) / 0.44), trace_alpha: fade(t, 0.68, 1.0), header: ease_out((t - 0.34) / 0.26), header_alpha: fade(t, 0.70, 0.98), scan: ease_out((t - 0.42) / 0.52) }
+}
+
+/// Whether a card kind scrolls its body (charts/markdown/text) rather than filling the window
+/// directly (live HTML, live web pages, and images).
+fn body_scrolls(kind: Kind) -> bool {
+    !matches!(kind, Kind::Html | Kind::Web | Kind::Image)
 }
 
 fn body_of(content: &Content) -> Body {
@@ -305,37 +307,129 @@ impl CardView {
             .into_any_element()
     }
 
-    /// What the chat's picture and page rows need, outside a chat.
-    /// `height`: the room the card's body has (pictures and pages fill the card, not a chat column).
-    fn env(&self, c: Colors, width: f32, height: f32, cx: &mut Context<Self>) -> Env {
-        let (link, id) = (self.link.clone(), self.id);
-        let open: OpenWith = Rc::new(move |target, cx| link.send(Act::Card(id, CardAct::Open(target)), cx));
-        Env {
-            c,
-            mono: crate::fonts::mono(cx),
-            scale: 1.0,
-            compact: true,
-            view: WeakEntity::<CodeView>::new_invalid(),
-            flipped: Rc::new(HashSet::new()),
-            toggled: Rc::new(HashMap::new()),
-            expand_thinking: false,
-            expand_shell: false,
-            images: Rc::new(RefCell::default()),
-            wg_scrolls: Rc::new(RefCell::default()),
-            now: 0,
-            cwd: None,
-            remote: false,
-            born: Rc::new(HashMap::new()),
-            width,
-            height,
-            refs: None,
-            open: Some(open),
-        }
+    /// An image card's body: fills the available window area while preserving aspect ratio (never
+    /// clamped to chat thumbnail dimensions), with optional caption below and hover open button.
+    fn image_view(&self, c: Colors, shown: &Shown, cx: &mut Context<Self>) -> AnyElement {
+        let interactive = !self.model.click_through;
+        let round = !self.model.fullscreen;
+        let media = match (&shown.file, &shown.url) {
+            (Some(file), _) => {
+                let target = file.display().to_string();
+                let open_target = target.clone();
+                div()
+                    .id("card-img")
+                    .group("card-img")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .when(round, |d| d.rounded_lg())
+                    .when(interactive, |d| {
+                        d.cursor_pointer()
+                            .when_some(shown.alt.clone(), |d, alt| d.tooltip(crate::ui::code_view::tip(alt)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.send(CardAct::Open(target.clone()), cx)))
+                    })
+                    .child(img(file.clone()).size_full().object_fit(ObjectFit::Contain))
+                    .when(interactive, |d| {
+                        d.child(
+                            div()
+                                .id("card-img-open")
+                                .absolute()
+                                .top(px(8.0))
+                                .right(px(8.0))
+                                .size(px(26.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(alpha(c.panel, 0.88))
+                                .border_1()
+                                .border_color(c.edge)
+                                .text_color(c.fg)
+                                .opacity(0.0)
+                                .group_hover("card-img", |s| s.opacity(1.0))
+                                .hover(move |d| d.bg(c.hover))
+                                .tooltip(crate::ui::code_view::tip("Open in the file viewer".to_string()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.send(CardAct::Open(open_target.clone()), cx);
+                                }))
+                                .child(Icon::new(IconName::PanelRight).size(px(14.0))),
+                        )
+                    })
+                    .into_any_element()
+            }
+            (None, Some(url)) => {
+                let target = url.clone();
+                div()
+                    .id("card-img")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .when(round, |d| d.rounded_lg())
+                    .when(interactive, |d| {
+                        d.cursor_pointer()
+                            .tooltip(crate::ui::code_view::tip(shown.alt.clone().unwrap_or_else(|| target.clone())))
+                            .on_click(cx.listener(move |this, _, _, cx| this.send(CardAct::Open(target.clone()), cx)))
+                    })
+                    .child(img(SharedUri::from(url.clone())).size_full().object_fit(ObjectFit::Contain))
+                    .into_any_element()
+            }
+            (None, None) => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(c.edge)
+                .bg(alpha(c.panel, 0.82))
+                .text_size(px(12.0))
+                .text_color(c.muted)
+                .child(Icon::new(IconName::Image).size(px(14.0)))
+                .child(format!("{} isn't available any more", shown.label))
+                .into_any_element(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .child(media)
+            .when_some(shown.caption.clone(), |d, caption| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(alpha(c.panel, 0.72))
+                        .text_size(px(12.0))
+                        .line_height(relative(1.4))
+                        .text_color(c.fg)
+                        .child(caption),
+                )
+            })
+            .into_any_element()
     }
 
-    fn content(&self, c: Colors, window_h: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let width = (self.model.width - 2.0 * PADDING as f32 - 2.0).max(120.0);
-        let height = (window_h - HEADER as f32 - PADDING as f32 - 2.0).max(80.0);
         let key = format!("desktop-card-{}", self.id);
         match &self.body {
             Body::Chart(report) => {
@@ -344,13 +438,8 @@ impl CardView {
                     .child(crate::ui::viz::report(&style, &key, std::slice::from_ref(report)))
                     .into_any_element()
             }
-            Body::Image(shown) => crate::ui::media::image_row(&self.env(c, width, height, cx), &key, shown),
-            Body::Html(page) => {
-                let theme = crate::ui::media::page_theme(&c, &crate::fonts::sans(cx), &crate::fonts::mono(cx));
-                crate::ui::media::request_snapshot(&key, page, width, theme, cx);
-                crate::ui::media::html_row(&self.env(c, width, height, cx), &key, page, true)
-            }
-            Body::Web(_) => div().into_any_element(),
+            Body::Image(shown) => self.image_view(c, shown, cx),
+            Body::Html(_) | Body::Web(_) => div().into_any_element(),
             Body::Text(markdown) => {
                 let heading = self.model.content.spec["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                 div().w_full().rounded_lg().px_2p5().py_2().bg(alpha(c.panel, 0.72)).text_size(px(13.0)).text_color(c.fg)
@@ -414,7 +503,6 @@ impl CardView {
 impl Render for CardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(&self.model.theme);
-        let window_h = f32::from(window.viewport_size().height);
         let phase = self.draw_started.map(|t| draw_phase(t.elapsed().as_secs_f32() * 1000.0));
         if phase.is_some_and(|p| p.t < 1.0) { window.request_animation_frame() } else { self.draw_started = None }
         let live = match &self.body {
@@ -426,10 +514,10 @@ impl Render for CardView {
             }
             _ => None,
         };
-        let scroll = live.is_none();
+        let scroll = body_scrolls(self.model.content.kind);
         let content = match live {
             Some(page) => page,
-            None => self.content(c, window_h, cx),
+            None => self.content(c, cx),
         };
         let frameless = self.model.fullscreen || self.model.click_through;
         let card = if frameless {
@@ -509,8 +597,18 @@ impl Render for CardView {
 
 #[cfg(test)]
 mod tests {
-    use super::{DRAW_IN_MS, FxPoint, desktop_html_page, draw_phase, perimeter_point};
+    use super::{DRAW_IN_MS, FxPoint, Kind, body_scrolls, desktop_html_page, draw_phase, perimeter_point};
     use crate::theme;
+
+    #[test]
+    fn image_html_and_web_cards_fill_body_without_scroll_container() {
+        assert!(!body_scrolls(Kind::Image));
+        assert!(!body_scrolls(Kind::Html));
+        assert!(!body_scrolls(Kind::Web));
+        assert!(body_scrolls(Kind::Chart));
+        assert!(body_scrolls(Kind::Card));
+        assert!(body_scrolls(Kind::Text));
+    }
 
     #[test]
     fn desktop_html_page_defaults_to_transparent_background() {
