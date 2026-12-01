@@ -82,8 +82,8 @@ pub(super) fn agent_tools() -> Vec<Value> {
             "intent": intent, "element_ref": element, "x": { "type": "number" }, "y": { "type": "number" }, "coords": { "type": "string", "enum": ["screenshot", "screen"] }, "screen": screen,
             "direction": { "type": "string", "enum": ["up", "down", "left", "right"] }, "amount": { "type": "number", "description": "Lines (default 5)" }
         }, "required": ["intent"] } }),
-        json!({ "name": "computer_open_app", "description": "Opens an app, or brings it to the front, by bundle id or name. Never-touch apps are refused.", "inputSchema": { "type": "object", "properties": {
-            "intent": intent, "bundle_id": { "type": "string" }, "name": { "type": "string" }
+        json!({ "name": "computer_open_app", "description": "Opens an app, or brings it to the front, by bundle id or name. With url: opens that web address in it (or, without an app, in the default browser) directly; use this to open a website instead of typing into the address bar. Never-touch apps and sites are refused.", "inputSchema": { "type": "object", "properties": {
+            "intent": intent, "bundle_id": { "type": "string" }, "name": { "type": "string" }, "url": { "type": "string", "description": "http(s) address to open in the app" }
         }, "required": ["intent"] } }),
     ]
 }

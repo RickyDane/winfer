@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn wf_cu_key(code: u16, ch: u32, flags: u64, pid: i32) -> bool;
     fn wf_cu_type(text: *const c_char, pid: i32) -> bool;
     fn wf_cu_activate(pid: i32) -> bool;
+    fn wf_cu_open_url(url: *const c_char, bundle: *const c_char, ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_scroll(x: f64, y: f64, dx: i32, dy: i32) -> bool;
     fn wf_cu_find_app(name: *const c_char, ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_open_app(bundle: *const c_char, ctx: *mut c_void, cb: JsonCallback);
@@ -183,8 +184,9 @@ pub fn resolve(action: &mut ComputerAction, trusted: bool) {
         ComputerKind::Open | ComputerKind::Apps => {
             let t = &action.target;
             match find_app(t.bundle_id.as_deref(), t.app_name.as_deref()) {
-                Some((bundle, name)) => Target { bundle_id: Some(bundle), app_name: name.or_else(|| t.app_name.clone()), ..Default::default() },
-                None => Target { app_name: t.app_name.clone(), ..Default::default() },
+                // A web address to open in it stays part of the target (the list checks the site).
+                Some((bundle, name)) => Target { bundle_id: Some(bundle), app_name: name.or_else(|| t.app_name.clone()), url: t.url.clone(), ..Default::default() },
+                None => Target { app_name: t.app_name.clone(), url: t.url.clone(), ..Default::default() },
             }
         }
         _ => match (&element_id, args.point) {
@@ -342,6 +344,19 @@ pub fn perform(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, 
             live(id)?;
             ax_ok(unsafe { wf_cu_ax_focus(c(id).as_ptr()) }, "Focusing")?;
             Ok(done("focus"))
+        }
+        ComputerKind::Open if action.target.url.is_some() => {
+            // A web address in a browser (or the default one): no typing into an address bar.
+            let url = action.target.url.as_deref().unwrap_or_default();
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(failed("Only http and https addresses are opened this way."));
+            }
+            let bundle = action.target.bundle_id.as_deref().unwrap_or_default();
+            if bundle.is_empty() && action.target.app_name.is_some() {
+                return Err(failed("No such app is installed (give its bundle id or exact name)."));
+            }
+            let v = ask(|ctx, cb| unsafe { wf_cu_open_url(c(url).as_ptr(), c(bundle).as_ptr(), ctx, cb) });
+            if v["ok"] == true { Ok(json!({ "ok": true, "app": v["app_name"], "url": url })) } else { Err(CapError::Failed(v["error"].as_str().unwrap_or("couldn't open it").to_string())) }
         }
         ComputerKind::Open | ComputerKind::Focus => {
             let bundle = action.target.bundle_id.as_deref().ok_or_else(|| failed("No such app is installed (give its bundle id or exact name)."))?;

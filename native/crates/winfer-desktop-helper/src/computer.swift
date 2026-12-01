@@ -542,6 +542,36 @@ public func wfCuFindApp(_ name: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPoi
 }
 
 /// Launches the app, or brings it to the front.
+/// Opens the web address `url` in the app with bundle id `bundle` (empty: the default browser),
+/// bringing it to the front.
+@_cdecl("wf_cu_open_url")
+public func wfCuOpenUrl(_ url: UnsafePointer<CChar>, _ bundle: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
+    let (address, id) = (String(cString: url), String(cString: bundle))
+    let sem = DispatchSemaphore(value: 0)
+    let box = Box<[String: Any]>()
+    DispatchQueue.main.async {
+        guard let target = URL(string: address), ["http", "https"].contains(target.scheme?.lowercased() ?? "") else {
+            box.value = ["ok": false, "error": "not a web address: \(address)"]
+            sem.signal()
+            return
+        }
+        let app = id.isEmpty ? NSWorkspace.shared.urlForApplication(toOpen: target) : NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+        guard let app else {
+            box.value = ["ok": false, "error": id.isEmpty ? "no browser is set up for web addresses" : "no app with the bundle id \(id) is installed"]
+            sem.signal()
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.open([target], withApplicationAt: app, configuration: config) { opened, err in
+            if let err { box.value = ["ok": false, "error": err.localizedDescription] } else { box.value = ["ok": true, "app_name": opened?.localizedName ?? app.deletingPathExtension().lastPathComponent] }
+            sem.signal()
+        }
+    }
+    _ = sem.wait(timeout: .now() + 10)
+    reply(ctx, cb, box.value ?? ["ok": false, "error": "macOS didn't answer in time"])
+}
+
 @_cdecl("wf_cu_open_app")
 public func wfCuOpenApp(_ bundle: UnsafePointer<CChar>, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
     let id = String(cString: bundle)

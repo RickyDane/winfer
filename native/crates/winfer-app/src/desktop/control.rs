@@ -418,12 +418,19 @@ pub fn parse(tool: &str, a: &Value, ctx: &Context) -> Result<Call, String> {
             call.action.text = Some(combo);
         }
         ComputerKind::Open => {
-            let (bundle, name) = (text(a, "bundle_id"), text(a, "name").or_else(|| text(a, "app")));
-            if bundle.is_none() && name.is_none() {
-                return Err("computer_open_app needs `bundle_id` or `name`.".into());
+            let (bundle, name, url) = (text(a, "bundle_id"), text(a, "name").or_else(|| text(a, "app")), text(a, "url"));
+            if bundle.is_none() && name.is_none() && url.is_none() {
+                return Err("computer_open_app needs `bundle_id`, `name` or `url`.".into());
+            }
+            if let Some(u) = &url
+                && !u.starts_with("http://")
+                && !u.starts_with("https://")
+            {
+                return Err("computer_open_app's `url` must be an http or https address.".into());
             }
             call.action.target.bundle_id = bundle;
             call.action.target.app_name = name;
+            call.action.target.url = url;
         }
         _ => {}
     }
@@ -599,6 +606,9 @@ mod tests {
         let open = parse("computer_open_app", &json!({ "name": "Notes", "intent": "take a note" }), &c).unwrap();
         assert_eq!(open.action.target.app_name.as_deref(), Some("Notes"));
         assert_eq!(open.action.kind.tool_name(), "computer_open_app");
+        let site = parse("computer_open_app", &json!({ "name": "Browsi", "url": "https://www.evenrealities.com", "intent": "open the site" }), &c).unwrap();
+        assert_eq!(site.action.target.url.as_deref(), Some("https://www.evenrealities.com"));
+        assert!(parse("computer_open_app", &json!({ "url": "javascript:alert(1)", "intent": "x" }), &c).is_err());
         let tree = parse("computer_ui_tree", &json!({ "app": "com.apple.mail", "intent": "find send" }), &c).unwrap();
         assert_eq!(tree.action.target.bundle_id.as_deref(), Some("com.apple.mail"));
         let scroll = parse("computer_scroll", &json!({ "direction": "up", "amount": 3, "intent": "see more" }), &c).unwrap();

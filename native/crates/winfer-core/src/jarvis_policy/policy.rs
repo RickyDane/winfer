@@ -357,6 +357,21 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_site_in_a_browser_checks_the_site() {
+        let mut p = Policy::default();
+        let turn = Turn::new("öffne die Even Realities Webseite");
+        let open = |url: &str| ProposedAction::Computer(ComputerAction {
+            kind: ComputerKind::Open,
+            target: Target { bundle_id: Some("dev.perlick.browsi".into()), app_name: Some("Browsi".into()), url: Some(url.into()), ..Default::default() },
+            intent: "open the site".into(),
+            text: None,
+            args: Value::Null,
+        });
+        assert!(matches!(p.check(&open("https://www.evenrealities.com"), &turn, 0), Verdict::Allow(_)));
+        assert!(matches!(p.check(&open("https://www.paypal.com/signin"), &turn, 1), Verdict::Deny(Denial::Blocked(_))));
+    }
+
+    #[test]
     fn local_tier_refuses_what_it_does_not_offer() {
         let mut p = Policy::new(NeverTouchList::with_defaults(), CapabilityProfile::local(false));
         let turn = Turn::new("x");
