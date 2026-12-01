@@ -11,7 +11,7 @@ use winfer_core::jarvis_policy::{ComputerAction, ComputerKind, NeverTouchList, T
 use winfer_core::observe::Outcome;
 
 use crate::observe;
-use crate::computer::{self, ElementInfo, Frame, InputArgs, Key, Limits, RawNode, ShotArgs, WindowInfo, capture_plan, front_window, target_of, window_at};
+use crate::computer::{self, ElementInfo, Frame, InputArgs, Key, Limits, RawNode, ShotArgs, WindowInfo, capture_plan_for, focused_window, target_of, window_at};
 use crate::proto::Permission;
 use crate::service::CapError;
 
@@ -20,7 +20,7 @@ type JsonCallback = extern "C" fn(*mut c_void, *const c_char);
 unsafe extern "C" {
     fn wf_cu_windows(ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_app_info(pid: i32, ctx: *mut c_void, cb: JsonCallback);
-    fn wf_cu_app_windows(pid: i32, ctx: *mut c_void, cb: JsonCallback);
+    fn wf_cu_app_windows(pid: i32, is_browser: bool, ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_tree(pid: i32, max_depth: i32, max_nodes: i32, ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_element(id: *const c_char, ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_element_at(x: f64, y: f64, ctx: *mut c_void, cb: JsonCallback);
@@ -102,10 +102,40 @@ struct AxWindow {
     title: Option<String>,
     frame: Option<Frame>,
     url: Option<String>,
+    focused: bool,
+    controls: Vec<String>,
 }
 
-/// The on-screen windows, front to back; browser windows with their address where
-/// Accessibility can read it.
+fn frontmost_pid() -> Option<i32> {
+    let (_, _, pid) = frontmost();
+    (pid > 0).then_some(pid)
+}
+
+/// Enriches all windows of `pid` in `list` with Accessibility title, focus flag, and (when
+/// `browser` is true) active tab URL and chrome controls for private-window detection.
+fn enrich_pid(list: &mut [WindowInfo], pid: i32, browser: bool) {
+    let ax: Vec<AxWindow> = serde_json::from_value(ask(|ctx, cb| unsafe { wf_cu_app_windows(pid, browser, ctx, cb) })).unwrap_or_default();
+    for w in list.iter_mut().filter(|w| w.pid == pid) {
+        // By window id, else by frame and title.
+        let hit = ax.iter().find(|a| a.id == Some(w.id)).or_else(|| ax.iter().find(|a| a.frame == Some(w.frame) && (a.title.is_none() || a.title == w.title)));
+        if let Some(a) = hit {
+            if browser && w.is_private_browser() {
+                w.private_hint = true;
+            }
+            if let Some(t) = a.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                w.title = Some(t.to_string());
+            }
+            w.focused = a.focused;
+            if browser {
+                w.url = a.url.clone();
+                w.controls = a.controls.clone();
+            }
+        }
+    }
+}
+
+/// The on-screen windows, front to back; browser windows (and the focused non-winfer app) with
+/// their Accessibility title, focus state, URL and chrome controls where Accessibility can read them.
 fn windows(trusted: bool) -> Vec<WindowInfo> {
     let mut list: Vec<WindowInfo> = serde_json::from_value(ask(|ctx, cb| unsafe { wf_cu_windows(ctx, cb) })).unwrap_or_default();
     if !trusted {
@@ -114,15 +144,27 @@ fn windows(trusted: bool) -> Vec<WindowInfo> {
     let mut browsers: Vec<i32> = list.iter().filter(|w| w.layer == 0 && is_browser(&w.target())).map(|w| w.pid).collect();
     browsers.sort_unstable();
     browsers.dedup();
-    for pid in browsers {
-        let ax: Vec<AxWindow> = serde_json::from_value(ask(|ctx, cb| unsafe { wf_cu_app_windows(pid, ctx, cb) })).unwrap_or_default();
-        for w in list.iter_mut().filter(|w| w.pid == pid) {
-            // By window id, else by frame and title.
-            let hit = ax.iter().find(|a| a.id == Some(w.id)).or_else(|| ax.iter().find(|a| a.frame == Some(w.frame) && (a.title.is_none() || a.title == w.title)));
-            w.url = hit.and_then(|a| a.url.clone());
-        }
+    for pid in &browsers {
+        enrich_pid(&mut list, *pid, true);
+    }
+    let front_pid = frontmost_pid();
+    if let Some(pid) = focused_window(&list, front_pid).map(|w| w.pid)
+        && !browsers.contains(&pid)
+    {
+        enrich_pid(&mut list, pid, false);
     }
     list
+}
+
+/// Fast single-app path for `computer_active_window` / front-window resolution: enriches only the
+/// user's focused non-winfer app via Accessibility instead of walking every background browser.
+fn windows_for_front(trusted: bool) -> (Vec<WindowInfo>, Option<i32>) {
+    let mut list: Vec<WindowInfo> = serde_json::from_value(ask(|ctx, cb| unsafe { wf_cu_windows(ctx, cb) })).unwrap_or_default();
+    let front_pid = frontmost_pid();
+    if trusted && let Some((pid, browser)) = focused_window(&list, front_pid).map(|w| (w.pid, is_browser(&w.target()))) {
+        enrich_pid(&mut list, pid, browser);
+    }
+    (list, front_pid)
 }
 
 fn element(id: &str) -> ElementInfo {
@@ -154,8 +196,8 @@ fn find_app(bundle_id: Option<&str>, name: Option<&str>) -> Option<(String, Opti
 }
 
 /// The window an action about "the screen" or an app is about: the named app's front window,
-/// else the front window (not winfer's).
-fn window_for(action: &ComputerAction, list: &[WindowInfo]) -> Option<WindowInfo> {
+/// else the user's focused window (ignoring winfer's own windows/bubble).
+fn window_for(action: &ComputerAction, list: &[WindowInfo], front_pid: Option<i32>) -> Option<WindowInfo> {
     let t = &action.target;
     if action.kind == ComputerKind::UiTree && (t.bundle_id.is_some() || t.app_name.is_some()) {
         let (bundle, name) = find_app(t.bundle_id.as_deref(), t.app_name.as_deref())?;
@@ -164,11 +206,12 @@ fn window_for(action: &ComputerAction, list: &[WindowInfo]) -> Option<WindowInfo
             Some(WindowInfo { bundle_id: Some(bundle), app_name: name, ..Default::default() })
         });
     }
-    front_window(list).cloned()
+    focused_window(list, front_pid).cloned()
 }
 
 fn front_target(trusted: bool) -> Target {
-    front_window(&windows(trusted)).map(WindowInfo::target).unwrap_or_default()
+    let (list, front_pid) = windows_for_front(trusted);
+    focused_window(&list, front_pid).map(WindowInfo::target).unwrap_or_default()
 }
 
 /// The target as the screen has it right now; what the model claimed is dropped (an element
@@ -177,9 +220,14 @@ pub fn resolve(action: &mut ComputerAction, trusted: bool) {
     let args = InputArgs::of(action);
     let element_id = action.target.element.clone();
     action.target = match action.kind {
+        ComputerKind::ActiveWindow => front_target(trusted),
         ComputerKind::Screenshot | ComputerKind::ScreenText | ComputerKind::UiTree => {
-            let list = windows(trusted);
-            window_for(action, &list).map(|w| w.target()).unwrap_or_default()
+            let (list, front_pid) = if action.kind == ComputerKind::UiTree && (action.target.bundle_id.is_some() || action.target.app_name.is_some()) {
+                (windows(trusted), frontmost_pid())
+            } else {
+                windows_for_front(trusted)
+            };
+            window_for(action, &list, front_pid).map(|w| w.target()).unwrap_or_default()
         }
         ComputerKind::Open | ComputerKind::Apps => {
             let t = &action.target;
@@ -253,7 +301,12 @@ fn keyboard_app(action: &ComputerAction, id: Option<&str>) -> Result<(i32, Strin
         Some(id) => live(id).map_err(CapError::Failed)?.pid,
         None => {
             let f = focused();
-            if f.exists && f.pid > 0 { f.pid } else { front_window(&windows(true)).map_or(0, |w| w.pid) }
+            if f.exists && f.pid > 0 {
+                f.pid
+            } else {
+                let (list, front_pid) = windows_for_front(true);
+                focused_window(&list, front_pid).map_or(0, |w| w.pid)
+            }
         }
     };
     if pid <= 0 {
@@ -276,6 +329,7 @@ pub fn perform(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, 
     let id = action.target.element.as_deref();
     let failed = |s: &str| CapError::Failed(s.to_string());
     match action.kind {
+        ComputerKind::ActiveWindow => active_window_result(list),
         ComputerKind::Screenshot | ComputerKind::ScreenText => picture(action, list),
         ComputerKind::UiTree => tree(action, &args),
         ComputerKind::Click => {
@@ -367,9 +421,18 @@ pub fn perform(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, 
     }
 }
 
+fn active_window_result(list: &NeverTouchList) -> Result<Value, CapError> {
+    let (wins, front_pid) = windows_for_front(true);
+    match computer::active_window(&wins, front_pid, list) {
+        Err(b) => Err(CapError::Failed(format!("refused: {}", b.reason))),
+        Ok(Some(info)) => serde_json::to_value(info).map_err(|e| CapError::Failed(format!("couldn't serialize active window: {e}"))),
+        Ok(None) => Ok(json!({ "none": true })),
+    }
+}
+
 fn tree(action: &ComputerAction, args: &InputArgs) -> Result<Value, CapError> {
     let list = windows(true);
-    let w = window_for(action, &list).filter(|w| w.pid != 0).ok_or_else(|| CapError::Failed("That app has no window on screen.".into()))?;
+    let w = window_for(action, &list, frontmost_pid()).filter(|w| w.pid != 0).ok_or_else(|| CapError::Failed("That app has no window on screen.".into()))?;
     // Checked for this app: if another came to the front since, not this one.
     if w.bundle_id != action.target.bundle_id {
         return Err(CapError::Failed("The front app changed; try again.".into()));
@@ -387,19 +450,15 @@ fn picture(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, CapE
     let ocr = action.kind == ComputerKind::ScreenText;
     let trusted = crate::macos::ax_trusted();
     let wins = windows(trusted);
-    let plan = capture_plan(&wins, list).map_err(|b| CapError::Failed(format!("refused: {} (the front window is never captured)", b.reason)))?;
-    let front = front_window(&wins).cloned();
+    let front = focused_window(&wins, frontmost_pid()).cloned();
+    let plan = capture_plan_for(&wins, front.as_ref(), list).map_err(|b| CapError::Failed(format!("refused: {} (the front window is never captured)", b.reason)))?;
     let mut req = json!({ "exclude_pids": plan.exclude_pids, "except_windows": plan.except_windows, "max_edge": shot.edge(), "ocr": ocr, "image": !ocr, "png": shot.png, "stats": shot.stats });
     match (&shot.rect, shot.window.as_deref()) {
         (Some(r), _) => req["rect"] = json!(r),
         (None, Some(_)) | (None, None) if ocr || shot.window.is_some() => {
             let w = front.as_ref().ok_or_else(|| CapError::Failed("No window is in front.".into()))?;
-            if shot.window.is_some() && !ocr {
-                req["window_id"] = json!(w.id);
-            } else {
-                // The front window's area, without anything excluded that lies over it.
-                req["rect"] = json!(w.frame);
-            }
+            // Capture the focused window itself (never winfer's floating bubble/cards or overlapping windows).
+            req["window_id"] = json!(w.id);
         }
         _ => {}
     }

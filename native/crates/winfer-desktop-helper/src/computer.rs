@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use winfer_core::jarvis_policy::{BlockReason, ComputerAction, ComputerKind, NeverTouchList, Target, is_browser};
+use winfer_core::observe::{Privacy, browser_privacy};
 
 use crate::proto::Permission;
 
@@ -38,8 +39,8 @@ impl Frame {
     }
 }
 
-/// An on-screen window as the window server lists it (front to back), plus the address a
-/// browser window shows (read through Accessibility; `None` when it couldn't be).
+/// An on-screen window as the window server lists it (front to back), plus the address and
+/// chrome controls a browser window shows (read through Accessibility; `None` when it couldn't be).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowInfo {
@@ -52,16 +53,39 @@ pub struct WindowInfo {
     /// 0: normal app windows; higher: menu bar, Dock, panels, the cursor.
     pub layer: i32,
     pub url: Option<String>,
+    /// Whether Accessibility reports this as its app's focused window (`kAXFocusedWindowAttribute`).
+    pub focused: bool,
+    /// Labels of the window's own chrome controls (never page content), for private-window checks.
+    pub controls: Vec<String>,
+    /// Set if an earlier title (e.g. from CGWindowList before AX merged) already marked it private.
+    pub private_hint: bool,
 }
 
 impl WindowInfo {
+    /// Whether this window is a private / incognito browser window (by bundle id, title or chrome controls).
+    pub fn is_private_browser(&self) -> bool {
+        if self.private_hint {
+            return true;
+        }
+        let base = Target { bundle_id: self.bundle_id.clone(), app_name: self.app_name.clone(), ..Default::default() };
+        is_browser(&base) && browser_privacy(self.bundle_id.as_deref(), self.title.as_deref(), &self.controls, "") == Privacy::Private
+    }
+
     pub fn target(&self) -> Target {
+        if self.is_private_browser() {
+            // Never carry a private/incognito window's title or URL into policy logs or responses.
+            return Target { bundle_id: self.bundle_id.clone(), app_name: self.app_name.clone(), private_window: true, ..Default::default() };
+        }
         Target { bundle_id: self.bundle_id.clone(), app_name: self.app_name.clone(), window_title: self.title.clone(), url: self.url.clone(), ..Default::default() }
     }
 
     /// winfer's own windows (the app, its overlay and bubble) and the helper's.
     pub fn is_winfer(&self) -> bool {
-        self.bundle_id.as_deref().is_some_and(|b| b == "dev.winfer" || b.starts_with("dev.winfer.")) || self.app_name.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case("winfer"))
+        self.bundle_id.as_deref().is_some_and(|b| b == "dev.winfer" || b.starts_with("dev.winfer."))
+            || self.app_name.as_deref().is_some_and(|n| {
+                let n = n.trim();
+                n.eq_ignore_ascii_case("winfer") || n.eq_ignore_ascii_case("winfer-app")
+            })
     }
 }
 
@@ -73,6 +97,51 @@ const NEVER_CAPTURED: &[&str] = &["com.apple.notificationcenterui", "com.apple.U
 /// user types to Jarvis in it; what they look at is behind it).
 pub fn front_window(windows: &[WindowInfo]) -> Option<&WindowInfo> {
     windows.iter().find(|w| w.layer == 0 && !w.frame.is_empty() && !w.is_winfer())
+}
+
+/// The user's currently focused window, ignoring winfer's own windows (including its non-activating
+/// floating bubble and desktop cards). Prefers the frontmost non-winfer app's AX-focused window,
+/// then its topmost normal window, then falls back to [`front_window`].
+pub fn focused_window(windows: &[WindowInfo], frontmost_pid: Option<i32>) -> Option<&WindowInfo> {
+    if let Some(pid) = frontmost_pid.filter(|&p| p > 0) {
+        let mut own = windows.iter().filter(|w| w.pid == pid && w.layer == 0 && !w.frame.is_empty() && !w.is_winfer());
+        let first = own.next();
+        if let Some(first) = first {
+            if first.focused {
+                return Some(first);
+            }
+            return own.find(|w| w.focused).or(Some(first));
+        }
+    }
+    front_window(windows)
+}
+
+/// Structured metadata for the user's currently focused window (`computer_active_window`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActiveWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub bounds: Frame,
+}
+
+/// Resolves the currently focused window's metadata, strictly enforcing the never-touch list,
+/// private/incognito browser window refusal, and unreadable browser URL refusal without leaking
+/// blocked titles or URLs.
+pub fn active_window(windows: &[WindowInfo], frontmost_pid: Option<i32>, list: &NeverTouchList) -> Result<Option<ActiveWindow>, BlockReason> {
+    let Some(w) = focused_window(windows, frontmost_pid) else { return Ok(None) };
+    let target = w.target();
+    if let Some(b) = list.blocks_window(&target) {
+        return Err(b);
+    }
+    let title = w.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let url = is_browser(&target).then(|| w.url.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)).flatten();
+    Ok(Some(ActiveWindow { app: w.app_name.clone(), bundle_id: w.bundle_id.clone(), title, url, bounds: w.frame }))
 }
 
 /// The topmost normal window under a point.
@@ -101,9 +170,9 @@ impl CapturePlan {
 /// Which windows a screenshot (or OCR) may show (plan 4.2, 4.3): never-touch apps not at all,
 /// winfer's own windows and notification banners neither; of browsers (and apps with some
 /// blocked window, e.g. System Settings on a privacy pane) only windows whose address was read
-/// and isn't blocked. Refuses the whole picture when the front window is blocked.
-pub fn capture_plan(windows: &[WindowInfo], list: &NeverTouchList) -> Result<CapturePlan, BlockReason> {
-    if let Some(front) = front_window(windows)
+/// and isn't blocked (and not private/incognito). Refuses the whole picture when `front` is blocked.
+pub fn capture_plan_for(windows: &[WindowInfo], front: Option<&WindowInfo>, list: &NeverTouchList) -> Result<CapturePlan, BlockReason> {
+    if let Some(front) = front
         && let Some(b) = list.blocks_window(&front.target())
     {
         return Err(b);
@@ -136,6 +205,11 @@ pub fn capture_plan(windows: &[WindowInfo], list: &NeverTouchList) -> Result<Cap
         }
     }
     Ok(plan)
+}
+
+/// [`capture_plan_for`] using [`front_window`] as the front window.
+pub fn capture_plan(windows: &[WindowInfo], list: &NeverTouchList) -> Result<CapturePlan, BlockReason> {
+    capture_plan_for(windows, front_window(windows), list)
 }
 
 /// An accessibility element as `computer.swift` walks it. A secure text field's value is never
@@ -414,7 +488,7 @@ pub fn parse_combo(s: &str) -> Result<Combo, String> {
 pub fn required(kind: ComputerKind) -> &'static [Permission] {
     match kind {
         ComputerKind::Screenshot | ComputerKind::ScreenText => &[Permission::ScreenRecording],
-        ComputerKind::UiTree | ComputerKind::Click | ComputerKind::Type | ComputerKind::Key | ComputerKind::Scroll | ComputerKind::Drag | ComputerKind::Action | ComputerKind::Focus => {
+        ComputerKind::ActiveWindow | ComputerKind::UiTree | ComputerKind::Click | ComputerKind::Type | ComputerKind::Key | ComputerKind::Scroll | ComputerKind::Drag | ComputerKind::Action | ComputerKind::Focus => {
             &[Permission::Accessibility]
         }
         ComputerKind::Script => &[Permission::Automation],
@@ -503,6 +577,7 @@ pub fn target_of(info: &ElementInfo, bundle_id: Option<String>, app_name: Option
         file: None,
         file_dialog: info.file_dialog,
         secure_field: is_secure(info.role.as_deref(), info.subrole.as_deref()),
+        private_window: false,
     }
 }
 
@@ -512,7 +587,7 @@ mod tests {
     use serde_json::json;
 
     fn win(id: u32, pid: i32, bundle: &str, name: &str, url: Option<&str>) -> WindowInfo {
-        WindowInfo { id, pid, bundle_id: Some(bundle.into()), app_name: Some(name.into()), title: Some(format!("{name} window")), frame: Frame { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }, layer: 0, url: url.map(str::to_string) }
+        WindowInfo { id, pid, bundle_id: Some(bundle.into()), app_name: Some(name.into()), title: Some(format!("{name} window")), frame: Frame { x: 0.0, y: 0.0, w: 800.0, h: 600.0 }, layer: 0, url: url.map(str::to_string), ..Default::default() }
     }
 
     #[test]
@@ -654,11 +729,91 @@ mod tests {
 
     #[test]
     fn each_tool_names_what_it_needs() {
+        assert_eq!(required(ComputerKind::ActiveWindow), [Permission::Accessibility]);
         assert_eq!(required(ComputerKind::Screenshot), [Permission::ScreenRecording]);
         assert_eq!(required(ComputerKind::ScreenText), [Permission::ScreenRecording]);
         assert_eq!(required(ComputerKind::UiTree), [Permission::Accessibility]);
         assert_eq!(required(ComputerKind::Click), [Permission::Accessibility]);
         assert!(required(ComputerKind::Open).is_empty());
+    }
+
+    #[test]
+    fn active_window_ignores_winfer_and_prefers_focused_window() {
+        let list = NeverTouchList::with_defaults();
+        let mut bubble = win(1, 10, "dev.winfer.native", "winfer", None);
+        bubble.layer = 26;
+        let main_winfer = win(2, 10, "dev.winfer.native", "winfer", None);
+        let mut chrome_bg = win(3, 20, "com.google.Chrome", "Google Chrome", Some("https://example.org/"));
+        chrome_bg.title = Some("Background Tab".into());
+        let mut chrome_focused = win(4, 20, "com.google.Chrome", "Google Chrome", Some("https://doc.rust-lang.org/book/"));
+        chrome_focused.title = Some("The Rust Book".into());
+        chrome_focused.focused = true;
+        chrome_focused.frame = Frame { x: 1440.0, y: 25.0, w: 1200.0, h: 850.0 };
+        let preview = win(5, 30, "com.apple.Preview", "Preview", Some("file:///tmp/paper.pdf"));
+        let windows = vec![bubble, main_winfer, chrome_bg, chrome_focused.clone(), preview.clone()];
+
+        // Clicking Jarvis's non-activating bubble leaves Chrome frontmost -> picks Chrome's AX-focused window.
+        let got = active_window(&windows, Some(20), &list).unwrap().unwrap();
+        assert_eq!(got.app.as_deref(), Some("Google Chrome"));
+        assert_eq!(got.bundle_id.as_deref(), Some("com.google.Chrome"));
+        assert_eq!(got.title.as_deref(), Some("The Rust Book"));
+        assert_eq!(got.url.as_deref(), Some("https://doc.rust-lang.org/book/"));
+        assert_eq!(got.bounds, chrome_focused.frame);
+
+        // If winfer itself was activated (pid 10), falls back to the first non-winfer normal window.
+        let got = active_window(&windows, Some(10), &list).unwrap().unwrap();
+        assert_eq!(got.title.as_deref(), Some("Background Tab"));
+
+        // Non-browser app returns metadata without a browser URL.
+        let got = active_window(&windows, Some(30), &list).unwrap().unwrap();
+        assert_eq!(got.app.as_deref(), Some("Preview"));
+        assert_eq!(got.url, None);
+
+        // Only winfer windows open -> Ok(None).
+        let only_winfer = vec![win(1, 10, "dev.winfer.native", "winfer", None)];
+        assert_eq!(active_window(&only_winfer, Some(10), &list).unwrap(), None);
+    }
+
+    #[test]
+    fn active_window_redacts_never_touch_and_private_windows() {
+        let list = NeverTouchList::with_defaults();
+
+        // Never-touch app: refused, title never leaked.
+        let mut onepass = win(1, 20, "com.1password.1password", "1Password", None);
+        onepass.title = Some("Master Vault Secret".into());
+        let err = active_window(&[onepass], Some(20), &list).unwrap_err();
+        assert!(!err.reason.contains("Master Vault Secret"), "{err:?}");
+
+        // Never-touch URL: refused, title and URL never leaked.
+        let mut bank = win(2, 21, "com.apple.Safari", "Safari", Some("https://www.paypal.com/myaccount/secret"));
+        bank.title = Some("PayPal Balance 9999".into());
+        let err = active_window(&[bank], Some(21), &list).unwrap_err();
+        assert!(!err.reason.contains("9999") && !err.reason.contains("myaccount/secret"), "{err:?}");
+
+        // Private browser window via chrome control badge (e.g. Safari "Private" or Chrome "Inkognito"):
+        // refused, and WindowInfo::target() strips title and URL.
+        let mut safari_private = win(3, 22, "com.apple.Safari", "Safari", Some("https://example.com/private-page"));
+        safari_private.title = Some("Sensitive Medical Page".into());
+        safari_private.controls = vec!["Private".into()];
+        let t = safari_private.target();
+        assert!(t.private_window && t.window_title.is_none() && t.url.is_none());
+        let err = active_window(&[safari_private.clone()], Some(22), &list).unwrap_err();
+        assert_eq!(err.kind, winfer_core::jarvis_policy::BlockKind::PrivateWindow);
+        assert!(!err.reason.contains("Sensitive") && !err.reason.contains("private-page"), "{err:?}");
+        // Screenshot capture plan also refuses a private front window.
+        assert!(capture_plan_for(std::slice::from_ref(&safari_private), Some(&safari_private), &list).is_err());
+
+        // Chrome Incognito via window title: refused without leaking title/URL.
+        let mut incognito = win(4, 23, "com.google.Chrome", "Google Chrome", Some("https://example.com/hidden"));
+        incognito.title = Some("Top Secret - Google Chrome (Incognito)".into());
+        let err = active_window(&[incognito], Some(23), &list).unwrap_err();
+        assert_eq!(err.kind, winfer_core::jarvis_policy::BlockKind::PrivateWindow);
+        assert!(!err.reason.contains("Top Secret") && !err.reason.contains("hidden"), "{err:?}");
+
+        // Browser whose URL couldn't be read: refused.
+        let unread = win(5, 24, "com.apple.Safari", "Safari", None);
+        let err = active_window(&[unread], Some(24), &list).unwrap_err();
+        assert_eq!(err.kind, winfer_core::jarvis_policy::BlockKind::UnreadableUrl);
     }
 
     #[test]

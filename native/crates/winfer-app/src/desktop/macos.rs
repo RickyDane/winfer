@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn wf_desk_set_frame(view: *mut c_void, x: f64, y: f64, w: f64, h: f64);
     /// 0 hide, 1 show, 2 show with the keyboard.
     fn wf_desk_order(view: *mut c_void, how: i32);
+    fn wf_desk_is_focused(view: *mut c_void) -> bool;
     fn wf_desk_clear_hover(view: *mut c_void);
     fn wf_desk_card_controls(view: *mut c_void, id: u32, visible: bool, pinned: bool, has_open: bool);
     /// `titles`: one line per item, in the order of `ids` and `flags` (1 checked, 2 separator).
@@ -136,6 +137,10 @@ impl Platform for MacOs {
 
     fn focus(&self, window: NativeWindow) {
         unsafe { wf_desk_order(window.0, 2) };
+    }
+
+    fn is_focused(&self, window: NativeWindow) -> bool {
+        unsafe { wf_desk_is_focused(window.0) }
     }
 
     fn clear_hover(&self, window: NativeWindow) {

@@ -150,6 +150,10 @@ impl Approvals {
         self.list_loaded = true;
     }
 
+    pub fn url_blocked(&self, url: &str) -> bool {
+        self.policy.never_touch.check_url(url).is_some()
+    }
+
     pub fn set_auto_approve(&mut self, on: bool) {
         self.policy.auto_approve = on;
     }

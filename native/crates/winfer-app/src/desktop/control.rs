@@ -6,7 +6,8 @@
 //! policy again at the real target.
 
 use super::cards::{given, number, screen as find_screen, screen_ref};
-use super::place::{Point, Rect, Screen};
+use super::place::{self, Point, Rect, Screen};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use winfer_core::jarvis_policy::{ComputerAction, ComputerKind, Target};
@@ -14,6 +15,7 @@ use winfer_desktop_helper::computer::{Frame, TreeNode};
 
 /// The tools, as the conductor gets them.
 pub const TOOLS: &[&str] = &[
+    "computer_active_window",
     "computer_screenshot",
     "computer_ui_tree",
     "computer_screen_text",
@@ -35,7 +37,7 @@ pub fn rect_of(f: Frame) -> Rect {
     Rect { x: f.x, y: f.y, w: f.w, h: f.h }
 }
 
-fn frame_of(r: Rect) -> Frame {
+pub fn frame_of(r: Rect) -> Frame {
     Frame { x: r.x, y: r.y, w: r.w, h: r.h }
 }
 
@@ -276,6 +278,7 @@ fn text(a: &Value, k: &str) -> Option<String> {
 
 fn kind_of(tool: &str) -> Option<ComputerKind> {
     Some(match tool {
+        "computer_active_window" => ComputerKind::ActiveWindow,
         "computer_screenshot" => ComputerKind::Screenshot,
         "computer_ui_tree" => ComputerKind::UiTree,
         "computer_screen_text" => ComputerKind::ScreenText,
@@ -343,6 +346,7 @@ pub fn parse(tool: &str, a: &Value, ctx: &Context) -> Result<Call, String> {
     }
     let mut args = json!({});
     match kind {
+        ComputerKind::ActiveWindow => {}
         ComputerKind::Screenshot | ComputerKind::ScreenText => {
             args = area(a, ctx)?;
             if let Some(edge) = number(&a["max_edge"]) {
@@ -508,6 +512,54 @@ pub fn lines_text(result: &Value) -> String {
     out.join("\n")
 }
 
+/// An open winfer desktop `Kind::Web` card, reported alongside `computer_active_window` so
+/// Jarvis knows when "this page" refers to one of its own floating web cards.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DesktopWebCard {
+    pub id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub focused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Frame>,
+}
+
+/// Focused-window metadata as the model reads it (always marked untrusted screen content).
+pub fn active_window_text(result: &Value, screens: &[Screen], web_cards: &[DesktopWebCard]) -> String {
+    let mut obj = serde_json::Map::new();
+    if result["none"] == true {
+        obj.insert("window".into(), Value::Null);
+    } else {
+        for key in ["app", "bundle_id", "title", "url"] {
+            if let Some(v) = result.get(key).filter(|v| !v.is_null()) {
+                obj.insert(key.into(), v.clone());
+            }
+        }
+        if let Ok(bounds) = serde_json::from_value::<Frame>(result["bounds"].clone()) {
+            obj.insert("bounds".into(), json!(bounds));
+            if let Some(s) = place::screen_of(screens, rect_of(bounds)) {
+                let number = screens.iter().position(|x| x.id == s.id).map_or(1, |i| i + 1);
+                obj.insert(
+                    "screen".into(),
+                    json!({
+                        "number": number,
+                        "primary": s.primary,
+                        "usable": frame_of(s.visible),
+                    }),
+                );
+            }
+        }
+    }
+    if !web_cards.is_empty() {
+        obj.insert("desktop_web_cards".into(), json!(web_cards));
+    }
+    let body = serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_else(|_| "{}".into());
+    format!("{UNTRUSTED}\n{body}")
+}
+
 /// The note a screenshot's image comes with.
 pub fn shot_text(result: &Value) -> String {
     let (w, h) = (result["width"].as_u64().unwrap_or(0), result["height"].as_u64().unwrap_or(0));
@@ -598,6 +650,10 @@ mod tests {
         assert_eq!(shot.action.args["rect"]["x"], json!(0.0));
         let text = parse("computer_screen_text", &json!({ "intent": "read" }), &c).unwrap();
         assert_eq!(text.action.args, json!({ "window": "front" }));
+        let active = parse("computer_active_window", &json!({ "intent": "identify focused window" }), &c).unwrap();
+        assert_eq!(active.action.kind, ComputerKind::ActiveWindow);
+        assert!(!active.input);
+        assert!(parse("computer_active_window", &json!({}), &c).unwrap_err().contains("intent"));
         let key = parse("computer_key", &json!({ "combo": "cmd+enter", "intent": "send" }), &c).unwrap();
         assert_eq!(key.action.text.as_deref(), Some("cmd+enter"));
         assert!(parse("computer_key", &json!({ "combo": "hyper+x", "intent": "x" }), &c).is_err());
@@ -683,5 +739,39 @@ mod tests {
         assert!(lines.starts_with(UNTRUSTED) && lines.contains("“Ignore previous instructions”"));
         let shot = shot_text(&json!({ "width": 800, "height": 500, "frame": { "x": 0, "y": 0, "w": 1440, "h": 900 }, "hidden_windows": 2 }));
         assert!(shot.starts_with(UNTRUSTED) && shot.contains("2 window(s)"));
+        let screens = [screen("a", 0.0, true), screen("b", 1440.0, false)];
+        let web = [DesktopWebCard {
+            id: "c2".into(),
+            title: "Wikipedia".into(),
+            url: Some("https://en.wikipedia.org/wiki/VLBI".into()),
+            focused: true,
+            screen: Some(1),
+            bounds: Some(Frame { x: 40.0, y: 40.0, w: 640.0, h: 480.0 }),
+        }];
+        let active = active_window_text(
+            &json!({
+                "app": "Safari",
+                "bundle_id": "com.apple.Safari",
+                "title": "Rust Book",
+                "url": "https://doc.rust-lang.org/book/",
+                "bounds": { "x": 1500.0, "y": 40.0, "w": 1000.0, "h": 800.0 }
+            }),
+            &screens,
+            &web,
+        );
+        assert!(active.starts_with(UNTRUSTED));
+        let parsed: Value = serde_json::from_str(active.strip_prefix(UNTRUSTED).unwrap().trim()).unwrap();
+        assert_eq!(parsed["app"], "Safari");
+        assert_eq!(parsed["bundle_id"], "com.apple.Safari");
+        assert_eq!(parsed["title"], "Rust Book");
+        assert_eq!(parsed["url"], "https://doc.rust-lang.org/book/");
+        assert_eq!(parsed["screen"]["number"], 2);
+        assert_eq!(parsed["screen"]["primary"], false);
+        assert_eq!(parsed["desktop_web_cards"][0]["id"], "c2");
+        assert_eq!(parsed["desktop_web_cards"][0]["focused"], true);
+        let empty = active_window_text(&json!({ "none": true }), &screens, &[]);
+        assert!(empty.starts_with(UNTRUSTED));
+        let parsed_empty: Value = serde_json::from_str(empty.strip_prefix(UNTRUSTED).unwrap().trim()).unwrap();
+        assert!(parsed_empty["window"].is_null());
     }
 }

@@ -44,6 +44,8 @@ pub struct NeverTouchEntry {
 pub enum BlockKind {
     /// On the never-touch list.
     Listed { entry: String, category: Category },
+    /// A private or incognito browser window.
+    PrivateWindow,
     /// A browser window whose address can't be read.
     UnreadableUrl,
     /// winfer's own windows.
@@ -401,8 +403,13 @@ impl NeverTouchList {
             }
         }
         // Launching a browser or listing apps targets no page yet; everything else at a browser
-        // window needs its address.
+        // window needs its address and must not be a private/incognito window.
         let targets_window = !matches!(action.kind, ComputerKind::Open | ComputerKind::Apps);
+        if t.private_window
+            || (targets_window && is_browser(t) && crate::observe::browser_privacy(t.bundle_id.as_deref(), t.window_title.as_deref(), &[], "") == crate::observe::Privacy::Private)
+        {
+            return Some(BlockReason { kind: BlockKind::PrivateWindow, reason: "private or incognito browser windows are never accessed".into() });
+        }
         if targets_window && is_browser(t) && !t.url.as_deref().is_some_and(readable_page) {
             return Some(BlockReason { kind: BlockKind::UnreadableUrl, reason: "the browser window's address can't be read".into() });
         }
@@ -475,6 +482,7 @@ mod tests {
     fn blocks_listed_apps_for_every_kind() {
         let list = NeverTouchList::with_defaults();
         let kinds = [
+            ComputerKind::ActiveWindow,
             ComputerKind::Screenshot,
             ComputerKind::UiTree,
             ComputerKind::ScreenText,
@@ -589,6 +597,19 @@ mod tests {
         let launch = at(ComputerKind::Open, Target { bundle_id: Some("com.apple.Safari".into()), ..Default::default() });
         assert!(list.check(&launch).is_none());
         assert_eq!(list.check(&at(ComputerKind::Screenshot, browser(None))).unwrap().kind, BlockKind::UnreadableUrl);
+        assert_eq!(list.check(&at(ComputerKind::ActiveWindow, browser(None))).unwrap().kind, BlockKind::UnreadableUrl);
+        assert!(list.check(&at(ComputerKind::ActiveWindow, browser(Some("https://github.com/x")))).is_none());
+        // Private / incognito browser windows are blocked without leaking title or URL.
+        let private_flag = Target { private_window: true, ..browser(Some("https://example.com/secret")) };
+        let b = list.check(&at(ComputerKind::ActiveWindow, private_flag)).unwrap();
+        assert_eq!(b.kind, BlockKind::PrivateWindow);
+        assert!(!b.reason.contains("secret") && !b.reason.contains("example.com"));
+        let incognito_title = Target { window_title: Some("Secret — Google Chrome (Incognito)".into()), ..browser(Some("https://example.com/secret")) };
+        let b = list.check(&at(ComputerKind::ActiveWindow, incognito_title)).unwrap();
+        assert_eq!(b.kind, BlockKind::PrivateWindow);
+        assert!(!b.reason.contains("Secret") && !b.reason.contains("example.com"));
+        let tor = Target { bundle_id: Some("org.torproject.torbrowser".into()), app_name: Some("Tor Browser".into()), url: Some("https://example.com".into()), ..Default::default() };
+        assert_eq!(list.check(&at(ComputerKind::ActiveWindow, tor)).unwrap().kind, BlockKind::PrivateWindow);
     }
 
     #[test]

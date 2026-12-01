@@ -441,6 +441,11 @@ public func wfDeskOrder(_ rawView: UnsafeMutableRawPointer?, _ how: Int32) {
     }
 }
 
+@_cdecl("wf_desk_is_focused")
+public func wfDeskIsFocused(_ rawView: UnsafeMutableRawPointer?) -> Bool {
+    window(of: rawView)?.isKeyWindow ?? false
+}
+
 @_cdecl("wf_desk_clear_hover")
 public func wfDeskClearHover(_ rawView: UnsafeMutableRawPointer?) {
     guard let view = nsView(of: rawView) else { return }

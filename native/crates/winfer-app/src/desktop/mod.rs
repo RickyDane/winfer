@@ -102,6 +102,8 @@ pub trait Platform: Sync {
     fn hide(&self, window: NativeWindow);
     /// Shows it and gives it the keyboard, without activating winfer.
     fn focus(&self, window: NativeWindow);
+    /// Whether this floating window currently holds keyboard focus (`isKeyWindow`).
+    fn is_focused(&self, window: NativeWindow) -> bool;
     /// Clears any lingering hover state if the pointer is already outside the floating window.
     fn clear_hover(&self, window: NativeWindow);
     /// Configures the native floating top-right hover buttons kept above a card's child `WKWebView`.
@@ -162,6 +164,9 @@ impl Platform for Unsupported {
     fn show(&self, _: NativeWindow) {}
     fn hide(&self, _: NativeWindow) {}
     fn focus(&self, _: NativeWindow) {}
+    fn is_focused(&self, _: NativeWindow) -> bool {
+        false
+    }
     fn clear_hover(&self, _: NativeWindow) {}
     fn set_card_controls(&self, _: NativeWindow, _: u32, _: bool, _: bool, _: bool) {}
     fn set_tray(&self, _: Option<&[MenuLine]>, _: TrayMark) {}

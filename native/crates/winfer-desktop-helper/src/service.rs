@@ -555,15 +555,16 @@ mod tests {
         let (mut s, _) = service(None);
         s.caps.permissions = vec![(Permission::Accessibility, Access::Granted), (Permission::ScreenRecording, Access::Granted)];
         // Reading the screen of an ordinary app runs and is logged.
+        assert!(matches!(perform(&mut s, &computer(ComputerKind::ActiveWindow, "com.apple.TextEdit"), None), Response::Done { .. }));
         assert!(matches!(perform(&mut s, &computer(ComputerKind::UiTree, "com.apple.TextEdit"), None), Response::Done { .. }));
         assert!(matches!(perform(&mut s, &computer(ComputerKind::Screenshot, "com.apple.TextEdit"), None), Response::Done { .. }));
-        // Never-touch apps: no tree, no picture, no focus, no input, whatever the grant.
-        for kind in [ComputerKind::UiTree, ComputerKind::Screenshot, ComputerKind::ScreenText, ComputerKind::Open, ComputerKind::Focus, ComputerKind::Type, ComputerKind::Click, ComputerKind::Script] {
+        // Never-touch apps: no active window, no tree, no picture, no focus, no input, whatever the grant.
+        for kind in [ComputerKind::ActiveWindow, ComputerKind::UiTree, ComputerKind::Screenshot, ComputerKind::ScreenText, ComputerKind::Open, ComputerKind::Focus, ComputerKind::Type, ComputerKind::Click, ComputerKind::Script] {
             let a = computer(kind, "com.1password.1password");
             assert!(matches!(perform(&mut s, &a, None), Response::Denied(Denial::Blocked(_))), "{kind:?}");
             assert!(matches!(s.handle(Request::Locate { action: a }), Response::Located { frame: None }));
         }
-        assert_eq!(s.caps.done, vec!["computer_ui_tree", "computer_screenshot"]);
+        assert_eq!(s.caps.done, vec!["computer_active_window", "computer_ui_tree", "computer_screenshot"]);
         let Response::Log { entries } = s.handle(Request::Log { limit: 100 }) else { panic!() };
         assert!(entries.iter().any(|e| matches!(e.decision, LogDecision::Blocked { .. }) && e.tool == "computer_open_app"));
         // An allowed action says where it lands.
@@ -585,6 +586,30 @@ mod tests {
         // The never-touch list goes along, and only what was allowed ran.
         assert_eq!(s.caps.done, ["observe false", "observe true"]);
         assert_eq!(s.caps.lists, 2);
+    }
+
+    #[test]
+    fn active_window_requires_accessibility_and_blocks_private_browser_windows() {
+        let (mut s, _) = service(None);
+        s.caps.permissions = vec![(Permission::Accessibility, Access::Denied)];
+        let req = computer(ComputerKind::ActiveWindow, "com.apple.Safari");
+        assert!(matches!(s.handle(Request::Check { action: req.clone(), turn: TurnInfo::default() }), Response::Missing { permission: Permission::Accessibility, .. }));
+        assert!(matches!(perform(&mut s, &req, None), Response::Missing { permission: Permission::Accessibility, .. }));
+
+        // Private browser window resolved on screen: Check and Perform both block without leaking title/URL.
+        let private = Target {
+            bundle_id: Some("com.apple.Safari".into()),
+            app_name: Some("Safari".into()),
+            private_window: true,
+            ..Default::default()
+        };
+        let (mut s, _) = service(Some(private));
+        let Response::Verdict(Verdict::Deny(Denial::Blocked(b))) = s.handle(Request::Check { action: req.clone(), turn: TurnInfo::default() }) else {
+            panic!("expected private window to be blocked");
+        };
+        assert_eq!(b.kind, winfer_core::jarvis_policy::BlockKind::PrivateWindow);
+        assert!(matches!(perform(&mut s, &req, None), Response::Denied(Denial::Blocked(_))));
+        assert!(s.caps.done.is_empty());
     }
 
     #[test]

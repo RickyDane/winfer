@@ -27,7 +27,8 @@ pub fn classify(action: &ProposedAction) -> Assessment {
 pub fn reads_untrusted(tool: &str) -> bool {
     matches!(
         tool,
-        "computer_screenshot"
+        "computer_active_window"
+            | "computer_screenshot"
             | "computer_ui_tree"
             | "computer_screen_text"
             | "computer_apps"
@@ -76,6 +77,7 @@ const READ_TOOLS: &[&str] = &[
     "browser_network_requests",
     "browser_network_request",
     "browser_wait_for",
+    "computer_active_window",
     "computer_screenshot",
     "computer_ui_tree",
     "computer_screen_text",
@@ -345,7 +347,7 @@ fn submit(x: &mut Assessment, url: Option<&str>, t: Option<&Target>) {
 fn classify_computer(c: &ComputerAction) -> Assessment {
     let t = &c.target;
     let mut x = match c.kind {
-        ComputerKind::Screenshot | ComputerKind::UiTree | ComputerKind::ScreenText | ComputerKind::Apps => return Assessment::new(A::Safe, Read),
+        ComputerKind::ActiveWindow | ComputerKind::Screenshot | ComputerKind::UiTree | ComputerKind::ScreenText | ComputerKind::Apps => return Assessment::new(A::Safe, Read),
         ComputerKind::Scroll | ComputerKind::Focus => return Assessment::new(A::Safe, Navigate),
         ComputerKind::Action if c.text.as_deref().is_some_and(|a| matches!(a, "AXShowMenu" | "AXRaise" | "AXScrollToVisible" | "AXCancel")) => {
             return Assessment::new(A::Safe, Navigate);
@@ -698,6 +700,7 @@ mod tests {
             (tool("review_action", json!({ "action": "discard" })), A::Delete, Change),
             (tool("open_url", json!({ "url": "https://github.com" })), A::Safe, Change),
             (tool("read_pane", json!({ "pane": "1" })), A::Safe, Read),
+            (tool("computer_active_window", json!({ "intent": "check active window" })), A::Safe, Read),
             (tool("desktop_show", json!({})), A::Safe, Navigate),
             (tool("memory_forget", json!({ "id": "x" })), A::Delete, Change),
             (tool("memory_search", json!({ "q": "x" })), A::Safe, Read),
@@ -783,6 +786,7 @@ mod tests {
             (computer(ComputerKind::Action, button("Senden", mail), "", Some("AXPress")), A::Send),
             (computer(ComputerKind::Action, button("Senden", mail), "", Some("AXShowMenu")), A::Safe),
             // reads
+            (computer(ComputerKind::ActiveWindow, Target::default(), "identify focused window", None), A::Safe),
             (computer(ComputerKind::Screenshot, button("Delete", finder), "delete stuff", None), A::Safe),
             (computer(ComputerKind::UiTree, Target::default(), "", None), A::Safe),
             (computer(ComputerKind::Script, Target { bundle_id: Some(mail.into()), ..Default::default() }, "", Some("tell application \"Mail\" to send message 1")), A::Send),

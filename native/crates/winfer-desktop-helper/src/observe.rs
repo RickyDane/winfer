@@ -100,7 +100,11 @@ fn look(s: &System, windows: &[WindowInfo], d: &Details, list: &NeverTouchList) 
     target.window_title = title.clone();
     target.url = d.url.clone();
     if let Some(b) = list.blocks_window(&target) {
-        return Err(if b.kind == winfer_core::jarvis_policy::BlockKind::UnreadableUrl { Skip::UnsureBrowser } else { Skip::NeverTouch });
+        return Err(match b.kind {
+            winfer_core::jarvis_policy::BlockKind::UnreadableUrl => Skip::UnsureBrowser,
+            winfer_core::jarvis_policy::BlockKind::PrivateWindow => Skip::PrivateWindow,
+            _ => Skip::NeverTouch,
+        });
     }
     if d.password_field {
         return Err(Skip::PasswordField);

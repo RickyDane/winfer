@@ -248,13 +248,43 @@ impl Root {
         .detach();
     }
 
-    fn load_cards(&mut self) {
+    pub(super) fn load_cards(&mut self) {
         if self.desktop.deck.board.is_none() {
             let saved: Value = read_json(&file());
             let board = Board::load(&saved);
             self.desktop.deck.saved = Some(board.saved());
             self.desktop.deck.board = Some(board);
         }
+    }
+
+    /// Open floating `Kind::Web` desktop cards (filtered against the never-touch list), with
+    /// their screen number, bounds, and whether each card currently holds keyboard focus.
+    pub(super) fn desktop_web_cards(&self) -> Vec<crate::desktop::control::DesktopWebCard> {
+        let Some(board) = &self.desktop.deck.board else { return Vec::new() };
+        let screens = &self.desktop.screens;
+        let platform = desktop::platform();
+        let mut out = Vec::new();
+        for card in &board.cards {
+            if card.content.kind != Kind::Web {
+                continue;
+            }
+            let url = card.content.spec["url"].as_str().map(str::trim).filter(|u| !u.is_empty());
+            if url.is_some_and(|u| self.desktop.jarvis.url_blocked(u)) {
+                continue;
+            }
+            let frame = card.frame(screens);
+            let screen = frame.and_then(|f| place::screen_of(screens, f)).and_then(|s| screens.iter().position(|x| x.id == s.id)).map(|i| i + 1);
+            let focused = self.desktop.deck.windows.get(&card.id).and_then(|w| w.window.native).is_some_and(|n| platform.is_focused(n));
+            out.push(crate::desktop::control::DesktopWebCard {
+                id: id_text(card.id),
+                title: card.content.title(),
+                url: url.map(str::to_string),
+                focused,
+                screen,
+                bounds: frame.map(crate::desktop::control::frame_of),
+            });
+        }
+        out
     }
 
     fn save_cards(&mut self, cx: &mut Context<Self>) {

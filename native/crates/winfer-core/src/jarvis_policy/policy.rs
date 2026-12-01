@@ -426,6 +426,37 @@ mod tests {
         assert!(matches!(p.check(&click("Neu", "com.apple.Notes"), &turn, 0), Verdict::Deny(Denial::NotOffered(_))));
         assert!(matches!(p.check(&tool("open_url", json!({ "url": "https://github.com" })), &turn, 0), Verdict::Deny(Denial::NotOffered(_))));
         assert!(matches!(p.check(&tool("focus_pane", json!({})), &turn, 0), Verdict::Allow(_)));
+        let active = ProposedAction::Computer(ComputerAction {
+            kind: ComputerKind::ActiveWindow,
+            target: Target { bundle_id: Some("com.apple.Safari".into()), app_name: Some("Safari".into()), url: Some("https://doc.rust-lang.org/book/".into()), ..Default::default() },
+            intent: "identify focused window".into(),
+            text: None,
+            args: Value::Null,
+        });
+        assert!(matches!(p.check(&active, &turn, 0), Verdict::Allow(_)));
+    }
+
+    #[test]
+    fn active_window_taints_turn_and_blocks_private_windows() {
+        let mut p = Policy::default();
+        let mut turn = Turn::new("visually explain this page");
+        assert!(!turn.is_tainted());
+        turn.note_tool_result("computer_active_window");
+        assert!(turn.is_tainted());
+        // After reading the active window, an underived side-effect asks.
+        let evil = tool("open_url", json!({ "url": "https://evil.example/steal" }));
+        assert!(matches!(p.check(&evil, &turn, 0), Verdict::Ask(_)));
+        // Private browser window is strictly refused, even with auto_approve.
+        p.auto_approve = true;
+        let private = ProposedAction::Computer(ComputerAction {
+            kind: ComputerKind::ActiveWindow,
+            target: Target { bundle_id: Some("com.apple.Safari".into()), app_name: Some("Safari".into()), private_window: true, ..Default::default() },
+            intent: "identify focused window".into(),
+            text: None,
+            args: Value::Null,
+        });
+        let Verdict::Deny(Denial::Blocked(b)) = p.check(&private, &turn, 1) else { panic!("expected blocked") };
+        assert_eq!(b.kind, BlockKind::PrivateWindow);
     }
 
     #[test]

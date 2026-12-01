@@ -176,29 +176,109 @@ private func url(_ v: CFTypeRef?) -> String? {
     return nil
 }
 
-/// The address a window shows: its document, else its web area's URL (not looking inside the page).
-/// A window walked completely without any web area shows no page (Safari's Start Page, a new tab):
-/// "about:blank". Unknown (nil) when a web area has no URL or the walk had to stop early.
-private func windowURL(_ win: AXUIElement) -> String? {
-    if let doc = url(attr(win, kAXDocumentAttribute)), doc.contains(":") { return doc }
+/// Normalizes text read from a browser's address bar into a URL, or nil if it's empty or looks
+/// like a plain search query rather than a web address.
+private func normalizeAddressBarURL(_ raw: String) -> String? {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty, !s.contains(where: { $0.isWhitespace }) else { return nil }
+    let lower = s.lowercased()
+    for prefix in ["http://", "https://", "file://", "about:", "chrome://", "edge://", "brave://", "arc://", "favorites://"] {
+        if lower.hasPrefix(prefix) { return s }
+    }
+    let hostPart = s.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? s
+    let hostLower = hostPart.lowercased()
+    if hostLower == "localhost" || hostLower.hasPrefix("localhost:") || hostPart.hasPrefix("127.0.0.1") {
+        return "http://" + s
+    }
+    guard hostPart.contains(".") else { return nil }
+    let hostOnly = hostPart.split(separator: ":", maxSplits: 1).first.map(String.init) ?? hostPart
+    guard !hostOnly.isEmpty, hostOnly.contains("."), !hostOnly.hasPrefix("."), !hostOnly.hasSuffix(".") else { return nil }
+    return "https://" + s
+}
+
+/// Whether an accessibility element outside `AXWebArea` is a browser's address bar (never a
+/// password / secure field).
+private func isAddressBar(_ el: AXUIElement, role: String?, subrole: String?) -> Bool {
+    guard !isSecure(role, subrole) else { return false }
+    guard role == "AXTextField" || role == "AXComboBox" else { return false }
+    let hints = [
+        str(el, kAXIdentifierAttribute),
+        str(el, kAXDescriptionAttribute),
+        str(el, kAXTitleAttribute),
+        str(el, kAXPlaceholderValueAttribute),
+    ].compactMap { $0?.lowercased() }
+    return hints.contains { h in
+        h.contains("address")
+            || h.contains("adresse")
+            || h.contains("adressleiste")
+            || h.contains("urlbar")
+            || h.contains("omnibox")
+            || h.contains("location")
+            || h.contains("web_browser_address")
+            || (h.contains("url") && !h.contains("password") && !h.contains("passwort"))
+    }
+}
+
+/// The address a browser window shows and the labels of its own chrome controls (never descending
+/// into `AXWebArea` and never reading secure text fields).
+/// Priority for URL: window document -> `AXWebArea` `AXURL` -> non-secure address bar ->
+/// `"about:blank"` when the chrome walk completed without any web area.
+private func browserWindowMeta(_ win: AXUIElement) -> (url: String?, controls: [String]) {
+    let docURL: String? = {
+        if let doc = url(attr(win, kAXDocumentAttribute)), doc.contains(":") { return doc }
+        return nil
+    }()
+    var webAreaURL: String?
+    var addressBarURL: String?
+    var controls: [String] = []
+    if let desc = str(win, kAXDescriptionAttribute), desc.count <= 60 {
+        controls.append(desc)
+    }
     var queue: [(AXUIElement, Int)] = [(win, 0)]
+    var next = 0
     var seen = 0
     var complete = true
     var webArea = false
-    while !queue.isEmpty {
-        if seen >= 400 { complete = false; break }
-        let (el, depth) = queue.removeFirst()
+    let deadline = Date().addingTimeInterval(0.6)
+    while next < queue.count {
+        if seen >= 400 || Date() > deadline { complete = false; break }
+        let (el, depth) = queue[next]
+        next += 1
         seen += 1
-        if str(el, kAXRoleAttribute) == "AXWebArea" {
-            if let u = url(attr(el, kAXURLAttribute)) { return u }
+        let role = str(el, kAXRoleAttribute)
+        let subrole = str(el, kAXSubroleAttribute)
+        if isSecure(role, subrole) { continue }
+        if role == "AXWebArea" {
+            if webAreaURL == nil, let u = url(attr(el, kAXURLAttribute)) {
+                webAreaURL = u
+            }
             webArea = true
             continue
+        }
+        if depth <= 8 && controls.count < 200 && CONTROL_ROLES.contains(role ?? "") {
+            for name in [kAXTitleAttribute, kAXDescriptionAttribute] {
+                if let s = str(el, name), s.count <= 60 { controls.append(s) }
+            }
+            if role == "AXStaticText", let s = str(el, kAXValueAttribute), s.count <= 60 {
+                controls.append(s)
+            }
+        }
+        if addressBarURL == nil && isAddressBar(el, role: role, subrole: subrole) {
+            if let raw = valueText(el, role: role, subrole: subrole), let candidate = normalizeAddressBarURL(raw) {
+                addressBarURL = candidate
+            }
         }
         let kids = children(el, max: 41)
         if kids.count > 40 || (depth >= 12 && !kids.isEmpty) { complete = false }
         if depth < 12 { queue.append(contentsOf: kids.prefix(40).map { ($0, depth + 1) }) }
     }
-    return complete && !webArea ? "about:blank" : nil
+    let resolved = docURL ?? webAreaURL ?? addressBarURL ?? (complete && !webArea ? "about:blank" : nil)
+    return (resolved, controls)
+}
+
+/// The address a window shows: its document, else its web area's URL or non-secure address bar.
+private func windowURL(_ win: AXUIElement) -> String? {
+    browserWindowMeta(win).url
 }
 
 private func isFileDialog(_ win: AXUIElement?) -> Bool {
@@ -253,9 +333,10 @@ private func appElement(_ pid: pid_t) -> AXUIElement {
     return app
 }
 
-/// The windows of an app: id, title, frame, address, whether it has the focus.
+/// The windows of an app: id, title, frame, whether it has the focus; when `isBrowser` is true,
+/// also its address and chrome control labels (for private/incognito detection).
 @_cdecl("wf_cu_app_windows")
-public func wfCuAppWindows(_ pid: Int32, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
+public func wfCuAppWindows(_ pid: Int32, _ isBrowser: Bool, _ ctx: UnsafeMutableRawPointer?, _ cb: WfJsonCallback) {
     let out: Any = onMain(AX_WAIT) { () -> Any in
         let app = appElement(pid)
         let focused = element(attr(app, kAXFocusedWindowAttribute))
@@ -266,7 +347,11 @@ public func wfCuAppWindows(_ pid: Int32, _ ctx: UnsafeMutableRawPointer?, _ cb: 
             if axWindowID(win, &id) == .success { d["id"] = id }
             d["title"] = str(win, kAXTitleAttribute) ?? NSNull()
             if let f = frameOf(win) { d["frame"] = rectJSON(f) }
-            d["url"] = windowURL(win) ?? NSNull()
+            if isBrowser {
+                let meta = browserWindowMeta(win)
+                d["url"] = meta.url ?? NSNull()
+                d["controls"] = meta.controls
+            }
             d["focused"] = focused.map { CFEqual($0, win) } ?? false
             out.append(d)
         }

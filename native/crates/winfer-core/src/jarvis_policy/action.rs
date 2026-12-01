@@ -71,6 +71,7 @@ pub struct ComputerAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputerKind {
+    ActiveWindow,
     Screenshot,
     UiTree,
     /// Screen text by local OCR.
@@ -93,6 +94,7 @@ impl ComputerKind {
     /// The tool's name as the model sees it.
     pub fn tool_name(self) -> &'static str {
         match self {
+            Self::ActiveWindow => "computer_active_window",
             Self::Screenshot => "computer_screenshot",
             Self::UiTree => "computer_ui_tree",
             Self::ScreenText => "computer_screen_text",
@@ -146,6 +148,9 @@ pub struct Target {
     /// The element is a secure (password) text field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secure_field: bool,
+    /// The browser window is a private / incognito window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_window: bool,
 }
 
 /// SHA-256 of an action's canonical form, hex.
