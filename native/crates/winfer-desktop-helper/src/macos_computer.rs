@@ -29,8 +29,9 @@ unsafe extern "C" {
     fn wf_cu_ax_set_value(id: *const c_char, text: *const c_char) -> i32;
     fn wf_cu_ax_focus(id: *const c_char) -> i32;
     fn wf_cu_click(x: f64, y: f64, button: i32, count: i32) -> bool;
-    fn wf_cu_key(code: u16, ch: u32, flags: u64) -> bool;
-    fn wf_cu_type(text: *const c_char) -> bool;
+    fn wf_cu_key(code: u16, ch: u32, flags: u64, pid: i32) -> bool;
+    fn wf_cu_type(text: *const c_char, pid: i32) -> bool;
+    fn wf_cu_activate(pid: i32) -> bool;
     fn wf_cu_scroll(x: f64, y: f64, dx: i32, dy: i32) -> bool;
     fn wf_cu_find_app(name: *const c_char, ctx: *mut c_void, cb: JsonCallback);
     fn wf_cu_open_app(bundle: *const c_char, ctx: *mut c_void, cb: JsonCallback);
@@ -240,6 +241,33 @@ fn done(how: &str) -> Value {
     json!({ "ok": true, "how": how })
 }
 
+/// The app keys and text go to: the element's, else the one with the keyboard focus, else the
+/// front window's; it must be the app the policy checked (`action.target`). It is brought to the
+/// front, and the keys are then sent to its process: posted to the system, they would go to
+/// whatever window holds the keyboard, such as winfer's own bubble after the user typed there,
+/// and be lost while the tool says it typed. (pid, app name)
+fn keyboard_app(action: &ComputerAction, id: Option<&str>) -> Result<(i32, String), CapError> {
+    let pid = match id {
+        Some(id) => live(id).map_err(CapError::Failed)?.pid,
+        None => {
+            let f = focused();
+            if f.exists && f.pid > 0 { f.pid } else { front_window(&windows(true)).map_or(0, |w| w.pid) }
+        }
+    };
+    if pid <= 0 {
+        return Err(CapError::Failed("No app has the keyboard focus; click into the field first.".into()));
+    }
+    let (bundle, name) = app_of(pid);
+    if bundle.is_none() || bundle != action.target.bundle_id {
+        return Err(CapError::Failed("The front app changed; try again.".into()));
+    }
+    let name = name.or(bundle).unwrap_or_default();
+    if !unsafe { wf_cu_activate(pid) } {
+        return Err(CapError::Failed(format!("{name} didn't come to the front, so nothing was typed; open it with computer_open_app and try again.")));
+    }
+    Ok((pid, name))
+}
+
 /// Runs an action the service authorized at its resolved target.
 pub fn perform(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, CapError> {
     let args = InputArgs::of(action);
@@ -278,7 +306,8 @@ pub fn perform(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, 
                 ax_ok(unsafe { wf_cu_ax_focus(cid.as_ptr()) }, "Focusing the field")?;
                 std::thread::sleep(std::time::Duration::from_millis(60));
             }
-            if unsafe { wf_cu_type(c(text).as_ptr()) } { Ok(json!({ "ok": true, "how": "typed", "characters": text.chars().count() })) } else { Err(failed("macOS didn't take the typing")) }
+            let (pid, app) = keyboard_app(action, id)?;
+            if unsafe { wf_cu_type(c(text).as_ptr(), pid) } { Ok(json!({ "ok": true, "how": "typed", "app": app, "characters": text.chars().count() })) } else { Err(failed("macOS didn't take the typing")) }
         }
         ComputerKind::Key => {
             let combo = computer::parse_combo(action.text.as_deref().unwrap_or_default()).map_err(CapError::Failed)?;
@@ -289,7 +318,8 @@ pub fn perform(action: &ComputerAction, list: &NeverTouchList) -> Result<Value, 
             if let Some(id) = id {
                 ax_ok(unsafe { wf_cu_ax_focus(c(id).as_ptr()) }, "Focusing the element")?;
             }
-            if unsafe { wf_cu_key(code, ch, combo.flags()) } { Ok(done("key")) } else { Err(failed("macOS didn't take the key")) }
+            let (pid, app) = keyboard_app(action, id)?;
+            if unsafe { wf_cu_key(code, ch, combo.flags(), pid) } { Ok(json!({ "ok": true, "how": "key", "app": app })) } else { Err(failed("macOS didn't take the key")) }
         }
         ComputerKind::Scroll => {
             let (x, y) = match (id, args.point) {

@@ -423,7 +423,39 @@ public func wfCuClick(_ x: Double, _ y: Double, _ button: Int32, _ count: Int32)
     return true
 }
 
-private func key(_ code: CGKeyCode, _ flags: CGEventFlags, _ text: String?) -> Bool {
+/// Brings the app `pid` to the front with its focused window raised and main, so the keys sent
+/// to it reach that window (and not, say, a floating panel of winfer's that holds the keyboard).
+/// Whether it is the front app afterwards.
+@_cdecl("wf_cu_activate")
+public func wfCuActivate(_ pid: Int32) -> Bool {
+    let asked = onMain(AX_WAIT) { () -> Bool in
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let win = element(attr(app, kAXFocusedWindowAttribute as String)) ?? element(attr(app, kAXMainWindowAttribute as String)) {
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+        }
+        NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+        return true
+    } ?? false
+    guard asked else { return false }
+    // Activation is asynchronous: wait a little for it.
+    for _ in 0..<20 {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
+        usleep(25_000)
+    }
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+}
+
+/// Posts a keyboard event to the process `pid` (0: to whatever has the keyboard).
+private func postKey(_ e: CGEvent?, _ pid: Int32) -> Bool {
+    guard let e else { return false }
+    if pid > 0 { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) }
+    return true
+}
+
+private func key(_ code: CGKeyCode, _ flags: CGEventFlags, _ text: String?, _ pid: Int32) -> Bool {
     let d = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
     let u = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
     for e in [d, u] {
@@ -433,33 +465,35 @@ private func key(_ code: CGKeyCode, _ flags: CGEventFlags, _ text: String?) -> B
             e?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
         }
     }
-    guard post(d) else { return false }
+    guard postKey(d, pid) else { return false }
     usleep(8_000)
-    return post(u)
+    return postKey(u, pid)
 }
 
-/// A key with modifiers (CGEventFlags). `ch` non-zero: the character the key types (set on the
-/// event, so the layout doesn't change what it means).
+/// A key with modifiers (CGEventFlags) for the app `pid` (0: whatever has the keyboard). `ch`
+/// non-zero: the character the key types (set on the event, so the layout doesn't change what it
+/// means).
 @_cdecl("wf_cu_key")
-public func wfCuKey(_ code: UInt16, _ ch: UInt32, _ flags: UInt64) -> Bool {
+public func wfCuKey(_ code: UInt16, _ ch: UInt32, _ flags: UInt64, _ pid: Int32) -> Bool {
     let text = ch == 0 ? nil : Unicode.Scalar(ch).map { String(Character($0)) }
-    return key(CGKeyCode(code), CGEventFlags(rawValue: flags), text)
+    return key(CGKeyCode(code), CGEventFlags(rawValue: flags), text, pid)
 }
 
-/// Types text at the keyboard focus, as key events carrying the characters.
+/// Types text at the keyboard focus of the app `pid` (0: whatever has the keyboard), as key
+/// events carrying the characters.
 @_cdecl("wf_cu_type")
-public func wfCuType(_ text: UnsafePointer<CChar>) -> Bool {
+public func wfCuType(_ text: UnsafePointer<CChar>, _ pid: Int32) -> Bool {
     var chunk = ""
     func flush() -> Bool {
         defer { chunk = "" }
-        return chunk.isEmpty || key(0, [], chunk)
+        return chunk.isEmpty || key(0, [], chunk, pid)
     }
     for ch in String(cString: text) {
         switch ch {
         case "\n", "\r", "\r\n":
-            guard flush(), key(36, [], nil) else { return false }
+            guard flush(), key(36, [], nil, pid) else { return false }
         case "\t":
-            guard flush(), key(48, [], nil) else { return false }
+            guard flush(), key(48, [], nil, pid) else { return false }
         default:
             chunk.append(ch)
             if chunk.utf16.count >= 16 { guard flush() else { return false } }
