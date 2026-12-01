@@ -352,7 +352,7 @@ impl Session {
             self.follow(c.now);
             return Heard::Attention;
         }
-        let shadow = prefs.shadowing(c.clock);
+        let shadow = !c.active_turn && prefs.shadowing(c.clock);
         let would = score >= threshold;
         if would && !shadow && !self.offer_only {
             if signals.named {
@@ -362,7 +362,8 @@ impl Session {
             self.end_follow();
             return Heard::Answer { text: u.text.clone(), score, signals };
         }
-        if score < OFFER {
+        // Jarvis's own voice (echo/playback) isn't other people talking in the room.
+        if score < OFFER && !signals.echo && !u.playback {
             self.others.push_back(c.now);
         }
         // The shadow run shows only what it would have answered.
@@ -595,5 +596,12 @@ mod tests {
         // 6. Without active_turn (e.g. an overheard AnswerOnly turn or idle), the same phrase does NOT gain Full authority.
         let idle_ctx = Context { active_turn: false, ..active_ctx };
         assert!(!matches!(s.hear(&steer1, &p, &idle_ctx), Heard::Answer { signals, .. } if Authority::of(&signals) == Authority::Full));
+
+        // 7. Even during a continuous shadow run, an already-active addressed turn accepts mid-turn steers.
+        let mut shadow_prefs = Prefs::default();
+        shadow_prefs.choose(Mode::Continuous, 1000 * DAY);
+        assert!(shadow_prefs.shadowing(1000 * DAY));
+        let hs = s.hear(&steer1, &shadow_prefs, &active_ctx);
+        assert!(matches!(&hs, Heard::Answer { signals, .. } if Authority::of(signals) == Authority::Full), "{hs:?}");
     }
 }

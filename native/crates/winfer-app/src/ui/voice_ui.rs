@@ -208,11 +208,18 @@ impl Root {
         self.voice.active || self.voice.ear != Ear::Off
     }
 
-    /// Whether a voice turn is actively running or speaking (for continuous listening's mid-turn
+    /// Whether a voice turn is actively running or speaking (for continuous/wake mid-turn
     /// steering, when the turn was addressed to Jarvis).
     pub(super) fn voice_active_turn(&self) -> bool {
         let audible = crate::spoken::live_active() || crate::playback::is_playing();
         self.voice.active_turn(audible)
+    }
+
+    /// Tells the wake listener whether an addressed voice turn is actively running so Wake mode
+    /// can hear mid-turn steers without repeating the wake phrase.
+    pub(super) fn sync_wake_active_turn(&self) {
+        let active = !self.listen_is_overheard() && self.voice_active_turn();
+        crate::wake::set_active_turn(active);
     }
 
     /// The shortcut, wave button, and bubble: starts listening (steering while Jarvis is busy or
@@ -631,6 +638,7 @@ impl Root {
                 crate::wake::cue();
             }
         }
+        self.sync_wake_active_turn();
         cx.notify();
         true
     }
@@ -699,6 +707,7 @@ impl Root {
         crate::playback::stop_all();
         crate::spoken::live_cut();
         self.voice.talk.cut();
+        crate::wake::set_active_turn(false);
     }
 
     /// Speaks `pieces` of a reply in their language's voice (dropped once the user talks over
@@ -743,6 +752,7 @@ impl Root {
                 }
             }
         }
+        self.sync_wake_active_turn();
         cx.notify();
         end.origin
     }
@@ -780,6 +790,7 @@ impl Root {
         } else if self.voice.active {
             cx.notify();
         }
+        self.sync_wake_active_turn();
     }
 
     /// Home's `end_voice_mode`: the user said goodbye. What Home still says is heard, then the
@@ -789,6 +800,7 @@ impl Root {
             return "Voice mode isn't on.".into();
         }
         self.voice.follow.close();
+        crate::wake::set_active_turn(false);
         if self.voice.ear != Ear::Off {
             self.voice.epoch += 1;
             self.voice_end_capture();

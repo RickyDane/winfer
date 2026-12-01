@@ -133,7 +133,7 @@ impl Root {
             }
             // Playback stopped; nothing is handed on unless a request follows.
             Event::BargeIn => {
-                if self.wake.running.as_ref().is_some_and(|w| w.continuous) {
+                if self.wake.running.as_ref().is_some_and(|w| w.continuous) || self.voice_active_turn() {
                     self.wake.barged = true;
                 } else {
                     self.wake.state = WakeState::Heard;

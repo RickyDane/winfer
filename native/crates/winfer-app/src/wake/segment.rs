@@ -85,6 +85,11 @@ impl Segmenter {
         Self { gate: Gate::default(), barge: Barge::default(), segment: None, pause, finish_wait: if twice { FINISH_WAIT_TWICE } else { FINISH_WAIT }, since: None }
     }
 
+    /// Whether an utterance is currently being captured.
+    pub fn active(&self) -> bool {
+        self.segment.is_some()
+    }
+
     /// One buffer of `secs` at `rms`, `playing` while winfer is audible.
     pub fn level(&mut self, rms: f32, secs: f32, playing: bool) -> (Feed, Option<Action>) {
         self.gate.level(rms, secs);
