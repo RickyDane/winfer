@@ -139,7 +139,7 @@ fn finish(body: &str, cw: f64, ch: f64, title: Option<&str>, subtitle: Option<&s
     let mut svg = String::new();
     let _ = write!(
         svg,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="-apple-system,'SF Pro Text','Segoe UI',Helvetica,Arial,sans-serif"><defs><filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="{CYAN}"/></marker></defs><rect x="1" y="1" width="{bw}" height="{bh}" rx="14" fill="rgba(6,12,20,0.38)" stroke="{CYAN}" stroke-opacity="0.28"/>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="-apple-system,'SF Pro Text','Segoe UI',Helvetica,Arial,sans-serif"><defs><filter id="glow" filterUnits="userSpaceOnUse" x="-100" y="-100" width="10000" height="10000"><feGaussianBlur stdDeviation="2.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="{CYAN}"/></marker></defs><rect x="1" y="1" width="{bw}" height="{bh}" rx="14" fill="rgba(6,12,20,0.38)" stroke="{CYAN}" stroke-opacity="0.28"/>"##,
         w = n(width),
         h = n(height),
         bw = n(width - 2.0),
