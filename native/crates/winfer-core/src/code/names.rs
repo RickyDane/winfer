@@ -16,7 +16,7 @@ pub const BACKENDS: [(&str, &str); 9] = [
     ("opencode", "OpenCode"),
     ("pi", "Pi"),
     ("muse", "Muse Code"),
-    ("local", "Local model"),
+    ("local", "Custom / local API"),
 ];
 
 /// The backend a spec runs on (`opencode/anthropic/claude-sonnet` → opencode).

@@ -266,23 +266,23 @@
  },
  {
   "page": "winfer-code",
-  "label": "Use local models",
-  "words": "font-mono Run winfer code on a model served from your machine or network (vLLM, LM Studio, Ollama, llama.cpp, mtplx…), with winfer's own tools. The server needs the OpenAI Responses API ( /v1/responses local/&lt;model&gt; 127.0.0.1 Host"
+  "label": "Use custom / local API",
+  "words": "font-mono Run winfer code local/&lt;model&gt; https://api.anthropic.com or http://127.0.0.1:8000/v1 Endpoint URL"
  },
  {
   "page": "winfer-code",
-  "label": "Host / Port",
+  "label": "Endpoint URL",
   "words": "font-mono"
  },
  {
   "page": "winfer-code",
-  "label": "API path",
-  "words": "Where the OpenAI-compatible API lives on the server."
+  "label": "API format",
+  "words": "Auto detects Anthropic, Gemini, OpenAI Chat Completions, or OpenAI Responses (with automatic fallback to Chat Completions)."
  },
  {
   "page": "winfer-code",
   "label": "API key",
-  "words": "Sent as a bearer token. Most local servers don't need one."
+  "words": "Sent as x-api-key for Anthropic or Bearer token for OpenAI/Gemini/compatible providers. Leave empty for local servers without auth."
  },
  {
   "page": "winfer-code",

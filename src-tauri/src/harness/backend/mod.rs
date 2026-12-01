@@ -67,7 +67,7 @@ impl Kind {
             Kind::OpenCode => "OpenCode",
             Kind::Pi => "Pi",
             Kind::Muse => "Muse Code",
-            Kind::Local => "Local model",
+            Kind::Local => "Custom / local API",
         }
     }
     /// Runs winfer's own agent loop and tools (not a CLI bridge).

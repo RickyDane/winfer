@@ -1236,9 +1236,11 @@ interface HarnessSettings {
   leanCodexPrompt: boolean;
   /** The model (backend's own id) and effort each backend's subagents run on; absent = the main model. */
   subagents: Record<string, { model: string; effort: string | null }>;
-  /** A local OpenAI-compatible server (`local/<model>`). */
+  /** A custom or local model API (`local/<model>`). */
   local: LocalLlm;
 }
+
+type ApiFormat = "auto" | "anthropic" | "openai-responses" | "openai-chat" | "gemini";
 
 interface LocalLlm {
   enabled: boolean;
@@ -1246,6 +1248,7 @@ interface LocalLlm {
   port: number;
   path: string;
   apiKey: string;
+  format?: ApiFormat;
   contextWindow: number;
   /** Thinking levels offered for its models, as their chat templates name them; "none" = off. */
   efforts: string[];
@@ -1278,7 +1281,7 @@ const HARNESS_BACKENDS: { id: string; label: string }[] = [
   { id: "chatgpt", label: "ChatGPT account" },
   { id: "claude", label: "Claude Code" },
   { id: "codex", label: "Codex" },
-  { id: "local", label: "Local model" },
+  { id: "local", label: "Custom / local API" },
 ];
 /** winfer code's provider id (providers.json); its `autoApproveArgs` is `--yolo`. */
 const WINFER_PROVIDER = "winfer";
@@ -1287,7 +1290,7 @@ const PERCENTS = [30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95];
 let harnessModelsCache: HarnessModel[] | null = null;
 
 const DEFAULT_LOCAL: LocalLlm = {
-  enabled: false, host: "127.0.0.1", port: 8000, path: "/v1", apiKey: "",
+  enabled: false, host: "127.0.0.1", port: 8000, path: "/v1", apiKey: "", format: "auto",
   contextWindow: 0,
   efforts: ["none", "low", "medium", "xhigh"],
   templateEffort: true,
@@ -1295,11 +1298,69 @@ const DEFAULT_LOCAL: LocalLlm = {
   webSearch: true,
 };
 
-/** Settings → winfer code → Local models: where an OpenAI-compatible server listens. Edits stay
- * local until they leave a field, so typing a host doesn't refetch models on every key. */
+const API_FORMATS: { value: ApiFormat; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "anthropic", label: "Anthropic" },
+  { value: "openai-responses", label: "OpenAI Responses" },
+  { value: "openai-chat", label: "OpenAI Chat Completions" },
+  { value: "gemini", label: "Google Gemini" },
+];
+
+const KNOWN_CLOUD_HOSTS = [
+  "anthropic.com", "openai.com", "googleapis.com", "openrouter.ai", "deepseek.com",
+  "groq.com", "mistral.ai", "x.ai", "together.xyz", "fireworks.ai", "cerebras.ai", "perplexity.ai",
+];
+
+function stripDoubledScheme(raw: string): string {
+  let s = raw.trim();
+  while (/^https?:\/\/\s*https?:\/\//i.test(s)) {
+    s = s.replace(/^https?:\/\/\s*/i, "");
+  }
+  return s.replace(/\/+$/, "");
+}
+
+function formatLocalEndpoint(c: LocalLlm): string {
+  const cleaned = stripDoubledScheme(c.host) || "127.0.0.1";
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\/\s*(.*)$/i.exec(cleaned);
+  let scheme: string;
+  let rest: string;
+  if (schemeMatch) {
+    scheme = schemeMatch[1].toLowerCase();
+    rest = schemeMatch[2];
+  } else {
+    const first = cleaned.split(/[/?#]/)[0];
+    const bare = first.replace(/:\d+$/, "").toLowerCase();
+    const isCloud = !/:\d+$/.test(first) && !c.port && KNOWN_CLOUD_HOSTS.some((d) => bare === d || bare.endsWith(`.${d}`));
+    scheme = isCloud ? "https" : "http";
+    rest = cleaned;
+  }
+  const [authority, ...pathParts] = rest.split(/[?#]/)[0].split("/");
+  const embeddedPath = pathParts.filter(Boolean).join("/");
+  const hasPort = /^\[[^\]]+\]:\d+$/.test(authority) || (!authority.startsWith("[") && /:\d+$/.test(authority));
+  const port = !hasPort && c.port ? `:${c.port}` : "";
+  const path = embeddedPath ? `/${embeddedPath}` : c.path.trim() ? `/${c.path.trim().replace(/^\/+|\/+$/g, "")}` : "";
+  return `${scheme}://${authority || "127.0.0.1"}${port}${path}`;
+}
+
+function parseLocalEndpoint(raw: string): { host: string; port: number; path: string } {
+  const cleaned = stripDoubledScheme(raw);
+  if (!cleaned) return { host: "", port: 0, path: "" };
+  const full = formatLocalEndpoint({ ...DEFAULT_LOCAL, host: cleaned, port: 0, path: "" });
+  const m = /^([a-z][a-z0-9+.-]*):\/\/(\[[^\]]+\]|[^/:]+)(?::(\d+))?(\/.*)?$/i.exec(full);
+  if (!m) return { host: cleaned, port: 0, path: "" };
+  const scheme = m[1].toLowerCase();
+  const hostOnly = m[2];
+  const port = m[3] ? Number(m[3]) : 0;
+  const path = m[4] ?? "";
+  return { host: scheme === "http" ? hostOnly : `${scheme}://${hostOnly}`, port, path };
+}
+
+/** Settings → WinferCode → Custom APIs: cloud API providers and local model servers. Edits stay
+ * local until they leave a field, so typing an endpoint doesn't refetch models on every key. */
 function LocalModelSettings({ value, onSave }: { value: LocalLlm | undefined; onSave: (local: LocalLlm) => Promise<void> }) {
   const saved = { ...DEFAULT_LOCAL, ...value };
   const [draft, setDraft] = useState<LocalLlm>(saved);
+  const [endpointText, setEndpointText] = useState(() => formatLocalEndpoint(saved));
   const [test, setTest] = useState<{ ok: boolean; text: string } | null>(null);
   const [testing, setTesting] = useState(false);
   const [effortText, setEffortText] = useState(saved.efforts.join(", "));
@@ -1312,8 +1373,10 @@ function LocalModelSettings({ value, onSave }: { value: LocalLlm | undefined; on
   const runTest = async () => {
     setTesting(true);
     setTest(null);
+    const parsed = parseLocalEndpoint(endpointText);
+    const toTest = { ...draft, ...parsed };
     try {
-      const models = await invoke<{ id: string; context: number | null }[]>("local_llm_test", { settings: draft });
+      const models = await invoke<{ id: string; context: number | null }[]>("local_llm_test", { settings: toTest });
       setTest(
         models.length
           ? { ok: true, text: `Connected · ${models.map((m) => (m.context ? `${m.id} (${Math.round(m.context / 1000)}k)` : m.id)).join(", ")}` }
@@ -1325,56 +1388,59 @@ function LocalModelSettings({ value, onSave }: { value: LocalLlm | undefined; on
       setTesting(false);
     }
   };
-  const base = `${/^[a-z]+:\/\//i.test(draft.host) ? "" : "http://"}${draft.host.replace(/\/+$/, "") || "127.0.0.1"}${draft.port ? `:${draft.port}` : ""}${draft.path.trim() ? `/${draft.path.trim().replace(/^\/+|\/+$/g, "")}` : ""}`;
+  const preview = formatLocalEndpoint({ ...draft, ...parseLocalEndpoint(endpointText) });
 
   return (
     <Card
-      title="Local models"
+      title="Custom & local APIs"
       description={
         <>
-          Run <span className="font-mono">winfer code</span> on a model served from your machine or network (vLLM, LM Studio, Ollama, llama.cpp, mtplx…), with winfer's own
-          tools. The server needs the OpenAI Responses API (<span className="font-mono">/v1/responses</span>). Its models show up in the pickers as{" "}
+          Run <span className="font-mono">winfer code</span> with cloud API providers (Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek, Groq, Mistral, xAI) or local
+          servers (Ollama, LM Studio, oMLX, vLLM, llama.cpp…) using winfer's own tools. Models show up in the pickers as{" "}
           <span className="font-mono">local/&lt;model&gt;</span>.
         </>
       }
     >
-      <Row label="Use local models">
-        <Toggle label="Use local models" checked={draft.enabled} onChange={(enabled) => commit({ enabled })} />
+      <Row label="Use custom / local API">
+        <Toggle label="Use custom / local API" checked={draft.enabled} onChange={(enabled) => commit({ enabled })} />
       </Row>
       {draft.enabled && (
         <>
-          <Row label="Host / Port" hint={<span className="font-mono">{base}</span>}>
+          <Row label="Endpoint URL" hint={<span className="font-mono">{preview}</span>}>
             <input
-              aria-label="Host"
-              className={cn(inputClass, "w-40")}
-              value={draft.host}
-              placeholder="127.0.0.1"
+              aria-label="Endpoint URL"
+              className={cn(inputClass, "w-72 font-mono")}
+              value={endpointText}
+              placeholder="https://api.anthropic.com or http://127.0.0.1:8000/v1"
               spellCheck={false}
-              onChange={(e) => set({ host: e.target.value.trim() })}
-              onBlur={() => commit()}
-            />
-            <span className="text-fg-subtle">:</span>
-            <input
-              aria-label="Port"
-              className={cn(inputClass, "w-20")}
-              inputMode="numeric"
-              value={draft.port || ""}
-              placeholder="none"
-              onChange={(e) => {
-                const n = Number(e.target.value.replace(/\D/g, ""));
-                if (n <= 65535) set({ port: n });
+              onChange={(e) => setEndpointText(e.target.value)}
+              onBlur={() => {
+                const parsed = parseLocalEndpoint(endpointText);
+                const normalized = formatLocalEndpoint({ ...draft, ...parsed });
+                setEndpointText(normalized);
+                commit(parsed);
               }}
-              onBlur={() => commit()}
             />
           </Row>
-          <Row label="API path" hint="Where the OpenAI-compatible API lives on the server.">
-            <input aria-label="API path" className={cn(inputClass, "w-28")} value={draft.path} placeholder="/v1" spellCheck={false} onChange={(e) => set({ path: e.target.value.trim() })} onBlur={() => commit()} />
+          <Row label="API format" hint="Auto detects Anthropic, Gemini, OpenAI Chat Completions, or OpenAI Responses (with automatic fallback to Chat Completions).">
+            <select
+              aria-label="API format"
+              className={cn(inputClass, "w-48")}
+              value={draft.format ?? "auto"}
+              onChange={(e) => commit({ format: e.target.value as ApiFormat })}
+            >
+              {API_FORMATS.map((f) => (
+                <option key={f.value} value={f.value}>
+                  {f.label}
+                </option>
+              ))}
+            </select>
           </Row>
-          <Row label="API key" hint="Sent as a bearer token. Most local servers don't need one.">
+          <Row label="API key" hint="Sent as x-api-key for Anthropic or Bearer token for OpenAI/Gemini/compatible providers. Leave empty for local servers without auth.">
             <input
               aria-label="API key"
               type="password"
-              className={cn(inputClass, "w-48")}
+              className={cn(inputClass, "w-56")}
               value={draft.apiKey}
               placeholder="none"
               spellCheck={false}

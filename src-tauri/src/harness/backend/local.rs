@@ -1,6 +1,7 @@
-//! Local models: an OpenAI-compatible server (Settings → winfer code → Local models, see
-//! local_llm.rs), run on the ChatGPT backend's agent loop with winfer's own tools. What differs
-//! from OpenAI lives here: the model list, the effort levels and how a request is adapted.
+//! Custom and local model APIs (Settings → WinferCode → Custom APIs, see local_llm.rs),
+//! run on the ChatGPT backend's agent loop with winfer's own tools. Supports Anthropic, OpenAI,
+//! Google Gemini, OpenRouter, DeepSeek, Groq, Mistral, xAI, and local servers (Ollama, LM Studio,
+//! oMLX, vLLM, llama.cpp).
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
@@ -11,9 +12,9 @@ use super::{In, Opts};
 use crate::harness::config::LocalLlm;
 use crate::harness::event::{Ev, Events, ModelInfo};
 use crate::harness::tools::Outcome;
-use crate::local_llm::EFFORT_RANK;
+use crate::local_llm::{EFFORT_RANK, Protocol};
 
-/// The settings a running session uses (Settings → Local models), read when it starts.
+/// The settings a running session uses (Settings → WinferCode → Custom APIs), read when it starts.
 pub struct Local {
     /// Pass the effort to the chat template too.
     pub template_effort: bool,
@@ -29,6 +30,11 @@ pub struct Local {
 pub const WEB_SEARCH: &str = "web_search";
 
 impl Local {
+    /// Whether this session talks to a cloud API provider rather than a local/LAN server.
+    pub(super) fn is_cloud(&self) -> bool {
+        self.server.as_ref().is_some_and(crate::local_llm::is_cloud_provider)
+    }
+
     /// Tools the local server adds to winfer's own.
     pub(super) fn tool_definitions(&self) -> Vec<Value> {
         if !self.web_search {
@@ -60,16 +66,23 @@ impl Local {
 }
 
 impl Local {
-    /// Adapts a Responses API request for the local server: drops OpenAI-only fields, caps the
-    /// output to what the context has room for, and applies the effort (chat template, thinking
-    /// budget and a note telling the model about the budget).
+    /// Adapts a Responses API request for the configured custom/local server: drops ChatGPT-only
+    /// fields, caps the output to what the context has room for, and applies effort / thinking
+    /// settings cleanly for both cloud APIs and local chat-template servers.
     pub(super) fn adapt(&self, o: &mut Map<String, Value>, instructions: &str, effort: Option<&str>, window: u64, cap: Option<u64>) {
-        // Local servers keep nothing between requests and many reject OpenAI-only fields.
+        // Custom/local servers keep nothing between requests and many reject ChatGPT-only fields.
         o.remove("include");
         o.remove("prompt_cache_key");
+        let cloud = self.is_cloud();
+        let proto = self.server.as_ref().map(crate::local_llm::detect_protocol);
         if let Some(n) = effort.and_then(|e| self.thinking_budgets.get(e)).copied().filter(|n| *n > 0) {
-            o.insert("instructions".into(), json!(format!("{instructions}\n\n{}", thinking_budget_note(n))));
-            o.insert("thinking_budget".into(), json!(n));
+            if !cloud {
+                o.insert("instructions".into(), json!(format!("{instructions}\n\n{}", thinking_budget_note(n))));
+                o.insert("thinking_budget".into(), json!(n));
+            } else if proto == Some(Protocol::Anthropic) {
+                // Used by `to_anthropic_body` as `thinking.budget_tokens`.
+                o.insert("thinking_budget".into(), json!(n));
+            }
         }
         // Without a limit, servers apply a small default that long reasoning runs into; allow
         // what the context has room for.
@@ -81,26 +94,30 @@ impl Local {
         let levels = self.server.as_ref().and_then(|c| crate::local_llm::template_levels(c, &model));
         let effort = effort.and_then(|e| fit_effort(e, levels.as_deref()));
         let effort = effort.as_deref();
-        if let Some(reasoning) = o.get_mut("reasoning").and_then(Value::as_object_mut) {
+        if cloud && (effort.is_none() || (effort == Some("none") && proto != Some(Protocol::Gemini))) {
+            // Cloud non-reasoning models (e.g. gpt-4o / gpt-4.1) reject an empty `reasoning` object.
+            o.remove("reasoning");
+        } else if let Some(reasoning) = o.get_mut("reasoning").and_then(Value::as_object_mut) {
             match effort {
                 Some(e) => reasoning.insert("effort".into(), json!(e)),
                 None => reasoning.remove("effort"),
             };
         }
-        if let Some(kwargs) = template_kwargs(effort, self.template_effort) {
+        if !cloud && let Some(kwargs) = template_kwargs(effort, self.template_effort) {
             o.insert("chat_template_kwargs".into(), kwargs);
         }
     }
 }
 
-/// The models on the local server (Settings → winfer code → Local models), as `local/<id>`;
-/// empty when that's off or the server isn't up.
+/// The models on the configured custom/local API (Settings → WinferCode → Custom APIs),
+/// as `local/<id>`; empty when that's off or the server isn't reachable.
 pub fn models() -> Vec<ModelInfo> {
     if !crate::local_llm::enabled() {
         return Vec::new();
     }
     let address = crate::local_llm::address();
     let local = crate::harness::config::Config::load().local;
+    let provider = crate::local_llm::provider_label(&local);
     // The levels each model's chat template takes when the server shows it, else the configured ones.
     let configured: Vec<String> = local
         .efforts
@@ -119,24 +136,24 @@ pub fn models() -> Vec<ModelInfo> {
             efforts: Some(crate::local_llm::template_levels(&local, &m.id).unwrap_or_else(|| configured.clone())),
             label: m.id,
             detail: match m.context {
-                Some(c) => format!("Local · {address} · {}k context · winfer tools", c / 1000),
-                None => format!("Local · {address} · winfer tools"),
+                Some(c) => format!("{provider} · {address} · {}k context · winfer tools", c / 1000),
+                None => format!("{provider} · {address} · winfer tools"),
             },
         })
         .collect()
 }
 
-/// The same agent loop on the local model server.
+/// The same agent loop on the configured custom or local API server.
 pub fn run(mut opts: Opts, rx: Receiver<In>, events: Events) {
     if opts.model.is_empty() {
         match crate::local_llm::list(&crate::harness::config::Config::load().local) {
             Ok(list) if !list.is_empty() => opts.model = list[0].id.clone(),
             Ok(_) => {
-                let _ = events.send(Ev::Exited(format!("The local model server at {} lists no models.", crate::local_llm::address())));
+                let _ = events.send(Ev::Exited(format!("The API server at {} lists no models.", crate::local_llm::address())));
                 return;
             }
             Err(e) => {
-                let _ = events.send(Ev::Exited(format!("{e}. Start it, or change its address in winfer → Settings → winfer code → Local models.")));
+                let _ = events.send(Ev::Exited(format!("{e}. Check its endpoint and key in winfer → Settings → WinferCode → Custom APIs.")));
                 return;
             }
         }
@@ -229,5 +246,24 @@ mod tests {
         local.adapt(&mut o, "base", Some("xhigh"), 32_000, None);
         assert!(!o.contains_key("thinking_budget"));
         assert_eq!(o["instructions"], json!("base"));
+    }
+
+    #[test]
+    fn cloud_providers_omit_local_chat_template_fields() {
+        let anthropic = LocalLlm { host: "https://api.anthropic.com".into(), port: 0, path: "".into(), ..Default::default() };
+        let local = Local { template_effort: true, thinking_budgets: [("low".to_string(), 2048)].into(), server: Some(anthropic), web_search: false };
+        let mut o = json!({ "model": "claude-sonnet-4-5", "instructions": "base", "reasoning": { "summary": "auto" } }).as_object().unwrap().clone();
+        local.adapt(&mut o, "base", Some("low"), 200_000, None);
+        assert!(!o.contains_key("chat_template_kwargs"));
+        assert_eq!(o["instructions"], json!("base"));
+        assert_eq!(o["thinking_budget"], json!(2048));
+
+        let openai = LocalLlm { host: "https://api.openai.com/v1".into(), port: 0, path: "".into(), ..Default::default() };
+        let local = Local { template_effort: true, thinking_budgets: [("low".to_string(), 2048)].into(), server: Some(openai), web_search: false };
+        let mut o = json!({ "model": "gpt-4o", "instructions": "base", "reasoning": { "summary": "auto" } }).as_object().unwrap().clone();
+        local.adapt(&mut o, "base", None, 128_000, None);
+        assert!(!o.contains_key("chat_template_kwargs"));
+        assert!(!o.contains_key("thinking_budget"));
+        assert!(!o.contains_key("reasoning"));
     }
 }

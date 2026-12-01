@@ -1,4 +1,4 @@
-//! Settings → WinferCode in six tabs: Interface, Models, Permissions, Efficiency, Local models and
+//! Settings → WinferCode in six tabs: Interface, Models, Permissions, Efficiency, Custom APIs and
 //! MCP servers (the "Visual + tabs" design in mockups/winfer-code-settings/d-visual-tabs.html).
 //! The settings themselves load and save in `settings_harness.rs`.
 
@@ -31,7 +31,7 @@ const TABS: [(CodeTab, &str, IconName); 6] = [
     (CodeTab::Models, "Models", IconName::Cpu),
     (CodeTab::Permissions, "Permissions", IconName::ShieldCheck),
     (CodeTab::Efficiency, "Efficiency", IconName::Feather),
-    (CodeTab::Local, "Local models", IconName::Server),
+    (CodeTab::Local, "Custom APIs", IconName::Server),
     (CodeTab::Mcp, "MCP servers", IconName::Plug),
 ];
 
@@ -43,17 +43,22 @@ pub(super) fn tab_for_label(label: &str) -> CodeTab {
         "Permission mode" | "Auto-approve in panes" | "Always-allowed commands" | "Resume after usage limits" => CodeTab::Permissions,
         "Lean setup" | "Claude Code" | "Codex" | "Lean Claude Code" | "Lean Codex" | "Lean Codex CLI panes" | "Short Codex prompt" | "Codex CLI panes too" | "Skills" | "Skills in lean sessions" | "Micro-compact at" | "Full compact at" | "Context compaction" => CodeTab::Efficiency,
         l if l.starts_with("Selected skills") => CodeTab::Efficiency,
-        "Local models" | "Use local models" | "Host / Port" | "API path" | "API key" | "Context window" | "Thinking levels" | "Send level to chat template" | "Web search" | "Connection" => CodeTab::Local,
+        "Custom APIs" | "Custom & local APIs" | "Use custom / local API" | "Endpoint URL" | "API format"
+        | "Local models" | "Use local models" | "Host / Port" | "API path" | "API key" | "Context window" | "Thinking levels" | "Send level to chat template" | "Web search" | "Connection" => CodeTab::Local,
         l if l.starts_with("Thinking budget") => CodeTab::Local,
         "MCP servers" | "Tools" => CodeTab::Mcp,
         _ => CodeTab::Interface,
     }
 }
 
-/// A tab by its name in lower case without spaces ("local", "mcp", …), for the dev layer.
+/// A tab by its name in lower case without spaces ("custom", "local", "mcp", …), for the dev layer.
 #[cfg(debug_assertions)]
 pub(super) fn tab_named(name: &str) -> CodeTab {
-    TABS.iter().find(|(_, label, _)| label.to_lowercase().replace(' ', "").starts_with(&name.to_lowercase())).map_or(CodeTab::Interface, |t| t.0)
+    let lower = name.to_lowercase().replace(' ', "");
+    if lower.starts_with("local") {
+        return CodeTab::Local;
+    }
+    TABS.iter().find(|(_, label, _)| label.to_lowercase().replace(' ', "").starts_with(&lower)).map_or(CodeTab::Interface, |t| t.0)
 }
 
 /// Which skills the picker lists.
@@ -1126,7 +1131,7 @@ impl Root {
         cx.notify();
     }
 
-    /* Local models */
+    /* Custom & local APIs */
 
     fn code_local(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.local_fields(window, cx);
@@ -1139,7 +1144,7 @@ impl Root {
         let toggle = self.toggle("local-enabled", enabled, c, cx, move |this, cx| this.commit_local(Some(("enabled", json!(!enabled))), None, cx));
         let hero = div().flex().items_center().gap(px(14.0)).px_4().py(px(10.0)).rounded(px(12.0)).border_1().border_color(c.edge).bg(alpha(c.accent, 0.06))
             .child(div().size(px(38.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(10.0)).bg(alpha(c.accent, 0.15)).text_color(c.accent).child(Icon::new(IconName::Server).size(px(19.0))))
-            .child(small_label(c, "Local models", "Run WinferCode on vLLM, LM Studio, Ollama, llama.cpp or oMLX with winfer's own tools. Needs the Responses API (/v1/responses); its models show up as local/<model>."))
+            .child(small_label(c, "Custom & local APIs", "Run WinferCode with cloud API providers (Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek, Groq, Mistral, xAI) or local servers (Ollama, LM Studio, oMLX, vLLM, llama.cpp). Models show up as local/<model>."))
             .when(enabled && !local_models.is_empty(), |d| d.child(badge(c.success, format!("{} model{}", local_models.len(), if local_models.len() == 1 { "" } else { "s" }))))
             .child(toggle);
         let page = div().flex().flex_col().gap_4().child(hero);
@@ -1183,25 +1188,40 @@ impl Root {
             }
         };
         let inp = self.harness_page.local.as_ref().expect("local fields");
-        let (host, port, path, key, context) = (inp.host.clone(), inp.port.clone(), inp.path.clone(), inp.key.clone(), inp.context.clone());
+        let (endpoint, key, context) = (inp.endpoint.clone(), inp.key.clone(), inp.context.clone());
         let budgets: HashMap<String, Entity<InputState>> = inp.budgets.clone();
 
+        let draft_cfg: harness::config::LocalLlm = serde_json::from_value(draft.clone()).unwrap_or_default();
+        let summary = winfer_backend::local_llm::endpoint_summary(&draft_cfg);
+        let current_format = draft["format"].as_str().unwrap_or("auto").to_string();
+        let format_picker = self.seg_control(
+            "local-format",
+            vec![
+                ("auto".to_string(), "Auto"),
+                ("anthropic".to_string(), "Anthropic"),
+                ("openai-responses".to_string(), "Responses"),
+                ("openai-chat".to_string(), "Chat"),
+                ("gemini".to_string(), "Gemini"),
+            ],
+            current_format,
+            c,
+            cx,
+            |this, v, cx| this.commit_local(Some(("format", json!(v))), None, cx),
+        );
+
         let (testing, result) = (self.harness_page.local_testing, self.harness_page.local_test.clone());
-        let conn = div().flex_1().min_w_0().h(px(34.0)).flex().items_center().rounded(px(8.0)).bg(c.raised).border_1().border_color(c.edge).overflow_hidden().font_family(mono.clone()).text_size(px(12.5))
-            .child(div().pl(px(10.0)).text_color(c.subtle).child("http://"))
-            .child(div().flex_1().min_w(px(120.0)).child(Input::new(&host).appearance(false).text_size(px(12.5))))
-            .child(div().flex_shrink_0().text_color(c.subtle).child(":"))
-            .child(div().w(px(52.0)).flex_shrink_0().child(Input::new(&port).appearance(false).text_size(px(12.5))))
-            .child(div().w(px(56.0)).flex_shrink_0().child(Input::new(&path).appearance(false).text_size(px(12.5))));
+        let conn = div().flex_1().min_w_0().h(px(34.0)).flex().items_center().px(px(10.0)).rounded(px(8.0)).bg(c.raised).border_1().border_color(c.edge).overflow_hidden().font_family(mono.clone()).text_size(px(12.5))
+            .child(div().flex_1().min_w_0().child(Input::new(&endpoint).appearance(false).text_size(px(12.5))));
         let test = plain_button(c, "local-test", if testing { "Testing…" } else { "Test" }).h(px(34.0))
             .on_click(cx.listener(move |this, _, _, cx| if !testing { this.test_local(cx) }));
         let mut server = panel(c)
-            .child(div().flex().items_center().gap_2().px_4().py_3().child(conn).child(div().w(px(120.0)).flex_shrink_0().child(Input::new(&key))).child(test))
+            .child(div().flex().items_center().gap_2().px_4().py_3().child(conn).child(div().w(px(150.0)).flex_shrink_0().child(Input::new(&key))).child(test))
             // Only a test's result shows under the address.
             .children(result.as_ref().map(|r| {
                 let (text, color) = match r { Ok(t) => (t.clone(), c.success), Err(t) => (t.clone(), c.danger) };
                 div().px_4().pb_2p5().mt(px(-4.0)).text_xs().font_family(mono.clone()).text_color(color).child(text)
-            }));
+            }))
+            .child(div().border_t_1().border_color(c.border).child(row(c, "API format", Some(summary), format_picker)));
         // A search over the found models, which can be many.
         let query = match self.harness_page.ui.local_query.clone() {
             Some(q) => q,
@@ -1452,6 +1472,10 @@ mod tests {
         assert_eq!(tab_for_label("Lean Codex CLI panes"), CodeTab::Efficiency);
         assert_eq!(tab_for_label("Thinking budget · Low"), CodeTab::Local);
         assert_eq!(tab_for_label("Host / Port"), CodeTab::Local);
+        assert_eq!(tab_for_label("Custom APIs"), CodeTab::Local);
+        assert_eq!(tab_for_label("Custom & local APIs"), CodeTab::Local);
+        assert_eq!(tab_for_label("Endpoint URL"), CodeTab::Local);
+        assert_eq!(tab_for_label("API format"), CodeTab::Local);
         assert_eq!(tab_for_label("MCP servers"), CodeTab::Mcp);
     }
 

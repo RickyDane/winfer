@@ -564,8 +564,8 @@ impl Root {
         self.settings_ui(window, cx);
         let c = *c;
         let mut page = self.state.read(cx).settings_page.clone();
-        // Local models used to be a page of their own; they are a tab of WinferCode now.
-        if page == "local-models" {
+        // Custom APIs (formerly Local models) used to be a page of their own; they are a tab of WinferCode now.
+        if page == "local-models" || page == "custom-apis" {
             page = "winfer-code".into();
             self.harness_page.ui.tab = super::settings_code::CodeTab::Local;
             self.state.update(cx, |s, _| s.settings_page = page.clone());
@@ -843,7 +843,7 @@ impl Root {
 
     /// Opens a settings page (from the navigation or a search result) and clears the search.
     pub(super) fn open_settings_page(&mut self, page: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        if page == "local-models" {
+        if page == "local-models" || page == "custom-apis" {
             self.harness_page.ui.tab = super::settings_code::CodeTab::Local;
             return self.open_settings_page("winfer-code", window, cx);
         }
@@ -912,8 +912,9 @@ mod settings_search_tests {
         assert!(search_settings("nebula").iter().any(|h| h.0 == "updates"));
         assert_eq!(search_settings("text size")[0].1, "Text size");
         assert!(search_settings("   ").is_empty());
-        assert!(search_settings("local").iter().any(|h| h.0 == "winfer-code" && h.1 == "Use local models"));
-        assert!(search_settings("host").iter().any(|h| h.0 == "winfer-code" && h.1 == "Host / Port"));
+        assert!(search_settings("local").iter().any(|h| h.0 == "winfer-code" && h.1 == "Use custom / local API"));
+        assert!(search_settings("endpoint").iter().any(|h| h.0 == "winfer-code" && h.1 == "Endpoint URL"));
+        assert!(search_settings("anthropic").iter().any(|h| h.0 == "winfer-code" && h.1 == "API format"));
         assert!(matches_words("Host / Port", &["port".to_string()]));
         assert!(!matches_words("Export", &["port".to_string()]));
         assert_eq!(search_settings("auto-approve").iter().filter(|h| h.0 == "agents").count(), 1);

@@ -8,7 +8,7 @@ use winfer_backend::net_lock;
 use winfer_core::jarvis_policy::{CapabilityProfile, PaneKind, ToolCall, ToolContext};
 
 /// How to get a local model running; shown where the conductor can't start.
-pub const SETUP: &str = "“Alles lokal” needs a model server that speaks the OpenAI Responses API (LM Studio, oMLX, Ollama, vLLM, llama.cpp, …), on this computer or one you reach over your network or Tailscale, with a model that can call tools. Turn on Settings → winfer code → Local models, enter its address there and press Test. Nothing is sent to a cloud model meanwhile.";
+pub const SETUP: &str = "“Alles lokal” needs a local model server (LM Studio, oMLX, Ollama, vLLM, llama.cpp, …), on this computer or one you reach over your network or Tailscale, with a model that can call tools. Turn on Settings → WinferCode → Custom APIs, enter its address there and press Test. Nothing is sent to a cloud model meanwhile.";
 
 /// Added to the conductor's instructions.
 pub const CONDUCTOR_NOTE: &str = "Everything runs locally (“Alles lokal”): you are a local model, offline. Only the tools you are offered exist; there is no shell, no web and no cloud agent. Agents you start must be WinferCode (provider winfer) on a local/ model. If something needs more, say so plainly.";

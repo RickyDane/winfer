@@ -1,33 +1,344 @@
-//! A local (or any self-hosted) OpenAI-compatible server for `winfer code`: vLLM, LM Studio,
-//! Ollama, llama.cpp, mtplx… Settings → winfer code → Local models sets where it listens. The
-//! agent loop is the ChatGPT backend's (Responses API with winfer's own tools), pointed here.
+//! Custom and local model APIs for `winfer code`: Anthropic, OpenAI, Google Gemini, OpenRouter,
+//! DeepSeek, Groq, Mistral, xAI, and self-hosted/local servers (vLLM, LM Studio, Ollama,
+//! llama.cpp, oMLX…). Settings → WinferCode → Custom APIs sets the endpoint and key.
+//! The agent loop is the ChatGPT backend's (Responses API with winfer's own tools), with
+//! transparent request + SSE translation for Anthropic Messages and OpenAI Chat Completions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
-use crate::harness::config::{Config, LocalLlm};
+use crate::harness::config::{ApiFormat, Config, LocalLlm};
 
-/// The server's base URL (`http://host:port/v1`). `host` may carry its own scheme
-/// (`https://box.lan`); a port of 0 leaves it out.
+/// Anthropic API version header required on every request.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Concrete wire protocol used to talk to the configured server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Anthropic,
+    OpenaiResponses,
+    OpenaiChat,
+    Gemini,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Anthropic => "Anthropic Messages",
+            Protocol::OpenaiResponses => "OpenAI Responses",
+            Protocol::OpenaiChat => "OpenAI Chat Completions",
+            Protocol::Gemini => "Google Gemini",
+        }
+    }
+}
+
+/// Known cloud API host suffixes that default to HTTPS when no scheme is typed,
+/// and should not receive local-only llama.cpp/oMLX probes or template fields.
+const CLOUD_HOSTS: &[&str] = &[
+    "anthropic.com",
+    "openai.com",
+    "googleapis.com",
+    "openrouter.ai",
+    "deepseek.com",
+    "groq.com",
+    "mistral.ai",
+    "x.ai",
+    "together.xyz",
+    "fireworks.ai",
+    "cerebras.ai",
+    "perplexity.ai",
+    "moonshot.cn",
+    "moonshot.ai",
+    "siliconflow.cn",
+    "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
+    "minimax.chat",
+    "minimax.io",
+];
+
+/// Cloud hosts that speak OpenAI Chat Completions (not `/v1/responses`).
+const CHAT_COMPLETIONS_HOSTS: &[&str] = &[
+    "openrouter.ai",
+    "deepseek.com",
+    "groq.com",
+    "mistral.ai",
+    "x.ai",
+    "together.xyz",
+    "fireworks.ai",
+    "cerebras.ai",
+    "perplexity.ai",
+    "moonshot.cn",
+    "moonshot.ai",
+    "siliconflow.cn",
+    "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
+    "minimax.chat",
+    "minimax.io",
+];
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == domain || (h.len() > domain.len() && h.ends_with(domain) && h.as_bytes()[h.len() - domain.len() - 1] == b'.')
+}
+
+fn is_known_cloud_host(host: &str) -> bool {
+    CLOUD_HOSTS.iter().any(|d| host_matches(host, d))
+}
+
+fn is_chat_completions_host(host: &str) -> bool {
+    CHAT_COMPLETIONS_HOSTS.iter().any(|d| host_matches(host, d))
+}
+
+/// Strips accidental doubled schemes such as `"http:// https://api.anthropic.com"`.
+fn clean_raw_host(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let rest_len = lower
+            .strip_prefix("http://")
+            .or_else(|| lower.strip_prefix("https://"))
+            .map(str::len);
+        if let Some(rl) = rest_len {
+            let after_scheme = &s[s.len() - rl..];
+            let trimmed = after_scheme.trim_start();
+            let trimmed_lower = trimmed.to_ascii_lowercase();
+            if trimmed_lower.starts_with("http://") || trimmed_lower.starts_with("https://") {
+                s = trimmed.to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+/// Splits an authority (`host`, `host:port`, `[::1]:8000`) into `(host, Option<port>)`.
+fn split_authority(authority: &str) -> (&str, Option<u16>) {
+    let a = authority.trim();
+    if let Some(rest) = a.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = &a[..=end + 1];
+            let port = rest[end + 1..].strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).filter(|p| *p > 0);
+            return (host, port);
+        }
+        return (a, None);
+    }
+    if let Some((h, p)) = a.rsplit_once(':')
+        && !h.contains(':')
+        && !p.is_empty()
+        && p.bytes().all(|b| b.is_ascii_digit())
+    {
+        return (h, p.parse::<u16>().ok().filter(|n| *n > 0));
+    }
+    (a, None)
+}
+
+/// Normalized components of a [`LocalLlm`] endpoint: `(scheme, host, port, path)`.
+/// `path` is either empty or starts with `'/'` with no trailing slash.
+fn endpoint_parts(c: &LocalLlm) -> (String, String, Option<u16>, String) {
+    let cleaned = clean_raw_host(&c.host);
+    let raw = if cleaned.is_empty() { "127.0.0.1" } else { cleaned.as_str() };
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((s, r)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) => {
+            (s.to_ascii_lowercase(), r.trim_start())
+        }
+        _ => {
+            let first = raw.split(['/', '?', '#']).next().unwrap_or(raw);
+            let (host_only, embedded_port) = split_authority(first);
+            if embedded_port.is_none() && c.port == 0 && is_known_cloud_host(host_only) {
+                ("https".to_string(), raw)
+            } else {
+                ("http".to_string(), raw)
+            }
+        }
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, embedded_path) = match rest.split_once('/') {
+        Some((a, p)) => (a.trim(), p.trim().trim_matches('/')),
+        None => (rest.trim(), ""),
+    };
+    let (host_only, embedded_port) = split_authority(authority);
+    let host_only = if host_only.is_empty() { "127.0.0.1" } else { host_only };
+    let port = embedded_port.or_else(|| (c.port > 0).then_some(c.port));
+    // If `host` already carries a path (e.g. `https://api.openai.com/v1`), use it directly instead
+    // of appending the legacy `c.path` field and doubling `/v1/v1`.
+    let path = if !embedded_path.is_empty() {
+        format!("/{embedded_path}")
+    } else {
+        let p = c.path.trim().trim_matches('/');
+        if p.is_empty() { String::new() } else { format!("/{p}") }
+    };
+    (scheme, host_only.to_string(), port, path)
+}
+
+/// Parses a user-entered endpoint URL (e.g. `https://api.anthropic.com`, `https://api.openai.com/v1`,
+/// `http://localhost:11434/v1`, `localhost:11434`) back into `(host, port, path)` for storage in
+/// [`LocalLlm`], keeping `config.json` backward-compatible.
+pub fn parse_endpoint(raw: &str) -> (String, u16, String) {
+    let cleaned = clean_raw_host(raw);
+    if cleaned.is_empty() {
+        return (String::new(), 0, String::new());
+    }
+    let tmp = LocalLlm { host: cleaned, port: 0, path: String::new(), ..Default::default() };
+    let (scheme, host_only, port, path) = endpoint_parts(&tmp);
+    let port_num = port.unwrap_or(0);
+    // Keep plain `host` for http:// (matches existing defaults like `127.0.0.1` + `8000` + `/v1`),
+    // and preserve explicit `https://` (or any non-http scheme) inside `host`.
+    let stored_host = if scheme == "http" { host_only } else { format!("{scheme}://{host_only}") };
+    (stored_host, port_num, path)
+}
+
+/// The server's normalized base URL (`http://host:port/v1`, `https://api.anthropic.com`, …).
 pub fn base_url(c: &LocalLlm) -> String {
-    let path = c.path.trim().trim_matches('/');
-    let path = if path.is_empty() { String::new() } else { format!("/{path}") };
-    format!("{}{path}", origin(c))
+    let (scheme, host, port, path) = endpoint_parts(c);
+    let port = port.map_or(String::new(), |p| format!(":{p}"));
+    format!("{scheme}://{host}{port}{path}")
 }
 
 /// `scheme://host:port`, without the API path.
 fn origin(c: &LocalLlm) -> String {
-    let host = c.host.trim().trim_end_matches('/');
-    let host = if host.is_empty() { "127.0.0.1" } else { host };
-    let (scheme, host) = match host.split_once("://") {
-        Some((s, h)) => (s, h),
-        None => ("http", host),
-    };
-    let port = if c.port == 0 { String::new() } else { format!(":{}", c.port) };
+    let (scheme, host, port, _) = endpoint_parts(c);
+    let port = port.map_or(String::new(), |p| format!(":{p}"));
     format!("{scheme}://{host}{port}")
+}
+
+/// Detects the wire protocol to speak for `c`.
+pub fn detect_protocol(c: &LocalLlm) -> Protocol {
+    match c.format {
+        ApiFormat::Anthropic => return Protocol::Anthropic,
+        ApiFormat::OpenaiResponses => return Protocol::OpenaiResponses,
+        ApiFormat::OpenaiChat => return Protocol::OpenaiChat,
+        ApiFormat::Gemini => return Protocol::Gemini,
+        ApiFormat::Auto => {}
+    }
+    let (_, host, _, _) = endpoint_parts(c);
+    let key = c.api_key.trim();
+    if host_matches(&host, "anthropic.com") || key.starts_with("sk-ant-") {
+        return Protocol::Anthropic;
+    }
+    if host_matches(&host, "googleapis.com") || host.to_ascii_lowercase().contains("generativelanguage") {
+        return Protocol::Gemini;
+    }
+    if is_chat_completions_host(&host) {
+        return Protocol::OpenaiChat;
+    }
+    Protocol::OpenaiResponses
+}
+
+/// Whether `c` points to a known cloud API provider (not a local/LAN model server).
+pub fn is_cloud_provider(c: &LocalLlm) -> bool {
+    let (_, host, _, _) = endpoint_parts(c);
+    is_known_cloud_host(&host) || matches!(detect_protocol(c), Protocol::Anthropic | Protocol::Gemini)
+}
+
+/// Short human-readable provider label for model badges / UI hints.
+pub fn provider_label(c: &LocalLlm) -> &'static str {
+    let (scheme, host, _, _) = endpoint_parts(c);
+    if host_matches(&host, "anthropic.com") || matches!(detect_protocol(c), Protocol::Anthropic) {
+        return "Anthropic";
+    }
+    if host_matches(&host, "googleapis.com") || matches!(detect_protocol(c), Protocol::Gemini) {
+        return "Gemini";
+    }
+    if host_matches(&host, "openai.com") {
+        return "OpenAI";
+    }
+    if host_matches(&host, "openrouter.ai") {
+        return "OpenRouter";
+    }
+    if host_matches(&host, "deepseek.com") {
+        return "DeepSeek";
+    }
+    if host_matches(&host, "groq.com") {
+        return "Groq";
+    }
+    if host_matches(&host, "mistral.ai") {
+        return "Mistral";
+    }
+    if host_matches(&host, "x.ai") {
+        return "xAI";
+    }
+    if host_matches(&host, "together.xyz") {
+        return "Together";
+    }
+    if host_matches(&host, "fireworks.ai") {
+        return "Fireworks";
+    }
+    if host_matches(&host, "cerebras.ai") {
+        return "Cerebras";
+    }
+    if host_matches(&host, "perplexity.ai") {
+        return "Perplexity";
+    }
+    if scheme == "https" && !crate::net_lock::is_this_machine(&host) {
+        return "Custom API";
+    }
+    "Local"
+}
+
+/// The effective API base URL (including provider default path such as `/v1`, `/api/v1`, or
+/// `/v1beta/openai` when the user entered only the domain).
+pub fn api_base_url(c: &LocalLlm) -> String {
+    let proto = detect_protocol(c);
+    let (scheme, host, port, mut path) = endpoint_parts(c);
+    let port_str = port.map_or(String::new(), |p| format!(":{p}"));
+    let origin = format!("{scheme}://{host}{port_str}");
+
+    // Strip endpoint leaf paths if the user pasted a full endpoint URL.
+    for suffix in ["/chat/completions", "/responses", "/messages", "/models"] {
+        if let Some(stripped) = path.strip_suffix(suffix) {
+            path = stripped.to_string();
+            break;
+        }
+    }
+
+    match proto {
+        Protocol::Anthropic => {
+            if path.is_empty() {
+                format!("{origin}/v1")
+            } else if path.ends_with("/v1") {
+                format!("{origin}{path}")
+            } else {
+                format!("{origin}{path}/v1")
+            }
+        }
+        Protocol::Gemini => {
+            if path.is_empty() || path == "/v1beta" || path == "/v1" {
+                format!("{origin}/v1beta/openai")
+            } else {
+                format!("{origin}{path}")
+            }
+        }
+        Protocol::OpenaiResponses | Protocol::OpenaiChat => {
+            if !path.is_empty() {
+                format!("{origin}{path}")
+            } else if host_matches(&host, "openrouter.ai") {
+                format!("{origin}/api/v1")
+            } else if host_matches(&host, "groq.com") {
+                format!("{origin}/openai/v1")
+            } else if host_matches(&host, "fireworks.ai") {
+                format!("{origin}/inference/v1")
+            } else if host_matches(&host, "perplexity.ai") {
+                origin
+            } else if is_known_cloud_host(&host) {
+                format!("{origin}/v1")
+            } else {
+                origin
+            }
+        }
+    }
+}
+
+/// One-line summary of the detected format and resolved endpoint, for Settings UI hints.
+pub fn endpoint_summary(c: &LocalLlm) -> String {
+    let proto = detect_protocol(c);
+    let base = api_base_url(c);
+    let prefix = if c.format == ApiFormat::Auto { "Auto → " } else { "" };
+    format!("{prefix}{} ({base})", proto.label())
 }
 
 /// An agent for the model server. While "Alles lokal" is on: no proxy from the environment and
@@ -44,16 +355,31 @@ fn agent(timeout: Option<Duration>) -> ureq::Agent {
 /// answered (None inside: it doesn't show the template), absent until it has.
 static TEMPLATE_LEVELS: Mutex<Option<HashMap<String, Option<Vec<String>>>>> = Mutex::new(None);
 
+/// Servers where `/responses` returned 404/405/501 in `Auto` mode, so subsequent turns go
+/// directly to `/chat/completions` without an extra round trip.
+static CHAT_FALLBACK: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn uses_chat_fallback(api_base: &str) -> bool {
+    CHAT_FALLBACK.lock().unwrap().as_ref().is_some_and(|s| s.contains(api_base))
+}
+
+fn mark_chat_fallback(api_base: &str) {
+    CHAT_FALLBACK.lock().unwrap().get_or_insert_with(HashSet::new).insert(api_base.to_string());
+}
+
 /// The reasoning levels `model`'s chat template takes, "none" first when it can switch thinking
 /// off, read from the template the server shows (llama.cpp's `/props`; Unsloth Studio does the
 /// same). None when the server doesn't show it or the template doesn't list its levels.
 pub fn template_levels(c: &LocalLlm, model: &str) -> Option<Vec<String>> {
+    if is_cloud_provider(c) {
+        return None;
+    }
     let key = format!("{}#{model}", base_url(c));
     if let Some(known) = TEMPLATE_LEVELS.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return known.clone();
     }
     // `/props` sits at the server's root, not under the API path; `model` picks one in router mode.
-    crate::net_lock::check(&origin(c), "the local model server").ok()?;
+    crate::net_lock::check(&origin(c), "the API server").ok()?;
     let agent = agent(Some(Duration::from_secs(2)));
     // Unreachable: ask again next time, the server may just not be up yet.
     let mut res = with_auth(agent.get(&format!("{}/props", origin(c))).query("model", model), &c.api_key).call().ok()?;
@@ -69,7 +395,7 @@ static WEB_SEARCH: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
 /// POSTs `body` to `path` under the API path and reads the JSON answer, whatever its status.
 fn post_json(c: &LocalLlm, path: &str, body: &Value, timeout: Duration) -> Result<(u16, Value), String> {
     let url = format!("{}/{path}", base_url(c));
-    crate::net_lock::check(&url, "the local model server")?;
+    crate::net_lock::check(&url, "the API server")?;
     let agent = agent(Some(timeout));
     let mut req = agent.post(&url);
     if !c.api_key.trim().is_empty() {
@@ -83,6 +409,9 @@ fn post_json(c: &LocalLlm, path: &str, body: &Value, timeout: Duration) -> Resul
 /// Whether the server searches the web for its models (oMLX: Settings → Web search there picks
 /// the provider). It answers an empty query with an `{"ok": false}` payload; others with a 404.
 pub fn has_web_search(c: &LocalLlm) -> bool {
+    if is_cloud_provider(c) {
+        return false;
+    }
     let key = base_url(c);
     if let Some(&known) = WEB_SEARCH.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return known;
@@ -170,7 +499,7 @@ fn settings() -> LocalLlm {
 }
 
 /// A model the server lists, with its context window when it says.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
@@ -184,52 +513,161 @@ fn with_auth(req: ureq::RequestBuilder<ureq::typestate::WithoutBody>, key: &str)
     if key.trim().is_empty() { req } else { req.header("Authorization", &format!("Bearer {}", key.trim())) }
 }
 
-/// `GET /models` on the configured server (or `c`, to test settings before saving).
-pub fn list(c: &LocalLlm) -> Result<Vec<Model>, String> {
-    let url = format!("{}/models", base_url(c));
-    crate::net_lock::check(&url, "the local model server")?;
-    let agent = agent(Some(Duration::from_secs(4)));
-    let mut res = with_auth(agent.get(&url), &c.api_key).call().map_err(|e| format!("couldn't reach {url}: {e}"))?;
-    let status = res.status().as_u16();
-    let json: Value = res.body_mut().read_json().unwrap_or(Value::Null);
-    if !(200..300).contains(&status) {
-        return Err(error_message(status, &json));
+/// Headers for GET/POST requests to Anthropic (`/v1/models`, `/v1/messages`).
+pub fn anthropic_headers(api_key: &str) -> Vec<(&'static str, String)> {
+    let mut headers = vec![("anthropic-version", ANTHROPIC_VERSION.to_string())];
+    let key = api_key.trim();
+    if !key.is_empty() {
+        headers.push(("x-api-key", key.to_string()));
     }
-    // OpenAI's `{ data: [{ id }] }`; Ollama's native `{ models: [{ name }] }` too.
+    headers
+}
+
+fn with_anthropic_get(mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody>, key: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    for (k, v) in anthropic_headers(key) {
+        req = req.header(k, &v);
+    }
+    req
+}
+
+fn with_anthropic_post(mut req: ureq::RequestBuilder<ureq::typestate::WithBody>, key: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+    for (k, v) in anthropic_headers(key) {
+        req = req.header(k, &v);
+    }
+    req
+}
+
+/// Parses a `/models` JSON payload for any supported provider (Anthropic, OpenAI, Gemini, Ollama).
+pub fn parse_models_response(json: &Value, proto: Protocol) -> Vec<Model> {
     let list = json["data"].as_array().or_else(|| json["models"].as_array()).cloned().unwrap_or_default();
-    let models: Vec<Model> = list
-        .iter()
+    list.iter()
         .filter(|m| m["capability"].as_str().is_none_or(|c| c == "chat"))
         .filter_map(|m| {
-            let id = m["id"].as_str().or_else(|| m["name"].as_str())?.to_string();
-            let context = ["context_length", "max_context_length", "max_model_len", "context_window", "loaded_context_length"]
-                .iter()
-                .find_map(|k| m[*k].as_u64())
-                .or_else(|| m["meta"]["n_ctx_train"].as_u64());
+            let raw_id = m["id"].as_str().or_else(|| m["name"].as_str())?;
+            let id = if proto == Protocol::Gemini {
+                raw_id.strip_prefix("models/").unwrap_or(raw_id).to_string()
+            } else {
+                raw_id.to_string()
+            };
+            if id.is_empty() {
+                return None;
+            }
+            let context = [
+                "context_length",
+                "max_context_length",
+                "max_model_len",
+                "context_window",
+                "loaded_context_length",
+                "max_input_tokens",
+                "input_token_limit",
+            ]
+            .iter()
+            .find_map(|k| m[*k].as_u64())
+            .or_else(|| m["meta"]["n_ctx_train"].as_u64());
             Some(Model { id, context })
         })
-        .collect();
+        .collect()
+}
+
+/// `GET /models` on the configured server (or `c`, to test settings before saving).
+pub fn list(c: &LocalLlm) -> Result<Vec<Model>, String> {
+    let proto = detect_protocol(c);
+    let api_base = api_base_url(c);
+    let timeout = if is_cloud_provider(c) { Duration::from_secs(10) } else { Duration::from_secs(4) };
+    let models = match proto {
+        Protocol::Anthropic => list_anthropic(c, &api_base, timeout)?,
+        _ => list_openai_compat(c, &api_base, proto, timeout)?,
+    };
     let mut w = WINDOWS.lock().unwrap();
     let map = w.get_or_insert_with(HashMap::new);
     for m in &models {
-        if let Some(c) = m.context {
-            map.insert(m.id.clone(), c);
+        if let Some(ctx) = m.context {
+            map.insert(m.id.clone(), ctx);
         }
     }
     Ok(models)
 }
 
-/// The context window for `model`: the setting, else what the server lists, else 32k.
+fn list_anthropic(c: &LocalLlm, api_base: &str, timeout: Duration) -> Result<Vec<Model>, String> {
+    let url = format!("{api_base}/models");
+    crate::net_lock::check(&url, "the API server")?;
+    let agent = agent(Some(timeout));
+    let mut all = Vec::new();
+    let mut after_id: Option<String> = None;
+    for _ in 0..5 {
+        let mut req = with_anthropic_get(agent.get(&url).query("limit", "100"), &c.api_key);
+        if let Some(after) = &after_id {
+            req = req.query("after_id", after);
+        }
+        let mut res = req.call().map_err(|e| format!("couldn't reach {url}: {e}"))?;
+        let status = res.status().as_u16();
+        let json: Value = res.body_mut().read_json().unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            return Err(error_message(status, &json));
+        }
+        all.extend(parse_models_response(&json, Protocol::Anthropic));
+        if json["has_more"] == Value::Bool(true)
+            && let Some(last) = json["last_id"].as_str().filter(|s| !s.is_empty())
+        {
+            after_id = Some(last.to_string());
+        } else {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+fn list_openai_compat(c: &LocalLlm, api_base: &str, proto: Protocol, timeout: Duration) -> Result<Vec<Model>, String> {
+    let url = format!("{api_base}/models");
+    crate::net_lock::check(&url, "the API server")?;
+    let agent = agent(Some(timeout));
+    let mut res = with_auth(agent.get(&url), &c.api_key).call().map_err(|e| format!("couldn't reach {url}: {e}"))?;
+    let status = res.status().as_u16();
+    let json: Value = res.body_mut().read_json().unwrap_or(Value::Null);
+    // Bare local URLs like `http://localhost:11434` serve OpenAI endpoints under `/v1`.
+    if status == 404 && !is_cloud_provider(c) && !api_base.ends_with("/v1") {
+        let fallback_url = format!("{api_base}/v1/models");
+        if crate::net_lock::check(&fallback_url, "the API server").is_ok()
+            && let Ok(mut fb) = with_auth(agent.get(&fallback_url), &c.api_key).call()
+            && (200..300).contains(&fb.status().as_u16())
+        {
+            let fb_json: Value = fb.body_mut().read_json().unwrap_or(Value::Null);
+            return Ok(parse_models_response(&fb_json, proto));
+        }
+    }
+    if !(200..300).contains(&status) {
+        return Err(error_message(status, &json));
+    }
+    Ok(parse_models_response(&json, proto))
+}
+
+/// Sensible fallback context windows when a cloud API's `/models` doesn't report one.
+fn default_context_window(model: &str) -> u64 {
+    let m = model.to_ascii_lowercase();
+    if m.starts_with("claude") || m.contains("/claude") {
+        200_000
+    } else if m.starts_with("gemini") || m.contains("/gemini") {
+        1_000_000
+    } else if m.starts_with("gpt-5") || m.starts_with("gpt-4.1") || m.starts_with("o3") || m.starts_with("o4") {
+        200_000
+    } else if m.starts_with("gpt-4") || m.starts_with("o1") || m.starts_with("deepseek") || m.starts_with("grok") || m.starts_with("mistral") {
+        128_000
+    } else {
+        32_768
+    }
+}
+
+/// The context window for `model`: the setting, else what the server lists, else a known model default (or 32k).
 pub fn window(model: &str) -> u64 {
     let c = settings();
     if c.context_window > 0 {
         return c.context_window;
     }
     let known = WINDOWS.lock().unwrap().as_ref().and_then(|m| m.get(model).copied());
-    known.or_else(|| list(&c).ok()?.into_iter().find(|m| m.id == model)?.context).unwrap_or(32_768)
+    known.or_else(|| list(&c).ok()?.into_iter().find(|m| m.id == model)?.context).unwrap_or_else(|| default_context_window(model))
 }
 
-/// Whether the user turned local models on.
+/// Whether the user turned custom / local API models on.
 pub fn enabled() -> bool {
     settings().enabled
 }
@@ -246,36 +684,901 @@ pub(crate) fn error_message(status: u16, body: &Value) -> String {
         .or_else(|| body["detail"].as_str())
         .or_else(|| body["message"].as_str());
     match m {
-        Some(m) => format!("Local model server {status}: {m}"),
-        None => format!("Local model server request failed ({status})"),
+        Some(m) => format!("API server {status}: {m}"),
+        None => format!("API server request failed ({status})"),
     }
 }
 
-/// Opens a streaming Responses API call on the local server (no overall timeout: local models
-/// can take minutes to prefill a long context).
-pub(crate) fn open_stream(body: &Value) -> Result<impl std::io::Read + Send + use<>, String> {
+/* ── Request translation: Responses API body → Anthropic / Chat Completions ────────────────────── */
+
+fn parse_data_uri(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let media = meta.strip_suffix(";base64")?;
+    Some((media, data))
+}
+
+fn push_anthropic_block(messages: &mut Vec<Value>, role: &str, block: Value) {
+    if let Some(last) = messages.last_mut()
+        && last["role"].as_str() == Some(role)
+        && let Some(arr) = last["content"].as_array_mut()
+    {
+        arr.push(block);
+        return;
+    }
+    messages.push(json!({ "role": role, "content": [block] }));
+}
+
+fn anthropic_content_blocks_from_parts(parts: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for p in parts {
+        match p["type"].as_str().unwrap_or("") {
+            "input_text" | "output_text" | "text" => {
+                if let Some(t) = p["text"].as_str()
+                    && !t.is_empty()
+                {
+                    out.push(json!({ "type": "text", "text": t }));
+                }
+            }
+            "input_image" => {
+                if let Some(url) = p["image_url"].as_str() {
+                    if let Some((media, data)) = parse_data_uri(url) {
+                        out.push(json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": media, "data": data }
+                        }));
+                    } else if !url.is_empty() {
+                        out.push(json!({
+                            "type": "image",
+                            "source": { "type": "url", "url": url }
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Converts a Responses API request body into an Anthropic `/v1/messages` request body.
+pub fn to_anthropic_body(body: &Value, is_official_anthropic: bool) -> Value {
+    let mut out = Map::new();
+    out.insert("model".into(), body["model"].clone());
+    out.insert("stream".into(), json!(true));
+
+    if let Some(inst) = body["instructions"].as_str().filter(|s| !s.is_empty()) {
+        if is_official_anthropic {
+            out.insert("system".into(), json!([{ "type": "text", "text": inst, "cache_control": { "type": "ephemeral" } }]));
+        } else {
+            out.insert("system".into(), json!(inst));
+        }
+    }
+
+    // Thinking / extended reasoning configuration.
+    let effort = body["reasoning"]["effort"].as_str().map(str::to_ascii_lowercase);
+    let budget_override = body["thinking_budget"].as_u64().filter(|n| *n > 0);
+    let thinking_budget = match (effort.as_deref(), budget_override) {
+        (Some("none"), _) => None,
+        (None, None) => None,
+        (_, Some(n)) => Some(n.max(1024)),
+        (Some("minimal" | "low"), None) => Some(2_048),
+        (Some("medium"), None) => Some(8_192),
+        (Some("high"), None) => Some(16_384),
+        (Some("xhigh" | "max" | "ultra"), None) => Some(32_768),
+        (Some(_), None) => Some(4_096),
+    };
+
+    let mut max_tokens = body["max_output_tokens"].as_u64().unwrap_or(16_384).clamp(1_024, 64_000);
+    if let Some(mut budget) = thinking_budget {
+        max_tokens = max_tokens.max(budget + 4_096).min(64_000);
+        if budget >= max_tokens {
+            budget = max_tokens.saturating_sub(1_024).max(1_024);
+        }
+        if budget < max_tokens {
+            out.insert("thinking".into(), json!({ "type": "enabled", "budget_tokens": budget }));
+        }
+    }
+    out.insert("max_tokens".into(), json!(max_tokens));
+
+    // Tools: `{ name, description, input_schema }`.
+    if let Some(tools) = body["tools"].as_array().filter(|t| !t.is_empty()) {
+        let mut converted: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let name = t["name"].as_str()?;
+                let mut schema = t.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                if !schema.is_object() {
+                    schema = json!({ "type": "object", "properties": {} });
+                }
+                let mut tool = Map::new();
+                tool.insert("name".into(), json!(name));
+                if let Some(desc) = t["description"].as_str() {
+                    tool.insert("description".into(), json!(desc));
+                }
+                tool.insert("input_schema".into(), schema);
+                Some(Value::Object(tool))
+            })
+            .collect();
+        if is_official_anthropic && let Some(last) = converted.last_mut().and_then(Value::as_object_mut) {
+            last.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+        }
+        if !converted.is_empty() {
+            out.insert("tools".into(), Value::Array(converted));
+        }
+    }
+
+    // Messages: merge consecutive blocks of the same role to satisfy Anthropic's strict alternation.
+    let mut messages: Vec<Value> = Vec::new();
+    let mut call_seq = 0usize;
+    if let Some(input) = body["input"].as_array() {
+        for item in input {
+            let item_type = item["type"].as_str().unwrap_or("");
+            if item_type == "function_call" {
+                call_seq += 1;
+                let id = item["call_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("toolu_{call_seq}"));
+                let name = item["name"].as_str().unwrap_or("");
+                let parsed = item["arguments"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_else(|| json!({}));
+                let input_obj = if parsed.is_object() { parsed } else { json!({}) };
+                push_anthropic_block(&mut messages, "assistant", json!({ "type": "tool_use", "id": id, "name": name, "input": input_obj }));
+            } else if item_type == "function_call_output" {
+                let id = item["call_id"].as_str().unwrap_or("");
+                let content = match &item["output"] {
+                    Value::String(s) => json!(s),
+                    Value::Array(parts) => {
+                        let blocks = anthropic_content_blocks_from_parts(parts);
+                        if blocks.is_empty() { json!("") } else { Value::Array(blocks) }
+                    }
+                    other => json!(other.to_string()),
+                };
+                push_anthropic_block(&mut messages, "user", json!({ "type": "tool_result", "tool_use_id": id, "content": content }));
+            } else if item_type == "reasoning" {
+                // Only replay signed thinking blocks; Anthropic rejects unsigned thinking blocks.
+                if let (Some(thinking), Some(signature)) = (item["thinking"].as_str(), item["signature"].as_str())
+                    && !thinking.is_empty()
+                    && !signature.is_empty()
+                {
+                    push_anthropic_block(&mut messages, "assistant", json!({ "type": "thinking", "thinking": thinking, "signature": signature }));
+                }
+            } else if item["role"].as_str() == Some("user") {
+                match &item["content"] {
+                    Value::String(s) if !s.is_empty() => push_anthropic_block(&mut messages, "user", json!({ "type": "text", "text": s })),
+                    Value::Array(parts) => {
+                        for block in anthropic_content_blocks_from_parts(parts) {
+                            push_anthropic_block(&mut messages, "user", block);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if item["role"].as_str() == Some("assistant") || item_type == "message" {
+                match &item["content"] {
+                    Value::String(s) if !s.is_empty() => push_anthropic_block(&mut messages, "assistant", json!({ "type": "text", "text": s })),
+                    Value::Array(parts) => {
+                        for block in anthropic_content_blocks_from_parts(parts) {
+                            push_anthropic_block(&mut messages, "assistant", block);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if messages.is_empty() {
+        messages.push(json!({ "role": "user", "content": [{ "type": "text", "text": " " }] }));
+    }
+    if is_official_anthropic
+        && let Some(last_user) = messages.iter_mut().rev().find(|m| m["role"] == "user")
+        && let Some(last_block) = last_user["content"].as_array_mut().and_then(|a| a.last_mut()).and_then(Value::as_object_mut)
+    {
+        last_block.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+    }
+    out.insert("messages".into(), Value::Array(messages));
+    Value::Object(out)
+}
+
+fn flatten_text_parts(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+/// Converts a Responses API request body into an OpenAI Chat Completions (`/chat/completions`) body.
+pub fn to_chat_completions_body(body: &Value, proto: Protocol, is_cloud: bool, host: &str) -> Value {
+    let mut out = Map::new();
+    let model = body["model"].as_str().unwrap_or("");
+    out.insert("model".into(), json!(model));
+    out.insert("stream".into(), json!(true));
+    if !host_matches(host, "mistral.ai") {
+        out.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+
+    if let Some(max) = body["max_output_tokens"].as_u64().filter(|n| *n > 0) {
+        let lower = model.to_ascii_lowercase();
+        let use_completion_tokens = host_matches(host, "openai.com")
+            && (lower.starts_with("o1") || lower.starts_with("o3") || lower.starts_with("o4") || lower.starts_with("gpt-5"));
+        let key = if use_completion_tokens { "max_completion_tokens" } else { "max_tokens" };
+        out.insert(key.into(), json!(max));
+    }
+
+    if let Some(effort) = body["reasoning"]["effort"].as_str().filter(|e| !e.is_empty())
+        && (effort != "none" || !is_cloud || proto == Protocol::Gemini)
+    {
+        out.insert("reasoning_effort".into(), json!(effort));
+    }
+
+    if !is_cloud {
+        if let Some(kwargs) = body.get("chat_template_kwargs") {
+            out.insert("chat_template_kwargs".into(), kwargs.clone());
+        }
+        if let Some(tb) = body.get("thinking_budget") {
+            out.insert("thinking_budget".into(), tb.clone());
+        }
+    }
+
+    if let Some(tools) = body["tools"].as_array().filter(|t| !t.is_empty()) {
+        let converted: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let name = t["name"].as_str()?;
+                let mut func = Map::new();
+                func.insert("name".into(), json!(name));
+                if let Some(desc) = t["description"].as_str() {
+                    func.insert("description".into(), json!(desc));
+                }
+                func.insert("parameters".into(), t.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })));
+                Some(json!({ "type": "function", "function": Value::Object(func) }))
+            })
+            .collect();
+        if !converted.is_empty() {
+            out.insert("tools".into(), Value::Array(converted));
+            out.insert("tool_choice".into(), json!("auto"));
+        }
+    }
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(inst) = body["instructions"].as_str().filter(|s| !s.is_empty()) {
+        messages.push(json!({ "role": "system", "content": inst }));
+    }
+
+    let mut call_seq = 0usize;
+    if let Some(input) = body["input"].as_array() {
+        for item in input {
+            let item_type = item["type"].as_str().unwrap_or("");
+            if item_type == "function_call" {
+                call_seq += 1;
+                let id = item["call_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{call_seq}"));
+                let name = item["name"].as_str().unwrap_or("");
+                let arguments = item["arguments"].as_str().unwrap_or("{}");
+                let mut tc = json!({
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments }
+                });
+                if let Some(extra) = item.get("extra_content").filter(|v| !v.is_null()) {
+                    tc["extra_content"] = extra.clone();
+                }
+                if let Some(last) = messages.last_mut()
+                    && last["role"] == "assistant"
+                {
+                    if let Some(calls) = last["tool_calls"].as_array_mut() {
+                        calls.push(tc);
+                    } else {
+                        last["tool_calls"] = json!([tc]);
+                    }
+                } else {
+                    messages.push(json!({ "role": "assistant", "content": Value::Null, "tool_calls": [tc] }));
+                }
+            } else if item_type == "function_call_output" {
+                let id = item["call_id"].as_str().unwrap_or("");
+                let text = flatten_text_parts(&item["output"]);
+                messages.push(json!({ "role": "tool", "tool_call_id": id, "content": text }));
+            } else if item_type == "reasoning" {
+                // Omitted in Chat Completions replay (providers reject unknown history item types).
+            } else if item["role"].as_str() == Some("user") {
+                let content = match &item["content"] {
+                    Value::String(s) => json!(s),
+                    Value::Array(parts) => {
+                        let has_images = parts.iter().any(|p| p["type"] == "input_image");
+                        if !has_images {
+                            json!(flatten_text_parts(&item["content"]))
+                        } else {
+                            let converted: Vec<Value> = parts
+                                .iter()
+                                .filter_map(|p| match p["type"].as_str().unwrap_or("") {
+                                    "input_text" | "text" => p["text"].as_str().map(|t| json!({ "type": "text", "text": t })),
+                                    "input_image" => p["image_url"].as_str().map(|u| json!({ "type": "image_url", "image_url": { "url": u } })),
+                                    _ => None,
+                                })
+                                .collect();
+                            Value::Array(converted)
+                        }
+                    }
+                    other => json!(other.to_string()),
+                };
+                messages.push(json!({ "role": "user", "content": content }));
+            } else if item["role"].as_str() == Some("assistant") || item_type == "message" {
+                let text = flatten_text_parts(&item["content"]);
+                if !text.is_empty() {
+                    if let Some(last) = messages.last_mut()
+                        && last["role"] == "assistant"
+                        && last.get("tool_calls").is_none()
+                    {
+                        let prev = last["content"].as_str().unwrap_or("");
+                        let joined = if prev.is_empty() { text } else { format!("{prev}\n{text}") };
+                        last["content"] = json!(joined);
+                    } else {
+                        messages.push(json!({ "role": "assistant", "content": text }));
+                    }
+                }
+            }
+        }
+    }
+
+    out.insert("messages".into(), Value::Array(messages));
+    Value::Object(out)
+}
+
+/* ── SSE stream translation: Anthropic / Chat Completions → OpenAI Responses API events ────────── */
+
+trait SseTranslator: Send {
+    fn on_data(&mut self, data: &str, out: &mut Vec<Value>);
+    fn on_eof(&mut self, out: &mut Vec<Value>);
+}
+
+struct SseAdapter<R: Read + Send, T: SseTranslator> {
+    reader: BufReader<R>,
+    translator: T,
+    pending: VecDeque<u8>,
+    line: String,
+    eof: bool,
+}
+
+impl<R: Read + Send, T: SseTranslator> SseAdapter<R, T> {
+    fn new(reader: R, translator: T) -> Self {
+        Self { reader: BufReader::new(reader), translator, pending: VecDeque::new(), line: String::new(), eof: false }
+    }
+
+    fn enqueue(&mut self, events: Vec<Value>) {
+        for ev in events {
+            if let Ok(s) = serde_json::to_string(&ev) {
+                self.pending.extend(b"data: ");
+                self.pending.extend(s.as_bytes());
+                self.pending.extend(b"\n\n");
+            }
+        }
+    }
+}
+
+impl<R: Read + Send, T: SseTranslator> Read for SseAdapter<R, T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.pending.is_empty() && !self.eof {
+            self.line.clear();
+            let n = self.reader.read_line(&mut self.line)?;
+            let mut events = Vec::new();
+            if n == 0 {
+                self.eof = true;
+                self.translator.on_eof(&mut events);
+            } else if let Some(data) = self.line.strip_prefix("data:") {
+                self.translator.on_data(data.trim(), &mut events);
+            }
+            self.enqueue(events);
+        }
+        if self.pending.is_empty() {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.pending.len());
+        for b in &mut buf[..n] {
+            *b = self.pending.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+enum AnthropicBlock {
+    Text { item_id: String, text: String },
+    Thinking { item_id: String, thinking: String, signature: String },
+    ToolUse { item_id: String, call_id: String, name: String, args: String, initial_input: Option<Value> },
+}
+
+#[derive(Default)]
+struct AnthropicTranslator {
+    blocks: HashMap<usize, AnthropicBlock>,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
+    output_tokens: u64,
+    stop_reason: Option<String>,
+    done: bool,
+}
+
+impl AnthropicTranslator {
+    fn finish(&mut self, out: &mut Vec<Value>) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let total_input = self.input_tokens + self.cache_read_tokens + self.cache_creation_tokens;
+        let usage = json!({
+            "input_tokens": total_input,
+            "output_tokens": self.output_tokens,
+            "input_tokens_details": { "cached_tokens": self.cache_read_tokens },
+        });
+        if self.stop_reason.as_deref() == Some("max_tokens") {
+            out.push(json!({
+                "type": "response.incomplete",
+                "response": { "usage": usage, "incomplete_details": { "reason": "max_output_tokens" } }
+            }));
+        } else {
+            out.push(json!({
+                "type": "response.completed",
+                "response": { "usage": usage }
+            }));
+        }
+    }
+}
+
+impl SseTranslator for AnthropicTranslator {
+    fn on_data(&mut self, data: &str, out: &mut Vec<Value>) {
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return };
+        match v["type"].as_str().unwrap_or("") {
+            "message_start" => {
+                let u = &v["message"]["usage"];
+                self.input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+                self.cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                self.cache_creation_tokens = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                if let Some(o) = u["output_tokens"].as_u64() {
+                    self.output_tokens = o;
+                }
+            }
+            "content_block_start" => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                let block = &v["content_block"];
+                match block["type"].as_str().unwrap_or("") {
+                    "text" => {
+                        let item_id = format!("msg_{idx}");
+                        let initial = block["text"].as_str().unwrap_or("").to_string();
+                        if !initial.is_empty() {
+                            out.push(json!({ "type": "response.output_text.delta", "item_id": item_id, "delta": initial }));
+                        }
+                        self.blocks.insert(idx, AnthropicBlock::Text { item_id, text: initial });
+                    }
+                    "thinking" => {
+                        let item_id = format!("rs_{idx}");
+                        let initial = block["thinking"].as_str().unwrap_or("").to_string();
+                        let signature = block["signature"].as_str().unwrap_or("").to_string();
+                        if !initial.is_empty() {
+                            out.push(json!({ "type": "response.reasoning_text.delta", "item_id": item_id, "delta": initial }));
+                        }
+                        self.blocks.insert(idx, AnthropicBlock::Thinking { item_id, thinking: initial, signature });
+                    }
+                    "tool_use" => {
+                        let item_id = format!("fc_{idx}");
+                        let call_id = block["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("toolu_{idx}"));
+                        let name = block["name"].as_str().unwrap_or("").to_string();
+                        let initial_input = block.get("input").filter(|v| v.as_object().is_some_and(|o| !o.is_empty())).cloned();
+                        out.push(json!({
+                            "type": "response.output_item.added",
+                            "item": { "type": "function_call", "id": item_id, "call_id": call_id, "name": name, "arguments": "" }
+                        }));
+                        self.blocks.insert(idx, AnthropicBlock::ToolUse { item_id, call_id, name, args: String::new(), initial_input });
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_delta" => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                let delta = &v["delta"];
+                let Some(block) = self.blocks.get_mut(&idx) else { return };
+                match (block, delta["type"].as_str().unwrap_or("")) {
+                    (AnthropicBlock::Text { item_id, text }, "text_delta") => {
+                        let d = delta["text"].as_str().unwrap_or("");
+                        if !d.is_empty() {
+                            text.push_str(d);
+                            out.push(json!({ "type": "response.output_text.delta", "item_id": item_id, "delta": d }));
+                        }
+                    }
+                    (AnthropicBlock::Thinking { item_id, thinking, .. }, "thinking_delta") => {
+                        let d = delta["thinking"].as_str().unwrap_or("");
+                        if !d.is_empty() {
+                            thinking.push_str(d);
+                            out.push(json!({ "type": "response.reasoning_text.delta", "item_id": item_id, "delta": d }));
+                        }
+                    }
+                    (AnthropicBlock::Thinking { signature, .. }, "signature_delta") => {
+                        if let Some(s) = delta["signature"].as_str() {
+                            signature.push_str(s);
+                        }
+                    }
+                    (AnthropicBlock::ToolUse { item_id, args, .. }, "input_json_delta") => {
+                        let d = delta["partial_json"].as_str().unwrap_or("");
+                        if !d.is_empty() {
+                            args.push_str(d);
+                            out.push(json!({ "type": "response.function_call_arguments.delta", "item_id": item_id, "delta": d }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                let Some(block) = self.blocks.remove(&idx) else { return };
+                match block {
+                    AnthropicBlock::Text { item_id, text } => {
+                        out.push(json!({
+                            "type": "response.output_item.done",
+                            "item": { "type": "message", "id": item_id, "role": "assistant", "content": [{ "type": "output_text", "text": text }] }
+                        }));
+                    }
+                    AnthropicBlock::Thinking { item_id, thinking, signature } => {
+                        let mut item = json!({ "type": "reasoning", "id": item_id, "summary": [] });
+                        if !thinking.is_empty() {
+                            item["thinking"] = json!(thinking);
+                        }
+                        if !signature.is_empty() {
+                            item["signature"] = json!(signature);
+                        }
+                        out.push(json!({ "type": "response.output_item.done", "item": item }));
+                    }
+                    AnthropicBlock::ToolUse { item_id, call_id, name, args, initial_input } => {
+                        let arguments = if !args.is_empty() {
+                            args
+                        } else if let Some(init) = initial_input {
+                            serde_json::to_string(&init).unwrap_or_else(|_| "{}".into())
+                        } else {
+                            "{}".into()
+                        };
+                        out.push(json!({
+                            "type": "response.output_item.done",
+                            "item": { "type": "function_call", "id": item_id, "call_id": call_id, "name": name, "arguments": arguments }
+                        }));
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                    self.stop_reason = Some(reason.to_string());
+                }
+                let u = &v["usage"];
+                if let Some(o) = u["output_tokens"].as_u64() {
+                    self.output_tokens = o;
+                }
+                if let Some(i) = u["input_tokens"].as_u64().filter(|n| *n > 0) {
+                    self.input_tokens = i;
+                }
+                if let Some(c) = u["cache_read_input_tokens"].as_u64().filter(|n| *n > 0) {
+                    self.cache_read_tokens = c;
+                }
+            }
+            "message_stop" => self.finish(out),
+            "error" => {
+                self.done = true;
+                out.push(json!({ "type": "error", "error": v["error"] }));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_eof(&mut self, out: &mut Vec<Value>) {
+        if !self.done && self.stop_reason.is_some() {
+            self.finish(out);
+        }
+    }
+}
+
+struct ChatToolCall {
+    item_id: String,
+    call_id: String,
+    name: String,
+    args: String,
+    added: bool,
+    extra_content: Option<Value>,
+}
+
+#[derive(Default)]
+struct ChatCompletionsTranslator {
+    text: String,
+    text_started: bool,
+    reasoning_open: bool,
+    reasoning_closed: bool,
+    tool_calls: Vec<ChatToolCall>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    reasoning_tokens: u64,
+    finish_reason: Option<String>,
+    done: bool,
+}
+
+impl ChatCompletionsTranslator {
+    fn close_reasoning(&mut self, out: &mut Vec<Value>) {
+        if self.reasoning_open && !self.reasoning_closed {
+            self.reasoning_closed = true;
+            out.push(json!({ "type": "response.output_item.done", "item": { "type": "reasoning", "id": "rs_0", "summary": [] } }));
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<Value>) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.close_reasoning(out);
+        if self.text_started && !self.text.is_empty() {
+            out.push(json!({
+                "type": "response.output_item.done",
+                "item": { "type": "message", "id": "msg_0", "role": "assistant", "content": [{ "type": "output_text", "text": self.text }] }
+            }));
+        }
+        for (i, tc) in self.tool_calls.drain(..).enumerate() {
+            let call_id = if tc.call_id.is_empty() { format!("call_{i}") } else { tc.call_id };
+            if !tc.added {
+                out.push(json!({
+                    "type": "response.output_item.added",
+                    "item": { "type": "function_call", "id": tc.item_id, "call_id": call_id, "name": tc.name, "arguments": "" }
+                }));
+            }
+            let arguments = if tc.args.is_empty() { "{}".into() } else { tc.args };
+            let mut item = json!({
+                "type": "function_call",
+                "id": tc.item_id,
+                "call_id": call_id,
+                "name": tc.name,
+                "arguments": arguments
+            });
+            if let Some(extra) = tc.extra_content {
+                item["extra_content"] = extra;
+            }
+            out.push(json!({ "type": "response.output_item.done", "item": item }));
+        }
+        let usage = json!({
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "input_tokens_details": { "cached_tokens": self.cached_tokens },
+            "output_tokens_details": { "reasoning_tokens": self.reasoning_tokens },
+        });
+        if self.finish_reason.as_deref() == Some("length") {
+            out.push(json!({
+                "type": "response.incomplete",
+                "response": { "usage": usage, "incomplete_details": { "reason": "max_output_tokens" } }
+            }));
+        } else {
+            out.push(json!({
+                "type": "response.completed",
+                "response": { "usage": usage }
+            }));
+        }
+    }
+}
+
+impl SseTranslator for ChatCompletionsTranslator {
+    fn on_data(&mut self, data: &str, out: &mut Vec<Value>) {
+        if data.is_empty() {
+            return;
+        }
+        if data == "[DONE]" {
+            self.finish(out);
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return };
+        if v.get("error").is_some_and(|e| !e.is_null()) {
+            self.done = true;
+            out.push(json!({ "type": "error", "error": v["error"] }));
+            return;
+        }
+        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            if let Some(p) = u["prompt_tokens"].as_u64() {
+                self.input_tokens = p;
+            }
+            if let Some(c) = u["completion_tokens"].as_u64() {
+                self.output_tokens = c;
+            }
+            if let Some(cached) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
+                self.cached_tokens = cached;
+            }
+            if let Some(rt) = u["completion_tokens_details"]["reasoning_tokens"].as_u64() {
+                self.reasoning_tokens = rt;
+            }
+        }
+        let Some(choice) = v["choices"].as_array().and_then(|c| c.first()) else { return };
+        if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
+            self.finish_reason = Some(reason.to_string());
+        }
+        let delta = &choice["delta"];
+        if !delta.is_object() {
+            return;
+        }
+        let reasoning = delta["reasoning_content"]
+            .as_str()
+            .or_else(|| delta["reasoning"].as_str())
+            .or_else(|| delta["reasoning_text"].as_str());
+        if let Some(r) = reasoning
+            && !r.is_empty()
+        {
+            self.reasoning_open = true;
+            out.push(json!({ "type": "response.reasoning_text.delta", "item_id": "rs_0", "delta": r }));
+        }
+        if let Some(content) = delta["content"].as_str()
+            && !content.is_empty()
+        {
+            self.close_reasoning(out);
+            self.text_started = true;
+            self.text.push_str(content);
+            out.push(json!({ "type": "response.output_text.delta", "item_id": "msg_0", "delta": content }));
+        }
+        if let Some(calls) = delta["tool_calls"].as_array() {
+            self.close_reasoning(out);
+            for tc in calls {
+                let idx = tc["index"].as_u64().map(|n| n as usize).unwrap_or_else(|| {
+                    if tc["id"].as_str().is_some_and(|s| !s.is_empty()) {
+                        self.tool_calls.len()
+                    } else {
+                        self.tool_calls.len().saturating_sub(1)
+                    }
+                });
+                while self.tool_calls.len() <= idx {
+                    let n = self.tool_calls.len();
+                    self.tool_calls.push(ChatToolCall {
+                        item_id: format!("fc_{n}"),
+                        call_id: String::new(),
+                        name: String::new(),
+                        args: String::new(),
+                        added: false,
+                        extra_content: None,
+                    });
+                }
+                let slot = &mut self.tool_calls[idx];
+                if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
+                    slot.call_id = id.to_string();
+                }
+                if let Some(name) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                    slot.name.push_str(name);
+                }
+                if let Some(extra) = tc.get("extra_content").filter(|e| !e.is_null()) {
+                    slot.extra_content = Some(extra.clone());
+                }
+                let arg_delta = tc["function"]["arguments"].as_str().unwrap_or("");
+                if !slot.added && !slot.name.is_empty() {
+                    slot.added = true;
+                    let call_id = if slot.call_id.is_empty() { format!("call_{idx}") } else { slot.call_id.clone() };
+                    out.push(json!({
+                        "type": "response.output_item.added",
+                        "item": { "type": "function_call", "id": slot.item_id, "call_id": call_id, "name": slot.name, "arguments": "" }
+                    }));
+                    if !slot.args.is_empty() {
+                        out.push(json!({ "type": "response.function_call_arguments.delta", "item_id": slot.item_id, "delta": slot.args }));
+                    }
+                }
+                if !arg_delta.is_empty() {
+                    slot.args.push_str(arg_delta);
+                    if slot.added {
+                        out.push(json!({ "type": "response.function_call_arguments.delta", "item_id": slot.item_id, "delta": arg_delta }));
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_eof(&mut self, out: &mut Vec<Value>) {
+        if !self.done && self.finish_reason.is_some() {
+            self.finish(out);
+        }
+    }
+}
+
+/// Opens a streaming turn against the configured custom/local API, transparently speaking
+/// Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, or Google Gemini and returning
+/// a Responses-API-shaped SSE stream (`Box<dyn Read + Send>`).
+pub(crate) fn open_stream(body: &Value) -> Result<Box<dyn Read + Send>, String> {
     let c = settings();
-    let url = format!("{}/responses", base_url(&c));
-    crate::net_lock::check(&url, "the local model server")?;
+    open_stream_with(&c, body)
+}
+
+fn open_stream_with(c: &LocalLlm, body: &Value) -> Result<Box<dyn Read + Send>, String> {
+    let proto = detect_protocol(c);
+    let api_base = api_base_url(c);
+    let (_, host, _, _) = endpoint_parts(c);
+    let is_cloud = is_cloud_provider(c);
+
+    match proto {
+        Protocol::Anthropic => open_anthropic_stream(c, &api_base, &host, body),
+        Protocol::Gemini => open_chat_stream(c, &api_base, Protocol::Gemini, true, &host, body),
+        Protocol::OpenaiChat => open_chat_stream(c, &api_base, Protocol::OpenaiChat, is_cloud, &host, body),
+        Protocol::OpenaiResponses => {
+            if c.format == ApiFormat::Auto && uses_chat_fallback(&api_base) {
+                return open_chat_stream(c, &api_base, Protocol::OpenaiChat, is_cloud, &host, body);
+            }
+            match open_responses_stream(c, &api_base, body) {
+                Ok(reader) => Ok(reader),
+                Err(ResponsesErr::UnsupportedEndpoint) if c.format == ApiFormat::Auto => {
+                    mark_chat_fallback(&api_base);
+                    open_chat_stream(c, &api_base, Protocol::OpenaiChat, is_cloud, &host, body)
+                }
+                Err(ResponsesErr::UnsupportedEndpoint) => {
+                    Err(format!("API server 404: {api_base}/responses isn't there; switch API format to Auto or OpenAI Chat Completions."))
+                }
+                Err(ResponsesErr::Other(e)) => Err(e),
+            }
+        }
+    }
+}
+
+enum ResponsesErr {
+    UnsupportedEndpoint,
+    Other(String),
+}
+
+fn open_responses_stream(c: &LocalLlm, api_base: &str, body: &Value) -> Result<Box<dyn Read + Send>, ResponsesErr> {
+    let url = format!("{api_base}/responses");
+    crate::net_lock::check(&url, "the API server").map_err(ResponsesErr::Other)?;
     let agent = agent(None);
     let mut req = agent.post(&url).header("Accept", "text/event-stream");
     if !c.api_key.trim().is_empty() {
         req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
     }
-    let mut res = req.send_json(body).map_err(|e| format!("couldn't reach the local model server at {url}: {e}"))?;
+    let mut res = req.send_json(body).map_err(|e| ResponsesErr::Other(format!("couldn't reach the API server at {url}: {e}")))?;
+    let status = res.status().as_u16();
+    if matches!(status, 404 | 405 | 501) {
+        return Err(ResponsesErr::UnsupportedEndpoint);
+    }
+    if !(200..300).contains(&status) {
+        let json: Value = res.body_mut().read_json().unwrap_or(Value::Null);
+        return Err(ResponsesErr::Other(error_message(status, &json)));
+    }
+    Ok(Box::new(res.into_body().into_reader()))
+}
+
+fn open_anthropic_stream(c: &LocalLlm, api_base: &str, host: &str, body: &Value) -> Result<Box<dyn Read + Send>, String> {
+    let url = format!("{api_base}/messages");
+    crate::net_lock::check(&url, "the API server")?;
+    let agent = agent(None);
+    let payload = to_anthropic_body(body, host_matches(host, "anthropic.com"));
+    let req = with_anthropic_post(agent.post(&url).header("Accept", "text/event-stream"), &c.api_key);
+    let mut res = req.send_json(&payload).map_err(|e| format!("couldn't reach the API server at {url}: {e}"))?;
     let status = res.status().as_u16();
     if !(200..300).contains(&status) {
         let json: Value = res.body_mut().read_json().unwrap_or(Value::Null);
-        let mut msg = error_message(status, &json);
-        if status == 404 {
-            msg.push_str(&format!(" — {url} isn't there; winfer code needs a server with the OpenAI Responses API (/v1/responses)."));
-        }
-        return Err(msg);
+        return Err(error_message(status, &json));
     }
-    Ok(res.into_body().into_reader())
+    Ok(Box::new(SseAdapter::new(res.into_body().into_reader(), AnthropicTranslator::default())))
 }
 
-/// Settings → winfer code → Local models → Test: lists the models at the given (unsaved) settings.
+fn open_chat_stream(c: &LocalLlm, api_base: &str, proto: Protocol, is_cloud: bool, host: &str, body: &Value) -> Result<Box<dyn Read + Send>, String> {
+    let url = format!("{api_base}/chat/completions");
+    crate::net_lock::check(&url, "the API server")?;
+    let agent = agent(None);
+    let payload = to_chat_completions_body(body, proto, is_cloud, host);
+    let mut req = agent.post(&url).header("Accept", "text/event-stream");
+    if !c.api_key.trim().is_empty() {
+        req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
+    }
+    let mut res = req.send_json(&payload).map_err(|e| format!("couldn't reach the API server at {url}: {e}"))?;
+    let status = res.status().as_u16();
+    if !(200..300).contains(&status) {
+        let json: Value = res.body_mut().read_json().unwrap_or(Value::Null);
+        return Err(error_message(status, &json));
+    }
+    Ok(Box::new(SseAdapter::new(res.into_body().into_reader(), ChatCompletionsTranslator::default())))
+}
+
+/// Settings → WinferCode → Custom APIs → Test: lists the models at the given (unsaved) settings.
 #[tauri::command]
 pub async fn local_llm_test(settings: LocalLlm) -> Result<Vec<Model>, String> {
     tauri::async_runtime::spawn_blocking(move || list(&settings)).await.map_err(|e| e.to_string())?
@@ -284,9 +1587,24 @@ pub async fn local_llm_test(settings: LocalLlm) -> Result<Vec<Model>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     fn at(host: &str, port: u16, path: &str) -> String {
         base_url(&LocalLlm { host: host.into(), port, path: path.into(), ..Default::default() })
+    }
+
+    fn cfg_url(url: &str) -> LocalLlm {
+        let (host, port, path) = parse_endpoint(url);
+        LocalLlm { host, port, path, ..Default::default() }
+    }
+
+    fn read_sse_events(mut reader: impl Read) -> Vec<Value> {
+        let mut s = String::new();
+        reader.read_to_string(&mut s).unwrap();
+        s.lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+            .collect()
     }
 
     #[test]
@@ -295,6 +1613,337 @@ mod tests {
         assert_eq!(at("", 8000, "v1/"), "http://127.0.0.1:8000/v1");
         assert_eq!(at("https://box.lan/", 0, "/v1"), "https://box.lan/v1");
         assert_eq!(at("localhost", 11434, ""), "http://localhost:11434");
+    }
+
+    #[test]
+    fn normalizes_full_urls_without_doubling_scheme_or_path() {
+        assert_eq!(at("https://api.anthropic.com", 0, "/v1"), "https://api.anthropic.com/v1");
+        assert_eq!(at("https://api.openai.com/v1", 0, "/v1"), "https://api.openai.com/v1");
+        assert_eq!(at("http:// https://api.anthropic.com", 0, "/v1"), "https://api.anthropic.com/v1");
+        assert_eq!(at("http://https://api.openai.com/v1", 0, "/v1"), "https://api.openai.com/v1");
+        assert_eq!(at("https://openrouter.ai/api/v1", 0, "/v1"), "https://openrouter.ai/api/v1");
+        assert_eq!(at("https://generativelanguage.googleapis.com/v1beta/openai", 0, "/v1"), "https://generativelanguage.googleapis.com/v1beta/openai");
+        assert_eq!(at("localhost:11434", 8000, "/v1"), "http://localhost:11434/v1");
+        assert_eq!(at("http://192.168.1.20:1234/v1", 8000, "/v1"), "http://192.168.1.20:1234/v1");
+
+        assert_eq!(parse_endpoint("https://api.anthropic.com"), ("https://api.anthropic.com".into(), 0, "".into()));
+        assert_eq!(parse_endpoint("https://api.openai.com/v1"), ("https://api.openai.com".into(), 0, "/v1".into()));
+        assert_eq!(parse_endpoint("http://localhost:11434/v1"), ("localhost".into(), 11434, "/v1".into()));
+        assert_eq!(parse_endpoint("localhost:11434"), ("localhost".into(), 11434, "".into()));
+        assert_eq!(parse_endpoint("http:// https://api.anthropic.com"), ("https://api.anthropic.com".into(), 0, "".into()));
+        assert_eq!(parse_endpoint("api.anthropic.com"), ("https://api.anthropic.com".into(), 0, "".into()));
+    }
+
+    #[test]
+    fn detects_provider_protocols_and_api_bases() {
+        let anthropic = cfg_url("https://api.anthropic.com");
+        assert_eq!(detect_protocol(&anthropic), Protocol::Anthropic);
+        assert_eq!(api_base_url(&anthropic), "https://api.anthropic.com/v1");
+        assert_eq!(api_base_url(&cfg_url("https://api.anthropic.com/v1")), "https://api.anthropic.com/v1");
+        assert_eq!(api_base_url(&cfg_url("https://api.anthropic.com/v1/messages")), "https://api.anthropic.com/v1");
+
+        let by_key = LocalLlm { host: "https://my-proxy.example.com".into(), port: 0, path: "".into(), api_key: "sk-ant-api03-xyz".into(), ..Default::default() };
+        assert_eq!(detect_protocol(&by_key), Protocol::Anthropic);
+
+        let gemini = cfg_url("https://generativelanguage.googleapis.com");
+        assert_eq!(detect_protocol(&gemini), Protocol::Gemini);
+        assert_eq!(api_base_url(&gemini), "https://generativelanguage.googleapis.com/v1beta/openai");
+        assert_eq!(api_base_url(&cfg_url("https://generativelanguage.googleapis.com/v1beta/openai")), "https://generativelanguage.googleapis.com/v1beta/openai");
+
+        let openrouter = cfg_url("https://openrouter.ai/api/v1");
+        assert_eq!(detect_protocol(&openrouter), Protocol::OpenaiChat);
+        assert_eq!(api_base_url(&openrouter), "https://openrouter.ai/api/v1");
+        assert_eq!(api_base_url(&cfg_url("https://openrouter.ai")), "https://openrouter.ai/api/v1");
+
+        for (url, expected_base) in [
+            ("https://api.deepseek.com", "https://api.deepseek.com/v1"),
+            ("https://api.groq.com", "https://api.groq.com/openai/v1"),
+            ("https://api.mistral.ai", "https://api.mistral.ai/v1"),
+            ("https://api.x.ai", "https://api.x.ai/v1"),
+        ] {
+            let c = cfg_url(url);
+            assert_eq!(detect_protocol(&c), Protocol::OpenaiChat, "{url}");
+            assert_eq!(api_base_url(&c), expected_base, "{url}");
+        }
+
+        let openai = cfg_url("https://api.openai.com");
+        assert_eq!(detect_protocol(&openai), Protocol::OpenaiResponses);
+        assert_eq!(api_base_url(&openai), "https://api.openai.com/v1");
+
+        let local = cfg_url("http://127.0.0.1:8000/v1");
+        assert_eq!(detect_protocol(&local), Protocol::OpenaiResponses);
+        assert!(!is_cloud_provider(&local));
+
+        let explicit = LocalLlm { format: ApiFormat::Anthropic, ..local };
+        assert_eq!(detect_protocol(&explicit), Protocol::Anthropic);
+    }
+
+    #[test]
+    fn anthropic_headers_and_models_parsing() {
+        let headers = anthropic_headers("  sk-ant-test  ");
+        assert!(headers.contains(&("anthropic-version", ANTHROPIC_VERSION.to_string())));
+        assert!(headers.contains(&("x-api-key", "sk-ant-test".to_string())));
+
+        let payload = json!({
+            "data": [
+                { "id": "claude-sonnet-4-5-20250929", "display_name": "Claude Sonnet 4.5", "type": "model" },
+                { "id": "claude-opus-4-1-20250805", "display_name": "Claude Opus 4.1", "max_input_tokens": 200000 }
+            ],
+            "has_more": false,
+            "last_id": "claude-opus-4-1-20250805"
+        });
+        let models = parse_models_response(&payload, Protocol::Anthropic);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "claude-sonnet-4-5-20250929");
+        assert_eq!(models[1].context, Some(200_000));
+
+        let gemini_payload = json!({ "data": [{ "id": "models/gemini-2.5-flash" }] });
+        let gmodels = parse_models_response(&gemini_payload, Protocol::Gemini);
+        assert_eq!(gmodels[0].id, "gemini-2.5-flash");
+    }
+
+    #[test]
+    fn translates_request_to_anthropic_messages() {
+        let body = json!({
+            "model": "claude-sonnet-4-5",
+            "instructions": "Be concise.",
+            "max_output_tokens": 8192,
+            "reasoning": { "effort": "medium" },
+            "tools": [{
+                "type": "function",
+                "name": "read",
+                "description": "Read a file",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
+            }],
+            "input": [
+                { "role": "user", "content": [
+                    { "type": "input_text", "text": "Check this" },
+                    { "type": "input_image", "image_url": "data:image/png;base64,AAAA" }
+                ] },
+                { "type": "reasoning", "thinking": "Let me read", "signature": "sig_123" },
+                { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Reading now." }] },
+                { "type": "function_call", "call_id": "toolu_1", "name": "read", "arguments": "{\"path\":\"a.rs\"}" },
+                { "type": "function_call_output", "call_id": "toolu_1", "output": "fn main() {}" },
+            ]
+        });
+        let req = to_anthropic_body(&body, true);
+        assert_eq!(req["model"], "claude-sonnet-4-5");
+        assert_eq!(req["stream"], true);
+        assert_eq!(req["system"][0]["text"], "Be concise.");
+        assert_eq!(req["thinking"], json!({ "type": "enabled", "budget_tokens": 8192 }));
+        assert!(req["max_tokens"].as_u64().unwrap() > 8192);
+        assert_eq!(req["tools"][0]["name"], "read");
+        assert_eq!(req["tools"][0]["input_schema"]["required"], json!(["path"]));
+        let msgs = req["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"][1]["source"]["media_type"], "image/png");
+        // Reasoning + assistant text + tool_use merged into one assistant turn.
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"].as_array().unwrap().len(), 3);
+        assert_eq!(msgs[1]["content"][0]["type"], "thinking");
+        assert_eq!(msgs[1]["content"][1]["type"], "text");
+        assert_eq!(msgs[1]["content"][2]["type"], "tool_use");
+        assert_eq!(msgs[1]["content"][2]["input"], json!({ "path": "a.rs" }));
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"][0]["type"], "tool_result");
+        assert_eq!(msgs[2]["content"][0]["tool_use_id"], "toolu_1");
+    }
+
+    #[test]
+    fn translates_anthropic_sse_with_thinking_text_and_tool_use() {
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":50,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"bash\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"ls\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let events = read_sse_events(SseAdapter::new(Cursor::new(sse), AnthropicTranslator::default()));
+        assert!(events.iter().any(|e| e["type"] == "response.reasoning_text.delta" && e["delta"] == "hmm"));
+        assert!(events.iter().any(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "reasoning" && e["item"]["signature"] == "sig_abc"));
+        assert!(events.iter().any(|e| e["type"] == "response.output_text.delta" && e["delta"] == "Hello "));
+        assert!(events.iter().any(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "message" && e["item"]["content"][0]["text"] == "Hello world"));
+        assert!(events.iter().any(|e| e["type"] == "response.output_item.added" && e["item"]["call_id"] == "toolu_9" && e["item"]["name"] == "bash"));
+        assert!(events.iter().any(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "function_call" && e["item"]["arguments"] == "{\"cmd\":\"ls\"}"));
+        let completed = events.iter().find(|e| e["type"] == "response.completed").unwrap();
+        assert_eq!(completed["response"]["usage"]["input_tokens"], 150);
+        assert_eq!(completed["response"]["usage"]["output_tokens"], 42);
+        assert_eq!(completed["response"]["usage"]["input_tokens_details"]["cached_tokens"], 50);
+    }
+
+    #[test]
+    fn translates_chat_completions_request_and_sse_tool_calls() {
+        let body = json!({
+            "model": "deepseek-chat",
+            "instructions": "System prompt",
+            "max_output_tokens": 4096,
+            "tools": [{ "type": "function", "name": "read", "description": "Read", "parameters": { "type": "object", "properties": {} } }],
+            "input": [
+                { "role": "user", "content": [{ "type": "input_text", "text": "Hi" }] },
+                { "type": "function_call", "call_id": "c1", "name": "read", "arguments": "{\"path\":\"x\"}", "extra_content": { "google": { "thought_signature": "ts1" } } },
+                { "type": "function_call_output", "call_id": "c1", "output": "ok" },
+            ]
+        });
+        let req = to_chat_completions_body(&body, Protocol::OpenaiChat, true, "api.deepseek.com");
+        assert_eq!(req["messages"][0], json!({ "role": "system", "content": "System prompt" }));
+        assert_eq!(req["messages"][1], json!({ "role": "user", "content": "Hi" }));
+        assert_eq!(req["messages"][2]["tool_calls"][0]["function"]["name"], "read");
+        assert_eq!(req["messages"][2]["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "ts1");
+        assert_eq!(req["messages"][3], json!({ "role": "tool", "tool_call_id": "c1", "content": "ok" }));
+        assert_eq!(req["tools"][0]["function"]["name"], "read");
+
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Sure\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig\"}}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":10}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = read_sse_events(SseAdapter::new(Cursor::new(sse), ChatCompletionsTranslator::default()));
+        assert!(events.iter().any(|e| e["type"] == "response.reasoning_text.delta" && e["delta"] == "thinking..."));
+        assert!(events.iter().any(|e| e["type"] == "response.output_text.delta" && e["delta"] == "Sure"));
+        assert!(events.iter().any(|e| e["type"] == "response.output_item.added" && e["item"]["call_id"] == "call_abc"));
+        assert!(events.iter().any(|e| {
+            e["type"] == "response.output_item.done"
+                && e["item"]["type"] == "function_call"
+                && e["item"]["arguments"] == "{\"p\":\"a\"}"
+                && e["item"]["extra_content"]["google"]["thought_signature"] == "sig"
+        }));
+        let completed = events.iter().find(|e| e["type"] == "response.completed").unwrap();
+        assert_eq!(completed["response"]["usage"]["input_tokens"], 80);
+        assert_eq!(completed["response"]["usage"]["output_tokens"], 25);
+        assert_eq!(completed["response"]["usage"]["input_tokens_details"]["cached_tokens"], 10);
+    }
+
+    #[test]
+    fn mock_http_anthropic_models_and_messages_stream() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let lower = req.to_ascii_lowercase();
+                assert!(lower.contains("x-api-key: sk-ant-mock"), "missing x-api-key: {req}");
+                assert!(lower.contains("anthropic-version: 2023-06-01"), "missing anthropic-version: {req}");
+                if req.starts_with("GET /v1/models") {
+                    let body = r#"{"data":[{"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5"}],"has_more":false}"#;
+                    write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                } else if req.starts_with("POST /v1/messages") {
+                    let sse = concat!(
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                    );
+                    write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse).unwrap();
+                } else {
+                    panic!("unexpected request: {req}");
+                }
+            }
+        });
+
+        let cfg = LocalLlm {
+            host: "127.0.0.1".into(),
+            port,
+            path: String::new(),
+            api_key: "sk-ant-mock".into(),
+            format: ApiFormat::Auto, // auto-detected from sk-ant- key
+            ..Default::default()
+        };
+        let models = list(&cfg).unwrap();
+        assert_eq!(models, vec![Model { id: "claude-sonnet-4-5".into(), context: None }]);
+
+        let body = json!({
+            "model": "claude-sonnet-4-5",
+            "instructions": "Help",
+            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ping" }] }]
+        });
+        let events = read_sse_events(open_stream_with(&cfg, &body).unwrap());
+        assert!(events.iter().any(|e| e["type"] == "response.output_text.delta" && e["delta"] == "ok"));
+        assert!(events.iter().any(|e| e["type"] == "response.completed"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mock_http_auto_falls_back_from_responses_404_to_chat_completions() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.starts_with("POST /v1/responses") {
+                    let body = r#"{"error":{"message":"not found"}}"#;
+                    write!(sock, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                } else if req.starts_with("POST /v1/chat/completions") {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"fallback works\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    );
+                    write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse).unwrap();
+                } else {
+                    panic!("unexpected request: {req}");
+                }
+            }
+        });
+
+        let cfg = LocalLlm {
+            host: "127.0.0.1".into(),
+            port,
+            path: "/v1".into(),
+            api_key: String::new(),
+            format: ApiFormat::Auto,
+            ..Default::default()
+        };
+        let body = json!({
+            "model": "llama3",
+            "instructions": "Help",
+            "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]
+        });
+        let events = read_sse_events(open_stream_with(&cfg, &body).unwrap());
+        assert!(events.iter().any(|e| e["type"] == "response.output_text.delta" && e["delta"] == "fallback works"));
+        assert!(events.iter().any(|e| e["type"] == "response.completed"));
+        server.join().unwrap();
     }
 }
 

@@ -654,7 +654,7 @@ fn request(shared: &Shared, tools_on: bool, sub: Option<&Sub>) -> Result<Option<
 /// connection dropped or the server wasn't reachable. Not: a request the server rejected (4xx),
 /// a missing endpoint, a sign-in or a plan's limits.
 fn retryable(e: &str) -> bool {
-    let status = ["Local model server ", "OpenAI "].iter().find_map(|p| {
+    let status = ["API server ", "Local model server ", "OpenAI "].iter().find_map(|p| {
         let rest = e.split_once(p)?.1;
         rest.get(..3).filter(|s| s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse::<u16>().ok())
     });
@@ -674,7 +674,7 @@ pub(super) fn output_budget(window: u64, bytes: usize) -> u64 {
 /// Whether a server refused a request for not fitting its context window.
 fn too_long(e: &str) -> bool {
     let e = e.to_ascii_lowercase();
-    ["context length", "context window", "context_length", "maximum context", "too many tokens", "exceeds the context"].iter().any(|p| e.contains(p))
+    ["context length", "context window", "context_length", "maximum context", "too many tokens", "exceeds the context", "prompt is too long"].iter().any(|p| e.contains(p))
 }
 
 /// The reply size a too-long error says would fit ("…or request at most 27885 reply tokens").
@@ -855,8 +855,8 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
     }
     trace(&json!({ "request": { "bytes": body.to_string().len(), "items": body["input"].as_array().map(Vec::len), "prefix_hash": prefix_hash(&body) } }));
     let reader: Box<dyn std::io::Read + Send> =
-        if shared.local.is_some() { Box::new(crate::local_llm::open_stream(&body)?) } else { Box::new(crate::chatgpt::open_stream(&body)?) };
-    let who = if shared.local.is_some() { "the local model server" } else { "OpenAI" };
+        if shared.local.is_some() { crate::local_llm::open_stream(&body)? } else { Box::new(crate::chatgpt::open_stream(&body)?) };
+    let who = if shared.local.is_some() { "the API server" } else { "OpenAI" };
     trace(&json!({ "headers_ms": started.elapsed().as_millis() as u64 }));
     let (tx, rx) = channel::<Stream>();
     std::thread::spawn(move || {
@@ -1225,13 +1225,14 @@ fn run_calls(shared: &Arc<Shared>, calls: &[Value], sub: Option<&Sub>) {
         } else {
             vec![run_call(shared, &calls[i], sub)]
         };
+        let pictures = shared.local.as_ref().is_none_or(|l| l.is_cloud());
         let items = calls[i..j].iter().zip(outputs).map(|(call, output)| {
             let id = call["call_id"].as_str().unwrap_or_default().to_string();
             let images = shared.pictures.lock().unwrap().remove(&id).unwrap_or_default();
-            if !images.is_empty() && shared.local.is_none() {
+            if !images.is_empty() && pictures {
                 shared.picture_times.lock().unwrap().push((id, std::time::Instant::now()));
             }
-            call_output(&call["call_id"], output, &images, shared.local.is_none())
+            call_output(&call["call_id"], output, &images, pictures)
         });
         push_items(shared, sub, items.collect::<Vec<_>>());
         i = j;
@@ -2211,6 +2212,7 @@ mod tests {
         assert!(too_long(e));
         assert_eq!(reply_room(e), Some(27_885));
         assert!(!too_long("Local model server 200: insufficient memory"));
+        assert!(too_long("API server 400: prompt is too long: 210000 tokens > 200000 maximum"));
     }
 
     #[test]
@@ -2220,9 +2222,14 @@ mod tests {
             "Local model server 200: insufficient memory: the Mac ran out of memory",
             "Local model server 503: loading model",
             "Local model server request failed (502)",
+            "API server 503: service unavailable",
+            "API server 529: overloaded",
+            "API server request failed (502)",
             "couldn't reach the local model server at http://127.0.0.1:8000/v1/responses: Connection refused",
+            "couldn't reach the API server at https://api.anthropic.com/v1/messages: connection reset",
             "the connection to OpenAI dropped",
             "The answer from the local model server stopped before it finished.",
+            "The answer from the API server stopped before it finished.",
             "OpenAI 500: The server had an error",
         ] {
             assert!(retryable(e), "{e}");
@@ -2230,6 +2237,8 @@ mod tests {
         for e in [
             "Local model server 400: context length exceeded",
             "Local model server 404: Not Found — http://x/v1/responses isn't there",
+            "API server 400: anthropic-version: header is required",
+            "API server 401: invalid x-api-key",
             "OpenAI 401: invalid token",
             "OpenAI 429: rate limited",
             "Your ChatGPT plan's limit for winfer is used up (ChatGPT settings → Usage).",

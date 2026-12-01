@@ -144,7 +144,7 @@ impl Root {
             Ok(model) => {
                 let server = winfer_backend::local_llm::address();
                 let shown = if model == "local" { "the server's first model".to_string() } else { model };
-                card = card.child(div().border_t_1().border_color(c.border).px_3().py_2().text_size(px(11.5)).text_color(c.muted).child(format!("Jarvis's model: {shown} at {server}. Change the server under Settings → winfer code → Local models.")));
+                card = card.child(div().border_t_1().border_color(c.border).px_3().py_2().text_size(px(11.5)).text_color(c.muted).child(format!("Jarvis's model: {shown} at {server}. Change the server under Settings → WinferCode → Custom APIs.")));
                             }
             Err(why) => card = card.child(banner(c.warning, IconName::TriangleAlert, why)),
         }

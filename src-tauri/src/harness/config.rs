@@ -45,24 +45,44 @@ pub struct Config {
     /// The model subagents run on, per backend id ("chatgpt", "claude", "codex"); a missing or
     /// empty entry means the main model.
     pub subagents: std::collections::BTreeMap<String, SubagentModel>,
-    /// A local OpenAI-compatible server (`local/<model>`), see local_llm.rs.
+    /// A custom or local API provider (`local/<model>`), see local_llm.rs.
     pub local: LocalLlm,
 }
 
-/// Where a local model server listens (Settings → winfer code → Local models).
+/// Wire protocol spoken with the configured custom/local API server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApiFormat {
+    /// Detect from the endpoint URL and API key (Anthropic, Gemini, OpenAI Chat Completions,
+    /// or OpenAI Responses with automatic fallback to Chat Completions).
+    #[default]
+    Auto,
+    /// Anthropic Messages API (`/v1/messages`, `x-api-key`, `anthropic-version`).
+    Anthropic,
+    /// OpenAI Responses API (`/v1/responses`).
+    OpenaiResponses,
+    /// OpenAI Chat Completions API (`/v1/chat/completions`).
+    OpenaiChat,
+    /// Google Gemini API (via its official OpenAI-compatible `/v1beta/openai` endpoint).
+    Gemini,
+}
+
+/// Where a custom or local model API listens (Settings → WinferCode → Custom APIs).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LocalLlm {
     /// Offer its models in the picker.
     pub enabled: bool,
-    /// Host name or IP, optionally with a scheme (`https://box.lan`).
+    /// Host name, IP, or full base URL (`https://api.anthropic.com`, `http://127.0.0.1:8000/v1`).
     pub host: String,
-    /// 0 = none (the scheme's default).
+    /// 0 = none (the scheme's default, or port embedded in `host`).
     pub port: u16,
-    /// The API's path on the server.
+    /// The API's path on the server (ignored when `host` already carries a path).
     pub path: String,
-    /// Sent as a bearer token when set.
+    /// API key: `x-api-key` for Anthropic, `Authorization: Bearer` for OpenAI/Gemini/compatible.
     pub api_key: String,
+    /// Protocol to speak; `auto` detects from endpoint URL / API key.
+    pub format: ApiFormat,
     /// Tokens; 0 = what the server reports for the model.
     pub context_window: u64,
     /// The thinking levels to offer for its models, as their chat templates name them (Qwen3.8:
@@ -71,8 +91,8 @@ pub struct LocalLlm {
     /// Also pass the level to the chat template (`chat_template_kwargs`), which is where
     /// llama.cpp, oMLX and most MLX servers let a model's template see it.
     pub template_effort: bool,
-    /// Thinking-token caps per level, sent as `thinking_budget` (oMLX enforces it); a level
-    /// without one thinks as long as the model wants.
+    /// Thinking-token caps per level, sent as `thinking_budget` (oMLX enforces it) or
+    /// Anthropic `thinking.budget_tokens`; a level without one thinks as long as the model wants.
     pub thinking_budgets: std::collections::BTreeMap<String, u64>,
     /// Give the models a `web_search` tool when the server searches the web (oMLX).
     pub web_search: bool,
@@ -83,6 +103,7 @@ impl Default for LocalLlm {
         LocalLlm {
             enabled: false,
             host: "127.0.0.1".into(), port: 8000, path: "/v1".into(), api_key: String::new(),
+            format: ApiFormat::Auto,
             context_window: 0,
             efforts: ["none", "low", "medium", "xhigh"].map(String::from).into(),
             template_effort: true,

@@ -18,7 +18,7 @@ pub(super) fn card_description(title: &str) -> String {
     HINTS.get(&format!("card:{title}")).cloned().unwrap_or_default()
 }
 
-pub(super) const BACKENDS: [(&str, &str); 4] = [("chatgpt", "ChatGPT account"), ("claude", "Claude Code"), ("codex", "Codex"), ("local", "Local model")];
+pub(super) const BACKENDS: [(&str, &str); 4] = [("chatgpt", "ChatGPT account"), ("claude", "Claude Code"), ("codex", "Codex"), ("local", "Custom / local API")];
 pub(super) const WINFER_PROVIDER: &str = "winfer";
 
 /// "just now", "5 min ago", "3 h ago", "2 d ago".
@@ -80,12 +80,10 @@ pub(super) struct HarnessPage {
     pub(super) ui: super::settings_code::CodeUi,
 }
 
-/// The text fields of Settings → winfer code → Local models. Edits stay in the fields until one
-/// loses focus, so typing a host doesn't refetch models on every key.
+/// The text fields of Settings → WinferCode → Custom APIs. Edits stay in the fields until one
+/// loses focus, so typing a URL doesn't refetch models on every key.
 pub(super) struct LocalInputs {
-    pub(super) host: Entity<InputState>,
-    pub(super) port: Entity<InputState>,
-    pub(super) path: Entity<InputState>,
+    pub(super) endpoint: Entity<InputState>,
     pub(super) key: Entity<InputState>,
     pub(super) context: Entity<InputState>,
     pub(super) efforts: Entity<InputState>,
@@ -186,12 +184,12 @@ impl Root {
             .detach();
             input
         };
+        let cfg: harness::config::LocalLlm = serde_json::from_value(l.clone()).unwrap_or_default();
+        let endpoint_val = winfer_backend::local_llm::base_url(&cfg);
         let efforts = l["efforts"].as_array().map_or(String::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
         self.harness_page.local = Some(LocalInputs {
-            host: make("127.0.0.1", text("host"), false, window, cx),
-            port: make("none", number("port"), false, window, cx),
-            path: make("/v1", text("path"), false, window, cx),
-            key: make("none", text("apiKey"), true, window, cx),
+            endpoint: make("https://api.anthropic.com or http://127.0.0.1:8000/v1", endpoint_val, false, window, cx),
+            key: make("API key", text("apiKey"), true, window, cx),
             context: make("Automatic", number("contextWindow"), false, window, cx),
             efforts: make("none", efforts, false, window, cx),
             budgets: HashMap::new(),
@@ -203,9 +201,10 @@ impl Root {
         let (Some(st), Some(inp)) = (self.harness_page.settings.as_ref(), self.harness_page.local.as_ref()) else { return Value::Null };
         let mut l = st["local"].clone();
         let get = |e: &Entity<InputState>| e.read(cx).value().to_string();
-        l["host"] = json!(get(&inp.host).trim());
-        l["port"] = json!(digits(&get(&inp.port)).min(65535));
-        l["path"] = json!(get(&inp.path).trim());
+        let (host, port, path) = winfer_backend::local_llm::parse_endpoint(&get(&inp.endpoint));
+        l["host"] = json!(host);
+        l["port"] = json!(port);
+        l["path"] = json!(path);
         l["apiKey"] = json!(get(&inp.key).trim());
         l["contextWindow"] = json!(digits(&get(&inp.context)));
         l["efforts"] = json!(parse_efforts(&get(&inp.efforts)));
@@ -240,6 +239,8 @@ impl Root {
     pub(super) fn test_local(&mut self, cx: &mut Context<Self>) {
         let draft = self.local_draft(None, cx);
         let Ok(local) = serde_json::from_value::<harness::config::LocalLlm>(draft) else { return };
+        let provider = winfer_backend::local_llm::provider_label(&local);
+        let addr = winfer_backend::local_llm::base_url(&local);
         self.harness_page.local_testing = true;
         self.harness_page.local_test = None;
         cx.notify();
@@ -251,6 +252,22 @@ impl Root {
                     if models.is_empty() {
                         return Err("Connected, but the server lists no models.".to_string());
                     }
+                    let discovered: Vec<Value> = models
+                        .iter()
+                        .map(|m| {
+                            json!({
+                                "spec": format!("local/{}", m.id),
+                                "label": m.id,
+                                "detail": match m.context {
+                                    Some(c) => format!("{provider} · {addr} · {}k context · winfer tools", c / 1000),
+                                    None => format!("{provider} · {addr} · winfer tools"),
+                                },
+                            })
+                        })
+                        .collect();
+                    let list_ref = this.harness_page.models.get_or_insert_with(Vec::new);
+                    list_ref.retain(|m| !m["spec"].as_str().is_some_and(|s| s.starts_with("local/")));
+                    list_ref.extend(discovered);
                     let list: Vec<String> = models.iter().map(|m| m.context.map_or(m.id.clone(), |c| format!("{} ({}k)", m.id, (c as f64 / 1000.0).round()))).collect();
                     Ok(format!("Connected · {}", list.join(", ")))
                 }));

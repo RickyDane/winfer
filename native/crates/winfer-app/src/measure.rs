@@ -2,7 +2,7 @@
 //! Jarvis's tools (docs/plans/jarvis-desktop.md 2.11). A fixed set of requests, German and
 //! English, each asked once through the server's Responses API as the conductor asks it; reports
 //! whether the expected tool was called with the expected arguments, and how long it took.
-//! Against the server configured in Settings → winfer code → Local models.
+//! Against the server configured in Settings → WinferCode → Custom APIs.
 
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -104,7 +104,7 @@ pub fn run(args: &[String]) -> i32 {
     net_lock::set_locked(true);
     let server = Config::load().local;
     if !server.enabled {
-        return fail("turn on Settings → winfer code → Local models first");
+        return fail("turn on Settings → WinferCode → Custom APIs first");
     }
     let mut model = args.first().map_or_else(String::new, |a| a.strip_prefix("local/").unwrap_or(a).to_string());
     if model == "local" {
