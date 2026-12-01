@@ -3,14 +3,16 @@
 
 use super::{Act, Link};
 use crate::code::media::Shown;
-use crate::desktop::cards::{Content, Kind, PADDING};
+use crate::desktop::cards::{CardBriefing, Content, Kind, PADDING, card_briefing};
 use crate::theme::{self, Colors};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use winfer_backend::media::HtmlSpec;
 use winfer_backend::viz::Report;
@@ -47,11 +49,29 @@ pub(super) fn desktop_html_page(html: &str, c: &Colors, sans: &str, mono: &str) 
 /// The content, read once.
 enum Body {
     Chart(Report),
+    Card(CardBriefing),
     Image(Shown),
     Html(HtmlSpec),
     Web(String),
     Text(SharedString),
     Broken(String),
+}
+
+// Translucent dark-navy HUD glass palette matching Jarvis's cyan orb and projection rays.
+const HUD_SCRIM: Hsla = Hsla { h: 0.59, s: 0.48, l: 0.07, a: 0.80 };
+const HUD_CHIP_BG: Hsla = Hsla { h: 0.57, s: 0.52, l: 0.14, a: 0.62 };
+const HUD_TITLE: Hsla = Hsla { h: 0.55, s: 0.28, l: 0.95, a: 0.98 };
+const HUD_BODY: Hsla = Hsla { h: 0.56, s: 0.18, l: 0.89, a: 0.96 };
+const HUD_LABEL: Hsla = Hsla { h: 0.55, s: 0.30, l: 0.68, a: 0.88 };
+fn hud_cyan(a: f32) -> Hsla { Hsla { h: 0.53, s: 0.96, l: 0.72, a: a.clamp(0.0, 1.0) } }
+
+/// Markdown table styling tuned for the translucent dark-navy HUD briefing surface.
+fn hud_md_style() -> TextViewStyle {
+    let mut table = StyleRefinement::default().bg(gpui::transparent_black());
+    table.border_color = Some(hud_cyan(0.24));
+    let mut head = StyleRefinement::default().bg(HUD_CHIP_BG).text_color(hud_cyan(0.88));
+    head.text.font_weight = Some(FontWeight::MEDIUM);
+    TextViewStyle::default().table(table).table_head(head)
 }
 
 const DRAW_IN_MS: f32 = 1200.0;
@@ -98,7 +118,8 @@ fn body_of(content: &Content) -> Body {
             let label = file.as_ref().and_then(|f| f.file_name()).map_or_else(|| "The image".into(), |n| n.to_string_lossy().into_owned());
             Body::Image(Shown { file: file.filter(|f| f.is_file()), url: None, caption: text("caption"), alt: text("alt"), label })
         }
-        Kind::Card | Kind::Text => Body::Text(text("text").unwrap_or_default().into()),
+        Kind::Card => Body::Card(card_briefing(&content.spec)),
+        Kind::Text => Body::Text(text("text").unwrap_or_default().into()),
     }
 }
 
@@ -114,15 +135,36 @@ pub(super) struct CardView {
 }
 
 /// The live page of an HTML card: a webview laid over the card's body.
-#[derive(Default)]
 struct LiveWeb {
     webview: Option<wry::WebView>,
     starting: bool,
     failed: Option<String>,
     /// The page (with the theme) it shows.
     loaded: Option<String>,
+    /// Permits one sandboxed `load_html` navigation when initially loading or reloading an HTML
+    /// card in place, while keeping all page-initiated navigations blocked.
+    allow_reload: Arc<AtomicBool>,
     bounds: Bounds<Pixels>,
     placed: Option<Bounds<Pixels>>,
+}
+
+impl Default for LiveWeb {
+    fn default() -> Self {
+        Self {
+            webview: None,
+            starting: false,
+            failed: None,
+            loaded: None,
+            allow_reload: Arc::new(AtomicBool::new(true)),
+            bounds: Bounds::default(),
+            placed: None,
+        }
+    }
+}
+
+/// Consumes one permitted HTML load/reload in the sandboxed webview navigation handler.
+fn permit_html_navigation(gate: &AtomicBool) -> bool {
+    gate.swap(false, Ordering::SeqCst)
 }
 
 /// The card window's raw handle, so the webview can be built while nothing borrows the window.
@@ -147,7 +189,8 @@ impl CardView {
                 let kind_changed = self.model.content.kind != model.content.kind;
                 self.body = body_of(&model.content);
                 if kind_changed || !matches!(self.body, Body::Html(_) | Body::Web(_)) {
-                    self.web = LiveWeb::default();
+                    let bounds = self.web.bounds;
+                    self.web = LiveWeb { bounds, ..LiveWeb::default() };
                 } else {
                     self.web.failed = None;
                 }
@@ -202,6 +245,7 @@ impl CardView {
         if let Some(webview) = &self.web.webview {
             if self.web.loaded.as_ref() != Some(&target_key) {
                 if let Some(page) = &html_page {
+                    self.web.allow_reload.store(true, Ordering::SeqCst);
                     let _ = webview.load_html(page);
                 } else if let Some(url) = &live_url {
                     let _ = webview.load_url(url);
@@ -215,6 +259,8 @@ impl CardView {
         }
         self.web.starting = true;
         let transparent = html_page.is_some();
+        let allow_reload = Arc::new(AtomicBool::new(true));
+        let nav_allow = allow_reload.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Ok((parent, native)) = cx.update(|window, _| {
                 (
@@ -227,11 +273,11 @@ impl CardView {
             let built = parent.map_err(|e| e.to_string()).and_then(|parent| {
                 let bounds = wry::Rect { position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(), size: wry::dpi::LogicalSize::new(1.0, 1.0).into() };
                 let builder = if let Some(page) = html_page {
-                    // Sandboxed as in the chat (the page's own CSP): never navigates away or opens windows.
-                    let first = std::sync::atomic::AtomicBool::new(true);
+                    // Sandboxed as in the chat (the page's own CSP): never navigates away or opens
+                    // windows, while permitting explicit in-place `load_html` reloads via `nav_allow`.
                     wry::WebViewBuilder::new()
                         .with_html(page)
-                        .with_navigation_handler(move |_| first.swap(false, std::sync::atomic::Ordering::SeqCst))
+                        .with_navigation_handler(move |_| permit_html_navigation(&nav_allow))
                         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                         .with_transparent(true)
                         .with_background_color((0, 0, 0, 0))
@@ -261,6 +307,7 @@ impl CardView {
                             let _ = webview.set_background_color((0, 0, 0, 0));
                         }
                         this.web.webview = Some(webview);
+                        this.web.allow_reload = allow_reload;
                         this.web.loaded = Some(target_key);
                         if let Some(native) = native {
                             let show_controls = !(this.model.fullscreen || this.model.click_through);
@@ -407,6 +454,107 @@ impl CardView {
             .into_any_element()
     }
 
+    /// A J.A.R.V.I.S. HUD technical/scientific briefing card: translucent dark-navy glass scrim,
+    /// subtle cyan top/left accent hairlines, optional monospace category `tag` and `metrics` row,
+    /// and crisp readable markdown prose.
+    fn hud_card_view(&self, key: String, briefing: &CardBriefing, cx: &mut Context<Self>) -> AnyElement {
+        let mono = crate::fonts::mono(cx);
+        let has_header = briefing.tag.is_some() || briefing.title.is_some() || !briefing.metrics.is_empty();
+        let has_body = !briefing.text.is_empty();
+        let tag_row = briefing.tag.as_ref().map(|tag| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .font_family(mono.clone())
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hud_cyan(0.92))
+                .child(div().w(px(5.0)).h(px(5.0)).rounded_full().flex_shrink_0().bg(hud_cyan(0.95)))
+                .child(tag.to_uppercase())
+        });
+        let title_row = briefing.title.as_ref().map(|title| {
+            div()
+                .text_size(px(15.0))
+                .line_height(relative(1.25))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(HUD_TITLE)
+                .child(title.clone())
+        });
+        let metrics_row = (!briefing.metrics.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1p5()
+                .pt_0p5()
+                .children(briefing.metrics.iter().map(|m| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(HUD_CHIP_BG)
+                        .border_1()
+                        .border_color(hud_cyan(0.24))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(9.5))
+                                .line_height(relative(1.2))
+                                .text_color(HUD_LABEL)
+                                .child(m.label.to_uppercase()),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(12.0))
+                                .line_height(relative(1.25))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hud_cyan(0.98))
+                                .child(m.value.clone()),
+                        )
+                }))
+        });
+        let divider = (has_header && has_body).then(|| div().w_full().h(px(1.0)).bg(hud_cyan(0.18)));
+        let body = has_body.then(|| {
+            div()
+                .w_full()
+                .text_size(px(13.0))
+                .line_height(relative(1.48))
+                .text_color(HUD_BODY)
+                .child(TextView::markdown(SharedString::from(key), SharedString::from(briefing.text.clone())).style(hud_md_style()).selectable(true))
+        });
+        div()
+            .relative()
+            .w_full()
+            .overflow_hidden()
+            .rounded_lg()
+            .bg(HUD_SCRIM)
+            .border_1()
+            .border_color(hud_cyan(0.28))
+            // Subtle cyan top and left HUD projection accent hairlines.
+            .child(div().absolute().top_0().left_0().right_0().h(px(1.5)).bg(hud_cyan(0.62)))
+            .child(div().absolute().top_0().bottom_0().left_0().w(px(2.0)).bg(hud_cyan(0.55)))
+            .child(
+                div()
+                    .w_full()
+                    .pl_3p5()
+                    .pr_3()
+                    .py_2p5()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .children(tag_row)
+                    .children(title_row)
+                    .children(metrics_row)
+                    .children(divider)
+                    .children(body),
+            )
+            .into_any_element()
+    }
+
     fn content(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let width = (self.model.width - 2.0 * PADDING as f32 - 2.0).max(120.0);
         let key = format!("desktop-card-{}", self.id);
@@ -417,6 +565,7 @@ impl CardView {
                     .child(crate::ui::viz::report(&style, &key, std::slice::from_ref(report)))
                     .into_any_element()
             }
+            Body::Card(briefing) => self.hud_card_view(key, briefing, cx),
             Body::Image(shown) => self.image_view(c, shown, cx),
             Body::Html(_) | Body::Web(_) => div().into_any_element(),
             Body::Text(markdown) => {
@@ -581,8 +730,60 @@ impl Render for CardView {
 
 #[cfg(test)]
 mod tests {
-    use super::{DRAW_IN_MS, FxPoint, Kind, body_scrolls, desktop_html_page, draw_phase, perimeter_point};
+    use super::{Body, DRAW_IN_MS, FxPoint, HUD_SCRIM, Kind, body_of, body_scrolls, desktop_html_page, draw_phase, perimeter_point, permit_html_navigation};
+    use crate::desktop::cards::{CardMetric, Content};
     use crate::theme;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn html_webview_reload_gate_allows_in_place_reloads_while_blocking_external_nav() {
+        let gate = AtomicBool::new(true);
+        // Initial load is permitted, then immediately locked against page-initiated navigation.
+        assert!(permit_html_navigation(&gate));
+        assert!(!permit_html_navigation(&gate));
+        // Re-arming for an in-place revision allows exactly one reload, then re-locks.
+        gate.store(true, Ordering::SeqCst);
+        assert!(permit_html_navigation(&gate));
+        assert!(!permit_html_navigation(&gate));
+    }
+
+    #[test]
+    fn card_body_extracts_hud_briefing_and_preserves_legacy_text() {
+        let rich = Content::new(
+            Kind::Card,
+            &json!({
+                "title": "TLS 1.3 Handshake",
+                "tag": "NETWORKING · TLS 1.3",
+                "metrics": [{ "label": "RTT", "value": "1-RTT" }],
+                "text": "Ephemeral Diffie-Hellman key exchange establishes forward secrecy on the first flight."
+            }),
+        )
+        .unwrap();
+        match body_of(&rich) {
+            Body::Card(b) => {
+                assert_eq!(b.title.as_deref(), Some("TLS 1.3 Handshake"));
+                assert_eq!(b.tag.as_deref(), Some("NETWORKING · TLS 1.3"));
+                assert_eq!(b.metrics, vec![CardMetric { label: "RTT".into(), value: "1-RTT".into() }]);
+                assert!(b.text.contains("forward secrecy"));
+            }
+            _ => panic!("expected Body::Card"),
+        }
+
+        let legacy = Content::new(Kind::Card, &json!({ "title": "Reminder", "text": "Standup at 10:00" })).unwrap();
+        match body_of(&legacy) {
+            Body::Card(b) => {
+                assert_eq!(b.title.as_deref(), Some("Reminder"));
+                assert!(b.tag.is_none() && b.metrics.is_empty());
+                assert_eq!(b.text, "Standup at 10:00");
+            }
+            _ => panic!("expected Body::Card for legacy Kind::Card"),
+        }
+
+        let note = Content::new(Kind::Text, &json!("Quick note")).unwrap();
+        assert!(matches!(body_of(&note), Body::Text(t) if t.as_ref() == "Quick note"));
+        const { assert!(HUD_SCRIM.a > 0.5 && HUD_SCRIM.a < 1.0) };
+    }
 
     #[test]
     fn image_html_and_web_cards_fill_body_without_scroll_container() {
