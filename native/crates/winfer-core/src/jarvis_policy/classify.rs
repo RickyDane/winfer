@@ -730,6 +730,7 @@ mod tests {
             (tool_in("browser_file_upload", json!({ "paths": ["/Users/me/a.pdf"] }), page("https://x.example", "")), A::Send),
             (tool_in("browser_file_upload", json!({}), page("https://x.example", "")), A::Safe),
             (tool_in("browser_evaluate", json!({ "function": "() => 1" }), page("https://x.example", "")), A::Uncertain),
+            (tool_in("browser_run_code_unsafe", json!({ "code": "async (page) => 1" }), page("about:blank", "")), A::Uncertain),
             (tool_in("browser_handle_dialog", json!({ "accept": true }), page("https://x.example", "")), A::Uncertain),
             (tool("browser_snapshot", json!({})), A::Safe),
         ];

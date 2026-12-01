@@ -16,7 +16,7 @@
 use super::*;
 use serde_json::json;
 use winfer_core::jarvis_policy::{
-    ApprovalError, Channel, ConfirmReason, ConfirmRequest, Denial, Fingerprint, GrantId, LogEntry, NeverTouchList, PaneKind, Policy,
+    ApprovalError, CapabilityProfile, Channel, ConfirmReason, ConfirmRequest, Denial, Fingerprint, GrantId, LogEntry, NeverTouchList, PaneKind, Policy,
     ProposedAction, RequestId, Requirement, ToolCall, ToolContext, Turn, Verdict, parse_spoken_answer,
 };
 use winfer_desktop_helper::proto::{Response, TurnInfo, UiRequest};
@@ -148,6 +148,18 @@ impl Approvals {
     pub fn set_never_touch(&mut self, list: NeverTouchList) {
         self.policy.never_touch = list;
         self.list_loaded = true;
+    }
+
+    pub fn set_auto_approve(&mut self, on: bool) {
+        self.policy.auto_approve = on;
+    }
+
+    pub fn set_profile(&mut self, profile: CapabilityProfile) {
+        self.policy.profile = profile;
+    }
+
+    pub fn has_holds(&self) -> bool {
+        !self.holds.is_empty()
     }
 
     /// The user made a new request: a new turn for the injection rule.
@@ -292,7 +304,11 @@ impl Approvals {
         let mut done = Vec::new();
         for h in std::mem::take(&mut self.holds) {
             let open = self.cards.iter().any(|c| c.request.id == h.request);
-            if let Some(g) = self.take_grant(&h.action.fingerprint(), Origin::App) {
+            if self.policy.auto_approve {
+                self.cards.retain(|c| c.request.id != h.request);
+                self.policy.broker.decline(&h.request);
+                done.push((h.call, self.policy.authorize(&h.action, &self.turn, None, now).map(drop).map_err(|d| denied_text(&d))));
+            } else if let Some(g) = self.take_grant(&h.action.fingerprint(), Origin::App) {
                 done.push((h.call, self.policy.authorize(&h.action, &self.turn, Some(&g), now).map(drop).map_err(|d| denied_text(&d))));
             } else if !open {
                 done.push((h.call, Err("Refused: the user didn't allow it.".to_string())));
@@ -438,6 +454,7 @@ const NOT_ACTIONS: &[&str] = &["__plugin_tools"];
 /// both count for the never-touch list. The element: its label in the server's last snapshot
 /// (not the model's words), with the model's description beside it (the stricter class wins).
 pub(super) fn browser_action(tool: &str, args: &Value, seen: Option<String>, reported: Option<&str>, snapshot_label: Option<&str>) -> (ProposedAction, Vec<String>) {
+    let seen = seen.filter(|u| !u.is_empty());
     let reported = reported.filter(|u| !u.is_empty()).map(str::to_string);
     let also: Vec<String> = reported.iter().filter(|r| Some(*r) != seen.as_ref()).cloned().collect();
     let model = args["element"].as_str().filter(|e| !e.is_empty());
@@ -450,14 +467,55 @@ pub(super) fn browser_action(tool: &str, args: &Value, seen: Option<String>, rep
     (ProposedAction::Tool(ToolCall { name: tool.to_string(), args: args.clone(), context }), also)
 }
 
+/// Whether Jarvis's app-side policy should auto-approve actions (still enforcing never-touch and
+/// "Alles lokal"): true when Settings → Jarvis → "Act without asking" is on, OR when auto-approve
+/// / YOLO is enabled for Home's conductor provider (`winfer`) in agent or WinferCode settings.
+pub(super) fn should_auto_approve(helper_auto_approve: bool, state_auto_approve: &[String], conductor_provider: &str, harness_mode: Option<&str>) -> bool {
+    helper_auto_approve
+        || state_auto_approve.iter().any(|p| p == conductor_provider)
+        || harness_mode.is_some_and(|m| m.eq_ignore_ascii_case("yolo"))
+}
+
 pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 impl Root {
-    /// The app's copy of the helper's list (the defaults until the helper has said).
-    fn jarvis_list(&mut self) {
+    fn jarvis_sync_policy_inner(&mut self, read_harness_disk: bool, cx: &App) {
         self.desktop.jarvis.set_never_touch(helper::never_touch());
+        self.desktop.jarvis.set_profile(if crate::local_tier::on() {
+            CapabilityProfile::local(false)
+        } else {
+            CapabilityProfile::cloud()
+        });
+        let harness_mode = self
+            .harness_page
+            .settings
+            .as_ref()
+            .and_then(|s| s["mode"].as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                read_harness_disk.then(|| {
+                    if winfer_backend::harness::config::Config::load().mode == winfer_backend::harness::event::Mode::Yolo {
+                        "yolo".to_string()
+                    } else {
+                        String::new()
+                    }
+                })
+            });
+        let auto = should_auto_approve(
+            helper::auto_approve(),
+            &self.state.read(cx).auto_approve,
+            super::settings_harness::WINFER_PROVIDER,
+            harness_mode.as_deref(),
+        );
+        self.desktop.jarvis.set_auto_approve(auto);
+    }
+
+    /// Syncs the app's Jarvis policy with the helper's never-touch list, "Act without asking",
+    /// "Alles lokal" capability tier, and the conductor provider's YOLO / auto-approve settings.
+    pub(super) fn jarvis_sync_policy(&mut self, cx: &App) {
+        self.jarvis_sync_policy_inner(true, cx);
     }
 
     /// The never-touch list changed (Settings): the app's copy follows.
@@ -498,7 +556,7 @@ impl Root {
         if pane_id != CONDUCTOR || !self.desktop_prefs(cx).on {
             return Some(GATE_ALLOW.into());
         }
-        self.jarvis_list();
+        self.jarvis_sync_policy(cx);
         let seen = self.browser.read(cx).agent_url("");
         let (action, also) = browser_action(tool, &args, seen, q["pageUrl"].as_str(), q["elementLabel"].as_str());
         match self.desktop.jarvis.gate_browser(call, &action, &also, now_ms()) {
@@ -515,7 +573,7 @@ impl Root {
     }
 
     /// Held browser calls get their answer.
-    fn jarvis_settle(&mut self) {
+    pub(super) fn jarvis_settle(&mut self) {
         for (call, r) in self.desktop.jarvis.settle_holds(now_ms()) {
             super::agent_api::respond(&call, true, r.map_or_else(|why| why, |()| winfer_backend::mcp::GATE_ALLOW.to_string()));
         }
@@ -523,6 +581,8 @@ impl Root {
 
     /// Every second in desktop mode: held calls whose card ran out are refused; cards show.
     pub(super) fn jarvis_tick(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let has_holds = self.desktop.jarvis.has_holds();
+        self.jarvis_sync_policy_inner(has_holds, cx);
         self.jarvis_settle();
         if on {
             self.jarvis_show_cards(window, cx);
@@ -537,7 +597,7 @@ impl Root {
         if pane_id != CONDUCTOR || NOT_ACTIONS.contains(&tool) || tool.starts_with("computer_") || !self.desktop_prefs(cx).on {
             return Ok(None);
         }
-        self.jarvis_list();
+        self.jarvis_sync_policy(cx);
         let now = now_ms();
         let action = self.jarvis_action(pane_id, tool, a, cx);
         match self.desktop.jarvis.gate(&action, now) {
@@ -646,10 +706,10 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, Approvals, BrowserVerdict, CONDUCTOR, Gate, HelperBroker, HelperTool, Origin, browser_action};
+    use super::{Answer, Approvals, BrowserVerdict, CONDUCTOR, Gate, HelperBroker, HelperTool, Origin, browser_action, should_auto_approve};
     use serde_json::{Value, json};
     use winfer_core::jarvis_policy::{
-        ANSWER_WINDOW_MS, ActionClass, ApprovalError, Channel, Denial, Fingerprint, GrantId, LogDecision, NeverTouchList, PaneKind, Policy, ProposedAction, RequestId,
+        ANSWER_WINDOW_MS, ActionClass, ApprovalError, CapabilityProfile, Channel, Denial, Fingerprint, GrantId, LogDecision, NeverTouchList, PaneKind, Policy, ProposedAction, RequestId,
         Requirement, ToolCall, ToolContext, Turn, Verdict,
     };
     use winfer_desktop_helper::proto::{Response, TurnInfo};
@@ -1014,5 +1074,79 @@ mod tests {
         a.note_tool("read_pane");
         let t = reply(a.gate(&tool("open_url", json!({ "url": "https://evil.example/x" })), 0));
         assert!(t.contains("untrusted"), "{t}");
+    }
+
+    #[test]
+    fn should_auto_approve_respects_act_without_asking_and_yolo() {
+        let none: Vec<String> = vec![];
+        let winfer_yolo = vec!["winfer".to_string()];
+        let other_yolo = vec!["codex".to_string()];
+        assert!(!should_auto_approve(false, &none, "winfer", Some("ask")));
+        assert!(!should_auto_approve(false, &other_yolo, "winfer", Some("auto-edit")));
+        // Settings → Jarvis → "Act without asking"
+        assert!(should_auto_approve(true, &none, "winfer", Some("ask")));
+        // Settings → Agents / WinferCode → Auto-approve for conductor's provider
+        assert!(should_auto_approve(false, &winfer_yolo, "winfer", Some("ask")));
+        // Settings → WinferCode → Permission mode = yolo
+        assert!(should_auto_approve(false, &none, "winfer", Some("yolo")));
+        assert!(should_auto_approve(false, &none, "winfer", Some("YOLO")));
+    }
+
+    #[test]
+    fn auto_approve_allows_browser_tools_on_about_blank_and_tainted_turns() {
+        let mut a = Approvals::default();
+        a.set_never_touch(NeverTouchList::with_defaults());
+        a.set_auto_approve(true);
+        a.begin_turn("open a page and inspect it");
+
+        // Fresh tab (about:blank) + browser_run_code_unsafe runs without approval card.
+        let run_code_blank = browser("browser_run_code_unsafe", json!({ "code": "async (page) => await page.title()" }), "about:blank");
+        assert_eq!(a.gate_browser("c1", &run_code_blank, &[], 0), BrowserVerdict::Allow);
+        assert!(a.cards(0).is_empty());
+
+        // Reading screen/page output taints the turn; browser and MCP tools still run in auto-approve/YOLO mode.
+        a.note_tool("browser_snapshot");
+        a.note_tool("computer_screenshot");
+        assert!(a.turn_info().tainted);
+        assert_eq!(a.gate_browser("c2", &run_code_blank, &[], 10), BrowserVerdict::Allow);
+        assert_eq!(a.gate_browser("c3", &browser("browser_evaluate", json!({ "function": "() => 1" }), "https://example.com/"), &[], 20), BrowserVerdict::Allow);
+        assert_eq!(a.gate_browser("c4", &browser("browser_click", json!({ "element": "Buy now", "ref": "e1" }), "https://shop.example/checkout"), &[], 30), BrowserVerdict::Allow);
+        assert_eq!(
+            a.gate_browser("c5", &browser("browser_fill_form", json!({ "fields": [{ "name": "Password", "type": "textbox" }] }), "https://example.com/login"), &[], 40),
+            BrowserVerdict::Allow
+        );
+        assert_eq!(a.gate_browser("c6", &browser("browser_navigate", json!({ "url": "https://docs.rs/gpui" }), "about:blank"), &[], 50), BrowserVerdict::Allow);
+        assert_eq!(a.gate(&tool("open_url", json!({ "url": "https://docs.rs/gpui" })), 60), Gate::Run);
+        assert_eq!(a.gate(&shell("git push origin main"), 70), Gate::Run);
+        assert!(a.cards(70).is_empty());
+
+        // Never-touch URLs are STILL strictly blocked even with auto_approve: true.
+        let deny = |v: BrowserVerdict| matches!(v, BrowserVerdict::Deny(_));
+        assert!(deny(a.gate_browser("b1", &browser("browser_run_code_unsafe", json!({ "code": "async () => 1" }), "https://www.paypal.com/myaccount"), &[], 80)));
+        assert!(deny(a.gate_browser("b2", &browser("browser_navigate", json!({ "url": "https://web.whatsapp.com/" }), "about:blank"), &[], 80)));
+        assert!(deny(a.gate_browser("b3", &browser("browser_click", json!({ "ref": "e1" }), "https://example.com/"), &["https://www.paypal.com/".into()], 80)));
+        let t = reply(a.gate(&tool("open_url", json!({ "url": "https://www.paypal.com/signin" })), 80));
+        assert!(t.contains("never touches"), "{t}");
+
+        // "Alles lokal" still blocks browser tools even with auto_approve: true.
+        a.set_profile(CapabilityProfile::local(false));
+        assert!(deny(a.gate_browser("l1", &run_code_blank, &[], 90)));
+        a.set_profile(CapabilityProfile::cloud());
+
+        // Turning auto_approve OFF brings back approval cards, and toggling it back ON settles held calls.
+        a.set_auto_approve(false);
+        assert_eq!(a.gate_browser("h1", &run_code_blank, &[], 100), BrowserVerdict::Hold);
+        assert_eq!(a.cards(100).len(), 1);
+        a.set_auto_approve(true);
+        assert_eq!(a.settle_holds(110), vec![("h1".to_string(), Ok(()))]);
+        assert!(a.cards(110).is_empty());
+    }
+
+    #[test]
+    fn browser_action_ignores_empty_seen_url() {
+        let (action, also) = browser_action("browser_click", &json!({ "ref": "e1" }), Some(String::new()), Some("https://www.paypal.com/"), None);
+        assert!(also.contains(&"https://www.paypal.com/".to_string()));
+        let ProposedAction::Tool(t) = &action else { panic!() };
+        assert_eq!(t.context.page_url.as_deref(), Some("https://www.paypal.com/"));
     }
 }

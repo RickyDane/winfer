@@ -111,6 +111,8 @@ impl Root {
                 if let Ok(Response::Log { entries }) = log {
                     p.helper_log = entries;
                 }
+                this.jarvis_sync_policy(cx);
+                this.jarvis_settle();
                 cx.notify();
             });
         })
@@ -122,17 +124,19 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let r = backend::background(move || helper::with(|c| c.ui().send(UiRequest::SetAutoApprove { on }))).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
-                let p = &mut this.desktop.jarvis_page;
                 match r {
                     Ok(Response::Ok) => {
-                        if let Some(st) = p.info.status.as_mut() {
+                        helper::remember_auto_approve(on);
+                        if let Some(st) = this.desktop.jarvis_page.info.status.as_mut() {
                             st.auto_approve = on;
                         }
-                        p.error = None;
+                        this.desktop.jarvis_page.error = None;
+                        this.jarvis_sync_policy(cx);
+                        this.jarvis_settle();
                     }
-                    Ok(Response::Error { message }) => p.error = Some(message),
-                    Ok(other) => p.error = Some(format!("unexpected answer: {other:?}")),
-                    Err(e) => p.error = Some(e),
+                    Ok(Response::Error { message }) => this.desktop.jarvis_page.error = Some(message),
+                    Ok(other) => this.desktop.jarvis_page.error = Some(format!("unexpected answer: {other:?}")),
+                    Err(e) => this.desktop.jarvis_page.error = Some(e),
                 }
                 cx.notify();
             });
@@ -324,7 +328,7 @@ impl Root {
         let pause = self.pause_on_input(cx);
         let pause_toggle = self.toggle("jarvis-pause-on-input", pause, c, cx, move |this, cx| this.set_pause_on_input(!pause, cx));
         let acting = panel(c).overflow_hidden()
-            .child(row(c, "Act without asking", Some("Actions you asked for (sending, buying, merging, deleting files) run without a card or a spoken yes. It still asks when an action seems to come from a web page or screen text rather than from you, and never touches the apps and sites below.".into()), auto_toggle))
+            .child(row(c, "Act without asking", Some("Actions (browser use, sending, buying, merging, deleting files) run without a card or a spoken yes. It still never touches the apps and sites below.".into()), auto_toggle))
             .child(row(c, "Pause when I use mouse or keyboard", Some("Jarvis waits about 3 s after your own input before it goes on. Off: it keeps going while you work; Esc or Stop still ends it.".into()), pause_toggle).border_t_1().border_color(c.border));
         div().flex().flex_col().gap_3()
             .children(error)

@@ -300,6 +300,7 @@ impl Root {
                 self.toast(format!("These global shortcuts are taken by another app: {}", taken.join(", ")), cx);
             }
         }
+        let just_enabled = prefs.on && !self.desktop.active;
         if prefs.on != self.desktop.active {
             self.desktop.active = prefs.on;
             if prefs.on {
@@ -333,8 +334,8 @@ impl Root {
         if second {
             self.jarvis_tick(prefs.on, window, cx);
         }
-        // A desktop helper that crashed comes back (if it ran before).
-        if prefs.on && self.desktop.ticks.is_multiple_of(5 * (1000 / TICK.as_millis()) as u32) {
+        // A desktop helper that crashed comes back (if it ran before), and syncs list + status immediately on entry.
+        if prefs.on && (just_enabled || self.desktop.ticks == 1 || self.desktop.ticks.is_multiple_of(5 * (1000 / TICK.as_millis()) as u32)) {
             static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 std::thread::spawn(|| {

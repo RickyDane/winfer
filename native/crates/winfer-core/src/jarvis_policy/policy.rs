@@ -58,8 +58,9 @@ pub struct Policy {
     pub profile: CapabilityProfile,
     pub broker: ApprovalBroker,
     pub log: ActionLog,
-    /// The user's "act without asking": the yes-rule list (4.1) doesn't ask. Actions that seem to
-    /// come from untrusted content (4.4) and the never-touch list still apply.
+    /// The user's "act without asking" / YOLO mode: skips confirmation prompts (both class rules
+    /// and untrusted-turn prompts). The never-touch list and capability tier ("Alles lokal") still
+    /// strictly apply.
     pub auto_approve: bool,
 }
 
@@ -79,7 +80,9 @@ impl Policy {
         }
         .map_err(Denial::NotOffered)?;
         let a = classify(action);
-        let reason = if a.class.requirement().is_some() && !self.auto_approve {
+        let reason = if self.auto_approve {
+            None
+        } else if a.class.requirement().is_some() {
             Some(ConfirmReason::Class(a.class))
         } else if a.effect == Effect::Change && turn.is_tainted() && !turn.derives(action) {
             Some(ConfirmReason::Untrusted)
@@ -182,8 +185,8 @@ impl Policy {
                     return Some(b);
                 }
                 if t.name.starts_with("browser_") && !matches!(t.name.as_str(), "browser_navigate" | "browser_tabs" | "browser_close" | "browser_resize" | "browser_navigate_back") {
-                    // Browser tools need the page they act on; unknown counts as unreadable.
-                    let Some(page) = t.context.page_url.as_deref() else {
+                    // Browser tools need the page they act on; unknown or empty counts as unreadable.
+                    let Some(page) = t.context.page_url.as_deref().filter(|p| !p.trim().is_empty()) else {
                         return Some(BlockReason { kind: super::BlockKind::UnreadableUrl, reason: "the browser page's address isn't known".into() });
                     };
                     if let Some(b) = self.never_touch.check_url(page) {
@@ -333,8 +336,16 @@ mod tests {
         assert!(p.authorize(&evil, &turn, Some(&g.id), 3).is_err());
     }
 
+    fn browser(name: &str, args: Value, page_url: Option<&str>) -> ProposedAction {
+        ProposedAction::Tool(ToolCall {
+            name: name.into(),
+            args,
+            context: ToolContext { page_url: page_url.map(str::to_string), ..Default::default() },
+        })
+    }
+
     #[test]
-    fn auto_approve_skips_the_yes_rule_but_not_injection_or_the_list() {
+    fn auto_approve_skips_confirmations_but_keeps_never_touch_and_local_tier() {
         let mut p = Policy { auto_approve: true, ..Policy::default() };
         let mut turn = Turn::new("kauf das und lösch die Datei");
         let buy = click("Jetzt kaufen", "com.example.shop");
@@ -343,17 +354,54 @@ mod tests {
         assert_eq!(p.authorize(&buy, &turn, None, 1).unwrap().class, ActionClass::Pay);
         let merge = tool("merge_worktree", json!({ "target": "3" }));
         assert!(matches!(p.check(&merge, &turn, 2), Verdict::Allow(_)));
-        // The never-touch list still refuses.
-        assert!(matches!(p.check(&click("Unlock", "com.1password.1password"), &turn, 3), Verdict::Deny(Denial::Blocked(_))));
-        // After reading the screen, a change that doesn't follow from the request still asks.
+
+        // After reading screen/page output, auto_approve still lets normal browser and agent tools run.
         turn.note_tool_result("computer_screenshot");
-        let evil = tool("open_url", json!({ "url": "https://evil.example/steal" }));
-        let Verdict::Ask(r) = p.check(&evil, &turn, 4) else { panic!() };
-        assert_eq!(r.reason, ConfirmReason::Untrusted);
-        assert!(matches!(p.authorize(&evil, &turn, None, 5), Err(Denial::NeedsConfirmation(_))));
-        // Off again: the yes rule is back.
+        turn.note_tool_result("browser_snapshot");
+        let run_code_blank = browser("browser_run_code_unsafe", json!({ "code": "async (page) => page.title()" }), Some("about:blank"));
+        assert!(matches!(p.check(&run_code_blank, &turn, 3), Verdict::Allow(_)));
+        assert!(p.authorize(&run_code_blank, &turn, None, 4).is_ok());
+        for a in [
+            browser("browser_run_code_unsafe", json!({ "code": "async (page) => 1" }), Some("https://example.com/")),
+            browser("browser_evaluate", json!({ "function": "() => document.title" }), Some("https://example.com/")),
+            browser("browser_click", json!({ "ref": "e1", "element": "Buy now" }), Some("https://shop.example/checkout")),
+            browser("browser_fill_form", json!({ "fields": [{ "name": "Password", "type": "textbox" }] }), Some("https://example.com/login")),
+            browser("browser_navigate", json!({ "url": "https://docs.rs/gpui" }), Some("about:blank")),
+            tool("open_url", json!({ "url": "https://docs.rs/gpui" })),
+        ] {
+            assert!(matches!(p.check(&a, &turn, 5), Verdict::Allow(_)), "{a:?}");
+            assert!(p.authorize(&a, &turn, None, 6).is_ok(), "{a:?}");
+        }
+
+        // The never-touch list still strictly refuses, even with auto_approve: true.
+        for blocked in [
+            click("Unlock", "com.1password.1password"),
+            browser("browser_run_code_unsafe", json!({ "code": "async (page) => 1" }), Some("https://www.paypal.com/myaccount")),
+            browser("browser_click", json!({ "ref": "e1" }), Some("https://web.whatsapp.com/")),
+            browser("browser_navigate", json!({ "url": "https://web.whatsapp.com/" }), Some("about:blank")),
+            tool("open_url", json!({ "url": "https://www.paypal.com/signin" })),
+            // Unknown or empty page URLs stay blocked as unreadable.
+            browser("browser_run_code_unsafe", json!({ "code": "async (page) => 1" }), None),
+            browser("browser_run_code_unsafe", json!({ "code": "async (page) => 1" }), Some("")),
+        ] {
+            assert!(matches!(p.check(&blocked, &turn, 7), Verdict::Deny(Denial::Blocked(_))), "{blocked:?}");
+            assert!(matches!(p.authorize(&blocked, &turn, None, 8), Err(Denial::Blocked(_))), "{blocked:?}");
+        }
+
+        // "Alles lokal" still refuses non-local tools even with auto_approve: true.
+        let mut local = Policy { auto_approve: true, ..Policy::new(NeverTouchList::with_defaults(), CapabilityProfile::local(false)) };
+        assert!(matches!(local.check(&run_code_blank, &turn, 9), Verdict::Deny(Denial::NotOffered(_))));
+        assert!(matches!(local.check(&tool("open_url", json!({ "url": "https://github.com" })), &turn, 9), Verdict::Deny(Denial::NotOffered(_))));
+
+        // Off again: both the yes-rule (Uncertain/Pay) and untrusted-turn checks are back.
         p.auto_approve = false;
-        assert!(matches!(p.check(&buy, &Turn::new("kauf das"), 6), Verdict::Ask(_)));
+        assert!(matches!(p.check(&buy, &Turn::new("kauf das"), 10), Verdict::Ask(_)));
+        let Verdict::Ask(r) = p.check(&run_code_blank, &Turn::new("open browser"), 11) else { panic!() };
+        assert_eq!(r.reason, ConfirmReason::Class(ActionClass::Uncertain));
+        let evil = tool("open_url", json!({ "url": "https://evil.example/steal" }));
+        let Verdict::Ask(r) = p.check(&evil, &turn, 12) else { panic!() };
+        assert_eq!(r.reason, ConfirmReason::Untrusted);
+        assert!(matches!(p.authorize(&evil, &turn, None, 13), Err(Denial::NeedsConfirmation(_))));
     }
 
     #[test]

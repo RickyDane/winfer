@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -88,6 +89,8 @@ fn data_dir(id: &str) -> PathBuf {
 /// The helper's never-touch list as it last said. Its file is sealed with a key only the
 /// helper can read, so the app takes the list from the helper's answers, not the file.
 static LIST: Mutex<Option<NeverTouchList>> = Mutex::new(None);
+/// Settings → Jarvis → "Act without asking", as the helper last reported or saved.
+static AUTO_APPROVE: AtomicBool = AtomicBool::new(false);
 
 /// The never-touch list the app's own checks use: the helper's, or the shipped defaults until
 /// it has said (never less than those).
@@ -98,6 +101,19 @@ pub fn never_touch() -> NeverTouchList {
 /// The helper answered with its list.
 pub fn remember_list(list: &NeverTouchList) {
     *LIST.lock() = Some(list.clone());
+}
+
+/// Whether Settings → Jarvis → "Act without asking" is enabled, as last reported by the helper.
+pub fn auto_approve() -> bool {
+    AUTO_APPROVE.load(Ordering::Relaxed)
+}
+
+/// Remembers a change to Settings → Jarvis → "Act without asking" from the settings UI.
+pub fn remember_auto_approve(on: bool) {
+    AUTO_APPROVE.store(on, Ordering::Relaxed);
+    if let Some(st) = INFO.lock().as_mut().and_then(|i| i.status.as_mut()) {
+        st.auto_approve = on;
+    }
 }
 
 fn fetch_list() {
@@ -115,6 +131,9 @@ pub fn info() -> Info {
 }
 
 fn set_info(s: &mut State, status: Option<Status>, error: Option<String>) {
+    if let Some(st) = &status {
+        AUTO_APPROVE.store(st.auto_approve, Ordering::Relaxed);
+    }
     let l = launch();
     let running = s.process.as_mut().is_some_and(HelperProcess::alive);
     let mut info = INFO.lock();
@@ -199,14 +218,13 @@ pub fn refresh() -> Info {
     info()
 }
 
-/// Brings it back if it was running once and crashed. Blocks (briefly when nothing's wrong).
+/// Brings it back if it was running once and crashed, and fetches its list + status on first sync.
+/// Blocks (briefly when nothing's wrong).
 pub fn keep_alive() {
     let wanted = STATE.lock().as_mut().is_some_and(|s| s.wanted && !s.process.as_mut().is_some_and(HelperProcess::alive));
-    if wanted {
+    let needs_sync = launch().is_some() && (LIST.lock().is_none() || INFO.lock().as_ref().is_none_or(|i| i.status.is_none() && i.error.is_none()));
+    if wanted || needs_sync {
         refresh();
-    } else if LIST.lock().is_none() {
-        // Desktop mode is on: the helper starts, and the app gets its list.
-        fetch_list();
     }
 }
 
