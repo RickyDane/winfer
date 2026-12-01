@@ -482,7 +482,7 @@ impl Root {
         let calls = [
             json!({ "kind": "chart", "spec": { "title": "Build times", "blocks": [{ "type": "bar", "labels": ["core", "app", "daemon"], "series": [{ "name": "s", "values": [12, 41, 9] }] }] }, "pin": true }),
             json!({ "kind": "card", "spec": { "title": "Reminder", "text": "**Standup** at 10:00\n\n- merge the cards\n- check the Spaces" } }),
-            json!({ "kind": "html", "spec": { "title": "Page", "html": "<h3 style=\"color:var(--accent)\">Hello from a page</h3><p>Rendered offscreen.</p>", "height": 140 } }),
+            json!({ "kind": "html", "spec": { "title": "Page", "html": "<style>@keyframes s{to{transform:rotate(360deg)}}#b{width:60px;height:60px;background:var(--accent);animation:s 1s linear infinite}</style><h3 style=\"color:var(--accent)\">Hello from a live page</h3><div id=\"b\"></div>", "height": 140 } }),
             json!({ "kind": "image", "spec": { "path": shot.display().to_string(), "caption": "A picture" }, "ttl": 5 }),
         ];
         for call in calls {
