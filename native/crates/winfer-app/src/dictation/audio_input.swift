@@ -17,8 +17,8 @@ enum AudioDevices {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     }
 
-    private static func value<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ initial: T) -> T? {
-        var address = address(selector)
+    private static func value<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ initial: T, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> T? {
+        var address = address(selector, scope)
         var value = initial
         var size = UInt32(MemoryLayout<T>.size)
         let status = withUnsafeMutableBytes(of: &value) { AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0.baseAddress!) }
@@ -75,6 +75,42 @@ enum AudioDevices {
 
     static func defaultInput() -> AudioDeviceID? { systemDevice(kAudioHardwarePropertyDefaultInputDevice) }
     static func defaultOutput() -> AudioDeviceID? { systemDevice(kAudioHardwarePropertyDefaultOutputDevice) }
+
+    /// Steady-state output pipeline latency (device + safety offset + buffer + stream) in ms.
+    static func outputLatencyMs(_ device: AudioDeviceID) -> UInt32 {
+        let rate = sampleRate(device)
+        guard rate > 0 else { return 0 }
+        let devLat = value(device, kAudioDevicePropertyLatency, UInt32(0), scope: kAudioDevicePropertyScopeOutput) ?? 0
+        let safety = value(device, kAudioDevicePropertySafetyOffset, UInt32(0), scope: kAudioDevicePropertyScopeOutput) ?? 0
+        let buf = value(device, kAudioDevicePropertyBufferFrameSize, UInt32(0), scope: kAudioDevicePropertyScopeOutput) ?? 0
+        var streamLat: UInt32 = 0
+        var sAddr = address(kAudioDevicePropertyStreams, kAudioDevicePropertyScopeOutput)
+        var sSize: UInt32 = 0
+        if AudioObjectGetPropertyDataSize(device, &sAddr, 0, nil, &sSize) == noErr, sSize > 0 {
+            var streams = [AudioStreamID](repeating: 0, count: Int(sSize) / MemoryLayout<AudioStreamID>.size)
+            if AudioObjectGetPropertyData(device, &sAddr, 0, nil, &sSize, &streams) == noErr, let first = streams.first {
+                streamLat = value(first, kAudioStreamPropertyLatency, UInt32(0)) ?? 0
+            }
+        }
+        let frames = Double(devLat) + Double(safety) + Double(buf) + Double(streamLat)
+        return UInt32((frames / rate * 1000.0).rounded(.up))
+    }
+
+    /// Cold-start lead-in (ms) needed when opening a fresh output stream so Bluetooth/HDMI/USB
+    /// outputs wake and unmute before short clips ("Hm?", "Hmm?", "Yes, sir?") begin.
+    static func outputColdStartMs(_ device: AudioDeviceID) -> UInt32 {
+        let lat = outputLatencyMs(device)
+        switch transport(device) {
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeAirPlay:
+            return max(lat + 400, 600)
+        case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort, kAudioDeviceTransportTypeThunderbolt:
+            return max(lat + 250, 350)
+        case kAudioDeviceTransportTypeBuiltIn:
+            return max(lat + 20, 40)
+        default:
+            return max(lat + 80, 120)
+        }
+    }
 
     /// The input device called `name` (as Settings → Voice lists them), or the system's default
     /// input when none is asked for or it isn't connected.
@@ -255,6 +291,16 @@ final class OpenMics {
 @_cdecl("wf_mic_open_count")
 public func wfMicOpenCount() -> Int32 {
     OpenMics.now
+}
+
+@_cdecl("wf_output_cold_start_ms")
+public func wfOutputColdStartMs() -> UInt32 {
+    AudioDevices.defaultOutput().map(AudioDevices.outputColdStartMs) ?? 120
+}
+
+@_cdecl("wf_output_latency_ms")
+public func wfOutputLatencyMs() -> UInt32 {
+    AudioDevices.defaultOutput().map(AudioDevices.outputLatencyMs) ?? 0
 }
 
 /// A running capture from one device: mono Float32 at the device's own rate.

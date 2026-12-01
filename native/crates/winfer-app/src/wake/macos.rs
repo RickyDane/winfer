@@ -34,7 +34,7 @@ impl Listener {
                 crate::playback::stop_all();
                 // For a bare wake phrase, `voice_woke` speaks Jarvis's wake reply ("Hmm?" / "Yes, sir?")
                 // and falls back to `wf_wake_cue()` only when TTS isn't cached or available.
-                if !request.trim().is_empty() {
+                if request.chars().any(char::is_alphanumeric) {
                     unsafe { wf_wake_cue() };
                 }
                 Event::Woke { request, interrupted }
@@ -98,7 +98,9 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
     // and don't let the capture that just woke Jarvis stop its own wake reply.
     let (feed, action) = ears.level(rms, secs, playing && !wake_reply, super::active_turn());
     // The user is saying what they need: whatever starts playing now (a spoken update) waits.
-    if playing && ears.capturing() && !wake_reply {
+    // Re-check live state right before stopping so a wake reply queued concurrently on the UI
+    // thread is never cut off by a stale pre-lock `playing && !wake_reply` snapshot.
+    if playing && ears.capturing() && !wake_reply && crate::playback::is_playing() && !crate::spoken::wake_reply_active() {
         crate::playback::stop_all();
     }
     drop(ears);

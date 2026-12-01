@@ -76,7 +76,7 @@ impl VoiceUi {
     /// Only speak a wake reply when the wake phrase wasn't already followed by a request in the
     /// same breath (otherwise `voice_request` -> `spoken::ack` handles it without double-speaking).
     fn should_play_wake_reply(request: &str) -> bool {
-        request.trim().is_empty()
+        !request.chars().any(char::is_alphanumeric)
     }
 
     fn wake_reply_recent(&self, now: Instant, wake_reply_active: bool) -> bool {
@@ -165,6 +165,9 @@ impl Root {
         let lang = self.wake_reply_language(cx);
         self.apply_voice_engine(cx);
         let played = crate::spoken::wake_reply(lang, self.fish_voices(cx).for_language(lang), &self.voice_setting("fishModel", cx));
+        if std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some() {
+            eprintln!("[voice] wake_reply (lang={lang}, played={played}, fallback_cue={})", !played);
+        }
         if played {
             self.voice.wake_replied_at = Some(Instant::now());
         } else {
@@ -1079,9 +1082,11 @@ mod tests {
     fn wake_reply_is_not_cut_off_by_voice_start_listening_and_echo_is_filtered() {
         let mut voice = VoiceUi::default();
 
-        // Bare wake phrase triggers a wake reply; an inline request skips it (no double-speaking with ack).
+        // Bare wake phrase (including punctuation-only tails) triggers a wake reply; an inline request skips it (no double-speaking with ack).
         assert!(VoiceUi::should_play_wake_reply(""));
         assert!(VoiceUi::should_play_wake_reply("   "));
+        assert!(VoiceUi::should_play_wake_reply("."));
+        assert!(VoiceUi::should_play_wake_reply("? "));
         assert!(!VoiceUi::should_play_wake_reply("check my calendar"));
 
         // `voice_start_listening` stops prior speech normally, but must NOT stop a playing wake reply.

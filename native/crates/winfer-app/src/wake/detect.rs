@@ -373,8 +373,16 @@ mod tests {
         let p = Phrase::new(DEFAULT_PHRASE);
         assert_eq!(p.after("Hey Jarvis, which agents are running?").as_deref(), Some("which agents are running?"));
         assert_eq!(p.after("hey, jarvis").as_deref(), Some(""));
+        assert_eq!(p.after("Hey Jarvis.").as_deref(), Some(""));
+        assert_eq!(p.after("Hey, Jarvis?").as_deref(), Some(""));
+        assert_eq!(p.after("Hey Jarvis!").as_deref(), Some(""));
+        assert_eq!(p.after("Hey Jarvis...").as_deref(), Some(""));
         assert_eq!(p.after("HEY JARVIS. Stop").as_deref(), Some("Stop"));
         assert_eq!(p.after("okay so hey-jarvis open the browser").as_deref(), Some("open the browser"));
+        for bare in ["Hey Jarvis", "Hey Jarvis.", "Hey, Jarvis?", "Hey Jarvis!"] {
+            let mut d = Detector::new(DEFAULT_PHRASE);
+            assert_eq!(d.text(1, bare, false), Some(Action::Woke(String::new())), "{bare:?}");
+        }
     }
 
     #[test]

@@ -713,6 +713,14 @@ fn trace(msg: impl FnOnce() -> String) {
     }
 }
 
+/// Concise wake-reply trace when `WINFER_NATIVE_WAKE_LOG` is set.
+fn wake_log(msg: impl FnOnce() -> String) {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("WINFER_NATIVE_WAKE_LOG").is_some());
+    if *ON {
+        eprintln!("[wake-reply {}] {}", clock(), msg());
+    }
+}
+
 /// HH:MM:SS.mmm (UTC).
 fn clock() -> String {
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -1549,11 +1557,32 @@ fn play_cached(
     let plan = local_voice::plan_for(lang, has_api_key());
     let (selected, needs_warm) = select_cached_clip(phrases, next, plan, &dir, lang, &voice, &model);
     if needs_warm {
-        warm_acks(dir, model, vec![(lang.to_string(), voice)]);
+        warm_acks(dir.clone(), model.clone(), vec![(lang.to_string(), voice.clone())]);
     }
-    let Some((_, (samples, rate))) = selected else {
+    let Some((phrase, (samples, rate))) = selected else {
+        if wake_reply {
+            wake_log(|| {
+                let reason = if plan == Plan::Silent {
+                    "plan=Silent".to_string()
+                } else if phrases.is_empty() {
+                    "no_phrases".to_string()
+                } else if plan == Plan::Local {
+                    "local_not_cached_yet".to_string()
+                } else {
+                    let on_disk = phrases.iter().filter(|p| ack_file(&dir, &voice, &model, lang, p).exists()).count();
+                    format!("not_in_memory (on_disk={on_disk}/{}, warming={needs_warm})", phrases.len())
+                };
+                format!("miss (lang={lang}, plan={plan:?}, voice={voice}, model={model}, reason={reason})")
+            });
+        }
         return false;
     };
+    if wake_reply {
+        wake_log(|| {
+            let secs = samples.len() as f64 / rate.max(1) as f64;
+            format!("hit (lang={lang}, phrase={phrase:?}, rate={rate}, dur={secs:.2}s, fallback_warm={needs_warm})")
+        });
+    }
     let epoch = LIVE_EPOCH.load(Ordering::SeqCst);
     let s = speaker();
     if let Ok(mut q) = s.queue.lock() {
@@ -1587,72 +1616,137 @@ pub fn warm_acks_for(voice_en: &str, voice_de: &str, model: &str) {
     warm_acks(ack_dir(), model_or_default(model).to_string(), langs);
 }
 
+struct WarmRequest {
+    dir: std::path::PathBuf,
+    model: String,
+    langs: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct WarmState {
+    running: bool,
+    pending: Option<WarmRequest>,
+}
+
 /// Loads wake replies and acknowledgements into memory, rendering those not there yet (once at a
 /// time; Fish's none without a key). With the local voice this also loads it, ahead of the first reply.
 fn warm_acks(dir: std::path::PathBuf, model: String, langs: Vec<(String, String)>) {
-    static WARMING: AtomicBool = AtomicBool::new(false);
-    if WARMING.swap(true, Ordering::SeqCst) {
-        return;
+    static STATE: Mutex<WarmState> = Mutex::new(WarmState { running: false, pending: None });
+    {
+        let Ok(mut state) = STATE.lock() else { return };
+        state.pending = Some(WarmRequest { dir, model, langs });
+        if state.running {
+            return;
+        }
+        state.running = true;
     }
     std::thread::spawn(move || {
-        let mut key = None;
-        for (lang, voice, phrase) in langs.iter().flat_map(|(l, v)| cached_phrases(l).map(move |p| (l.as_str(), v.as_str(), p))) {
-            let plan = local_voice::plan_for(lang, has_api_key());
-            if plan == Plan::Local {
-                let path = local_ack(lang, phrase);
-                if ack_clip(&path).is_none() {
-                    match local_voice::synthesize(lang, phrase) {
-                        Ok((samples, rate)) => {
-                            if let Ok(mut clips) = ack_clips().lock() {
-                                clips.insert(path, (Arc::new(samples), rate));
-                            }
-                        }
-                        Err(e) => eprintln!("voice: couldn't render an acknowledgement: {e}"),
-                    }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Ok(mut state) = STATE.lock() {
+                    state.running = false;
                 }
-                continue;
             }
-            if plan == Plan::Silent {
-                continue;
-            }
-            let path = ack_file(&dir, voice, &model, lang, phrase);
-            if ack_clip(&path).is_some() {
-                continue;
-            }
-            let mp3 = match std::fs::read(&path) {
-                Ok(mp3) => mp3,
-                Err(_) => {
-                    if key.is_none() {
-                        key = api_key();
-                    }
-                    let Some(key) = key.as_deref() else { break };
-                    match fish_tts(key, voice, &model, phrase) {
-                        Ok(mp3) => {
-                            let _ = std::fs::create_dir_all(&dir);
-                            let _ = write_atomic(&path, &mp3);
-                            mp3
-                        }
-                        Err(e) => {
-                            eprintln!("voice: couldn't render an acknowledgement: {e}");
-                            break;
-                        }
+        }
+        let _guard = Guard;
+        loop {
+            let next = {
+                let Ok(mut state) = STATE.lock() else { return };
+                match state.pending.take() {
+                    Some(req) => req,
+                    None => {
+                        state.running = false;
+                        return;
                     }
                 }
             };
+            warm_acks_batch(&next.dir, &next.model, &next.langs);
+        }
+    });
+}
+
+fn warm_acks_batch(dir: &std::path::Path, model: &str, langs: &[(String, String)]) {
+    // Pass 1: load every already-cached MP3 from disk across all languages first (fast, no
+    // network) so cached clips are ready in memory immediately even if another language needs TTS.
+    for (lang, voice, phrase) in langs.iter().flat_map(|(l, v)| cached_phrases(l).map(move |p| (l.as_str(), v.as_str(), p))) {
+        if !matches!(local_voice::plan_for(lang, has_api_key()), Plan::Fish { .. }) {
+            continue;
+        }
+        let path = ack_file(dir, voice, model, lang, phrase);
+        if ack_clip(&path).is_some() {
+            continue;
+        }
+        if let Ok(mp3) = std::fs::read(&path) {
             match decode_mp3(&mp3) {
                 Ok((samples, rate)) => {
                     if let Ok(mut clips) = ack_clips().lock() {
                         clips.insert(path, (Arc::new(samples), rate));
                     }
                 }
-                // A broken file: rendered again next time.
+                // A broken file: rendered again in pass 2.
                 Err(_) => {
                     let _ = std::fs::remove_file(&path);
                 }
             }
         }
-        WARMING.store(false, Ordering::SeqCst);
-    });
+    }
+    // Pass 2: synthesize anything still missing (never aborting other languages on one failure).
+    let mut key = None;
+    let mut fish_unavailable = false;
+    for (lang, voice, phrase) in langs.iter().flat_map(|(l, v)| cached_phrases(l).map(move |p| (l.as_str(), v.as_str(), p))) {
+        let plan = local_voice::plan_for(lang, has_api_key());
+        if plan == Plan::Local {
+            let path = local_ack(lang, phrase);
+            if ack_clip(&path).is_none() {
+                match local_voice::synthesize(lang, phrase) {
+                    Ok((samples, rate)) => {
+                        if let Ok(mut clips) = ack_clips().lock() {
+                            clips.insert(path, (Arc::new(samples), rate));
+                        }
+                    }
+                    Err(e) => eprintln!("voice: couldn't render an acknowledgement: {e}"),
+                }
+            }
+            continue;
+        }
+        if plan == Plan::Silent || fish_unavailable {
+            continue;
+        }
+        let path = ack_file(dir, voice, model, lang, phrase);
+        if ack_clip(&path).is_some() {
+            continue;
+        }
+        if key.is_none() {
+            key = api_key();
+        }
+        let Some(k) = key.as_deref() else {
+            fish_unavailable = true;
+            continue;
+        };
+        let mp3 = match fish_tts(k, voice, model, phrase) {
+            Ok(mp3) => {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = write_atomic(&path, &mp3);
+                mp3
+            }
+            Err(e) => {
+                eprintln!("voice: couldn't render an acknowledgement: {e}");
+                fish_unavailable = true;
+                continue;
+            }
+        };
+        match decode_mp3(&mp3) {
+            Ok((samples, rate)) => {
+                if let Ok(mut clips) = ack_clips().lock() {
+                    clips.insert(path, (Arc::new(samples), rate));
+                }
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 // ───────────────────────── the speaker ─────────────────────────
@@ -1915,8 +2009,74 @@ impl Output {
     }
 }
 
-/// How long the output stays open with nothing to play (live voice may be fetching the next piece).
-const KEEP_OPEN: Duration = Duration::from_millis(1500);
+/// How long the output stays open with nothing to play (live voice may be fetching the next piece,
+/// or the user is speaking their request right after a wake reply).
+const KEEP_OPEN: Duration = Duration::from_secs(4);
+
+/// Cold-start lead-in (ms) for a freshly opened output device so Bluetooth/HDMI/USB audio wakes
+/// and unmutes before short clips begin.
+#[cfg(target_os = "macos")]
+fn output_cold_start_ms() -> u32 {
+    unsafe extern "C" {
+        fn wf_output_cold_start_ms() -> u32;
+    }
+    unsafe { wf_output_cold_start_ms() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn output_cold_start_ms() -> u32 {
+    120
+}
+
+/// Steady-state output pipeline latency (ms) so short wake replies finish playing out of the
+/// hardware buffer before `WAKE_REPLY_PLAYING` / `audible` drop.
+#[cfg(target_os = "macos")]
+fn output_latency_ms() -> u32 {
+    unsafe extern "C" {
+        fn wf_output_latency_ms() -> u32;
+    }
+    unsafe { wf_output_latency_ms() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn output_latency_ms() -> u32 {
+    60
+}
+
+/// Amplitude of the inaudible cold-start wake-up carrier (`-68 dBFS`: ~13 LSBs in 16-bit PCM so
+/// Bluetooth A2DP / HDMI / USB auto-mute circuits unmute, while 22 dB below `AudioMeter`'s `-46 dBFS`
+/// noise floor so the Jarvis orb stays calm until speech starts).
+const WAKEUP_CARRIER_AMP: f32 = 0.0004;
+const WAKEUP_CARRIER_HZ: f32 = 80.0;
+
+/// Prepends an inaudible wake-up lead-in (when opening a cold output stream) and appends trailing
+/// silence (so hardware/Bluetooth output buffers finish draining before playback state clears).
+fn prepare_playback_samples(samples: Vec<f32>, rate: u32, lead_in_ms: u32, tail_drain_ms: u32) -> Vec<f32> {
+    if (lead_in_ms == 0 && tail_drain_ms == 0) || rate == 0 {
+        return samples;
+    }
+    let lead_frames = (u64::from(rate) * u64::from(lead_in_ms) / 1000) as usize;
+    let tail_frames = (u64::from(rate) * u64::from(tail_drain_ms) / 1000) as usize;
+    let mut out = Vec::with_capacity(lead_frames + samples.len() + tail_frames);
+    if lead_frames > 0 {
+        let fade = ((u64::from(rate) * 10 / 1000) as usize).min(lead_frames / 2).max(1);
+        let sr = rate as f32;
+        for i in 0..lead_frames {
+            let env = if i < fade {
+                i as f32 / fade as f32
+            } else if i + fade >= lead_frames {
+                (lead_frames - 1 - i) as f32 / fade as f32
+            } else {
+                1.0
+            };
+            let phase = std::f32::consts::TAU * WAKEUP_CARRIER_HZ * i as f32 / sr;
+            out.push(WAKEUP_CARRIER_AMP * env * phase.sin());
+        }
+    }
+    out.extend_from_slice(&samples);
+    out.resize(out.len() + tail_frames, 0.0);
+    out
+}
 
 fn speak_loop() {
     let s = speaker();
@@ -1944,23 +2104,33 @@ fn speak_loop() {
             output = None;
             continue;
         };
-        if output.is_none() {
+        let fresh_output = output.is_none();
+        if fresh_output {
             match Output::open() {
                 Ok(o) => output = Some(o),
                 Err(e) => {
                     eprintln!("spoken updates: {e}");
-                    LIVE_PLAYING.store(false, Ordering::SeqCst);
+                    if clip.wake_reply {
+                        wake_log(|| format!("output open failed: {e}"));
+                    }
                     WAKE_REPLY_PLAYING.store(false, Ordering::SeqCst);
+                    LIVE_PLAYING.store(false, Ordering::SeqCst);
                     continue;
                 }
             }
         }
         let out = output.as_ref().unwrap();
-        let samples = if clip.rate == out.rate { clip.samples } else { Resampler::new(clip.rate, out.rate).process(&clip.samples) };
+        let lead_in_ms = if fresh_output { output_cold_start_ms() } else { 0 };
+        let tail_drain_ms = if clip.wake_reply { output_latency_ms().clamp(80, 250) } else { 0 };
+        let resampled = if clip.rate == out.rate { clip.samples } else { Resampler::new(clip.rate, out.rate).process(&clip.samples) };
+        let samples = prepare_playback_samples(resampled, out.rate, lead_in_ms, tail_drain_ms);
         let secs = samples.len() as f64 / out.rate.max(1) as f64;
         let overlapping = crate::playback::is_playing();
         let audible = crate::playback::playing();
         out.play(samples, mark);
+        if clip.wake_reply {
+            wake_log(|| format!("play start (fresh_output={fresh_output}, lead_in={lead_in_ms}ms, tail={tail_drain_ms}ms, total={secs:.2}s, rate={})", out.rate));
+        }
         trace(|| format!("playback start ({lane:?}, {secs:.1} s of audio{})", if overlapping { ", WHILE OTHER AUDIO PLAYS" } else { "" }));
         let started = Instant::now();
         let mut why = "";
@@ -1990,11 +2160,16 @@ fn speak_loop() {
         if why == STALLED {
             output = None;
         }
-        LIVE_PLAYING.store(false, Ordering::SeqCst);
-        WAKE_REPLY_PLAYING.store(false, Ordering::SeqCst);
+        // Drop `audible` BEFORE clearing `WAKE_REPLY_PLAYING` so `is_playing() && !wake_reply_active()`
+        // is never transiently true at the end of a wake reply.
         drop(audible);
+        WAKE_REPLY_PLAYING.store(false, Ordering::SeqCst);
+        LIVE_PLAYING.store(false, Ordering::SeqCst);
         drop(clip.done);
         idle_since = Instant::now();
+        if clip.wake_reply {
+            wake_log(|| format!("play end (elapsed={}ms{why})", started.elapsed().as_millis()));
+        }
         trace(|| format!("playback end{why}"));
     }
 }
@@ -2539,6 +2714,77 @@ mod tests {
             assert!(!is_wake_reply_echo(user), "must not treat user speech as echo: {user:?}");
             assert_eq!(strip_wake_reply_echo(user), user.trim());
         }
+    }
+
+    #[test]
+    fn cold_start_lead_in_wakes_dac_while_staying_below_meter_floor_and_preserves_clip() {
+        let rate = 44_100u32;
+        let clip = vec![0.25f32, -0.25, 0.5, -0.5];
+        // No lead-in / no tail is an exact no-op.
+        assert_eq!(prepare_playback_samples(clip.clone(), rate, 0, 0), clip);
+
+        let prepared = prepare_playback_samples(clip.clone(), rate, 600, 200);
+        let lead_frames = (u64::from(rate) * 600 / 1000) as usize;
+        let tail_frames = (u64::from(rate) * 200 / 1000) as usize;
+        assert_eq!(prepared.len(), lead_frames + clip.len() + tail_frames);
+        // Original clip is preserved verbatim after lead-in; tail is pure silence.
+        assert_eq!(&prepared[lead_frames..lead_frames + clip.len()], clip.as_slice());
+        assert!(prepared[lead_frames + clip.len()..].iter().all(|&s| s == 0.0));
+
+        // Lead-in is non-zero even after 16-bit PCM quantization (wakes Bluetooth/HDMI/USB auto-mute),
+        // yet stays completely below AudioMeter's noise floor so the Jarvis orb doesn't animate early.
+        let lead = &prepared[..lead_frames];
+        let peak_i16 = lead.iter().map(|&s| (s * 32767.0).abs() as i32).max().unwrap_or(0);
+        assert!(peak_i16 >= 5, "lead-in must survive 16-bit quantization: peak_i16={peak_i16}");
+        assert!(lead.iter().all(|&s| s.abs() <= WAKEUP_CARRIER_AMP + 1e-6));
+        assert_eq!(lead[0], 0.0, "smooth fade-in avoids clicks");
+        assert!(lead[lead_frames - 1].abs() < 1e-5, "smooth fade-out avoids clicks");
+
+        let mut meter = crate::playback::AudioMeter::new(rate);
+        let levels = meter.push_samples(lead);
+        assert_eq!(levels, crate::playback::Levels::ZERO, "lead-in must not trigger bubble meter: {levels:?}");
+    }
+
+    #[test]
+    fn warm_acks_batch_loads_cached_de_files_before_synthesis() {
+        let _one = KEY_LOCK.lock();
+        // Minimal valid MPEG-1 Layer III 128 kbps 44100 Hz mono silent frames (417 bytes each).
+        let mut mp3 = vec![0u8; 417 * 2];
+        for frame in mp3.as_chunks_mut::<417>().0 {
+            frame[0] = 0xFF;
+            frame[1] = 0xFB;
+            frame[2] = 0x90;
+            frame[3] = 0xC4;
+        }
+        assert!(decode_mp3(&mp3).is_ok(), "synthetic mp3 fixture must decode");
+
+        let dir = std::env::temp_dir().join(format!("winfer-warm-de-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let voice = "warm-batch-test-voice";
+        let model = "warm-batch-test-model";
+        let de_path = ack_file(&dir, voice, model, "de", "Hm?");
+        write_atomic(&de_path, &mp3).unwrap();
+
+        set_api_key(Some("dummy-key-never-called".into())).unwrap();
+        for p in cached_phrases("en") {
+            let p_en = ack_file(&dir, voice, model, "en", p);
+            ack_clips().lock().unwrap().insert(p_en, (Arc::new(vec![0.0; 4]), 44_100));
+        }
+        for p in cached_phrases("de").filter(|&p| p != "Hm?") {
+            let p_de = ack_file(&dir, voice, model, "de", p);
+            ack_clips().lock().unwrap().insert(p_de, (Arc::new(vec![0.0; 4]), 44_100));
+        }
+        assert!(ack_clip(&de_path).is_none());
+        let langs = vec![("en".to_string(), voice.to_string()), ("de".to_string(), voice.to_string())];
+        warm_acks_batch(&dir, model, &langs);
+        assert!(ack_clip(&de_path).is_some(), "Pass 1 must load cached DE wake reply from disk into memory");
+
+        set_api_key(None).unwrap();
+        if let Ok(mut clips) = ack_clips().lock() {
+            clips.retain(|k, _| !k.starts_with(&dir));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -348,7 +348,8 @@ impl Session {
             return Heard::Stop;
         }
         let threshold = prefs.threshold(c.clock);
-        if signals.named && rest.is_empty() && !signals.echo && !u.playback {
+        let exact_wake_phrase = crate::wake::detect::Phrase::new(c.phrase).after(&u.text).is_some();
+        if signals.named && rest.is_empty() && !signals.echo && (!u.playback || exact_wake_phrase) {
             self.follow(c.now);
             return Heard::Attention;
         }
@@ -513,6 +514,32 @@ mod tests {
         assert_eq!(heard(&mut s, &p, now + Duration::from_secs(5), "stopp"), Heard::Stop);
         assert_eq!(heard(&mut s, &p, now, "Jarvis, stop"), Heard::Stop);
         assert_eq!(heard(&mut s, &p, now, "stop"), Heard::Nothing);
+    }
+
+    #[test]
+    fn bare_wake_phrase_variations_reliably_return_attention() {
+        let now = Instant::now();
+        let p = live();
+        let terms = ears::context_terms("Hey Jarvis", &[]);
+        for phrase in ["Hey Jarvis", "Hey, Jarvis.", "Hey Jarvis?", "Hey Jarvis!", "Heh Jarvis", "Ey Jarvis", "Moin Jarvis", "Servus Jarvis", "Jarvis", "Jarvis."] {
+            let mut s = Session::default();
+            assert_eq!(heard(&mut s, &p, now, phrase), Heard::Attention, "{phrase:?}");
+            assert!(s.following(now + Duration::from_secs(1)), "{phrase:?}");
+        }
+        // Custom multi-word wake phrase strips its own prefix words too.
+        let mut s = Session::default();
+        let u = Utterance { text: "Good morning, Jarvis!".into(), elapsed: 1.0, rms: 0.05, playback: false, gap: Some(5.0) };
+        let ctx = Context { now, clock: 1000 * DAY, phrase: "Good morning Jarvis", terms: &terms, said_by_jarvis: "", active_turn: false };
+        assert_eq!(s.hear(&u, &p, &ctx), Heard::Attention);
+
+        // Full wake phrase ("Hey Jarvis") over playback still wakes attention, while bare "Jarvis"
+        // alone over playback stays gated.
+        let mut s = Session::default();
+        let over_full = Utterance { text: "Hey Jarvis.".into(), elapsed: 0.7, rms: 0.03, playback: true, gap: Some(2.0) };
+        let ctx = Context { now, clock: 1000 * DAY, phrase: "Hey Jarvis", terms: &terms, said_by_jarvis: "", active_turn: false };
+        assert_eq!(s.hear(&over_full, &p, &ctx), Heard::Attention);
+        let over_bare = Utterance { text: "Jarvis".into(), elapsed: 0.5, rms: 0.03, playback: true, gap: Some(2.0) };
+        assert_ne!(s.hear(&over_bare, &p, &ctx), Heard::Attention);
     }
 
     #[test]

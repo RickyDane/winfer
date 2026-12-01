@@ -57,7 +57,7 @@ const DETERMINERS: &[&str] = &[
     "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "mit", "über", "von", "vom", "beim", "zum", "für", "unser", "unsere", "unserem", "mein", "meine", "meinem", "dein", "deinem", "nennen", "heißt", "the", "a", "an", "with", "about", "of", "for", "this", "that", "our", "my", "your", "called", "named",
 ];
 /// Words that may come before the name when it addresses him.
-const GREETINGS: &[&str] = &["hey", "hay", "hei", "hej", "hi", "hallo", "hello", "ok", "okay", "yo", "du", "also", "und", "so", "danke", "thanks", "bitte", "please", "morgen", "na"];
+const GREETINGS: &[&str] = &["hey", "hay", "hei", "hej", "heh", "ey", "hi", "hallo", "hello", "moin", "servus", "tach", "ok", "okay", "yo", "du", "also", "und", "so", "danke", "thanks", "bitte", "please", "morgen", "na"];
 /// After the name without a comma, these make it the subject of a statement.
 const THIRD_VERBS: &[&str] = &["ist", "hat", "kann", "wird", "soll", "sollte", "will", "war", "macht", "sagt", "meint", "muss", "könnte", "würde", "versteht", "hört", "is", "has", "can", "will", "does", "was", "says", "would", "should", "could", "isn't", "isnt", "doesn't", "doesnt", "keeps", "just", "really"];
 /// Skipped to find what a sentence starts with.
@@ -130,9 +130,22 @@ pub fn name_of(phrase: &str) -> String {
     words(phrase).pop().map_or_else(|| "jarvis".into(), |w| w.0)
 }
 
+/// The wake phrase's words before the final name word (e.g. `["good", "morning"]` for `"Good morning Jarvis"`).
+fn phrase_prefix_words(phrase: &str) -> Vec<String> {
+    let mut w: Vec<String> = words(phrase).into_iter().map(|(w, ..)| w).collect();
+    if !w.is_empty() {
+        w.pop();
+    }
+    w
+}
+
+fn is_greeting_or_prefix(lower: &str, norm: &str, prefix: &[String]) -> bool {
+    GREETINGS.contains(&lower) || prefix.iter().any(|p| sounds_like(norm, p))
+}
+
 /// The indices of the words that are the name used as an address, and whether it was (only)
 /// talked about.
-fn names(h: &Heard, name: &str) -> (Vec<usize>, bool) {
+fn names(h: &Heard, name: &str, prefix: &[String]) -> (Vec<usize>, bool) {
     let mut addressed = Vec::new();
     let mut mentioned = false;
     for i in 0..h.words.len() {
@@ -149,14 +162,18 @@ fn names(h: &Heard, name: &str) -> (Vec<usize>, bool) {
             mentioned = true;
             continue;
         }
-        let before = i.checked_sub(1).map(|p| h.lower[p].as_str());
+        let before = i.checked_sub(1).map(|p| (h.lower[p].as_str(), h.words[p].0.as_str()));
         let broken_before = i == 0 || h.break_after(i - 1);
-        // Only greetings before it, back to the start or a break.
-        let greeted = (0..i).rev().take_while(|&p| !h.break_after(p)).chain((0..i).rev().find(|&p| h.break_after(p))).all(|p| h.break_after(p) || GREETINGS.contains(&h.lower[p].as_str()));
+        // Only greetings (or wake-phrase prefix words) before it, back to the start or a break.
+        let greeted = (0..i)
+            .rev()
+            .take_while(|&p| !h.break_after(p))
+            .chain((0..i).rev().find(|&p| h.break_after(p)))
+            .all(|p| h.break_after(p) || is_greeting_or_prefix(&h.lower[p], &h.words[p].0, prefix));
         let broken_after = h.break_after(i);
         let last = i + 1 == h.words.len();
         let request = request(h, &[i]);
-        let is_address = if !broken_before && before.is_some_and(|b| DETERMINERS.contains(&b)) {
+        let is_address = if !broken_before && before.is_some_and(|(b, _)| DETERMINERS.contains(&b)) {
             last && request
         } else if broken_before || greeted {
             // "Jarvis can you …" speaks to him; "Jarvis can do that" speaks of him.
@@ -164,10 +181,10 @@ fn names(h: &Heard, name: &str) -> (Vec<usize>, bool) {
             broken_after || h.asked() || to_him || !h.lower.get(i + 1).is_some_and(|n| THIRD_VERBS.contains(&n.as_str()))
         } else if last {
             // "…, Jarvis" without the comma.
-            request || h.asked() || before.is_some_and(|b| GREETINGS.contains(&b))
+            request || h.asked() || before.is_some_and(|(b, n)| is_greeting_or_prefix(b, n, prefix))
         } else {
             // "kannst du mal, Jarvis, …" without commas.
-            request && before.is_some_and(|b| ["du", "mal", "you"].contains(&b))
+            request && before.is_some_and(|(b, _)| ["du", "mal", "you"].contains(&b))
         };
         if is_address {
             addressed.push(i);
@@ -212,7 +229,8 @@ fn echo(h: &Heard, said: &str) -> bool {
 pub fn signals(text: &str, m: &Moment) -> Signals {
     let h = Heard::new(text);
     let name = name_of(m.phrase);
-    let (at, mentioned) = names(&h, &name);
+    let prefix = phrase_prefix_words(m.phrase);
+    let (at, mentioned) = names(&h, &name, &prefix);
     let phrase_words: Vec<String> = words(m.phrase).into_iter().map(|w| w.0).collect();
     let mut extra: Vec<String> = Vec::new();
     for t in m.terms {
@@ -281,8 +299,20 @@ pub fn score_of(s: &Signals) -> f32 {
 /// The utterance without the name that addresses him ("Jarvis, stopp" → "stopp").
 pub fn without_name(text: &str, phrase: &str) -> String {
     let h = Heard::new(text);
-    let (at, _) = names(&h, &name_of(phrase));
-    h.words.iter().enumerate().filter(|(i, _)| !at.contains(i) && !(at.iter().any(|a| a > i) && GREETINGS.contains(&h.lower[*i].as_str()) && !["danke", "thanks"].contains(&h.lower[*i].as_str()))).map(|(_, &(_, s, e))| &text[s..e]).collect::<Vec<_>>().join(" ")
+    let prefix = phrase_prefix_words(phrase);
+    let (at, _) = names(&h, &name_of(phrase), &prefix);
+    h.words
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            !at.contains(i)
+                && !(at.iter().any(|a| a > i)
+                    && is_greeting_or_prefix(&h.lower[*i], &h.words[*i].0, &prefix)
+                    && !["danke", "thanks"].contains(&h.lower[*i].as_str()))
+        })
+        .map(|(_, &(_, s, e))| &text[s..e])
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
