@@ -62,19 +62,24 @@ public func wfCalEvents(_ from: Int64, _ to: Int64, _ ctx: UnsafeMutableRawPoint
     let s = store()
     let predicate = s.predicateForEvents(
         withStart: Date(timeIntervalSince1970: Double(from) / 1000), end: Date(timeIntervalSince1970: Double(to) / 1000), calendars: nil)
-    let events: [[String: Any]] = s.events(matching: predicate).prefix(2000).map { e in
-        [
-            "id": e.calendarItemIdentifier,
-            "title": e.title ?? "",
-            "start": Int64((e.startDate?.timeIntervalSince1970 ?? 0) * 1000),
-            "end": Int64((e.endDate?.timeIntervalSince1970 ?? 0) * 1000),
-            "allDay": e.isAllDay,
-            "calendar": e.calendar?.title ?? "",
-            "location": e.location ?? "",
-            "notes": String((e.notes ?? "").prefix(1000)),
-            "canceled": e.status == .canceled,
-            "declined": e.attendees?.contains { $0.isCurrentUser && $0.participantStatus == .declined } ?? false,
-        ]
+    var events: [[String: Any]] = []
+    for e in s.events(matching: predicate).prefix(2000) {
+        let startMs: Int64 = Int64((e.startDate?.timeIntervalSince1970 ?? 0) * 1000)
+        let endMs: Int64 = Int64((e.endDate?.timeIntervalSince1970 ?? 0) * 1000)
+        let notes: String = String((e.notes ?? "").prefix(1000))
+        let declined: Bool = e.attendees?.contains { $0.isCurrentUser && $0.participantStatus == .declined } ?? false
+        var item: [String: Any] = [:]
+        item["id"] = e.calendarItemIdentifier
+        item["title"] = e.title ?? ""
+        item["start"] = startMs
+        item["end"] = endMs
+        item["allDay"] = e.isAllDay
+        item["calendar"] = e.calendar?.title ?? ""
+        item["location"] = e.location ?? ""
+        item["notes"] = notes
+        item["canceled"] = e.status == .canceled
+        item["declined"] = declined
+        events.append(item)
     }
     let data = (try? JSONSerialization.data(withJSONObject: events)) ?? Data("[]".utf8)
     String(decoding: data, as: UTF8.self).withCString { cb(ctx, $0) }
