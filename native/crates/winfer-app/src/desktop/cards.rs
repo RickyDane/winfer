@@ -21,8 +21,30 @@ const WIDTHS: (f64, f64) = (100.0, 10_000.0);
 const HEIGHTS: (f64, f64) = (100.0, 10_000.0);
 /// The most characters a text card holds.
 const MAX_TEXT: usize = 20_000;
+/// Maximum length for a `Kind::Card` HUD category tag.
+const MAX_TAG: usize = 80;
+/// Maximum number of key/value metrics shown on a `Kind::Card` HUD briefing.
+const MAX_METRICS: usize = 8;
+const MAX_METRIC_LABEL: usize = 40;
+const MAX_METRIC_VALUE: usize = 60;
 /// The space around padded card content (`Chart`, `Card`, `Text`).
 pub const PADDING: f64 = 12.0;
+
+/// A compact key/value technical spec or constant displayed on a `Kind::Card` HUD briefing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardMetric {
+    pub label: String,
+    pub value: String,
+}
+
+/// Structured content extracted from a `Kind::Card` spec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardBriefing {
+    pub title: Option<String>,
+    pub tag: Option<String>,
+    pub metrics: Vec<CardMetric>,
+    pub text: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -114,6 +136,55 @@ fn text_of(v: &Value, key: &str) -> Option<String> {
     v.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+fn metric_text(v: &Value, max: usize) -> Option<String> {
+    let raw = match v {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => return None,
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.chars().take(max).collect())
+}
+
+/// Parses optional `metrics` (`[{ label, value }]`) for a `Kind::Card` briefing, ignoring malformed
+/// entries gracefully while coercing primitive numeric/boolean values to strings.
+pub fn parse_card_metrics(v: &Value) -> Vec<CardMetric> {
+    let owned;
+    let list = match v {
+        Value::Array(arr) => arr,
+        Value::String(s) if s.trim_start().starts_with('[') => match serde_json::from_str::<Value>(s) {
+            Ok(Value::Array(arr)) => {
+                owned = arr;
+                &owned
+            }
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    list.iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let label = obj.get("label").and_then(|v| metric_text(v, MAX_METRIC_LABEL))?;
+            let value = obj.get("value").and_then(|v| metric_text(v, MAX_METRIC_VALUE))?;
+            Some(CardMetric { label, value })
+        })
+        .take(MAX_METRICS)
+        .collect()
+}
+
+/// Extracts structured fields (`title`, `tag`, `metrics`, `text`) from a `Kind::Card` spec.
+pub fn card_briefing(spec: &Value) -> CardBriefing {
+    CardBriefing {
+        title: text_of(spec, "title"),
+        tag: text_of(spec, "tag").map(|t| t.chars().take(MAX_TAG).collect()),
+        metrics: parse_card_metrics(&spec["metrics"]),
+        text: ["text", "markdown", "body"].iter().find_map(|k| text_of(spec, k)).unwrap_or_default(),
+    }
+}
+
 /// A spec as the kind reads it: models also send it as a JSON string, or as just the text, page
 /// or path itself.
 fn spec_value(kind: Kind, spec: &Value) -> Value {
@@ -165,7 +236,24 @@ impl Content {
                 }
                 obj
             }
-            Kind::Card | Kind::Text => {
+            Kind::Card => {
+                let briefing = card_briefing(&spec);
+                if briefing.title.is_none() && briefing.text.is_empty() {
+                    return Err("`spec` needs `text` (markdown), a card also takes `title`".into());
+                }
+                if briefing.text.chars().count() > MAX_TEXT {
+                    return Err(format!("`text` is longer than {MAX_TEXT} characters"));
+                }
+                let mut obj = json!({ "title": briefing.title, "text": briefing.text });
+                if let Some(tag) = briefing.tag {
+                    obj["tag"] = json!(tag);
+                }
+                if !briefing.metrics.is_empty() {
+                    obj["metrics"] = json!(briefing.metrics);
+                }
+                obj
+            }
+            Kind::Text => {
                 let title = text_of(&spec, "title");
                 let body = ["text", "markdown", "body"].iter().find_map(|k| text_of(&spec, k)).unwrap_or_default();
                 if title.is_none() && body.is_empty() {
@@ -541,7 +629,28 @@ pub fn default_size(content: &Content, image: Option<(u32, u32)>) -> (f64, f64) 
             let body = Report::parse(&content.spec).map_or(0.0, |r| r.blocks.iter().map(block_height).sum::<f64>() + if r.title.is_some() { 60.0 } else { 0.0 });
             (460.0, (body + padded + 12.0).clamp(180.0, 640.0).round())
         }
-        Kind::Card | Kind::Text => {
+        Kind::Card => {
+            let briefing = card_briefing(&content.spec);
+            let structured = briefing.tag.is_some() || !briefing.metrics.is_empty();
+            let width = if structured { 400.0 } else { 340.0 };
+            let chars_per_line = if structured { 50 } else { 44 };
+            let mut height = padded + 24.0;
+            if briefing.tag.is_some() {
+                height += 22.0;
+            }
+            if briefing.title.is_some() {
+                height += 28.0;
+            }
+            if !briefing.metrics.is_empty() {
+                let rows = briefing.metrics.len().div_ceil(3);
+                height += rows as f64 * 46.0 + 10.0;
+            }
+            if !briefing.text.is_empty() {
+                height += 20.5 * lines(&briefing.text, chars_per_line) as f64;
+            }
+            (width, height.clamp(100.0, 560.0).round())
+        }
+        Kind::Text => {
             let body = text_of(&content.spec, "text").map_or(0, |t| lines(&t, 44));
             (340.0, (padded + 12.0 + 20.0 * body as f64).clamp(100.0, 520.0).round())
         }
@@ -1034,5 +1143,90 @@ mod tests {
         assert_eq!(portrait.0 / portrait.1, 0.5);
         let chart = Content::new(Kind::Chart, &chart()).unwrap();
         assert!((180.0..=640.0).contains(&default_size(&chart, None).1));
+    }
+
+    #[test]
+    fn card_briefing_parses_tag_metrics_legacy_and_malformed_inputs() {
+        // Full HUD briefing card with title, tag, metrics, and markdown text.
+        let full = json!({
+            "kind": "card",
+            "spec": {
+                "title": "M87* Event Horizon",
+                "tag": "  ASTROPHYSICS · VLBI  ",
+                "metrics": [
+                    { "label": "Wavelength", "value": "1.3 mm" },
+                    { "label": "Array", "value": "8 telescopes" },
+                    { "label": "Mass", "value": 6.5 }
+                ],
+                "text": "The Event Horizon Telescope linked radio observatories across Earth into a virtual **Earth-sized aperture**."
+            }
+        });
+        let (Wanted::Content(c), opts) = parse_show(&full).unwrap() else { panic!("expected content") };
+        assert_eq!(c.kind, Kind::Card);
+        assert!(!opts.pin && opts.ttl == DEFAULT_TTL);
+        let b = card_briefing(&c.spec);
+        assert_eq!(b.title.as_deref(), Some("M87* Event Horizon"));
+        assert_eq!(b.tag.as_deref(), Some("ASTROPHYSICS · VLBI"));
+        assert_eq!(
+            b.metrics,
+            vec![
+                CardMetric { label: "Wavelength".into(), value: "1.3 mm".into() },
+                CardMetric { label: "Array".into(), value: "8 telescopes".into() },
+                CardMetric { label: "Mass".into(), value: "6.5".into() },
+            ]
+        );
+        assert!(b.text.contains("Earth-sized aperture"));
+
+        // Structured briefing gets wider default width and more height than a plain card with the same text.
+        let legacy = Content::new(Kind::Card, &json!({ "title": "M87* Event Horizon", "text": b.text })).unwrap();
+        assert!(legacy.spec.get("tag").is_none() && legacy.spec.get("metrics").is_none());
+        let (w_full, h_full) = default_size(&c, None);
+        let (w_legacy, h_legacy) = default_size(&legacy, None);
+        assert_eq!((w_full, w_legacy), (400.0, 340.0));
+        assert!(h_full > h_legacy, "structured card ({h_full}) should reserve space for tag & metrics over legacy ({h_legacy})");
+
+        // Malformed metrics (non-arrays, missing/blank fields, bad entries, oversized lists) are handled gracefully.
+        for bad_metrics in [json!("not-an-array"), json!(42), json!({ "label": "A", "value": "1" }), json!(null)] {
+            let parsed = Content::new(Kind::Card, &json!({ "title": "Safe", "text": "Body", "metrics": bad_metrics })).unwrap();
+            assert!(parsed.spec.get("metrics").is_none(), "expected empty metrics for {bad_metrics}");
+        }
+        let mixed = Content::new(
+            Kind::Card,
+            &json!({
+                "title": "Mixed",
+                "tag": "   ",
+                "metrics": [
+                    "garbage",
+                    null,
+                    { "label": "", "value": "1.3 mm" },
+                    { "label": "Missing value" },
+                    { "label": "Valid", "value": "OK" },
+                    { "label": "Flag", "value": true },
+                    { "label": "Nested", "value": { "a": 1 } }
+                ],
+                "text": "Still valid."
+            }),
+        )
+        .unwrap();
+        let mb = card_briefing(&mixed.spec);
+        assert_eq!(mb.tag, None);
+        assert_eq!(
+            mb.metrics,
+            vec![
+                CardMetric { label: "Valid".into(), value: "OK".into() },
+                CardMetric { label: "Flag".into(), value: "true".into() },
+            ]
+        );
+
+        // JSON-encoded metrics string and MAX_METRICS capping.
+        let many: Vec<_> = (0..12).map(|i| json!({ "label": format!("K{i}"), "value": format!("V{i}") })).collect();
+        let capped = Content::new(Kind::Card, &json!({ "title": "Cap", "text": "Body", "metrics": Value::Array(many).to_string() })).unwrap();
+        assert_eq!(card_briefing(&capped.spec).metrics.len(), MAX_METRICS);
+
+        // Pinned briefing card survives save/load round-trip intact.
+        let mut board = Board::default();
+        let id = board.add(c.clone(), true, DEFAULT_TTL, 10).unwrap();
+        let restored = Board::load(&serde_json::from_str(&board.saved().to_string()).unwrap());
+        assert_eq!(restored.get(id).unwrap().content, c);
     }
 }

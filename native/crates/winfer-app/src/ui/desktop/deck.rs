@@ -20,9 +20,29 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
     let screen = json!({ "type": "string", "description": "Screen number from desktop_list (1 = primary), or \"primary\"" });
     let id = json!({ "type": "string", "description": "Card id from desktop_list (c1, …)" });
     vec![
-        json!({ "name": "desktop_show", "description": format!("Show a card, live web page, or independent graphic on the user's desktop: a borderless window floating over their apps. Use it when they want something on their screen or desktop rather than in the chat. kind and spec: web (url: \"https://...\", optional title/width/height — opens a real live web page; NEVER wrap external URLs in a sandboxed html card or iframe), chart (visualize's input: title, blocks), card (title, text as markdown), text (text), image (path or url, caption), html (html, title, height; sandboxed inline HTML/CSS/JS as show_html). Desktop HTML cards are transparent by default (html, body {{ background: transparent; }} — don't add an opaque dark background unless requested, so the graphics float directly on the desktop). Set fullscreen: true when the user wants independent graphics, particles, HUDs, or visualizations drawn freely across the whole desktop rather than inside a small window (click_through defaults to true for fullscreen so clicks pass straight through to apps; set click_through: false for interactive fullscreen graphics). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, size, width, height, fullscreen, click_through, pin, ttl) and automatically route to the desktop in Jarvis bubble mode. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
+        json!({ "name": "desktop_show", "description": format!("Show a card, live web page, or independent holographic visual on the user's desktop: a borderless window floating over their apps. Use it when they want something on their screen or desktop rather than in the chat, or proactively during complex explanations in desktop/voice mode. kind and spec: web (url: \"https://...\", optional title/width/height — opens a real live web page; NEVER wrap external URLs in a sandboxed html card or iframe), chart (visualize's input: title, blocks), card (HUD technical briefing: title?, tag? short uppercase domain label e.g. \"ASTROPHYSICS · VLBI\", metrics? compact row of {{ label, value }} specs/constants, text as concise markdown paragraph), text (text), image (path or url, caption), html (html, title, width?, height?; sandboxed inline HTML/CSS/JS as show_html). Desktop HTML cards are transparent by default (html, body {{ background: transparent; }} — don't add an opaque dark background unless requested, so the graphics float directly on the desktop). Holographic explainer pattern: for complex scientific, technical, spatial, architectural or multi-step questions, project a self-contained inline SVG/Canvas simulation (kind: \"html\", transparent background, cyan #5ee7ff/#38d9ff + warm amber highlights on subtle dark-glass elements, zero external network dependencies) and/or a concise HUD briefing (kind: \"card\" with title, tag, metrics, text), cleanly placed without overlapping. Set fullscreen: true when the user wants independent graphics, particles, HUDs, or visualizations drawn freely across the whole desktop rather than inside a small window (click_through defaults to true for fullscreen so clicks pass straight through to apps; set click_through: false for interactive fullscreen graphics). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, size, width, height, fullscreen, click_through, pin, ttl) and automatically route to the desktop in Jarvis bubble mode. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
             "kind": { "type": "string", "enum": ["chart", "card", "image", "html", "web", "text"] },
-            "spec": { "type": "object", "description": "The content, by kind (for kind: \"web\", { url: \"https://...\", title? })" },
+            "spec": {
+                "type": "object",
+                "description": "The content, by kind: card ({ title?, tag?, metrics?: [{ label, value }], text }), html ({ html, title?, width?, height? }), web ({ url: \"https://...\", title?, width?, height? }), chart ({ title?, blocks }), image ({ path or url, caption?, alt? }), text ({ text, title? })",
+                "properties": {
+                    "title": { "type": "string", "description": "Optional heading / card title" },
+                    "tag": { "type": "string", "description": "For kind: \"card\" — optional short uppercase category/domain label (e.g. \"ASTROPHYSICS · VLBI\", \"NETWORKING · TLS 1.3\")" },
+                    "metrics": {
+                        "type": "array",
+                        "description": "For kind: \"card\" — optional compact row of { label, value } technical specs or constants (e.g. [{ label: \"Wavelength\", value: \"1.3 mm\" }])",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string" },
+                                "value": { "type": "string" }
+                            },
+                            "required": ["label", "value"]
+                        }
+                    },
+                    "text": { "type": "string", "description": "For kind: \"card\" or \"text\" — concise markdown paragraph or note body" }
+                }
+            },
             "url": { "type": "string", "description": "Shortcut URL for kind: \"web\" (http:// or https://)" },
             "position": position.clone(),
             "screen": screen.clone(),
@@ -660,6 +680,40 @@ mod tests {
         assert!(kinds.iter().any(|k| k == "web"), "missing web kind: {kinds:?}");
         for key in ["url", "fullscreen", "click_through", "width", "height"] {
             assert!(props.get(key).is_some(), "missing property {key}");
+        }
+    }
+
+    #[test]
+    fn desktop_show_schema_documents_hud_briefing_fields_and_explainer_pattern() {
+        let tools = agent_tools();
+        let show = tools.iter().find(|t| t["name"] == "desktop_show").unwrap();
+        let desc = show["description"].as_str().unwrap();
+        assert!(desc.contains("tag"), "description should mention tag: {desc}");
+        assert!(desc.contains("metrics"), "description should mention metrics: {desc}");
+        assert!(desc.contains("Holographic explainer"), "description should document holographic explainer pattern: {desc}");
+
+        let spec_props = &show["inputSchema"]["properties"]["spec"]["properties"];
+        assert!(spec_props.get("tag").is_some(), "spec should expose tag: {spec_props}");
+        let metrics = spec_props.get("metrics").expect("spec should expose metrics");
+        assert_eq!(metrics["type"], "array");
+        assert!(metrics["items"]["properties"].get("label").is_some());
+        assert!(metrics["items"]["properties"].get("value").is_some());
+    }
+
+    #[test]
+    fn conductor_role_includes_generic_proactive_holographic_explainer_guidance() {
+        let role = include_str!("../../../assets/conductor-role.txt");
+        for phrase in [
+            "Proactive holographic desktop explainers",
+            "When to project:",
+            "When NOT to project:",
+            "How to project:",
+            "#5ee7ff",
+            "zero external network dependencies",
+            "metrics [{ label, value }]",
+            "Match the user's language",
+        ] {
+            assert!(role.contains(phrase), "conductor-role.txt missing guidance: {phrase}");
         }
     }
 
