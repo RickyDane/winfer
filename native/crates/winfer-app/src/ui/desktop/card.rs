@@ -48,7 +48,8 @@ enum Body {
     Broken(String),
 }
 
-const DRAW_IN_MS: f32 = 680.0;
+const DRAW_IN_MS: f32 = 1200.0;
+fn alpha(c: Hsla, a: f32) -> Hsla { Hsla { a: c.a * a, ..c } }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FxPoint { x: f32, y: f32 }
 fn clamp01(t: f32) -> f32 { t.clamp(0.0, 1.0) }
@@ -168,8 +169,10 @@ impl CardView {
         let key = format!("desktop-card-{}", self.id);
         match &self.body {
             Body::Chart(report) => {
-                let style = crate::ui::viz::Style { c, mono: crate::fonts::mono(cx), scale: 1.0, width, on_export: None, on_copy: None };
-                crate::ui::viz::report(&style, &key, std::slice::from_ref(report)).into_any_element()
+                let style = crate::ui::viz::Style { c, mono: crate::fonts::mono(cx), scale: 1.0, width: (width - 20.0).max(120.0), on_export: None, on_copy: None };
+                div().w_full().rounded_lg().px_2p5().py_2().bg(alpha(c.panel, 0.72))
+                    .child(crate::ui::viz::report(&style, &key, std::slice::from_ref(report)))
+                    .into_any_element()
             }
             Body::Image(shown) => crate::ui::media::image_row(&self.env(c, width, cx), &key, shown),
             Body::Html(page) => {
@@ -177,10 +180,14 @@ impl CardView {
                 crate::ui::media::request_snapshot(&key, page, width, theme, cx);
                 crate::ui::media::html_row(&self.env(c, width, cx), &key, page, true)
             }
-            Body::Text(markdown) => div().w_full().py_1().text_size(px(13.0)).text_color(c.fg)
-                .child(TextView::markdown(SharedString::from(key), markdown.clone()).style(crate::ui::code_view::md_style(c)).selectable(true))
-                .into_any_element(),
-            Body::Broken(why) => div().text_size(px(12.0)).text_color(c.muted).child(why.clone()).into_any_element(),
+            Body::Text(markdown) => {
+                let heading = self.model.content.spec["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                div().w_full().rounded_lg().px_2p5().py_2().bg(alpha(c.panel, 0.72)).text_size(px(13.0)).text_color(c.fg)
+                    .when_some(heading, |d, t| d.child(div().pb_1().font_weight(FontWeight::SEMIBOLD).child(t)))
+                    .child(TextView::markdown(SharedString::from(key), markdown.clone()).style(crate::ui::code_view::md_style(c)).selectable(true))
+                    .into_any_element()
+            }
+            Body::Broken(why) => div().rounded_lg().px_2p5().py_2().bg(alpha(c.panel, 0.72)).text_size(px(12.0)).text_color(c.muted).child(why.clone()).into_any_element(),
         }
     }
 
@@ -223,7 +230,10 @@ impl CardView {
                 line(window, &[FxPoint { x: 2.0, y: sy }, FxPoint { x: w - 2.0, y: sy }], 1.5, Hsla { h: 0.53, s: 1.0, l: 0.9, a: 0.95 });
             }
         }).absolute().top_0().left_0().size_full();
-        div().absolute().top(px(4.0)).left(px(18.0)).text_size(px(10.0)).font_family(crate::fonts::mono(cx)).text_color(Hsla { h: 0.53, s: 0.93, l: 0.72, a: 0.7 * label_alpha }).child(label).child(ink)
+        div().absolute().top_0().left_0().size_full().child(ink).child(
+            div().absolute().top(px(4.0)).left(px(18.0)).text_size(px(10.0)).font_family(crate::fonts::mono(cx))
+                .text_color(Hsla { h: 0.53, s: 0.93, l: 0.72, a: 0.7 * label_alpha }).child(label),
+        )
     }
 }
 
@@ -247,8 +257,10 @@ impl Render for CardView {
             .gap_1()
             .pl(px(PADDING as f32))
             .pr_1()
+            .rounded_lg()
+            .group_hover("card", move |s| s.bg(alpha(c.panel, 0.82)))
             .cursor(CursorStyle::OpenHand)
-            .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c.muted).children(title))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c.muted).opacity(0.0).group_hover("card", |s| s.opacity(1.0)).children(title))
             .child(pin)
             .child(close)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -264,9 +276,7 @@ impl Render for CardView {
             .flex_col()
             .overflow_hidden()
             .rounded_xl()
-            .border_1()
-            .border_color(c.edge)
-            .bg(c.panel)
+            .hover(move |s| s.bg(alpha(c.panel, 0.06)))
             .font_family(crate::fonts::sans(cx))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button != Some(MouseButton::Left) {
@@ -290,7 +300,10 @@ mod tests {
     use super::{draw_phase, perimeter_point, FxPoint, DRAW_IN_MS};
     #[test]
     fn draw_timeline_seals_then_settles() {
-        let mid = draw_phase(DRAW_IN_MS * 0.56); let done = draw_phase(DRAW_IN_MS);
+        let early = draw_phase(600.0);
+        let mid = draw_phase(DRAW_IN_MS * 0.56);
+        let done = draw_phase(DRAW_IN_MS);
+        assert!(early.t < 0.6 && early.trace > 0.5 && early.scan > 0.0 && early.scan < 0.5);
         assert!(mid.trace > 0.98 && mid.header > 0.98 && mid.scan > 0.0);
         assert_eq!((done.brackets, done.trace_alpha, done.header_alpha, done.scan), (0.0, 0.0, 0.0, 1.0));
     }

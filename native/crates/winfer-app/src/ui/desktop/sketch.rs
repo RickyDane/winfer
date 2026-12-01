@@ -17,7 +17,7 @@ use serde_json::json;
 const UNAVAILABLE: &str = "Drawing on the screen isn't available here (macOS only so far).";
 /// A hidden overlay window is closed after this long, and its memory with it.
 const KEEP_HIDDEN: Duration = Duration::from_secs(30);
-const PROJECTION_MS: u64 = 680;
+const PROJECTION_MS: u64 = 1100;
 
 /// The conductor's drawing tools.
 pub(super) fn agent_tools() -> Vec<Value> {
@@ -876,12 +876,15 @@ mod tests {
     #[test]
     fn projection_lifecycle_spawns_expires_and_cancels() {
         let mut o = Overlays::default(); o.spawn_projection(7, "a".into(), Point::default(), Rect::default(), 1_000);
-        assert!(o.busy() && o.projections[0].active(1_200)); assert!(o.cancel_projection(7)); assert!(!o.cancel_projection(7));
-        o.spawn_projection(8, "a".into(), Point::default(), Rect::default(), 1_000); assert!(o.expire_projections(1_600) && o.projections.is_empty());
+        assert!(o.busy() && o.projections[0].active(1_600)); assert!(o.cancel_projection(7)); assert!(!o.cancel_projection(7));
+        o.spawn_projection(8, "a".into(), Point::default(), Rect::default(), 1_000);
+        assert!(!o.expire_projections(1_600) && o.projections.len() == 1);
+        assert!(o.expire_projections(2_000) && o.projections.is_empty());
     }
     #[test]
     fn projection_shoots_then_retracts() {
         let p = Projection { card: 1, screen: "a".into(), from: Point::default(), card_frame: Rect::default(), born: 0 };
-        assert!(p.opacity(150) > 0.9 && p.opacity(600) < 0.2 && !p.active(600));
+        assert!(p.opacity(250) > 0.9 && p.opacity(550) > 0.9 && p.active(800));
+        assert!(p.opacity(960) < 0.05 && !p.active(960));
     }
 }

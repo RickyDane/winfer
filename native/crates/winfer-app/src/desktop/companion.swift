@@ -75,8 +75,7 @@ public func wfDeskFloat(_ view: UnsafeMutableRawPointer?, _ kind: Int32) {
         window.makeFirstResponder(responder)
         window.isOpaque = false
         window.backgroundColor = .clear
-        // A card casts one, to stand off what's under it.
-        window.hasShadow = card
+        window.hasShadow = false
         window.level = card ? .floating : overlay ? .statusBar : NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         window.collectionBehavior = card
             ? [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
