@@ -202,32 +202,86 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
 }
 
-/// Where a new card goes: stacked from the `corner` (the bubble's) without covering anything in
-/// `taken`, column by column towards the middle. With no room left, cascading over the others.
-pub fn free_spot(screen: &Screen, (w, h): (f64, f64), corner: Anchor, taken: &[Rect]) -> Rect {
-    let v = screen.visible;
-    let (right, bottom) = (corner.x >= 0, corner.y >= 0);
-    let first = anchored(screen, (w, h), Anchor { x: if right { 1 } else { -1 }, y: if bottom { 1 } else { -1 } });
-    let mut xs: Vec<f64> = std::iter::once(first.x).chain(taken.iter().map(|t| if right { t.x - GAP - w } else { t.right() + GAP })).collect();
-    let mut ys: Vec<f64> = std::iter::once(first.y).chain(taken.iter().map(|t| if bottom { t.y - GAP - h } else { t.bottom() + GAP })).collect();
-    xs.retain(|x| *x >= v.x && *x + w <= v.right());
-    ys.retain(|y| *y >= v.y && *y + h <= v.bottom());
-    // Nearest to the corner first.
-    xs.sort_by(|a, b| (a - first.x).abs().total_cmp(&(b - first.x).abs()));
-    ys.sort_by(|a, b| (a - first.y).abs().total_cmp(&(b - first.y).abs()));
-    let free = xs.iter().flat_map(|&x| ys.iter().map(move |&y| Rect { x, y, w, h })).find(|r| !taken.iter().any(|t| overlaps(*r, *t)));
-    free.unwrap_or_else(|| {
-        let step = 28.0 * (taken.len() % 10) as f64;
-        let x = if right { first.x - step } else { first.x + step };
-        let y = if bottom { first.y - step } else { first.y + step };
-        Rect { x, y, w, h }.within(v)
-    })
+/// The part of `area` the auto-placed cards use: all of it, unless something (the focused window,
+/// a card the user placed) is in it; then the largest strip beside that (left, right, above or
+/// below) that is still usable, so a new graphic prefers the side away from what's in use.
+fn free_area(area: Rect, avoid: &[Rect]) -> Rect {
+    let avoid: Vec<Rect> = avoid.iter().copied().filter(|a| overlaps(*a, area)).collect();
+    if avoid.is_empty() {
+        return area;
+    }
+    let strips = avoid.iter().flat_map(|a| {
+        [
+            Rect { w: a.x - GAP - area.x, ..area },
+            Rect { x: a.right() + GAP, w: area.right() - a.right() - GAP, ..area },
+            Rect { h: a.y - GAP - area.y, ..area },
+            Rect { y: a.bottom() + GAP, h: area.bottom() - a.bottom() - GAP, ..area },
+        ]
+    });
+    strips
+        .filter(|s| s.w >= MIN_STRIP.0 && s.h >= MIN_STRIP.1 && !avoid.iter().any(|a| overlaps(*s, *a)))
+        .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+        .unwrap_or(area)
 }
 
-/// The corner of `screen` a window (the bubble) is nearest to.
-pub fn corner_of(screen: &Screen, window: Rect) -> Anchor {
-    let (c, mid) = (window.center(), screen.visible.center());
-    Anchor { x: if c.x >= mid.x { 1 } else { -1 }, y: if c.y >= mid.y { 1 } else { -1 } }
+/// The smallest strip beside a window worth tiling into.
+const MIN_STRIP: (f64, f64) = (360.0, 240.0);
+/// Auto-placed cards are never scaled below this share of their own size.
+const MIN_SCALE: f64 = 0.35;
+
+/// Where auto-placed cards of `sizes` go on `screen`: one in the middle of the visible area, several
+/// in rows (2 side by side, 3 as a triangle or a row, 4 as a 2×2 grid, …) that are centred as a
+/// whole and row by row. All are scaled by one factor (never up; down to [`MIN_SCALE`]) so they fit
+/// with a margin and don't overlap. `avoid`: what's in use already (the focused window, cards the
+/// user placed): the cards go beside it when there's room. The result is in the order of `sizes`.
+pub fn tile(screen: &Screen, sizes: &[(f64, f64)], avoid: &[Rect]) -> Vec<Rect> {
+    let n = sizes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let v = screen.visible;
+    let area = free_area(Rect { x: v.x + MARGIN, y: v.y + MARGIN, w: (v.w - 2.0 * MARGIN).max(1.0), h: (v.h - 2.0 * MARGIN).max(1.0) }, avoid);
+    let sizes: Vec<(f64, f64)> = sizes.iter().map(|&(w, h)| (w.max(1.0), h.max(1.0))).collect();
+    // For each number of rows, the cards per row as even as can be (the first rows get the extra).
+    let arrangements = (1..=n).map(|rows| {
+        let (base, extra) = (n / rows, n % rows);
+        let mut at = 0;
+        let rows: Vec<std::ops::Range<usize>> = (0..rows)
+            .map(|r| {
+                let len = base + usize::from(r < extra);
+                at += len;
+                at - len..at
+            })
+            .collect();
+        let fit = |room: f64, parts: usize, sum: f64| (room - GAP * (parts.saturating_sub(1)) as f64) / sum.max(1.0);
+        let width_k = rows.iter().map(|r| fit(area.w, r.len(), sizes[r.clone()].iter().map(|s| s.0).sum())).fold(f64::INFINITY, f64::min);
+        let heights: Vec<f64> = rows.iter().map(|r| sizes[r.clone()].iter().map(|s| s.1).fold(0.0, f64::max)).collect();
+        let height_k = fit(area.h, rows.len(), heights.iter().sum());
+        let k = width_k.min(height_k).clamp(MIN_SCALE, 1.0);
+        // How far the block's shape is from the area's (in ratio), to choose between equally big ones.
+        let block_w = rows.iter().map(|r| sizes[r.clone()].iter().map(|s| s.0 * k).sum::<f64>() + GAP * (r.len() - 1) as f64).fold(0.0, f64::max);
+        let block_h = heights.iter().map(|h| h * k).sum::<f64>() + GAP * (rows.len() - 1) as f64;
+        let shape = ((block_w / block_h) / (area.w / area.h)).ln().abs();
+        (rows, heights, k, shape)
+    });
+    let (rows, heights, k, _) = arrangements
+        .max_by(|a, b| ((a.2 * 1000.0).round()).total_cmp(&(b.2 * 1000.0).round()).then(b.3.total_cmp(&a.3)))
+        .expect("at least one arrangement");
+    let block_h = heights.iter().map(|h| h * k).sum::<f64>() + GAP * (rows.len() - 1) as f64;
+    let mut out = vec![Rect::default(); n];
+    let mut y = area.y + (area.h - block_h).max(0.0) / 2.0;
+    for (row, height) in rows.iter().zip(&heights) {
+        let row_h = height * k;
+        let row_w = sizes[row.clone()].iter().map(|s| s.0 * k).sum::<f64>() + GAP * (row.len() - 1) as f64;
+        let mut x = area.x + (area.w - row_w).max(0.0) / 2.0;
+        for i in row.clone() {
+            let (w, h) = ((sizes[i].0 * k).round(), (sizes[i].1 * k).round());
+            out[i] = Rect { x: x.round(), y: (y + (row_h - h) / 2.0).round(), w, h };
+            x += sizes[i].0 * k + GAP;
+        }
+        y += row_h + GAP;
+    }
+    out
 }
 
 /// A window taken to another screen, at the same place relative to it.
@@ -254,36 +308,137 @@ mod tests {
         assert_eq!(anchored(&s, (200.0, 100.0), Anchor { x: -1, y: -1 }), Rect { x: 16.0, y: 41.0, w: 200.0, h: 100.0 });
     }
 
-    #[test]
-    fn cards_stack_from_the_bubbles_corner_without_overlapping() {
-        let s = screen("a", 0.0, 0.0, 1440.0, 900.0, true);
-        let bubble = at(&s, DEFAULT_INSET, 80.0);
-        let corner = corner_of(&s, bubble);
-        assert_eq!(corner, Anchor { x: 1, y: 1 });
-        let mut taken = vec![bubble];
-        let first = free_spot(&s, (400.0, 300.0), corner, &taken);
-        assert_eq!((first.right(), first.bottom()), (1424.0, bubble.y - GAP), "above the bubble");
-        for _ in 0..5 {
-            let next = free_spot(&s, (400.0, 300.0), corner, &taken);
-            assert!(!taken.iter().any(|t| overlaps(next, *t)), "{next:?} over {taken:?}");
-            assert_eq!(next.within(s.visible), next);
-            taken.push(next);
+    /// No two overlap, all lie within the visible area (with the margin), in input order.
+    fn assert_tiled(s: &Screen, rects: &[Rect]) {
+        let inner = Rect { x: s.visible.x + MARGIN, y: s.visible.y + MARGIN, w: s.visible.w - 2.0 * MARGIN, h: s.visible.h - 2.0 * MARGIN };
+        for (i, r) in rects.iter().enumerate() {
+            assert_eq!(r.within(inner), *r, "{r:?} leaves {inner:?}");
+            for o in &rects[i + 1..] {
+                assert!(!overlaps(*r, *o), "{r:?} over {o:?}");
+            }
         }
-        // The top left corner fills downwards and to the right.
-        let corner = Anchor { x: -1, y: -1 };
-        let a = free_spot(&s, (400.0, 300.0), corner, &[]);
-        let b = free_spot(&s, (400.0, 300.0), corner, &[a]);
-        assert_eq!((a.x, a.y, b.x, b.y), (16.0, 41.0, 16.0, a.bottom() + GAP));
+    }
+
+    fn mid(r: Rect) -> Point {
+        r.center()
     }
 
     #[test]
-    fn a_full_screen_cascades() {
-        let s = screen("a", 0.0, 0.0, 800.0, 600.0, true);
-        let full = s.visible;
-        let r = free_spot(&s, (400.0, 300.0), Anchor { x: 1, y: 1 }, &[full]);
-        assert_eq!(r.within(s.visible), r);
-        let again = free_spot(&s, (400.0, 300.0), Anchor { x: 1, y: 1 }, &[full, r]);
-        assert_ne!(r, again);
+    fn one_card_goes_in_the_middle_of_the_visible_area() {
+        let s = screen("a", 0.0, 0.0, 1440.0, 900.0, true);
+        let r = tile(&s, &[(520.0, 340.0)], &[]);
+        assert_eq!((r[0].x, r[0].w, r[0].h), (460.0, 520.0, 340.0));
+        assert!((mid(r[0]).x - s.visible.center().x).abs() <= 1.0 && (mid(r[0]).y - s.visible.center().y).abs() <= 1.0);
+        // A card larger than the screen shrinks to fit it with a margin.
+        let big = tile(&s, &[(3000.0, 2000.0)], &[]);
+        assert_tiled(&s, &big);
+        assert!(big[0].w <= s.visible.w - 32.0 && big[0].h <= s.visible.h - 32.0);
+        assert!((big[0].w / big[0].h - 1.5).abs() < 0.01, "its aspect ratio stays");
+        assert!(tile(&s, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn two_sit_side_by_side_as_a_centred_pair() {
+        let s = screen("a", 0.0, 0.0, 1440.0, 900.0, true);
+        let r = tile(&s, &[(460.0, 300.0), (400.0, 300.0)], &[]);
+        assert_tiled(&s, &r);
+        assert_eq!(r[0].y, r[1].y, "one row");
+        assert!(r[0].right() < r[1].x, "in order, left to right");
+        let (left, right) = (r[0].x - s.visible.x, s.visible.right() - r[1].right());
+        assert!((left - right).abs() <= 1.0, "centred as a pair: {left} / {right}");
+        assert!((mid(Rect { x: r[0].x, y: r[0].y, w: r[1].right() - r[0].x, h: r[0].h }).y - s.visible.center().y).abs() <= 1.0);
+        // On a portrait screen they stack instead.
+        let tall = screen("t", 0.0, 0.0, 700.0, 1400.0, true);
+        let r = tile(&tall, &[(460.0, 300.0), (460.0, 300.0)], &[]);
+        assert_tiled(&tall, &r);
+        assert_eq!(r[0].x, r[1].x);
+        assert!(r[0].bottom() < r[1].y);
+    }
+
+    #[test]
+    fn three_make_a_triangle_four_a_grid_and_up_to_six_fit() {
+        let s = screen("a", 0.0, 0.0, 1440.0, 900.0, true);
+        let c = (400.0, 300.0);
+        let three = tile(&s, &[c; 3], &[]);
+        assert_tiled(&s, &three);
+        assert_eq!(three.iter().map(|r| r.w).collect::<Vec<_>>(), vec![400.0; 3], "full size");
+        let four = tile(&s, &[c; 4], &[]);
+        assert_tiled(&s, &four);
+        let xs: std::collections::BTreeSet<i64> = four.iter().map(|r| r.x as i64).collect();
+        let ys: std::collections::BTreeSet<i64> = four.iter().map(|r| r.y as i64).collect();
+        assert_eq!((xs.len(), ys.len()), (2, 2), "a 2×2 grid: {four:?}");
+        let centre = |rs: &[Rect]| Point { x: rs.iter().map(|r| mid(*r).x).sum::<f64>() / rs.len() as f64, y: rs.iter().map(|r| mid(*r).y).sum::<f64>() / rs.len() as f64 };
+        assert!((centre(&four).x - s.visible.center().x).abs() <= 1.0 && (centre(&four).y - s.visible.center().y).abs() <= 1.0);
+        for n in 1..=6 {
+            let r = tile(&s, &vec![(520.0, 340.0); n], &[]);
+            assert_eq!(r.len(), n);
+            assert_tiled(&s, &r);
+            // The first block is centred on the screen horizontally.
+            let (l, rt) = (r.iter().map(|r| r.x).fold(f64::MAX, f64::min), r.iter().map(|r| r.right()).fold(f64::MIN, f64::max));
+            assert!(((l - s.visible.x) - (s.visible.right() - rt)).abs() <= 2.0, "n={n}");
+        }
+        // 3 in the triangle: a pair above, the third centred below it.
+        let t = tile(&s, &[(520.0, 340.0); 3], &[]);
+        assert!(t[0].y == t[1].y && t[2].y > t[0].bottom());
+        assert!((mid(t[2]).x - s.visible.center().x).abs() <= 1.0);
+    }
+
+    #[test]
+    fn mixed_aspect_ratios_scale_together_and_keep_their_shape() {
+        let s = screen("a", 0.0, 0.0, 1440.0, 900.0, true);
+        let sizes = [(900.0, 620.0), (340.0, 260.0), (480.0, 480.0), (300.0, 700.0), (460.0, 200.0)];
+        for n in 1..=sizes.len() {
+            let r = tile(&s, &sizes[..n], &[]);
+            assert_tiled(&s, &r);
+            for (rect, (w, h)) in r.iter().zip(&sizes) {
+                assert!((rect.w / rect.h - w / h).abs() < 0.02, "{rect:?} vs {w}×{h}");
+                assert!(rect.w <= *w && rect.h <= *h, "never bigger than asked");
+            }
+        }
+    }
+
+    #[test]
+    fn small_screens_shrink_the_cards_instead_of_overflowing() {
+        let s = screen("small", 0.0, 0.0, 800.0, 600.0, true);
+        for n in 1..=6 {
+            let r = tile(&s, &vec![(520.0, 340.0); n], &[]);
+            assert_tiled(&s, &r);
+        }
+        let six = tile(&s, &[(520.0, 340.0); 6], &[]);
+        assert!(six.iter().all(|r| r.w >= 520.0 * MIN_SCALE - 1.0));
+        // A tiny screen: still a rect inside it.
+        let tiny = screen("tiny", 0.0, 0.0, 300.0, 200.0, true);
+        let r = tile(&tiny, &[(520.0, 340.0)], &[]);
+        assert_eq!(r[0].within(tiny.visible), r[0]);
+    }
+
+    #[test]
+    fn cards_go_beside_what_is_in_use() {
+        let s = screen("a", 0.0, 0.0, 1440.0, 900.0, true);
+        // A focused window on the left half: the cards take the right side.
+        let focused = Rect { x: 0.0, y: 25.0, w: 700.0, h: 875.0 };
+        let r = tile(&s, &[(520.0, 340.0)], &[focused]);
+        assert!(r[0].x > focused.right(), "{:?}", r[0]);
+        assert_tiled(&s, &r);
+        let two = tile(&s, &[(520.0, 340.0), (520.0, 340.0)], &[focused]);
+        assert!(two.iter().all(|r| !overlaps(*r, focused)));
+        // On the right half: the left side.
+        let right = Rect { x: 740.0, ..focused };
+        assert!(tile(&s, &[(520.0, 340.0)], &[right])[0].right() < right.x);
+        // A window that is nearly everything leaves it centred.
+        let maxed = Rect { x: 0.0, y: 25.0, w: 1440.0, h: 875.0 };
+        assert_eq!(tile(&s, &[(520.0, 340.0)], &[maxed]), tile(&s, &[(520.0, 340.0)], &[]));
+        // One that's out of the way changes nothing.
+        let far = Rect { x: 5000.0, y: 0.0, w: 100.0, h: 100.0 };
+        assert_eq!(tile(&s, &[(520.0, 340.0)], &[far]), tile(&s, &[(520.0, 340.0)], &[]));
+    }
+
+    #[test]
+    fn another_screen_tiles_on_its_own_visible_area() {
+        let s = two();
+        let r = tile(&s[1], &[(520.0, 340.0), (520.0, 340.0)], &[]);
+        assert_tiled(&s[1], &r);
+        assert!(r.iter().all(|r| s[1].visible.contains(mid(*r))));
     }
 
     #[test]

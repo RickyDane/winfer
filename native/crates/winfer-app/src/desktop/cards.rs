@@ -827,6 +827,11 @@ pub struct Card {
     pub ttl: u64,
     #[serde(skip)]
     pub expires: Option<u64>,
+    /// Placed by the app, not asked for: its natural size (it's scaled down to fit with the others).
+    /// Only these are tiled again when a card comes or goes; one the user moved, or that a call gave
+    /// a position, a size, or fullscreen, is `None` and stays where it is.
+    #[serde(default)]
+    pub auto: Option<(f64, f64)>,
 }
 
 fn default_ttl() -> u64 {
@@ -884,7 +889,7 @@ impl Board {
         }
         self.last += 1;
         let expires = (!pin).then(|| now + ttl * 1000);
-        self.cards.push(Card { id: self.last, content, pinned: pin, fullscreen, click_through, screen: String::new(), x: 0.0, y: 0.0, w: 0.0, h: 0.0, created: now, ttl, expires });
+        self.cards.push(Card { id: self.last, content, pinned: pin, fullscreen, click_through, screen: String::new(), x: 0.0, y: 0.0, w: 0.0, h: 0.0, created: now, ttl, expires, auto: None });
         Ok(self.last)
     }
 
@@ -943,6 +948,37 @@ impl Board {
         card.created = now;
         card.expires = (!card.pinned).then(|| now + card.ttl * 1000);
         Some(card)
+    }
+
+    /// Lays the auto-placed cards (see [`Card::auto`]) out again, per screen, in the order they
+    /// came: centred and balanced, beside the cards that are placed by hand and `avoid` (the
+    /// focused window). Whether any card moved.
+    pub fn retile(&mut self, screens: &[Screen], avoid: &[Rect]) -> bool {
+        let mut moved = false;
+        let mut done: Vec<&str> = Vec::new();
+        let homes: Vec<String> = self.cards.iter().map(|c| super::place::home_screen(screens, Some(&c.screen)).map_or_else(String::new, |s| s.id.clone())).collect();
+        for home in &homes {
+            if home.is_empty() || done.contains(&home.as_str()) {
+                continue;
+            }
+            done.push(home);
+            let Some(screen) = screens.iter().find(|s| s.id == *home) else { continue };
+            let on = |at: usize, c: &Card| homes[at] == *home && !c.fullscreen;
+            let ids: Vec<usize> = self.cards.iter().enumerate().filter(|(i, c)| on(*i, c) && c.auto.is_some()).map(|(i, _)| i).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let mut fixed: Vec<Rect> = avoid.to_vec();
+            fixed.extend(self.cards.iter().enumerate().filter(|(i, c)| on(*i, c) && c.auto.is_none()).filter_map(|(_, c)| c.frame(screens)));
+            let sizes: Vec<(f64, f64)> = ids.iter().filter_map(|i| self.cards[*i].auto).collect();
+            for (i, rect) in ids.into_iter().zip(super::place::tile(screen, &sizes, &fixed)) {
+                let card = &mut self.cards[i];
+                let before = (card.screen.clone(), card.x, card.y, card.w, card.h);
+                card.put(screens, rect);
+                moved |= before != (card.screen.clone(), card.x, card.y, card.w, card.h);
+            }
+        }
+        moved
     }
 
     pub fn get(&self, id: u32) -> Option<&Card> {
@@ -1038,6 +1074,71 @@ mod tests {
             Screen { id: id.into(), frame: r, visible: r, primary, scale: 1.0 }
         };
         vec![screen("a", 0.0, true), screen("b", 1000.0, false)]
+    }
+
+    /// Adds an auto-placed card of `size` on screen "a" and tiles, as the app does.
+    fn add_auto(board: &mut Board, size: (f64, f64), screens: &[Screen]) -> u32 {
+        let id = board.add(text(&format!("card {}", board.cards.len())), false, 60, 0).unwrap();
+        let card = board.get_mut(id).unwrap();
+        card.auto = Some(size);
+        card.put(screens, super::super::place::anchored(&screens[0], size, Anchor { x: 0, y: 0 }));
+        board.retile(screens, &[]);
+        id
+    }
+
+    #[test]
+    fn auto_cards_are_tiled_again_when_one_comes_or_goes_but_placed_ones_stay() {
+        let s = screens();
+        let mut board = Board::default();
+        let a = add_auto(&mut board, (300.0, 300.0), &s);
+        let f = board.get(a).unwrap().frame(&s).unwrap();
+        assert_eq!((f.x, f.y), (350.0, 250.0), "alone: in the middle");
+        let b = add_auto(&mut board, (300.0, 300.0), &s);
+        let (fa, fb) = (board.get(a).unwrap().frame(&s).unwrap(), board.get(b).unwrap().frame(&s).unwrap());
+        assert!(fa.right() < fb.x && fa.y == fb.y, "a pair: {fa:?} {fb:?}");
+        // The user drags one: it stays, the other takes its own place beside it.
+        let c = add_auto(&mut board, (300.0, 300.0), &s);
+        board.get_mut(b).unwrap().auto = None;
+        board.get_mut(b).unwrap().put(&s, Rect { x: 20.0, y: 20.0, w: 300.0, h: 300.0 });
+        let moved_b = board.get(b).unwrap().frame(&s).unwrap();
+        board.retile(&s, &[]);
+        assert_eq!(board.get(b).unwrap().frame(&s).unwrap(), moved_b);
+        let (fa, fc) = (board.get(a).unwrap().frame(&s).unwrap(), board.get(c).unwrap().frame(&s).unwrap());
+        assert!(![fa, fc].iter().any(|r| r.x < moved_b.right() && moved_b.x < r.right() && r.y < moved_b.bottom() && moved_b.y < r.bottom()), "{fa:?} {fc:?} over {moved_b:?}");
+        // A card that closes leaves the rest centred again.
+        board.close(c);
+        board.close(b);
+        board.retile(&s, &[]);
+        assert_eq!(board.get(a).unwrap().frame(&s).unwrap().x, 350.0);
+        // Fullscreen cards never take part.
+        let full = board.add(text("full"), false, 60, 0).unwrap();
+        board.get_mut(full).unwrap().fullscreen = true;
+        board.get_mut(full).unwrap().auto = Some((10.0, 10.0));
+        board.retile(&s, &[]);
+        assert_eq!(board.get(full).unwrap().frame(&s).unwrap(), s[0].frame);
+    }
+
+    #[test]
+    fn a_replaced_card_keeps_its_slot_and_screens_tile_apart() {
+        let s = screens();
+        let mut board = Board::default();
+        let a = add_auto(&mut board, (300.0, 300.0), &s);
+        let b = add_auto(&mut board, (300.0, 300.0), &s);
+        let before = board.get(a).unwrap().frame(&s).unwrap();
+        let content = text("revised");
+        board.replace_in_place(a, content, &Options::default(), 5).unwrap();
+        board.get_mut(a).unwrap().auto = Some((300.0, 300.0));
+        board.retile(&s, &[]);
+        let after = board.get(a).unwrap().frame(&s).unwrap();
+        assert!(after.x < board.get(b).unwrap().frame(&s).unwrap().x, "still the first slot");
+        assert_eq!(after.h, before.h);
+        // A card put on screen b tiles there on its own.
+        let c = add_auto(&mut board, (300.0, 300.0), &s);
+        board.get_mut(c).unwrap().put(&s, Rect { x: 1100.0, y: 100.0, w: 300.0, h: 300.0 });
+        board.retile(&s, &[]);
+        let fc = board.get(c).unwrap().frame(&s).unwrap();
+        assert_eq!((fc.x, fc.y), (1350.0, 250.0), "alone on b: in its middle");
+        assert!(!board.retile(&s, &[]), "nothing left to move");
     }
 
     #[test]

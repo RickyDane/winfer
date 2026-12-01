@@ -11,16 +11,17 @@ use winfer_backend::media::{self, ImageSpec, Source};
 use winfer_core::reminders::{now_ms, read_json, write_json};
 
 const UNAVAILABLE: &str = "Desktop cards are not available here (macOS only so far).";
-/// The room kept free next to the bubble for its panel.
-const PANEL_ROOM: f64 = 240.0;
+/// How long an auto-placed card glides to its new place when the others are tiled again.
+const GLIDE: std::time::Duration = std::time::Duration::from_millis(260);
+const GLIDE_STEP: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// The conductor's desktop tools.
 pub(in crate::ui) fn agent_tools() -> Vec<Value> {
-    let position = json!({ "type": "string", "description": "top-left, top, top-right, left, center, right, bottom-left, bottom, bottom-right, or \"x,y\" in points from the screen's top left. Default: stacked next to the bubble" });
+    let position = json!({ "type": "string", "description": "OMIT THIS by default: with no position the graphic is placed automatically, centred on the screen (several at once are tiled evenly and re-tiled as they come and go; the user's own placements are kept). Only set it for a reason (the user asked, or it must not cover something): top-left, top, top-right, left, center, right, bottom-left, bottom, bottom-right, or \"x,y\" in points from the screen's top left. A position takes the graphic out of the automatic layout" });
     let screen = json!({ "type": "string", "description": "Screen number from desktop_list (1 = primary), or \"primary\"" });
     let id = json!({ "type": "string", "description": "Card id from desktop_list (c1, …)" });
     vec![
-        json!({ "name": "desktop_show", "description": format!("Show a card, live web page, or independent holographic visual on the user's desktop: a borderless window floating over their apps. Use it when they want something on their screen or desktop rather than in the chat, or proactively during complex explanations in desktop/voice mode. kind and spec: web (url: \"https://...\", optional title/width/height — opens a real live web page; NEVER wrap external URLs in a sandboxed html card or iframe), chart (visualize's input: title, blocks), card (HUD technical briefing: title?, tag? short uppercase domain label e.g. \"ASTROPHYSICS · VLBI\", metrics? compact row of {{ label, value }} specs/constants, text as concise markdown paragraph), text (text), image (path or url, caption), html (html, title, width?, height?; sandboxed inline HTML/CSS/JS as show_html). Desktop HTML cards are transparent by default (html, body {{ background: transparent; }} — don't add an opaque dark background unless requested, so the graphics float directly on the desktop). Holographic explainer pattern: for complex scientific, technical, spatial, architectural or multi-step questions, project a self-contained inline SVG/Canvas simulation (kind: \"html\", transparent background, cyan #5ee7ff/#38d9ff + warm amber highlights on subtle dark-glass elements, zero external network dependencies) and/or a concise HUD briefing (kind: \"card\" with title, tag, metrics, text), cleanly placed without overlapping. Revising an existing visual/chart/briefing: ALWAYS pass replace (a card id like \"c3\" or \"latest\" to update the most recent unpinned card of the same kind in place, preserving its position/screen/pinned state unless overridden) so old versions never pile up alongside revisions. Set fullscreen: true when the user wants independent graphics, particles, HUDs, or visualizations drawn freely across the whole desktop rather than inside a small window (click_through defaults to true for fullscreen so clicks pass straight through to apps; set click_through: false for interactive fullscreen graphics). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, size, width, height, fullscreen, click_through, pin, ttl, replace) and automatically route to the desktop in Jarvis bubble mode. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
+        json!({ "name": "desktop_show", "description": format!("Show a card, live web page, or independent holographic visual on the user's desktop: a borderless window floating over their apps. Use it when they want something on their screen or desktop rather than in the chat, or proactively during complex explanations in desktop/voice mode. kind and spec: web (url: \"https://...\", optional title/width/height — opens a real live web page; NEVER wrap external URLs in a sandboxed html card or iframe), chart (visualize's input: title, blocks), card (HUD technical briefing: title?, tag? short uppercase domain label e.g. \"ASTROPHYSICS · VLBI\", metrics? compact row of {{ label, value }} specs/constants, text as concise markdown paragraph), text (text), image (path or url, caption), html (html, title, width?, height?; sandboxed inline HTML/CSS/JS as show_html). Desktop HTML cards are transparent by default (html, body {{ background: transparent; }} — don't add an opaque dark background unless requested, so the graphics float directly on the desktop). Holographic explainer pattern: for complex scientific, technical, spatial, architectural or multi-step questions, project a self-contained inline SVG/Canvas simulation (kind: \"html\", transparent background, cyan #5ee7ff/#38d9ff + warm amber highlights on subtle dark-glass elements, zero external network dependencies) and/or a concise HUD briefing (kind: \"card\" with title, tag, metrics, text). Placement is automatic: leave out position/screen and a single graphic is centred on the user's screen, several are tiled evenly and re-tiled as they come and go (never overlapping, scaled to fit); only pass position when the user asked for a place. Revising an existing visual/chart/briefing: ALWAYS pass replace (a card id like \"c3\" or \"latest\" to update the most recent unpinned card of the same kind in place, preserving its position/screen/pinned state unless overridden) so old versions never pile up alongside revisions. Set fullscreen: true when the user wants independent graphics, particles, HUDs, or visualizations drawn freely across the whole desktop rather than inside a small window (click_through defaults to true for fullscreen so clicks pass straight through to apps; set click_through: false for interactive fullscreen graphics). visualize, show_image and show_html also take target: \"desktop\" (plus position, screen, size, width, height, fullscreen, click_through, pin, ttl, replace) and automatically route to the desktop in Jarvis bubble mode. Unpinned cards close after ttl; at most {} cards, the oldest unpinned one makes room.", cards::LIMIT), "inputSchema": { "type": "object", "properties": {
             "kind": { "type": "string", "enum": ["chart", "card", "image", "html", "web", "text"] },
             "spec": {
                 "type": "object",
@@ -55,7 +56,7 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
             "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) },
             "replace": { "type": "string", "description": "Replace an existing desktop card in place instead of spawning a duplicate: pass a card id from desktop_list / a prior desktop_show (e.g. \"c3\"), or \"latest\" to replace the most recent unpinned card of the same kind. Always set this when revising or tweaking an existing visualization, chart or briefing." }
         }, "required": ["kind", "spec"] } }),
-        json!({ "name": "desktop_diagram", "description": "Draw a stylized HUD diagram on the desktop instantly and deterministically (no hand-written HTML/SVG): cyan glass nodes, animated draw-in and signal pulses, auto-sized. PREFER this over desktop_show html for flowcharts, Mermaid diagrams, sequence diagrams, timelines, mindmaps, layered architectures and comparisons. Draw while speaking: say your first 1-2 sentences BEFORE calling it so your voice starts while the diagram draws. kind + spec: flowchart ({ nodes: [{ id, label, sub?, kind?: core|service|data|decision|external, group? }], edges: [{ from, to, label?, style?: solid|dashed|animated }], direction?: LR|TD }), mermaid (mermaid: \"flowchart LR\\nA-->B\" | graph | stateDiagram-v2 | sequenceDiagram, as top-level `mermaid` or spec string), sequence ({ actors: [str], steps: [{ from, to, label, style?: sync|async|reply|note }] }), timeline ({ events: [{ date, title, detail?, highlight? }], orientation?: horizontal|vertical }), mindmap ({ root: { label, sub?, children: [{ label, children? }] } }), layers ({ layers: [{ name, detail?, items?: [str], accent?: cyan|amber|green }] }), comparison ({ columns: [{ title, subtitle?, highlight?, items: [{ label, value, tone?: good|warn|bad|neutral }] }] }). To revise a diagram pass replace (a card id or \"latest\") so versions don't pile up.", "inputSchema": { "type": "object", "properties": {
+        json!({ "name": "desktop_diagram", "description": "Draw a stylized HUD diagram on the desktop instantly and deterministically (no hand-written HTML/SVG): cyan glass nodes, animated draw-in and signal pulses, auto-sized. PREFER this over desktop_show html for flowcharts, Mermaid diagrams, sequence diagrams, timelines, mindmaps, layered architectures and comparisons. Draw while speaking: say your first 1-2 sentences BEFORE calling it so your voice starts while the diagram draws. kind + spec: flowchart ({ nodes: [{ id, label, sub?, kind?: core|service|data|decision|external, group? }], edges: [{ from, to, label?, style?: solid|dashed|animated }], direction?: LR|TD }), mermaid (mermaid: \"flowchart LR\\nA-->B\" | graph | stateDiagram-v2 | sequenceDiagram, as top-level `mermaid` or spec string), sequence ({ actors: [str], steps: [{ from, to, label, style?: sync|async|reply|note }] }), timeline ({ events: [{ date, title, detail?, highlight? }], orientation?: horizontal|vertical }), mindmap ({ root: { label, sub?, children: [{ label, children? }] } }), layers ({ layers: [{ name, detail?, items?: [str], accent?: cyan|amber|green }] }), comparison ({ columns: [{ title, subtitle?, highlight?, items: [{ label, value, tone?: good|warn|bad|neutral }] }] }). To revise a diagram pass replace (a card id or \"latest\") so versions don't pile up. Leave out position: it is centred automatically, or tiled evenly with the other graphics on screen.", "inputSchema": { "type": "object", "properties": {
             "kind": { "type": "string", "enum": ["flowchart", "mermaid", "sequence", "timeline", "mindmap", "layers", "comparison"] },
             "title": { "type": "string", "description": "Optional heading" },
             "subtitle": { "type": "string", "description": "Optional line under the heading (alias: tag)" },
@@ -84,6 +85,26 @@ pub(in crate::ui) fn is_desktop_tool(name: &str) -> bool {
     matches!(name, "desktop_show" | "desktop_diagram" | "desktop_list" | "desktop_close" | "desktop_move")
 }
 
+/// A card window moving from one frame to another.
+struct Glide {
+    from: Rect,
+    to: Rect,
+    start: std::time::Instant,
+}
+
+impl Glide {
+    /// Where it is `now`: eased out; `None` once it has arrived.
+    fn at(&self, now: std::time::Instant) -> Option<Rect> {
+        let t = now.saturating_duration_since(self.start).as_secs_f64() / GLIDE.as_secs_f64();
+        if t >= 1.0 {
+            return None;
+        }
+        let e = 1.0 - (1.0 - t).powi(3);
+        let mix = |a: f64, b: f64| a + (b - a) * e;
+        Some(Rect { x: mix(self.from.x, self.to.x), y: mix(self.from.y, self.to.y), w: mix(self.from.w, self.to.w), h: mix(self.from.h, self.to.h) })
+    }
+}
+
 struct CardWindow {
     window: Companion<CardView>,
     click_through: bool,
@@ -95,6 +116,9 @@ pub(super) struct Deck {
     board: Option<Board>,
     windows: HashMap<u32, CardWindow>,
     drag: Option<(u32, Dragging)>,
+    /// Cards on their way to a new place (see [`GLIDE`]) and whether the timer for them runs.
+    glides: HashMap<u32, Glide>,
+    gliding: bool,
     /// What the file holds.
     saved: Option<Value>,
     /// Chat calls from before this (unix ms) are history.
@@ -341,73 +365,56 @@ impl Root {
             let screen = match &placing.screen {
                 Some(wanted) => cards::screen(&screens, wanted)?,
                 None => old_screen
-                    .or_else(|| bubble.and_then(|b| place::screen_of(&screens, b)))
-                    .or_else(|| place::home_screen(&screens, prefs.screen.as_deref()))
+                    .or_else(|| target_screen(&screens, bubble, prefs.screen.as_deref()))
                     .ok_or("There's no screen to show it on.")?,
             };
             let old_image = old.content.spec["file"].as_str().and_then(|f| image::image_dimensions(f).ok());
-            let old_size = old_frame.map_or((old.w, old.h), |f| (f.w, f.h));
+            // An auto-placed card is tiled to a smaller size: it's its natural one that counts.
+            let old_size = old.auto.or_else(|| old_frame.map(|f| (f.w, f.h))).unwrap_or((old.w, old.h));
             let (w, h) = cards::replaced_size(&old.content, old_size, old_image, &content, default, placing);
             let size = (w.min(screen.visible.w), h.min(screen.visible.h));
             let card = board.replace_in_place(existing_id, content, options, now).expect("replacement id exists");
             let (pinned, ttl, fullscreen) = (card.pinned, card.ttl, card.fullscreen);
-            let frame = if fullscreen {
-                screen.frame
+            // An explicit position, fullscreen or a card the user placed stays out of the tiling; the rest
+            // keep their slot (the card's place in the order) and are tiled again with the new content.
+            let (frame, auto) = if fullscreen {
+                (screen.frame, None)
             } else if let Some(spot) = placing.spot {
-                spot_on(screen, size, spot)
-            } else if let Some(prev) = old_frame {
-                match old_screen {
+                (spot_on(screen, size, spot), None)
+            } else if let (true, Some(prev)) = (old.auto.is_none() && !old.fullscreen, old_frame) {
+                let frame = match old_screen {
                     Some(from) if from.id != screen.id => place::carried(Rect { w: size.0, h: size.1, ..prev }, from, screen),
                     _ => Rect { x: prev.x, y: prev.y, w: size.0, h: size.1 }.within(screen.visible),
-                }
-            } else {
-                let mut taken: Vec<Rect> = board.cards.iter().filter(|c| c.id != existing_id && !c.fullscreen).filter_map(|c| c.frame(&screens)).collect();
-                let corner = match bubble {
-                    Some(b) => {
-                        taken.extend([b, place::beside(b, (PANEL_WIDTH, PANEL_ROOM), screen)]);
-                        place::corner_of(screen, b)
-                    }
-                    None => place::Anchor { x: 1, y: 1 },
                 };
-                place::free_spot(screen, size, corner, &taken)
+                (frame, None)
+            } else {
+                (place::anchored(screen, size, place::Anchor { x: 0, y: 0 }), Some(size))
             };
             if let Some(card) = board.get_mut(existing_id) {
+                card.auto = auto;
                 card.put(&screens, frame);
             }
             (existing_id, true, pinned, ttl, fullscreen)
         } else {
             let screen = match &placing.screen {
                 Some(wanted) => cards::screen(&screens, wanted)?,
-                None => bubble
-                    .and_then(|b| place::screen_of(&screens, b))
-                    .or_else(|| place::home_screen(&screens, prefs.screen.as_deref()))
-                    .ok_or("There's no screen to show it on.")?,
+                None => target_screen(&screens, bubble, prefs.screen.as_deref()).ok_or("There's no screen to show it on.")?,
             };
             let size = (placing.width.unwrap_or(default.0).min(screen.visible.w), placing.height.unwrap_or(default.1).min(screen.visible.h));
             let id = board.add_with_flags(content, options.pin, options.ttl, options.fullscreen, options.click_through, now)?;
-            let frame = if options.fullscreen {
-                screen.frame
-            } else {
-                match placing.spot {
-                    Some(spot) => spot_on(screen, size, spot),
-                    None => {
-                        let mut taken: Vec<Rect> = board.cards.iter().filter(|c| c.id != id && !c.fullscreen).filter_map(|c| c.frame(&screens)).collect();
-                        let corner = match bubble {
-                            Some(b) => {
-                                taken.extend([b, place::beside(b, (PANEL_WIDTH, PANEL_ROOM), screen)]);
-                                place::corner_of(screen, b)
-                            }
-                            None => place::Anchor { x: 1, y: 1 },
-                        };
-                        place::free_spot(screen, size, corner, &taken)
-                    }
-                }
+            // No position asked for: in the middle, tiled with the other auto-placed cards (below).
+            let (frame, auto) = match placing.spot {
+                _ if options.fullscreen => (screen.frame, None),
+                Some(spot) => (spot_on(screen, size, spot), None),
+                None => (place::anchored(screen, size, place::Anchor { x: 0, y: 0 }), Some(size)),
             };
             if let Some(card) = board.get_mut(id) {
+                card.auto = auto;
                 card.put(&screens, frame);
             }
             (id, false, options.pin, options.ttl, options.fullscreen)
         };
+        self.retile_cards();
         self.save_cards(cx);
         self.sync_cards(cx);
         let stays = if pinned { "pinned".to_string() } else { format!("closes in {} unless pinned", duration(ttl)) };
@@ -430,19 +437,24 @@ impl Root {
             Some(wanted) => cards::screen(&screens, wanted)?,
             None => from,
         };
-        let frame = if card.fullscreen && placing.width.is_none() && placing.height.is_none() && placing.spot.is_none() {
+        let asked = placing.width.is_some() || placing.height.is_some() || placing.spot.is_some();
+        let frame = if card.fullscreen && !asked {
             to.frame
         } else {
-            if placing.width.is_some() || placing.height.is_some() || placing.spot.is_some() {
+            if asked {
+                // Asked for by hand: it's no longer the app's to place.
                 card.fullscreen = false;
+                card.auto = None;
             }
             let size = (placing.width.unwrap_or(old.w).min(to.visible.w), placing.height.unwrap_or(old.h).min(to.visible.h));
             match placing.spot {
                 Some(spot) => spot_on(to, size, spot),
+                None if card.auto.is_some() => place::anchored(to, card.auto.unwrap_or(size), place::Anchor { x: 0, y: 0 }),
                 None => place::carried(Rect { w: size.0, h: size.1, ..old }, from, to),
             }
         };
         card.put(&screens, frame);
+        self.retile_cards();
         self.save_cards(cx);
         self.sync_cards(cx);
         Ok(format!("Moved card {}.", id_text(id)))
@@ -483,6 +495,7 @@ impl Root {
     fn close_card(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
         let closed = self.desktop.deck.board.as_mut().is_some_and(|b| b.close(id));
         if closed {
+            self.retile_cards();
             self.save_cards(cx);
             self.sync_cards(cx);
         }
@@ -493,6 +506,7 @@ impl Root {
     pub(super) fn tidy_cards(&mut self, cx: &mut Context<Self>) -> usize {
         self.load_cards();
         let closed = self.desktop.deck.board.as_mut().map_or(0, Board::close_unpinned);
+        self.retile_cards();
         self.sync_cards(cx);
         closed
     }
@@ -523,21 +537,47 @@ impl Root {
         if let Some(board) = self.desktop.deck.board.as_mut() {
             board.expire(now(), &held);
         }
+        self.retile_cards();
         self.sync_cards(cx);
+    }
+
+    /// Lays the auto-placed cards out again (centred, balanced; see `Board::retile`). Whether any moved.
+    fn retile_cards(&mut self) -> bool {
+        let screens = &self.desktop.screens;
+        self.desktop.deck.board.as_mut().is_some_and(|b| b.retile(screens, &[]))
+    }
+
+    /// One step of the cards gliding to their new places; whether any still are.
+    fn glide_step(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let platform = desktop::platform();
+        let deck = &mut self.desktop.deck;
+        deck.glides.retain(|id, glide| {
+            let Some(entry) = deck.windows.get_mut(id) else { return false };
+            let frame = glide.at(now);
+            entry.window.frame = frame.unwrap_or(glide.to);
+            if let Some(native) = entry.window.native {
+                platform.set_frame(native, entry.window.frame);
+            }
+            frame.is_some()
+        });
+        deck.gliding = !deck.glides.is_empty();
+        deck.gliding
     }
 
     /// Opens, updates, moves and closes windows to match the cards.
     pub(super) fn sync_cards(&mut self, cx: &mut Context<Self>) {
+        self.retile_cards();
         let Some(link) = self.desktop.link.clone() else { return };
         let Some(board) = &self.desktop.deck.board else { return };
         let theme = self.state.read(cx).theme.clone();
         let screens = self.desktop.screens.clone();
-        let wanted: Vec<(u32, Rect, CardModel)> = board
+        let wanted: Vec<(u32, Rect, bool, CardModel)> = board
             .cards
             .iter()
             .filter_map(|c| {
                 let frame = c.frame(&screens)?;
-                Some((c.id, frame, CardModel { content: c.content.clone(), pinned: c.pinned, fullscreen: c.fullscreen, click_through: c.click_through, width: frame.w as f32, theme: theme.clone() }))
+                Some((c.id, frame, c.auto.is_some(), CardModel { content: c.content.clone(), pinned: c.pinned, fullscreen: c.fullscreen, click_through: c.click_through, width: frame.w as f32, theme: theme.clone() }))
             })
             .collect();
         let gone: Vec<u32> = self.desktop.deck.windows.keys().copied().filter(|id| board.get(*id).is_none()).collect();
@@ -548,19 +588,28 @@ impl Root {
                 close_window(card.window.handle, cx);
             }
             self.desktop.deck.drag.take_if(|d| d.0 == id);
+            self.desktop.deck.glides.remove(&id);
         }
         if projection_cancelled { self.sync_overlays(cx) }
         let dragged = self.desktop.deck.drag.as_ref().map(|d| d.0);
-        for (id, frame, model) in wanted {
+        for (id, frame, auto, model) in wanted {
             let native_controls = matches!(model.content.kind, Kind::Html | Kind::Web) && !(model.fullscreen || model.click_through);
             let pinned = model.pinned;
             let has_open = model.content.kind == Kind::Web;
             match self.desktop.deck.windows.get_mut(&id) {
                 Some(entry) => {
-                    if entry.window.frame != frame && dragged != Some(id) {
-                        entry.window.frame = frame;
-                        if let Some(native) = entry.window.native {
-                            desktop::platform().set_frame(native, frame);
+                    let heading = self.desktop.deck.glides.get(&id).map_or(entry.window.frame, |g| g.to);
+                    if heading != frame && dragged != Some(id) {
+                        let (from, same_screen) = (entry.window.frame, place::screen_of(&screens, entry.window.frame).map(|s| &s.id) == place::screen_of(&screens, frame).map(|s| &s.id));
+                        if auto && same_screen && !model.fullscreen {
+                            // Tiled again: slides there.
+                            self.desktop.deck.glides.insert(id, Glide { from, to: frame, start: std::time::Instant::now() });
+                        } else {
+                            self.desktop.deck.glides.remove(&id);
+                            entry.window.frame = frame;
+                            if let Some(native) = entry.window.native {
+                                desktop::platform().set_frame(native, frame);
+                            }
                         }
                     }
                     if entry.click_through != model.click_through {
@@ -599,6 +648,19 @@ impl Root {
                 }
             }
         }
+        if !self.desktop.deck.glides.is_empty() && !self.desktop.deck.gliding {
+            self.desktop.deck.gliding = true;
+            let timer = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    timer.timer(GLIDE_STEP).await;
+                    if !this.update(cx, |this, _| this.glide_step()).unwrap_or(false) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
     }
 
     /// URL or file opened by a card's native hover "open" button.
@@ -615,6 +677,7 @@ impl Root {
         let platform = desktop::platform();
         match act {
             CardAct::Press => {
+                self.desktop.deck.glides.remove(&id);
                 let native = self.desktop.deck.windows.get(&id).and_then(|w| w.window.native);
                 if let (Some(from), Some(start)) = (platform.pointer(), native.and_then(|n| platform.frame(n))) {
                     self.desktop.deck.drag = Some((id, Dragging { from, start, moved: false }));
@@ -643,8 +706,11 @@ impl Root {
                 let Some(now) = platform.pointer().filter(|_| drag.moved) else { return };
                 let screens = &self.desktop.screens;
                 if let Some(card) = self.desktop.deck.board.as_mut().and_then(|b| b.get_mut(id)) {
+                    // Dropped by hand: it stays where the user put it, the others tile around it.
+                    card.auto = None;
                     card.put(screens, place::dragged(drag.start, drag.from, now));
                 }
+                self.retile_cards();
                 self.save_cards(cx);
                 self.sync_cards(cx);
             }
@@ -694,6 +760,16 @@ fn spot_on(screen: &Screen, size: (f64, f64), spot: Spot) -> Rect {
         Spot::At(p) => Rect { x: screen.visible.x + p.x, y: screen.visible.y + p.y, w: size.0, h: size.1 }.within(screen.visible),
         Spot::Anchor(anchor) => place::anchored(screen, size, anchor),
     }
+}
+
+/// The screen a new card with no screen asked for goes on: the one under the pointer (where the
+/// user is looking and working), else the bubble's, else the primary one.
+fn target_screen<'a>(screens: &'a [Screen], bubble: Option<Rect>, last: Option<&str>) -> Option<&'a Screen> {
+    desktop::platform()
+        .pointer()
+        .and_then(|p| screens.iter().find(|s| s.frame.contains(p)))
+        .or_else(|| bubble.and_then(|b| place::screen_of(screens, b)))
+        .or_else(|| place::home_screen(screens, last))
 }
 
 fn duration(seconds: u64) -> String {
