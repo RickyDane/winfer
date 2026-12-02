@@ -637,7 +637,8 @@ impl Root {
     }
 
     fn tool_open_url(&mut self, call: String, url: String, new_tab: bool, workspace: &str, who: String, provider: String, cx: &mut Context<Self>) {
-        let opened = self.browser.update(cx, |b, cx| b.open_url(url.clone(), new_tab, Some(workspace.to_string()), cx));
+        let mode = if new_tab { crate::ui::browser::OpenMode::NewTab } else { crate::ui::browser::OpenMode::ReuseSite };
+        let opened = self.browser.update(cx, |b, cx| b.open_url(url.clone(), mode, Some(workspace.to_string()), cx));
         let workspace = workspace.to_string();
         cx.spawn(async move |this, cx| {
             let result = opened.await;

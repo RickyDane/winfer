@@ -392,7 +392,7 @@ impl Root {
         }
         if let Some(url) = recipe.url {
             out.push_str(&format!("; opening {url} in the browser"));
-            self.execute(Command::BrowserOpen { url, new_tab: false }, window, cx);
+            self.execute(Command::BrowserOpen { url, mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
         }
         out.push('.');
         Ok(out)

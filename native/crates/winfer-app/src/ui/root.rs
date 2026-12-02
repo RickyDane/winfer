@@ -1080,7 +1080,7 @@ impl Root {
 
     fn open_link(&mut self, pane_id: String, link: terminal::Link, editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         match link {
-            terminal::Link::Web(url) => self.execute(Command::BrowserOpen { url, new_tab: true }, window, cx),
+            terminal::Link::Web(url) => self.execute(Command::BrowserOpen { url, mode: crate::ui::browser::OpenMode::ReuseExact }, window, cx),
             terminal::Link::File { path, line } => {
                 let (remote, cwd, roots) = {
                     let s = self.state.read(cx);
@@ -1154,7 +1154,7 @@ impl Root {
                                 s.browser_open = true;
                                 s.side_panel = Some(SidePanel::Browser);
                             });
-                            this.browser.update(cx, |b, cx| b.open_url(format!("file://{found}"), true, None, cx)).detach();
+                            this.browser.update(cx, |b, cx| b.open_url(format!("file://{found}"), crate::ui::browser::OpenMode::ReuseExact, None, cx)).detach();
                         } else {
                             this.viewer.update(cx, |v, cx| v.open(found, line, false, cx));
                         }

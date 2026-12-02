@@ -852,7 +852,7 @@ impl Root {
                         s.browser_open = true;
                         s.side_panel = Some(SidePanel::Browser);
                     });
-                    self.browser.update(cx, |b, cx| b.open_url(format!("file://{target}"), true, None, cx)).detach();
+                    self.browser.update(cx, |b, cx| b.open_url(format!("file://{target}"), crate::ui::browser::OpenMode::ReuseExact, None, cx)).detach();
                 } else {
                     self.show_main(window, cx);
                     self.viewer.update(cx, |v, cx| v.open(target, None, false, cx));

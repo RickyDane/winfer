@@ -387,7 +387,7 @@ impl Root {
                 .hover(move |d| d.bg(Hsla { a: 0.22, ..c.accent }))
                 .tooltip(move |window, cx| Tooltip::new(format!("Open {u} in the browser panel")).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::BrowserOpen { url: open.clone(), new_tab: false }, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::BrowserOpen { url: open.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx)))
                 .child("Launch")
                 .child(Icon::new(IconName::ExternalLink).size(px(10.0)))
         });
