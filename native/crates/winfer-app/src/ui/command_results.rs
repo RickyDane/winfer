@@ -619,7 +619,7 @@ impl Root {
                 }
             }
             C::EditorOpen { target, editor } => return self.editor_checked(target, editor, cx),
-            C::BrowserOpen { url, new_tab } => return self.browser_checked(url, new_tab, cx),
+            C::BrowserOpen { url, mode } => return self.browser_checked(url, mode, cx),
             C::BrowserCloseTab => match self.browser.read(cx).current_tab_label() {
                 None => Err("The browser has no open tab to close.".into()),
                 Some(tab) => {
@@ -803,7 +803,7 @@ impl Root {
         Checked::Later(cx.spawn(async move |_, _| open_editor(path, editor).await.map(|done| format!("{done} ({whose})"))))
     }
 
-    fn browser_checked(&mut self, url: String, new_tab: bool, cx: &mut Context<Self>) -> Checked {
+    fn browser_checked(&mut self, url: String, mode: crate::ui::browser::OpenMode, cx: &mut Context<Self>) -> Checked {
         let url = url.trim().to_string();
         if url.is_empty() {
             return Checked::Done(Err("Which URL?".into()));
@@ -815,7 +815,7 @@ impl Root {
             s.browser_open = true;
             s.side_panel = Some(SidePanel::Browser);
         });
-        let opened = self.browser.update(cx, |b, cx| b.open_url(url.clone(), new_tab, None, cx));
+        let opened = self.browser.update(cx, |b, cx| b.open_url(url.clone(), mode, None, cx));
         Checked::Later(cx.spawn(async move |_, _| match opened.await {
             Ok(Some((title, _))) => Ok(format!("Opened {url} in the browser tab that showed “{title}”.")),
             Ok(None) => Ok(format!("Opened {url} in a new browser tab.")),

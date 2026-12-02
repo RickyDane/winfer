@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use winfer_backend::browser::{self, BrowserManager};
 use winfer_backend::browser::inspect::PickHover;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Tab {
     pub id: String,
     pub url: String,
@@ -147,11 +147,39 @@ pub fn normalize_url(input: &str) -> String {
     format!("https://www.google.com/search?q={query}")
 }
 
+fn parse_tab_url(s: &str) -> Option<url::Url> {
+    url::Url::parse(s).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "file"))
+}
+
+/// Canonical page identity for exact-tab matching: ignores trailing slashes and fragments, keeps query.
+fn page_key(u: &url::Url) -> String {
+    let path = u.path().trim_end_matches('/');
+    let query = u.query().filter(|q| !q.is_empty());
+    let mut out = if u.scheme() == "file" {
+        format!("file://{path}")
+    } else {
+        let host = u.host_str().unwrap_or_default();
+        match u.port() {
+            Some(port) => format!("{}://{host}:{port}{path}", u.scheme()),
+            None => format!("{}://{host}{path}", u.scheme()),
+        }
+    };
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
+/// The open tab already showing the exact same normalized page as `url` (ignoring trailing slash and fragment).
+pub fn exact_tab<'a>(tabs: &'a [Tab], url: &str) -> Option<&'a Tab> {
+    let target = parse_tab_url(url)?;
+    let key = page_key(&target);
+    tabs.iter().find(|tab| parse_tab_url(&tab.url).is_some_and(|u| page_key(&u) == key))
+}
+
 /// The open tab already showing `url`'s site, so an agent takes it over instead of duplicating it.
 pub fn related_tab<'a>(tabs: &'a [Tab], url: &str) -> Option<&'a Tab> {
-    fn parse(s: &str) -> Option<url::Url> {
-        url::Url::parse(s).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "file"))
-    }
     fn site(u: &url::Url) -> String {
         let host = u.host_str().unwrap_or_default();
         let loopback = matches!(host.to_lowercase().as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]");
@@ -165,23 +193,64 @@ pub fn related_tab<'a>(tabs: &'a [Tab], url: &str) -> Option<&'a Tab> {
     fn segments(u: &url::Url) -> Vec<&str> {
         u.path().split('/').filter(|s| !s.is_empty()).collect()
     }
-    let target = parse(url)?;
+    let target = parse_tab_url(url)?;
+    let target_page = page_key(&target);
     let is_file = target.scheme() == "file";
     let mut best: Option<(&Tab, usize)> = None;
     for tab in tabs {
-        let Some(u) = parse(&tab.url) else { continue };
+        let Some(u) = parse_tab_url(&tab.url) else { continue };
         let same = if is_file { u.scheme() == "file" && folder(&u) == folder(&target) } else { u.scheme() != "file" && site(&u) == site(&target) };
         if !same {
             continue;
         }
-        let strip = |x: &url::Url| x.as_str().split('#').next().unwrap_or_default().to_string();
         let shared = segments(&u).iter().zip(segments(&target)).take_while(|(a, b)| *a == b).count();
-        let score = if strip(&u) == strip(&target) { 1000 } else { 0 } + shared;
+        let score = if page_key(&u) == target_page { 1000 } else { 0 } + shared;
         if best.is_none_or(|(_, b)| score >= b) {
             best = Some((tab, score));
         }
     }
     best.map(|(t, _)| t)
+}
+
+/// How `BrowserPanel::open_url` decides whether to reuse an already-open tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Take over an open tab on the same site (or a blank active tab), else open a new tab.
+    ReuseSite,
+    /// Focus an open tab already showing the exact same normalized page, else open a new tab.
+    ReuseExact,
+    /// Always open a new tab.
+    NewTab,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum OpenPlan {
+    Focus(String),
+    TakeOver(Tab),
+    Blank(String),
+    New,
+}
+
+fn plan_open_tab(tabs: &[Tab], current: Option<&str>, url: &str, mode: OpenMode) -> OpenPlan {
+    match mode {
+        OpenMode::ReuseExact => {
+            if let Some(tab) = exact_tab(tabs, url) {
+                OpenPlan::Focus(tab.id.clone())
+            } else {
+                OpenPlan::New
+            }
+        }
+        OpenMode::ReuseSite => {
+            if let Some(tab) = related_tab(tabs, url) {
+                OpenPlan::TakeOver(tab.clone())
+            } else if let Some(tab) = tabs.iter().find(|t| Some(t.id.as_str()) == current && (t.url == "about:blank" || t.url.is_empty())) {
+                OpenPlan::Blank(tab.id.clone())
+            } else {
+                OpenPlan::New
+            }
+        }
+        OpenMode::NewTab => OpenPlan::New,
+    }
 }
 
 /// The paired server of a `‹peer›|‹workspace›` browser id.
@@ -1796,9 +1865,10 @@ impl BrowserPanel {
         .detach();
     }
 
-    /// Opens `url` the way `openUrl` does: the tab already on that site, the blank current tab,
-    /// or a new one. Resolves to the (label, url) of a tab it took over, if any.
-    pub fn open_url(&mut self, input: String, new_tab: bool, workspace: Option<String>, cx: &mut Context<Self>) -> Task<Result<Option<(String, String)>, String>> {
+    /// Opens `url` in the browser panel according to `mode`: taking over a tab on the same site,
+    /// focusing an existing tab already showing the exact same page, or opening a new tab.
+    /// Resolves to the (label, url) of a tab it took over, if any.
+    pub fn open_url(&mut self, input: String, mode: OpenMode, workspace: Option<String>, cx: &mut Context<Self>) -> Task<Result<Option<(String, String)>, String>> {
         let Some(workspace) = workspace.or_else(|| self.workspace.clone()).or_else(|| self.state.read(cx).active().map(|w| w.id.clone())) else {
             return Task::ready(Err("No workspace is open.".to_string()));
         };
@@ -1815,47 +1885,38 @@ impl BrowserPanel {
                 let w = workspace.clone();
                 this.update(cx, |this, cx| this.set_tabs(w, serde_json::from_value(tabs).unwrap_or_default(), cx)).map_err(|e| e.to_string())?;
             }
-            enum Plan {
-                Existing(Tab),
-                Blank(String),
-                New,
-            }
             let u = url.clone();
             let w = workspace.clone();
             let plan = this
                 .update(cx, |this, _| {
                     let tabs = this.tabs.get(&w).cloned().unwrap_or_default();
-                    let current = this.active_tab.get(&w).cloned();
-                    if !new_tab {
-                        if let Some(tab) = related_tab(&tabs, &u) {
-                            return Plan::Existing(tab.clone());
-                        }
-                        if let Some(tab) = tabs.iter().find(|t| Some(&t.id) == current.as_ref() && (t.url == "about:blank" || t.url.is_empty())) {
-                            return Plan::Blank(tab.id.clone());
-                        }
-                    }
-                    Plan::New
+                    let current = this.active_tab.get(&w).map(String::as_str);
+                    plan_open_tab(&tabs, current, &u, mode)
                 })
                 .map_err(|e| e.to_string())?;
-            let (target, opened, previous) = match plan {
-                Plan::Existing(tab) => (Some(tab.id.clone()), tab.url != url, Some((tab_label(&tab), tab.url.clone()))),
-                Plan::Blank(id) => (Some(id), true, None),
-                Plan::New => (None, false, None),
+            let (target, should_navigate, previous) = match plan {
+                OpenPlan::Focus(id) => (Some(id), false, None),
+                OpenPlan::TakeOver(tab) => (Some(tab.id.clone()), tab.url != url, Some((tab_label(&tab), tab.url.clone()))),
+                OpenPlan::Blank(id) => (Some(id), true, None),
+                OpenPlan::New => (None, false, None),
             };
-            let (w, u) = (workspace.clone(), url.clone());
-            let id = tauri::async_runtime::spawn(async move {
-                match target {
-                    Some(id) => {
-                        if opened {
-                            ops::navigate(w, id.clone(), u).await.map_err(|e| e.to_string())?;
+            let id = match (target, should_navigate) {
+                (Some(id), false) => id,
+                (target, _) => {
+                    let (w, u) = (workspace.clone(), url.clone());
+                    tauri::async_runtime::spawn(async move {
+                        match target {
+                            Some(id) => {
+                                ops::navigate(w, id.clone(), u).await.map_err(|e| e.to_string())?;
+                                Ok::<String, String>(id)
+                            }
+                            None => ops::new_tab(w, u).await.map_err(|e| e.to_string()),
                         }
-                        Ok::<String, String>(id)
-                    }
-                    None => ops::new_tab(w, u).await.map_err(|e| e.to_string()),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??
                 }
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+            };
             let w = workspace.clone();
             this.update(cx, |this, cx| {
                 this.active_tab.insert(w.clone(), id);
@@ -2712,7 +2773,7 @@ impl Render for BrowserPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tab, cdp_key, favicon_image, normalize_url, page_rect, related_tab, resolve_shown_workspace, visible_tab_groups};
+    use super::{OpenMode, OpenPlan, Tab, cdp_key, exact_tab, favicon_image, normalize_url, page_rect, plan_open_tab, related_tab, resolve_shown_workspace, visible_tab_groups};
     use gpui_kit::{Bounds, point, px, size};
     use std::collections::HashMap;
 
@@ -2723,6 +2784,43 @@ mod tests {
         assert_eq!(related_tab(&tabs, "http://localhost:5173/y").unwrap().id, "a");
         assert_eq!(related_tab(&tabs, "https://example.com/docs/b/d").unwrap().id, "c");
         assert!(related_tab(&tabs, "https://other.com/").is_none());
+    }
+
+    #[test]
+    fn exact_tabs_match_normalized_pages() {
+        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), title: String::new(), favicon: String::new() };
+        let tabs = vec![
+            tab("root", "https://example.com/"),
+            tab("docs", "https://example.com/docs/"),
+            tab("search", "https://example.com/search?q=one"),
+            tab("dev", "http://localhost:5173/app#top"),
+            tab("file", "file:///Users/r/site/index.html#intro"),
+            tab("blank", "about:blank"),
+        ];
+        assert_eq!(exact_tab(&tabs, "https://example.com").unwrap().id, "root");
+        assert_eq!(exact_tab(&tabs, "https://example.com/#hero").unwrap().id, "root");
+        assert_eq!(exact_tab(&tabs, "https://example.com/docs").unwrap().id, "docs");
+        assert_eq!(exact_tab(&tabs, "https://EXAMPLE.COM:443/docs#install").unwrap().id, "docs");
+        assert_eq!(exact_tab(&tabs, "http://localhost:5173/app/").unwrap().id, "dev");
+        assert_eq!(exact_tab(&tabs, "file:///Users/r/site/index.html").unwrap().id, "file");
+        assert_eq!(exact_tab(&tabs, "https://example.com/search/?q=one#results").unwrap().id, "search");
+        assert!(exact_tab(&tabs, "https://example.com/search?q=two").is_none());
+        assert!(exact_tab(&tabs, "https://example.com/search").is_none());
+        assert!(exact_tab(&tabs, "https://example.com/other").is_none());
+        assert!(exact_tab(&tabs, "file:///Users/r/site/about.html").is_none());
+        assert!(exact_tab(&tabs, "about:blank").is_none());
+    }
+
+    #[test]
+    fn plan_open_tab_reuses_exact_or_falls_back() {
+        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), title: String::new(), favicon: String::new() };
+        let tabs = vec![tab("a", "https://example.com/docs/"), tab("blank", "about:blank")];
+        assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://example.com/docs#sec", OpenMode::ReuseExact), OpenPlan::Focus("a".into()));
+        assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://example.com/other", OpenMode::ReuseExact), OpenPlan::New);
+        assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://example.com/docs?q=1", OpenMode::ReuseExact), OpenPlan::New);
+        assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://example.com/other", OpenMode::ReuseSite), OpenPlan::TakeOver(tabs[0].clone()));
+        assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://other.com", OpenMode::ReuseSite), OpenPlan::Blank("blank".into()));
+        assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://example.com/docs/", OpenMode::NewTab), OpenPlan::New);
     }
 
     #[test]

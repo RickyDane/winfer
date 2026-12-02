@@ -334,7 +334,10 @@ pub fn parse_bus(c: &Value) -> Result<BusCommand, String> {
         "workspace.create" => N(C::WorkspaceCreate),
         "workspace.remove" => N(C::WorkspaceRemove(s("id").ok_or_else(bad)?)),
         "workspace.toggleWorktrees" => N(C::ToggleWorktrees),
-        "browser.open" => N(C::BrowserOpen { url: s("url").ok_or_else(bad)?, new_tab: c["newTab"] == true }),
+        "browser.open" => N(C::BrowserOpen {
+            url: s("url").ok_or_else(bad)?,
+            mode: if c["newTab"] == true { crate::ui::browser::OpenMode::NewTab } else { crate::ui::browser::OpenMode::ReuseSite },
+        }),
         "browser.newTab" => N(C::BrowserNewTab),
         "browser.closeTab" => N(C::BrowserCloseTab),
         "browser.history" => N(C::BrowserHistory(c["delta"].as_i64().unwrap_or(0))),

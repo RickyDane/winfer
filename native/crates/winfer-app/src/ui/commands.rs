@@ -68,7 +68,7 @@ pub enum Command {
     WorkspaceCreate,
     WorkspaceRemove(String),
     ToggleWorktrees,
-    BrowserOpen { url: String, new_tab: bool },
+    BrowserOpen { url: String, mode: crate::ui::browser::OpenMode },
     BrowserNewTab,
     BrowserCloseTab,
     BrowserHistory(i64),
@@ -1017,12 +1017,12 @@ impl Root {
                     w.use_worktrees = on;
                 }
             }),
-            C::BrowserOpen { url, new_tab } => {
+            C::BrowserOpen { url, mode } => {
                 self.update_state(cx, |s| {
                     s.browser_open = true;
                     s.side_panel = Some(SidePanel::Browser);
                 });
-                self.browser.update(cx, |b, cx| b.open_url(url, new_tab, None, cx)).detach();
+                self.browser.update(cx, |b, cx| b.open_url(url, mode, None, cx)).detach();
             }
             C::BrowserNewTab => self.browser.update(cx, |b, cx| b.new_tab(cx)),
             C::BrowserCloseTab => self.browser.update(cx, |b, _| b.close_current()),
