@@ -40,10 +40,33 @@ struct Live {
     webview: WebView,
     page: String,
     allow: Arc<AtomicBool>,
-    placed: Option<Bounds<Pixels>>,
+    placed: Option<(Bounds<Pixels>, u32)>,
     visible: bool,
     /// The pane's frame that last laid this page out.
     seen: u64,
+}
+
+/// Converts GPUI logical bounds to a `wry::Rect` covering the full right/bottom edge without
+/// fractional-point truncation seams on Retina displays.
+pub(crate) fn wry_rect(bounds: Bounds<Pixels>) -> Rect {
+    let left = f64::from(bounds.origin.x / px(1.0));
+    let top = f64::from(bounds.origin.y / px(1.0));
+    let right = left + f64::from(bounds.size.width / px(1.0)).max(0.0);
+    let bottom = top + f64::from(bounds.size.height / px(1.0)).max(0.0);
+    let x = left.floor();
+    let y = top.floor();
+    let width = (right.ceil() - x).max(1.0);
+    let height = (bottom.ceil() - y).max(1.0);
+    Rect {
+        position: dpi::LogicalPosition::new(x, y).into(),
+        size: dpi::LogicalSize::new(width, height).into(),
+    }
+}
+
+/// Returns whether a wry child webview needs `set_bounds` re-applied because either its logical
+/// bounds or the window's DPI scale factor changed.
+pub(crate) fn wry_placement_changed(placed: Option<(Bounds<Pixels>, u32)>, bounds: Bounds<Pixels>, scale_factor: f32) -> bool {
+    placed != Some((bounds, scale_factor.to_bits()))
 }
 
 #[derive(Default)]
@@ -112,7 +135,8 @@ pub(super) fn place(pane: EntityId, key: &str, page: &str, bounds: Bounds<Pixels
             live.allow.store(true, Ordering::SeqCst);
             let _ = live.webview.load_html(page);
         }
-        apply(live, want.then_some(bounds));
+        let scale = window.scale_factor();
+        apply(live, want.then_some((bounds, scale)));
     });
 }
 
@@ -133,15 +157,12 @@ pub(super) fn end_frame(pane: EntityId) {
     });
 }
 
-fn apply(live: &mut Live, at: Option<Bounds<Pixels>>) {
+fn apply(live: &mut Live, at: Option<(Bounds<Pixels>, f32)>) {
     match at {
-        Some(b) => {
-            if live.placed != Some(b) {
-                live.placed = Some(b);
-                let _ = live.webview.set_bounds(Rect {
-                    position: dpi::LogicalPosition::new(f64::from(b.origin.x / px(1.0)), f64::from(b.origin.y / px(1.0))).into(),
-                    size: dpi::LogicalSize::new(f64::from(b.size.width / px(1.0)), f64::from(b.size.height / px(1.0))).into(),
-                });
+        Some((b, scale)) => {
+            if wry_placement_changed(live.placed, b, scale) {
+                live.placed = Some((b, scale.to_bits()));
+                let _ = live.webview.set_bounds(wry_rect(b));
             }
             if !live.visible {
                 live.visible = true;
@@ -189,4 +210,39 @@ fn build(page: &str, list: ListState, window: &mut Window, cx: &mut App) -> Resu
     .detach();
     let _ = window;
     Ok((webview, allow))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{wry_placement_changed, wry_rect};
+    use gpui_kit::{Bounds, point, px, size};
+    use wry::dpi;
+
+    #[test]
+    fn wry_rect_covers_fractional_bounds_and_clamps_minimum_size() {
+        let exact = wry_rect(Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(50.0))));
+        assert_eq!(exact.position, dpi::LogicalPosition::new(10.0, 20.0).into());
+        assert_eq!(exact.size, dpi::LogicalSize::new(100.0, 50.0).into());
+
+        // Fractional `.5` origin/size rounds outward so WKWebView doesn't truncate and leave a 1-px seam.
+        let frac = wry_rect(Bounds::new(point(px(10.5), px(20.5)), size(px(100.0), px(50.0))));
+        assert_eq!(frac.position, dpi::LogicalPosition::new(10.0, 20.0).into());
+        assert_eq!(frac.size, dpi::LogicalSize::new(101.0, 51.0).into());
+
+        let half_size = wry_rect(Bounds::new(point(px(10.0), px(20.0)), size(px(100.5), px(50.5))));
+        assert_eq!(half_size.position, dpi::LogicalPosition::new(10.0, 20.0).into());
+        assert_eq!(half_size.size, dpi::LogicalSize::new(101.0, 51.0).into());
+
+        let zero = wry_rect(Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0))));
+        assert_eq!(zero.size, dpi::LogicalSize::new(1.0, 1.0).into());
+    }
+
+    #[test]
+    fn wry_placement_invalidates_on_dpi_change_with_same_logical_bounds() {
+        let b = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+        assert!(wry_placement_changed(None, b, 1.0));
+        let placed = Some((b, 1.0_f32.to_bits()));
+        assert!(!wry_placement_changed(placed, b, 1.0));
+        assert!(wry_placement_changed(placed, b, 2.0));
+    }
 }

@@ -538,6 +538,15 @@ enum Content {
 struct MermaidKey {
     theme: String,
     source: String,
+    /// Quantized raster scale in 0.5x steps (e.g. 4 => 2.0x).
+    scale_half: u32,
+}
+
+/// Computes the quantized Mermaid raster scale (in 0.5x steps) for `scale_factor` and `zoom`.
+fn mermaid_scale_half(scale_factor: f32, zoom: Option<f32>) -> u32 {
+    let sf = if scale_factor.is_finite() && scale_factor > 0.0 { scale_factor } else { 1.0 };
+    let effective = (sf * zoom.unwrap_or(1.0)).clamp(1.0, 6.0);
+    (effective * 2.0).ceil() as u32
 }
 
 enum MermaidState {
@@ -575,6 +584,12 @@ pub struct ViewerPanel {
 struct PdfView {
     page: usize,
     zoom: f32,
+    /// Last observed window DPI scale factor.
+    scale_factor: f32,
+    /// Last observed PDF scroll container logical width (bucketed).
+    container_width: Option<f32>,
+    /// `(page, zoom_bits, scale_factor_bits, container_width_bits)` of the active/last render.
+    rendered_key: Option<(usize, u32, u32, Option<u32>)>,
     image: Option<(Arc<Image>, f32)>,
     busy: bool,
     error: Option<String>,
@@ -583,7 +598,17 @@ struct PdfView {
 
 impl Default for PdfView {
     fn default() -> Self {
-        Self { page: 1, zoom: 1.0, image: None, busy: false, error: None, modified: 0 }
+        Self {
+            page: 1,
+            zoom: 1.0,
+            scale_factor: 1.0,
+            container_width: None,
+            rendered_key: None,
+            image: None,
+            busy: false,
+            error: None,
+            modified: 0,
+        }
     }
 }
 
@@ -880,6 +905,7 @@ impl ViewerPanel {
                     Ok((bytes, pages, modified)) => {
                         this.pdf.modified = modified;
                         this.pdf.page = this.pdf.page.clamp(1, pages.max(1));
+                        this.pdf.rendered_key = None;
                         this.content = Content::Pdf { bytes, pages };
                         this.render_pdf(cx);
                     }
@@ -891,17 +917,27 @@ impl ViewerPanel {
         .detach();
     }
 
-    /// Renders the current page at the current zoom (a page is about 1000 px wide at fit width).
+    /// Renders the current page at the current zoom, display scale, and container width.
     fn render_pdf(&mut self, cx: &mut Context<Self>) {
         let Content::Pdf { bytes, .. } = &self.content else { return };
         let (bytes, page, zoom, path) = (bytes.clone(), self.pdf.page, self.pdf.zoom, self.shown.clone());
+        let (scale_factor, container_width) = (self.pdf.scale_factor, self.pdf.container_width);
+        let key = (page, zoom.to_bits(), scale_factor.to_bits(), container_width.map(f32::to_bits));
+        if self.pdf.rendered_key == Some(key) {
+            return;
+        }
+        self.pdf.rendered_key = Some(key);
+        let render_scale = crate::pdf::render_scale(zoom, scale_factor, container_width);
         self.pdf.busy = true;
         self.pdf.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = backend::background(move || crate::pdf::render_page(&bytes, page - 1, 1.7 * zoom)).await.map_err(|e| e.to_string()).and_then(|r| r);
+            let result = backend::background(move || crate::pdf::render_page(&bytes, page - 1, render_scale))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                if this.shown != path || this.pdf.page != page || this.pdf.zoom != zoom {
+                if this.shown != path || this.pdf.rendered_key != Some(key) {
                     return;
                 }
                 this.pdf.busy = false;
@@ -926,7 +962,12 @@ impl ViewerPanel {
         self.render_pdf(cx);
     }
 
-    fn render_pdf_view(&self, pages: usize, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pdf_view(&mut self, pages: usize, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let scale_factor = window.scale_factor();
+        if self.pdf.scale_factor.to_bits() != scale_factor.to_bits() {
+            self.pdf.scale_factor = scale_factor;
+            self.render_pdf(cx);
+        }
         let (page, zoom) = (self.pdf.page, self.pdf.zoom);
         let button = |id: &'static str, icon: IconName, enabled: bool| {
             div().id(id).p_1().rounded_md().text_color(if enabled { c.muted } else { c.subtle }).when(enabled, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover))).child(Icon::new(icon).size(px(14.0)))
@@ -945,8 +986,36 @@ impl ViewerPanel {
             (None, Some((image, aspect))) => div().w(relative(zoom)).min_w(px(120.0)).aspect_ratio(*aspect).bg(white()).shadow_md().child(img(image.clone()).size_full()).into_any_element(),
             (None, None) => div().p_4().text_xs().text_color(c.subtle).child("Loading…").into_any_element(),
         };
+        let measure = cx.entity();
         div().size_full().flex().flex_col().child(controls)
-            .child(div().id("pdf-scroll").flex_1().min_h_0().overflow_scroll().p_3().child(surface))
+            .child(
+                div().relative().flex_1().min_h_0()
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                let width = crate::pdf::bucket_container_width(bounds.size.width / px(1.0));
+                                let scale = window.scale_factor();
+                                measure.update(cx, |this, cx| {
+                                    let width_changed = width.is_some() && this.pdf.container_width.map(f32::to_bits) != width.map(f32::to_bits);
+                                    let scale_changed = this.pdf.scale_factor.to_bits() != scale.to_bits();
+                                    if width_changed {
+                                        this.pdf.container_width = width;
+                                    }
+                                    if scale_changed {
+                                        this.pdf.scale_factor = scale;
+                                    }
+                                    if (width_changed || scale_changed) && matches!(this.content, Content::Pdf { .. }) {
+                                        this.render_pdf(cx);
+                                    }
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(div().id("pdf-scroll").size_full().overflow_scroll().p_3().child(surface)),
+            )
             .into_any_element()
     }
 
@@ -1138,17 +1207,18 @@ impl ViewerPanel {
         cx.notify();
     }
 
-    fn ensure_mermaid(&mut self, theme_id: &str, code: &str, cx: &mut Context<Self>) -> &MermaidState {
-        let key = MermaidKey { theme: theme_id.to_string(), source: code.to_string() };
+    fn ensure_mermaid(&mut self, theme_id: &str, code: &str, scale_half: u32, cx: &mut Context<Self>) -> &MermaidState {
+        let key = MermaidKey { theme: theme_id.to_string(), source: code.to_string(), scale_half };
         if !self.mermaid_cache.contains_key(&key) {
             if self.mermaid_cache.len() >= 64 {
                 self.mermaid_cache.clear();
             }
             self.mermaid_cache.insert(key.clone(), MermaidState::Pending);
             let k = key.clone();
+            let scale = scale_half as f32 / 2.0;
             cx.spawn(async move |this, cx| {
                 let (src, th) = (k.source.clone(), k.theme.clone());
-                let res = backend::background(move || crate::mermaid::render_png(&src, &th))
+                let res = backend::background(move || crate::mermaid::render_png_scaled(&src, &th, scale))
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|r| r);
@@ -1166,6 +1236,18 @@ impl ViewerPanel {
                 });
             })
             .detach();
+        }
+        // If the requested resolution is still rendering, keep showing any already-cached scale
+        // for the same diagram so zooming or moving displays does not flicker.
+        if matches!(self.mermaid_cache.get(&key), Some(MermaidState::Pending)) {
+            if let Some((_, fallback)) = self
+                .mermaid_cache
+                .iter()
+                .filter(|(k, v)| k.theme == theme_id && k.source == code && matches!(v, MermaidState::Ready { .. }))
+                .max_by_key(|(k, _)| k.scale_half)
+            {
+                return fallback;
+            }
         }
         self.mermaid_cache.get(&key).expect("mermaid state inserted")
     }
@@ -1227,6 +1309,7 @@ impl ViewerPanel {
         raw_fence: String,
         code: &str,
         theme_id: &str,
+        scale_factor: f32,
         allow_source_toggle: bool,
         pad_right_for_comment: bool,
         c: Colors,
@@ -1359,7 +1442,8 @@ impl ViewerPanel {
                 .child(TextView::markdown(SharedString::from(format!("{key_id}-src")), SharedString::from(raw_fence)).selectable(true))
                 .into_any_element()
         } else {
-            match self.ensure_mermaid(theme_id, code, cx) {
+            let scale_half = mermaid_scale_half(scale_factor, zoom);
+            match self.ensure_mermaid(theme_id, code, scale_half, cx) {
                 MermaidState::Pending => div()
                     .p_4()
                     .flex()
@@ -1440,14 +1524,14 @@ impl ViewerPanel {
             .into_any_element()
     }
 
-    fn render_mermaid_file(&mut self, path: &str, text: SharedString, theme_id: &str, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_mermaid_file(&mut self, path: &str, text: SharedString, theme_id: &str, scale_factor: f32, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let raw_fence = format!("```mermaid\n{text}\n```");
-        let card = self.render_mermaid_card(format!("mmd-file-{path}"), 0, raw_fence, text.as_ref(), theme_id, false, false, c, cx);
+        let card = self.render_mermaid_card(format!("mmd-file-{path}"), 0, raw_fence, text.as_ref(), theme_id, scale_factor, false, false, c, cx);
         div().id("viewer-mermaid").size_full().overflow_y_scroll().p_4().child(card).into_any_element()
     }
 
     /// Rendered markdown, one block at a time so a reader can comment on the one they mean.
-    fn render_markdown(&mut self, path: &str, text: SharedString, theme_id: &str, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_markdown(&mut self, path: &str, text: SharedString, theme_id: &str, scale_factor: f32, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let panel = cx.entity().downgrade();
         let commenting = self.composing.is_some().then_some(self.comment_line);
         let mut column = div().flex().flex_col().gap_2();
@@ -1475,6 +1559,7 @@ impl ViewerPanel {
                     block.source,
                     &code,
                     theme_id,
+                    scale_factor,
                     true,
                     true,
                     c,
@@ -1735,22 +1820,23 @@ impl Render for ViewerPanel {
         let is_html = html::is_html(&path);
         let header = self.render_header(&path, is_markdown, is_markdown || is_mermaid || is_html, c, window, cx);
         self.sync_html(window, cx);
+        let scale_factor = window.scale_factor();
         let body: AnyElement = match &self.content {
             Content::Loading => div().p_4().text_xs().text_color(c.subtle).child("Loading…").into_any_element(),
             Content::Failed(err) => div().p_4().text_xs().text_color(c.danger).child(err.clone()).into_any_element(),
-            Content::Pdf { pages, .. } => self.render_pdf_view(*pages, c, cx),
+            Content::Pdf { pages, .. } => self.render_pdf_view(*pages, c, window, cx),
             Content::Video { .. } => self.render_html(c, cx),
             Content::Image(ViewerImage::Local(p)) => div().size_full().p_2().child(img(p.clone()).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
             Content::Image(ViewerImage::Loaded(image)) => div().size_full().p_2().child(img(image.clone()).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
             Content::Text { .. } if self.diff_shown() => self.render_diff(font.clone(), c, cx),
             Content::Text { text, .. } if !self.editing && is_markdown && !self.source => {
                 let text = text.clone();
-                self.render_markdown(&path, text, &theme_id, c, cx)
+                self.render_markdown(&path, text, &theme_id, scale_factor, c, cx)
             }
             Content::Text { .. } if !self.editing && is_html && !self.source => self.render_html(c, cx),
             Content::Text { text, .. } if !self.editing && is_mermaid && !self.source => {
                 let text = text.clone();
-                self.render_mermaid_file(&path, text, &theme_id, c, cx)
+                self.render_mermaid_file(&path, text, &theme_id, scale_factor, c, cx)
             }
             Content::Text { text, modified, line_count, .. } => {
                 let (text, modified, line_count) = (text.clone(), *modified, *line_count);

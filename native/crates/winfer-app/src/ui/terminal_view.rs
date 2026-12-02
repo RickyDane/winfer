@@ -711,8 +711,9 @@ impl Render for TerminalView {
                         let view = view.clone();
                         move |bounds, window, cx| {
                             let font_id = window.text_system().resolve_font(&font(family.clone()));
-                            let width = window.text_system().advance(font_id, font_size, 'm').map_or(px(8.0), |a| a.width).max(px(1.0));
-                            let cell = size(width, (font_size * 1.2).round().max(px(1.0)));
+                            let scale = window.scale_factor();
+                            let raw_width = window.text_system().advance(font_id, font_size, 'm').map_or(px(8.0), |a| a.width).max(px(1.0));
+                            let cell = size(snap_device_px(raw_width, scale), snap_device_px(font_size * 1.2, scale));
                             let cols = (bounds.size.width / cell.width) as usize;
                             let rows = (bounds.size.height / cell.height) as usize;
                             if cols >= 2 && rows >= 2 {
@@ -737,14 +738,20 @@ impl Render for TerminalView {
 }
 
 
+/// Snaps a logical pixel measurement to the nearest whole device pixel at `scale` (at least 1 device px).
+fn snap_device_px(val: Pixels, scale: f32) -> Pixels {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    px(((val / px(1.0)) * scale).round().max(1.0) / scale)
+}
+
 #[allow(unused)]
 fn _assert_line_type(_: Line, _: Column) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{contrast, cube, ensure_contrast, key_bytes};
+    use super::{contrast, cube, ensure_contrast, key_bytes, snap_device_px};
     use alacritty_terminal::term::TermMode;
-    use gpui_kit::{Keystroke, Modifiers};
+    use gpui_kit::{Keystroke, Modifiers, px};
 
     fn key(name: &str, f: impl FnOnce(&mut Modifiers)) -> Keystroke {
         let mut modifiers = Modifiers::default();
@@ -757,6 +764,22 @@ mod tests {
         assert_eq!(key_bytes(&key("up", |_| {}), TermMode::empty()).unwrap(), "\x1b[A");
         assert_eq!(key_bytes(&key("up", |_| {}), TermMode::APP_CURSOR).unwrap(), "\x1bOA");
         assert_eq!(key_bytes(&key("right", |m| m.alt = true), TermMode::empty()).unwrap(), "\x1b[1;3C");
+    }
+
+    #[test]
+    fn snap_device_px_aligns_to_whole_device_pixels_across_scales() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            for raw in [7.2_f32, 7.4, 7.8, 15.6, 16.8] {
+                let snapped = snap_device_px(px(raw), scale) / px(1.0);
+                let device_px = snapped * scale;
+                assert!((device_px - device_px.round()).abs() < 1e-4, "scale={scale} raw={raw} snapped={snapped} device_px={device_px}");
+                assert!(device_px >= 1.0);
+                assert!((snapped - raw).abs() <= 0.5 / scale + 1e-4);
+            }
+            // Minimum clamps to 1 device pixel.
+            let tiny = snap_device_px(px(0.05), scale) / px(1.0);
+            assert!((tiny * scale - 1.0).abs() < 1e-4, "scale={scale} tiny={tiny}");
+        }
     }
 
     #[test]
