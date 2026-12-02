@@ -225,19 +225,61 @@ pub fn theme_css(vars: &[(&str, String)], dark: bool) -> String {
     format!(":root{{{vars}color-scheme:{scheme}}}html,body{{margin:0;background:var(--bg);color:var(--fg);font-family:var(--font);font-size:13px;line-height:1.5}}body{{padding:14px}}a{{color:var(--accent)}}*{{box-sizing:border-box}}")
 }
 
-/// The page as winfer shows it: `html` with the sandbox's policy and the theme put first in its head.
+/// The CSS the auto-fit (`FIT_JS`) builds on: `#winfer-fit` (which `page` wraps the page's markup
+/// in) is what the script shrinks, pinned top-left, out of the way until it has something to do.
+pub const FIT_CSS: &str = "#winfer-fit{position:relative;transform-origin:0 0}#winfer-fit.shrunk{position:absolute;top:0;left:0}";
+
+/// The auto-fit's script (the page's sandbox allows inline scripts only), which `page` puts right
+/// before `</body>`: after load (and on `resize`) it measures the page's natural size and, only
+/// when that overflows the viewport, shrinks `#winfer-fit` whole to `scale = min(1, vw/cw, vh/ch)`
+/// (top-left kept, so nothing is cut off and pointer events land on the right pixels). A page
+/// whose content fits keeps scale 1 and is untouched, and a page that scrolls inside one of its
+/// own elements does not overflow the document either, so its internal scrolling is left alone.
+pub const FIT_JS: &str = "(function(){var el=document.getElementById('winfer-fit');if(!el)return;var root=document.documentElement;function fit(){var vw=root.clientWidth||innerWidth,vh=root.clientHeight||innerHeight;if(!vw||!vh)return;el.style.transform='none';el.classList.remove('shrunk');var cw=Math.max(root.scrollWidth,el.scrollWidth,1),ch=Math.max(root.scrollHeight,el.scrollHeight,1);var s=Math.min(1,vw/cw,vh/ch);if(s>=0.999){el.style.transform='';el.classList.remove('shrunk');}else{s=Math.max(0.02,s);el.style.transform='scale('+s+')';el.classList.add('shrunk');}}function run(){requestAnimationFrame(function(){requestAnimationFrame(fit);});}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',run);}else{run();}if(document.fonts&&document.fonts.ready){document.fonts.ready.then(run).catch(function(){});}window.addEventListener('resize',run);})();";
+
+/// Returns the byte offset immediately after the closing `>` of the first `<tag ...>` in `lower`
+/// (ensuring `tag` is a complete tag name, so `<head` does not match `<header>`).
+fn tag_end(lower: &str, tag: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(tag) {
+        let at = from + rel;
+        let next = lower.as_bytes().get(at + tag.len()).copied();
+        if next.is_some_and(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace()) {
+            return lower[at..].find('>').map(|e| at + e + 1);
+        }
+        from = at + tag.len();
+    }
+    None
+}
+
+/// The page as winfer shows it: `html` with the sandbox's policy and the theme put first in its
+/// head, its body markup wrapped in `#winfer-fit`, and the auto-fit's script right before `</body>`
+/// — so a page wider or taller than the webview that holds it (a desktop card, a chat's live row)
+/// is scaled down whole instead of clipped on the bottom and right. Works for fragments and full
+/// documents alike (a document without `</body>` still gets its wrapper and script after the body).
 pub fn page(html: &str, theme_css: &str, dark: bool) -> String {
     let scheme = if dark { "dark" } else { "light" };
-    let head = format!("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\"><meta name=\"color-scheme\" content=\"{scheme}\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>{theme_css}</style>");
+    let head = format!("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\"><meta name=\"color-scheme\" content=\"{scheme}\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>{theme_css}{FIT_CSS}</style>");
     let lower = html.to_ascii_lowercase();
-    let tag_end = |tag: &str| lower.find(tag).and_then(|at| lower[at..].find('>').map(|e| at + e + 1));
-    if let Some(at) = tag_end("<head") {
+    let with_head = if let Some(at) = tag_end(&lower, "<head") {
         format!("{}{head}{}", &html[..at], &html[at..])
-    } else if let Some(at) = tag_end("<html") {
+    } else if let Some(at) = tag_end(&lower, "<html") {
         format!("{}<head>{head}</head>{}", &html[..at], &html[at..])
     } else {
-        format!("<!doctype html><html><head>{head}</head><body>{html}</body></html>")
-    }
+        return format!("<!doctype html><html><head>{head}</head><body><div id=\"winfer-fit\">{html}</div><script>{FIT_JS}</script></body></html>");
+    };
+    let lower = with_head.to_ascii_lowercase();
+    let Some(body_start) = tag_end(&lower, "<body").or_else(|| lower.find("</head>").map(|at| at + 7)) else {
+        return format!("{with_head}<script>{FIT_JS}</script>");
+    };
+    let tail = &lower[body_start..];
+    let body_end = tail.rfind("</body>").or_else(|| tail.rfind("</html>")).map_or(with_head.len(), |rel| body_start + rel);
+    format!(
+        "{}<div id=\"winfer-fit\">{}</div><script>{FIT_JS}</script>{}",
+        &with_head[..body_start],
+        &with_head[body_start..body_end],
+        &with_head[body_end..],
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -352,13 +394,52 @@ mod tests {
         assert!(css.starts_with(":root{--bg:#111;--fg:#eee;color-scheme:dark}"));
         let frag = page("<p>hi</p>", &css, true);
         assert!(frag.starts_with("<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\""));
-        assert!(frag.ends_with("<body><p>hi</p></body></html>"));
-        let full = page("<!DOCTYPE html><HTML lang=en><Head><script>x()</script></head><body></body></html>", &css, false);
+        assert!(frag.contains("<div id=\"winfer-fit\"><p>hi</p></div>"), "{frag}");
+        assert!(frag.ends_with("</body></html>"), "{frag}");
+        let full = page("<!DOCTYPE html><HTML lang=en><Head><script>x()</script></head><BODY><main>hi</main></BODY></html>", &css, false);
         let (policy, script) = (full.find("Content-Security-Policy").unwrap(), full.find("<script>").unwrap());
         assert!(policy < script, "{full}");
         assert!(full.contains("content=\"light\""));
+        assert!(full.contains("<BODY><div id=\"winfer-fit\"><main>hi</main></div>"), "{full}");
+        // The auto-fit's script runs after the page's own markup (it measures it).
+        let (user, fit) = (full.find("<main>hi</main>").unwrap(), full.find(FIT_JS).unwrap());
+        assert!(user < fit, "{full}");
         let no_head = page("<html><body>b</body></html>", &css, true);
         assert!(no_head.starts_with("<html><head><meta charset"), "{no_head}");
+        assert!(no_head.contains("<div id=\"winfer-fit\">b</div>"), "{no_head}");
         assert!(CSP.contains("connect-src 'none'") && CSP.contains("default-src 'none'"));
+    }
+
+    #[test]
+    fn the_auto_fit_stays_inline_and_csp_safe() {
+        // The injected style and script must not reference anything external: no `src=`, no
+        // `http`, no `url(`, and they must run under the sandbox's policy (inline only).
+        for code in [FIT_JS, FIT_CSS] {
+            assert!(!code.contains("http"), "{code}");
+            assert!(!code.contains("src="), "{code}");
+            assert!(!code.contains("url("), "{code}");
+        }
+        assert!(CSP.contains("script-src 'unsafe-inline'") && CSP.contains("style-src 'unsafe-inline'"));
+        // It only scales down, never up, and it never moves anything when the page fits.
+        assert!(FIT_JS.contains("Math.min(1"));
+        let frag = page("<p>fits</p>", &theme_css(&[], true), true);
+        assert!(frag.contains("<style>") && frag.contains(FIT_CSS) && frag.contains(FIT_JS), "{frag}");
+    }
+
+    #[test]
+    fn page_wrapper_handles_edge_case_document_shapes() {
+        let css = theme_css(&[], false);
+        // Document without </body>: wrapper and script still land after the user's markup.
+        let no_close = page("<!DOCTYPE html><html><head></head><body><div id=\"x\">t</div>", &css, false);
+        assert!(no_close.contains("<div id=\"winfer-fit\"><div id=\"x\">t</div></div>"), "{no_close}");
+        assert!(no_close.find("<div id=\"x\">").unwrap() < no_close.find(FIT_JS).unwrap(), "{no_close}");
+        // Document with existing viewport meta: still wraps body and places FIT_JS after markup.
+        let vp = page("<html><head><meta name=\"viewport\" content=\"width=1200\"></head><body><svg width=\"1200\" height=\"800\"></svg></body></html>", &css, true);
+        assert!(vp.contains("<div id=\"winfer-fit\"><svg width=\"1200\" height=\"800\"></svg></div>"), "{vp}");
+        assert!(vp.find("</svg>").unwrap() < vp.find(FIT_JS).unwrap(), "{vp}");
+        // Fragment starting with <header> is not mistaken for <head>.
+        let header_frag = page("<header>title</header><p>body</p>", &css, true);
+        assert!(header_frag.contains("<div id=\"winfer-fit\"><header>title</header><p>body</p></div>"), "{header_frag}");
+        assert!(header_frag.find("</p>").unwrap() < header_frag.find(FIT_JS).unwrap(), "{header_frag}");
     }
 }
