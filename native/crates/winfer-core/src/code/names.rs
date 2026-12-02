@@ -157,6 +157,19 @@ pub fn base_spec(spec: &str) -> String {
     if is_fast(spec) { spec[..spec.len() - FAST.len()].to_string() } else { spec.to_string() }
 }
 
+/// The context window of a Codex model whose size is known. It wins over the size the backend
+/// reports, which falls back to a default (272k) for models it doesn't know.
+pub fn context_window(spec: &str) -> Option<u64> {
+    if backend_of(spec)?.0 != "codex" {
+        return None;
+    }
+    match tail(&base_spec(spec)) {
+        "gpt-6.2-sol" => Some(475_000),
+        "gpt-6.2-astra" => Some(258_400),
+        _ => None,
+    }
+}
+
 /// The fast twin's spec whether or not the backend lists it (Codex maps any `-fast` model to its
 /// fast service tier), for the backends that have one.
 pub fn fast_twin(spec: &str) -> Option<String> {
@@ -362,6 +375,15 @@ pub fn effort_levels(offered: Option<Vec<String>>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_context_windows_per_model() {
+        assert_eq!(context_window("codex/gpt-6.2-sol"), Some(475_000));
+        assert_eq!(context_window("codex/gpt-6.2-sol-fast"), Some(475_000));
+        assert_eq!(context_window("codex/gpt-6.2-astra"), Some(258_400));
+        assert_eq!(context_window("codex/gpt-6-luna"), None);
+        assert_eq!(context_window("claude/gpt-6.2-sol"), None);
+    }
 
     #[test]
     fn friendly_names() {

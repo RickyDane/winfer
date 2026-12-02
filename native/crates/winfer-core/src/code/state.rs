@@ -1,7 +1,7 @@
 //! One winfer code pane's transcript and session state (port of `features/code/store.ts`).
 //! `apply` is the reducer the events go through.
 
-use super::names::{is_spec, remember_resolved};
+use super::names::{context_window, is_spec, remember_resolved};
 use serde_json::Value;
 use super::protocol::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -594,7 +594,7 @@ impl CodeState {
                 let prev = &self.usage;
                 self.usage = Usage {
                     context: u.context,
-                    window: if u.window > 0 { u.window } else { prev.window },
+                    window: super::names::context_window(&self.model).unwrap_or(if u.window > 0 { u.window } else { prev.window }),
                     input: u.input,
                     cached: u.cached,
                     output: u.output,
