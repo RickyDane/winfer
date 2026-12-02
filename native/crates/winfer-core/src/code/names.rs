@@ -506,4 +506,20 @@ mod tests {
         let versions = [("gemini-4-neon", ""), ("gemini-4-5-neon", "")];
         assert_eq!(spec_of(&versions, "gemini neon").as_deref(), Some("gemini-4-5-neon"), "the newest version");
     }
+
+    #[test]
+    fn qualified_local_endpoint_specs_disambiguate_cleanly() {
+        let opts = [
+            ("local/@openrouter/qwen/qwen3.8-27b", "qwen/qwen3.8-27b"),
+            ("local/@ollama/qwen/qwen3.8-27b", "qwen/qwen3.8-27b"),
+        ];
+        assert_eq!(display_model_name(opts[0].0), "Qwen3.8 27b");
+        assert_eq!(spec_of(&opts, "local/@openrouter/qwen/qwen3.8-27b").as_deref(), Some("local/@openrouter/qwen/qwen3.8-27b"));
+        assert_eq!(spec_of(&opts, "openrouter qwen3.8").as_deref(), Some("local/@openrouter/qwen/qwen3.8-27b"));
+        assert_eq!(spec_of(&opts, "ollama qwen3.8").as_deref(), Some("local/@ollama/qwen/qwen3.8-27b"));
+        let ModelPick::Ambiguous(amb) = find_model(&opts, "qwen/qwen3.8-27b") else {
+            panic!("identical model across two endpoints should be ambiguous");
+        };
+        assert_eq!(amb, vec![0, 1]);
+    }
 }

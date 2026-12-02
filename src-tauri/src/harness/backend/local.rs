@@ -15,6 +15,7 @@ use crate::harness::tools::Outcome;
 use crate::local_llm::{EFFORT_RANK, Protocol};
 
 /// The settings a running session uses (Settings → WinferCode → Custom APIs), read when it starts.
+#[derive(Clone)]
 pub struct Local {
     /// Pass the effort to the chat template too.
     pub template_effort: bool,
@@ -24,6 +25,19 @@ pub struct Local {
     pub server: Option<LocalLlm>,
     /// The server searches the web (oMLX), so the models get `web_search`.
     pub web_search: bool,
+}
+
+impl Local {
+    /// Builds session settings for a resolved endpoint.
+    pub fn from_server(server: LocalLlm) -> Self {
+        let web_search = server.web_search && !crate::net_lock::locked() && crate::local_llm::has_web_search(&server);
+        Self {
+            template_effort: server.template_effort,
+            thinking_budgets: server.thinking_budgets.clone(),
+            server: Some(server),
+            web_search,
+        }
+    }
 }
 
 /// The tool searching the web through the local server.
@@ -89,12 +103,19 @@ impl Local {
         let bytes = serde_json::to_string(o).map_or(0, |s| s.len());
         let budget = super::chatgpt::output_budget(window, bytes);
         o.insert("max_output_tokens".into(), json!(cap.map_or(budget, |c| c.min(budget))));
+        // Strip any `@<endpoint_id>/` routing prefix before sending to the upstream API.
+        let raw_model = o.get("model").and_then(Value::as_str).unwrap_or_default().to_string();
+        let (_, actual_model) = crate::local_llm::split_endpoint_model(&raw_model);
+        let model = actual_model.to_string();
+        if model != raw_model && !model.is_empty() {
+            o.insert("model".into(), json!(model));
+        }
         // Only a level the model's template takes: llama.cpp fails the request on any other.
-        let model = o.get("model").and_then(Value::as_str).unwrap_or_default().to_string();
         let levels = self.server.as_ref().and_then(|c| crate::local_llm::template_levels(c, &model));
         let effort = effort.and_then(|e| fit_effort(e, levels.as_deref()));
         let effort = effort.as_deref();
-        if cloud && (effort.is_none() || (effort == Some("none") && proto != Some(Protocol::Gemini))) {
+        let is_openrouter = self.server.as_ref().is_some_and(crate::local_llm::is_openrouter);
+        if cloud && (effort.is_none() || (effort == Some("none") && proto != Some(Protocol::Gemini) && !is_openrouter)) {
             // Cloud non-reasoning models (e.g. gpt-4o / gpt-4.1) reject an empty `reasoning` object.
             o.remove("reasoning");
         } else if let Some(reasoning) = o.get_mut("reasoning").and_then(Value::as_object_mut) {
@@ -109,23 +130,46 @@ impl Local {
     }
 }
 
-/// The models on the configured custom/local API (Settings → WinferCode → Custom APIs),
-/// as `local/<id>`; empty when that's off or the server isn't reachable.
+/// The models on all enabled custom/local APIs (Settings → WinferCode → Custom APIs),
+/// as `local/<id>` (when 1 endpoint is enabled) or `local/@<endpoint_id>/<id>` (when 2+ are enabled).
 pub fn models() -> Vec<ModelInfo> {
-    if !crate::local_llm::enabled() {
+    let apis = crate::harness::config::Config::load().enabled_local_apis();
+    if apis.is_empty() {
         return Vec::new();
     }
-    let address = crate::local_llm::address();
-    let local = crate::harness::config::Config::load().local;
-    let listed = crate::local_llm::list(&local).unwrap_or_default();
-    models_from(&local, &address, listed)
+    let qualify = apis.len() > 1;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = apis
+            .iter()
+            .map(|api| {
+                s.spawn(move || {
+                    let address = crate::local_llm::base_url(api);
+                    let listed = crate::local_llm::list(api).unwrap_or_default();
+                    models_from_qualified(api, &address, listed, qualify)
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
 }
 
 /// Builds `ModelInfo` entries from a server's model list, emitting `-fast` twins for
 /// fast-mode-capable Anthropic models when the endpoint resolves to Anthropic Messages.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn models_from(local: &LocalLlm, address: &str, listed: Vec<crate::local_llm::Model>) -> Vec<ModelInfo> {
+    models_from_qualified(local, address, listed, false)
+}
+
+/// Like [`models_from`], optionally qualifying specs as `local/@<endpoint_id>/<model_id>`
+/// when multiple custom API endpoints are enabled.
+pub(crate) fn models_from_qualified(local: &LocalLlm, address: &str, listed: Vec<crate::local_llm::Model>, qualify: bool) -> Vec<ModelInfo> {
     let proto = crate::local_llm::detect_protocol(local);
-    let provider = crate::local_llm::provider_label(local);
+    let provider = crate::local_llm::endpoint_display_name(local);
+    let spec_prefix = if qualify && !local.id.is_empty() {
+        format!("local/@{}/", local.id)
+    } else {
+        "local/".to_string()
+    };
     // The levels each model's chat template takes when the server shows it, else the configured ones.
     let configured: Vec<String> = local
         .efforts
@@ -145,7 +189,7 @@ pub(crate) fn models_from(local: &LocalLlm, address: &str, listed: Vec<crate::lo
             None => format!("{provider} · {address} · winfer tools"),
         };
         out.push(ModelInfo {
-            spec: format!("local/{}", m.id),
+            spec: format!("{spec_prefix}{}", m.id),
             efforts: efforts.clone(),
             label: m.id.clone(),
             detail,
@@ -158,7 +202,7 @@ pub(crate) fn models_from(local: &LocalLlm, address: &str, listed: Vec<crate::lo
                     None => format!("{provider} · up to 2.5x speed, higher usage · {address} · winfer tools"),
                 };
                 out.push(ModelInfo {
-                    spec: format!("local/{fast_id}"),
+                    spec: format!("{spec_prefix}{fast_id}"),
                     efforts,
                     label: format!("{} (Fast)", m.id),
                     detail: fast_detail,
@@ -171,22 +215,81 @@ pub(crate) fn models_from(local: &LocalLlm, address: &str, listed: Vec<crate::lo
 
 /// The same agent loop on the configured custom or local API server.
 pub fn run(mut opts: Opts, rx: Receiver<In>, events: Events) {
-    if opts.model.is_empty() {
-        match crate::local_llm::list(&crate::harness::config::Config::load().local) {
-            Ok(list) if !list.is_empty() => opts.model = list[0].id.clone(),
-            Ok(_) => {
-                let _ = events.send(Ev::Exited(format!("The API server at {} lists no models.", crate::local_llm::address())));
-                return;
+    let apis = crate::harness::config::Config::load().enabled_local_apis();
+    if apis.is_empty() {
+        let _ = events.send(Ev::Exited(
+            "No custom or local API endpoint is enabled. Check winfer → Settings → WinferCode → Custom APIs.".into(),
+        ));
+        return;
+    }
+    let server = if opts.model.is_empty() {
+        let mut last_err: Option<String> = None;
+        let mut chosen: Option<(LocalLlm, String)> = None;
+        for api in &apis {
+            match crate::local_llm::list(api) {
+                Ok(list) if !list.is_empty() => {
+                    let model_spec = if apis.len() > 1 && !api.id.is_empty() {
+                        format!("@{}/{}", api.id, list[0].id)
+                    } else {
+                        list[0].id.clone()
+                    };
+                    chosen = Some((api.clone(), model_spec));
+                    break;
+                }
+                Ok(_) => {
+                    last_err = Some(format!("The API server at {} lists no models.", crate::local_llm::base_url(api)));
+                }
+                Err(e) => {
+                    last_err = Some(format!("{e}. Check its endpoint and key in winfer → Settings → WinferCode → Custom APIs."));
+                }
             }
-            Err(e) => {
-                let _ = events.send(Ev::Exited(format!("{e}. Check its endpoint and key in winfer → Settings → WinferCode → Custom APIs.")));
+        }
+        match chosen {
+            Some((srv, model_spec)) => {
+                opts.model = model_spec;
+                srv
+            }
+            None => {
+                let _ = events.send(Ev::Exited(last_err.unwrap_or_else(|| {
+                    format!("The API server at {} lists no models.", crate::local_llm::address())
+                })));
                 return;
             }
         }
-    }
-    let config = crate::harness::config::Config::load().local;
-    let web_search = config.web_search && !crate::net_lock::locked() && crate::local_llm::has_web_search(&config);
-    let local = Local { template_effort: config.template_effort, thinking_budgets: config.thinking_budgets.clone(), server: Some(config), web_search };
+    } else {
+        match crate::local_llm::resolve_endpoint(&opts.model, &apis) {
+            Some((srv, actual)) => {
+                if actual.is_empty() {
+                    match crate::local_llm::list(&srv) {
+                        Ok(list) if !list.is_empty() => {
+                            opts.model = if apis.len() > 1 && !srv.id.is_empty() {
+                                format!("@{}/{}", srv.id, list[0].id)
+                            } else {
+                                list[0].id.clone()
+                            };
+                        }
+                        Ok(_) => {
+                            let _ = events.send(Ev::Exited(format!("The API server at {} lists no models.", crate::local_llm::base_url(&srv))));
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = events.send(Ev::Exited(format!("{e}. Check its endpoint and key in winfer → Settings → WinferCode → Custom APIs.")));
+                            return;
+                        }
+                    }
+                }
+                srv
+            }
+            None => {
+                let _ = events.send(Ev::Exited(format!(
+                    "No enabled custom API endpoint matches '{}'. Check winfer → Settings → WinferCode → Custom APIs.",
+                    opts.model
+                )));
+                return;
+            }
+        }
+    };
+    let local = Local::from_server(server);
     super::chatgpt::run_with(opts, rx, events, Some(local));
 }
 
@@ -354,5 +457,52 @@ mod tests {
             let specs: Vec<String> = models_from(&cfg, &cfg.host, sample()).into_iter().map(|m| m.spec).collect();
             assert!(!specs.iter().any(|s| s.ends_with("-fast")), "unexpected -fast twin for {:?}: {specs:?}", cfg.host);
         }
+    }
+
+    #[test]
+    fn models_from_qualified_prefixes_specs_and_includes_display_name() {
+        use crate::local_llm::Model;
+
+        let ep = LocalLlm {
+            id: "openrouter".into(),
+            name: "My OpenRouter".into(),
+            host: "https://openrouter.ai/api/v1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let listed = vec![Model { id: "qwen/qwen3.8-27b".into(), context: Some(128_000) }];
+
+        let unqualified = models_from_qualified(&ep, "https://openrouter.ai/api/v1", listed.clone(), false);
+        assert_eq!(unqualified[0].spec, "local/qwen/qwen3.8-27b");
+        assert!(unqualified[0].detail.starts_with("My OpenRouter · "));
+
+        let qualified = models_from_qualified(&ep, "https://openrouter.ai/api/v1", listed, true);
+        assert_eq!(qualified[0].spec, "local/@openrouter/qwen/qwen3.8-27b");
+        assert_eq!(qualified[0].label, "qwen/qwen3.8-27b");
+        assert!(qualified[0].detail.contains("My OpenRouter"));
+    }
+
+    #[test]
+    fn adapt_strips_endpoint_prefix_and_keeps_openrouter_none_effort() {
+        let or = LocalLlm {
+            id: "openrouter".into(),
+            host: "https://openrouter.ai/api/v1".into(),
+            port: 0,
+            path: "".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let local = Local { template_effort: true, thinking_budgets: Default::default(), server: Some(or), web_search: false };
+        let mut o = json!({
+            "model": "@openrouter/qwen/qwen3.8-27b",
+            "instructions": "base",
+            "reasoning": { "summary": "auto" }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        local.adapt(&mut o, "base", Some("none"), 128_000, None);
+        assert_eq!(o["model"], "qwen/qwen3.8-27b");
+        assert_eq!(o["reasoning"]["effort"], "none");
     }
 }

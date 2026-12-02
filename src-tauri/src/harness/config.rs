@@ -46,7 +46,11 @@ pub struct Config {
     /// empty entry means the main model.
     pub subagents: std::collections::BTreeMap<String, SubagentModel>,
     /// A custom or local API provider (`local/<model>`), see local_llm.rs.
+    /// Kept in sync with the first enabled entry in `local_apis` for backwards compatibility.
     pub local: LocalLlm,
+    /// Configured custom and local API endpoints (Settings → WinferCode → Custom APIs).
+    #[serde(default)]
+    pub local_apis: Vec<LocalLlm>,
 }
 
 /// Wire protocol spoken with the configured custom/local API server.
@@ -67,10 +71,74 @@ pub enum ApiFormat {
     Gemini,
 }
 
+/// OpenRouter provider routing preferences (`provider` object on `/chat/completions`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OpenRouterProvider {
+    pub only: Vec<String>,
+    pub order: Vec<String>,
+    pub ignore: Vec<String>,
+    pub allow_fallbacks: Option<bool>,
+    pub require_parameters: Option<bool>,
+    pub data_collection: Option<String>,
+    pub zdr: Option<bool>,
+    pub quantizations: Vec<String>,
+    pub sort: Option<String>,
+}
+
+impl OpenRouterProvider {
+    /// Serializes configured preferences into OpenRouter's snake_case `provider` JSON object.
+    /// Returns `None` when no routing option is set.
+    pub fn to_request_json(&self) -> Option<Value> {
+        let mut obj = serde_json::Map::new();
+        let clean_list = |list: &[String]| -> Vec<String> {
+            list.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        };
+        let only = clean_list(&self.only);
+        if !only.is_empty() {
+            obj.insert("only".into(), serde_json::json!(only));
+        }
+        let order = clean_list(&self.order);
+        if !order.is_empty() {
+            obj.insert("order".into(), serde_json::json!(order));
+        }
+        let ignore = clean_list(&self.ignore);
+        if !ignore.is_empty() {
+            obj.insert("ignore".into(), serde_json::json!(ignore));
+        }
+        if let Some(v) = self.allow_fallbacks {
+            obj.insert("allow_fallbacks".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.require_parameters {
+            obj.insert("require_parameters".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.data_collection.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("data_collection".into(), serde_json::json!(v));
+        }
+        if let Some(v) = self.zdr {
+            obj.insert("zdr".into(), serde_json::json!(v));
+        }
+        let quantizations = clean_list(&self.quantizations);
+        if !quantizations.is_empty() {
+            obj.insert("quantizations".into(), serde_json::json!(quantizations));
+        }
+        if let Some(v) = self.sort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("sort".into(), serde_json::json!(v));
+        }
+        (!obj.is_empty()).then_some(Value::Object(obj))
+    }
+}
+
 /// Where a custom or local model API listens (Settings → WinferCode → Custom APIs).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LocalLlm {
+    /// Unique sanitized slug for this endpoint (e.g. `"default"`, `"openrouter"`, `"ollama"`).
+    #[serde(default)]
+    pub id: String,
+    /// Optional human-readable display name.
+    #[serde(default)]
+    pub name: String,
     /// Offer its models in the picker.
     pub enabled: bool,
     /// Host name, IP, or full base URL (`https://api.anthropic.com`, `http://127.0.0.1:8000/v1`).
@@ -96,11 +164,16 @@ pub struct LocalLlm {
     pub thinking_budgets: std::collections::BTreeMap<String, u64>,
     /// Give the models a `web_search` tool when the server searches the web (oMLX).
     pub web_search: bool,
+    /// OpenRouter provider routing preferences (only sent for `openrouter.ai` endpoints).
+    #[serde(default)]
+    pub openrouter_provider: OpenRouterProvider,
 }
 
 impl Default for LocalLlm {
     fn default() -> Self {
         LocalLlm {
+            id: String::new(),
+            name: String::new(),
             enabled: false,
             host: "127.0.0.1".into(), port: 8000, path: "/v1".into(), api_key: String::new(),
             format: ApiFormat::Auto,
@@ -109,7 +182,65 @@ impl Default for LocalLlm {
             template_effort: true,
             thinking_budgets: [("low".to_string(), 1024), ("medium".to_string(), 4096)].into(),
             web_search: true,
+            openrouter_provider: OpenRouterProvider::default(),
         }
+    }
+}
+
+/// Sanitizes an endpoint slug to lowercase `[a-z0-9_-]` with no `/`.
+pub fn sanitize_endpoint_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' {
+            out.push(c);
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Derives a default slug from an endpoint's name, host, or `"default"`.
+pub fn derive_endpoint_id(c: &LocalLlm) -> String {
+    let from_id = sanitize_endpoint_id(&c.id);
+    if !from_id.is_empty() {
+        return from_id;
+    }
+    let from_name = sanitize_endpoint_id(&c.name);
+    if !from_name.is_empty() {
+        return from_name;
+    }
+    if let Some(host) = crate::net_lock::host_of(&c.host) {
+        let base = if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+            "local".to_string()
+        } else {
+            let trimmed = host.strip_prefix("api.").unwrap_or(&host);
+            trimmed.split('.').next().unwrap_or(trimmed).to_string()
+        };
+        let s = sanitize_endpoint_id(&base);
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    "default".into()
+}
+
+/// Ensures every entry in `apis` has a unique, non-empty, sanitized `id`.
+pub fn normalize_local_api_ids(apis: &mut [LocalLlm]) {
+    let mut used = std::collections::HashSet::new();
+    for api in apis.iter_mut() {
+        let base = derive_endpoint_id(api);
+        let mut candidate = base.clone();
+        let mut n = 2usize;
+        while !used.insert(candidate.clone()) {
+            candidate = format!("{base}-{n}");
+            n += 1;
+        }
+        api.id = candidate;
     }
 }
 
@@ -143,6 +274,7 @@ impl Default for Config {
             auto_resume: true,
             subagents: Default::default(),
             local: LocalLlm::default(),
+            local_apis: Vec::new(),
         }
     }
 }
@@ -186,11 +318,44 @@ impl Config {
         }
     }
 
+    /// Migrates legacy single `local` into `local_apis`, normalizes unique ids, and keeps
+    /// `local` synced with the primary endpoint.
+    pub fn normalize_local_apis(&mut self) {
+        if self.local_apis.is_empty() && (self.local.enabled || self.local != LocalLlm::default()) {
+            let mut migrated = self.local.clone();
+            if migrated.id.trim().is_empty() {
+                migrated.id = "default".into();
+            }
+            self.local_apis.push(migrated);
+        }
+        normalize_local_api_ids(&mut self.local_apis);
+        self.sync_local_from_apis();
+    }
+
+    /// Syncs the legacy `local` field with the first enabled endpoint in `local_apis`
+    /// (or the first endpoint if none are enabled, or `LocalLlm::default()` if empty).
+    pub fn sync_local_from_apis(&mut self) {
+        self.local = self
+            .local_apis
+            .iter()
+            .find(|a| a.enabled)
+            .or_else(|| self.local_apis.first())
+            .cloned()
+            .unwrap_or_default();
+    }
+
+    /// All enabled custom/local API endpoints.
+    pub fn enabled_local_apis(&self) -> Vec<LocalLlm> {
+        self.local_apis.iter().filter(|a| a.enabled).cloned().collect()
+    }
+
     pub fn load() -> Self {
-        std::fs::read_to_string(dir().join("config.json"))
+        let mut c: Self = std::fs::read_to_string(dir().join("config.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        c.normalize_local_apis();
+        c
     }
 
     pub fn save(&self) {
@@ -270,4 +435,80 @@ pub fn project_instructions(cwd: &std::path::Path) -> String {
     found.reverse();
     parts.extend(found);
     parts.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openrouter_provider_to_request_json_emits_snake_case_and_omits_empty() {
+        assert_eq!(OpenRouterProvider::default().to_request_json(), None);
+
+        let p = OpenRouterProvider {
+            only: vec![" wafer/fp8 ".into(), "".into()],
+            order: vec!["deepinfra".into(), "together".into()],
+            ignore: vec!["azure".into()],
+            allow_fallbacks: Some(false),
+            require_parameters: Some(true),
+            data_collection: Some("deny".into()),
+            zdr: Some(true),
+            quantizations: vec!["fp8".into(), "bf16".into()],
+            sort: Some("throughput".into()),
+        };
+        let j = p.to_request_json().expect("should emit json");
+        assert_eq!(
+            j,
+            serde_json::json!({
+                "only": ["wafer/fp8"],
+                "order": ["deepinfra", "together"],
+                "ignore": ["azure"],
+                "allow_fallbacks": false,
+                "require_parameters": true,
+                "data_collection": "deny",
+                "zdr": true,
+                "quantizations": ["fp8", "bf16"],
+                "sort": "throughput"
+            })
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_local_and_normalizes_unique_ids_and_syncs() {
+        // Default untouched config stays empty.
+        let mut empty = Config::default();
+        empty.normalize_local_apis();
+        assert!(empty.local_apis.is_empty());
+        assert_eq!(empty.local, LocalLlm::default());
+
+        // Legacy enabled local migrates into local_apis with "default" id.
+        let mut legacy = Config::default();
+        legacy.local.enabled = true;
+        legacy.local.host = "https://openrouter.ai/api/v1".into();
+        legacy.normalize_local_apis();
+        assert_eq!(legacy.local_apis.len(), 1);
+        assert_eq!(legacy.local_apis[0].id, "default");
+        assert_eq!(legacy.local.id, "default");
+        assert_eq!(legacy.enabled_local_apis().len(), 1);
+
+        // Unique id normalization sanitizes slashes/spaces and deduplicates collisions.
+        let mut multi = Config::default();
+        multi.local_apis = vec![
+            LocalLlm { id: "Open/Router!".into(), enabled: false, host: "https://openrouter.ai/api/v1".into(), ..Default::default() },
+            LocalLlm { id: "open-router".into(), enabled: true, host: "https://openrouter.ai/api/v1".into(), ..Default::default() },
+            LocalLlm { id: "".into(), name: "My Ollama".into(), enabled: true, host: "http://127.0.0.1:11434/v1".into(), ..Default::default() },
+        ];
+        multi.normalize_local_apis();
+        assert_eq!(multi.local_apis[0].id, "open-router");
+        assert_eq!(multi.local_apis[1].id, "open-router-2");
+        assert_eq!(multi.local_apis[2].id, "my-ollama");
+        // `local` syncs to the first enabled endpoint.
+        assert_eq!(multi.local.id, "open-router-2");
+        assert_eq!(multi.enabled_local_apis().len(), 2);
+
+        // Clearing local_apis resets `local` to default.
+        multi.local_apis.clear();
+        multi.sync_local_from_apis();
+        assert_eq!(multi.local, LocalLlm::default());
+    }
 }
