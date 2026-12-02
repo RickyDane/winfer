@@ -2164,6 +2164,7 @@ impl Render for Root {
                 // A click that reaches GPUI is outside the plugin and HTML webviews: keys belong to GPUI again.
                 this.reclaim_keyboard();
                 this.viewer.read(cx).reclaim_keyboard();
+                super::live_html::reclaim_keyboard();
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.note_user_activity();

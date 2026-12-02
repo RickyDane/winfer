@@ -110,6 +110,8 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps.push((300, Ev(json!({ "type": "text", "id": "ma1", "text": format!("And the app icon, as a markdown image:\n\n![winfer logo]({logo})\n\nAnd the pipeline:") }))));
             steps.push((300, Ev(json!({ "type": "tool_start", "id": "m2", "name": "winfer · show_html", "title": "Release pipeline", "input": { "title": "Release pipeline", "html": DEMO_PAGE } }))));
             steps.push((300, Ev(json!({ "type": "tool_end", "id": "m2", "ok": true, "output": "Shown to the user in the chat as a rendered preview." }))));
+            steps.push((300, Ev(json!({ "type": "tool_start", "id": "m3", "name": "winfer · show_html", "title": "Canvas animation", "input": { "title": "Canvas animation", "html": CANVAS_PAGE } }))));
+            steps.push((300, Ev(json!({ "type": "tool_end", "id": "m3", "ok": true, "output": "Shown to the user in the chat as a rendered preview." }))));
             steps.push((300, Ev(json!({ "type": "text", "id": "ma2", "text": "Signing is the slow step; everything before it runs in parallel." }))));
             steps.push((200, Ev(json!({ "type": "turn_done" }))));
         }
@@ -249,3 +251,6 @@ const img = new Image(); img.onerror = () => seen.push("file blocked"); img.src 
 fetch("https://example.com").then(() => seen.push("NETWORK OPEN"), () => seen.push("network blocked"));
 setTimeout(() => { probe.textContent = "sandbox: " + seen.sort().join(", "); }, 120);
 </script>"#;
+
+/// A canvas filling the viewport, animated with requestAnimationFrame (the live inline preview).
+const CANVAS_PAGE: &str = "<style>html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#05060a}canvas{display:block;width:100vw;height:100vh}</style><canvas id=c></canvas><script>const c=document.getElementById('c'),x=c.getContext('2d');function fit(){c.width=innerWidth;c.height=innerHeight}fit();addEventListener('resize',fit);let t=0;(function f(){t+=.02;x.fillStyle='#05060a';x.fillRect(0,0,c.width,c.height);for(let i=0;i<60;i++){const a=t+i*.3,r=20+i*3;x.fillStyle='hsl('+(i*6+t*40)+',80%,60%)';x.beginPath();x.arc(c.width/2+Math.cos(a)*r*1.5,c.height/2+Math.sin(a*1.3)*r*.6,4,0,7);x.fill()}requestAnimationFrame(f)})()</script>";
