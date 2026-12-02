@@ -204,7 +204,7 @@ impl Live {
         let u = &m["usage"];
         let n = |k: &str| u[k].as_u64().unwrap_or(0);
         let input = n("input") + n("cacheRead") + n("cacheWrite");
-        let output = n("output");
+        let output = n("output").max(n("reasoning")).max(n("reasoningTokens"));
         self.usage.input += input;
         self.usage.cached += n("cacheRead");
         self.usage.output += output;

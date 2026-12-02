@@ -538,7 +538,17 @@ impl Bridge {
                 if u.is_object() {
                     let n = |k: &str| u[k].as_u64().unwrap_or(0);
                     let input = n("inputTokens") + n("cachedReadTokens") + n("cachedWriteTokens");
-                    let output = n("outputTokens");
+                    // OpenCode ACP reports reasoning tokens separately in `thoughtTokens`
+                    // (`totalTokens = input + output + thoughtTokens + cache`). Add them to output
+                    // unless `totalTokens` shows they are already included in `outputTokens`.
+                    let raw_output = n("outputTokens");
+                    let thought = n("thoughtTokens");
+                    let total = n("totalTokens");
+                    let output = if thought > 0 && (total == 0 || total >= input + raw_output + thought) {
+                        raw_output + thought
+                    } else {
+                        raw_output.max(thought)
+                    };
                     self.usage.input += input;
                     self.usage.cached += n("cachedReadTokens");
                     self.usage.output += output;
@@ -988,5 +998,53 @@ mod tests {
         assert_eq!(u2.turn_input, 20);
         assert!(u2.turn_active_ms >= 120, "Turn 2 active window (40+40+60ms) must resume after tool, got {}ms", u2.turn_active_ms);
         assert!(u2.turn_active_ms < 230, "Turn 2 in_progress tool (120ms) must be excluded, got {}ms", u2.turn_active_ms);
+    }
+
+    #[test]
+    fn thought_tokens_count_toward_final_tps_without_double_counting() {
+        let (mut b, rx) = bridge(Mode::Yolo);
+        // Turn 1: OpenCode ACP reports thoughtTokens separately from outputTokens (totalTokens = sum).
+        b.on_cmd(Cmd::Send(UserMsg { text: "think".into(), ..Default::default() }));
+        let p1 = b.outbox.pop().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        b.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": p1["id"],
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 100,
+                    "cachedReadTokens": 50,
+                    "outputTokens": 80,
+                    "thoughtTokens": 300,
+                    "totalTokens": 530
+                }
+            }
+        }));
+        let u1 = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        assert_eq!(u1.turn, 380);
+        assert_eq!(u1.turn_streamed, 380);
+        assert!(u1.turn_active_ms >= 50);
+
+        // Turn 2: ACP server that already rolled thoughtTokens into outputTokens must not double-count.
+        b.on_cmd(Cmd::Send(UserMsg { text: "again".into(), ..Default::default() }));
+        let p2 = b.outbox.pop().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        b.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": p2["id"],
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 100,
+                    "outputTokens": 380,
+                    "thoughtTokens": 300,
+                    "totalTokens": 480
+                }
+            }
+        }));
+        let u2 = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        assert_eq!(u2.turn, 380);
+        assert_eq!(u2.turn_streamed, 380);
     }
 }
