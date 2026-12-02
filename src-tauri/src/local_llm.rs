@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -1443,8 +1444,15 @@ enum AnthropicBlock {
     ToolUse { item_id: String, call_id: String, name: String, args: String, initial_input: Option<Value> },
 }
 
-#[derive(Default)]
+/// Monotonic per-response sequence so synthesized Responses API item ids never collide across requests.
+static RESPONSE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_response_tag() -> u64 {
+    RESPONSE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 struct AnthropicTranslator {
+    tag: u64,
     blocks: HashMap<usize, AnthropicBlock>,
     input_tokens: u64,
     cache_read_tokens: u64,
@@ -1454,7 +1462,26 @@ struct AnthropicTranslator {
     done: bool,
 }
 
+impl Default for AnthropicTranslator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AnthropicTranslator {
+    fn new() -> Self {
+        Self {
+            tag: next_response_tag(),
+            blocks: HashMap::new(),
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens: 0,
+            stop_reason: None,
+            done: false,
+        }
+    }
+
     fn finish(&mut self, out: &mut Vec<Value>) {
         if self.done {
             return;
@@ -1501,7 +1528,7 @@ impl SseTranslator for AnthropicTranslator {
                 let block = &v["content_block"];
                 match block["type"].as_str().unwrap_or("") {
                     "text" => {
-                        let item_id = format!("msg_{idx}");
+                        let item_id = format!("msg_{}_{idx}", self.tag);
                         let initial = block["text"].as_str().unwrap_or("").to_string();
                         if !initial.is_empty() {
                             out.push(json!({ "type": "response.output_text.delta", "item_id": item_id, "delta": initial }));
@@ -1509,7 +1536,7 @@ impl SseTranslator for AnthropicTranslator {
                         self.blocks.insert(idx, AnthropicBlock::Text { item_id, text: initial });
                     }
                     "thinking" => {
-                        let item_id = format!("rs_{idx}");
+                        let item_id = format!("rs_{}_{idx}", self.tag);
                         let initial = block["thinking"].as_str().unwrap_or("").to_string();
                         let signature = block["signature"].as_str().unwrap_or("").to_string();
                         if !initial.is_empty() {
@@ -1518,8 +1545,8 @@ impl SseTranslator for AnthropicTranslator {
                         self.blocks.insert(idx, AnthropicBlock::Thinking { item_id, thinking: initial, signature });
                     }
                     "tool_use" => {
-                        let item_id = format!("fc_{idx}");
-                        let call_id = block["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("toolu_{idx}"));
+                        let item_id = format!("fc_{}_{idx}", self.tag);
+                        let call_id = block["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("toolu_{}_{idx}", self.tag));
                         let name = block["name"].as_str().unwrap_or("").to_string();
                         let initial_input = block.get("input").filter(|v| v.as_object().is_some_and(|o| !o.is_empty())).cloned();
                         out.push(json!({
@@ -1640,8 +1667,8 @@ struct ChatToolCall {
     extra_content: Option<Value>,
 }
 
-#[derive(Default)]
 struct ChatCompletionsTranslator {
+    tag: u64,
     text: String,
     text_started: bool,
     reasoning_open: bool,
@@ -1656,7 +1683,39 @@ struct ChatCompletionsTranslator {
     done: bool,
 }
 
+impl Default for ChatCompletionsTranslator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ChatCompletionsTranslator {
+    fn new() -> Self {
+        Self {
+            tag: next_response_tag(),
+            text: String::new(),
+            text_started: false,
+            reasoning_open: false,
+            reasoning_closed: false,
+            reasoning_details: Vec::new(),
+            tool_calls: Vec::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            finish_reason: None,
+            done: false,
+        }
+    }
+
+    fn msg_id(&self) -> String {
+        format!("msg_{}_0", self.tag)
+    }
+
+    fn rs_id(&self, n: usize) -> String {
+        format!("rs_{}_{n}", self.tag)
+    }
+
     fn merge_reasoning_details(&mut self, incoming: &[Value], has_plain_reasoning: bool, out: &mut Vec<Value>) {
         for entry in incoming {
             let Some(entry_obj) = entry.as_object() else {
@@ -1671,7 +1730,7 @@ impl ChatCompletionsTranslator {
                     .unwrap_or("");
                 if !stream_text.is_empty() {
                     self.reasoning_open = true;
-                    out.push(json!({ "type": "response.reasoning_text.delta", "item_id": "rs_0", "delta": stream_text }));
+                    out.push(json!({ "type": "response.reasoning_text.delta", "item_id": self.rs_id(0), "delta": stream_text }));
                 }
             }
             let ty = entry_obj.get("type").and_then(Value::as_str);
@@ -1728,7 +1787,7 @@ impl ChatCompletionsTranslator {
     fn close_reasoning(&mut self, out: &mut Vec<Value>) {
         if self.reasoning_open && !self.reasoning_closed {
             self.reasoning_closed = true;
-            let mut item = json!({ "type": "reasoning", "id": "rs_0", "summary": [] });
+            let mut item = json!({ "type": "reasoning", "id": self.rs_id(0), "summary": [] });
             if !self.reasoning_details.is_empty() {
                 item["reasoning_details"] = Value::Array(std::mem::take(&mut self.reasoning_details));
             }
@@ -1747,7 +1806,7 @@ impl ChatCompletionsTranslator {
                 "type": "response.output_item.done",
                 "item": {
                     "type": "reasoning",
-                    "id": "rs_1",
+                    "id": self.rs_id(1),
                     "summary": [],
                     "reasoning_details": Value::Array(std::mem::take(&mut self.reasoning_details))
                 }
@@ -1756,11 +1815,11 @@ impl ChatCompletionsTranslator {
         if self.text_started && !self.text.is_empty() {
             out.push(json!({
                 "type": "response.output_item.done",
-                "item": { "type": "message", "id": "msg_0", "role": "assistant", "content": [{ "type": "output_text", "text": self.text }] }
+                "item": { "type": "message", "id": self.msg_id(), "role": "assistant", "content": [{ "type": "output_text", "text": self.text }] }
             }));
         }
         for (i, tc) in self.tool_calls.drain(..).enumerate() {
-            let call_id = if tc.call_id.is_empty() { format!("call_{i}") } else { tc.call_id };
+            let call_id = if tc.call_id.is_empty() { format!("call_{}_{i}", self.tag) } else { tc.call_id };
             if !tc.added {
                 out.push(json!({
                     "type": "response.output_item.added",
@@ -1856,7 +1915,7 @@ impl SseTranslator for ChatCompletionsTranslator {
             && !r.is_empty()
         {
             self.reasoning_open = true;
-            out.push(json!({ "type": "response.reasoning_text.delta", "item_id": "rs_0", "delta": r }));
+            out.push(json!({ "type": "response.reasoning_text.delta", "item_id": self.rs_id(0), "delta": r }));
         }
         if let Some(details) = delta["reasoning_details"].as_array()
             && !details.is_empty()
@@ -1869,7 +1928,7 @@ impl SseTranslator for ChatCompletionsTranslator {
             self.close_reasoning(out);
             self.text_started = true;
             self.text.push_str(content);
-            out.push(json!({ "type": "response.output_text.delta", "item_id": "msg_0", "delta": content }));
+            out.push(json!({ "type": "response.output_text.delta", "item_id": self.msg_id(), "delta": content }));
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             self.close_reasoning(out);
@@ -1884,7 +1943,7 @@ impl SseTranslator for ChatCompletionsTranslator {
                 while self.tool_calls.len() <= idx {
                     let n = self.tool_calls.len();
                     self.tool_calls.push(ChatToolCall {
-                        item_id: format!("fc_{n}"),
+                        item_id: format!("fc_{}_{n}", self.tag),
                         call_id: String::new(),
                         name: String::new(),
                         args: String::new(),
@@ -1907,7 +1966,7 @@ impl SseTranslator for ChatCompletionsTranslator {
                 let arg_delta = tc["function"]["arguments"].as_str().unwrap_or("");
                 if !slot.added && !slot.name.is_empty() {
                     slot.added = true;
-                    let call_id = if slot.call_id.is_empty() { format!("call_{idx}") } else { slot.call_id.clone() };
+                    let call_id = if slot.call_id.is_empty() { format!("call_{}_{idx}", self.tag) } else { slot.call_id.clone() };
                     out.push(json!({
                         "type": "response.output_item.added",
                         "item": { "type": "function_call", "id": slot.item_id, "call_id": call_id, "name": slot.name, "arguments": "" }
@@ -2825,6 +2884,86 @@ mod tests {
         let asst2 = req2["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
         assert_eq!(asst2["content"], "Done");
         assert_eq!(asst2["reasoning_details"][0]["data"], "SECRET");
+    }
+
+    #[test]
+    fn chat_completions_translator_emits_unique_item_ids_across_responses() {
+        let sse1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think 1\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"First reply\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let sse2 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think 2\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Second reply\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+
+        let evs1 = read_sse_events(SseAdapter::new(Cursor::new(sse1), ChatCompletionsTranslator::default()));
+        let evs2 = read_sse_events(SseAdapter::new(Cursor::new(sse2), ChatCompletionsTranslator::default()));
+
+        let delta_id = |evs: &[Value]| {
+            evs.iter().find(|e| e["type"] == "response.output_text.delta").unwrap()["item_id"].as_str().unwrap().to_string()
+        };
+        let done_id = |evs: &[Value], item_type: &str| {
+            evs.iter().find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == item_type).unwrap()["item"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let msg_delta_1 = delta_id(&evs1);
+        let msg_delta_2 = delta_id(&evs2);
+        let msg_done_1 = done_id(&evs1, "message");
+        let msg_done_2 = done_id(&evs2, "message");
+        assert_eq!(msg_delta_1, msg_done_1);
+        assert_eq!(msg_delta_2, msg_done_2);
+        assert_ne!(msg_delta_1, msg_delta_2, "consecutive Chat Completions responses must not reuse text item_id");
+        assert_ne!(done_id(&evs1, "reasoning"), done_id(&evs2, "reasoning"));
+        assert_ne!(done_id(&evs1, "function_call"), done_id(&evs2, "function_call"));
+    }
+
+    #[test]
+    fn anthropic_translator_emits_unique_item_ids_across_responses() {
+        let make_sse = |text: &str| {
+            format!(
+                concat!(
+                    "event: message_start\n",
+                    "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":1}}}}}}\n\n",
+                    "event: content_block_start\n",
+                    "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{text}\"}}}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                    "event: message_delta\n",
+                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":5}}}}\n\n",
+                    "event: message_stop\n",
+                    "data: {{\"type\":\"message_stop\"}}\n\n",
+                ),
+                text = text
+            )
+        };
+
+        let evs1 = read_sse_events(SseAdapter::new(Cursor::new(make_sse("First")), AnthropicTranslator::default()));
+        let evs2 = read_sse_events(SseAdapter::new(Cursor::new(make_sse("Second")), AnthropicTranslator::default()));
+
+        let msg_delta_1 = evs1.iter().find(|e| e["type"] == "response.output_text.delta").unwrap()["item_id"].as_str().unwrap().to_string();
+        let msg_delta_2 = evs2.iter().find(|e| e["type"] == "response.output_text.delta").unwrap()["item_id"].as_str().unwrap().to_string();
+        let msg_done_1 = evs1.iter().find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "message").unwrap()["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let msg_done_2 = evs2.iter().find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "message").unwrap()["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        assert_eq!(msg_delta_1, msg_done_1);
+        assert_eq!(msg_delta_2, msg_done_2);
+        assert_ne!(msg_delta_1, msg_delta_2, "consecutive Anthropic responses must not reuse text item_id");
     }
 }
 
