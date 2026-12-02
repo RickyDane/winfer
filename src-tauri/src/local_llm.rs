@@ -1839,9 +1839,10 @@ impl ChatCompletionsTranslator {
             }
             out.push(json!({ "type": "response.output_item.done", "item": item }));
         }
+        let output_tokens = self.output_tokens.max(self.reasoning_tokens);
         let usage = json!({
             "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
+            "output_tokens": output_tokens,
             "input_tokens_details": { "cached_tokens": self.cached_tokens },
             "output_tokens_details": { "reasoning_tokens": self.reasoning_tokens },
         });
@@ -1884,7 +1885,7 @@ impl SseTranslator for ChatCompletionsTranslator {
             if let Some(cached) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
                 self.cached_tokens = cached;
             }
-            if let Some(rt) = u["completion_tokens_details"]["reasoning_tokens"].as_u64() {
+            if let Some(rt) = u["completion_tokens_details"]["reasoning_tokens"].as_u64().or_else(|| u["reasoning_tokens"].as_u64()) {
                 self.reasoning_tokens = rt;
             }
         }
@@ -1898,6 +1899,7 @@ impl SseTranslator for ChatCompletionsTranslator {
                 .as_str()
                 .or_else(|| delta["reasoning"].as_str())
                 .or_else(|| delta["reasoning_text"].as_str())
+                .or_else(|| delta["thinking"].as_str())
                 .is_some_and(|r| !r.is_empty());
         if let Some(msg_details) = choice["message"]["reasoning_details"].as_array()
             && !msg_details.is_empty()
@@ -1910,7 +1912,8 @@ impl SseTranslator for ChatCompletionsTranslator {
         let reasoning = delta["reasoning_content"]
             .as_str()
             .or_else(|| delta["reasoning"].as_str())
-            .or_else(|| delta["reasoning_text"].as_str());
+            .or_else(|| delta["reasoning_text"].as_str())
+            .or_else(|| delta["thinking"].as_str());
         if let Some(r) = reasoning
             && !r.is_empty()
         {
@@ -2964,6 +2967,26 @@ mod tests {
         assert_eq!(msg_delta_1, msg_done_1);
         assert_eq!(msg_delta_2, msg_done_2);
         assert_ne!(msg_delta_1, msg_delta_2, "consecutive Anthropic responses must not reuse text item_id");
+    }
+
+    #[test]
+    fn chat_completions_translator_emits_reasoning_text_delta_and_reasoning_tokens() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"thinking\":\"step 1 \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step 2\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":0,\"reasoning_tokens\":35}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = read_sse_events(SseAdapter::new(Cursor::new(sse), ChatCompletionsTranslator::default()));
+        let reasoning: String = events
+            .iter()
+            .filter(|e| e["type"] == "response.reasoning_text.delta")
+            .filter_map(|e| e["delta"].as_str())
+            .collect();
+        assert_eq!(reasoning, "step 1 step 2");
+        let completed = events.iter().find(|e| e["type"] == "response.completed").expect("completed event");
+        assert_eq!(completed["response"]["usage"]["output_tokens"], 35);
+        assert_eq!(completed["response"]["usage"]["output_tokens_details"]["reasoning_tokens"], 35);
     }
 }
 
