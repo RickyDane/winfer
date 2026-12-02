@@ -7,8 +7,10 @@ use std::sync::{Arc, OnceLock};
 
 /// Diagrams bigger than this (physical pixels per side) are scaled down so huge graphs stay safe.
 const MAX_SIDE: f32 = 4096.0;
-/// Retina rasterization scale for crisp labels.
+/// Default Retina rasterization scale for crisp labels.
 const SCALE: f32 = 2.0;
+/// Upper bound on requested raster scale before `MAX_SIDE` clamping.
+const MAX_SCALE: f32 = 6.0;
 
 const LIGHT_SERIES: [&str; 12] = [
     "#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300",
@@ -90,13 +92,21 @@ pub fn render_to_svg(source: &str, theme_id: &str) -> Result<String, String> {
 }
 
 /// Renders Mermaid markup to a 2x PNG image with logical dimensions.
+#[allow(dead_code)]
 pub fn render_png(source: &str, theme_id: &str) -> Result<Diagram, String> {
+    render_png_scaled(source, theme_id, SCALE)
+}
+
+/// Renders Mermaid markup to a PNG image rasterized at `scale` (clamped to safe bounds),
+/// keeping `Diagram.width` and `Diagram.height` in logical (1x) CSS pixels.
+pub fn render_png_scaled(source: &str, theme_id: &str, scale: f32) -> Result<Diagram, String> {
     let svg = render_to_svg(source, theme_id)?;
     let opts = resvg::usvg::Options { fontdb: fontdb(), ..Default::default() };
     let tree = resvg::usvg::Tree::from_str(&svg, &opts).map_err(|e| e.to_string())?;
     let logical = tree.size();
     let (w, h) = (logical.width().max(1.0), logical.height().max(1.0));
-    let scale = SCALE.min(MAX_SIDE / w.max(h)).max(0.1);
+    let requested = if scale.is_finite() { scale } else { SCALE };
+    let scale = requested.clamp(1.0, MAX_SCALE).min(MAX_SIDE / w.max(h)).max(0.1);
     let pw = (w * scale).ceil().max(1.0) as u32;
     let ph = (h * scale).ceil().max(1.0) as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or("diagram is too large to rasterize")?;
@@ -126,5 +136,32 @@ mod tests {
     fn rejects_empty_and_invalid_diagrams() {
         assert!(render_png("   \n", "dark").is_err());
         assert!(render_png("not a valid mermaid diagram %%%", "dark").is_err());
+    }
+
+    fn png_dimensions(png: &[u8]) -> (u32, u32) {
+        assert!(png.len() >= 24 && png.starts_with(&[0x89, b'P', b'N', b'G']) && &png[12..16] == b"IHDR");
+        let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        (w, h)
+    }
+
+    #[test]
+    fn render_png_scaled_increases_pixel_dimensions_and_respects_max_side() {
+        let src = "flowchart LR\n    A[Start] --> B[End]\n";
+        let d2 = render_png_scaled(src, "dark", 2.0).expect("2x renders");
+        let d3 = render_png_scaled(src, "dark", 3.0).expect("3x renders");
+        let d4 = render_png_scaled(src, "dark", 4.0).expect("4x renders");
+        let d_huge = render_png_scaled(src, "dark", 100.0).expect("huge scale clamps");
+
+        assert!((d2.width - d3.width).abs() < 1e-3 && (d2.height - d3.height).abs() < 1e-3);
+        assert!((d2.width - d4.width).abs() < 1e-3 && (d2.height - d4.height).abs() < 1e-3);
+
+        let (w2, h2) = png_dimensions(&d2.png);
+        let (w3, h3) = png_dimensions(&d3.png);
+        let (w4, h4) = png_dimensions(&d4.png);
+        let (wh, hh) = png_dimensions(&d_huge.png);
+        assert!(w3 > w2 && h3 > h2);
+        assert!(w4 > w3 && h4 > h3);
+        assert!(wh <= MAX_SIDE as u32 && hh <= MAX_SIDE as u32);
     }
 }

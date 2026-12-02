@@ -145,7 +145,8 @@ struct LiveWeb {
     /// card in place, while keeping all page-initiated navigations blocked.
     allow_reload: Arc<AtomicBool>,
     bounds: Bounds<Pixels>,
-    placed: Option<Bounds<Pixels>>,
+    scale_factor: f32,
+    placed: Option<(Bounds<Pixels>, u32)>,
 }
 
 impl Default for LiveWeb {
@@ -157,6 +158,7 @@ impl Default for LiveWeb {
             loaded: None,
             allow_reload: Arc::new(AtomicBool::new(true)),
             bounds: Bounds::default(),
+            scale_factor: 1.0,
             placed: None,
         }
     }
@@ -325,18 +327,16 @@ impl CardView {
         .detach();
     }
 
-    /// Lays the webview over the card's body (only when that moved or resized).
+    /// Lays the webview over the card's body (only when that moved, resized, or changed DPI).
     fn place_web(&mut self) {
         let Some(webview) = &self.web.webview else { return };
         let b = self.web.bounds;
-        if b.size.width <= px(1.0) || b.size.height <= px(1.0) || self.web.placed == Some(b) {
+        let scale = self.web.scale_factor;
+        if b.size.width <= px(1.0) || b.size.height <= px(1.0) || !crate::ui::live_html::wry_placement_changed(self.web.placed, b, scale) {
             return;
         }
-        self.web.placed = Some(b);
-        let _ = webview.set_bounds(wry::Rect {
-            position: wry::dpi::LogicalPosition::new(f64::from(b.origin.x / px(1.0)), f64::from(b.origin.y / px(1.0))).into(),
-            size: wry::dpi::LogicalSize::new(f64::from(b.size.width / px(1.0)), f64::from(b.size.height / px(1.0))).into(),
-        });
+        self.web.placed = Some((b, scale.to_bits()));
+        let _ = webview.set_bounds(crate::ui::live_html::wry_rect(b));
     }
 
     /// An HTML or live web card's body: transparent with zero chrome for `Html`, framed opaque surface for `Web`.
@@ -347,10 +347,12 @@ impl CardView {
             .when(is_web, |d| d.bg(c.panel).when(!self.model.fullscreen, |d| d.rounded_lg().border_1().border_color(c.edge)))
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, cx| {
+                        let scale = window.scale_factor();
                         measure.update(cx, |this, _| {
-                            if this.web.bounds != bounds {
+                            if this.web.bounds != bounds || this.web.scale_factor.to_bits() != scale.to_bits() {
                                 this.web.bounds = bounds;
+                                this.web.scale_factor = scale;
                                 this.place_web();
                             }
                         })

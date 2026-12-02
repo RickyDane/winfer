@@ -457,10 +457,7 @@ impl Root {
         if let Some(webview) = &self.plugins.webview {
             if show {
                 let b = self.plugins.page_bounds;
-                let _ = webview.set_bounds(Rect {
-                    position: dpi::LogicalPosition::new(f64::from(b.origin.x / px(1.0)), f64::from(b.origin.y / px(1.0))).into(),
-                    size: dpi::LogicalSize::new(f64::from(b.size.width / px(1.0)), f64::from(b.size.height / px(1.0))).into(),
-                });
+                let _ = webview.set_bounds(crate::ui::live_html::wry_rect(b));
             }
             if self.plugins.shown != Some(show) {
                 if !show {

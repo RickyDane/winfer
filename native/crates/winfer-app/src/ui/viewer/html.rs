@@ -85,8 +85,10 @@ pub(super) struct HtmlView {
     /// The page and modification time the webview shows.
     pub(super) loaded: Option<(String, u64)>,
     bounds: Bounds<Pixels>,
-    /// The bounds the webview was last given.
-    placed: Option<Bounds<Pixels>>,
+    /// Last observed window DPI scale factor.
+    scale_factor: f32,
+    /// The bounds and DPI scale factor the webview was last given.
+    placed: Option<(Bounds<Pixels>, u32)>,
     /// Whether the viewer is on screen with nothing drawn over it (set by the root view).
     allowed: bool,
     visible: bool,
@@ -356,6 +358,7 @@ impl ViewerPanel {
                 self.html.loaded = Some((path.clone(), *modified));
             }
         }
+        self.html.scale_factor = window.scale_factor();
         self.apply_html();
     }
 
@@ -363,15 +366,13 @@ impl ViewerPanel {
     fn apply_html(&mut self) {
         let Some(webview) = &self.html.webview else { return };
         let b = self.html.bounds;
+        let scale = self.html.scale_factor;
         let show = self.html.allowed && self.wanted_html().is_some() && b.size.width > px(1.0) && b.size.height > px(1.0);
         // Only when they change: this runs every frame, and moving a video that plays full screen
         // would pull it back to the panel's size.
-        if show && self.html.placed != Some(b) {
-            self.html.placed = Some(b);
-            let _ = webview.set_bounds(Rect {
-                position: dpi::LogicalPosition::new(f64::from(b.origin.x / px(1.0)), f64::from(b.origin.y / px(1.0))).into(),
-                size: dpi::LogicalSize::new(f64::from(b.size.width / px(1.0)), f64::from(b.size.height / px(1.0))).into(),
-            });
+        if show && crate::ui::live_html::wry_placement_changed(self.html.placed, b, scale) {
+            self.html.placed = Some((b, scale.to_bits()));
+            let _ = webview.set_bounds(crate::ui::live_html::wry_rect(b));
         }
         if self.html.visible != show {
             if !show {
@@ -474,10 +475,12 @@ impl ViewerPanel {
         div().relative().size_full().bg(c.panel)
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, cx| {
+                        let scale = window.scale_factor();
                         measure.update(cx, |this, _| {
-                            if this.html.bounds != bounds {
+                            if this.html.bounds != bounds || this.html.scale_factor.to_bits() != scale.to_bits() {
                                 this.html.bounds = bounds;
+                                this.html.scale_factor = scale;
                                 this.apply_html();
                             }
                         })
