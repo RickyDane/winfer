@@ -210,7 +210,6 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
             let _ = view.update(cx, |v, cx| v.notice(format!("Couldn't open the page: {e}"), cx));
         }
     };
-    let open = std::rc::Rc::new(open);
     let body = match snap {
         Snap::Ready { file, w, h } => {
             let (dw, dh) = calc::fit((w as f32, h as f32), (max_w, f32::MAX));
@@ -220,18 +219,19 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
             .child(spinner(c.muted, 14.0, SharedString::from(format!("cw-html-spin-{key}"))))
             .child(if done { "Rendering…" } else { "Writing the page…" }),
         Snap::Failed(e, _) => div().w(px(max_w)).h(px(placeholder_h.min(120.0))).flex().flex_col().items_center().justify_center().gap_1().px_4().text_size(px(12.0)).text_color(c.muted)
-            .child("No preview here: click to open it interactive.")
+            .child("No preview here: use \"Open in side panel\".")
             .child(div().text_size(px(11.0)).text_color(c.subtle).child(e)),
     };
     let title = spec.title.clone().unwrap_or_else(|| "HTML".into());
-    let (o1, o2) = (open.clone(), open);
-    let card = div().id(SharedString::from(format!("cw-html-{key}"))).group(group.clone()).relative().flex_shrink_0().rounded_lg().overflow_hidden().border_1().border_color(c.edge).bg(c.panel).cursor_pointer()
-        .tooltip(tip("Click to open it interactive"))
-        .when(done, |d| d.on_click(move |_, _, cx| o1(cx)))
-        .child(body)
-        .when(done, |d| d.child(corner_button(c, SharedString::from(format!("cw-html-open-{key}")), IconName::PanelRight, "Open interactive in the side panel", group, move |cx| o2(cx))));
-    let head = div().flex().items_center().gap_1p5().text_size(px(12.5)).text_color(c.muted).child(Icon::new(IconName::Code).size(px(13.0))).child(div().text_color(c.fg).child(title));
-    enter(env, key, div().w_full().py(px(if env.compact { 3.0 } else { 6.0 })).flex().flex_col().items_start().gap_1p5().child(head).child(card))
+    // The page itself takes no clicks from us: only the header's button opens it in the side panel.
+    let card = div().id(SharedString::from(format!("cw-html-{key}"))).relative().flex_shrink_0().rounded_lg().overflow_hidden().border_1().border_color(c.edge).bg(c.panel).child(body);
+    let open_btn = div().id(SharedString::from(format!("cw-html-open-{key}"))).flex().items_center().gap_1().px_1p5().py(px(2.0)).rounded_md().cursor_pointer().text_size(px(11.5)).text_color(c.muted)
+        .hover(move |d| d.bg(c.hover).text_color(c.fg)).tooltip(tip("Open interactive in the side panel"))
+        .when(done, |d| d.on_click(move |_, _, cx| open(cx)))
+        .child(Icon::new(IconName::PanelRight).size(px(13.0))).child("Open in side panel");
+    let head = div().flex().items_center().gap_1p5().text_size(px(12.5)).text_color(c.muted).child(Icon::new(IconName::Code).size(px(13.0))).child(div().text_color(c.fg).child(title)).child(div().flex_1()).child(open_btn);
+    let _ = group;
+    enter(env, key, div().w_full().py(px(if env.compact { 3.0 } else { 6.0 })).flex().flex_col().items_start().gap_1p5().child(div().w(px(max_w)).child(head)).child(card))
 }
 
 /// The page as the viewer opens it: alone in its own folder (all the viewer serves it), with the
