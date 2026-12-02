@@ -136,7 +136,7 @@ impl Root {
             .flat_map(|p| [resolve_cwd(Some(&p.cwd))].into_iter().chain(p.worktree.as_ref().map(|w| PathBuf::from(&w.path))))
             .chain(blocked)
             .collect();
-        out.retain(|c| !c.pane.is_empty() && !others.iter().any(|o| o.starts_with(&c.path) || std::path::Path::new(&c.path).starts_with(o) && o != std::path::Path::new("/")));
+        out.retain(|c| !c.pane.is_empty() && !others.iter().any(|o| o.starts_with(&c.path)));
         out
     }
 
