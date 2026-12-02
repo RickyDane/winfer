@@ -612,6 +612,7 @@ pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
                 "prompt": { "type": "string", "description": "Light: the agent's complete prompt. Fork: context for the task orchestrator (what you found, constraints)" },
                 "provider": { "type": "string", "description": provider },
                 "fork": { "type": "boolean" },
+                "new": { "type": "boolean", "description": "Force a new task even when an open task in this workspace looks related (otherwise start_task answers with it so you can reuse it)" },
                 "worktree": { "type": "boolean", "description": "Light: its own git worktree (default true)" },
                 "model": model.clone(),
                 "effort": effort.clone(),
@@ -647,6 +648,53 @@ pub(super) fn numbered(ws: &Workspace) -> Vec<String> {
 }
 
 /// "api/2": a pane's global address on this machine.
+/// Lowercase words (3+ letters/digits) of a text, minus filler words, sorted and unique.
+fn topic_words(text: &str) -> Vec<String> {
+    const FILLER: &[&str] = &["the", "and", "for", "with", "that", "this", "from", "into", "add", "make", "task", "fix", "new", "use", "der", "die", "das", "und", "mit", "für"];
+    let mut words: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3 && !FILLER.contains(w)).map(str::to_string).collect();
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// Whether two task descriptions are about the same thing: two shared words, or one that is
+/// half of the shorter one's words.
+pub(super) fn topics_overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (topic_words(a), topic_words(b));
+    let shared = a.iter().filter(|w| b.contains(w)).count();
+    let shortest = a.len().min(b.len());
+    shared >= 2 || (shared >= 1 && shared * 2 >= shortest)
+}
+
+/// start_task's hint when an open task in the same workspace already covers the goal:
+/// (task title, its idle agents). None when there is nothing to reuse.
+pub(super) fn reuse_hint(matches: &[(String, Vec<String>)]) -> Option<String> {
+    if matches.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = matches
+        .iter()
+        .map(|(title, idle)| if idle.is_empty() { format!("{title} (no idle agent)") } else { format!("{title} (idle: {})", idle.join(", ")) })
+        .collect();
+    Some(format!(
+        "Not started: an open task in this workspace looks related: {}. Continue it with task_say (a fork or remote task's orchestrator) or send_to_pane to its idle agent. If this is really separate work, call start_task again with new: true.",
+        list.join("; ")
+    ))
+}
+
+/// list_tasks' reuse flag for a task's agents' statuses.
+pub(super) fn reuse_note(statuses: &[&str]) -> Option<&'static str> {
+    if statuses.is_empty() {
+        None
+    } else if statuses.iter().all(|s| matches!(*s, "idle" | "done")) {
+        Some("idle: can take follow-ups")
+    } else if statuses.iter().any(|s| matches!(*s, "idle" | "done")) {
+        Some("some agents idle: can take follow-ups")
+    } else {
+        None
+    }
+}
+
 pub(super) fn address(ws: &Workspace, pane_id: &str) -> String {
     let n = numbered(ws).iter().position(|p| p == pane_id).map_or(0, |n| n + 1);
     format!("{}/{n}", ws.name)
@@ -2232,6 +2280,12 @@ impl Root {
                 if !agents.is_empty() {
                     line.push_str(&format!(" · agents: {}", agents.join(", ")));
                 }
+                if t.stage.open() {
+                    let statuses: Vec<&str> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| super::agent_api::status_name(p.status)).collect();
+                    if let Some(note) = reuse_note(&statuses) {
+                        line.push_str(&format!(" · {note}"));
+                    }
+                }
                 if let Some(account) = self.account_note(&task_pane(&t.id), cx) {
                     line.push_str(&format!(" · orchestrator on {account}"));
                 }
@@ -2264,6 +2318,37 @@ impl Root {
         }
         let mut task = HomeTask { id: new_task_id(number), number, goal: goal.clone(), agent: agent.clone(), model: model.clone(), effort: effort.clone(), model_note: text("reason").unwrap_or_default(), created: now_secs(), updated: now_secs(), ..Default::default() };
         let place = self.find_workspace(target, cx)?;
+        if a["new"] != true {
+            let ws_name = match &place {
+                Place::Local(_, name) => name.clone(),
+                Place::Remote { machine, workspace, .. } => format!("{machine}/{workspace}"),
+            };
+            let s = self.state.read(cx);
+            let matches: Vec<(String, Vec<String>)> = self
+                .home
+                .tasks
+                .iter()
+                .filter(|t| t.stage.open() && t.workspace == ws_name && topics_overlap(&goal, &format!("{} {}", t.goal, t.summary)))
+                .map(|t| {
+                    let idle = t
+                        .panes
+                        .iter()
+                        .filter_map(|p| {
+                            let pane = s.pane(p)?;
+                            if !matches!(pane.status, AgentStatus::Idle | AgentStatus::Done) {
+                                return None;
+                            }
+                            let ws = s.workspaces.iter().find(|w| w.id == pane.workspace_id)?;
+                            Some(address(ws, p))
+                        })
+                        .collect();
+                    (t.title(), idle)
+                })
+                .collect();
+            if let Some(hint) = reuse_hint(&matches) {
+                return Ok(hint);
+            }
+        }
         let reply = match place {
             Place::Local(ws_id, name) => {
                 task.workspace = name.clone();
@@ -2970,6 +3055,24 @@ mod tests {
         assert_eq!(serde_json::from_value::<HomeTask>(v).unwrap(), t);
         // Older or partial entries still load.
         assert_eq!(serde_json::from_value::<HomeTask>(json!({ "id": "t1", "number": 1 })).unwrap().stage, Stage::Planning);
+    }
+
+    #[test]
+    fn related_tasks_are_detected_and_hinted() {
+        use super::{reuse_hint, reuse_note, topics_overlap};
+        assert!(topics_overlap("Fix login redirect bug", "login redirect loops after logout"));
+        assert!(topics_overlap("Dark mode", "Add dark mode toggle to settings"));
+        assert!(!topics_overlap("Bump serde dependency", "Fix login redirect bug"));
+        assert!(!topics_overlap("", "anything"));
+        assert_eq!(reuse_hint(&[]), None);
+        let h = reuse_hint(&[("Task 2".into(), vec!["api/3".into()]), ("Task 4".into(), vec![])]).unwrap();
+        assert!(h.contains("Task 2 (idle: api/3)") && h.contains("Task 4 (no idle agent)") && h.contains("task_say") && h.contains("new: true"));
+        assert_eq!(reuse_note(&[]), None);
+        assert_eq!(reuse_note(&["idle", "done"]), Some("idle: can take follow-ups"));
+        assert_eq!(reuse_note(&["working", "idle"]), Some("some agents idle: can take follow-ups"));
+        assert_eq!(reuse_note(&["working"]), None);
+        let schema = home_tools(true, None).into_iter().find(|t| t["name"] == "start_task").unwrap();
+        assert!(schema["inputSchema"]["properties"]["new"].is_object());
     }
 
     #[test]
