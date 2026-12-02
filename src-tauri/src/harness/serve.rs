@@ -347,6 +347,9 @@ impl Serve {
             Ev::TurnDone => {
                 self.busy = false;
                 self.pending.clear();
+                // Some backends can reuse item ids across turns; these maps must not survive a turn boundary.
+                self.assistant.clear();
+                self.tools.clear();
                 self.report_usage();
                 self.save();
                 let reply = self.saved.transcript.iter().rev().find(|e| e.role == "assistant").map(|e| e.text.clone());
@@ -1006,5 +1009,80 @@ mod tests {
         let mut msg = UserMsg { text: "Fix the type error".into(), images: Vec::new(), skill: None };
         assert!(s.apply_pending_handoff(&mut msg));
         assert!(msg.text.contains("Bash cargo test (failed) — error[E0308]: mismatched types"));
+    }
+
+    #[test]
+    fn reused_item_id_across_turns_does_not_merge_into_earlier_turn() {
+        let mut s = test_serve();
+        s.saved.id = "test-reused-item-id-across-turns".into();
+
+        // Turn 1
+        s.user_message("Create a simulation of a black hole");
+        s.on_event(Ev::TurnStart);
+        s.on_event(Ev::TextDelta { id: "msg_0".into(), text: "Building ".into() });
+        s.on_event(Ev::TextDelta { id: "msg_0".into(), text: "black hole sim.".into() });
+        s.on_event(Ev::ToolStart { id: "fc_0".into(), name: "write".into(), title: "sim.html".into(), input: json!({}) });
+        s.on_event(Ev::ToolEnd { id: "fc_0".into(), ok: true, output: "ok".into(), diff: None });
+        s.on_event(Ev::Text { id: "msg_0".into(), text: "Building black hole sim.".into() });
+        s.on_event(Ev::TurnDone);
+
+        // Turn 2 reuses the exact same item ids as turn 1.
+        s.user_message("Make it interactive");
+        s.on_event(Ev::TurnStart);
+        s.on_event(Ev::TextDelta { id: "msg_0".into(), text: "Adding mouse controls.".into() });
+        s.on_event(Ev::ToolStart { id: "fc_0".into(), name: "edit".into(), title: "sim.html".into(), input: json!({}) });
+        s.on_event(Ev::ToolEnd { id: "fc_0".into(), ok: true, output: "ok".into(), diff: None });
+        s.on_event(Ev::Text { id: "msg_0".into(), text: "Adding mouse controls.".into() });
+        s.on_event(Ev::TurnDone);
+
+        let _ = std::fs::remove_file(super::config::dir().join("sessions").join(format!("{}.json", s.saved.id)));
+
+        let actual: Vec<(&str, &str)> = s.saved.transcript.iter().map(|e| (e.role.as_str(), e.text.as_str())).collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("user", "Create a simulation of a black hole"),
+                ("assistant", "Building black hole sim."),
+                ("tool", "write\tsim.html"),
+                ("user", "Make it interactive"),
+                ("assistant", "Adding mouse controls."),
+                ("tool", "edit\tsim.html"),
+            ]
+        );
+    }
+
+    #[test]
+    fn same_message_id_within_one_turn_coalesces_across_tool_calls() {
+        let mut s = test_serve();
+        s.saved.id = "test-in-turn-coalesce-across-tools".into();
+
+        // Turn 1: text deltas with the same id before and after a tool call stay in one assistant entry.
+        s.user_message("Inspect the file");
+        s.on_event(Ev::TurnStart);
+        s.on_event(Ev::TextDelta { id: "msg_42_0".into(), text: "Checking... ".into() });
+        s.on_event(Ev::ToolStart { id: "call_1".into(), name: "read".into(), title: "a.rs".into(), input: json!({}) });
+        s.on_event(Ev::ToolEnd { id: "call_1".into(), ok: true, output: "ok".into(), diff: None });
+        s.on_event(Ev::TextDelta { id: "msg_42_0".into(), text: "Done.".into() });
+        s.on_event(Ev::TurnDone);
+
+        // Turn 2: fresh turn starts a new assistant entry after the second user message.
+        s.user_message("Next step");
+        s.on_event(Ev::TurnStart);
+        s.on_event(Ev::TextDelta { id: "msg_43_0".into(), text: "Proceeding.".into() });
+        s.on_event(Ev::TurnDone);
+
+        let _ = std::fs::remove_file(super::config::dir().join("sessions").join(format!("{}.json", s.saved.id)));
+
+        let actual: Vec<(&str, &str)> = s.saved.transcript.iter().map(|e| (e.role.as_str(), e.text.as_str())).collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("user", "Inspect the file"),
+                ("assistant", "Checking... Done."),
+                ("tool", "read\ta.rs"),
+                ("user", "Next step"),
+                ("assistant", "Proceeding."),
+            ]
+        );
     }
 }
