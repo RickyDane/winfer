@@ -647,7 +647,6 @@ pub(super) fn numbered(ws: &Workspace) -> Vec<String> {
     ids
 }
 
-/// "api/2": a pane's global address on this machine.
 /// Lowercase words (3+ letters/digits) of a text, minus filler words, sorted and unique.
 fn topic_words(text: &str) -> Vec<String> {
     const FILLER: &[&str] = &["the", "and", "for", "with", "that", "this", "from", "into", "add", "make", "task", "fix", "new", "use", "der", "die", "das", "und", "mit", "für"];
@@ -695,6 +694,7 @@ pub(super) fn reuse_note(statuses: &[&str]) -> Option<&'static str> {
     }
 }
 
+/// "api/2": a pane's global address on this machine.
 pub(super) fn address(ws: &Workspace, pane_id: &str) -> String {
     let n = numbered(ws).iter().position(|p| p == pane_id).map_or(0, |n| n + 1);
     format!("{}/{n}", ws.name)
