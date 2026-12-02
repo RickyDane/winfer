@@ -107,6 +107,66 @@ pub(super) fn agent_summary(working: usize, waiting: usize, done: usize, c: Colo
     line
 }
 
+fn status_urgency(status: AgentStatus) -> u8 {
+    match status {
+        AgentStatus::NeedsInput => 0,
+        AgentStatus::Error => 1,
+        AgentStatus::Working => 2,
+        AgentStatus::Done => 3,
+        AgentStatus::Idle => 4,
+    }
+}
+
+/// Highest-urgency status across a workspace's agents: needs-input/error > working > done > idle.
+pub(super) fn most_urgent_status(statuses: impl IntoIterator<Item = AgentStatus>) -> Option<AgentStatus> {
+    statuses.into_iter().min_by_key(|s| status_urgency(*s))
+}
+
+pub(super) fn collapsed_agents_summary(statuses: &[AgentStatus]) -> Option<String> {
+    if statuses.is_empty() {
+        return None;
+    }
+    let count = |st: AgentStatus| statuses.iter().filter(|&&s| s == st).count();
+    let mut parts = Vec::new();
+    let waiting = count(AgentStatus::NeedsInput);
+    let errors = count(AgentStatus::Error);
+    let working = count(AgentStatus::Working);
+    let done = count(AgentStatus::Done);
+    if waiting > 0 {
+        parts.push(format!("{waiting} need{} you", if waiting == 1 { "s" } else { "" }));
+    }
+    if errors > 0 {
+        parts.push(format!("{errors} error{}", if errors == 1 { "" } else { "s" }));
+    }
+    if working > 0 {
+        parts.push(format!("{working} working"));
+    }
+    if done > 0 {
+        parts.push(format!("{done} done"));
+    }
+    let detail = if parts.is_empty() { "idle".to_string() } else { parts.join(" · ") };
+    Some(format!("Agents: {} ({detail})", statuses.len()))
+}
+
+pub(super) fn workspace_tooltip(
+    ws: &Workspace,
+    listing: Option<&Option<Vec<Value>>>,
+    expanded: bool,
+    agent_statuses: &[AgentStatus],
+    hint: &str,
+) -> String {
+    let mut tip = vec![ws.name.clone(), format!("Directory: {}", ws.root_dir)];
+    tip.extend(checkout_details(&ws.root_dir, listing));
+    if !expanded {
+        if let Some(summary) = collapsed_agents_summary(agent_statuses) {
+            tip.push(summary);
+        }
+    }
+    tip.push(format!("New agents: {}", if ws.use_worktrees { "isolated worktrees" } else { "shared checkout" }));
+    tip.push(hint.into());
+    tip.join("\n")
+}
+
 fn normalize(path: &str) -> String {
     let value = path.replace('\\', "/").trim_end_matches('/').to_string();
     let bytes = value.as_bytes();
@@ -559,11 +619,8 @@ impl Root {
             let live: Vec<&Pane> = ws.panes.iter().filter(|p| !p.archived).collect();
             let agents: Vec<&Pane> = live.iter().copied().filter(|p| p.provider != "shell").collect();
             let listing = self.sidebar.listings.get(&ws.root_dir);
-            let mut tip = vec![ws.name.clone(), format!("Directory: {}", ws.root_dir)];
-            tip.extend(checkout_details(&ws.root_dir, listing));
-            tip.push(format!("New agents: {}", if ws.use_worktrees { "isolated worktrees" } else { "shared checkout" }));
-            tip.push("Double-click to open · drag to reorder".into());
-            let tip = tip.join("\n");
+            let agent_statuses: Vec<AgentStatus> = agents.iter().map(|p| p.status).collect();
+            let tip = workspace_tooltip(ws, listing, expanded, &agent_statuses, "Double-click to open · drag to reorder");
             let (toggle, menu_ws, hover_dir) = (ws.id.clone(), ws.clone(), ws.root_dir.clone());
             let count = |st: AgentStatus| agents.iter().filter(|p| p.status == st).count();
             let (working, waiting_here, done) = (count(AgentStatus::Working), count(AgentStatus::NeedsInput), count(AgentStatus::Done));
@@ -791,10 +848,17 @@ impl Root {
         top = top.child(rail_button("rail-history".into(), IconName::Clock, "History".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::History, provider: None }, window, cx))));
 
         let tile_button = |this: &Self, p: &Pane, cx: &mut Context<Self>| {
-            let (focus, tip) = (p.id.clone(), this.state.read(cx).pane_label(p));
+            let focus = p.id.clone();
+            let tip = this.pane_tooltip(p, cx);
+            let hover_dir = p.cwd.clone();
             let close = p.id.clone();
             div().id(SharedString::from(format!("rail-{}", p.id))).p(px(5.0)).rounded_md().cursor_pointer().hover(move |d| d.bg(c.hover))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.refresh_listing(hover_dir.clone(), cx);
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx)))
                 .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
                 .child(Self::agent_tile(&p.provider, p.status, c))
@@ -808,24 +872,58 @@ impl Root {
             }
             body = body.child(sec);
         }
+        let mono = crate::fonts::mono(cx);
         let s = self.state.read(cx);
         let workspaces = s.workspaces.clone();
+        let expanded_ids = s.expanded_workspaces.clone();
         let active_ws = s.active_workspace_id.clone();
         let focused = s.focused_pane_id.clone();
         let card_bg = mix_color(c.panel, c.app, 0.68);
         for ws in &workspaces {
             let active = ws.id == active_ws;
+            let expanded = expanded_ids.contains(&ws.id);
             let color = hsla(name_hue(&ws.name) / 360.0, 0.65, 0.62, 1.0);
-            let (switch, name) = (ws.id.clone(), ws.name.clone());
+            let (toggle, menu_ws, hover_dir) = (ws.id.clone(), ws.clone(), ws.root_dir.clone());
             let ws_agents: Vec<&Pane> = ws.panes.iter().filter(|p| !p.archived && p.provider != "shell").collect();
-            let mut pill = div().w(px(44.0)).flex().flex_col().items_center().gap_0p5().py_1().rounded(px(10.0))
-                .bg(card_bg).border_1().border_color(c.edge)
-                .child(div().id(SharedString::from(format!("rail-ws-{}", ws.id))).relative().size(px(34.0)).flex().items_center().justify_center().rounded(px(7.0)).cursor_pointer().hover(move |d| d.bg(c.hover))
-                    .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::WorkspaceSwitch(switch.clone()), window, cx)))
-                    .child(div().size(px(22.0)).flex().items_center().justify_center().rounded(px(6.0)).bg(Hsla { a: 0.16, ..color }).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(monogram(&ws.name)))
-                    .when(active, |d| d.child(div().absolute().top(px(3.0)).right(px(3.0)).size(px(5.0)).rounded_full().bg(color))));
-            if !ws_agents.is_empty() {
+            let agent_statuses: Vec<AgentStatus> = ws_agents.iter().map(|p| p.status).collect();
+            let urgent = (!expanded).then(|| most_urgent_status(agent_statuses.iter().copied())).flatten();
+            let hint = if expanded { "Click to collapse · double-click to open" } else { "Click to expand · double-click to open" };
+            let tip = workspace_tooltip(ws, self.sidebar.listings.get(&ws.root_dir), expanded, &agent_statuses, hint);
+            let badge = div().id(SharedString::from(format!("rail-ws-{}", ws.id))).relative().w(px(34.0)).flex().flex_col().items_center().justify_center().rounded(px(7.0)).cursor_pointer().hover(move |d| d.bg(c.hover))
+                .when(urgent.is_some(), |d| d.py(px(5.0)).gap_1())
+                .when(urgent.is_none(), |d| d.h(px(34.0)))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.refresh_listing(hover_dir.clone(), cx);
+                    }
+                }))
+                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                    if e.click_count() == 2 {
+                        this.execute(Command::WorkspaceSwitch(toggle.clone()), window, cx);
+                    } else {
+                        let id = toggle.clone();
+                        this.update_state(cx, |s| s.toggle_workspace_expanded(&id));
+                    }
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    let items = this.workspace_menu(&menu_ws, cx);
+                    this.open_menu(e.position, Some(menu_ws.root_dir.clone()), items, cx);
+                }))
+                .child(monogram_tile(&ws.name))
+                .when(active, |d| d.child(div().absolute().top(px(3.0)).right(px(3.0)).size(px(5.0)).rounded_full().bg(color)))
+                .when_some(urgent, |d, status| {
+                    d.child(
+                        div().flex().items_center().justify_center().gap_1()
+                            .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(status_color(status, &c)))
+                            .child(div().text_size(px(10.0)).line_height(px(10.0)).font_family(mono.clone()).text_color(c.muted).child(ws_agents.len().to_string())),
+                    )
+                });
+            let mut pill = div().w(px(44.0)).flex().flex_col().items_center().gap_0p5().py_1().rounded(px(10.0)).border_1()
+                .border_color(if expanded || active { c.edge } else { gpui_kit::transparent_black() })
+                .when(expanded || active, |d| d.bg(card_bg))
+                .child(badge);
+            if expanded && !ws_agents.is_empty() {
                 pill = pill.child(div().w(px(24.0)));
                 for p in ws_agents {
                     let on = focused.as_deref() == Some(&p.id);
@@ -885,8 +983,9 @@ pub(super) fn reveal_path(path: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{checkout_details, monogram, move_item, name_hue};
+    use super::{checkout_details, collapsed_agents_summary, monogram, most_urgent_status, move_item, name_hue, workspace_tooltip};
     use serde_json::json;
+    use winfer_core::model::{AgentStatus, Workspace};
 
     #[test]
     fn monograms_use_the_last_word() {
@@ -928,5 +1027,32 @@ mod tests {
         let scale = resvg::tiny_skia::Transform::from_scale(26.0 / tree.size().width(), 26.0 / tree.size().height());
         resvg::render(&tree, scale, &mut pixmap.as_mut());
         assert!(pixmap.pixels().iter().all(|p| p.alpha() == 255), "logo.svg left transparent outer pixels when rendered at 26x26");
+    }
+
+    #[test]
+    fn urgent_status_follows_priority_order() {
+        assert_eq!(most_urgent_status([]), None);
+        assert_eq!(most_urgent_status([AgentStatus::Idle]), Some(AgentStatus::Idle));
+        assert_eq!(most_urgent_status([AgentStatus::Idle, AgentStatus::Done]), Some(AgentStatus::Done));
+        assert_eq!(most_urgent_status([AgentStatus::Done, AgentStatus::Working, AgentStatus::Idle]), Some(AgentStatus::Working));
+        assert_eq!(most_urgent_status([AgentStatus::Working, AgentStatus::Error, AgentStatus::Done]), Some(AgentStatus::Error));
+        assert_eq!(most_urgent_status([AgentStatus::Error, AgentStatus::NeedsInput, AgentStatus::Working]), Some(AgentStatus::NeedsInput));
+    }
+
+    #[test]
+    fn collapsed_workspace_tooltip_includes_agent_summary() {
+        let ws = Workspace { id: "w1".into(), name: "winfer".into(), root_dir: "/repo".into(), panes: vec![], layout: None, zoomed_pane_id: None, preset_index: 0, use_worktrees: true, remote: None };
+        let statuses = [AgentStatus::Working, AgentStatus::NeedsInput, AgentStatus::Error, AgentStatus::Done];
+        assert_eq!(collapsed_agents_summary(&[]), None);
+        assert_eq!(collapsed_agents_summary(&[AgentStatus::Idle]), Some("Agents: 1 (idle)".into()));
+        assert_eq!(collapsed_agents_summary(&statuses), Some("Agents: 4 (1 needs you · 1 error · 1 working · 1 done)".into()));
+
+        let collapsed = workspace_tooltip(&ws, None, false, &statuses, "Click to expand · double-click to open");
+        assert!(collapsed.contains("Agents: 4 (1 needs you · 1 error · 1 working · 1 done)"));
+        assert!(collapsed.contains("Click to expand · double-click to open"));
+
+        let expanded = workspace_tooltip(&ws, None, true, &statuses, "Click to collapse · double-click to open");
+        assert!(!expanded.contains("Agents: 4"));
+        assert!(expanded.contains("Click to collapse · double-click to open"));
     }
 }
