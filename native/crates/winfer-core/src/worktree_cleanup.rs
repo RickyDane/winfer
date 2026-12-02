@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::model::AgentStatus;
 use winfer_backend::worktree::{self, ExistingWorktree, git_with_timeout};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -146,6 +147,11 @@ fn applied_upstream(repo: &Path, tip: &str, target: &str) -> bool {
 /// Why the work up to `tip` counts as landed; `None` when it doesn't. `merged_into`: local
 /// branches winfer itself merged worktrees into.
 pub fn landed(repo: &Repo, branch: &str, tip: &str, merged_into: &[String]) -> Option<String> {
+    landed_with(repo, branch, tip, merged_into, true)
+}
+
+/// `landed`; `published`: whether being on a fetched remote branch counts.
+fn landed_with(repo: &Repo, branch: &str, tip: &str, merged_into: &[String], published: bool) -> Option<String> {
     let dir = &repo.path;
     let short = |r: &str| r.trim_start_matches("refs/heads/").trim_start_matches("refs/remotes/").to_string();
     let mut targets = default_refs(repo);
@@ -154,7 +160,7 @@ pub fn landed(repo: &Repo, branch: &str, tip: &str, merged_into: &[String]) -> O
         return Some(format!("merged into {}", short(t)));
     }
     // Published: its upstream on a fetched remote, or any other branch there.
-    for remote in &repo.fresh {
+    for remote in repo.fresh.iter().filter(|_| published) {
         let prefix = format!("refs/remotes/{remote}/");
         if let Ok(found) = git(dir, &["for-each-ref", "--count=1", "--format=%(refname)", &format!("--contains={tip}"), &prefix])
             && !found.is_empty()
@@ -192,11 +198,17 @@ fn blocked(wt: &ExistingWorktree, rules: &Rules) -> Option<String> {
     if rules.in_use.iter().chain(&cwd).any(|p| canon(p).starts_with(&path)) {
         return Some("a pane, agent or workspace is using it".into());
     }
+    unsaved(wt, rules.min_age)
+}
+
+/// Why a worktree's folder holds something that could be lost: it is new, or has changes.
+fn unsaved(wt: &ExistingWorktree, min_age: Duration) -> Option<String> {
+    let path = canon(Path::new(&wt.info.path));
     if wt.prunable {
         return None;
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    if wt.created_at.is_some_and(|at| now.saturating_sub(Duration::from_millis(at)) < rules.min_age) {
+    if wt.created_at.is_some_and(|at| now.saturating_sub(Duration::from_millis(at)) < min_age) {
         return Some("it was only just created".into());
     }
     // Asked outright: `status.showUntrackedFiles=no` would hide new files, from git's own check too.
@@ -204,6 +216,37 @@ fn blocked(wt: &ExistingWorktree, rules: &Rules) -> Option<String> {
         Ok(s) if s.is_empty() => None,
         Ok(_) => Some("uncommitted or untracked changes".into()),
         Err(e) => Some(format!("couldn't check for changes: {e}")),
+    }
+}
+
+/// Whether the worktree at `path` holds nothing that could be lost, ignoring who uses it:
+/// winfer made it, no uncommitted or untracked files, and its branch is merged into a default or
+/// base branch, has no commits of its own, or was applied upstream by a squash or rebase. Merely
+/// being pushed to a remote does not count. `Ok`: why it is safe; `Err`: why it is kept.
+pub fn safe_to_close(repo: &Repo, path: &str, merged_into: &[String]) -> Result<String, String> {
+    let list = worktree::list(&repo.path).map_err(|e| format!("couldn't list worktrees: {e}"))?;
+    let folder = canon(Path::new(path));
+    let wt = list.iter().find(|w| canon(Path::new(&w.info.path)) == folder).ok_or("it isn't a worktree of this repo")?;
+    if wt.is_main || !wt.by_winfer {
+        return Err("winfer didn't make it".into());
+    }
+    if let Some(reason) = unsaved(wt, Duration::ZERO) {
+        return Err(reason);
+    }
+    let branch = &wt.info.branch;
+    let tip = git(&repo.path, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
+    landed_with(repo, branch, &tip, merged_into, false).ok_or_else(|| "its work isn't merged (a push alone doesn't count)".into())
+}
+
+/// Whether an agent may be closed: idle or done, not working and not waiting for the user.
+/// `waiting`: Home sees it waiting for input, held by a usage limit or about to wake.
+pub fn agent_safe_to_close(status: AgentStatus, waiting: bool) -> Result<(), String> {
+    match status {
+        AgentStatus::Working => Err("the agent is working".into()),
+        AgentStatus::NeedsInput => Err("the agent needs input".into()),
+        AgentStatus::Error => Err("the agent failed; its output may matter".into()),
+        _ if waiting => Err("the agent is waiting for input or a usage limit".into()),
+        AgentStatus::Idle | AgentStatus::Done => Ok(()),
     }
 }
 
@@ -500,5 +543,38 @@ mod tests {
         assert_eq!(summary(&[]), None);
         assert_eq!(summary(std::slice::from_ref(&one)).unwrap(), "Cleaned up 1 worktree: winfer-1");
         assert!(summary(&vec![one; 7]).unwrap().ends_with("winfer-1, …"));
+    }
+
+    #[test]
+    fn safe_to_close_checks_the_work() {
+        let f = Fixture::new();
+        f.remote();
+        let repo = fetch(canon(&f.repo));
+        let check = |wt: &Path| safe_to_close(&repo, &wt.to_string_lossy(), &[]);
+        let fresh = f.fresh("a");
+        assert!(check(&fresh).unwrap().starts_with("merged into main"), "no commits ahead");
+        std::fs::write(fresh.join("new.txt"), "x").unwrap();
+        assert!(check(&fresh).unwrap_err().contains("untracked"));
+        std::fs::remove_file(fresh.join("new.txt")).unwrap();
+        std::fs::write(fresh.join("a.txt"), "changed").unwrap();
+        assert!(check(&fresh).unwrap_err().contains("uncommitted"));
+        let ahead = f.worktree("b");
+        assert!(check(&ahead).is_err());
+        sh(&ahead, "git push -q origin HEAD:feature");
+        let repo2 = fetch(canon(&f.repo));
+        assert!(safe_to_close(&repo2, &ahead.to_string_lossy(), &[]).unwrap_err().contains("push"));
+        sh(&f.repo, "git merge -q --no-ff --no-edit winfer/b");
+        assert!(check(&ahead).unwrap().starts_with("merged into"));
+        let squashed = f.worktree("c");
+        sh(&f.repo, "git merge -q --squash winfer/c && git commit -qm squashed");
+        assert!(check(&squashed).unwrap().contains("in main"));
+    }
+
+    #[test]
+    fn only_idle_or_done_agents_may_close() {
+        use AgentStatus::*;
+        assert!(agent_safe_to_close(Idle, false).is_ok() && agent_safe_to_close(Done, false).is_ok());
+        assert!(agent_safe_to_close(Working, false).is_err() && agent_safe_to_close(NeedsInput, false).is_err());
+        assert!(agent_safe_to_close(Error, false).is_err() && agent_safe_to_close(Idle, true).is_err());
     }
 }

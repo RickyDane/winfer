@@ -2197,9 +2197,8 @@ impl Root {
         }
         self.home.remote_watch.remove(id);
         self.settle_home_tasks(cx);
-        if stage == Stage::Merged {
-            self.cleanup_worktrees(cx);
-        }
+        // Merged or cancelled: its idle agents close and their landed worktrees go.
+        self.cleanup_worktrees(cx);
     }
 
     pub(super) fn tasks_text(&self, all: bool, cx: &App) -> String {
