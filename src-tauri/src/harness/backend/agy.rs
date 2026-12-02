@@ -365,6 +365,40 @@ fn user_settings() -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+fn account_key(opts: &Opts) -> String {
+    opts.account.clone().unwrap_or_else(|| "default".into())
+}
+
+fn no_auto_file() -> PathBuf {
+    crate::harness::config::dir().join("agy-no-auto-mode.json")
+}
+
+fn no_auto_accounts() -> Vec<String> {
+    std::fs::read_to_string(no_auto_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Whether agy already said `--mode auto` isn't available for this account (remembered across runs).
+fn auto_mode_unavailable(opts: &Opts) -> bool {
+    no_auto_accounts().contains(&account_key(opts))
+}
+
+/// Remembers that this account can't use `--mode auto`, so later spawns (and runs) don't pass it.
+fn note_stderr(opts: &Opts, stderr: &str) {
+    if !stderr.lines().any(|l| super::is_warning_line(l) && l.contains("--mode auto is not available")) {
+        return;
+    }
+    let mut list = no_auto_accounts();
+    let key = account_key(opts);
+    if !list.contains(&key) {
+        list.push(key);
+        let file = no_auto_file();
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, serde_json::to_string(&list).unwrap_or_default());
+    }
+}
+
 fn args(opts: &Opts, mcp_dir: Option<&Path>, settings: Option<&str>, catalog: &[ModelInfo]) -> Vec<String> {
     // `--print=`: a bare `--print` would take the next flag as its prompt.
     let mut args: Vec<String> = ["--print=", "--input-format", "stream-json", "--output-format", "stream-json"].iter().map(|s| s.to_string()).collect();
@@ -375,11 +409,15 @@ fn args(opts: &Opts, mcp_dir: Option<&Path>, settings: Option<&str>, catalog: &[
     if let Some(e) = effort {
         args.extend(["--effort".into(), e]);
     }
+    let auto = if auto_mode_unavailable(opts) { None } else { Some(["--mode".to_string(), "auto".to_string()]) };
     match opts.mode {
-        Mode::Ask => args.extend(["--mode".into(), "auto".into()]),
+        Mode::Ask => args.extend(auto.unwrap_or_default()),
         Mode::AutoEdit => args.extend(["--mode".into(), "accept-edits".into()]),
         Mode::Plan | Mode::YoloPlan => args.extend(["--mode".into(), "plan".into()]),
-        Mode::Yolo => args.extend(["--mode".into(), "auto".into(), "--dangerously-skip-permissions".into()]),
+        Mode::Yolo => {
+            args.extend(auto.unwrap_or_default());
+            args.push("--dangerously-skip-permissions".into());
+        }
     }
     if let Some(dir) = mcp_dir {
         args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
@@ -2181,6 +2219,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             Some(In::Closed) if proc.is_none() => Next::Go,
             Some(In::Closed) => {
                 b.finish_subagents("stopped");
+                note_stderr(&opts, &proc.as_ref().unwrap().stderr_text());
                 let reason = proc.as_mut().unwrap().exit_reason();
                 let _ = b.events.send(Ev::Exited(format!("Antigravity stopped: {reason}")));
                 return;
@@ -3061,6 +3100,17 @@ mod tests {
 mod sleep_tests {
     use super::tests::test_bridge;
     use super::*;
+
+    #[test]
+    fn mode_warning_disables_auto_flag() {
+        let mut o = opts();
+        o.account = Some("test-account-no-auto".into());
+        note_stderr(&o, "warning: --mode auto is not available for this account; continuing in the default mode.");
+        assert!(auto_mode_unavailable(&o));
+        let a = args(&o, None, None, &[]);
+        assert!(!a.iter().any(|x| x == "--mode"), "{a:?}");
+        let _ = std::fs::remove_file(no_auto_file());
+    }
 
     fn opts() -> Opts {
         Opts {
