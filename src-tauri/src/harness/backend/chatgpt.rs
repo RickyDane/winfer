@@ -1276,6 +1276,10 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
         Box::new(crate::chatgpt::open_stream(&body)?)
     };
     let who = if shared.local.is_some() { "the API server" } else { "OpenAI" };
+    // Local/self-hosted Responses API servers (llama.cpp, LM Studio, oMLX, vLLM, Ollama) stream
+    // raw thinking tokens on `response.reasoning_summary_text.delta` in real time, whereas OpenAI
+    // cloud / ChatGPT emits post-hoc reasoning summaries in fast bursts after hidden thinking.
+    let pace_reasoning_summary = req_local.as_ref().is_some_and(|l| !l.is_cloud());
     trace(&json!({ "headers_ms": started.elapsed().as_millis() as u64 }));
     let (tx, rx) = channel::<Stream>();
     std::thread::spawn(move || {
@@ -1293,6 +1297,17 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
         }
         let _ = tx.send(Stream::End);
     });
+    consume_stream(shared, sub, who, started, pace_reasoning_summary, rx)
+}
+
+fn consume_stream(
+    shared: &Shared,
+    sub: Option<&Sub>,
+    who: &str,
+    started: std::time::Instant,
+    pace_reasoning_summary: bool,
+    rx: Receiver<Stream>,
+) -> Result<Option<Vec<Value>>, String> {
     let mut out = Vec::new();
     let mut partial: HashMap<String, String> = HashMap::new();
     let mut streamed_calls = StreamedCalls::default();
@@ -1371,7 +1386,7 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
                 streamed(&d);
                 stream(Ev::TextDelta { id, text: d });
             }
-            "response.reasoning_text.delta" => {
+            "response.reasoning_text.delta" | "response.reasoning.delta" => {
                 let d = ev["delta"].as_str().unwrap_or("");
                 reasoning_streamed = true;
                 streamed(d);
@@ -1379,8 +1394,13 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
             }
             "response.reasoning_summary_text.delta" => {
                 let d = ev["delta"].as_str().unwrap_or("");
-                reasoning_summary = true;
-                streamed_paced(d, false);
+                if pace_reasoning_summary {
+                    reasoning_streamed = true;
+                    streamed(d);
+                } else {
+                    reasoning_summary = true;
+                    streamed_paced(d, false);
+                }
                 stream(Ev::ReasoningDelta { id, text: d.into() });
             }
             "response.output_item.added" => {
@@ -1437,7 +1457,8 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
                 let u = &r["usage"];
                 trace(&json!({ "done_ms": started.elapsed().as_millis() as u64, "usage": u }));
                 let input = u["input_tokens"].as_u64().unwrap_or(0);
-                let output = u["output_tokens"].as_u64().unwrap_or(0);
+                let reasoning_tokens = u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0);
+                let output = u["output_tokens"].as_u64().unwrap_or(0).max(reasoning_tokens);
                 let usage = {
                     let mut st = shared.state.lock().unwrap();
                     // A subagent's tokens count toward the totals, not the main context.
@@ -1450,7 +1471,7 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
                     st.usage.cached += cached;
                     let turn = st.usage.output.saturating_sub(st.turn_base);
                     if sub.is_none() {
-                        let has_reasoning = u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0) > 0
+                        let has_reasoning = reasoning_tokens > 0
                             || reasoning_summary
                             || out.iter().any(|i| i["type"] == "reasoning");
                         let silent = has_reasoning && !reasoning_streamed;
@@ -2988,6 +3009,164 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|i| i["type"] != "function_call" || !i["name"].as_str().unwrap_or("").is_empty()));
         assert!(!items.iter().any(|i| i["call_id"] == "c_bad"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_reasoning_summary_deltas_count_toward_live_and_final_tps() {
+        let (shared, rx_ev, dir) = shared(Mode::Yolo);
+        let started = std::time::Instant::now();
+        shared.state.lock().unwrap().turn.request_started(started);
+        let (tx, rx) = channel::<Stream>();
+        let sh = shared.clone();
+        let handle = std::thread::spawn(move || consume_stream(&sh, None, "the API server", started, true, rx));
+
+        // Simulate prompt prefill before first thinking token arrives.
+        std::thread::sleep(Duration::from_millis(220));
+        let chunk = "t".repeat(100); // ~25 tokens per chunk
+        for _ in 0..4 {
+            tx.send(Stream::Event(json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_0",
+                "delta": chunk,
+            })))
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(45));
+        }
+        tx.send(Stream::Event(json!({
+            "type": "response.output_item.done",
+            "item": { "type": "reasoning", "id": "rs_0", "summary": [] }
+        })))
+        .unwrap();
+        tx.send(Stream::Event(json!({
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 100,
+                    "output_tokens_details": { "reasoning_tokens": 100 }
+                }
+            }
+        })))
+        .unwrap();
+        drop(tx);
+        handle.join().unwrap().unwrap();
+
+        let usages: Vec<Usage> = rx_ev
+            .try_iter()
+            .filter_map(|e| match e {
+                Ev::Usage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        // Live usage during thinking must advance both turn_streamed and turn_active_ms.
+        let live = &usages[..usages.len().saturating_sub(1)];
+        assert!(
+            live.iter().any(|u| u.turn_streamed > 0 && u.turn_active_ms >= 100),
+            "expected live TPS during local thinking, got {live:?}"
+        );
+        // Final completion must time from the first thinking token (excluding the 220ms prefill),
+        // not fall back to request start as if reasoning were silent.
+        let final_u = usages.last().expect("final usage");
+        assert!(final_u.turn_streamed >= 50, "final turn_streamed: {final_u:?}");
+        assert!(
+            final_u.turn_active_ms >= 120 && final_u.turn_active_ms < 320,
+            "final turn_active_ms should exclude 220ms prefill, got {}ms",
+            final_u.turn_active_ms
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openai_reasoning_summary_deltas_stay_unpaced_and_time_from_request_start() {
+        let (shared, rx_ev, dir) = shared(Mode::Yolo);
+        let started = std::time::Instant::now();
+        shared.state.lock().unwrap().turn.request_started(started);
+        let (tx, rx) = channel::<Stream>();
+        let sh = shared.clone();
+        let handle = std::thread::spawn(move || consume_stream(&sh, None, "OpenAI", started, false, rx));
+
+        // Simulate silent hidden thinking before summary bursts arrive.
+        std::thread::sleep(Duration::from_millis(220));
+        let chunk = "s".repeat(120);
+        for _ in 0..3 {
+            tx.send(Stream::Event(json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_0",
+                "delta": chunk,
+            })))
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(45));
+        }
+        tx.send(Stream::Event(json!({
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 100,
+                    "output_tokens_details": { "reasoning_tokens": 80 }
+                }
+            }
+        })))
+        .unwrap();
+        drop(tx);
+        handle.join().unwrap().unwrap();
+
+        let usages: Vec<Usage> = rx_ev
+            .try_iter()
+            .filter_map(|e| match e {
+                Ev::Usage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        let live = &usages[..usages.len().saturating_sub(1)];
+        assert!(
+            live.iter().all(|u| u.turn_streamed == 0 && u.turn_active_ms == 0),
+            "OpenAI summary bursts must not advance live TPS: {live:?}"
+        );
+        let final_u = usages.last().expect("final usage");
+        assert_eq!(final_u.turn_streamed, 100);
+        assert!(final_u.turn_active_ms >= 220, "hidden reasoning must time from request start, got {}ms", final_u.turn_active_ms);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_reasoning_delta_without_usage_preserves_tps_on_completion() {
+        let (shared, rx_ev, dir) = shared(Mode::Yolo);
+        let started = std::time::Instant::now();
+        shared.state.lock().unwrap().turn.request_started(started);
+        let (tx, rx) = channel::<Stream>();
+        let sh = shared.clone();
+        let handle = std::thread::spawn(move || consume_stream(&sh, None, "the API server", started, true, rx));
+
+        let chunk = "r".repeat(100);
+        for _ in 0..4 {
+            tx.send(Stream::Event(json!({
+                "type": "response.reasoning.delta",
+                "item_id": "rs_0",
+                "delta": chunk,
+            })))
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(45));
+        }
+        tx.send(Stream::Event(json!({
+            "type": "response.completed",
+            "response": { "usage": {} }
+        })))
+        .unwrap();
+        drop(tx);
+        handle.join().unwrap().unwrap();
+
+        let usages: Vec<Usage> = rx_ev
+            .try_iter()
+            .filter_map(|e| match e {
+                Ev::Usage(u) => Some(u),
+                _ => None,
+            })
+            .collect();
+        let final_u = usages.last().expect("final usage");
+        assert!(final_u.turn_streamed >= 50, "expected streamed thinking estimate to survive empty usage: {final_u:?}");
+        assert!(final_u.turn_active_ms >= 100, "expected active_ms to survive empty usage: {final_u:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

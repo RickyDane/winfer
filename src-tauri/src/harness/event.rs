@@ -343,12 +343,16 @@ impl TurnTokens {
     /// otherwise it is skipped to avoid inflating tok/s.
     pub fn request_done(&mut self, output: u64, at: std::time::Instant, from_start: bool) {
         let Some(r) = self.request.take() else { return };
-        if output == 0 {
-            return;
-        }
         let streamed_chars = self.paced.saturating_sub(r.paced);
         let first_chars = r.first_paced.saturating_sub(r.paced);
         let streamed_est = streamed_chars / 4;
+        // Local/custom servers that omit streaming usage report `output == 0`: fall back to the
+        // streamed character estimate so live TPS doesn't vanish on completion (an empty/failed
+        // request with nothing streamed still has `output == 0` and returns early).
+        let output = if output > 0 { output } else { streamed_est };
+        if output == 0 {
+            return;
+        }
         // Guard against hidden reasoning or unstreamed tool-call arguments dividing by a short
         // trailing text stream: real BPE ratios stay well below 1.8x the 4-char estimate.
         let unstreamed = output > streamed_est + 50 && (output as f64) > (streamed_est as f64) * 1.8;
@@ -897,6 +901,23 @@ mod tps_tests {
         turn.first_token(at(4_000));
         turn.request_done(200, at(4_050), false);
         assert_eq!((turn.streamed_total(), turn.active_ms()), (50, 80));
+    }
+
+    #[test]
+    fn zero_output_completion_preserves_streamed_thinking_estimate() {
+        use super::TurnTokens;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut turn = TurnTokens::default();
+        // Local server streams thinking tokens (3x25-token chunks over 800ms after 2s prefill),
+        // then omits streaming usage (`output == 0`) on completion.
+        turn.request_started(at(0));
+        for ms in [2_000, 2_400, 2_800] {
+            turn.streamed_at(&"t".repeat(100), at(ms));
+        }
+        assert_eq!((turn.streamed_total(), turn.active_ms()), (50, 800));
+        turn.request_done(0, at(2_800), false);
+        assert_eq!((turn.streamed_total(), turn.active_ms()), (50, 800));
     }
 }
 
