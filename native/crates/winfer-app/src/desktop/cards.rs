@@ -719,7 +719,7 @@ pub fn wanted_from_file(path: &str) -> Option<Result<Wanted, String>> {
             }
             let text = std::fs::read_to_string(path).ok()?;
             let html = if kind == VisualFile::Svg {
-                format!("<div style=\"width:100%;height:100%;display:flex;align-items:center;justify-content:center\">{text}</div>")
+                format!("<style>svg{{max-width:100%;max-height:100%}}</style><div style=\"width:100vw;height:100vh;display:flex;align-items:center;justify-content:center\">{text}</div>")
             } else {
                 text
             };
@@ -756,6 +756,163 @@ fn block_height(b: &Block) -> f64 {
 
 fn lines(text: &str, per_line: usize) -> usize {
     text.lines().map(|l| l.chars().count().div_ceil(per_line).max(1)).sum()
+}
+
+/// Parses a CSS/HTML pixel length (plain number or `<n>px`), ignoring relative units (`%`, `vw`, …).
+fn parse_px(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    let num = if s.len() >= 2 && s[s.len() - 2..].eq_ignore_ascii_case("px") {
+        s[..s.len() - 2].trim()
+    } else {
+        s
+    };
+    let v: f64 = num.parse().ok()?;
+    (v.is_finite() && v > 0.0).then_some(v)
+}
+
+/// Returns the value of attribute `name` inside an opening tag slice (without `<`/`>`).
+fn tag_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(name) {
+        let at = from + rel;
+        let prev_ok = at > 0 && lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let after = at + name.len();
+        if prev_ok {
+            let rest = &tag[after..];
+            let trimmed = rest.trim_start();
+            if let Some(after_eq) = trimmed.strip_prefix('=') {
+                let val = after_eq.trim_start();
+                if let Some(q) = val.bytes().next().filter(|&b| b == b'"' || b == b'\'') {
+                    if let Some(end) = val[1..].find(q as char) {
+                        return Some(&val[1..1 + end]);
+                    }
+                } else {
+                    let end = val.find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>').unwrap_or(val.len());
+                    return Some(&val[..end]);
+                }
+            }
+        }
+        from = after;
+    }
+    None
+}
+
+/// Returns the value of CSS property `prop` from an inline `style` attribute value.
+fn style_prop<'a>(style: &'a str, prop: &str) -> Option<&'a str> {
+    style.split(';').find_map(|decl| {
+        let (k, v) = decl.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(prop).then(|| v.trim())
+    })
+}
+
+/// Parses an SVG `viewBox="minX minY width height"` into `(width, height)`.
+fn parse_viewbox(raw: &str) -> Option<(f64, f64)> {
+    let mut nums = raw.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|s| !s.is_empty()).filter_map(|s| s.parse::<f64>().ok());
+    let (_x, _y, w, h) = (nums.next()?, nums.next()?, nums.next()?, nums.next()?);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+fn dims_from_tag(tag: &str, is_svg: bool) -> (Option<f64>, Option<f64>) {
+    let style = tag_attr(tag, "style");
+    let mut w = tag_attr(tag, "width").and_then(parse_px).or_else(|| style.and_then(|s| style_prop(s, "width").or_else(|| style_prop(s, "max-width")).and_then(parse_px)));
+    let mut h = tag_attr(tag, "height").and_then(parse_px).or_else(|| style.and_then(|s| style_prop(s, "height").and_then(parse_px)));
+    if is_svg && (w.is_none() || h.is_none()) {
+        if let Some((vw, vh)) = tag_attr(tag, "viewbox").and_then(parse_viewbox) {
+            match (w, h) {
+                (Some(ew), None) => h = Some(ew * vh / vw),
+                (None, Some(eh)) => w = Some(eh * vw / vh),
+                (None, None) => {
+                    w = Some(vw);
+                    h = Some(vh);
+                }
+                (Some(_), Some(_)) => {}
+            }
+        }
+    }
+    (w, h)
+}
+
+/// Finds the inner slice of the first `<name ...>` tag in `html` (case-insensitive).
+fn find_first_tag<'a>(html: &'a str, name: &str) -> Option<&'a str> {
+    let lower = html.to_ascii_lowercase();
+    let needle = format!("<{name}");
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let at = from + rel;
+        let next = lower.as_bytes().get(at + needle.len()).copied();
+        if next.is_some_and(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace()) {
+            let end = lower[at..].find('>')?;
+            return Some(&html[at + 1..at + end]);
+        }
+        from = at + needle.len();
+    }
+    None
+}
+
+/// Finds the inner slice of the first visible content element in `html`'s body (skipping doctype,
+/// comments, head/style/script/title blocks, and document wrapper tags).
+fn first_body_tag(html: &str) -> Option<&str> {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = find_first_tag(html, "body")
+        .and_then(|t| {
+            let off = t.as_ptr() as usize - html.as_ptr() as usize;
+            Some(off + t.len() + 1)
+        })
+        .or_else(|| lower.find("</head>").map(|at| at + 7))
+        .unwrap_or(0);
+    while let Some(rel) = lower[pos..].find('<') {
+        let start = pos + rel;
+        if lower[start..].starts_with("<!--") {
+            pos = lower[start + 4..].find("-->").map_or(html.len(), |e| start + 4 + e + 3);
+            continue;
+        }
+        let Some(end_rel) = lower[start..].find('>') else { break };
+        let inner = &html[start + 1..start + end_rel];
+        pos = start + end_rel + 1;
+        let trimmed = inner.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with(['!', '/', '?']) {
+            continue;
+        }
+        let tag_name = trimmed.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
+        if matches!(tag_name.to_ascii_lowercase().as_str(), "style" | "script" | "title" | "head") {
+            let close = format!("</{}", tag_name.to_ascii_lowercase());
+            if let Some(c) = lower[pos..].find(&close).and_then(|c| lower[pos + c..].find('>').map(|e| pos + c + e + 1)) {
+                pos = c;
+            }
+            continue;
+        }
+        if matches!(tag_name.to_ascii_lowercase().as_str(), "html" | "body" | "meta" | "link") {
+            continue;
+        }
+        return Some(inner);
+    }
+    None
+}
+
+/// Estimates an HTML/SVG snippet's natural pixel dimensions from its root content element, first
+/// `<svg>` (`width`/`height`/`viewBox`), or `<body>` inline style, when no explicit tool size was
+/// provided. Returns `(width, height)` with each axis `None` if no signal was found.
+pub fn estimate_html_size(html: &str) -> (Option<f64>, Option<f64>) {
+    let (mut w, mut h) = first_body_tag(html).map_or((None, None), |tag| {
+        let name = tag.trim_start().split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
+        dims_from_tag(tag, name.eq_ignore_ascii_case("svg"))
+    });
+    if w.is_none() || h.is_none() {
+        if let Some(svg) = find_first_tag(html, "svg") {
+            let (sw, sh) = dims_from_tag(svg, true);
+            w = w.or(sw);
+            h = h.or(sh);
+        }
+    }
+    if w.is_none() || h.is_none() {
+        if let Some(body) = find_first_tag(html, "body") {
+            let (bw, bh) = dims_from_tag(body, false);
+            w = w.or(bw);
+            h = h.or(bh);
+        }
+    }
+    (w, h)
 }
 
 /// A new card's size; `image`: an image card's pixels.
@@ -797,8 +954,9 @@ pub fn default_size(content: &Content, image: Option<(u32, u32)>) -> (f64, f64) 
             (f64::from(w).clamp(WIDTHS.0, WIDTHS.1).round(), (f64::from(h) + caption).max(HEIGHTS.0).round())
         }
         Kind::Html => {
-            let w = content.spec["width"].as_f64().unwrap_or(520.0).clamp(WIDTHS.0, WIDTHS.1).round();
-            let page = content.spec["height"].as_f64().unwrap_or(340.0);
+            let est = content.spec["html"].as_str().map(estimate_html_size).unwrap_or((None, None));
+            let w = content.spec["width"].as_f64().or(est.0).unwrap_or(520.0).clamp(WIDTHS.0, WIDTHS.1).round();
+            let page = content.spec["height"].as_f64().or(est.1).unwrap_or(340.0);
             (w, page.clamp(180.0, HEIGHTS.1).round())
         }
         Kind::Web => {
@@ -1835,5 +1993,41 @@ mod tests {
         assert_eq!(replaced_size(&old_custom, (700.0, 340.0), None, &new_taller, default_size(&new_taller, None), &Placing::default()), (700.0, 480.0));
         // Explicit placing width/height always wins.
         assert_eq!(replaced_size(&old_custom, (700.0, 340.0), None, &new_taller, default_size(&new_taller, None), &Placing { width: Some(820.0), height: Some(500.0), ..Placing::default() }), (820.0, 500.0));
+    }
+
+    #[test]
+    fn html_size_estimator_reads_svg_viewbox_and_inline_styles() {
+        // Explicit SVG width/height attributes.
+        assert_eq!(estimate_html_size(r#"<svg width="900" height="600"><rect/></svg>"#), (Some(900.0), Some(600.0)));
+        // SVG viewBox only (or percentage width/height + viewBox).
+        assert_eq!(estimate_html_size(r#"<svg width="100%" height="100%" viewBox="0 0 960 540"></svg>"#), (Some(960.0), Some(540.0)));
+        // SVG width + viewBox derives proportional height.
+        assert_eq!(estimate_html_size(r#"<svg width="900" viewBox="0 0 450 300"></svg>"#), (Some(900.0), Some(600.0)));
+        // Root element inline style width/height (ignoring stroke-width).
+        assert_eq!(estimate_html_size(r#"<!doctype html><html><head><style>body{margin:0}</style></head><body><div style="stroke-width:2px; width: 880px; height: 520px">x</div></body></html>"#), (Some(880.0), Some(520.0)));
+        // No signal -> (None, None) -> default_size falls back to 520x340.
+        assert_eq!(estimate_html_size("<p>hello</p>"), (None, None));
+        let plain = Content::new(Kind::Html, &json!({ "html": "<p>hello</p>" })).unwrap();
+        assert_eq!(default_size(&plain, None), (520.0, 340.0));
+        // default_size uses estimator when tool gave no explicit width/height, and honors explicit overrides.
+        let diagram = Content::new(Kind::Html, &json!({ "html": r#"<svg viewBox="0 0 900 580"></svg>"# })).unwrap();
+        assert_eq!(default_size(&diagram, None), (900.0, 580.0));
+        let explicit = Content::new(Kind::Html, &json!({ "html": r#"<svg viewBox="0 0 900 580"></svg>"#, "width": 640, "height": 400 })).unwrap();
+        assert_eq!(default_size(&explicit, None), (640.0, 400.0));
+    }
+
+    #[test]
+    fn svg_file_wrapper_constrains_svg_to_viewport_and_estimates_size() {
+        let dir = std::env::temp_dir().join(format!("winfer-svg-fit-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let svg_path = dir.join("diagram.svg");
+        std::fs::write(&svg_path, r#"<svg width="920" height="540" viewBox="0 0 920 540"><rect/></svg>"#).unwrap();
+        let Some(Ok(Wanted::Content(content))) = wanted_from_file(svg_path.to_str().unwrap()) else {
+            panic!("expected Html content for svg file");
+        };
+        let html = content.spec["html"].as_str().unwrap();
+        assert!(html.contains("svg{max-width:100%;max-height:100%}"), "{html}");
+        assert_eq!(default_size(&content, None), (920.0, 540.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
