@@ -60,6 +60,8 @@ pub(super) struct Env {
     pub refs: Option<Rc<super::root::home_nav::Refs>>,
     /// Outside a chat (a desktop card): where a clicked picture or page goes.
     pub open: Option<OpenWith>,
+    /// The chat's transcript list, for pages shown live in it.
+    pub viewport: Option<ListState>,
 }
 
 impl Env {
@@ -3065,7 +3067,7 @@ impl CodeView {
                 body = body.child(div().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).max_h(px(140.0)).overflow_hidden().whitespace_normal().child(a.detail.clone()));
             }
             if let Some(d) = a.diff.as_deref().filter(|d| !d.trim().is_empty()) {
-                let env = Env { c, mono: mono.clone(), scale: 1.0, compact: true, view: cx.entity().downgrade(), flipped: Rc::new(HashSet::new()), toggled: Rc::new(HashMap::new()), expand_thinking: false, expand_shell: false, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now: 0, cwd: None, remote: false, born: Rc::new(HashMap::new()), width: 600.0, height: self.pane_size.height / px(1.0), refs: None, open: None };
+                let env = Env { c, mono: mono.clone(), scale: 1.0, compact: true, view: cx.entity().downgrade(), flipped: Rc::new(HashSet::new()), toggled: Rc::new(HashMap::new()), expand_thinking: false, expand_shell: false, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now: 0, cwd: None, remote: false, born: Rc::new(HashMap::new()), width: 600.0, height: self.pane_size.height / px(1.0), refs: None, open: None, viewport: None };
                 body = body.child(diff_block(&env, d, 400));
             }
             actions = div().flex().gap_2().child(decide("Allow", "Y", Decision::Allow, true, format!("allow-{id}"), model.clone(), id.clone())).child(decide("Always allow", "A", Decision::Always, false, format!("always-{id}"), model.clone(), id.clone())).child(decide("Deny", "N", Decision::Deny, false, format!("deny-{id}"), model.clone(), id.clone()));
@@ -3667,8 +3669,10 @@ impl Render for CodeView {
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
         let pane_id = self.model.read(cx).pane_id.clone();
         let remote = self.app.read(cx).pane(&pane_id).is_some_and(|p| p.remote.is_some());
-        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: (self.pane_size.width / px(1.0) - 32.0).max(240.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None };
+        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: (self.pane_size.width / px(1.0) - 32.0).max(240.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()) };
         self.request_snapshots(&items, env.width, super::media::page_theme(&c, &fonts::sans(cx), &mono), cx);
+        let covered = self.has_blocking_modal(cx) || self.popup != 0;
+        super::live_html::set_state(cx.entity_id(), covered, self.list.viewport_bounds());
         let model = self.model.clone();
         let rows = self.rows.clone();
         let transcript: AnyElement = if items.is_empty() {
@@ -3931,7 +3935,13 @@ impl Render for CodeView {
                 this.attach_paths(paths.paths().to_vec(), cx);
                 this.focus_composer(window, cx);
             }))
-            .child(div().flex_1().min_h_0().relative().overflow_hidden().debug_selector(|| "cw-transcript".to_string()).child(transcript).children(jump))
+            .child(div().flex_1().min_h_0().relative().overflow_hidden().debug_selector(|| "cw-transcript".to_string()).child(transcript)
+                // After the rows: pages whose rows weren't laid out this frame (scrolled away) are hidden.
+                .child({
+                    let pane = cx.entity_id();
+                    canvas(move |_, _, _| super::live_html::end_frame(pane), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+                })
+                .children(jump))
             .children(status)
             .children(plan)
             .children(agent_tree)

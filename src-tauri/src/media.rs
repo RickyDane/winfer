@@ -12,6 +12,8 @@ pub const MAX_IMAGE: usize = 20 * 1024 * 1024;
 pub const MAX_HTML: usize = 512 * 1024;
 pub const MIN_HEIGHT: u32 = 80;
 pub const MAX_HEIGHT: u32 = 1600;
+/// The height of a page whose content has none of its own (it fills the viewport).
+pub const DEFAULT_HEIGHT: u32 = 420;
 /// The line of a `show_image` reply that names the chat's copy of the image.
 pub const STORED: &str = "Stored at: ";
 /// Folders under the app's data folder: images shown, pages shown (one folder each).

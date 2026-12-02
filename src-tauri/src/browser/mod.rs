@@ -1400,15 +1400,25 @@ async fn render_in(cdp: &Cdp, context: &str, url: &str, width: u32, height: Opti
     // Fonts, then two frames for scripts that draw on load.
     let settle = "document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))";
     let _ = cdp.call("Runtime.evaluate", json!({ "expression": settle, "awaitPromise": true }), session).await;
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     // Content wider than the column renders whole (the chat scales it down) rather than cut off.
     let measure = "[document.documentElement.scrollWidth, Math.ceil(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0))]";
     let v = cdp.call("Runtime.evaluate", json!({ "expression": measure, "returnByValue": true }), session).await?;
-    let size = |i: usize| v["result"]["value"][i].as_f64().map(|n| n.ceil() as u32);
-    let w = size(0).unwrap_or(width).clamp(width, width * 2);
-    let h = height.unwrap_or_else(|| size(1).unwrap_or(160).clamp(crate::media::MIN_HEIGHT, max_height));
+    let size = |v: &Value, i: usize| v["result"]["value"][i].as_f64().map(|n| n.ceil() as u32);
+    let w = size(&v, 0).unwrap_or(width).clamp(width, width * 2);
+    let mut h = height.unwrap_or_else(|| size(&v, 1).unwrap_or(160).clamp(crate::media::MIN_HEIGHT, max_height));
+    if height.is_none() && h <= crate::media::MIN_HEIGHT + 1 {
+        // Content as short as the probe viewport is sized by it (`100vh`, a canvas filling its
+        // parent): measure again in a roomier one and use that as the default height.
+        let probe = crate::media::DEFAULT_HEIGHT;
+        cdp.call("Emulation.setDeviceMetricsOverride", metrics(w, probe), session).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let v2 = cdp.call("Runtime.evaluate", json!({ "expression": measure, "returnByValue": true }), session).await?;
+        h = size(&v2, 1).unwrap_or(probe).clamp(crate::media::MIN_HEIGHT, max_height);
+    }
     cdp.call("Emulation.setDeviceMetricsOverride", metrics(w, h), session).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    // Scripts that size a canvas on resize get a few frames to redraw.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let shot = cdp.call("Page.captureScreenshot", json!({ "format": "png" }), session).await?;
     Ok((shot["data"].as_str().ok_or("no screenshot data")?.to_string(), w, h))
 }

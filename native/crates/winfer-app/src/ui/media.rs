@@ -202,7 +202,8 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
     let snap = if done { current(&id, &want_key(&id, env.width)) } else { Snap::Loading };
     let max_w = if env.open.is_some() { env.width } else { env.width.min(calc::MAX_WIDTH) };
     let group = SharedString::from(format!("cw-html-g-{key}"));
-    let placeholder_h = spec.height.unwrap_or(160) as f32;
+    // Without a snapshot the live page gets the asked height, else a default for content with none.
+    let placeholder_h = spec.height.unwrap_or(360) as f32;
     let (view, page, show) = (env.view.clone(), spec.clone(), opener(env));
     let open = move |cx: &mut App| match write_page(&page) {
         Ok(file) => show(file.display().to_string(), cx),
@@ -218,13 +219,18 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
         Snap::Loading => div().w(px(max_w)).h(px(placeholder_h)).flex().items_center().justify_center().gap_2().text_size(px(12.0)).text_color(c.muted)
             .child(spinner(c.muted, 14.0, SharedString::from(format!("cw-html-spin-{key}"))))
             .child(if done { "Rendering…" } else { "Writing the page…" }),
-        Snap::Failed(e, _) => div().w(px(max_w)).h(px(placeholder_h.min(120.0))).flex().flex_col().items_center().justify_center().gap_1().px_4().text_size(px(12.0)).text_color(c.muted)
+        Snap::Failed(e, _) => div().w(px(max_w)).h(px(placeholder_h)).flex().flex_col().items_center().justify_center().gap_1().px_4().text_size(px(12.0)).text_color(c.muted)
             .child("No preview here: use \"Open in side panel\".")
             .child(div().text_size(px(11.0)).text_color(c.subtle).child(e)),
     };
     let title = spec.title.clone().unwrap_or_else(|| "HTML".into());
     // The page itself takes no clicks from us: only the header's button opens it in the side panel.
-    let card = div().id(SharedString::from(format!("cw-html-{key}"))).relative().flex_shrink_0().rounded_lg().overflow_hidden().border_1().border_color(c.edge).bg(c.panel).child(body);
+    // The live page (see `live_html`) lays itself over the snapshot while the row is fully on screen.
+    let live = env.viewport.clone().filter(|_| done && !env.remote).map(|list| {
+        let (pane, key, html) = (env.view.entity_id(), key.to_string(), THEME.with(|t| { let t = t.borrow(); media::page(&spec.html, &t.0, t.1) }));
+        canvas(move |bounds, window, cx| super::live_html::place(pane, &key, &html, bounds, &list, window, cx), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+    });
+    let card = div().id(SharedString::from(format!("cw-html-{key}"))).relative().flex_shrink_0().rounded_lg().overflow_hidden().border_1().border_color(c.edge).bg(c.panel).child(body).children(live);
     let open_btn = div().id(SharedString::from(format!("cw-html-open-{key}"))).flex().items_center().gap_1().px_1p5().py(px(2.0)).rounded_md().cursor_pointer().text_size(px(11.5)).text_color(c.muted)
         .hover(move |d| d.bg(c.hover).text_color(c.fg)).tooltip(tip("Open interactive in the side panel"))
         .when(done, |d| d.on_click(move |_, _, cx| open(cx)))
