@@ -72,9 +72,17 @@ pub fn check(url: &str, what: &str) -> Result<(), String> {
 
 /// Whether `url` may be asked while locked.
 pub fn allowed(url: &str) -> bool {
-    let server = crate::harness::config::Config::load().local;
-    let configured = server.enabled.then(|| crate::local_llm::base_url(&server));
-    allowed_with(url, configured.as_deref(), resolve)
+    let apis = crate::harness::config::Config::load().enabled_local_apis();
+    allowed_apis(url, &apis, resolve)
+}
+
+fn allowed_apis(url: &str, apis: &[crate::harness::config::LocalLlm], resolve: impl Fn(&str) -> Vec<IpAddr>) -> bool {
+    let configured: Vec<String> = apis
+        .iter()
+        .filter(|s| s.enabled && !crate::local_llm::is_cloud_provider(s))
+        .map(crate::local_llm::base_url)
+        .collect();
+    allowed_with_many(url, &configured, resolve)
 }
 
 fn resolve(host: &str) -> Vec<IpAddr> {
@@ -83,23 +91,36 @@ fn resolve(host: &str) -> Vec<IpAddr> {
 
 /// [`allowed`] against the `configured` server's URL; `resolve` is only ever asked for that
 /// server's host name.
+#[cfg_attr(not(test), allow(dead_code))]
 fn allowed_with(url: &str, configured: Option<&str>, resolve: impl Fn(&str) -> Vec<IpAddr>) -> bool {
+    let list: Vec<String> = configured.into_iter().map(str::to_string).collect();
+    allowed_with_many(url, &list, resolve)
+}
+
+fn allowed_with_many(url: &str, configured: &[String], resolve: impl Fn(&str) -> Vec<IpAddr>) -> bool {
     let Some(host) = host_of(url) else { return false };
     if is_this_machine(&host) {
         return true;
     }
-    let Some((server, port)) = configured.and_then(|c| host_of(c).zip(port_of(c))) else { return false };
-    if port_of(url) != Some(port) {
-        return false;
+    let url_port = port_of(url);
+    for c in configured {
+        let Some((server, port)) = host_of(c).zip(port_of(c)) else { continue };
+        if url_port != Some(port) {
+            continue;
+        }
+        if host == server {
+            return true;
+        }
+        let Some(asked) = address(&host) else { continue };
+        let matched = match address(&server) {
+            Some(ip) => ip == asked,
+            None => resolve(&server).into_iter().any(|ip| ip.to_canonical() == asked),
+        };
+        if matched {
+            return true;
+        }
     }
-    if host == server {
-        return true;
-    }
-    let Some(asked) = address(&host) else { return false };
-    match address(&server) {
-        Some(ip) => ip == asked,
-        None => resolve(&server).into_iter().any(|ip| ip.to_canonical() == asked),
-    }
+    false
 }
 
 /// A literal address, IPv4-mapped ones as IPv4.
@@ -267,5 +288,21 @@ mod tests {
         assert!(listed(list, "memory_search"));
         assert!(!listed(list, "speaker"));
         assert!(!listed(list, "bg"));
+    }
+
+    #[test]
+    fn allows_multiple_enabled_local_endpoints_and_rejects_cloud_endpoints() {
+        use crate::harness::config::LocalLlm;
+        let none = |_: &str| -> Vec<IpAddr> { Vec::new() };
+        let apis = vec![
+            LocalLlm { id: "ollama".into(), enabled: true, host: "192.168.1.20".into(), port: 11434, path: "/v1".into(), ..Default::default() },
+            LocalLlm { id: "studio".into(), enabled: true, host: "100.101.1.2".into(), port: 8000, path: "/v1".into(), ..Default::default() },
+            LocalLlm { id: "disabled".into(), enabled: false, host: "192.168.1.99".into(), port: 8000, path: "/v1".into(), ..Default::default() },
+            LocalLlm { id: "openrouter".into(), enabled: true, host: "https://openrouter.ai/api/v1".into(), port: 0, path: "".into(), ..Default::default() },
+        ];
+        assert!(allowed_apis("http://192.168.1.20:11434/v1/models", &apis, none));
+        assert!(allowed_apis("http://100.101.1.2:8000/v1/chat/completions", &apis, none));
+        assert!(!allowed_apis("http://192.168.1.99:8000/v1/models", &apis, none));
+        assert!(!allowed_apis("https://openrouter.ai/api/v1/chat/completions", &apis, none));
     }
 }

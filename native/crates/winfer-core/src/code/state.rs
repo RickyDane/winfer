@@ -1,7 +1,7 @@
 //! One winfer code pane's transcript and session state (port of `features/code/store.ts`).
 //! `apply` is the reducer the events go through.
 
-use super::names::{context_window, is_spec, remember_resolved};
+use super::names::{is_spec, remember_resolved};
 use serde_json::Value;
 use super::protocol::*;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -111,6 +111,8 @@ pub struct Settings {
     subagents: std::collections::BTreeMap<String, config::SubagentModel>,
     #[serde(default)]
     local: config::LocalLlm,
+    #[serde(default)]
+    local_apis: Option<Vec<config::LocalLlm>>,
 }
 
 fn yes() -> bool {
@@ -136,6 +138,7 @@ pub fn harness_settings() -> Settings {
         lean_codex_prompt: c.lean_codex_prompt,
         auto_resume: c.auto_resume,
         subagents: c.subagents,
+        local_apis: Some(c.local_apis),
         local: c.local,
     }
 }
@@ -167,7 +170,36 @@ pub fn harness_set_settings(settings: Settings) -> Result<(), String> {
         c.lean_codex_prompt = settings.lean_codex_prompt;
         c.auto_resume = settings.auto_resume;
         c.subagents = settings.subagents.into_iter().filter(|(_, s)| !s.model.trim().is_empty()).collect();
-        c.local = settings.local;
+        match settings.local_apis {
+            Some(mut apis) => {
+                config::normalize_local_api_ids(&mut apis);
+                c.local_apis = apis;
+                c.sync_local_from_apis();
+            }
+            None => {
+                let mut updated = settings.local;
+                if c.local_apis.is_empty() {
+                    if updated.enabled || updated != config::LocalLlm::default() {
+                        if updated.id.trim().is_empty() {
+                            updated.id = "default".into();
+                        }
+                        c.local_apis.push(updated);
+                    }
+                } else {
+                    let target_idx = (!updated.id.trim().is_empty())
+                        .then(|| c.local_apis.iter().position(|a| a.id == updated.id))
+                        .flatten()
+                        .or_else(|| c.local_apis.iter().position(|a| a.enabled))
+                        .unwrap_or(0);
+                    if updated.id.trim().is_empty() {
+                        updated.id = c.local_apis[target_idx].id.clone();
+                    }
+                    c.local_apis[target_idx] = updated;
+                }
+                config::normalize_local_api_ids(&mut c.local_apis);
+                c.sync_local_from_apis();
+            }
+        }
     });
     Ok(())
 }

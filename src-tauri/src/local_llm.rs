@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use crate::harness::config::{ApiFormat, Config, LocalLlm};
+use crate::harness::config::{ApiFormat, Config, LocalLlm, OpenRouterProvider};
 
 /// Anthropic API version header required on every request.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -270,6 +270,69 @@ pub fn detect_protocol(c: &LocalLlm) -> Protocol {
         return Protocol::OpenaiChat;
     }
     Protocol::OpenaiResponses
+}
+
+/// Whether `c` points to OpenRouter (`openrouter.ai`).
+pub fn is_openrouter(c: &LocalLlm) -> bool {
+    let (_, host, _, _) = endpoint_parts(c);
+    host_matches(&host, "openrouter.ai")
+}
+
+/// Display name for an endpoint: its custom `name` if set, else its detected provider label.
+pub fn endpoint_display_name(c: &LocalLlm) -> String {
+    let name = c.name.trim();
+    if !name.is_empty() {
+        name.to_string()
+    } else {
+        provider_label(c).to_string()
+    }
+}
+
+/// Splits a model spec or id into `(Option<endpoint_id>, actual_model_id)`.
+/// Accepts `local/@<ep>/<model>`, `@<ep>/<model>`, `local/<model>`, or `<model>`.
+pub fn split_endpoint_model(model: &str) -> (Option<&str>, &str) {
+    let stripped = model.strip_prefix("local/").unwrap_or(model);
+    if let Some(rest) = stripped.strip_prefix('@')
+        && let Some((ep, rest_model)) = rest.split_once('/')
+        && !ep.is_empty()
+    {
+        return (Some(ep), rest_model);
+    }
+    (None, stripped)
+}
+
+fn window_key(c: &LocalLlm, model_id: &str) -> String {
+    format!("{}#{model_id}", base_url(c))
+}
+
+/// Resolves a model spec (`local/@<ep>/<model>`, `@<ep>/<model>`, `local/<model>`, `<model>`, or `local`)
+/// against `apis`, returning `(matched_endpoint, actual_model_id)`.
+pub fn resolve_endpoint(model: &str, apis: &[LocalLlm]) -> Option<(LocalLlm, String)> {
+    let (ep_id, raw_model) = split_endpoint_model(model);
+    let actual = if raw_model == "local" { "" } else { raw_model };
+    let enabled: Vec<&LocalLlm> = apis.iter().filter(|a| a.enabled).collect();
+    if let Some(ep) = ep_id {
+        let found = enabled
+            .iter()
+            .copied()
+            .find(|a| a.id.eq_ignore_ascii_case(ep))
+            .or_else(|| apis.iter().find(|a| a.id.eq_ignore_ascii_case(ep)))?;
+        return Some((found.clone(), actual.to_string()));
+    }
+    if enabled.is_empty() {
+        return None;
+    }
+    if enabled.len() == 1 || actual.is_empty() {
+        return Some((enabled[0].clone(), actual.to_string()));
+    }
+    // Multiple enabled endpoints with an unqualified model id: prefer one that cached this model.
+    if let Ok(guard) = WINDOWS.lock()
+        && let Some(map) = guard.as_ref()
+        && let Some(found) = enabled.iter().copied().find(|a| map.contains_key(&window_key(a, actual)))
+    {
+        return Some((found.clone(), actual.to_string()));
+    }
+    Some((enabled[0].clone(), actual.to_string()))
 }
 
 /// Whether `c` points to a known cloud API provider (not a local/LAN model server).
@@ -537,10 +600,6 @@ pub fn levels_in_template(t: &str) -> Option<Vec<String>> {
     Some(levels)
 }
 
-fn settings() -> LocalLlm {
-    Config::load().local
-}
-
 /// A model the server lists, with its context window when it says.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -656,6 +715,7 @@ pub fn list(c: &LocalLlm) -> Result<Vec<Model>, String> {
     let map = w.get_or_insert_with(HashMap::new);
     for m in &models {
         if let Some(ctx) = m.context {
+            map.insert(window_key(c, &m.id), ctx);
             map.insert(m.id.clone(), ctx);
         }
     }
@@ -731,28 +791,51 @@ fn default_context_window(model: &str) -> u64 {
     }
 }
 
-/// The context window for `model`: the setting, else what the server lists, else a known model default (or 32k).
-pub fn window(model: &str) -> u64 {
-    let c = settings();
+/// The context window for `model_id` on endpoint `c`: the setting, else what the server lists,
+/// else a known model default (or 32k).
+pub fn window_for(c: &LocalLlm, model_id: &str) -> u64 {
     if c.context_window > 0 {
         return c.context_window;
     }
+    let (_, model) = split_endpoint_model(model_id);
     let (base, is_fast) = split_fast_model(model);
-    let lookup = if is_fast && detect_protocol(&c) == Protocol::Anthropic { base } else { model };
-    let known = WINDOWS.lock().unwrap().as_ref().and_then(|m| m.get(lookup).or_else(|| m.get(model)).copied());
+    let lookup = if is_fast && detect_protocol(c) == Protocol::Anthropic { base } else { model };
+    let k_lookup = window_key(c, lookup);
+    let k_model = window_key(c, model);
+    let known = WINDOWS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&k_lookup).or_else(|| m.get(&k_model)).copied());
     known
-        .or_else(|| list(&c).ok()?.into_iter().find(|m| m.id == lookup || m.id == model)?.context)
+        .or_else(|| list(c).ok()?.into_iter().find(|m| m.id == lookup || m.id == model)?.context)
         .unwrap_or_else(|| default_context_window(lookup))
 }
 
-/// Whether the user turned custom / local API models on.
-pub fn enabled() -> bool {
-    settings().enabled
+/// The context window for `model_spec`: resolves the endpoint and delegates to [`window_for`].
+pub fn window(model_spec: &str) -> u64 {
+    let cfg = Config::load();
+    let apis = cfg.enabled_local_apis();
+    if let Some((c, actual)) = resolve_endpoint(model_spec, &apis) {
+        return window_for(&c, &actual);
+    }
+    window_for(&cfg.local, split_endpoint_model(model_spec).1)
 }
 
-/// The configured server's address, for messages.
+/// Whether the user turned at least one custom / local API endpoint on.
+pub fn enabled() -> bool {
+    !Config::load().enabled_local_apis().is_empty()
+}
+
+/// The configured server address(es), for messages.
 pub fn address() -> String {
-    base_url(&settings())
+    let cfg = Config::load();
+    let apis = cfg.enabled_local_apis();
+    if apis.is_empty() {
+        base_url(&cfg.local)
+    } else {
+        apis.iter().map(base_url).collect::<Vec<_>>().join(", ")
+    }
 }
 
 pub(crate) fn error_message(status: u16, body: &Value) -> String {
@@ -897,11 +980,18 @@ pub(crate) fn sanitize_responses_input(items: &[Value]) -> Vec<Value> {
 }
 
 /// Returns a copy of a Responses API request body with its `input` sanitized via
-/// [`sanitize_responses_input`].
+/// [`sanitize_responses_input`] and OpenRouter-only `reasoning_details` stripped so switching
+/// from OpenRouter to `/v1/responses` mid-session stays clean.
 pub(crate) fn sanitize_responses_body(body: &Value) -> Value {
     let mut clean = body.clone();
     if let Some(items) = body["input"].as_array() {
-        clean["input"] = Value::Array(sanitize_responses_input(items));
+        let mut sanitized = sanitize_responses_input(items);
+        for item in &mut sanitized {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("reasoning_details");
+            }
+        }
+        clean["input"] = Value::Array(sanitized);
     }
     clean
 }
@@ -1069,14 +1159,38 @@ fn flatten_text_parts(v: &Value) -> String {
     }
 }
 
+fn attach_reasoning_details(msg: &mut Value, pending: &mut Vec<Value>) {
+    if pending.is_empty() {
+        return;
+    }
+    if let Some(existing) = msg.get_mut("reasoning_details").and_then(Value::as_array_mut) {
+        existing.extend(pending.drain(..));
+    } else {
+        msg["reasoning_details"] = Value::Array(std::mem::take(pending));
+    }
+}
+
 /// Converts a Responses API request body into an OpenAI Chat Completions (`/chat/completions`) body.
-pub fn to_chat_completions_body(body: &Value, proto: Protocol, is_cloud: bool, host: &str) -> Value {
+pub fn to_chat_completions_body(
+    body: &Value,
+    proto: Protocol,
+    is_cloud: bool,
+    host: &str,
+    openrouter_provider: Option<&OpenRouterProvider>,
+) -> Value {
     let mut out = Map::new();
+    let openrouter = host_matches(host, "openrouter.ai");
     let model = body["model"].as_str().unwrap_or("");
     out.insert("model".into(), json!(model));
     out.insert("stream".into(), json!(true));
     if !host_matches(host, "mistral.ai") {
         out.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+
+    if openrouter
+        && let Some(provider) = openrouter_provider.and_then(OpenRouterProvider::to_request_json)
+    {
+        out.insert("provider".into(), provider);
     }
 
     if let Some(max) = body["max_output_tokens"].as_u64().filter(|n| *n > 0) {
@@ -1087,10 +1201,17 @@ pub fn to_chat_completions_body(body: &Value, proto: Protocol, is_cloud: bool, h
         out.insert(key.into(), json!(max));
     }
 
-    if let Some(effort) = body["reasoning"]["effort"].as_str().filter(|e| !e.is_empty())
-        && (effort != "none" || !is_cloud || proto == Protocol::Gemini)
-    {
-        out.insert("reasoning_effort".into(), json!(effort));
+    if let Some(effort) = body["reasoning"]["effort"].as_str().filter(|e| !e.is_empty()) {
+        if openrouter {
+            let reasoning_val = match effort.to_ascii_lowercase().as_str() {
+                "none" | "off" => json!({ "enabled": false }),
+                "enabled" | "on" | "default" => json!({ "enabled": true }),
+                e => json!({ "effort": e }),
+            };
+            out.insert("reasoning".into(), reasoning_val);
+        } else if effort != "none" || !is_cloud || proto == Protocol::Gemini {
+            out.insert("reasoning_effort".into(), json!(effort));
+        }
     }
 
     if !is_cloud {
@@ -1128,6 +1249,7 @@ pub fn to_chat_completions_body(body: &Value, proto: Protocol, is_cloud: bool, h
     }
 
     let mut call_seq = 0usize;
+    let mut pending_reasoning_details: Vec<Value> = Vec::new();
     if let Some(raw_input) = body["input"].as_array() {
         let input = sanitize_responses_input(raw_input);
         for item in &input {
@@ -1157,16 +1279,46 @@ pub fn to_chat_completions_body(body: &Value, proto: Protocol, is_cloud: bool, h
                     } else {
                         last["tool_calls"] = json!([tc]);
                     }
+                    if openrouter {
+                        attach_reasoning_details(last, &mut pending_reasoning_details);
+                    }
                 } else {
-                    messages.push(json!({ "role": "assistant", "content": Value::Null, "tool_calls": [tc] }));
+                    let mut msg = json!({ "role": "assistant", "content": Value::Null, "tool_calls": [tc] });
+                    if openrouter {
+                        attach_reasoning_details(&mut msg, &mut pending_reasoning_details);
+                    }
+                    messages.push(msg);
                 }
             } else if item_type == "function_call_output" {
+                if openrouter && !pending_reasoning_details.is_empty() {
+                    if let Some(last) = messages.last_mut()
+                        && last["role"] == "assistant"
+                    {
+                        attach_reasoning_details(last, &mut pending_reasoning_details);
+                    } else {
+                        pending_reasoning_details.clear();
+                    }
+                }
                 let id = item["call_id"].as_str().unwrap_or("");
                 let text = flatten_text_parts(&item["output"]);
                 messages.push(json!({ "role": "tool", "tool_call_id": id, "content": text }));
             } else if item_type == "reasoning" {
-                // Omitted in Chat Completions replay (providers reject unknown history item types).
+                if openrouter
+                    && let Some(details) = item.get("reasoning_details").and_then(Value::as_array)
+                    && !details.is_empty()
+                {
+                    pending_reasoning_details.extend(details.iter().cloned());
+                }
             } else if item["role"].as_str() == Some("user") {
+                if openrouter && !pending_reasoning_details.is_empty() {
+                    if let Some(last) = messages.last_mut()
+                        && last["role"] == "assistant"
+                    {
+                        attach_reasoning_details(last, &mut pending_reasoning_details);
+                    } else {
+                        pending_reasoning_details.clear();
+                    }
+                }
                 let content = match &item["content"] {
                     Value::String(s) => json!(s),
                     Value::Array(parts) => {
@@ -1189,6 +1341,12 @@ pub fn to_chat_completions_body(body: &Value, proto: Protocol, is_cloud: bool, h
                 };
                 messages.push(json!({ "role": "user", "content": content }));
             } else if item["role"].as_str() == Some("assistant") || item_type == "message" {
+                if openrouter
+                    && let Some(details) = item.get("reasoning_details").and_then(Value::as_array)
+                    && !details.is_empty()
+                {
+                    pending_reasoning_details.extend(details.iter().cloned());
+                }
                 let text = flatten_text_parts(&item["content"]);
                 if !text.is_empty() {
                     if let Some(last) = messages.last_mut()
@@ -1198,11 +1356,24 @@ pub fn to_chat_completions_body(body: &Value, proto: Protocol, is_cloud: bool, h
                         let prev = last["content"].as_str().unwrap_or("");
                         let joined = if prev.is_empty() { text } else { format!("{prev}\n{text}") };
                         last["content"] = json!(joined);
+                        if openrouter {
+                            attach_reasoning_details(last, &mut pending_reasoning_details);
+                        }
                     } else {
-                        messages.push(json!({ "role": "assistant", "content": text }));
+                        let mut msg = json!({ "role": "assistant", "content": text });
+                        if openrouter {
+                            attach_reasoning_details(&mut msg, &mut pending_reasoning_details);
+                        }
+                        messages.push(msg);
                     }
                 }
             }
+        }
+        if openrouter && !pending_reasoning_details.is_empty()
+            && let Some(last) = messages.last_mut()
+            && last["role"] == "assistant"
+        {
+            attach_reasoning_details(last, &mut pending_reasoning_details);
         }
     }
 
@@ -1475,6 +1646,7 @@ struct ChatCompletionsTranslator {
     text_started: bool,
     reasoning_open: bool,
     reasoning_closed: bool,
+    reasoning_details: Vec<Value>,
     tool_calls: Vec<ChatToolCall>,
     input_tokens: u64,
     output_tokens: u64,
@@ -1485,10 +1657,82 @@ struct ChatCompletionsTranslator {
 }
 
 impl ChatCompletionsTranslator {
+    fn merge_reasoning_details(&mut self, incoming: &[Value], has_plain_reasoning: bool, out: &mut Vec<Value>) {
+        for entry in incoming {
+            let Some(entry_obj) = entry.as_object() else {
+                self.reasoning_details.push(entry.clone());
+                continue;
+            };
+            if !has_plain_reasoning {
+                let stream_text = entry_obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| entry_obj.get("summary").and_then(Value::as_str))
+                    .unwrap_or("");
+                if !stream_text.is_empty() {
+                    self.reasoning_open = true;
+                    out.push(json!({ "type": "response.reasoning_text.delta", "item_id": "rs_0", "delta": stream_text }));
+                }
+            }
+            let ty = entry_obj.get("type").and_then(Value::as_str);
+            let idx = entry_obj.get("index").filter(|v| !v.is_null());
+            let id = entry_obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+
+            let matched = self.reasoning_details.iter_mut().find(|existing| {
+                let Some(ex) = existing.as_object() else { return false };
+                if ex.get("type").and_then(Value::as_str) != ty {
+                    return false;
+                }
+                let ex_idx = ex.get("index").filter(|v| !v.is_null());
+                let ex_id = ex.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+                match (ex_idx, idx) {
+                    (Some(a), Some(b)) => a == b && (ex_id.is_none() || id.is_none() || ex_id == id),
+                    (None, None) => ex_id.is_some() && ex_id == id,
+                    _ => false,
+                }
+            });
+
+            if let Some(existing) = matched
+                && let Some(ex_obj) = existing.as_object_mut()
+            {
+                for (k, v) in entry_obj {
+                    if matches!(k.as_str(), "text" | "summary" | "data") {
+                        if let Some(new_s) = v.as_str() {
+                            if let Some(old_s) = ex_obj.get(k).and_then(Value::as_str) {
+                                let mut combined = old_s.to_string();
+                                combined.push_str(new_s);
+                                ex_obj.insert(k.clone(), json!(combined));
+                            } else {
+                                ex_obj.insert(k.clone(), v.clone());
+                            }
+                        } else if !v.is_null() {
+                            ex_obj.insert(k.clone(), v.clone());
+                        }
+                    } else if !v.is_null() {
+                        let replace = match ex_obj.get(k) {
+                            None | Some(Value::Null) => true,
+                            Some(Value::String(s)) if s.is_empty() => v.as_str().is_some_and(|ns| !ns.is_empty()),
+                            _ => false,
+                        };
+                        if replace {
+                            ex_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            } else {
+                self.reasoning_details.push(entry.clone());
+            }
+        }
+    }
+
     fn close_reasoning(&mut self, out: &mut Vec<Value>) {
         if self.reasoning_open && !self.reasoning_closed {
             self.reasoning_closed = true;
-            out.push(json!({ "type": "response.output_item.done", "item": { "type": "reasoning", "id": "rs_0", "summary": [] } }));
+            let mut item = json!({ "type": "reasoning", "id": "rs_0", "summary": [] });
+            if !self.reasoning_details.is_empty() {
+                item["reasoning_details"] = Value::Array(std::mem::take(&mut self.reasoning_details));
+            }
+            out.push(json!({ "type": "response.output_item.done", "item": item }));
         }
     }
 
@@ -1498,6 +1742,17 @@ impl ChatCompletionsTranslator {
         }
         self.done = true;
         self.close_reasoning(out);
+        if !self.reasoning_details.is_empty() {
+            out.push(json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "reasoning_details": Value::Array(std::mem::take(&mut self.reasoning_details))
+                }
+            }));
+        }
         if self.text_started && !self.text.is_empty() {
             out.push(json!({
                 "type": "response.output_item.done",
@@ -1579,6 +1834,17 @@ impl SseTranslator for ChatCompletionsTranslator {
             self.finish_reason = Some(reason.to_string());
         }
         let delta = &choice["delta"];
+        let has_plain_reasoning = delta.is_object()
+            && delta["reasoning_content"]
+                .as_str()
+                .or_else(|| delta["reasoning"].as_str())
+                .or_else(|| delta["reasoning_text"].as_str())
+                .is_some_and(|r| !r.is_empty());
+        if let Some(msg_details) = choice["message"]["reasoning_details"].as_array()
+            && !msg_details.is_empty()
+        {
+            self.merge_reasoning_details(msg_details, has_plain_reasoning, out);
+        }
         if !delta.is_object() {
             return;
         }
@@ -1591,6 +1857,11 @@ impl SseTranslator for ChatCompletionsTranslator {
         {
             self.reasoning_open = true;
             out.push(json!({ "type": "response.reasoning_text.delta", "item_id": "rs_0", "delta": r }));
+        }
+        if let Some(details) = delta["reasoning_details"].as_array()
+            && !details.is_empty()
+        {
+            self.merge_reasoning_details(details, has_plain_reasoning, out);
         }
         if let Some(content) = delta["content"].as_str()
             && !content.is_empty()
@@ -1666,15 +1937,32 @@ impl SseTranslator for ChatCompletionsTranslator {
 /// Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, or Google Gemini and returning
 /// a Responses-API-shaped SSE stream (`Box<dyn Read + Send>`).
 pub(crate) fn open_stream(body: &Value) -> Result<Box<dyn Read + Send>, String> {
-    let c = settings();
+    let cfg = Config::load();
+    let apis = cfg.enabled_local_apis();
+    let model = body["model"].as_str().unwrap_or("");
+    let c = resolve_endpoint(model, &apis).map(|(ep, _)| ep).unwrap_or(cfg.local);
     open_stream_with(&c, body)
 }
 
-fn open_stream_with(c: &LocalLlm, body: &Value) -> Result<Box<dyn Read + Send>, String> {
+pub(crate) fn open_stream_with(c: &LocalLlm, body: &Value) -> Result<Box<dyn Read + Send>, String> {
     let proto = detect_protocol(c);
     let api_base = api_base_url(c);
     let (_, host, _, _) = endpoint_parts(c);
     let is_cloud = is_cloud_provider(c);
+
+    // Strip any `@<endpoint_id>/` routing prefix before sending upstream.
+    let owned_body;
+    let body = if let Some(raw_model) = body["model"].as_str()
+        && split_endpoint_model(raw_model).0.is_some()
+    {
+        let (_, actual) = split_endpoint_model(raw_model);
+        let mut b = body.clone();
+        b["model"] = json!(actual);
+        owned_body = b;
+        &owned_body
+    } else {
+        body
+    };
 
     match proto {
         Protocol::Anthropic => open_anthropic_stream(c, &api_base, &host, body),
@@ -1751,7 +2039,7 @@ fn open_chat_stream(c: &LocalLlm, api_base: &str, proto: Protocol, is_cloud: boo
     let url = format!("{api_base}/chat/completions");
     crate::net_lock::check(&url, "the API server")?;
     let agent = agent(None);
-    let payload = to_chat_completions_body(body, proto, is_cloud, host);
+    let payload = to_chat_completions_body(body, proto, is_cloud, host, Some(&c.openrouter_provider));
     let mut req = agent.post(&url).header("Accept", "text/event-stream");
     if !c.api_key.trim().is_empty() {
         req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
@@ -1997,7 +2285,7 @@ mod tests {
                 { "type": "function_call_output", "call_id": "c1", "output": "ok" },
             ]
         });
-        let req = to_chat_completions_body(&body, Protocol::OpenaiChat, true, "api.deepseek.com");
+        let req = to_chat_completions_body(&body, Protocol::OpenaiChat, true, "api.deepseek.com", None);
         assert_eq!(req["messages"][0], json!({ "role": "system", "content": "System prompt" }));
         assert_eq!(req["messages"][1], json!({ "role": "user", "content": "Hi" }));
         assert_eq!(req["messages"][2]["tool_calls"][0]["function"]["name"], "read");
@@ -2359,7 +2647,7 @@ mod tests {
         assert_eq!(input[2]["call_id"], "call_ok");
 
         // 2. Chat Completions body drops malformed calls and paired tool results cleanly.
-        let chat = to_chat_completions_body(&body, Protocol::OpenaiChat, false, "127.0.0.1");
+        let chat = to_chat_completions_body(&body, Protocol::OpenaiChat, false, "127.0.0.1", None);
         let msgs = chat["messages"].as_array().unwrap();
         let tool_calls: Vec<&Value> = msgs.iter().filter_map(|m| m["tool_calls"].as_array()).flatten().collect();
         assert_eq!(tool_calls.len(), 1);
@@ -2390,6 +2678,153 @@ mod tests {
         let done = events.iter().find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "function_call").unwrap();
         assert_eq!(done["item"]["name"], "mcp");
         assert_eq!(done["item"]["arguments"], r#"{"server":"winfer"}"#);
+    }
+
+    #[test]
+    fn splits_and_resolves_multi_endpoint_specs() {
+        assert_eq!(split_endpoint_model("local/@openrouter/qwen/qwen3.8-27b"), (Some("openrouter"), "qwen/qwen3.8-27b"));
+        assert_eq!(split_endpoint_model("@openrouter/qwen/qwen3.8-27b"), (Some("openrouter"), "qwen/qwen3.8-27b"));
+        assert_eq!(split_endpoint_model("local/qwen/qwen3.8-27b"), (None, "qwen/qwen3.8-27b"));
+        assert_eq!(split_endpoint_model("qwen/qwen3.8-27b"), (None, "qwen/qwen3.8-27b"));
+
+        let or = LocalLlm { id: "openrouter".into(), enabled: true, host: "https://openrouter.ai/api/v1".into(), ..Default::default() };
+        let ollama = LocalLlm { id: "ollama".into(), enabled: true, host: "http://127.0.0.1:11434/v1".into(), ..Default::default() };
+        let apis = vec![or.clone(), ollama.clone()];
+
+        assert!(is_openrouter(&or));
+        assert!(!is_openrouter(&ollama));
+
+        let (ep, model) = resolve_endpoint("local/@ollama/qwen/qwen3.8-27b", &apis).unwrap();
+        assert_eq!(ep.id, "ollama");
+        assert_eq!(model, "qwen/qwen3.8-27b");
+
+        let (ep, model) = resolve_endpoint("@openrouter/qwen/qwen3.8-27b", &apis).unwrap();
+        assert_eq!(ep.id, "openrouter");
+        assert_eq!(model, "qwen/qwen3.8-27b");
+
+        assert!(resolve_endpoint("@missing/foo", &apis).is_none());
+
+        let (ep, model) = resolve_endpoint("local/some-model", &apis).unwrap();
+        assert_eq!(ep.id, "openrouter");
+        assert_eq!(model, "some-model");
+
+        let (ep, model) = resolve_endpoint("local", &apis).unwrap();
+        assert_eq!(ep.id, "openrouter");
+        assert_eq!(model, "");
+    }
+
+    #[test]
+    fn openrouter_provider_and_reasoning_effort_payload() {
+        let provider = OpenRouterProvider {
+            only: vec!["wafer/fp8".into()],
+            allow_fallbacks: Some(false),
+            sort: Some("latency".into()),
+            ..Default::default()
+        };
+        let make_body = |effort: &str| {
+            json!({
+                "model": "qwen/qwen3.8-27b",
+                "instructions": "Help",
+                "reasoning": { "effort": effort },
+                "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]
+            })
+        };
+
+        let req_high = to_chat_completions_body(&make_body("high"), Protocol::OpenaiChat, true, "openrouter.ai", Some(&provider));
+        assert_eq!(req_high["provider"], json!({ "only": ["wafer/fp8"], "allow_fallbacks": false, "sort": "latency" }));
+        assert_eq!(req_high["reasoning"], json!({ "effort": "high" }));
+        assert!(req_high.get("reasoning_effort").is_none());
+
+        let req_none = to_chat_completions_body(&make_body("none"), Protocol::OpenaiChat, true, "openrouter.ai", Some(&provider));
+        assert_eq!(req_none["reasoning"], json!({ "enabled": false }));
+
+        let req_on = to_chat_completions_body(&make_body("enabled"), Protocol::OpenaiChat, true, "openrouter.ai", Some(&provider));
+        assert_eq!(req_on["reasoning"], json!({ "enabled": true }));
+
+        // Non-OpenRouter hosts must NOT receive OpenRouter's `provider` object.
+        let req_other = to_chat_completions_body(&make_body("high"), Protocol::OpenaiChat, true, "api.deepseek.com", Some(&provider));
+        assert!(req_other.get("provider").is_none());
+        assert_eq!(req_other["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn openrouter_reasoning_details_round_trip_text_encrypted_and_tool_calls() {
+        // Turn 1: SSE stream with merged text reasoning_details + encrypted reasoning_details + tool_call (no text content).
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":\"r1\",\"index\":0,\"format\":\"anthropic-claude-v1\",\"text\":\"Step 1. \"}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"id\":\"r1\",\"index\":0,\"text\":\"Step 2.\",\"signature\":\"sig_r1\"}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"id\":\"r2\",\"index\":1,\"format\":\"openai-responses-v1\",\"data\":\"ENC_A\"}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"id\":\"r2\",\"index\":1,\"data\":\"_ENC_B\"}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = read_sse_events(SseAdapter::new(Cursor::new(sse), ChatCompletionsTranslator::default()));
+        // Streamed reasoning_details text since reasoning_content was absent.
+        let deltas: String = events
+            .iter()
+            .filter(|e| e["type"] == "response.reasoning_text.delta")
+            .filter_map(|e| e["delta"].as_str())
+            .collect();
+        assert_eq!(deltas, "Step 1. Step 2.");
+
+        // Collect output items as chatgpt.rs does.
+        let mut history: Vec<Value> = vec![json!({ "role": "user", "content": [{ "type": "input_text", "text": "Inspect a.rs" }] })];
+        for ev in &events {
+            if ev["type"] == "response.output_item.done" {
+                let mut item = ev["item"].clone();
+                if let Some(o) = item.as_object_mut() {
+                    o.remove("id");
+                    o.remove("status");
+                }
+                history.push(item);
+            }
+        }
+        history.push(json!({ "type": "function_call_output", "call_id": "call_1", "output": "fn main() {}" }));
+
+        // Turn 2 to OpenRouter: reasoning_details must be preserved unmodified on the tool-call-only assistant message.
+        let body = json!({ "model": "anthropic/claude-sonnet-4", "instructions": "Help", "input": history });
+        let req_or = to_chat_completions_body(&body, Protocol::OpenaiChat, true, "openrouter.ai", None);
+        let msgs = req_or["messages"].as_array().unwrap();
+        let assistant = msgs.iter().find(|m| m["role"] == "assistant").expect("assistant msg");
+        assert!(assistant["tool_calls"].is_array());
+        let details = assistant["reasoning_details"].as_array().expect("reasoning_details preserved");
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0]["type"], "reasoning.text");
+        assert_eq!(details[0]["text"], "Step 1. Step 2.");
+        assert_eq!(details[0]["signature"], "sig_r1");
+        assert_eq!(details[0]["format"], "anthropic-claude-v1");
+        assert_eq!(details[1]["type"], "reasoning.encrypted");
+        assert_eq!(details[1]["data"], "ENC_A_ENC_B");
+
+        // Non-OpenRouter provider must NOT receive reasoning_details.
+        let req_other = to_chat_completions_body(&body, Protocol::OpenaiChat, true, "api.openai.com", None);
+        let other_asst = req_other["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
+        assert!(other_asst.get("reasoning_details").is_none());
+
+        // sanitize_responses_body must strip reasoning_details for /v1/responses compatibility.
+        let clean_resp = sanitize_responses_body(&body);
+        for item in clean_resp["input"].as_array().unwrap() {
+            assert!(item.get("reasoning_details").is_none(), "reasoning_details should be stripped: {item}");
+        }
+
+        // Encrypted-only turn (no plain reasoning text at all) must still emit reasoning_details in finish().
+        let sse_enc_only = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"id\":\"e1\",\"index\":0,\"data\":\"SECRET\"}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let evs = read_sse_events(SseAdapter::new(Cursor::new(sse_enc_only), ChatCompletionsTranslator::default()));
+        let mut h2: Vec<Value> = vec![json!({ "role": "user", "content": [{ "type": "input_text", "text": "Hi" }] })];
+        for ev in &evs {
+            if ev["type"] == "response.output_item.done" {
+                h2.push(ev["item"].clone());
+            }
+        }
+        let body2 = json!({ "model": "openai/o3", "instructions": "Help", "input": h2 });
+        let req2 = to_chat_completions_body(&body2, Protocol::OpenaiChat, true, "openrouter.ai", None);
+        let asst2 = req2["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(asst2["content"], "Done");
+        assert_eq!(asst2["reasoning_details"][0]["data"], "SECRET");
     }
 }
 

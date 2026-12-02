@@ -7,7 +7,6 @@ use super::*;
 use crate::voice::CONDUCTOR;
 use gpui_kit::component::input::Input;
 use serde_json::{Value, json};
-use winfer_backend::harness::config::Config;
 
 impl Root {
     /// Switches the tier: remembered, the network locked or opened, and Home's orchestrators
@@ -39,9 +38,23 @@ impl Root {
     /// Says so when the model server doesn't answer (there is no cloud fallback).
     fn check_local_server(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let found = backend::background(|| winfer_backend::local_llm::list(&Config::load().local)).await;
+            let found = backend::background(|| {
+                let servers = crate::local_tier::local_only_servers();
+                let Some(server) = servers.first() else {
+                    return Err(crate::local_tier::SETUP.to_string());
+                };
+                let mut last_err = None;
+                for s in &servers {
+                    match winfer_backend::local_llm::list(s) {
+                        Ok(models) if !models.is_empty() => return Ok(models),
+                        Ok(_) => last_err = Some(format!("The local model server at {} lists no models.", winfer_backend::local_llm::base_url(s))),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| format!("The local model server at {} lists no models.", winfer_backend::local_llm::base_url(server))))
+            })
+            .await;
             let why = match found {
-                Ok(Ok(models)) if models.is_empty() => format!("The local model server at {} lists no models.", winfer_backend::local_llm::address()),
                 Ok(Ok(_)) => return,
                 Ok(Err(e)) => e,
                 Err(e) => e.to_string(),
@@ -142,10 +155,15 @@ impl Root {
         let chosen = self.voice_setting("localModel", cx);
         match crate::local_tier::conductor_model_now(&chosen) {
             Ok(model) => {
-                let server = winfer_backend::local_llm::address();
-                let shown = if model == "local" { "the server's first model".to_string() } else { model };
+                let servers = crate::local_tier::local_only_servers();
+                let server = if servers.is_empty() {
+                    winfer_backend::local_llm::address()
+                } else {
+                    servers.iter().map(winfer_backend::local_llm::base_url).collect::<Vec<_>>().join(", ")
+                };
+                let shown = if model == "local" || model.ends_with('/') { "the server's first model".to_string() } else { model };
                 card = card.child(div().border_t_1().border_color(c.border).px_3().py_2().text_size(px(11.5)).text_color(c.muted).child(format!("Jarvis's model: {shown} at {server}. Change the server under Settings → WinferCode → Custom APIs.")));
-                            }
+            }
             Err(why) => card = card.child(banner(c.warning, IconName::TriangleAlert, why)),
         }
         let refused = winfer_backend::net_lock::refused();

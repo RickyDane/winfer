@@ -29,6 +29,7 @@ pub fn setting(voice: Option<&Value>) -> bool {
 
 /// The `local/…` spec the conductor runs on, or why it can't start. `chosen`: the setting
 /// `voice.localModel` (empty: the server's first model).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn conductor_model(chosen: &str, server: &LocalLlm) -> Result<String, String> {
     if !server.enabled {
         return Err(SETUP.into());
@@ -42,8 +43,48 @@ pub fn conductor_model(chosen: &str, server: &LocalLlm) -> Result<String, String
     }
 }
 
+/// Enabled non-cloud (local/LAN) API endpoints that "Alles lokal" may talk to.
+pub fn local_only_servers() -> Vec<LocalLlm> {
+    Config::load()
+        .enabled_local_apis()
+        .into_iter()
+        .filter(|a| !winfer_backend::local_llm::is_cloud_provider(a))
+        .collect()
+}
+
+/// The `local/…` spec the conductor runs on across multiple configured endpoints.
+pub fn conductor_model_for_apis(chosen: &str, apis: &[LocalLlm]) -> Result<String, String> {
+    let local_apis: Vec<&LocalLlm> = apis
+        .iter()
+        .filter(|a| a.enabled && !winfer_backend::local_llm::is_cloud_provider(a))
+        .collect();
+    let Some(first) = local_apis.first() else {
+        return Err(SETUP.into());
+    };
+    let chosen = chosen.trim();
+    let total_enabled = apis.iter().filter(|a| a.enabled).count();
+    if chosen.is_empty() || chosen == "default" {
+        if total_enabled > 1 && !first.id.is_empty() {
+            return Ok(format!("local/@{}/", first.id));
+        }
+        return Ok("local".into());
+    }
+    if let Some(rest) = chosen.strip_prefix("local/") {
+        if rest.is_empty() {
+            return Ok("local".into());
+        }
+        if let (Some(ep), _) = winfer_backend::local_llm::split_endpoint_model(chosen) {
+            if !local_apis.iter().any(|a| a.id.eq_ignore_ascii_case(ep)) {
+                return Err(format!("Endpoint “{ep}” is a cloud API or disabled; “Alles lokal” only uses local/LAN servers."));
+            }
+        }
+        return Ok(chosen.into());
+    }
+    Ok(format!("local/{chosen}"))
+}
+
 pub fn conductor_model_now(chosen: &str) -> Result<String, String> {
-    conductor_model(chosen, &Config::load().local)
+    conductor_model_for_apis(chosen, &Config::load().enabled_local_apis())
 }
 
 /// Where Home keeps the conductor's chat to resume: the local one apart from the cloud one, so
@@ -170,6 +211,14 @@ mod tests {
         // Wherever the configured server is.
         server.host = "100.101.1.2".into();
         assert!(conductor_model("", &server).is_ok());
+
+        // Multi-endpoint: ignores cloud endpoints and picks local/LAN server.
+        let cloud = LocalLlm { id: "openrouter".into(), enabled: true, host: "https://openrouter.ai/api/v1".into(), port: 0, path: "".into(), ..Default::default() };
+        let lan = LocalLlm { id: "studio".into(), enabled: true, host: "100.101.1.2".into(), port: 8000, path: "/v1".into(), ..Default::default() };
+        assert!(conductor_model_for_apis("", &[cloud.clone()]).is_err());
+        assert_eq!(conductor_model_for_apis("", &[cloud.clone(), lan.clone()]).unwrap(), "local/@studio/");
+        assert!(conductor_model_for_apis("local/@openrouter/qwen", &[cloud.clone(), lan.clone()]).is_err());
+        assert_eq!(conductor_model_for_apis("local/@studio/qwen", &[cloud, lan]).unwrap(), "local/@studio/qwen");
     }
 
     #[test]

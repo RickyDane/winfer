@@ -44,6 +44,7 @@ pub(super) fn tab_for_label(label: &str) -> CodeTab {
         "Lean setup" | "Claude Code" | "Codex" | "Lean Claude Code" | "Lean Codex" | "Lean Codex CLI panes" | "Short Codex prompt" | "Codex CLI panes too" | "Skills" | "Skills in lean sessions" | "Micro-compact at" | "Full compact at" | "Context compaction" => CodeTab::Efficiency,
         l if l.starts_with("Selected skills") => CodeTab::Efficiency,
         "Custom APIs" | "Custom & local APIs" | "Use custom / local API" | "Endpoint URL" | "API format"
+        | "OpenRouter provider routing" | "Only providers" | "Allow fallbacks" | "Provider order" | "Ignore providers" | "Sort by" | "Quantizations" | "Data collection" | "Require parameters" | "Zero Data Retention (ZDR)"
         | "Local models" | "Use local models" | "Host / Port" | "API path" | "API key" | "Context window" | "Thinking levels" | "Send level to chat template" | "Web search" | "Connection" => CodeTab::Local,
         l if l.starts_with("Thinking budget") => CodeTab::Local,
         "MCP servers" | "Tools" => CodeTab::Mcp,
@@ -80,7 +81,7 @@ pub(super) struct CodeUi {
     skill_filter: SkillFilter,
     skill_hl: usize,
     skill_scroll: ScrollHandle,
-    local_scroll: ScrollHandle,
+    pub(super) local_scroll: ScrollHandle,
     local_query: Option<Entity<InputState>>,
     logos: super::model_logos::ModelLogos,
     /// Where the context bar was last laid out, to turn a pointer into a percentage.
@@ -293,7 +294,8 @@ impl Root {
         let st = self.harness_page.settings.clone().unwrap_or(Value::Null);
         let approve_on = self.state.read(cx).auto_approve.iter().any(|p| p == WINFER_PROVIDER);
         let mode_dot = mode_color(c, st["mode"].as_str().unwrap_or("ask"), approve_on);
-        let local_on = st["local"]["enabled"] == true;
+        let local_on = st["localApis"].as_array().is_some_and(|a| a.iter().any(|e| e["enabled"] == true))
+            || st["local"]["enabled"] == true;
         let servers = st["mcpServers"].as_object().map_or(0, |m| m.len());
         let mono = crate::fonts::mono(cx);
         let mut bar = div().flex_shrink_0().flex().items_end().gap_0p5().pl(px(26.0)).pr_8().border_b_1().border_color(c.border);
@@ -1133,25 +1135,113 @@ impl Root {
 
     /* Custom & local APIs */
 
+    fn models_for_endpoint(models: &[Value], ep: &harness::config::LocalLlm, enabled_count: usize) -> Vec<(String, String)> {
+        let ep_id = ep.id.as_str();
+        let addr = winfer_backend::local_llm::base_url(ep);
+        let qualified_prefix = format!("local/@{ep_id}/");
+        models
+            .iter()
+            .filter_map(|m| {
+                let spec = m["spec"].as_str()?;
+                if !spec.starts_with("local/") {
+                    return None;
+                }
+                let detail = m["detail"].as_str().unwrap_or_default().to_string();
+                let matches = if !ep_id.is_empty() && (m["endpointId"].as_str() == Some(ep_id) || spec.starts_with(&qualified_prefix)) {
+                    true
+                } else if !spec.starts_with("local/@") {
+                    (enabled_count <= 1 && ep.enabled) || detail.contains(&addr)
+                } else {
+                    false
+                };
+                matches.then(|| (spec.to_string(), detail))
+            })
+            .collect()
+    }
+
     fn code_local(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.local_fields(window, cx);
-        let st = self.harness_page.settings.clone().unwrap_or(Value::Null);
-        let enabled = st["local"]["enabled"] == true;
+        let apis = self.local_apis();
         let mono = crate::fonts::mono(cx);
-        let local_models: Vec<(String, String)> = self.harness_page.models.iter().flatten()
-            .filter_map(|m| m["spec"].as_str().filter(|s| s.starts_with("local/")).map(|s| (s.to_string(), m["detail"].as_str().unwrap_or_default().to_string())))
+        let all_models = self.harness_page.models.clone().unwrap_or_default();
+        let typed_apis: Vec<harness::config::LocalLlm> = apis
+            .iter()
+            .map(|v| serde_json::from_value(v.clone()).unwrap_or_default())
             .collect();
-        let toggle = self.toggle("local-enabled", enabled, c, cx, move |this, cx| this.commit_local(Some(("enabled", json!(!enabled))), None, cx));
+        let enabled_count = typed_apis.iter().filter(|a| a.enabled).count();
+        let total_local_models = all_models.iter().filter(|m| m["spec"].as_str().is_some_and(|s| s.starts_with("local/"))).count();
+
+        let add_btn = plain_button(c, "local-add-api", "+ Add API")
+            .on_click(cx.listener(|this, _, window, cx| this.add_local_api(window, cx)));
         let hero = div().flex().items_center().gap(px(14.0)).px_4().py(px(10.0)).rounded(px(12.0)).border_1().border_color(c.edge).bg(alpha(c.accent, 0.06))
             .child(div().size(px(38.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(10.0)).bg(alpha(c.accent, 0.15)).text_color(c.accent).child(Icon::new(IconName::Server).size(px(19.0))))
-            .child(small_label(c, "Custom & local APIs", "Run WinferCode with cloud API providers (Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek, Groq, Mistral, xAI) or local servers (Ollama, LM Studio, oMLX, vLLM, llama.cpp). Models show up as local/<model>."))
-            .when(enabled && !local_models.is_empty(), |d| d.child(badge(c.success, format!("{} model{}", local_models.len(), if local_models.len() == 1 { "" } else { "s" }))))
-            .child(toggle);
-        let page = div().flex().flex_col().gap_4().child(hero);
-        if !enabled {
-            return page;
+            .child(small_label(c, "Custom & local APIs", "Configure one or more cloud API providers (Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek, Groq, Mistral, xAI) or local servers (Ollama, LM Studio, oMLX, vLLM, llama.cpp)."))
+            .when(enabled_count > 0, |d| {
+                let label = if total_local_models > 0 {
+                    format!("{enabled_count} active · {total_local_models} model{}", if total_local_models == 1 { "" } else { "s" })
+                } else {
+                    format!("{enabled_count} active")
+                };
+                d.child(badge(c.success, label))
+            })
+            .child(add_btn);
+        let mut page = div().flex().flex_col().gap_4().child(hero);
+
+        let Some(sel_idx) = self.selected_local_index() else {
+            return page.child(
+                panel(c)
+                    .px_4()
+                    .py_6()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(div().text_size(px(13.0)).text_color(c.muted).child("No custom or local API endpoints configured yet."))
+                    .child(plain_button(c, "local-add-first", "+ Add API").on_click(cx.listener(|this, _, window, cx| this.add_local_api(window, cx)))),
+            );
+        };
+
+        // Endpoint selector list.
+        let mut ep_list = panel(c);
+        for (i, ep) in typed_apis.iter().enumerate() {
+            let selected = i == sel_idx;
+            let title = winfer_backend::local_llm::endpoint_display_name(ep);
+            let addr = winfer_backend::local_llm::base_url(ep);
+            let count = Self::models_for_endpoint(&all_models, ep, enabled_count).len();
+            let status_dot = if ep.enabled { c.success } else { c.subtle };
+            ep_list = ep_list.child(
+                div()
+                    .id(("local-ep-row", i))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_4()
+                    .py_2p5()
+                    .cursor_pointer()
+                    .when(i > 0, |d| d.border_t_1().border_color(c.border))
+                    .when(selected, |d| d.bg(alpha(c.accent, 0.10)))
+                    .when(!selected, |d| d.hover(move |d| d.bg(c.hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.select_local_api(i, window, cx)))
+                    .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(status_dot))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(div().truncate().text_size(px(12.5)).font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(c.fg).child(title))
+                            .child(div().truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(addr)),
+                    )
+                    .when(count > 0, |d| d.child(badge(c.muted, format!("{count} model{}", if count == 1 { "" } else { "s" }))))
+                    .child(badge(if ep.enabled { c.success } else { c.subtle }, if ep.enabled { "Enabled" } else { "Off" })),
+            );
         }
+        page = page.child(ep_list);
+
         let draft = self.local_draft(None, cx);
+        let ep_id = draft["id"].as_str().unwrap_or_default().to_string();
+        let ep_enabled = draft["enabled"] == true;
         let efforts: Vec<String> = draft["efforts"].as_array().map_or(Vec::new(), |a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
         for level in efforts.iter().filter(|e| *e != "none") {
             if !self.harness_page.local.as_ref().is_some_and(|i| i.budgets.contains_key(level)) {
@@ -1188,11 +1278,13 @@ impl Root {
             }
         };
         let inp = self.harness_page.local.as_ref().expect("local fields");
-        let (endpoint, key, context) = (inp.endpoint.clone(), inp.key.clone(), inp.context.clone());
+        let (name_inp, endpoint, key, context) = (inp.name.clone(), inp.endpoint.clone(), inp.key.clone(), inp.context.clone());
+        let (or_only, or_order, or_ignore, or_quantizations) = (inp.or_only.clone(), inp.or_order.clone(), inp.or_ignore.clone(), inp.or_quantizations.clone());
         let budgets: HashMap<String, Entity<InputState>> = inp.budgets.clone();
 
         let draft_cfg: harness::config::LocalLlm = serde_json::from_value(draft.clone()).unwrap_or_default();
         let summary = winfer_backend::local_llm::endpoint_summary(&draft_cfg);
+        let is_or = winfer_backend::local_llm::is_openrouter(&draft_cfg);
         let current_format = draft["format"].as_str().unwrap_or("auto").to_string();
         let format_picker = self.seg_control(
             "local-format",
@@ -1209,20 +1301,42 @@ impl Root {
             |this, v, cx| this.commit_local(Some(("format", json!(v))), None, cx),
         );
 
-        let (testing, result) = (self.harness_page.local_testing, self.harness_page.local_test.clone());
+        let ep_toggle = self.toggle("local-ep-enabled", ep_enabled, c, cx, move |this, cx| {
+            this.commit_local(Some(("enabled", json!(!ep_enabled))), None, cx);
+        });
+        let remove_btn = plain_button(c, "local-ep-remove", "Remove")
+            .on_click(cx.listener(move |this, _, window, cx| this.remove_local_api(sel_idx, window, cx)));
+
+        let testing = self.harness_page.local_testing.contains(&ep_id);
+        let result = self.harness_page.local_tests.get(&ep_id).cloned();
         let conn = div().flex_1().min_w_0().h(px(34.0)).flex().items_center().px(px(10.0)).rounded(px(8.0)).bg(c.raised).border_1().border_color(c.edge).overflow_hidden().font_family(mono.clone()).text_size(px(12.5))
             .child(div().flex_1().min_w_0().child(Input::new(&endpoint).appearance(false).text_size(px(12.5))));
         let test = plain_button(c, "local-test", if testing { "Testing…" } else { "Test" }).h(px(34.0))
             .on_click(cx.listener(move |this, _, _, cx| if !testing { this.test_local(cx) }));
         let mut server = panel(c)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_4()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(c.border)
+                    .child(div().flex_1().min_w_0().child(Input::new(&name_inp)))
+                    .child(div().flex().items_center().gap_1p5().text_size(px(12.0)).text_color(c.muted).child("Enabled").child(ep_toggle))
+                    .child(remove_btn),
+            )
             .child(div().flex().items_center().gap_2().px_4().py_3().child(conn).child(div().w(px(150.0)).flex_shrink_0().child(Input::new(&key))).child(test))
-            // Only a test's result shows under the address.
+            // Only this endpoint's test result shows under the address.
             .children(result.as_ref().map(|r| {
                 let (text, color) = match r { Ok(t) => (t.clone(), c.success), Err(t) => (t.clone(), c.danger) };
                 div().px_4().pb_2p5().mt(px(-4.0)).text_xs().font_family(mono.clone()).text_color(color).child(text)
             }))
             .child(div().border_t_1().border_color(c.border).child(row(c, "API format", Some(summary), format_picker)));
-        // A search over the found models, which can be many.
+
+        // Models filtered to this endpoint.
+        let local_models = Self::models_for_endpoint(&all_models, &draft_cfg, enabled_count);
         let query = match self.harness_page.ui.local_query.clone() {
             Some(q) => q,
             None => {
@@ -1253,12 +1367,10 @@ impl Root {
         // The found models: up to four rows, then the list scrolls.
         const ROW_H: f32 = 44.0;
         let scroll = self.harness_page.ui.local_scroll.clone();
-        // The wheel scrolls this list only, not the page around it; scrolling redraws the edge shadows.
         let mut found = div().id("local-models-list").max_h(px(ROW_H * 4.0)).overflow_y_scroll().track_scroll(&scroll).flex().flex_col()
             .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation());
         for (i, (spec, detail)) in local_models.iter().enumerate() {
             let s = spec.clone();
-            // The maker's logo (Qwen, Gemma, …) where the family is known; else a dot.
             let mark = match super::model_logos::maker_of(spec).and_then(|slug| self.model_logo(slug, c.fg, cx)) {
                 Some(image) => div().size(px(16.0)).flex_shrink_0().child(img(image).size_full()).into_any_element(),
                 None => div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(7.0)).rounded_full().bg(c.success)).into_any_element(),
@@ -1275,9 +1387,78 @@ impl Root {
                     .child("Use as main")));
         }
         if !local_models.is_empty() {
-            // Fades at the edges where more rows are scrolled out of view, like compacted tool calls.
             let fade = canvas(|_, _, _| {}, move |bounds, _, window, _| crate::ui::code_view::paint_scroll_edge_fades_with(bounds, &scroll, c.panel, crate::ui::code_view::EdgeFade { height: 64.0, max_share: 0.4, alphas: [1.0, 0.94, 0.74, 0.38, 0.0] }, window)).absolute().inset_0();
             server = server.child(div().relative().child(found).child(fade));
+        }
+
+        page = page.child(server);
+
+        // OpenRouter provider routing section (only shown when endpoint is openrouter.ai).
+        if is_or {
+            let orp = &draft["openrouterProvider"];
+            let tri_val = |k: &str| match orp[k].as_bool() {
+                Some(true) => "on".to_string(),
+                Some(false) => "off".to_string(),
+                None => String::new(),
+            };
+            let to_opt_bool = |v: String| match v.as_str() {
+                "on" => json!(true),
+                "off" => json!(false),
+                _ => Value::Null,
+            };
+            let allow_fallbacks = self.seg_control(
+                "or-allow-fallbacks",
+                vec![(String::new(), "Default"), ("on".into(), "On"), ("off".into(), "Off")],
+                tri_val("allowFallbacks"),
+                c,
+                cx,
+                move |this, v, cx| this.commit_local(Some(("openrouterProvider.allowFallbacks", to_opt_bool(v))), None, cx),
+            );
+            let sort_by = self.seg_control(
+                "or-sort",
+                vec![(String::new(), "Default"), ("price".into(), "Price"), ("throughput".into(), "Throughput"), ("latency".into(), "Latency")],
+                orp["sort"].as_str().unwrap_or_default().to_string(),
+                c,
+                cx,
+                |this, v, cx| this.commit_local(Some(("openrouterProvider.sort", if v.is_empty() { Value::Null } else { json!(v) })), None, cx),
+            );
+            let data_collection = self.seg_control(
+                "or-data-collection",
+                vec![(String::new(), "Default"), ("allow".into(), "Allow"), ("deny".into(), "Deny")],
+                orp["dataCollection"].as_str().unwrap_or_default().to_string(),
+                c,
+                cx,
+                |this, v, cx| this.commit_local(Some(("openrouterProvider.dataCollection", if v.is_empty() { Value::Null } else { json!(v) })), None, cx),
+            );
+            let require_params = self.seg_control(
+                "or-require-params",
+                vec![(String::new(), "Default"), ("on".into(), "On"), ("off".into(), "Off")],
+                tri_val("requireParameters"),
+                c,
+                cx,
+                move |this, v, cx| this.commit_local(Some(("openrouterProvider.requireParameters", to_opt_bool(v))), None, cx),
+            );
+            let zdr = self.seg_control(
+                "or-zdr",
+                vec![(String::new(), "Default"), ("on".into(), "On"), ("off".into(), "Off")],
+                tri_val("zdr"),
+                c,
+                cx,
+                move |this, v, cx| this.commit_local(Some(("openrouterProvider.zdr", to_opt_bool(v))), None, cx),
+            );
+            let or_panel = panel(c)
+                .child(row(c, "Only providers", Some("Comma-separated provider slugs to restrict routing to (e.g. wafer/fp8).".into()), div().w(px(260.0)).font_family(mono.clone()).child(Input::new(&or_only))))
+                .child(div().border_t_1().border_color(c.border).child(row(c, "Allow fallbacks", Some("Whether OpenRouter may fall back to other providers if preferred ones fail.".into()), allow_fallbacks)))
+                .child(div().border_t_1().border_color(c.border).child(row(c, "Provider order", Some("Comma-separated provider preference order.".into()), div().w(px(260.0)).font_family(mono.clone()).child(Input::new(&or_order)))))
+                .child(div().border_t_1().border_color(c.border).child(row(c, "Ignore providers", Some("Comma-separated providers to exclude.".into()), div().w(px(260.0)).font_family(mono.clone()).child(Input::new(&or_ignore)))))
+                .child(div().border_t_1().border_color(c.border).child(row(c, "Sort by", Some("Optimize provider selection for price, throughput, or latency.".into()), sort_by)))
+                .child(div().border_t_1().border_color(c.border).child(row(c, "Quantizations", Some("Comma-separated quantization filters (e.g. fp8, bf16).".into()), div().w(px(260.0)).font_family(mono.clone()).child(Input::new(&or_quantizations)))))
+                .child(div().border_t_1().border_color(c.border).child(row(c, "Data collection", Some("Restrict providers by data collection policy.".into()), data_collection)))
+                .child(div().border_t_1().border_color(c.border).child(row(c, "Require parameters", Some("Only route to providers supporting every request parameter.".into()), require_params)))
+                .child(div().border_t_1().border_color(c.border).child(row(c, "Zero Data Retention (ZDR)", Some("Only route to endpoints enforcing Zero Data Retention.".into()), zdr)));
+            page = page
+                .child(section(c, "OpenRouter provider routing", Some("Sent as the provider object on every OpenRouter request".into())))
+                .child(or_panel);
         }
 
         // Thinking levels as cards, each with its budget and how it compares.
@@ -1310,7 +1491,7 @@ impl Root {
         let template_toggle = self.toggle("local-template", template, c, cx, move |this, cx| this.commit_local(Some(("templateEffort", json!(!template))), None, cx));
         let web = draft["webSearch"] == true;
         let web_toggle = self.toggle("local-web", web, c, cx, move |this, cx| this.commit_local(Some(("webSearch", json!(!web))), None, cx));
-        page.child(server)
+        page
             .child(section(c, "Thinking levels", Some("As the chat template names them · llama.cpp templates override these".into())))
             .child(panel(c).child(levels).child(div().border_t_1().border_color(c.border).child(row(c, "Send level to chat template", Some("As chat_template_kwargs.reasoning_effort (llama.cpp, oMLX, MLX). Turn off if the server rejects it. Budgets go as thinking_budget (oMLX).".into()), template_toggle))))
             .child(panel(c)

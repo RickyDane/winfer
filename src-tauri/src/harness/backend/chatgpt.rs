@@ -160,7 +160,7 @@ struct Shared {
     /// Owner of this backend's `bg` tasks (a backend started after it has its own).
     bg_owner: String,
     /// Talks to the local model server (local.rs), not OpenAI.
-    local: Option<super::local::Local>,
+    local: Option<Mutex<super::local::Local>>,
     /// Pictures MCP tools returned (a `computer_screenshot`), by call id, until their output is
     /// built; then when each output got its picture, so it goes after [`PICTURE_TTL`].
     pictures: Mutex<HashMap<String, Vec<mcp_client::Image>>>,
@@ -274,7 +274,14 @@ pub fn run(opts: Opts, rx: Receiver<In>, events: Events) {
 }
 
 pub(super) fn run_with(opts: Opts, rx: Receiver<In>, events: Events, local: Option<super::local::Local>) {
-    let window = if local.is_some() { crate::local_llm::window(&opts.model) } else { 272_000 };
+    let window = if let Some(l) = &local {
+        match &l.server {
+            Some(server) => crate::local_llm::window_for(server, &opts.model),
+            None => crate::local_llm::window(&opts.model),
+        }
+    } else {
+        272_000
+    };
     let session = opts.resume.clone().unwrap_or_else(new_id);
     let items = opts.resume.as_ref().map(|id| load_items(id)).unwrap_or_default();
     let shared = Arc::new(Shared {
@@ -315,7 +322,7 @@ pub(super) fn run_with(opts: Opts, rx: Receiver<In>, events: Events, local: Opti
         notes: Mutex::new(Vec::new()),
         steer: Mutex::new(Vec::new()),
         bg_owner: format!("code-{}", new_id()),
-        local,
+        local: local.map(Mutex::new),
         pictures: Mutex::new(HashMap::new()),
         picture_times: Mutex::new(Vec::new()),
     });
@@ -415,7 +422,18 @@ pub(super) fn run_with(opts: Opts, rx: Receiver<In>, events: Events, local: Opti
                 shared.answers.lock().unwrap().insert(id, answers);
             }
             Cmd::SetModel(m) => {
-                let window = shared.local.is_some().then(|| crate::local_llm::window(&m));
+                let window = if let Some(local_lock) = &shared.local {
+                    let apis = crate::harness::config::Config::load().enabled_local_apis();
+                    if let Some((server, actual)) = crate::local_llm::resolve_endpoint(&m, &apis) {
+                        let w = crate::local_llm::window_for(&server, &actual);
+                        *local_lock.lock().unwrap() = super::local::Local::from_server(server);
+                        Some(w)
+                    } else {
+                        Some(crate::local_llm::window(&m))
+                    }
+                } else {
+                    None
+                };
                 let mut st = shared.state.lock().unwrap();
                 if let Some(w) = window {
                     st.usage.window = w;
@@ -1169,14 +1187,26 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
     if let Some(start) = shared.mcp_start.lock().unwrap().take() {
         let _ = start.join();
     }
-    let (body, model) = {
+    let (body, model, req_local) = {
         let mut st = shared.state.lock().unwrap();
+        let req_local = shared.local.as_ref().map(|lock| {
+            let active = lock.lock().unwrap().clone();
+            if let Some(s) = sub {
+                let apis = crate::harness::config::Config::load().enabled_local_apis();
+                if let Some((server, _)) = crate::local_llm::resolve_endpoint(&s.model, &apis)
+                    && active.server.as_ref().is_none_or(|cur| cur.id != server.id)
+                {
+                    return super::local::Local::from_server(server);
+                }
+            }
+            active
+        });
         let mut tools = match (tools_on, sub) {
             (false, _) => Vec::new(),
             (true, Some(_)) => tools::definitions(),
             (true, None) => tool_definitions(),
         };
-        if let (true, Some(local)) = (tools_on, &shared.local) {
+        if let (true, Some(local)) = (tools_on, &req_local) {
             tools.extend(local.tool_definitions());
         }
         // The agent tool and the server's own aren't in `tools::definitions`.
@@ -1222,10 +1252,14 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
         if let Some(e) = effort {
             body["reasoning"]["effort"] = json!(e);
         }
-        if let Some(local) = &shared.local {
-            local.adapt(body.as_object_mut().unwrap(), instructions, effort.as_deref(), st.usage.window, cap);
+        if let Some(local) = &req_local {
+            let win = match (sub, &local.server) {
+                (Some(s), Some(srv)) => crate::local_llm::window_for(srv, &s.model),
+                _ => st.usage.window,
+            };
+            local.adapt(body.as_object_mut().unwrap(), instructions, effort.as_deref(), win, cap);
         }
-        (body, model.clone())
+        (body, model.clone(), req_local)
     };
     let _ = model;
     let started = std::time::Instant::now();
@@ -1233,8 +1267,14 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
         shared.state.lock().unwrap().turn.request_started(started);
     }
     trace(&json!({ "request": { "bytes": body.to_string().len(), "items": body["input"].as_array().map(Vec::len), "prefix_hash": prefix_hash(&body) } }));
-    let reader: Box<dyn std::io::Read + Send> =
-        if shared.local.is_some() { crate::local_llm::open_stream(&body)? } else { Box::new(crate::chatgpt::open_stream(&body)?) };
+    let reader: Box<dyn std::io::Read + Send> = if let Some(local) = &req_local {
+        match &local.server {
+            Some(server) => crate::local_llm::open_stream_with(server, &body)?,
+            None => crate::local_llm::open_stream(&body)?,
+        }
+    } else {
+        Box::new(crate::chatgpt::open_stream(&body)?)
+    };
     let who = if shared.local.is_some() { "the API server" } else { "OpenAI" };
     trace(&json!({ "headers_ms": started.elapsed().as_millis() as u64 }));
     let (tx, rx) = channel::<Stream>();
@@ -1613,7 +1653,7 @@ fn run_calls(shared: &Arc<Shared>, calls: &[Value], sub: Option<&Sub>) {
         } else {
             vec![run_call(shared, &calls[i], sub)]
         };
-        let pictures = shared.local.as_ref().is_none_or(|l| l.is_cloud());
+        let pictures = shared.local.as_ref().is_none_or(|l| l.lock().unwrap().is_cloud());
         let items = calls[i..j].iter().zip(outputs).map(|(call, output)| {
             let id = call["call_id"].as_str().unwrap_or_default().to_string();
             let images = shared.pictures.lock().unwrap().remove(&id).unwrap_or_default();
@@ -1805,7 +1845,7 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
     let outcome = {
         let stop = sub.map_or_else(|| shared.stop.clone(), |s| s.stop.clone());
         let reads = sub.map_or(&shared.reads, |s| &s.reads);
-        match shared.local.as_ref().and_then(|l| l.run_tool(name, &args)) {
+        match shared.local.as_ref().and_then(|l| l.lock().unwrap().run_tool(name, &args)) {
             Some(outcome) => outcome,
             None => {
                 let mut ctx = tools::Ctx { cwd: &shared.cwd, stop, output: &output, call_id: &id, bg_owner: &shared.bg_owner, snapshots: &mut snapshots, reads };

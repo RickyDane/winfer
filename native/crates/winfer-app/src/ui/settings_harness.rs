@@ -72,22 +72,29 @@ pub(super) struct HarnessPage {
     relay_result: Option<Result<String, String>>,
     polled: Option<std::time::Instant>,
     pub(super) local: Option<LocalInputs>,
-    pub(super) local_test: Option<Result<String, String>>,
-    pub(super) local_testing: bool,
+    pub(super) local_selected: usize,
+    pub(super) local_tests: HashMap<String, Result<String, String>>,
+    pub(super) local_testing: std::collections::HashSet<String>,
     /// The backend "Automatic" runs on (`chatgpt`, `claude` or `codex`), looked up on load.
     pub(super) auto_backend: Option<String>,
     /// The page's tab, the skill picker and the other state of its controls.
     pub(super) ui: super::settings_code::CodeUi,
 }
 
-/// The text fields of Settings → WinferCode → Custom APIs. Edits stay in the fields until one
-/// loses focus, so typing a URL doesn't refetch models on every key.
+/// The text fields of Settings → WinferCode → Custom APIs for the currently selected endpoint.
+/// Edits stay in the fields until one loses focus, so typing a URL doesn't refetch models on every key.
 pub(super) struct LocalInputs {
+    pub(super) loaded_id: String,
+    pub(super) name: Entity<InputState>,
     pub(super) endpoint: Entity<InputState>,
     pub(super) key: Entity<InputState>,
     pub(super) context: Entity<InputState>,
     pub(super) efforts: Entity<InputState>,
     pub(super) budgets: HashMap<String, Entity<InputState>>,
+    pub(super) or_only: Entity<InputState>,
+    pub(super) or_order: Entity<InputState>,
+    pub(super) or_ignore: Entity<InputState>,
+    pub(super) or_quantizations: Entity<InputState>,
 }
 
 pub(super) fn effort_label(level: &str) -> String {
@@ -103,6 +110,17 @@ pub fn parse_efforts(text: &str) -> Vec<String> {
     for e in text.split(|c: char| c == ',' || c.is_whitespace()).map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()) {
         if !out.contains(&e) {
             out.push(e);
+        }
+    }
+    out
+}
+
+/// Comma-separated list (preserving `/` in OpenRouter provider slugs like `wafer/fp8`), trimmed and deduplicated.
+pub fn parse_csv(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|x| x == item) {
+            out.push(item.to_string());
         }
     }
     out
@@ -167,40 +185,198 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn local_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.harness_page.local.is_some() {
-            return;
-        }
-        let l = self.harness_page.settings.as_ref().map_or(Value::Null, |s| s["local"].clone());
-        let text = |key: &str| l[key].as_str().unwrap_or_default().to_string();
-        let number = |key: &str| l[key].as_u64().filter(|n| *n > 0).map_or(String::new(), |n| n.to_string());
-        let make = |placeholder: &'static str, value: String, masked: bool, window: &mut Window, cx: &mut Context<Self>| {
-            let input = cx.new(|cx| InputState::new(window, cx).masked(masked).placeholder(placeholder).default_value(value));
-            cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| {
-                if matches!(e, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    this.commit_local(None, Some(window), cx);
-                }
-            })
-            .detach();
-            input
-        };
-        let cfg: harness::config::LocalLlm = serde_json::from_value(l.clone()).unwrap_or_default();
-        let endpoint_val = winfer_backend::local_llm::base_url(&cfg);
-        let efforts = l["efforts"].as_array().map_or(String::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
-        self.harness_page.local = Some(LocalInputs {
-            endpoint: make("https://api.anthropic.com or http://127.0.0.1:8000/v1", endpoint_val, false, window, cx),
-            key: make("API key", text("apiKey"), true, window, cx),
-            context: make("Automatic", number("contextWindow"), false, window, cx),
-            efforts: make("none", efforts, false, window, cx),
-            budgets: HashMap::new(),
-        });
+    /// Configured custom/local API endpoints from the loaded settings.
+    pub(super) fn local_apis(&self) -> Vec<Value> {
+        self.harness_page
+            .settings
+            .as_ref()
+            .and_then(|s| s["localApis"].as_array())
+            .cloned()
+            .unwrap_or_default()
     }
 
-    /// The settings as the fields currently read, with `patch` applied.
+    /// Index of the currently selected endpoint in `localApis`, if any.
+    pub(super) fn selected_local_index(&self) -> Option<usize> {
+        let len = self.local_apis().len();
+        (len > 0).then(|| self.harness_page.local_selected.min(len - 1))
+    }
+
+    /// Saves the full `localApis` list (normalizing unique ids and syncing legacy `local`).
+    pub(super) fn save_local_apis(&mut self, apis: Vec<Value>, cx: &mut Context<Self>) {
+        let mut typed: Vec<harness::config::LocalLlm> = apis
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect();
+        harness::config::normalize_local_api_ids(&mut typed);
+        let synced_local = typed.iter().find(|a| a.enabled).or_else(|| typed.first()).cloned().unwrap_or_default();
+        let apis_val = serde_json::to_value(&typed).unwrap_or_else(|_| json!([]));
+        let local_val = serde_json::to_value(&synced_local).unwrap_or(Value::Null);
+        if let Some(st) = self.harness_page.settings.as_mut() {
+            st["local"] = local_val;
+        }
+        self.save_harness("localApis", apis_val, cx);
+    }
+
+    pub(super) fn add_local_api(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_local_index().is_some() {
+            self.commit_local(None, Some(window), cx);
+        }
+        let mut apis = self.local_apis();
+        let mut new_ep = harness::config::LocalLlm::default();
+        new_ep.enabled = true;
+        apis.push(serde_json::to_value(&new_ep).unwrap_or_default());
+        self.harness_page.local_selected = apis.len().saturating_sub(1);
+        self.save_local_apis(apis, cx);
+        self.sync_local_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn remove_local_api(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut apis = self.local_apis();
+        if idx >= apis.len() {
+            return;
+        }
+        let removed_id = apis[idx]["id"].as_str().unwrap_or_default().to_string();
+        apis.remove(idx);
+        if !removed_id.is_empty() {
+            self.harness_page.local_tests.remove(&removed_id);
+            self.harness_page.local_testing.remove(&removed_id);
+            if let Some(models) = self.harness_page.models.as_mut() {
+                let prefix = format!("local/@{removed_id}/");
+                models.retain(|m| {
+                    let spec = m["spec"].as_str().unwrap_or_default();
+                    let ep_match = m["endpointId"].as_str() == Some(removed_id.as_str()) || spec.starts_with(&prefix);
+                    !ep_match
+                });
+            }
+        }
+        if apis.is_empty() {
+            self.harness_page.local_selected = 0;
+            self.harness_page.local = None;
+            if let Some(models) = self.harness_page.models.as_mut() {
+                models.retain(|m| !m["spec"].as_str().is_some_and(|s| s.starts_with("local/")));
+            }
+        } else {
+            self.harness_page.local_selected = self.harness_page.local_selected.min(apis.len() - 1);
+        }
+        self.save_local_apis(apis, cx);
+        self.sync_local_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn select_local_api(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let apis = self.local_apis();
+        if idx >= apis.len() || self.selected_local_index() == Some(idx) {
+            return;
+        }
+        self.commit_local(None, Some(window), cx);
+        self.harness_page.local_selected = idx;
+        self.harness_page.ui.local_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.sync_local_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn local_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_local_index() else {
+            self.harness_page.local = None;
+            return;
+        };
+        let apis = self.local_apis();
+        let l = apis[idx].clone();
+        let ep_id = l["id"].as_str().unwrap_or_default().to_string();
+        if self.harness_page.local.is_none() {
+            let make = |placeholder: &'static str, value: String, masked: bool, window: &mut Window, cx: &mut Context<Self>| {
+                let input = cx.new(|cx| InputState::new(window, cx).masked(masked).placeholder(placeholder).default_value(value));
+                cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| {
+                    if matches!(e, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        this.commit_local(None, Some(window), cx);
+                    }
+                })
+                .detach();
+                input
+            };
+            let vals = Self::local_input_values(&l);
+            self.harness_page.local = Some(LocalInputs {
+                loaded_id: ep_id,
+                name: make("Optional name (e.g. OpenRouter, Local Ollama)", vals.0, false, window, cx),
+                endpoint: make("https://api.anthropic.com or http://127.0.0.1:8000/v1", vals.1, false, window, cx),
+                key: make("API key", vals.2, true, window, cx),
+                context: make("Automatic", vals.3, false, window, cx),
+                efforts: make("none", vals.4, false, window, cx),
+                budgets: HashMap::new(),
+                or_only: make("e.g. wafer/fp8, anthropic", vals.5, false, window, cx),
+                or_order: make("e.g. deepinfra, together", vals.6, false, window, cx),
+                or_ignore: make("e.g. azure", vals.7, false, window, cx),
+                or_quantizations: make("e.g. fp8, bf16", vals.8, false, window, cx),
+            });
+        } else if self.harness_page.local.as_ref().is_some_and(|i| i.loaded_id != ep_id) {
+            self.sync_local_inputs(window, cx);
+        }
+    }
+
+    fn local_input_values(l: &Value) -> (String, String, String, String, String, String, String, String, String) {
+        let text = |key: &str| l[key].as_str().unwrap_or_default().to_string();
+        let number = |key: &str| l[key].as_u64().filter(|n| *n > 0).map_or(String::new(), |n| n.to_string());
+        let join_arr = |v: &Value| v.as_array().map_or(String::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
+        let cfg: harness::config::LocalLlm = serde_json::from_value(l.clone()).unwrap_or_default();
+        let endpoint_val = winfer_backend::local_llm::base_url(&cfg);
+        let orp = &l["openrouterProvider"];
+        (
+            text("name"),
+            endpoint_val,
+            text("apiKey"),
+            number("contextWindow"),
+            join_arr(&l["efforts"]),
+            join_arr(&orp["only"]),
+            join_arr(&orp["order"]),
+            join_arr(&orp["ignore"]),
+            join_arr(&orp["quantizations"]),
+        )
+    }
+
+    pub(super) fn sync_local_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_local_index() else {
+            self.harness_page.local = None;
+            return;
+        };
+        let apis = self.local_apis();
+        let l = apis[idx].clone();
+        let ep_id = l["id"].as_str().unwrap_or_default().to_string();
+        let Some(inp) = self.harness_page.local.as_mut() else {
+            self.local_fields(window, cx);
+            return;
+        };
+        let vals = Self::local_input_values(&l);
+        inp.loaded_id = ep_id;
+        inp.budgets.clear();
+        let pairs = [
+            (inp.name.clone(), vals.0),
+            (inp.endpoint.clone(), vals.1),
+            (inp.key.clone(), vals.2),
+            (inp.context.clone(), vals.3),
+            (inp.efforts.clone(), vals.4),
+            (inp.or_only.clone(), vals.5),
+            (inp.or_order.clone(), vals.6),
+            (inp.or_ignore.clone(), vals.7),
+            (inp.or_quantizations.clone(), vals.8),
+        ];
+        for (entity, val) in pairs {
+            entity.update(cx, |s, cx| {
+                if s.value() != val.as_str() {
+                    s.set_value(val, window, cx);
+                }
+            });
+        }
+    }
+
+    /// The selected endpoint's settings as the fields currently read, with `patch` applied.
+    /// Supports `"openrouterProvider.<field>"` keys for nested OpenRouter routing fields.
     pub(super) fn local_draft(&self, patch: Option<(&str, Value)>, cx: &App) -> Value {
-        let (Some(st), Some(inp)) = (self.harness_page.settings.as_ref(), self.harness_page.local.as_ref()) else { return Value::Null };
-        let mut l = st["local"].clone();
+        let (Some(idx), Some(inp)) = (self.selected_local_index(), self.harness_page.local.as_ref()) else { return Value::Null };
+        let apis = self.local_apis();
+        let mut l = apis[idx].clone();
         let get = |e: &Entity<InputState>| e.read(cx).value().to_string();
+        l["name"] = json!(get(&inp.name).trim());
         let (host, port, path) = winfer_backend::local_llm::parse_endpoint(&get(&inp.endpoint));
         l["host"] = json!(host);
         l["port"] = json!(port);
@@ -216,13 +392,29 @@ impl Root {
             }
         }
         l["thinkingBudgets"] = Value::Object(budgets);
+
+        let mut orp = l["openrouterProvider"].as_object().cloned().unwrap_or_default();
+        orp.insert("only".into(), json!(parse_csv(&get(&inp.or_only))));
+        orp.insert("order".into(), json!(parse_csv(&get(&inp.or_order))));
+        orp.insert("ignore".into(), json!(parse_csv(&get(&inp.or_ignore))));
+        orp.insert("quantizations".into(), json!(parse_csv(&get(&inp.or_quantizations))));
+        l["openrouterProvider"] = Value::Object(orp);
+
         if let Some((k, v)) = patch {
-            l[k] = v;
+            if let Some(sub) = k.strip_prefix("openrouterProvider.") {
+                if !l["openrouterProvider"].is_object() {
+                    l["openrouterProvider"] = json!({});
+                }
+                l["openrouterProvider"][sub] = v;
+            } else {
+                l[k] = v;
+            }
         }
         l
     }
 
     pub(super) fn commit_local(&mut self, patch: Option<(&str, Value)>, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_local_index() else { return };
         let draft = self.local_draft(patch, cx);
         if draft.is_null() {
             return;
@@ -231,33 +423,40 @@ impl Root {
             let efforts = draft["efforts"].as_array().map_or(String::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
             inp.efforts.update(cx, |s, cx| if s.value() != efforts.as_str() { s.set_value(efforts, window, cx) });
         }
-        if self.harness_page.settings.as_ref().is_some_and(|s| s["local"] != draft) {
-            self.save_harness("local", draft, cx);
+        let mut apis = self.local_apis();
+        if apis.get(idx).is_some_and(|cur| *cur != draft) {
+            apis[idx] = draft;
+            self.save_local_apis(apis, cx);
         }
     }
 
     pub(super) fn test_local(&mut self, cx: &mut Context<Self>) {
         let draft = self.local_draft(None, cx);
         let Ok(local) = serde_json::from_value::<harness::config::LocalLlm>(draft) else { return };
-        let provider = winfer_backend::local_llm::provider_label(&local);
+        let ep_id = local.id.clone();
+        let provider = winfer_backend::local_llm::endpoint_display_name(&local);
         let addr = winfer_backend::local_llm::base_url(&local);
-        self.harness_page.local_testing = true;
-        self.harness_page.local_test = None;
+        let enabled_count = self.local_apis().iter().filter(|a| a["enabled"] == true).count();
+        self.harness_page.local_testing.insert(ep_id.clone());
+        self.harness_page.local_tests.remove(&ep_id);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = backend::background(move || winfer_backend::local_llm::list(&local)).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
-                this.harness_page.local_testing = false;
-                this.harness_page.local_test = Some(result.and_then(|models| {
+                this.harness_page.local_testing.remove(&ep_id);
+                let test_res = result.and_then(|models| {
                     if models.is_empty() {
                         return Err("Connected, but the server lists no models.".to_string());
                     }
+                    let qualify = enabled_count > 1 && !ep_id.is_empty();
+                    let spec_prefix = if qualify { format!("local/@{ep_id}/") } else { "local/".to_string() };
                     let discovered: Vec<Value> = models
                         .iter()
                         .map(|m| {
                             json!({
-                                "spec": format!("local/{}", m.id),
+                                "spec": format!("{spec_prefix}{}", m.id),
                                 "label": m.id,
+                                "endpointId": ep_id,
                                 "detail": match m.context {
                                     Some(c) => format!("{provider} · {addr} · {}k context · winfer tools", c / 1000),
                                     None => format!("{provider} · {addr} · winfer tools"),
@@ -266,11 +465,28 @@ impl Root {
                         })
                         .collect();
                     let list_ref = this.harness_page.models.get_or_insert_with(Vec::new);
-                    list_ref.retain(|m| !m["spec"].as_str().is_some_and(|s| s.starts_with("local/")));
+                    let qualified_prefix = format!("local/@{ep_id}/");
+                    list_ref.retain(|m| {
+                        let spec = m["spec"].as_str().unwrap_or_default();
+                        if !spec.starts_with("local/") {
+                            return true;
+                        }
+                        if m["endpointId"].as_str() == Some(ep_id.as_str()) {
+                            return false;
+                        }
+                        if !ep_id.is_empty() && spec.starts_with(&qualified_prefix) {
+                            return false;
+                        }
+                        if !spec.starts_with("local/@") && (enabled_count <= 1 || m["detail"].as_str().is_some_and(|d| d.contains(&addr))) {
+                            return false;
+                        }
+                        true
+                    });
                     list_ref.extend(discovered);
                     let list: Vec<String> = models.iter().map(|m| m.context.map_or(m.id.clone(), |c| format!("{} ({}k)", m.id, (c as f64 / 1000.0).round()))).collect();
                     Ok(format!("Connected · {}", list.join(", ")))
-                }));
+                });
+                this.harness_page.local_tests.insert(ep_id, test_res);
                 cx.notify();
             });
         })
