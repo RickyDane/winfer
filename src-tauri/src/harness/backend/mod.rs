@@ -744,21 +744,37 @@ impl LineProcess {
         self.kill_tree();
     }
 
-    /// Why the process ended, from the tail of its stderr.
+    /// Everything the process has written to stderr so far.
+    pub fn stderr_text(&self) -> String {
+        self.stderr.lock().unwrap().to_string()
+    }
+
+    /// Why the process ended, from the tail of its stderr (warnings don't count).
     pub fn exit_reason(&mut self) -> String {
         let status = if self.reaped { None } else { self.child.try_wait().ok().flatten() };
         if status.is_some() {
             self.reaped = true;
         }
         let err = self.stderr.lock().unwrap();
-        let tail: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        let tail = failure_tail(&err);
         match (status, tail.is_empty()) {
             (_, false) => tail.join("\n"),
             (Some(s), true) => format!("exited ({s})"),
             (None, true) => "stopped responding".into(),
         }
     }
+}
+
+/// A `warning: ...` line on stderr: the CLI carries on, so it is no reason for a stop.
+pub(crate) fn is_warning_line(line: &str) -> bool {
+    line.trim_start().to_ascii_lowercase().starts_with("warning:")
+}
+
+/// The last non-blank, non-warning stderr lines (at most 6), the real reason a process failed.
+pub(crate) fn failure_tail(stderr: &str) -> Vec<&str> {
+    let mut tail: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty() && !is_warning_line(l)).rev().take(6).collect();
+    tail.reverse();
+    tail
 }
 
 impl Drop for LineProcess {
@@ -1316,5 +1332,20 @@ mod idle_sleep_tests {
         drop(proc);
         assert!(!alive(root), "child killed and reaped");
         assert!(gone_soon(helper));
+    }
+}
+
+#[cfg(test)]
+mod stderr_tests {
+    use super::*;
+
+    #[test]
+    fn warnings_are_not_failures() {
+        let w = "warning: --mode auto is not available for this account; continuing in the default mode.";
+        assert!(is_warning_line(w));
+        assert!(is_warning_line("  Warning: x"));
+        assert!(!is_warning_line("error: Individual quota reached."));
+        assert!(failure_tail(w).is_empty());
+        assert_eq!(failure_tail(&format!("{w}\nerror: boom\n\n")), vec!["error: boom"]);
     }
 }

@@ -365,6 +365,19 @@ fn user_settings() -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+static AUTO_MODE_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn auto_mode_unavailable() -> bool {
+    AUTO_MODE_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Remembers (for later spawns) that this account can't use `--mode auto`, so it isn't passed again.
+fn note_stderr(stderr: &str) {
+    if stderr.lines().any(|l| super::is_warning_line(l) && l.contains("--mode auto is not available")) {
+        AUTO_MODE_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn args(opts: &Opts, mcp_dir: Option<&Path>, settings: Option<&str>, catalog: &[ModelInfo]) -> Vec<String> {
     // `--print=`: a bare `--print` would take the next flag as its prompt.
     let mut args: Vec<String> = ["--print=", "--input-format", "stream-json", "--output-format", "stream-json"].iter().map(|s| s.to_string()).collect();
@@ -375,11 +388,15 @@ fn args(opts: &Opts, mcp_dir: Option<&Path>, settings: Option<&str>, catalog: &[
     if let Some(e) = effort {
         args.extend(["--effort".into(), e]);
     }
+    let auto = if auto_mode_unavailable() { None } else { Some(["--mode".to_string(), "auto".to_string()]) };
     match opts.mode {
-        Mode::Ask => args.extend(["--mode".into(), "auto".into()]),
+        Mode::Ask => args.extend(auto.unwrap_or_default()),
         Mode::AutoEdit => args.extend(["--mode".into(), "accept-edits".into()]),
         Mode::Plan | Mode::YoloPlan => args.extend(["--mode".into(), "plan".into()]),
-        Mode::Yolo => args.extend(["--mode".into(), "auto".into(), "--dangerously-skip-permissions".into()]),
+        Mode::Yolo => {
+            args.extend(auto.unwrap_or_default());
+            args.push("--dangerously-skip-permissions".into());
+        }
     }
     if let Some(dir) = mcp_dir {
         args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
@@ -2181,6 +2198,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             Some(In::Closed) if proc.is_none() => Next::Go,
             Some(In::Closed) => {
                 b.finish_subagents("stopped");
+                note_stderr(&proc.as_ref().unwrap().stderr_text());
                 let reason = proc.as_mut().unwrap().exit_reason();
                 let _ = b.events.send(Ev::Exited(format!("Antigravity stopped: {reason}")));
                 return;
@@ -3061,6 +3079,15 @@ mod tests {
 mod sleep_tests {
     use super::tests::test_bridge;
     use super::*;
+
+    #[test]
+    fn mode_warning_disables_auto_flag() {
+        note_stderr("warning: --mode auto is not available for this account; continuing in the default mode.");
+        assert!(auto_mode_unavailable());
+        let a = args(&opts(), None, None, &[]);
+        assert!(!a.iter().any(|x| x == "--mode"), "{a:?}");
+        AUTO_MODE_UNAVAILABLE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 
     fn opts() -> Opts {
         Opts {
