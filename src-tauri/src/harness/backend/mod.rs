@@ -756,6 +756,9 @@ impl LineProcess {
             self.reaped = true;
         }
         let err = self.stderr.lock().unwrap();
+        if let Some(why) = disk_full_reason(&err) {
+            return why;
+        }
         let tail = failure_tail(&err);
         match (status, tail.is_empty()) {
             (_, false) => tail.join("\n"),
@@ -768,6 +771,22 @@ impl LineProcess {
 /// A `warning: ...` line on stderr: the CLI carries on, so it is no reason for a stop.
 pub(crate) fn is_warning_line(line: &str) -> bool {
     line.trim_start().to_ascii_lowercase().starts_with("warning:")
+}
+
+/// A clear message when the process died because the disk is full (the Go runtime of agy then
+/// aborts with a goroutine dump, whose tail says nothing about the cause).
+pub(crate) fn disk_full_reason(stderr: &str) -> Option<String> {
+    let low = stderr.to_ascii_lowercase();
+    if !(low.contains("no space left on device") || low.contains("enospc")) {
+        return None;
+    }
+    let first = stderr.lines().find(|l| l.to_ascii_lowercase().contains("no space left on device"));
+    let path = first.and_then(|l| l.split("mkdir ").nth(1).or_else(|| l.split("open ").nth(1))).and_then(|r| r.split(": no space").next()).unwrap_or("");
+    Some(if path.is_empty() {
+        "The disk is full (no space left on device). Free up disk space and send the task again.".into()
+    } else {
+        format!("The disk is full (no space left on device, writing {path}). Free up disk space and send the task again.")
+    })
 }
 
 /// The last non-blank, non-warning stderr lines (at most 6), the real reason a process failed.
@@ -1346,6 +1365,10 @@ mod stderr_tests {
         assert!(is_warning_line("  Warning: x"));
         assert!(!is_warning_line("error: Individual quota reached."));
         assert!(failure_tail(w).is_empty());
+        let go = "E1202 14:39 errorreport.go: run_command: failed to log: open /Users/x/.gemini/antigravity-cli/brain/b/tasks/task-82.log: no space left on device\nSIGABRT: abort\nPC=0x1 m=0";
+        let why = disk_full_reason(go).unwrap();
+        assert!(why.starts_with("The disk is full") && why.contains("task-82.log"), "{why}");
+        assert!(disk_full_reason(w).is_none());
         assert_eq!(failure_tail(&format!("{w}\nerror: boom\n\n")), vec!["error: boom"]);
     }
 }

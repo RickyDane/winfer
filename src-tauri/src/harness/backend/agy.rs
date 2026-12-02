@@ -365,16 +365,37 @@ fn user_settings() -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-static AUTO_MODE_UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn auto_mode_unavailable() -> bool {
-    AUTO_MODE_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+fn account_key(opts: &Opts) -> String {
+    opts.account.clone().unwrap_or_else(|| "default".into())
 }
 
-/// Remembers (for later spawns) that this account can't use `--mode auto`, so it isn't passed again.
-fn note_stderr(stderr: &str) {
-    if stderr.lines().any(|l| super::is_warning_line(l) && l.contains("--mode auto is not available")) {
-        AUTO_MODE_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+fn no_auto_file() -> PathBuf {
+    crate::harness::config::dir().join("agy-no-auto-mode.json")
+}
+
+fn no_auto_accounts() -> Vec<String> {
+    std::fs::read_to_string(no_auto_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Whether agy already said `--mode auto` isn't available for this account (remembered across runs).
+fn auto_mode_unavailable(opts: &Opts) -> bool {
+    no_auto_accounts().contains(&account_key(opts))
+}
+
+/// Remembers that this account can't use `--mode auto`, so later spawns (and runs) don't pass it.
+fn note_stderr(opts: &Opts, stderr: &str) {
+    if !stderr.lines().any(|l| super::is_warning_line(l) && l.contains("--mode auto is not available")) {
+        return;
+    }
+    let mut list = no_auto_accounts();
+    let key = account_key(opts);
+    if !list.contains(&key) {
+        list.push(key);
+        let file = no_auto_file();
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, serde_json::to_string(&list).unwrap_or_default());
     }
 }
 
@@ -388,7 +409,7 @@ fn args(opts: &Opts, mcp_dir: Option<&Path>, settings: Option<&str>, catalog: &[
     if let Some(e) = effort {
         args.extend(["--effort".into(), e]);
     }
-    let auto = if auto_mode_unavailable() { None } else { Some(["--mode".to_string(), "auto".to_string()]) };
+    let auto = if auto_mode_unavailable(opts) { None } else { Some(["--mode".to_string(), "auto".to_string()]) };
     match opts.mode {
         Mode::Ask => args.extend(auto.unwrap_or_default()),
         Mode::AutoEdit => args.extend(["--mode".into(), "accept-edits".into()]),
@@ -2198,7 +2219,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
             Some(In::Closed) if proc.is_none() => Next::Go,
             Some(In::Closed) => {
                 b.finish_subagents("stopped");
-                note_stderr(&proc.as_ref().unwrap().stderr_text());
+                note_stderr(&opts, &proc.as_ref().unwrap().stderr_text());
                 let reason = proc.as_mut().unwrap().exit_reason();
                 let _ = b.events.send(Ev::Exited(format!("Antigravity stopped: {reason}")));
                 return;
@@ -3082,11 +3103,13 @@ mod sleep_tests {
 
     #[test]
     fn mode_warning_disables_auto_flag() {
-        note_stderr("warning: --mode auto is not available for this account; continuing in the default mode.");
-        assert!(auto_mode_unavailable());
-        let a = args(&opts(), None, None, &[]);
+        let mut o = opts();
+        o.account = Some("test-account-no-auto".into());
+        note_stderr(&o, "warning: --mode auto is not available for this account; continuing in the default mode.");
+        assert!(auto_mode_unavailable(&o));
+        let a = args(&o, None, None, &[]);
         assert!(!a.iter().any(|x| x == "--mode"), "{a:?}");
-        AUTO_MODE_UNAVAILABLE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_file(no_auto_file());
     }
 
     fn opts() -> Opts {
