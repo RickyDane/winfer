@@ -4,6 +4,7 @@ pub mod accounts_sync;
 pub mod backend;
 pub mod connect;
 pub mod connect_browser;
+pub mod input_queue;
 pub mod connect_devices;
 pub mod connect_files;
 pub mod connect_term;

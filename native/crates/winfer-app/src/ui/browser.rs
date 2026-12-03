@@ -16,11 +16,12 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use smallvec::smallvec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winfer_backend::browser::{self, BrowserManager};
 use winfer_backend::browser::inspect::PickHover;
+use winfer_core::input_queue;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Tab {
@@ -626,23 +627,67 @@ fn run_decoder(decoder: Arc<Mutex<Decoder>>, latest: Arc<Mutex<Option<Arc<Render
 
 fn input_loop(rx: async_channel::Receiver<InputMessage>) {
     tauri::async_runtime::spawn(async move {
-        while let Ok(mut message) = rx.recv().await {
-            // Only the latest pointer position matters to a page that's catching up.
-            let is_move = |m: &InputMessage| m.2 == "Input.dispatchMouseEvent" && m.3["type"] == "mouseMoved";
-            while is_move(&message) {
-                match rx.try_recv() {
-                    Ok(next) => message = next,
-                    Err(_) => break,
-                }
+        let mut waiting = VecDeque::new();
+        loop {
+            if waiting.is_empty() {
+                let Ok(message) = rx.recv().await else { break };
+                queue_input(&mut waiting, message);
             }
-            let (workspace, tab, method, params) = message;
+            // Whatever arrived during the last dispatch is merged before the next one starts.
+            while let Ok(message) = rx.try_recv() {
+                queue_input(&mut waiting, message);
+            }
+            let Some(((workspace, tab, method), params)) = waiting.pop_front() else { continue };
+            // A server's input isn't answered: pace its wheel to a frame, so an older server
+            // that doesn't merge isn't flooded.
+            let pace = ops::is_remote(&workspace) && params["type"] == "mouseWheel";
             let _ = ops::input(workspace, tab, method, params).await;
+            if pace {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
         }
     });
 }
 
+fn queue_input(waiting: &mut VecDeque<((String, String, String), Value)>, (workspace, tab, method, params): InputMessage) {
+    input_queue::push(waiting, (workspace, tab, method), params);
+}
+
+/// How far one "line" of a mouse wheel scrolls the page. Windows and Linux report three lines
+/// a notch, which browsers there scroll by about 100 pixels.
+const WHEEL_LINE_PX: f32 = if cfg!(target_os = "macos") { 16.0 } else { 100.0 / 3.0 };
+
 fn cdp_modifiers(m: &Modifiers) -> u32 {
     (m.alt as u32) | ((m.control as u32) << 1) | ((m.platform as u32) << 2) | ((m.shift as u32) << 3)
+}
+
+const MAC: bool = cfg!(target_os = "macos");
+
+#[derive(Debug, PartialEq)]
+enum Shortcut {
+    Copy,
+    Paste,
+    /// A Chromium editing command.
+    Edit(&'static str),
+}
+
+/// The clipboard or editing shortcut a key press is: ⌘ on macOS, Ctrl elsewhere (never with
+/// Alt, which is AltGr typing).
+fn edit_shortcut(key: &str, m: &Modifiers, mac: bool) -> Option<Shortcut> {
+    if !(if mac { m.platform } else { m.control && !m.alt && !m.platform }) {
+        return None;
+    }
+    // Ctrl+Shift+C and the like are other things off macOS.
+    let plain = mac || !m.shift;
+    Some(match key {
+        "c" if plain => Shortcut::Copy,
+        "v" => Shortcut::Paste,
+        "a" if plain => Shortcut::Edit("selectAll"),
+        "x" if plain => Shortcut::Edit("cut"),
+        "z" => Shortcut::Edit(if m.shift { "redo" } else { "undo" }),
+        "y" if !mac && !m.shift => Shortcut::Edit("redo"),
+        _ => return None,
+    })
 }
 
 /// CDP `key`, `code` and virtual-key code for a GPUI key name.
@@ -1694,7 +1739,9 @@ impl BrowserPanel {
         let m = stroke.modifiers;
         let typed = stroke.key_char.as_deref();
         let (key, code, vk) = cdp_key(&stroke.key, typed);
-        let modifiers = cdp_modifiers(&m);
+        // AltGr arrives as Ctrl+Alt on Windows: with a character, it's typing, not a shortcut.
+        let alt_gr = !MAC && m.control && m.alt && typed.is_some();
+        let modifiers = cdp_modifiers(&m) & if alt_gr { !3 } else { !0 };
         let base = json!({ "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers });
         let mut params = base.clone();
         if !down {
@@ -1726,24 +1773,31 @@ impl BrowserPanel {
             cx.stop_propagation();
             return;
         }
-        if m.platform {
-            let k = event.keystroke.key.as_str();
-            match k {
-                "c" => self.copy_selection(cx),
-                "v" => self.paste(cx),
-                "a" | "x" | "z" => {
-                    let command = match k {
-                        "a" => "selectAll",
-                        "x" => "cut",
-                        _ if m.shift => "redo",
-                        _ => "undo",
-                    };
-                    let (key, code, vk) = cdp_key(k, None);
-                    self.send("Input.dispatchKeyEvent", json!({ "type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": cdp_modifiers(&m), "commands": [command] }));
+        if let Some(shortcut) = edit_shortcut(&event.keystroke.key, &m, MAC) {
+            let (key, code, vk) = cdp_key(&event.keystroke.key, None);
+            let mut params = json!({ "type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": cdp_modifiers(&m) });
+            match shortcut {
+                Shortcut::Copy => self.copy_selection(None, cx),
+                Shortcut::Paste => self.paste(cx),
+                Shortcut::Edit(command) => {
+                    // macOS pages need telling what the keys mean; elsewhere Chromium knows,
+                    // and being told too could do it twice.
+                    if MAC {
+                        params["commands"] = json!([command]);
+                    }
+                    // The page's own cut only reaches headless Chromium's clipboard: copy first.
+                    if command == "cut" {
+                        self.copy_selection(Some(params), cx);
+                    } else {
+                        self.send("Input.dispatchKeyEvent", params);
+                    }
                 }
-                _ => return,
             }
             cx.stop_propagation();
+            return;
+        }
+        // The Windows/Super key's combinations are the system's.
+        if m.platform {
             return;
         }
         self.key(true, &event.keystroke);
@@ -1883,9 +1937,12 @@ impl BrowserPanel {
         Some(deferred(backdrop).with_priority(2).into_any_element())
     }
 
-    fn copy_selection(&self, cx: &mut Context<Self>) {
+    /// Copies the page's selection to the clipboard, then sends the key event `then`.
+    fn copy_selection(&self, then: Option<Value>, cx: &mut Context<Self>) {
         let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        let input = self.input.clone();
         cx.spawn(async move |_, cx| {
+            let to = (workspace.clone(), tab.clone());
             let text = tauri::async_runtime::spawn(async move {
                 ops::selection(workspace, tab).await
             })
@@ -1894,6 +1951,9 @@ impl BrowserPanel {
                 if !text.is_empty() {
                     cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
                 }
+            }
+            if let Some(params) = then {
+                let _ = input.try_send((to.0, to.1, "Input.dispatchKeyEvent".into(), params));
             }
         })
         .detach();
@@ -2732,7 +2792,7 @@ impl Render for BrowserPanel {
                     if this.select_menu.is_some() {
                         return;
                     }
-                    let delta = e.delta.pixel_delta(px(16.0));
+                    let delta = e.delta.pixel_delta(px(WHEEL_LINE_PX));
                     let (x, y) = this.page_point(e.position);
                     // The element under the pointer changes as the page scrolls: look again once it has.
                     if this.picking {
@@ -2830,8 +2890,29 @@ impl Render for BrowserPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenMode, OpenPlan, Tab, cdp_key, exact_tab, favicon_image, normalize_url, page_rect, plan_open_tab, related_tab, resolve_shown_workspace, visible_tab_groups};
-    use gpui_kit::{Bounds, point, px, size};
+    #[test]
+    fn editing_shortcuts_per_platform() {
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        let cmd = Modifiers { platform: true, ..Default::default() };
+        let shift = |m: Modifiers| Modifiers { shift: true, ..m };
+        for (key, want) in [("c", Shortcut::Copy), ("v", Shortcut::Paste), ("x", Shortcut::Edit("cut")), ("a", Shortcut::Edit("selectAll")), ("z", Shortcut::Edit("undo"))] {
+            assert_eq!(edit_shortcut(key, &ctrl, false).as_ref(), Some(&want));
+            assert_eq!(edit_shortcut(key, &cmd, true).as_ref(), Some(&want));
+            assert_eq!(edit_shortcut(key, &cmd, false), None);
+            assert_eq!(edit_shortcut(key, &ctrl, true), None);
+            // AltGr (Ctrl+Alt) types characters.
+            assert_eq!(edit_shortcut(key, &Modifiers { alt: true, ..ctrl }, false), None);
+        }
+        assert_eq!(edit_shortcut("y", &ctrl, false), Some(Shortcut::Edit("redo")));
+        assert_eq!(edit_shortcut("z", &shift(ctrl), false), Some(Shortcut::Edit("redo")));
+        assert_eq!(edit_shortcut("z", &shift(cmd), true), Some(Shortcut::Edit("redo")));
+        assert_eq!(edit_shortcut("y", &cmd, true), None);
+        assert_eq!(edit_shortcut("c", &shift(ctrl), false), None);
+        assert_eq!(edit_shortcut("k", &ctrl, false), None);
+    }
+
+    use super::{OpenMode, OpenPlan, Shortcut, Tab, cdp_key, edit_shortcut, exact_tab, favicon_image, normalize_url, page_rect, plan_open_tab, related_tab, resolve_shown_workspace, visible_tab_groups};
+    use gpui_kit::{Bounds, Modifiers, point, px, size};
     use std::collections::HashMap;
 
     #[test]
