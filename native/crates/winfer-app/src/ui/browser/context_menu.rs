@@ -4,7 +4,7 @@
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    ParentElement, Pixels, Point, Styled, Window, deferred, div, px,
 };
 use serde::Deserialize;
 

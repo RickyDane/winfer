@@ -9,7 +9,7 @@ pub mod shortcuts;
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
 use selection::ClickTracker;
-use shortcuts::{MAC, Shortcut, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut};
+use shortcuts::{MAC, NavAction, Shortcut, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut, nav_shortcut};
 use crate::backend;
 use crate::model::{AppState, View};
 use crate::terminal::SESSIONS;
@@ -32,7 +32,8 @@ use winfer_backend::browser::{self, BrowserManager};
 use winfer_backend::browser::inspect::PickHover;
 use winfer_core::input_queue;
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Tab {
     pub id: String,
     pub url: String,
@@ -40,6 +41,14 @@ pub struct Tab {
     /// The page's icon as a data URL ("" until it loaded, or if it has none).
     #[serde(default)]
     pub favicon: String,
+    /// True while the tab's top-level frame is loading.
+    #[serde(default)]
+    pub loading: bool,
+    /// Present from newer backends/servers; `None` from older servers (keep buttons enabled).
+    #[serde(default)]
+    pub can_go_back: Option<bool>,
+    #[serde(default)]
+    pub can_go_forward: Option<bool>,
 }
 
 /// The phone size of the mobile view.
@@ -344,6 +353,32 @@ pub(crate) mod ops {
         }
         let app = app();
         browser::browser_history(app.clone(), app.state::<BrowserManager>(), ws, tab, delta).await
+    }
+
+    pub async fn reload(ws: String, tab: String, ignore_cache: bool) -> Res<()> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "reload", json!({"tab": tab, "ignoreCache": ignore_cache})).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.contains("can't reload") => {
+                    return remote::call(&ws, "history", json!({"tab": tab, "delta": 0})).await.map(drop);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        browser::browser_reload(app.clone(), app.state::<BrowserManager>(), ws, tab, ignore_cache).await
+    }
+
+    pub async fn stop_loading(ws: String, tab: String) -> Res<()> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "stopLoading", json!({"tab": tab})).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.contains("can't stopLoading") => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        browser::browser_stop_loading(app.clone(), app.state::<BrowserManager>(), ws, tab).await
     }
 
     /// One input event; a server's isn't answered (pointer moves come many a second).
@@ -1229,9 +1264,15 @@ impl BrowserPanel {
             .detach();
         }
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter address"));
-        cx.subscribe_in(&address, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_address(cx);
+        cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    this.submit_address(window, cx);
+                }
+                InputEvent::Focus => {
+                    input.update(cx, |i, cx| i.select_all(window, cx));
+                }
+                _ => {}
             }
         })
         .detach();
@@ -2186,7 +2227,18 @@ impl BrowserPanel {
         }
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle_nav_action(&mut self, action: NavAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            NavAction::Back => self.history(-1),
+            NavAction::Forward => self.history(1),
+            NavAction::Reload => self.reload(false, cx),
+            NavAction::HardReload => self.reload(true, cx),
+            NavAction::Stop => self.stop_loading(),
+            NavAction::FocusAddress => self.focus_address(window, cx),
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.select_menu.is_some() {
             self.menu_key(&event.keystroke.key, cx);
             cx.stop_propagation();
@@ -2201,6 +2253,16 @@ impl BrowserPanel {
         let m = event.keystroke.modifiers;
         if self.picking && event.keystroke.key == "escape" {
             self.toggle_pick(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape" && !m.platform && !m.control && !m.alt && self.active().is_some_and(|(_, t)| t.loading) {
+            self.stop_loading();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(action) = nav_shortcut(&event.keystroke.key, &m, MAC) {
+            self.handle_nav_action(action, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -2450,9 +2512,21 @@ impl BrowserPanel {
         .detach();
     }
 
-    fn submit_address(&mut self, cx: &mut Context<Self>) {
+    fn submit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = normalize_url(self.address.read(cx).value().as_ref());
+        self.focus.focus(window, cx);
         self.navigate(url, cx);
+    }
+
+    /// Restores the active tab's URL in the address bar and returns keyboard focus to the page.
+    fn restore_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self
+            .active()
+            .map(|(_, t)| if t.url == "about:blank" { String::new() } else { t.url.clone() })
+            .unwrap_or_default();
+        self.address.update(cx, |input, cx| input.set_value(url, window, cx));
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     /// Shows `url` in the current tab (opening the panel's browser if needed).
@@ -2627,16 +2701,29 @@ impl BrowserPanel {
     /// Back, forward, or (0) reload.
     pub fn go(&mut self, delta: i64, cx: &mut Context<Self>) {
         if delta == 0 {
-            if let Some(url) = self.active().map(|(_, t)| t.url.clone()) {
-                self.navigate(url, cx);
-            }
+            self.reload(false, cx);
         } else {
             self.history(delta);
         }
     }
 
+    pub fn reload(&mut self, ignore_cache: bool, _cx: &mut Context<Self>) {
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        tauri::async_runtime::spawn(async move {
+            let _ = ops::reload(workspace, tab, ignore_cache).await;
+        });
+    }
+
+    pub fn stop_loading(&self) {
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        tauri::async_runtime::spawn(async move {
+            let _ = ops::stop_loading(workspace, tab).await;
+        });
+    }
+
     pub fn focus_address(&self, window: &mut Window, cx: &mut App) {
         self.address.read(cx).focus_handle(cx).focus(window, cx);
+        self.address.update(cx, |input, cx| input.select_all(window, cx));
     }
 
     fn history(&self, delta: i64) {
@@ -2755,7 +2842,16 @@ impl BrowserPanel {
             for tab in tabs {
                 let is_active = shown_workspace.as_deref() == Some(workspace.as_str()) && active.as_ref() == Some(&tab.id);
                 let agent = self.agent_tabs.get(&tab.id).is_some_and(|at| now.duration_since(*at) < AGENT_LINGER);
-                let icon: AnyElement = if let Some(image) = self.favicon(&tab, dark) {
+                let icon: AnyElement = if tab.loading {
+                    div()
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(8.0)).rounded_full().bg(c.accent))
+                        .into_any_element()
+                } else if let Some(image) = self.favicon(&tab, dark) {
                     img(image).size(px(14.0)).flex_shrink_0().rounded(px(3.0)).into_any_element()
                 } else {
                     Icon::new(IconName::Globe).size(px(13.0)).text_color(c.subtle).into_any_element()
@@ -2819,7 +2915,11 @@ impl BrowserPanel {
         let certs_off = self.workspace.as_ref().is_some_and(|w| self.invalid_certs.contains(w));
         let sized = self.active().is_some_and(|(_, t)| self.sizes.contains_key(&t.id));
         let errors = self.active().map_or(0, |(_, t)| self.console.get(&t.id).map_or(0, |l| l.iter().filter(|e| e.level == "error").count()));
-        let url = self.active().map(|(_, t)| t.url.clone()).unwrap_or_default();
+        let active_tab = self.active().map(|(_, t)| t);
+        let loading = active_tab.is_some_and(|t| t.loading);
+        let can_back = active_tab.and_then(|t| t.can_go_back).unwrap_or(true);
+        let can_forward = active_tab.and_then(|t| t.can_go_forward).unwrap_or(true);
+        let url = active_tab.map(|t| t.url.clone()).unwrap_or_default();
         let local = url.contains("://localhost") || url.contains("://127.0.0.1") || url.contains("://0.0.0.0");
         let (sec_icon, sec_color, sec_tip) = if url.starts_with("https://") {
             (IconName::Lock, c.success, "Secure connection")
@@ -2836,7 +2936,18 @@ impl BrowserPanel {
             .hover(move |d| d)
             .child(div().id("connection").size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().text_color(sec_color)
                 .tooltip(tip(sec_tip)).child(Icon::new(sec_icon).size(px(12.0))))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.address).appearance(false).small()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape" && !e.keystroke.modifiers.platform && !e.keystroke.modifiers.control && !e.keystroke.modifiers.alt {
+                            this.restore_address(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Input::new(&self.address).appearance(false).small()),
+            )
             .child(
                 div().id("tls").flex_shrink_0().rounded_full().px_1p5().py_0p5().text_size(px(10.0)).cursor_pointer()
                     .text_color(if certs_off { c.danger } else { c.subtle }).when(certs_off, |d| d.bg(Hsla { a: 0.14, ..c.danger }))
@@ -2855,13 +2966,37 @@ impl BrowserPanel {
             .px_2()
             .py(px(7.0))
             .bg(c.raised)
-            .child(button("back", IconName::ArrowLeft, false).tooltip(tip("Back")).on_click(cx.listener(|this, _, _, _| this.history(-1))))
-            .child(button("forward", IconName::ArrowRight, false).tooltip(tip("Forward")).on_click(cx.listener(|this, _, _, _| this.history(1))))
-            .child(button("reload", IconName::RotateCw, false).tooltip(tip("Reload")).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(url) = this.active().map(|(_, t)| t.url.clone()) {
-                    this.navigate(url, cx);
-                }
-            })))
+            .child(
+                button("back", IconName::ArrowLeft, false)
+                    .when(!can_back, |d| d.opacity(0.35))
+                    .tooltip(tip("Back"))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        if can_back {
+                            this.history(-1);
+                        }
+                    })),
+            )
+            .child(
+                button("forward", IconName::ArrowRight, false)
+                    .when(!can_forward, |d| d.opacity(0.35))
+                    .tooltip(tip("Forward"))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        if can_forward {
+                            this.history(1);
+                        }
+                    })),
+            )
+            .child(
+                button("reload", if loading { IconName::X } else { IconName::RotateCw }, false)
+                    .tooltip(tip(if loading { "Stop loading" } else { "Reload" }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if loading {
+                            this.stop_loading();
+                        } else {
+                            this.reload(false, cx);
+                        }
+                    })),
+            )
             .child(omni)
             .child(button("pick", IconName::MousePointer2, self.picking).tooltip(tip("Pick an element and send it to the agent")).on_click(cx.listener(|this, _, _, cx| this.toggle_pick(cx))))
             .child(button("console", IconName::Code, self.console_open).tooltip(tip("Console and network errors")).on_click(cx.listener(|this, _, _, cx| {
@@ -3300,6 +3435,14 @@ impl Render for BrowserPanel {
                         this.mouse("mouseReleased", e.position, "right", 1, &e.modifiers);
                     }
                 }))
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.history(-1);
+                }))
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.history(1);
+                }))
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                     if let Some(d) = this.size_drag {
                         let delta = e.position - d.start;
@@ -3412,12 +3555,16 @@ impl Render for BrowserPanel {
                 })
                 .into_any_element()
         };
+        let loading = self.active().is_some_and(|(_, t)| t.loading);
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, &theme_id, cx))
             .child(self.render_toolbar(c, cx))
+            .when(loading, |d| {
+                d.child(div().h(px(2.0)).w_full().flex_shrink_0().bg(Hsla { a: 0.25, ..c.accent }).child(div().h_full().w_1_2().bg(c.accent)))
+            })
             .children(self.render_agent_bar(c))
             .when(certs_off || self.cert_prompt, |d| d.child(
                 div().flex_shrink_0().px_3().py_2().flex().flex_wrap().items_center().gap_2().text_size(px(11.0)).text_color(c.danger).bg(Hsla { a: 0.1, ..c.danger })
@@ -3469,7 +3616,7 @@ mod tests {
 
     #[test]
     fn related_tabs_match_by_site() {
-        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), title: String::new(), favicon: String::new() };
+        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), ..Default::default() };
         let tabs = vec![tab("a", "http://127.0.0.1:5173/x"), tab("b", "https://example.com/docs/a"), tab("c", "https://www.example.com/docs/b/c")];
         assert_eq!(related_tab(&tabs, "http://localhost:5173/y").unwrap().id, "a");
         assert_eq!(related_tab(&tabs, "https://example.com/docs/b/d").unwrap().id, "c");
@@ -3478,7 +3625,7 @@ mod tests {
 
     #[test]
     fn exact_tabs_match_normalized_pages() {
-        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), title: String::new(), favicon: String::new() };
+        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), ..Default::default() };
         let tabs = vec![
             tab("root", "https://example.com/"),
             tab("docs", "https://example.com/docs/"),
@@ -3503,7 +3650,7 @@ mod tests {
 
     #[test]
     fn plan_open_tab_reuses_exact_or_falls_back() {
-        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), title: String::new(), favicon: String::new() };
+        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), ..Default::default() };
         let tabs = vec![tab("a", "https://example.com/docs/"), tab("blank", "about:blank")];
         assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://example.com/docs#sec", OpenMode::ReuseExact), OpenPlan::Focus("a".into()));
         assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://example.com/other", OpenMode::ReuseExact), OpenPlan::New);
@@ -3556,7 +3703,7 @@ mod tests {
 
     #[test]
     fn overview_shows_all_tabs_and_workspace_view_limits_to_active() {
-        let tab = |id: &str| Tab { id: id.into(), url: "https://example.com".into(), title: id.into(), favicon: String::new() };
+        let tab = |id: &str| Tab { id: id.into(), url: "https://example.com".into(), title: id.into(), ..Default::default() };
         let workspaces: Vec<(String, String)> = vec![("ws-a".into(), "Alpha".into()), ("ws-b".into(), "Beta".into()), ("ws-c".into(), "Gamma".into())];
         let ids: Vec<String> = workspaces.iter().map(|(id, _)| id.clone()).collect();
         let mut tabs = HashMap::new();

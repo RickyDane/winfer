@@ -18,6 +18,53 @@ pub enum Shortcut {
     Edit(&'static str),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavAction {
+    Back,
+    Forward,
+    Reload,
+    HardReload,
+    Stop,
+    FocusAddress,
+}
+
+/// Platform navigation and address-bar shortcuts:
+/// - macOS: ⌘R / ⌘⇧R (reload / hard reload), ⌘. (stop), ⌘[ / ⌘] (back / forward), ⌘L (address bar)
+/// - Win/Linux: Ctrl+R / F5 / Ctrl+Shift+R / Ctrl+F5 (reload / hard reload), Alt+Left / Alt+Right
+///   (back / forward), Ctrl+L / Alt+D / F6 (address bar)
+pub fn nav_shortcut(key: &str, m: &Modifiers, mac: bool) -> Option<NavAction> {
+    let k = key.to_ascii_lowercase();
+    if primary_mod(m, mac) {
+        match k.as_str() {
+            "r" => return Some(if m.shift { NavAction::HardReload } else { NavAction::Reload }),
+            "l" if !m.shift => return Some(NavAction::FocusAddress),
+            "[" if mac && !m.shift => return Some(NavAction::Back),
+            "]" if mac && !m.shift => return Some(NavAction::Forward),
+            "." if mac && !m.shift => return Some(NavAction::Stop),
+            _ => {}
+        }
+    }
+    if !mac {
+        if m.alt && !m.control && !m.platform && !m.shift {
+            match k.as_str() {
+                "left" => return Some(NavAction::Back),
+                "right" => return Some(NavAction::Forward),
+                "d" => return Some(NavAction::FocusAddress),
+                _ => {}
+            }
+        }
+        if !m.alt && !m.platform {
+            if k == "f5" {
+                return Some(if m.control || m.shift { NavAction::HardReload } else { NavAction::Reload });
+            }
+            if k == "f6" && !m.control && !m.shift {
+                return Some(NavAction::FocusAddress);
+            }
+        }
+    }
+    None
+}
+
 /// True when the primary browser modifier is held (⌘ on macOS, Ctrl elsewhere) and NOT AltGr
 /// (Ctrl+Alt on non-macOS).
 pub fn primary_mod(m: &Modifiers, mac: bool) -> bool {
@@ -82,7 +129,7 @@ pub fn browser_owns_keystroke(k: &Keystroke, mac: bool) -> bool {
     if is_alt_gr(&m, k.key_char.as_deref(), mac) {
         return true;
     }
-    edit_shortcut(&k.key, &m, mac).is_some()
+    edit_shortcut(&k.key, &m, mac).is_some() || nav_shortcut(&k.key, &m, mac).is_some()
 }
 
 /// CDP `key`, `code` and virtual-key code for a GPUI key name.
@@ -252,5 +299,28 @@ mod tests {
         assert!(!browser_owns_keystroke(&ks("b", Modifiers { shift: true, ..cmd }), true));
         assert!(!browser_owns_keystroke(&ks("u", Modifiers { shift: true, ..cmd }), true));
         assert!(!browser_owns_keystroke(&ks(",", cmd), true));
+    }
+
+    #[test]
+    fn nav_shortcuts_match_platform_conventions() {
+        let cmd = Modifiers { platform: true, ..Default::default() };
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let plain = Modifiers::default();
+        assert_eq!(nav_shortcut("r", &cmd, true), Some(NavAction::Reload));
+        assert_eq!(nav_shortcut("r", &Modifiers { shift: true, ..cmd }, true), Some(NavAction::HardReload));
+        assert_eq!(nav_shortcut("[", &cmd, true), Some(NavAction::Back));
+        assert_eq!(nav_shortcut("]", &cmd, true), Some(NavAction::Forward));
+        assert_eq!(nav_shortcut(".", &cmd, true), Some(NavAction::Stop));
+        assert_eq!(nav_shortcut("l", &cmd, true), Some(NavAction::FocusAddress));
+
+        assert_eq!(nav_shortcut("r", &ctrl, false), Some(NavAction::Reload));
+        assert_eq!(nav_shortcut("f5", &plain, false), Some(NavAction::Reload));
+        assert_eq!(nav_shortcut("f5", &ctrl, false), Some(NavAction::HardReload));
+        assert_eq!(nav_shortcut("left", &alt, false), Some(NavAction::Back));
+        assert_eq!(nav_shortcut("right", &alt, false), Some(NavAction::Forward));
+        assert_eq!(nav_shortcut("d", &alt, false), Some(NavAction::FocusAddress));
+        assert_eq!(nav_shortcut("f6", &plain, false), Some(NavAction::FocusAddress));
+        assert_eq!(nav_shortcut("l", &ctrl, false), Some(NavAction::FocusAddress));
     }
 }

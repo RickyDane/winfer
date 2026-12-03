@@ -44,6 +44,11 @@ pub struct Tab {
     title: String,
     /// The page's icon URL, read from the page when it loads ("" until then, or if it has none).
     favicon: String,
+    /// True while the tab's top-level frame is loading.
+    loading: bool,
+    /// Whether back/forward navigation is available in this tab's history.
+    can_go_back: bool,
+    can_go_forward: bool,
 }
 
 /// Icons fetched so far, by URL: their data URL, or None if there was none to get.
@@ -558,6 +563,9 @@ impl Instance {
                     url: info["url"].as_str().unwrap_or_default().into(),
                     title: info["title"].as_str().unwrap_or_default().into(),
                     favicon: String::new(),
+                    loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
                     id: id.clone(),
                 };
                 // Attach to every page right away so its console errors are captured
@@ -577,8 +585,11 @@ impl Instance {
                     let mut tabs = self.tabs.lock().unwrap();
                     match tabs.iter_mut().find(|t| t.id == id) {
                         Some(existing) => {
-                            // Keep the icon until the next page load reads it again.
+                            // Keep the icon and navigation/loading flags until page events update them.
                             tab.favicon = std::mem::take(&mut existing.favicon);
+                            tab.loading = existing.loading;
+                            tab.can_go_back = existing.can_go_back;
+                            tab.can_go_forward = existing.can_go_forward;
                             *existing = tab;
                         }
                         None => tabs.push(tab),
@@ -660,6 +671,64 @@ impl Instance {
                 if let Some(target) = target {
                     self.record_console(&target, entry);
                 }
+            }
+            // Top-level frame loading state & navigation history updates.
+            "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
+                let Some(session) = event.session_id.clone() else { return };
+                let frame_id = event.params["frameId"].as_str().unwrap_or_default();
+                let target = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, s)| s.as_str() == session)
+                    .map(|(t, _)| t.clone());
+                let Some(target) = target else { return };
+                if !frame_id.is_empty() && frame_id != target {
+                    return;
+                }
+                let is_loading = event.method == "Page.frameStartedLoading";
+                let changed = {
+                    let mut tabs = self.tabs.lock().unwrap();
+                    match tabs.iter_mut().find(|t| t.id == target) {
+                        Some(tab) if tab.loading != is_loading => {
+                            tab.loading = is_loading;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
+                    self.emit_tabs();
+                }
+                if !is_loading {
+                    let instance = self.clone();
+                    tauri::async_runtime::spawn(async move { instance.refresh_history_state(&session, &target).await });
+                }
+            }
+            "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
+                let Some(session) = event.session_id.clone() else { return };
+                let is_subframe = event.method == "Page.frameNavigated"
+                    && event.params["frame"]["parentId"].as_str().is_some();
+                if is_subframe {
+                    return;
+                }
+                let target = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, s)| s.as_str() == session)
+                    .map(|(t, _)| t.clone());
+                let Some(target) = target else { return };
+                if event.method == "Page.navigatedWithinDocument" {
+                    let frame_id = event.params["frameId"].as_str().unwrap_or_default();
+                    if !frame_id.is_empty() && frame_id != target {
+                        return;
+                    }
+                }
+                let instance = self.clone();
+                tauri::async_runtime::spawn(async move { instance.refresh_history_state(&session, &target).await });
             }
             // A page (re)loaded: read its icon, early at DOMContentLoaded and again once scripts ran.
             "Page.domContentEventFired" | "Page.loadEventFired" => {
@@ -1133,6 +1202,35 @@ impl Instance {
             })
             .await?;
         Ok(session.clone())
+    }
+
+    /// Refreshes `can_go_back` / `can_go_forward` for `target` from Chrome's navigation history.
+    async fn refresh_history_state(self: &Arc<Self>, session: &str, target: &str) {
+        let Some(cdp) = self.live_cdp() else { return };
+        let Ok(history) = cdp
+            .call("Page.getNavigationHistory", json!({}), Some(session))
+            .await
+        else {
+            return;
+        };
+        let idx = history["currentIndex"].as_i64().unwrap_or(0);
+        let len = history["entries"].as_array().map_or(0, Vec::len) as i64;
+        let can_back = idx > 0;
+        let can_fwd = idx + 1 < len;
+        let changed = {
+            let mut tabs = self.tabs.lock().unwrap();
+            match tabs.iter_mut().find(|t| t.id == target) {
+                Some(tab) if tab.can_go_back != can_back || tab.can_go_forward != can_fwd => {
+                    tab.can_go_back = can_back;
+                    tab.can_go_forward = can_fwd;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.emit_tabs();
+        }
     }
 
     /// Reads the icon of the page behind `session` and, if it changed, updates its tab.
@@ -1638,7 +1736,15 @@ pub async fn browser_open(
         // A new context has no tab yet (a browser of its own would have opened one).
         let id = log::check(&format!("[{workspace_id}] first tab"), instance.open_tab("about:blank").await)?;
         if !instance.has_tab(&id) {
-            instance.tabs.lock().unwrap().push(Tab { id, url: "about:blank".into(), title: String::new(), favicon: String::new() });
+            instance.tabs.lock().unwrap().push(Tab {
+                id,
+                url: "about:blank".into(),
+                title: String::new(),
+                favicon: String::new(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            });
         }
     }
     {
@@ -1651,6 +1757,9 @@ pub async fn browser_open(
                     url: info["url"].as_str().unwrap_or_default().into(),
                     title: info["title"].as_str().unwrap_or_default().into(),
                     favicon: String::new(),
+                    loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
                 });
             }
         }
@@ -1894,6 +2003,41 @@ pub async fn browser_navigate(
         log::warning!("[{workspace_id}] tab {} didn't load {url}: {error}", short(&target_id));
     }
     Ok(())
+}
+
+/// Reloads a tab, optionally bypassing the cache (hard reload).
+pub async fn browser_reload(
+    app: AppHandle,
+    manager: State<'_, BrowserManager>,
+    workspace_id: String,
+    target_id: String,
+    ignore_cache: bool,
+) -> Res<()> {
+    let instance = instance(&app, &manager, &workspace_id).await?;
+    let shown = instance.screencast.lock().unwrap().as_ref().is_some_and(|sc| sc.target_id == target_id);
+    if shown {
+        instance.front_shown_tab().await;
+    }
+    let what = format!("[{workspace_id}] reload (ignore_cache={ignore_cache}) tab {}", short(&target_id));
+    log::check(
+        &what,
+        instance
+            .call_target(&target_id, "Page.reload", json!({ "ignoreCache": ignore_cache }))
+            .await,
+    )
+    .map(drop)
+}
+
+/// Stops an in-progress page load in a tab.
+pub async fn browser_stop_loading(
+    app: AppHandle,
+    manager: State<'_, BrowserManager>,
+    workspace_id: String,
+    target_id: String,
+) -> Res<()> {
+    let instance = instance(&app, &manager, &workspace_id).await?;
+    let what = format!("[{workspace_id}] stop loading tab {}", short(&target_id));
+    log::check(&what, instance.call_target(&target_id, "Page.stopLoading", json!({})).await).map(drop)
 }
 
 /// Back (-1), forward (+1) or reload (0).
