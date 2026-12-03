@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::backend::{self, Kind, Opts};
 use super::config::{self, Config};
-use super::event::{Cmd, Decision, Ev, Mode, Todo, UserMsg};
+use super::event::{Cmd, Decision, Ev, Events, Mode, Todo, UserMsg};
 use super::handoff::{self, HandoffContext};
 use super::session::{self, Entry, PendingHandoff, Saved};
 use super::tui::app::{hook, mentions, project_files, Launch};
@@ -44,7 +44,11 @@ struct Serve {
     ultracode: bool,
     system: Option<String>,
     handle: Option<backend::Handle>,
+    /// [`backend::start`]; tests put a stand-in here.
+    starter: fn(Kind, Opts, Events) -> backend::Handle,
     generation: u64,
+    /// The backend's process ended: it takes no more commands (see [`Serve::revive`]).
+    exited: bool,
     saved: Saved,
     /// Assistant messages by id: their entry in `saved.transcript`.
     assistant: HashMap<String, usize>,
@@ -119,7 +123,8 @@ impl Serve {
         // Which account it runs on, if its agent has accounts (empty: not an account's agent).
         let account = opts.account.as_deref().unwrap_or_default();
         out(&json!({ "type": "account", "id": account, "label": if account.is_empty() { String::new() } else { crate::accounts::label(account) } }));
-        self.handle = Some(backend::start(self.kind, opts, etx));
+        self.handle = Some((self.starter)(self.kind, opts, etx));
+        self.exited = false;
         self.busy = false;
     }
 
@@ -129,7 +134,24 @@ impl Serve {
         }
     }
 
+    /// Starts the backend again if its process ended (out of quota, a crash, a failed start):
+    /// a command sent to the dead one would vanish without a turn or an error. If it ends again,
+    /// that shows why.
+    fn revive(&mut self) {
+        if !self.exited {
+            return;
+        }
+        // It never named its conversation, so there's none to resume: carry the chat over.
+        if lost_conversation(&self.saved, false) {
+            self.saved.pending_handoff = Some(PendingHandoff { from_spec: self.spec(), from_actual: None, to_spec: self.spec(), marker_index: None });
+        }
+        self.start_backend(self.saved.backend_session.clone());
+        // Clears the UI's "stopped" state.
+        self.ready();
+    }
+
     fn compact(&mut self) {
+        self.revive();
         self.compacting = true;
         self.busy = true;
         self.send(Cmd::Compact);
@@ -444,6 +466,7 @@ impl Serve {
                 self.send(if self.busy { Cmd::Steer(cmd) } else { Cmd::Send(cmd) });
             }
             Ev::Exited(_) => {
+                self.exited = true;
                 self.busy = false;
                 self.compacting = false;
                 self.pending.clear();
@@ -630,6 +653,7 @@ impl Serve {
                     Ok(paths) => s("text") + &paths.iter().map(|p| format!("\n@\"{}\"", p.to_string_lossy().replace('"', "\\\""))).collect::<String>(),
                     Err(e) => { out(&json!({ "type": "error", "text": format!("Couldn't attach files: {e}") })); return; }
                 };
+                self.revive();
                 let n = images.len();
                 // `@path` mentions, as in the TUI: images attach, text files inline for ChatGPT.
                 let full = text.clone() + &mentions(&self.cwd, self.kind, &text, &mut images);
@@ -771,7 +795,10 @@ impl Serve {
                     hook("session_start", json!({ "session_id": self.saved.id }));
                 }
             }
-            "undo" => self.send(Cmd::Undo { files: v.get("files").and_then(Value::as_bool).unwrap_or(true) }),
+            "undo" => {
+                self.revive();
+                self.send(Cmd::Undo { files: v.get("files").and_then(Value::as_bool).unwrap_or(true) });
+            }
             "stop_task" => self.send(Cmd::StopTask(s("id"))),
             "new" => {
                 self.pending.clear();
@@ -880,7 +907,9 @@ pub fn run(launch: Launch) -> i32 {
         ultracode: false,
         system: launch.system.clone(),
         handle: None,
+        starter: backend::start,
         generation: 0,
+        exited: false,
         saved: Saved::default(),
         assistant: HashMap::new(),
         tools: HashMap::new(),
@@ -996,7 +1025,9 @@ mod tests {
             ultracode: false,
             system: None,
             handle: None,
+            starter: backend::start,
             generation: 0,
+            exited: false,
             saved: Saved { id: "test-handoff".into(), cwd: std::env::temp_dir().to_string_lossy().into_owned(), model: "claude/fable".into(), ..Default::default() },
             assistant: HashMap::new(),
             tools: HashMap::new(),
@@ -1009,6 +1040,70 @@ mod tests {
             tool_notes: HashMap::new(),
             origin_session: None,
         }
+    }
+
+    /// A backend like Antigravity: out of quota on `claude-opus-5-5`, where its first message ends
+    /// the process; any other model answers.
+    fn quota_backend(_: Kind, opts: Opts, events: Events) -> backend::Handle {
+        backend::Handle::fake(move |rx| {
+            for msg in rx {
+                let backend::In::Cmd(Cmd::Send(msg)) = msg else { continue };
+                let _ = events.send(Ev::TurnStart);
+                if opts.model == "claude-opus-5-5" {
+                    let _ = events.send(Ev::Exited("Antigravity stopped: error: Third-party quota reached.".into()));
+                    return;
+                }
+                let _ = events.send(Ev::Notice(format!("got {}", msg.text)));
+            }
+        })
+    }
+
+    /// Feeds the backend's events to `s` until one matches, as the main loop does.
+    fn pump(s: &mut Serve, rx: &std::sync::mpsc::Receiver<In>, until: impl Fn(&Ev) -> bool) -> Ev {
+        loop {
+            let In::Ev(generation, ev) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the message was swallowed") else { continue };
+            if generation != s.generation {
+                continue;
+            }
+            let hit = until(&ev).then(|| ev.clone());
+            s.on_event(ev);
+            if let Some(ev) = hit {
+                return ev;
+            }
+        }
+    }
+
+    fn out_of_quota(id: &str) -> (Serve, std::sync::mpsc::Receiver<In>) {
+        let (tx, rx) = channel();
+        let mut s = test_serve();
+        (s.tx, s.starter, s.kind, s.model) = (tx, quota_backend, Kind::Agy, "claude-opus-5-5".into());
+        (s.saved.id, s.saved.model) = (id.into(), "agy/claude-opus-5-5".into());
+        s.start_backend(None);
+        s.on_line(r#"{"type":"send","text":"Overhaul the browser"}"#);
+        pump(&mut s, &rx, |ev| matches!(ev, Ev::Exited(_)));
+        (s, rx)
+    }
+
+    #[test]
+    fn a_message_after_a_quota_stop_and_model_switch_starts_a_turn() {
+        let (mut s, rx) = out_of_quota("test-quota-switch");
+        s.on_line(r#"{"type":"set_model","model":"agy/gemini-4-neon"}"#);
+        s.on_line(r#"{"type":"send","text":"Continue"}"#);
+        let Ev::Notice(got) = pump(&mut s, &rx, |ev| matches!(ev, Ev::Notice(_))) else { unreachable!() };
+        // The dead process never named its conversation: the chat so far goes along.
+        assert!(got.contains("Continue") && got.contains("Overhaul the browser"), "{got}");
+    }
+
+    #[test]
+    fn a_message_to_a_backend_that_died_again_shows_why() {
+        let (mut s, rx) = out_of_quota("test-quota-again");
+        s.on_line(r#"{"type":"send","text":"Continue"}"#);
+        let Ev::Exited(why) = pump(&mut s, &rx, |ev| matches!(ev, Ev::Exited(_))) else { unreachable!() };
+        assert!(why.contains("quota"), "{why}");
+        // Compacting restarts it too, rather than waiting forever on the dead one.
+        s.on_line(r#"{"type":"set_model","model":"agy/gemini-4-neon"}"#);
+        s.on_line(r#"{"type":"compact"}"#);
+        assert!(!s.exited);
     }
 
     #[test]

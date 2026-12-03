@@ -411,11 +411,11 @@ fn args(opts: &Opts, mcp_dir: Option<&Path>, settings: Option<&str>, catalog: &[
     }
     let auto = if auto_mode_unavailable(opts) { None } else { Some(["--mode".to_string(), "auto".to_string()]) };
     match opts.mode {
-        Mode::Ask => args.extend(auto.unwrap_or_default()),
+        Mode::Ask => args.extend(auto.into_iter().flatten()),
         Mode::AutoEdit => args.extend(["--mode".into(), "accept-edits".into()]),
         Mode::Plan | Mode::YoloPlan => args.extend(["--mode".into(), "plan".into()]),
         Mode::Yolo => {
-            args.extend(auto.unwrap_or_default());
+            args.extend(auto.into_iter().flatten());
             args.push("--dangerously-skip-permissions".into());
         }
     }
@@ -3107,8 +3107,13 @@ mod sleep_tests {
         o.account = Some("test-account-no-auto".into());
         note_stderr(&o, "warning: --mode auto is not available for this account; continuing in the default mode.");
         assert!(auto_mode_unavailable(&o));
-        let a = args(&o, None, None, &[]);
-        assert!(!a.iter().any(|x| x == "--mode"), "{a:?}");
+        for mode in [Mode::Ask, Mode::AutoEdit, Mode::Plan, Mode::Yolo, Mode::YoloPlan] {
+            o.mode = mode;
+            let a = args(&o, None, None, &[]);
+            // agy exits on an empty argument (`unexpected argument ""`).
+            assert!(!a.iter().any(String::is_empty), "{mode:?}: {a:?}");
+            assert!(!a.iter().any(|x| x == "auto"), "{mode:?}: {a:?}");
+        }
         let _ = std::fs::remove_file(no_auto_file());
     }
 

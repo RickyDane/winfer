@@ -499,6 +499,14 @@ impl Handle {
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(In::Cmd(cmd));
     }
+
+    /// A stand-in backend for tests: `run` is its thread.
+    #[cfg(test)]
+    pub fn fake(run: impl FnOnce(Receiver<In>) + Send + 'static) -> Handle {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || run(rx));
+        Handle { tx }
+    }
 }
 
 /// Skills `/name` can run, read from disk so they're offered from the moment a session
