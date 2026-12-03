@@ -1,10 +1,12 @@
 //! The browser side panel: tabs from each workspace's headless Chromium, shown through a CDP
 //! screencast (port of `src/features/browser/BrowserPanel.tsx` and `BrowserView.tsx`).
 
+mod context_menu;
 mod cursor;
 mod selection;
 pub mod shortcuts;
 
+use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
 use selection::ClickTracker;
 use shortcuts::{MAC, Shortcut, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut};
@@ -544,6 +546,38 @@ pub(crate) mod ops {
         browser::browser_cursor_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
     }
 
+    pub async fn context_at(ws: String, tab: String, x: f64, y: f64) -> Res<Value> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "contextAt", json!({"tab": tab, "x": x, "y": y})).await {
+                Ok(v) => return Ok(v),
+                Err(e) if e.contains("can't contextAt") => {
+                    // Graceful degradation on older winferd servers: synthesize context from imageAt + selection.
+                    let img = remote::call(&ws, "imageAt", json!({"tab": tab, "x": x, "y": y, "withData": false}))
+                        .await
+                        .ok()
+                        .filter(|v| v.is_object());
+                    let sel = remote::call(&ws, "selection", json!({"tab": tab}))
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    return Ok(json!({
+                        "linkUrl": "",
+                        "hasImage": img.is_some(),
+                        "imageSrc": img.as_ref().and_then(|v| v["src"].as_str()).unwrap_or_default(),
+                        "editable": true,
+                        "hasSelection": !sel.is_empty(),
+                        "canGoBack": true,
+                        "canGoForward": true,
+                    }));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        browser::browser_context_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
+    }
+
     pub async fn image_at(ws: String, tab: String, x: f64, y: f64, with_data: bool) -> Res<Option<Value>> {
         if is_remote(&ws) {
             return remote::call(&ws, "imageAt", json!({"tab": tab, "x": x, "y": y, "withData": with_data})).await.map(|v| (!v.is_null()).then_some(v));
@@ -692,17 +726,6 @@ fn decide_select_probe(probe_found: bool, same_press: bool, still_same_tab: bool
     } else {
         SelectProbeAction::Ignore
     }
-}
-
-/// The right-click menu over an image in the page (port of the one in `BrowserView.tsx`).
-struct ImageMenu {
-    workspace: String,
-    tab: String,
-    /// Where it opened, in window coordinates.
-    at: Point<Pixels>,
-    /// The image's place in the page, in page pixels.
-    page: (f32, f32),
-    src: String,
 }
 
 /// A clipboard image as the MIME type and bytes a page's paste event carries; formats pages
@@ -1127,7 +1150,7 @@ pub struct BrowserPanel {
     cursor_probe: CursorProbeState,
     /// The page's open dropdown, shown as an option list of the panel's own.
     select_menu: Option<SelectMenu>,
-    image_menu: Option<ImageMenu>,
+    context_menu: Option<ContextMenu>,
     /// Monotonic counter for left presses so a slow `select_probe` from an earlier click can't
     /// pop up a menu after a newer click.
     press_seq: u64,
@@ -1243,7 +1266,7 @@ impl BrowserPanel {
             clicks: ClickTracker::default(),
             cursor_probe: CursorProbeState::default(),
             select_menu: None,
-            image_menu: None,
+            context_menu: None,
             press_seq: 0,
             swallowed: false,
             menu_keys: HashSet::new(),
@@ -1999,7 +2022,7 @@ impl BrowserPanel {
 
     /// Cheap, throttled 1-in-flight cursor shape query for hover moves.
     fn probe_cursor(&mut self, pos: (f32, f32), cx: &mut Context<Self>) {
-        if self.buttons != 0 || self.picking || self.select_menu.is_some() || self.image_menu.is_some() {
+        if self.buttons != 0 || self.picking || self.select_menu.is_some() || self.context_menu.is_some() {
             return;
         }
         let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
@@ -2169,6 +2192,12 @@ impl BrowserPanel {
             cx.stop_propagation();
             return;
         }
+        if self.context_menu.is_some() && event.keystroke.key == "escape" {
+            self.context_menu = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         let m = event.keystroke.modifiers;
         if self.picking && event.keystroke.key == "escape" {
             self.toggle_pick(cx);
@@ -2215,24 +2244,23 @@ impl BrowserPanel {
         });
     }
 
-    /// Opens the image menu when the page has an image under the point.
-    fn probe_image(&self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Opens the full browser context menu for the point under a right click.
+    fn open_context_menu(&self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
         let (x, y) = self.page_point(position);
         cx.spawn(async move |this, cx| {
             let (w, t) = (workspace.clone(), tab.clone());
-            let found = tauri::async_runtime::spawn(async move {
-                ops::image_at(w, t, x as f64, y as f64, false).await
+            let probe = tauri::async_runtime::spawn(async move {
+                ops::context_at(w, t, x as f64, y as f64).await
             })
             .await
             .ok()
             .and_then(Result::ok)
-            .flatten();
-            let Some(found) = found else { return };
-            let src = found["src"].as_str().unwrap_or_default().to_string();
+            .and_then(|v| serde_json::from_value::<ContextProbe>(v).ok())
+            .unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 if this.active().is_some_and(|(w, t)| *w == workspace && t.id == tab) {
-                    this.image_menu = Some(ImageMenu { workspace, tab, at: position, page: (x, y), src });
+                    this.context_menu = Some(ContextMenu { workspace, tab, at: position, page: (x, y), info: probe });
                     cx.notify();
                 }
             });
@@ -2240,11 +2268,73 @@ impl BrowserPanel {
         .detach();
     }
 
-    /// Puts the image the menu opened over on the clipboard.
-    fn copy_image(&self, menu: ImageMenu, cx: &mut Context<Self>) {
+    /// Runs an item picked from the browser context menu.
+    fn run_context_action(&mut self, action: ContextAction, cx: &mut Context<Self>) {
+        self.swallowed = true;
+        let Some(menu) = self.context_menu.take() else { return };
+        match action {
+            ContextAction::Back => self.history(-1),
+            ContextAction::Forward => self.history(1),
+            ContextAction::Reload => self.history(0),
+            ContextAction::OpenLinkNewTab => {
+                if context_menu::is_openable_link(&menu.info.link_url) {
+                    self.open_url_in_new_tab(menu.workspace, menu.info.link_url, true, cx);
+                }
+            }
+            ContextAction::CopyLink => {
+                if !menu.info.link_url.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(menu.info.link_url));
+                }
+            }
+            ContextAction::CopyImage => self.copy_image(menu.workspace, menu.tab, menu.page, cx),
+            ContextAction::CopyImageAddress => {
+                if !menu.info.image_src.is_empty() && !menu.info.image_src.starts_with("data:") {
+                    cx.write_to_clipboard(ClipboardItem::new_string(menu.info.image_src));
+                }
+            }
+            ContextAction::SaveImage => self.save_image(menu.workspace, menu.tab, menu.page, menu.info.image_src, cx),
+            ContextAction::Cut => {
+                let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                self.send_edit_command("x", "cut", &m, cx);
+            }
+            ContextAction::Copy => self.copy_selection(cx),
+            ContextAction::Paste => self.paste(cx),
+            ContextAction::SelectAll => {
+                let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                self.send_edit_command("a", "selectAll", &m, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens `url` in a new tab of `workspace`, optionally focusing it.
+    fn open_url_in_new_tab(&mut self, workspace: String, url: String, focus_tab: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let ws = workspace.clone();
+            let id = tauri::async_runtime::spawn(async move {
+                ops::new_tab(ws, url).await
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            if focus_tab
+                && let Some(id) = id
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.workspace = Some(workspace.clone());
+                    this.active_tab.insert(workspace, id);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Puts the image at `page` onto the host clipboard.
+    fn copy_image(&self, workspace: String, tab: String, page: (f32, f32), cx: &mut Context<Self>) {
         cx.spawn(async move |_, cx| {
             let found = tauri::async_runtime::spawn(async move {
-                ops::image_at(menu.workspace, menu.tab, menu.page.0 as f64, menu.page.1 as f64, true).await
+                ops::image_at(workspace, tab, page.0 as f64, page.1 as f64, true).await
             })
             .await
             .ok()
@@ -2258,73 +2348,65 @@ impl BrowserPanel {
         .detach();
     }
 
-    /// The image menu, at the pointer. Deferred so it shows above the page image.
-    fn render_image_menu(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.image_menu.as_ref()?;
-        let origin = menu.at - self.panel_bounds.origin;
-        let row = |id: &'static str, label: &'static str, disabled: bool, run: fn(&mut Self, &mut Context<Self>)| {
-            div()
-                .id(id)
-                .h(px(MENU_ROW_H))
-                .px_3()
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .when(disabled, |d| d.opacity(0.4))
-                .when(!disabled, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(c.hover)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.swallowed = true;
-                        run(this, cx);
-                    }))
-                })
-                .child(label)
-        };
-        let list = div()
-            .absolute()
-            .left(origin.x)
-            .top(origin.y)
-            .w(px(180.0))
-            .py_1()
-            .flex()
-            .flex_col()
-            .rounded_md()
-            .border_1()
-            .border_color(c.border_strong)
-            .bg(c.raised)
-            .text_size(px(12.0))
-            .text_color(c.fg)
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(row("image-menu-copy", "Copy image", false, |this, cx| {
-                if let Some(menu) = this.image_menu.take() {
-                    this.copy_image(menu, cx);
-                }
+    /// Saves the image at `page` into the user's Downloads folder with a strictly sanitized
+    /// filename (never writing outside Downloads and never auto-opening/executing).
+    fn save_image(&self, workspace: String, tab: String, page: (f32, f32), src: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let saved = tauri::async_runtime::spawn(async move {
+                let found = ops::image_at(workspace, tab, page.0 as f64, page.1 as f64, true)
+                    .await?
+                    .ok_or_else(|| "No image found at that position.".to_string())?;
+                let data = found["data"]
+                    .as_str()
+                    .ok_or_else(|| "Couldn't read image bytes.".to_string())?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|e| e.to_string())?;
+                let dir = browser::context::downloads_dir()?;
+                let raw_name = if src.is_empty() || src.starts_with("data:") {
+                    "image.png".to_string()
+                } else {
+                    let base = browser::context::sanitize_filename(&src, "image", Some("png"));
+                    // `browser_image_at` always encodes PNG bytes, so ensure a `.png` extension.
+                    let stem = std::path::Path::new(&base)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image");
+                    format!("{stem}.png")
+                };
+                let dest = browser::context::unique_path_in_dir(&dir, &raw_name)?;
+                std::fs::write(&dest, &bytes).map_err(|e| format!("Couldn't save image: {e}"))?;
+                Ok::<String, String>(
+                    dest.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image.png")
+                        .to_string(),
+                )
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| match saved {
+                Ok(Ok(name)) => this.flash(format!("Saved {name} to Downloads"), cx),
+                Ok(Err(err)) => this.flash(err, cx),
+                Err(err) => this.flash(err.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn render_context_menu(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        Some(context_menu::render_context_menu(
+            menu,
+            self.panel_bounds,
+            c,
+            cx,
+            |this, action, _, cx| this.run_context_action(action, cx),
+            |this, cx| {
+                this.swallowed = true;
+                this.context_menu = None;
                 cx.notify();
-            }))
-            .child(row("image-menu-address", "Copy image address", menu.src.is_empty() || menu.src.starts_with("data:"), |this, cx| {
-                if let Some(menu) = this.image_menu.take() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(menu.src));
-                }
-                cx.notify();
-            }));
-        // Anything else pressed closes it without reaching the page.
-        let dismiss = |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-            cx.stop_propagation();
-            this.swallowed = true;
-            this.image_menu = None;
-            cx.notify();
-        };
-        let backdrop = div()
-            .absolute()
-            .size_full()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(dismiss))
-            .on_mouse_down(MouseButton::Right, cx.listener(dismiss))
-            .child(list);
-        Some(deferred(backdrop).with_priority(2).into_any_element())
+            },
+        ))
     }
 
     /// Copies the page's selection to the host clipboard.
@@ -3081,11 +3163,11 @@ impl Render for BrowserPanel {
             self.close_select(None, cx);
         }
         let handles = self.render_handles(rect, c, cx);
-        if self.image_menu.as_ref().is_some_and(|m| !self.active().is_some_and(|(w, t)| *w == m.workspace && t.id == m.tab)) {
-            self.image_menu = None;
+        if self.context_menu.as_ref().is_some_and(|m| !self.active().is_some_and(|(w, t)| *w == m.workspace && t.id == m.tab)) {
+            self.context_menu = None;
         }
         let select_menu = self.render_select_menu(rect, c, cx);
-        let image_menu = self.render_image_menu(c, cx);
+        let context_menu = self.render_context_menu(c, cx);
         let cursor = self.render_cursor(rect, c);
         let (pick_box, pick_frac) = self.render_pick_box(rect, c).unzip();
         let accent = c.accent;
@@ -3196,11 +3278,12 @@ impl Render for BrowserPanel {
                     let clicks = this.last_click;
                     this.mouse("mouseReleased", e.position, "left", clicks, &e.modifiers);
                 }))
-                .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
                     this.buttons |= 2;
                     this.mouse("mousePressed", e.position, "right", 1, &e.modifiers);
                     if this.bounds.contains(&e.position) {
-                        this.probe_image(e.position, cx);
+                        this.open_context_menu(e.position, cx);
                     }
                 }))
                 .on_mouse_up(MouseButton::Right, cx.listener(|this, e: &MouseUpEvent, _, _| {
@@ -3306,7 +3389,7 @@ impl Render for BrowserPanel {
                 .children(pick_box)
                 .children(cursor)
                 .children(select_menu)
-                .children(image_menu)
+                .children(context_menu)
                 .when_some(self.message.clone().filter(|_| !has_tab), |d, text| {
                     let failed = self.workspace.as_ref().is_some_and(|w| self.failed.contains(w));
                     d.child(

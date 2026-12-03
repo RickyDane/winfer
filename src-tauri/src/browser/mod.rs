@@ -9,6 +9,7 @@
 mod cdp;
 pub mod chrome;
 pub mod clipboard;
+pub mod context;
 mod cookies;
 pub mod cursor;
 pub mod inspect;
@@ -16,6 +17,7 @@ pub mod log;
 mod proxy;
 
 pub use clipboard::{browser_paste_image, browser_paste_text, browser_selection, browser_selection_info};
+pub use context::browser_context_at;
 pub use cursor::browser_cursor_at;
 
 use std::collections::{HashMap, HashSet, VecDeque};
