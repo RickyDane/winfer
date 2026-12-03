@@ -28,6 +28,57 @@ pub enum NavAction {
     FocusAddress,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabAction {
+    NewTab,
+    CloseTab,
+    ReopenTab,
+    NextTab,
+    PrevTab,
+    /// 0-based tab index (`Cmd/Ctrl+1..8`).
+    SwitchTo(usize),
+    /// Switch to the last tab (`Cmd/Ctrl+9`).
+    SwitchLast,
+}
+
+/// Platform tab-management shortcuts:
+/// - New tab: ⌘T / Ctrl+T
+/// - Reopen closed tab: ⌘⇧T / Ctrl+Shift+T
+/// - Close tab: ⌘W / Ctrl+W / Ctrl+F4 (non-mac)
+/// - Next/prev tab: Ctrl+Tab / Ctrl+Shift+Tab, ⌘⌥→/← & ⌘⇧]/[ (macOS), Ctrl+PageDown/PageUp (non-mac)
+/// - Switch tab 1..8 / last (9): ⌘1..9 / Ctrl+1..9
+pub fn tab_shortcut(key: &str, m: &Modifiers, mac: bool) -> Option<TabAction> {
+    let k = key.to_ascii_lowercase();
+    if primary_mod(m, mac) {
+        match k.as_str() {
+            "t" => return Some(if m.shift { TabAction::ReopenTab } else { TabAction::NewTab }),
+            "w" if !m.shift => return Some(TabAction::CloseTab),
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" if !m.shift => {
+                let idx = (k.as_bytes()[0] - b'1') as usize;
+                return Some(TabAction::SwitchTo(idx));
+            }
+            "9" if !m.shift => return Some(TabAction::SwitchLast),
+            "[" if mac && m.shift => return Some(TabAction::PrevTab),
+            "]" if mac && m.shift => return Some(TabAction::NextTab),
+            "pageup" if !mac && !m.shift => return Some(TabAction::PrevTab),
+            "pagedown" if !mac && !m.shift => return Some(TabAction::NextTab),
+            "f4" if !mac && !m.shift => return Some(TabAction::CloseTab),
+            _ => {}
+        }
+    }
+    if m.control && !m.alt && !m.platform && k == "tab" {
+        return Some(if m.shift { TabAction::PrevTab } else { TabAction::NextTab });
+    }
+    if mac && m.platform && m.alt && !m.control && !m.shift {
+        match k.as_str() {
+            "left" => return Some(TabAction::PrevTab),
+            "right" => return Some(TabAction::NextTab),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Platform navigation and address-bar shortcuts:
 /// - macOS: ⌘R / ⌘⇧R (reload / hard reload), ⌘. (stop), ⌘[ / ⌘] (back / forward), ⌘L (address bar)
 /// - Win/Linux: Ctrl+R / F5 / Ctrl+Shift+R / Ctrl+F5 (reload / hard reload), Alt+Left / Alt+Right
@@ -129,7 +180,9 @@ pub fn browser_owns_keystroke(k: &Keystroke, mac: bool) -> bool {
     if is_alt_gr(&m, k.key_char.as_deref(), mac) {
         return true;
     }
-    edit_shortcut(&k.key, &m, mac).is_some() || nav_shortcut(&k.key, &m, mac).is_some()
+    edit_shortcut(&k.key, &m, mac).is_some()
+        || nav_shortcut(&k.key, &m, mac).is_some()
+        || tab_shortcut(&k.key, &m, mac).is_some()
 }
 
 /// CDP `key`, `code` and virtual-key code for a GPUI key name.
@@ -322,5 +375,26 @@ mod tests {
         assert_eq!(nav_shortcut("d", &alt, false), Some(NavAction::FocusAddress));
         assert_eq!(nav_shortcut("f6", &plain, false), Some(NavAction::FocusAddress));
         assert_eq!(nav_shortcut("l", &ctrl, false), Some(NavAction::FocusAddress));
+    }
+
+    #[test]
+    fn tab_shortcuts_cover_all_platforms() {
+        let cmd = Modifiers { platform: true, ..Default::default() };
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        assert_eq!(tab_shortcut("t", &cmd, true), Some(TabAction::NewTab));
+        assert_eq!(tab_shortcut("t", &Modifiers { shift: true, ..cmd }, true), Some(TabAction::ReopenTab));
+        assert_eq!(tab_shortcut("w", &cmd, true), Some(TabAction::CloseTab));
+        assert_eq!(tab_shortcut("1", &cmd, true), Some(TabAction::SwitchTo(0)));
+        assert_eq!(tab_shortcut("9", &cmd, true), Some(TabAction::SwitchLast));
+        assert_eq!(tab_shortcut("tab", &ctrl, true), Some(TabAction::NextTab));
+        assert_eq!(tab_shortcut("tab", &Modifiers { shift: true, ..ctrl }, true), Some(TabAction::PrevTab));
+        assert_eq!(tab_shortcut("right", &Modifiers { alt: true, ..cmd }, true), Some(TabAction::NextTab));
+        assert_eq!(tab_shortcut("left", &Modifiers { alt: true, ..cmd }, true), Some(TabAction::PrevTab));
+
+        assert_eq!(tab_shortcut("t", &ctrl, false), Some(TabAction::NewTab));
+        assert_eq!(tab_shortcut("w", &ctrl, false), Some(TabAction::CloseTab));
+        assert_eq!(tab_shortcut("pagedown", &ctrl, false), Some(TabAction::NextTab));
+        assert_eq!(tab_shortcut("pageup", &ctrl, false), Some(TabAction::PrevTab));
+        assert_eq!(tab_shortcut("4", &ctrl, false), Some(TabAction::SwitchTo(3)));
     }
 }

@@ -570,17 +570,31 @@ impl Instance {
                 };
                 // Attach to every page right away so its console errors are captured
                 // even before anyone looks at it (agents open tabs in the background).
-                if event.method == "Target.targetCreated" {
+                let popup_opener = if event.method == "Target.targetCreated" {
+                    let opener = info["openerId"].as_str().map(str::to_string);
+                    let from_shown = opener.as_deref().is_some_and(|op| {
+                        self.screencast
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|sc| sc.target_id == op)
+                    });
                     log::info!("[{}] tab {} opened ({})", self.workspace_id, short(&id), tab.url);
                     let instance = self.clone();
                     let target = id.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = log::check(&format!("[{}] attach to new tab {}", instance.workspace_id, short(&target)), instance.session(&target).await);
-                        // The new tab took the front, which hides the one on screen: it'd stop
-                        // painting and taking input. Showing the new tab brings it back in front.
-                        instance.front_shown_tab().await;
+                        // For background/agent tabs, keep the currently shown tab in front so it
+                        // keeps painting. For user popups (`target=_blank` / `window.open`) opened
+                        // from the shown tab, let the panel switch to and front the new tab.
+                        if !from_shown {
+                            instance.front_shown_tab().await;
+                        }
                     });
-                }
+                    from_shown.then_some(opener).flatten()
+                } else {
+                    None
+                };
                 {
                     let mut tabs = self.tabs.lock().unwrap();
                     match tabs.iter_mut().find(|t| t.id == id) {
@@ -596,6 +610,17 @@ impl Instance {
                     }
                 }
                 self.emit_tabs();
+                if let Some(opener) = popup_opener {
+                    let _ = crate::diagnostics::emit_logged(
+                        &self.app,
+                        "browser://popup",
+                        json!({
+                            "workspaceId": self.workspace_id,
+                            "targetId": id,
+                            "openerId": opener,
+                        }),
+                    );
+                }
             }
             "Target.targetDestroyed" => {
                 let id = event.params["targetId"].as_str().unwrap_or_default();
@@ -3332,5 +3357,73 @@ mod tests {
             screencast_start_params(80, Some((900, 600))),
             json!({ "format": "jpeg", "quality": 80, "everyNthFrame": 1, "maxWidth": 900, "maxHeight": 600 })
         );
+    }
+
+    #[test]
+    fn real_chromium_target_blank_and_window_open_report_opener_id() {
+        let tmp = std::env::temp_dir().join(format!("winfer-popup-{:x}", rand::random::<u32>()));
+        let Some(exe) = chrome::find(&tmp.join("managed")) else {
+            eprintln!("no Chrome found; skipping");
+            return;
+        };
+        let launched = chrome::launch(&exe, &tmp.join("profile")).unwrap();
+        let _guard = chrome::ChromeGuard(launched.child);
+        tauri::async_runtime::block_on(async {
+            let (tx, rx) = mpsc::channel::<(String, String)>();
+            let ws = chrome::wait_ws_url(launched.port, Duration::from_secs(45)).unwrap();
+            let cdp = Cdp::connect(&ws, move |ev| {
+                if ev.method == "Target.targetCreated"
+                    && ev.params["targetInfo"]["type"] == "page"
+                    && let Some(opener) = ev.params["targetInfo"]["openerId"].as_str()
+                    && let Some(id) = ev.params["targetInfo"]["targetId"].as_str()
+                {
+                    let _ = tx.send((id.to_string(), opener.to_string()));
+                }
+            })
+            .await
+            .unwrap();
+            cdp.call("Target.setDiscoverTargets", json!({ "discover": true }), None)
+                .await
+                .unwrap();
+            let target = cdp
+                .call("Target.createTarget", json!({ "url": "about:blank" }), None)
+                .await
+                .unwrap()["targetId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let session = cdp
+                .call(
+                    "Target.attachToTarget",
+                    json!({ "targetId": target, "flatten": true }),
+                    None,
+                )
+                .await
+                .unwrap()["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            // 1. target="_blank" click
+            cdp.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": r#"document.body.innerHTML = '<a id="b" href="about:blank#1" target="_blank" style="display:block;width:100px;height:40px;">open</a><button id="w" onclick="window.open(\'about:blank#2\', \'_blank\')" style="display:block;width:100px;height:40px;">pop</button>'"#
+                }),
+                Some(&session),
+            )
+            .await
+            .unwrap();
+            for (y, label) in [(20.0, "target=_blank"), (60.0, "window.open")] {
+                cdp.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":30.0,"y":y,"button":"left","buttons":1,"clickCount":1}), Some(&session)).await.unwrap();
+                cdp.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":30.0,"y":y,"button":"left","buttons":0,"clickCount":1}), Some(&session)).await.unwrap();
+                let (child_id, opener_id) = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|_| panic!("{label} did not emit Target.targetCreated with openerId"));
+                assert_ne!(child_id, target);
+                assert_eq!(opener_id, target, "{label} openerId mismatch");
+                let _ = cdp.call("Target.closeTarget", json!({ "targetId": child_id }), None).await;
+            }
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

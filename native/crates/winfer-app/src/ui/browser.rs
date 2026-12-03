@@ -9,7 +9,7 @@ pub mod shortcuts;
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
 use selection::ClickTracker;
-use shortcuts::{MAC, NavAction, Shortcut, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut, nav_shortcut};
+use shortcuts::{MAC, NavAction, Shortcut, TabAction, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut, nav_shortcut, primary_mod, tab_shortcut};
 use crate::backend;
 use crate::model::{AppState, View};
 use crate::terminal::SESSIONS;
@@ -1227,6 +1227,8 @@ pub struct BrowserPanel {
     dev_url_opened: bool,
     /// Workspaces where a blank replacement tab was requested after the last tab closed.
     blank_pending: HashSet<String>,
+    /// Recently closed tab URLs per workspace (for Cmd/Ctrl+Shift+T reopen).
+    closed_tabs: HashMap<String, Vec<String>>,
     /// Paired servers' browsers seen (`‹peer›|‹workspace›` ids): "‹machine› · ‹workspace›".
     remote_names: HashMap<String, String>,
     /// A paired server whose browser was asked for (its row's menu), shown in any workspace.
@@ -1334,6 +1336,7 @@ impl BrowserPanel {
             #[cfg(debug_assertions)]
             dev_url_opened: false,
             blank_pending: HashSet::new(),
+            closed_tabs: HashMap::new(),
             remote_names: HashMap::new(),
             shown_server: None,
         }
@@ -1439,6 +1442,23 @@ impl BrowserPanel {
                         self.invalid_certs.remove(ws);
                     }
                     cx.notify();
+                }
+            }
+            "browser://popup" => {
+                // `target=_blank` or `window.open` triggered from the tab the user is looking at:
+                // switch to and focus the new tab immediately.
+                let (Some(ws), Some(target), Some(opener)) = (
+                    payload["workspaceId"].as_str(),
+                    payload["targetId"].as_str(),
+                    payload["openerId"].as_str(),
+                ) else {
+                    return;
+                };
+                if self.active_tab.get(ws).map(String::as_str) == Some(opener) {
+                    self.active_tab.insert(ws.to_string(), target.to_string());
+                    if self.workspace.as_deref() == Some(ws) {
+                        cx.notify();
+                    }
                 }
             }
             "browser://disconnected" => {
@@ -2238,6 +2258,89 @@ impl BrowserPanel {
         }
     }
 
+    fn handle_tab_action(&mut self, action: TabAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            TabAction::NewTab => {
+                self.new_tab(cx);
+                self.focus_address(window, cx);
+            }
+            TabAction::CloseTab => self.close_current(),
+            TabAction::ReopenTab => self.reopen_closed_tab(cx),
+            TabAction::NextTab => self.switch_tab_relative(1, cx),
+            TabAction::PrevTab => self.switch_tab_relative(-1, cx),
+            TabAction::SwitchTo(index) => self.switch_tab_index(index, cx),
+            TabAction::SwitchLast => self.switch_tab_last(cx),
+        }
+    }
+
+    fn switch_tab_relative(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let Some(tabs) = self.tabs.get(&ws).filter(|t| t.len() > 1) else { return };
+        let cur = self
+            .active_tab
+            .get(&ws)
+            .and_then(|id| tabs.iter().position(|t| t.id == *id))
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(tabs.len() as isize) as usize;
+        self.active_tab.insert(ws, tabs[next].id.clone());
+        cx.notify();
+    }
+
+    fn switch_tab_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let Some(tab) = self.tabs.get(&ws).and_then(|t| t.get(index)) else { return };
+        self.active_tab.insert(ws, tab.id.clone());
+        cx.notify();
+    }
+
+    fn switch_tab_last(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let Some(tab) = self.tabs.get(&ws).and_then(|t| t.last()) else { return };
+        self.active_tab.insert(ws, tab.id.clone());
+        cx.notify();
+    }
+
+    fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let Some(url) = self.closed_tabs.get_mut(&ws).and_then(Vec::pop) else { return };
+        self.open_url_in_new_tab(ws, url, true, cx);
+    }
+
+    /// Probes for a link under `position` on middle-click or Cmd/Ctrl+left-click. Opens openable
+    /// links in a new tab (focused when Shift is held, otherwise background); if no link is there,
+    /// forwards the click to Chromium so web apps' own middle/modifier-click handlers still work.
+    fn link_click_or_forward(&mut self, position: Point<Pixels>, button: &'static str, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        let (x, y) = self.page_point(position);
+        let focus_new = modifiers.shift;
+        let mods = cdp_modifiers(&modifiers);
+        let input = self.input.clone();
+        let bit = if button == "middle" { 4u32 } else { 1u32 };
+        cx.spawn(async move |this, cx| {
+            let (w, t) = (workspace.clone(), tab.clone());
+            let link = tauri::async_runtime::spawn(async move {
+                ops::context_at(w, t, x as f64, y as f64).await
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|v| v["linkUrl"].as_str().map(str::to_string))
+            .unwrap_or_default();
+            if context_menu::is_openable_link(&link) {
+                let _ = this.update(cx, |this, cx| {
+                    this.open_url_in_new_tab(workspace, link, focus_new, cx);
+                });
+            } else {
+                // Not a link: forward press+release to the page.
+                let press = json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "buttons": bit, "clickCount": 1, "modifiers": mods });
+                let release = json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": 1, "modifiers": mods });
+                let _ = input.try_send((workspace.clone(), tab.clone(), "Input.dispatchMouseEvent".into(), press));
+                let _ = input.try_send((workspace, tab, "Input.dispatchMouseEvent".into(), release));
+            }
+        })
+        .detach();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.select_menu.is_some() {
             self.menu_key(&event.keystroke.key, cx);
@@ -2258,6 +2361,11 @@ impl BrowserPanel {
         }
         if event.keystroke.key == "escape" && !m.platform && !m.control && !m.alt && self.active().is_some_and(|(_, t)| t.loading) {
             self.stop_loading();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(action) = tab_shortcut(&event.keystroke.key, &m, MAC) {
+            self.handle_tab_action(action, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -2692,7 +2800,7 @@ impl BrowserPanel {
         Some(self.tabs.get(workspace)?.iter().find(|t| t.id == *id)?.url.clone())
     }
 
-    pub fn close_current(&self) {
+    pub fn close_current(&mut self) {
         if let Some((workspace, id)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) {
             self.close_tab(workspace, id);
         }
@@ -2754,7 +2862,20 @@ impl BrowserPanel {
         .detach();
     }
 
-    fn close_tab(&self, workspace: String, tab: String) {
+    fn close_tab(&mut self, workspace: String, tab: String) {
+        if let Some(url) = self
+            .tabs
+            .get(&workspace)
+            .and_then(|list| list.iter().find(|t| t.id == tab))
+            .map(|t| t.url.clone())
+            .filter(|u| !u.is_empty() && u != "about:blank")
+        {
+            let stack = self.closed_tabs.entry(workspace.clone()).or_default();
+            stack.push(url);
+            if stack.len() > 25 {
+                stack.remove(0);
+            }
+        }
         tauri::async_runtime::spawn(async move {
             let _ = ops::close_tab(workspace, tab).await;
         });
@@ -3383,11 +3504,25 @@ impl Render for BrowserPanel {
                     if !this.bounds.contains(&e.position) {
                         return;
                     }
+                    // Cmd+click (macOS) or Ctrl+click (Win/Linux) opens links in a new tab.
+                    if primary_mod(&e.modifiers, MAC) && !this.picking {
+                        this.swallowed = true;
+                        this.link_click_or_forward(e.position, "left", e.modifiers, cx);
+                        return;
+                    }
                     let page_pos = this.page_point(e.position);
                     let clicks = this.clicks.record_left_press(Instant::now(), page_pos, e.click_count, &e.modifiers);
                     this.buttons |= 1;
                     this.last_click = clicks;
                     this.press_left(e.position, clicks, &e.modifiers, cx);
+                }))
+                .on_mouse_down(MouseButton::Middle, cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    if !this.bounds.contains(&e.position) || this.picking {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.link_click_or_forward(e.position, "middle", e.modifiers, cx);
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, _, _| {
                     if this.size_drag.take().is_some() {
@@ -3560,6 +3695,18 @@ impl Render for BrowserPanel {
             .size_full()
             .flex()
             .flex_col()
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                // Allow tab & reload/address shortcuts even while focus is in the address bar.
+                if this.address.read(cx).focus_handle(cx).is_focused(window) {
+                    if let Some(action) = tab_shortcut(&e.keystroke.key, &e.keystroke.modifiers, MAC) {
+                        this.handle_tab_action(action, window, cx);
+                        cx.stop_propagation();
+                    } else if let Some(action) = nav_shortcut(&e.keystroke.key, &e.keystroke.modifiers, MAC) {
+                        this.handle_nav_action(action, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, &theme_id, cx))
             .child(self.render_toolbar(c, cx))
             .when(loading, |d| {
