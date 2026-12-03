@@ -798,3 +798,397 @@ async fn diagnose_smooth_scroll_and_resize() {
     println!("after setDeviceMetricsOverride+setContentsSize(1100x700): {f2:?} in {:.1}ms", t1.elapsed().as_secs_f64() * 1000.0);
     let _ = std::fs::remove_dir_all(profile);
 }
+
+/// Measures the remaining (a1) optimization candidates against real headless Chromium:
+/// - Candidate #2: `cdp.call` (1-in-flight) vs `cdp.send` (fire-and-forget / 16ms paced) on fast & slow pages
+/// - Candidate #3: `serde_json::from_str::<Value>` vs fast-path scanner on real screencastFrame JSON
+/// - Candidate #5: `Page.startScreencast` actual pixel size, JPEG size, FPS & switch latency across `maxWidth`/`maxHeight`
+/// - Candidate #6: Ack timing (after-decode vs 1-in-flight vs immediate-on-receive) under 2ms & 12ms decode loads
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs headless Chromium (set CHROME)"]
+async fn measure_a1_candidates() {
+    let chrome = std::env::var("CHROME").expect("CHROME: path to chrome-headless-shell");
+    let profile = std::env::temp_dir().join(format!("winfer-a1-{}", std::process::id()));
+    let mut child = Command::new(&chrome)
+        .args([
+            "--headless",
+            "--remote-debugging-port=0",
+            "--no-first-run",
+            "--disable-smooth-scrolling",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-ipc-flooding-protection",
+            "about:blank",
+        ])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let _browser = Browser(child);
+    let mut lines = BufReader::new(stderr).lines();
+    let url = lines.find_map(|l| l.unwrap().split_once("listening on ").map(|(_, u)| u.to_string())).unwrap();
+    std::thread::spawn(move || lines.for_each(drop));
+    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(None)
+        .max_frame_size(None);
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), true).await.unwrap();
+    let mut id = 0u64;
+    let target = call(&mut ws, &mut id, None, "Target.createTarget", json!({ "url": "about:blank" })).await["targetId"].clone();
+    let session = call(&mut ws, &mut id, None, "Target.attachToTarget", json!({ "targetId": target, "flatten": true })).await["sessionId"].as_str().unwrap().to_string();
+
+    // --- Candidate #2: cdp.call (1-in-flight) vs credit-window=2 vs cdp.send (paced 16ms) ---
+    println!("\n=== CANDIDATE #2: cdp.call (1-in-flight) vs credit-window=2 vs cdp.send(16ms) ===");
+    for (page_label, handler_ms) in [("fast page (0ms wheel)", 0), ("slow page (25ms wheel)", 25), ("very slow (60ms wheel)", 60)] {
+        let setup = format!(
+            "document.body.style.height='100000px'; scrollTo(0,50000); \
+             if (window.__wh) removeEventListener('wheel', window.__wh); \
+             window.__wc = 0; \
+             window.__wh = (e) => {{ window.__wc++; if ({handler_ms} > 0) {{ const t = performance.now(); while (performance.now() - t < {handler_ms}); }} }}; \
+             addEventListener('wheel', window.__wh, {{ passive: false }});"
+        );
+        call(&mut ws, &mut id, Some(&session), "Runtime.evaluate", json!({ "expression": setup })).await;
+
+        // Mode A: cdp.call coalesced (1-in-flight, current)
+        let (sent_a, turn_a, settle_a) = scroll(&mut ws, &mut id, &session, true).await;
+
+        // Mode B: adaptive credit window (2 in-flight when last RTT < 35ms, drops to 1 on slow pages)
+        call(&mut ws, &mut id, Some(&session), "Runtime.evaluate", json!({ "expression": "scrollTo(0,50000); window.__wc = 0;" })).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let producer = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_micros(8333));
+            let mut turned = None;
+            for i in 0..120 {
+                tick.tick().await;
+                if i == 60 {
+                    turned = Some(Instant::now());
+                }
+                let dy = if i < 60 { 40 } else { -40 };
+                let _ = tx.send(json!({ "type": "mouseWheel", "x": 100, "y": 100, "deltaX": 0, "deltaY": dy, "modifiers": 0 }));
+            }
+            (turned.unwrap(), Instant::now())
+        });
+        let mut waiting: VecDeque<((), Value)> = VecDeque::new();
+        let mut in_flight: VecDeque<(u64, Instant, bool)> = VecDeque::new();
+        let (mut sent_b, mut first_up_b, mut producer_done) = (0usize, None, false);
+        let mut window = input_queue::AdaptiveWindow::new();
+        loop {
+            while let Ok(p) = rx.try_recv() {
+                input_queue::push(&mut waiting, (), p);
+            }
+            while in_flight.len() < window.limit(Instant::now()) && !waiting.is_empty() {
+                let (_, params) = waiting.pop_front().unwrap();
+                let up = params["deltaY"].as_f64().unwrap_or(0.0) < 0.0;
+                id += 1;
+                let msg = json!({ "id": id, "method": "Input.dispatchMouseEvent", "params": params, "sessionId": session });
+                ws.send(Message::text(msg.to_string())).await.unwrap();
+                in_flight.push_back((id, Instant::now(), up));
+                sent_b += 1;
+            }
+            if producer_done && waiting.is_empty() && in_flight.is_empty() {
+                break;
+            }
+            tokio::select! {
+                ev = rx.recv(), if !producer_done => match ev {
+                    Some(p) => input_queue::push(&mut waiting, (), p),
+                    None => producer_done = true,
+                },
+                msg = ws.next(), if !in_flight.is_empty() => {
+                    if let Some(Ok(Message::Text(text))) = msg {
+                        let v: Value = serde_json::from_str(text.as_str()).unwrap_or_default();
+                        if let Some(rid) = v["id"].as_u64() {
+                            if let Some(pos) = in_flight.iter().position(|(x, _, _)| *x == rid) {
+                                let (_, sent_at, up) = in_flight.remove(pos).unwrap();
+                                window.record_rtt(sent_at.elapsed(), Instant::now());
+                                if up && first_up_b.is_none() {
+                                    first_up_b = Some(Instant::now());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let done_b = Instant::now();
+        let (turned_b, last_b) = producer.await.unwrap();
+        let turn_b = first_up_b.unwrap().duration_since(turned_b).as_millis();
+        let settle_b = done_b.duration_since(last_b).as_millis();
+        println!(
+            "  {page_label:<22}: 1-in-flight => {sent_a:2} dispatches, turn={turn_a:3}ms, settle={settle_a:3}ms | adaptive(1-2) => {sent_b:3} dispatches, turn={turn_b:3}ms, settle={settle_b:3}ms"
+        );
+    }
+    // Remove wheel handler before Candidates #5 & #6!
+    call(&mut ws, &mut id, Some(&session), "Runtime.evaluate", json!({
+        "expression": "if (window.__wh) { removeEventListener('wheel', window.__wh); window.__wh = null; }"
+    })).await;
+
+    // --- Candidate #5: Screencast actual JPEG size & FPS across maxWidth/maxHeight & scale ---
+    println!("\n=== CANDIDATE #5: Screencast dimensions, JPEG size, FPS & restart cost ===");
+    let rich = r#"
+        document.body.innerHTML = '';
+        document.body.style.cssText = 'margin:0;background:#111;color:#eee;font:14px system-ui';
+        for (let i = 0; i < 150; i++) {
+            const d = document.createElement('div');
+            d.style.cssText = `height:70px;margin:8px 16px;padding:10px;border-radius:8px;background:linear-gradient(90deg,hsl(${(i*29)%360},45%,25%),hsl(${(i*29+50)%360},45%,20%));border:1px solid #456`;
+            d.textContent = `Row ${i} — Quick brown fox jumps over the lazy dog 0123456789`;
+            document.body.appendChild(d);
+        }
+    "#;
+    call(&mut ws, &mut id, Some(&session), "Runtime.evaluate", json!({ "expression": rich })).await;
+
+    let mut sample_json_1x = String::new();
+    let mut sample_json_2x = String::new();
+
+    for (label, dsf, max_w, max_h) in [
+        ("dsf=2.0 no-cap", 2.0, None, None),
+        ("dsf=2.0 cap=2400x1600", 2.0, Some(2400), Some(1600)),
+        ("dsf=2.0 cap=1200x800", 2.0, Some(1200), Some(800)),
+        ("dsf=2.0 cap=800x533", 2.0, Some(800), Some(533)),
+        ("dsf=1.0 no-cap", 1.0, None, None),
+    ] {
+        call(&mut ws, &mut id, Some(&session), "Emulation.setDeviceMetricsOverride", json!({
+            "width": 1200, "height": 800, "deviceScaleFactor": dsf, "mobile": false
+        })).await;
+        let t_sw = Instant::now();
+        let _ = call(&mut ws, &mut id, Some(&session), "Page.stopScreencast", json!({})).await;
+        let mut sc_params = json!({ "format": "jpeg", "quality": 80, "everyNthFrame": 1 });
+        if let (Some(mw), Some(mh)) = (max_w, max_h) {
+            sc_params["maxWidth"] = json!(mw);
+            sc_params["maxHeight"] = json!(mh);
+        }
+        call(&mut ws, &mut id, Some(&session), "Page.startScreencast", sc_params).await;
+        let switch_ms = t_sw.elapsed().as_secs_f64() * 1000.0;
+
+        // Scroll for 0.8s, collecting screencast frames with immediate ack.
+        let t0 = Instant::now();
+        let mut frames = 0usize;
+        let mut bytes_sum = 0usize;
+        let mut jpeg_dims = (0u16, 0u16);
+        for step in 0..45 {
+            id += 1;
+            let dy = if step < 22 { 80 } else { -80 };
+            let msg = json!({
+                "id": id, "method": "Input.dispatchMouseEvent",
+                "params": { "type": "mouseWheel", "x": 400, "y": 400, "deltaX": 0, "deltaY": dy, "modifiers": 0 },
+                "sessionId": session
+            });
+            ws.send(Message::text(msg.to_string())).await.unwrap();
+            let step_end = Instant::now() + Duration::from_millis(16);
+            while Instant::now() < step_end {
+                let rem = step_end.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, ws.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        let s = text.as_str();
+                        if s.contains("\"Page.screencastFrame\"") {
+                            let v: Value = serde_json::from_str(s).unwrap_or_default();
+                            if v["method"] == "Page.screencastFrame" {
+                                let b64 = v["params"]["data"].as_str().unwrap_or_default();
+                                if let Ok(raw) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64) {
+                                    bytes_sum += raw.len();
+                                    if jpeg_dims == (0, 0) {
+                                        jpeg_dims = jpeg_dimensions(&raw).unwrap_or((0, 0));
+                                    }
+                                }
+                                if frames == 2 {
+                                    if label == "dsf=2.0 cap=1200x800" { sample_json_1x = s.to_string(); }
+                                    if label == "dsf=2.0 cap=2400x1600" { sample_json_2x = s.to_string(); }
+                                }
+                                frames += 1;
+                                id += 1;
+                                let ack = json!({
+                                    "id": id, "method": "Page.screencastFrameAck",
+                                    "params": { "sessionId": v["params"]["sessionId"] },
+                                    "sessionId": session
+                                });
+                                ws.send(Message::text(ack.to_string())).await.unwrap();
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let dur = t0.elapsed().as_secs_f64();
+        let avg_kb = if frames > 0 { bytes_sum as f64 / frames as f64 / 1024.0 } else { 0.0 };
+        println!(
+            "  {label:<24}: jpeg={}x{}  avg={avg_kb:6.1} KB  fps={:5.1} ({frames} frames/{dur:.2}s)  switch={switch_ms:.2}ms",
+            jpeg_dims.0, jpeg_dims.1, frames as f64 / dur
+        );
+    }
+
+    // --- Candidate #3: serde_json::from_str::<Value> vs fast-path scan on real screencastFrame JSON ---
+    println!("\n=== CANDIDATE #3: serde_json::Value vs fast-path screencastFrame parse ===");
+    for (label, json_str) in [("1x frame JSON", &sample_json_1x), ("2x frame JSON", &sample_json_2x)] {
+        if json_str.is_empty() { continue; }
+        let n = 100;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            let Value::Object(mut obj) = serde_json::from_str::<Value>(json_str).unwrap() else { unreachable!() };
+            let params = obj.remove("params").unwrap();
+            std::hint::black_box(&params);
+        }
+        let serde_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..n {
+            let parsed = fast_scan_screencast(json_str).unwrap();
+            std::hint::black_box(&parsed);
+        }
+        let fast_ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!(
+            "  {label:<15} ({:6.1} KB): serde_json={serde_ms:.3}ms  fast_scan={fast_ms:.3}ms  ({:.1}x faster)",
+            json_str.len() as f64 / 1024.0,
+            serde_ms / fast_ms.max(0.0001)
+        );
+    }
+
+    // --- Candidate #6: Ack timing under simulated 2ms, 8ms, and 15ms decode loads ---
+    println!("\n=== CANDIDATE #6: Ack timing (after-decode vs 1-in-flight vs immediate-ack) ===");
+    call(&mut ws, &mut id, Some(&session), "Emulation.setDeviceMetricsOverride", json!({
+        "width": 1200, "height": 800, "deviceScaleFactor": 2.0, "mobile": false
+    })).await;
+    // Fixed on-screen animated element so every rAF visibly paints regardless of scroll offset.
+    call(&mut ws, &mut id, Some(&session), "Runtime.evaluate", json!({
+        "expression": "scrollTo(0,0); const hud=document.createElement('div'); hud.style.cssText='position:fixed;top:10px;left:10px;width:240px;height:60px;background:#e44;color:#fff;font:24px monospace;z-index:99'; document.body.appendChild(hud); window.__t=0; (function loop(){ window.__t++; hud.textContent='tick '+window.__t; hud.style.background=`hsl(${(window.__t*7)%360},80%,45%)`; requestAnimationFrame(loop); })()"
+    })).await;
+
+    for decode_ms in [2u64, 8u64, 15u64] {
+        for mode in ["after-decode", "1-in-flight", "immediate-ack"] {
+            let _ = call(&mut ws, &mut id, Some(&session), "Page.stopScreencast", json!({})).await;
+            // Drain any stale screencast frames from the stopped stream.
+            while let Ok(Some(Ok(_))) = tokio::time::timeout(Duration::from_millis(20), ws.next()).await {}
+            call(&mut ws, &mut id, Some(&session), "Page.startScreencast", json!({ "format": "jpeg", "quality": 80, "everyNthFrame": 1 })).await;
+            let t0 = Instant::now();
+            let mut received = 0usize;
+            let mut decoded = 0usize;
+            let mut decode_busy_until = Instant::now();
+            let mut pending_ack: Option<Value> = None;
+            let end = t0 + Duration::from_millis(1000);
+            while Instant::now() < end {
+                // Flush pending ack when decode finishes (for after-decode / 1-in-flight).
+                if let Some(sid) = pending_ack.take() {
+                    if Instant::now() >= decode_busy_until {
+                        id += 1;
+                        let ack = json!({ "id": id, "method": "Page.screencastFrameAck", "params": { "sessionId": sid }, "sessionId": session });
+                        ws.send(Message::text(ack.to_string())).await.unwrap();
+                        decoded += 1;
+                    } else {
+                        pending_ack = Some(sid);
+                    }
+                }
+                if let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(Duration::from_millis(2), ws.next()).await {
+                    let s = text.as_str();
+                    if s.contains("\"Page.screencastFrame\"") {
+                        let v: Value = serde_json::from_str(s).unwrap_or_default();
+                        if v["method"] == "Page.screencastFrame" {
+                            received += 1;
+                            let sid = v["params"]["sessionId"].clone();
+                            let now = Instant::now();
+                            match mode {
+                                "after-decode" => {
+                                    // Ack only after decode completes.
+                                    decode_busy_until = now.max(decode_busy_until) + Duration::from_millis(decode_ms);
+                                    if let Some(old) = pending_ack.replace(sid) {
+                                        id += 1;
+                                        let ack = json!({ "id": id, "method": "Page.screencastFrameAck", "params": { "sessionId": old }, "sessionId": session });
+                                        ws.send(Message::text(ack.to_string())).await.unwrap();
+                                    }
+                                }
+                                "1-in-flight" => {
+                                    // Ack immediately if idle; hold ack if busy.
+                                    if now >= decode_busy_until {
+                                        decode_busy_until = now + Duration::from_millis(decode_ms);
+                                        decoded += 1;
+                                        id += 1;
+                                        let ack = json!({ "id": id, "method": "Page.screencastFrameAck", "params": { "sessionId": sid }, "sessionId": session });
+                                        ws.send(Message::text(ack.to_string())).await.unwrap();
+                                    } else if let Some(old) = pending_ack.replace(sid) {
+                                        id += 1;
+                                        let ack = json!({ "id": id, "method": "Page.screencastFrameAck", "params": { "sessionId": old }, "sessionId": session });
+                                        ws.send(Message::text(ack.to_string())).await.unwrap();
+                                    }
+                                }
+                                "immediate-ack" => {
+                                    // Ack immediately on receive (keeps both Chrome slots filled); drop if decoder busy.
+                                    id += 1;
+                                    let ack = json!({ "id": id, "method": "Page.screencastFrameAck", "params": { "sessionId": sid }, "sessionId": session });
+                                    ws.send(Message::text(ack.to_string())).await.unwrap();
+                                    if now >= decode_busy_until {
+                                        decode_busy_until = now + Duration::from_millis(decode_ms);
+                                        decoded += 1;
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                }
+            }
+            // Drain any leftover pending ack so next run starts clean.
+            if let Some(sid) = pending_ack.take() {
+                id += 1;
+                let ack = json!({ "id": id, "method": "Page.screencastFrameAck", "params": { "sessionId": sid }, "sessionId": session });
+                ws.send(Message::text(ack.to_string())).await.unwrap();
+            }
+            println!("  decode={decode_ms:2}ms  {mode:<14}: received={received:2} fps  decoded={decoded:2} fps");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(profile);
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u16, u16)> {
+    let mut i = 2;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]);
+            return Some((w, h));
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if len < 2 {
+            break;
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+fn fast_scan_screencast(text: &str) -> Option<(&str, u64, &str, &str)> {
+    // Zero-copy slice of "data", params."sessionId" (integer), "metadata", and outer "sessionId" (string).
+    let data_pos = text.find("\"data\"")?;
+    let rest = &text[data_pos + 6..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let data_end = rest.find('"')?;
+    let data = &rest[..data_end];
+    let after_data = &rest[data_end + 1..];
+
+    let meta_pos = after_data.find("\"metadata\"")?;
+    let mrest = &after_data[meta_pos + 10..];
+    let brace = mrest.find('{')?;
+    let mend = mrest[brace..].find('}')?;
+    let metadata = &mrest[brace..brace + mend + 1];
+
+    // Inside params: `"sessionId":<integer>`; outside params: `"sessionId":"<string>"`.
+    let mut ack_id = None;
+    let mut outer_session = None;
+    let mut scan = text;
+    while let Some(p) = scan.find("\"sessionId\"") {
+        let r = scan[p + 11..].trim_start().strip_prefix(':')?.trim_start();
+        if let Some(s) = r.strip_prefix('"') {
+            let e = s.find('"')?;
+            outer_session = Some(&s[..e]);
+            scan = &s[e + 1..];
+        } else {
+            let e = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
+            ack_id = r[..e].parse::<u64>().ok();
+            scan = &r[e..];
+        }
+    }
+    Some((data, ack_id?, metadata, outer_session?))
+}
