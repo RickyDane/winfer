@@ -16,6 +16,7 @@ use crate::backend;
 use crate::model::{AppState, View};
 use crate::terminal::SESSIONS;
 use crate::theme::{self, Colors};
+use gpui_kit::PathPromptOptions;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable};
@@ -581,6 +582,12 @@ pub(crate) mod ops {
         }
         let app = app();
         browser::browser_cursor_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
+    }
+
+    /// This machine's browser only.
+    pub async fn set_files(ws: String, tab: String, node: i64, files: Vec<std::path::PathBuf>) -> Res<()> {
+        let app = app();
+        browser::browser_set_files(app.clone(), app.state::<BrowserManager>(), ws, tab, node, files).await
     }
 
     pub async fn handle_dialog(ws: String, tab: String, accept: bool, text: Option<String>) -> Res<()> {
@@ -1200,6 +1207,8 @@ pub struct BrowserPanel {
     dialogs: HashMap<(String, String), JsDialogState>,
     /// The latest download of each workspace's browser: (download id, what to say).
     downloads: HashMap<String, (String, String)>,
+    /// The native file picker is open for a page.
+    choosing_files: bool,
     /// Monotonic counter for left presses so a slow `select_probe` from an earlier click can't
     /// pop up a menu after a newer click.
     press_seq: u64,
@@ -1326,6 +1335,7 @@ impl BrowserPanel {
             context_menu: None,
             dialogs: HashMap::new(),
             downloads: HashMap::new(),
+            choosing_files: false,
             press_seq: 0,
             swallowed: false,
             menu_keys: HashSet::new(),
@@ -1388,6 +1398,20 @@ impl BrowserPanel {
                 let text = download_text(payload, ops::is_remote(ws));
                 self.downloads.insert(ws.to_string(), (id.to_string(), text));
                 cx.notify();
+            }
+            "browser://file-chooser" => {
+                let (Some(ws), Some(tab), Some(node)) = (payload["workspaceId"].as_str(), payload["targetId"].as_str(), payload["node"].as_i64()) else { return };
+                // Only for the page the user is looking at.
+                if !self.state.read(cx).browser_open || !self.active().is_some_and(|(w, t)| w == ws && t.id == tab) {
+                    return;
+                }
+                if ops::is_remote(ws) {
+                    let text = "Uploading files to a server's browser isn't supported yet.".to_string();
+                    self.downloads.insert(ws.to_string(), (String::new(), text));
+                    cx.notify();
+                    return;
+                }
+                self.choose_files(ws.to_string(), tab.to_string(), node, payload["multiple"] == true, cx);
             }
             "browser://console" => {
                 let (Some(tab), Ok(entry)) = (payload["targetId"].as_str(), serde_json::from_value::<ConsoleEntry>(payload["entry"].clone())) else { return };
@@ -2377,6 +2401,32 @@ impl BrowserPanel {
                 let _ = input.try_send((workspace.clone(), tab.clone(), "Input.dispatchMouseEvent".into(), press));
                 let _ = input.try_send((workspace, tab, "Input.dispatchMouseEvent".into(), release));
             }
+        })
+        .detach();
+    }
+
+    /// Opens the native picker for a page's file input; only what the user picks is sent.
+    fn choose_files(&mut self, ws: String, tab: String, node: i64, multiple: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.choosing_files, true) {
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple, prompt: Some("Upload".into()) });
+        cx.spawn(async move |this, cx| {
+            let picked = paths.await.ok().and_then(Result::ok).flatten().filter(|p| !p.is_empty());
+            let sent = match picked {
+                Some(files) => {
+                    let (w, t) = (ws.clone(), tab);
+                    tauri::async_runtime::spawn(async move { ops::set_files(w, t, node, files).await }).await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()))
+                }
+                None => Ok(()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.choosing_files = false;
+                if let Err(err) = sent {
+                    this.downloads.insert(ws, (String::new(), format!("Upload failed: {err}")));
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

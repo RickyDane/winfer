@@ -14,6 +14,7 @@ mod cookies;
 pub mod cursor;
 pub mod dialogs;
 mod downloads;
+pub mod upload;
 pub mod inspect;
 pub mod log;
 mod proxy;
@@ -22,6 +23,8 @@ pub use clipboard::{browser_paste_image, browser_paste_text, browser_selection, 
 pub use context::browser_context_at;
 pub use cursor::browser_cursor_at;
 pub use dialogs::browser_handle_dialog;
+#[allow(unused_imports)] // the desktop's panel only
+pub use upload::browser_set_files;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -392,6 +395,8 @@ struct Instance {
     dialogs: Mutex<HashMap<String, Value>>,
     /// Downloads under way.
     downloads: Mutex<downloads::Downloads>,
+    /// The file input (backend node) waiting for the user's files, by tab.
+    choosers: Mutex<HashMap<String, i64>>,
 }
 
 impl Instance {
@@ -643,6 +648,7 @@ impl Instance {
                 self.agent_seen.lock().unwrap().remove(id);
                 self.agent_opened.lock().unwrap().remove(id);
                 self.dialogs.lock().unwrap().remove(id);
+                self.choosers.lock().unwrap().remove(id);
                 self.emit_tabs();
             }
             // Our session ended without the tab closing (the page's process swapped or died):
@@ -706,6 +712,13 @@ impl Instance {
                 }
             }
             // Top-level frame loading state & navigation history updates.
+            "Page.fileChooserOpened" => {
+                let Some(session) = event.session_id.as_deref() else { return };
+                let target = self.sessions.lock().unwrap().iter().find(|(_, s)| s.as_str() == session).map(|(t, _)| t.clone());
+                if let Some(target) = target {
+                    self.file_chooser_opened(&target, &event.params);
+                }
+            }
             "Browser.downloadWillBegin" => self.download_began(None, &event.params),
             "Page.downloadWillBegin" => {
                 let Some(session) = event.session_id.as_deref() else { return };
@@ -756,6 +769,12 @@ impl Instance {
                 }
             }
             "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
+                if event.method == "Page.frameNavigated"
+                    && let Some(session) = event.session_id.as_deref()
+                    && let Some((target, _)) = self.sessions.lock().unwrap().iter().find(|(_, s)| s.as_str() == session)
+                {
+                    self.choosers.lock().unwrap().remove(target);
+                }
                 let Some(session) = event.session_id.clone() else { return };
                 let is_subframe = event.method == "Page.frameNavigated"
                     && event.params["frame"]["parentId"].as_str().is_some();
@@ -1245,6 +1264,9 @@ impl Instance {
                     set_certificate_policy(&cdp, &session, true).await?;
                 }
                 cdp.call("Page.enable", json!({}), Some(&session)).await?;
+                if let Err(err) = cdp.call("Page.setInterceptFileChooserDialog", json!({ "enabled": true }), Some(&session)).await {
+                    log::warning!("[{}] file chooser on tab {}: {err}", self.workspace_id, short(target_id));
+                }
                 for domain in ["Runtime.enable", "Log.enable", "Network.enable"] {
                     if let Err(err) = cdp.call(domain, json!({}), Some(&session)).await {
                         log::warning!("[{}] {domain} on tab {}: {err}", self.workspace_id, short(target_id));
@@ -1616,6 +1638,7 @@ impl BrowserManager {
             agent_opened: Mutex::default(),
             dialogs: Mutex::default(),
             downloads: Mutex::default(),
+            choosers: Mutex::default(),
         });
         instances.insert(workspace_id.to_string(), instance.clone());
         let weak = Arc::downgrade(&instance);
