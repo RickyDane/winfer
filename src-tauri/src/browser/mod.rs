@@ -2592,7 +2592,7 @@ pub async fn browser_input_start(
 ) -> Res<futures_util::future::BoxFuture<'static, Res<()>>> {
     if !matches!(
         method.as_str(),
-        "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText"
+        "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText" | "Input.imeSetComposition"
     ) {
         return Err(format!("unsupported input method {method}"));
     }

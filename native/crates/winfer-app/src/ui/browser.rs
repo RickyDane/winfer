@@ -5,6 +5,7 @@ mod context_menu;
 mod cursor;
 mod dialogs;
 pub mod find;
+mod ime;
 mod selection;
 pub mod shortcuts;
 pub mod zoom;
@@ -19,6 +20,7 @@ use crate::model::{AppState, View};
 use crate::terminal::SESSIONS;
 use crate::theme::{self, Colors};
 use gpui_kit::PathPromptOptions;
+use gpui_kit::ElementInputHandler;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable};
@@ -1250,6 +1252,9 @@ pub struct BrowserPanel {
     /// Page zoom by tab, where it isn't 100%.
     zooms: HashMap<String, f32>,
     find: Option<find::FindBar>,
+    ime: ime::Ime,
+    /// Where the page was last clicked, for the input method's candidate window.
+    ime_anchor: Option<Point<Pixels>>,
     size_drag: Option<SizeDrag>,
     cursors: HashMap<String, AgentCursor>,
     /// Tabs an agent used lately, by tab id.
@@ -1368,6 +1373,8 @@ impl BrowserPanel {
             sizes: HashMap::new(),
             zooms: HashMap::new(),
             find: None,
+            ime: Default::default(),
+            ime_anchor: None,
             size_drag: None,
             cursors: HashMap::new(),
             agent_tabs: HashMap::new(),
@@ -2575,6 +2582,9 @@ impl BrowserPanel {
         if m.platform {
             return;
         }
+        if self.ime_key_down(event, cx) {
+            return;
+        }
         self.key(true, &event.keystroke);
         cx.stop_propagation();
     }
@@ -3553,6 +3563,7 @@ impl Focusable for BrowserPanel {
 
 impl Render for BrowserPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (input_view, input_focus) = (cx.entity(), self.focus.clone());
         let (theme_id, view, active_workspace, workspaces) = {
             let s = self.state.read(cx);
             let ws_list: Vec<(String, String)> = s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect();
@@ -3689,7 +3700,7 @@ impl Render for BrowserPanel {
                 .on_key_down(cx.listener(Self::key_down))
                 .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, _| {
                     // Keys the option list took (or took the press of) aren't the page's.
-                    if this.select_menu.is_some() || this.menu_keys.remove(&e.keystroke.key) {
+                    if this.select_menu.is_some() || this.menu_keys.remove(&e.keystroke.key) || this.composing().is_some() {
                         return;
                     }
                     if !e.keystroke.modifiers.platform {
@@ -3711,6 +3722,7 @@ impl Render for BrowserPanel {
                     let clicks = this.clicks.record_left_press(Instant::now(), page_pos, e.click_count, &e.modifiers);
                     this.buttons |= 1;
                     this.last_click = clicks;
+                    this.ime_anchor = Some(e.position);
                     this.press_left(e.position, clicks, &e.modifiers, cx);
                 }))
                 .on_mouse_down(MouseButton::Middle, cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -3841,7 +3853,8 @@ impl Render for BrowserPanel {
                                 this.sync(bounds, scale, cx);
                             });
                         },
-                        move |bounds, _, window, _| {
+                        move |bounds, _, window, cx| {
+                            window.handle_input(&input_focus, ElementInputHandler::new(bounds, input_view.clone()), cx);
                             if let Some(image) = image {
                                 let rect = page_rect(bounds, own);
                                 let corners = if !undocked && own.is_none() {
