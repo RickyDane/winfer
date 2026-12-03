@@ -1,8 +1,10 @@
 //! The browser side panel: tabs from each workspace's headless Chromium, shown through a CDP
 //! screencast (port of `src/features/browser/BrowserPanel.tsx` and `BrowserView.tsx`).
 
+mod selection;
 pub mod shortcuts;
 
+use selection::ClickTracker;
 use shortcuts::{MAC, Shortcut, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut};
 use crate::backend;
 use crate::model::{AppState, View};
@@ -1111,6 +1113,7 @@ pub struct BrowserPanel {
     visible: bool,
     buttons: u32,
     last_click: u32,
+    clicks: ClickTracker,
     /// The page's open dropdown, shown as an option list of the panel's own.
     select_menu: Option<SelectMenu>,
     image_menu: Option<ImageMenu>,
@@ -1226,6 +1229,7 @@ impl BrowserPanel {
             visible: true,
             buttons: 0,
             last_click: 1,
+            clicks: ClickTracker::default(),
             select_menu: None,
             image_menu: None,
             press_seq: 0,
@@ -1850,6 +1854,7 @@ impl BrowserPanel {
 
     fn attach(&mut self, workspace: String, tab: String, width: u32, height: u32, scale: f64, mobile: bool, cx: &mut Context<Self>) {
         self.detach();
+        self.clicks.reset();
         // The previous tab's last frame mustn't show on this one: drop it and give the new
         // screencast its own slot, so a late frame of the old one can't land here.
         self.latest = Arc::default();
@@ -1990,7 +1995,7 @@ impl BrowserPanel {
         let seq = self.press_seq;
         // Dispatch immediately — never block clicks waiting on a JS hit-test round trip.
         self.mouse("mousePressed", position, "left", clicks, modifiers);
-        if clicks != 1 || self.picking {
+        if clicks != 1 || modifiers.shift || self.picking {
             return;
         }
         let release_modifiers = cdp_modifiers(modifiers);
@@ -3097,16 +3102,31 @@ impl Render for BrowserPanel {
                     if !this.bounds.contains(&e.position) {
                         return;
                     }
+                    let page_pos = this.page_point(e.position);
+                    let clicks = this.clicks.record_left_press(Instant::now(), page_pos, e.click_count, &e.modifiers);
                     this.buttons |= 1;
-                    this.last_click = e.click_count as u32;
-                    this.press_left(e.position, e.click_count as u32, &e.modifiers, cx);
+                    this.last_click = clicks;
+                    this.press_left(e.position, clicks, &e.modifiers, cx);
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, _, _| {
                     if this.size_drag.take().is_some() {
                         return;
                     }
+                    let was_pressed = this.buttons & 1 != 0;
                     this.buttons &= !1;
-                    if std::mem::take(&mut this.swallowed) {
+                    if std::mem::take(&mut this.swallowed) || !was_pressed {
+                        return;
+                    }
+                    let clicks = this.last_click;
+                    this.mouse("mouseReleased", e.position, "left", clicks, &e.modifiers);
+                }))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, _, _| {
+                    if this.size_drag.take().is_some() {
+                        return;
+                    }
+                    let was_pressed = this.buttons & 1 != 0;
+                    this.buttons &= !1;
+                    if std::mem::take(&mut this.swallowed) || !was_pressed {
                         return;
                     }
                     let clicks = this.last_click;
@@ -3120,8 +3140,18 @@ impl Render for BrowserPanel {
                     }
                 }))
                 .on_mouse_up(MouseButton::Right, cx.listener(|this, e: &MouseUpEvent, _, _| {
+                    let was_pressed = this.buttons & 2 != 0;
                     this.buttons &= !2;
-                    this.mouse("mouseReleased", e.position, "right", 1, &e.modifiers);
+                    if was_pressed {
+                        this.mouse("mouseReleased", e.position, "right", 1, &e.modifiers);
+                    }
+                }))
+                .on_mouse_up_out(MouseButton::Right, cx.listener(|this, e: &MouseUpEvent, _, _| {
+                    let was_pressed = this.buttons & 2 != 0;
+                    this.buttons &= !2;
+                    if was_pressed {
+                        this.mouse("mouseReleased", e.position, "right", 1, &e.modifiers);
+                    }
                 }))
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                     if let Some(d) = this.size_drag {
@@ -3138,6 +3168,13 @@ impl Render for BrowserPanel {
                     }
                     if this.select_menu.is_some() {
                         return;
+                    }
+                    // If a button was released outside the window, release the drag cleanly so
+                    // text selection never gets stuck.
+                    if this.buttons & 1 != 0 && e.pressed_button != Some(MouseButton::Left) {
+                        this.buttons &= !1;
+                        let clicks = this.last_click;
+                        this.mouse("mouseReleased", e.position, "left", clicks, &e.modifiers);
                     }
                     let button = if this.buttons & 1 != 0 { "left" } else { "none" };
                     this.mouse("mouseMoved", e.position, button, 0, &e.modifiers);

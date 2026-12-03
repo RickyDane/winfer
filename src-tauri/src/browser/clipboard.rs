@@ -549,6 +549,48 @@ mod tests {
             normalize_edit_key_event(&mut undo, cfg!(target_os = "macos"));
             cdp.call("Input.dispatchKeyEvent", undo, Some(&session)).await.unwrap();
             assert_eq!(eval("document.getElementById('inp').value".into()).await, "abcdef");
+
+            // 9. Text selection by drag, double-click, triple-click, and Shift+click
+            eval(
+                r#"(() => {
+                  document.body.innerHTML = '<p id="para" style="margin:20px;font:16px monospace;user-select:text;">alpha beta gamma delta</p>';
+                })()"#
+                    .into(),
+            )
+            .await;
+            let rect = eval("(() => { const r = document.getElementById('para').getBoundingClientRect(); return { x: r.x, y: r.y + r.height/2, w: r.width }; })()".into()).await;
+            let (px0, py) = (rect["x"].as_f64().unwrap(), rect["y"].as_f64().unwrap());
+
+            // Drag across "alpha beta"
+            cdp.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":px0+2.0,"y":py,"button":"left","buttons":1,"clickCount":1,"modifiers":0}), Some(&session)).await.unwrap();
+            cdp.call("Input.dispatchMouseEvent", json!({"type":"mouseMoved","x":px0+95.0,"y":py,"button":"left","buttons":1,"clickCount":0,"modifiers":0}), Some(&session)).await.unwrap();
+            cdp.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":px0+95.0,"y":py,"button":"left","buttons":0,"clickCount":1,"modifiers":0}), Some(&session)).await.unwrap();
+            let dragged = eval(selection_info_js(false)).await["text"].as_str().unwrap_or_default().to_string();
+            assert!(dragged.contains("alpha"), "drag selection got {dragged:?}");
+
+            // Double-click on "beta" (~char index 7 * ~9.6px = ~68px)
+            let bx = px0 + 72.0;
+            for c in [1, 2] {
+                cdp.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":bx,"y":py,"button":"left","buttons":1,"clickCount":c,"modifiers":0}), Some(&session)).await.unwrap();
+                cdp.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":bx,"y":py,"button":"left","buttons":0,"clickCount":c,"modifiers":0}), Some(&session)).await.unwrap();
+            }
+            let dbl = eval(selection_info_js(false)).await["text"].as_str().unwrap_or_default().trim().to_string();
+            assert_eq!(dbl, "beta", "double-click selection got {dbl:?}");
+
+            // Triple-click selects the entire paragraph
+            cdp.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":bx,"y":py,"button":"left","buttons":1,"clickCount":3,"modifiers":0}), Some(&session)).await.unwrap();
+            cdp.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":bx,"y":py,"button":"left","buttons":0,"clickCount":3,"modifiers":0}), Some(&session)).await.unwrap();
+            let tri = eval(selection_info_js(false)).await["text"].as_str().unwrap_or_default().trim().to_string();
+            assert_eq!(tri, "alpha beta gamma delta", "triple-click selection got {tri:?}");
+
+            // Shift+click from start of "alpha" to end of "gamma" (first clear selection, then click anchor, then shift-click end)
+            eval("window.getSelection().removeAllRanges()".into()).await;
+            cdp.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":px0+4.0,"y":py,"button":"left","buttons":1,"clickCount":1,"modifiers":0}), Some(&session)).await.unwrap();
+            cdp.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":px0+4.0,"y":py,"button":"left","buttons":0,"clickCount":1,"modifiers":0}), Some(&session)).await.unwrap();
+            cdp.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":px0+155.0,"y":py,"button":"left","buttons":1,"clickCount":1,"modifiers":8}), Some(&session)).await.unwrap();
+            cdp.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":px0+155.0,"y":py,"button":"left","buttons":0,"clickCount":1,"modifiers":8}), Some(&session)).await.unwrap();
+            let shifted = eval(selection_info_js(false)).await["text"].as_str().unwrap_or_default().to_string();
+            assert!(shifted.contains("alpha beta"), "shift-click selection got {shifted:?}");
         });
         let _ = std::fs::remove_dir_all(&tmp);
     }
