@@ -14,6 +14,7 @@ mod cookies;
 pub mod cursor;
 pub mod dialogs;
 mod downloads;
+pub mod find;
 pub mod upload;
 pub mod inspect;
 pub mod log;
@@ -23,6 +24,7 @@ pub use clipboard::{browser_paste_image, browser_paste_text, browser_selection, 
 pub use context::browser_context_at;
 pub use cursor::browser_cursor_at;
 pub use dialogs::browser_handle_dialog;
+pub use find::browser_find;
 #[allow(unused_imports)] // the desktop's panel only
 pub use upload::browser_set_files;
 
@@ -2590,7 +2592,7 @@ pub async fn browser_input_start(
 ) -> Res<futures_util::future::BoxFuture<'static, Res<()>>> {
     if !matches!(
         method.as_str(),
-        "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText"
+        "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText" | "Input.imeSetComposition"
     ) {
         return Err(format!("unsupported input method {method}"));
     }

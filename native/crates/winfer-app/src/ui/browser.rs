@@ -4,8 +4,11 @@
 mod context_menu;
 mod cursor;
 mod dialogs;
+pub mod find;
+mod ime;
 mod selection;
 pub mod shortcuts;
+pub mod zoom;
 
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
@@ -17,6 +20,7 @@ use crate::model::{AppState, View};
 use crate::terminal::SESSIONS;
 use crate::theme::{self, Colors};
 use gpui_kit::PathPromptOptions;
+use gpui_kit::ElementInputHandler;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable};
@@ -582,6 +586,14 @@ pub(crate) mod ops {
         }
         let app = app();
         browser::browser_cursor_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
+    }
+
+    pub async fn find(ws: String, tab: String, query: String, index: Option<i64>) -> Res<Value> {
+        if is_remote(&ws) {
+            return remote::call(&ws, "find", json!({"tab": tab, "query": query, "index": index})).await;
+        }
+        let app = app();
+        browser::browser_find(app.clone(), app.state::<BrowserManager>(), ws, tab, query, index).await
     }
 
     /// This machine's browser only.
@@ -1237,6 +1249,12 @@ pub struct BrowserPanel {
     mobile: HashSet<String>,
     /// Page sizes set by dragging the page's edges or by an agent, per tab id.
     sizes: HashMap<String, (u32, u32)>,
+    /// Page zoom by tab, where it isn't 100%.
+    zooms: HashMap<String, f32>,
+    find: Option<find::FindBar>,
+    ime: ime::Ime,
+    /// Where the page was last clicked, for the input method's candidate window.
+    ime_anchor: Option<Point<Pixels>>,
     size_drag: Option<SizeDrag>,
     cursors: HashMap<String, AgentCursor>,
     /// Tabs an agent used lately, by tab id.
@@ -1353,6 +1371,10 @@ impl BrowserPanel {
             notice: None,
             mobile: HashSet::new(),
             sizes: HashMap::new(),
+            zooms: HashMap::new(),
+            find: None,
+            ime: Default::default(),
+            ime_anchor: None,
             size_drag: None,
             cursors: HashMap::new(),
             agent_tabs: HashMap::new(),
@@ -1756,6 +1778,27 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    fn zoom(&self) -> f32 {
+        self.active().and_then(|(_, t)| self.zooms.get(&t.id).copied()).unwrap_or(1.0)
+    }
+
+    /// Zooms the shown tab. A page with a size of its own (dragged, or an agent's) goes back to
+    /// fitting the panel; the phone view keeps the phone's size and doesn't zoom.
+    fn zoom_page(&mut self, action: zoom::ZoomAction, cx: &mut Context<Self>) {
+        if self.is_mobile() {
+            return;
+        }
+        let Some(id) = self.active().map(|(_, t)| t.id.clone()) else { return };
+        let next = zoom::step(self.zoom(), action);
+        self.sizes.remove(&id);
+        if next == 1.0 {
+            self.zooms.remove(&id);
+        } else {
+            self.zooms.insert(id, next);
+        }
+        cx.notify();
+    }
+
     fn fit_page(&mut self, cx: &mut Context<Self>) {
         if let Some((_, tab)) = self.active() {
             let id = tab.id.clone();
@@ -2078,6 +2121,7 @@ impl BrowserPanel {
         self.bounds = page_rect(bounds, own);
         let (width, height) = own.unwrap_or(((bounds.size.width / px(1.0)).round() as u32, (bounds.size.height / px(1.0)).round() as u32));
         let scale = settings.effective_scale(scale, mobile);
+        let (width, height, scale) = if own.is_none() { zoom::zoomed(width, height, scale, self.zoom()) } else { (width, height, scale) };
         if width < 2 || height < 2 {
             return;
         }
@@ -2298,6 +2342,7 @@ impl BrowserPanel {
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
             || self.address.read(cx).focus_handle(cx).is_focused(window)
+            || self.find_focused(window, cx)
             || self.active_dialog().and_then(|d| d.prompt_input.as_ref()).is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
     }
 
@@ -2504,6 +2549,21 @@ impl BrowserPanel {
             cx.stop_propagation();
             return;
         }
+        if find::is_find_shortcut(&event.keystroke.key, &m, MAC) {
+            self.open_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape" && self.find.is_some() && self.focus.is_focused(window) {
+            self.close_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(action) = zoom::zoom_shortcut(&event.keystroke.key, &m, MAC) {
+            self.zoom_page(action, cx);
+            cx.stop_propagation();
+            return;
+        }
         if let Some(action) = nav_shortcut(&event.keystroke.key, &m, MAC) {
             self.handle_nav_action(action, window, cx);
             cx.stop_propagation();
@@ -2520,6 +2580,9 @@ impl BrowserPanel {
         }
         // The Windows/Super key's combinations are the system's.
         if m.platform {
+            return;
+        }
+        if self.ime_key_down(event, cx) {
             return;
         }
         self.key(true, &event.keystroke);
@@ -3254,6 +3317,13 @@ impl BrowserPanel {
                     })),
             )
             .child(omni)
+            .when(self.zoom() != 1.0 && !mobile && !sized, |d| d.child(
+                div().id("zoom").h(px(28.0)).px(px(6.0)).flex_shrink_0().flex().items_center().rounded(px(7.0)).cursor_pointer()
+                    .text_size(px(11.0)).text_color(c.accent).bg(Hsla { a: 0.14, ..c.accent })
+                    .tooltip(tip("Reset zoom"))
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom_page(zoom::ZoomAction::Reset, cx)))
+                    .child(format!("{}%", (self.zoom() * 100.0).round() as u32)),
+            ))
             .child(button("pick", IconName::MousePointer2, self.picking).tooltip(tip("Pick an element and send it to the agent")).on_click(cx.listener(|this, _, _, cx| this.toggle_pick(cx))))
             .child(button("console", IconName::Code, self.console_open).tooltip(tip("Console and network errors")).on_click(cx.listener(|this, _, _, cx| {
                 this.console_open = !this.console_open;
@@ -3493,6 +3563,7 @@ impl Focusable for BrowserPanel {
 
 impl Render for BrowserPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (input_view, input_focus) = (cx.entity(), self.focus.clone());
         let (theme_id, view, active_workspace, workspaces) = {
             let s = self.state.read(cx);
             let ws_list: Vec<(String, String)> = s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect();
@@ -3560,6 +3631,7 @@ impl Render for BrowserPanel {
         let select_menu = self.render_select_menu(rect, c, cx);
         let context_menu = self.render_context_menu(c, cx);
         let dialog = self.render_dialog(c, window, cx);
+        let find_bar = self.render_find(c, cx);
         let cursor = self.render_cursor(rect, c);
         let (pick_box, pick_frac) = self.render_pick_box(rect, c).unzip();
         let accent = c.accent;
@@ -3628,7 +3700,7 @@ impl Render for BrowserPanel {
                 .on_key_down(cx.listener(Self::key_down))
                 .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, _| {
                     // Keys the option list took (or took the press of) aren't the page's.
-                    if this.select_menu.is_some() || this.menu_keys.remove(&e.keystroke.key) {
+                    if this.select_menu.is_some() || this.menu_keys.remove(&e.keystroke.key) || this.composing().is_some() {
                         return;
                     }
                     if !e.keystroke.modifiers.platform {
@@ -3650,6 +3722,7 @@ impl Render for BrowserPanel {
                     let clicks = this.clicks.record_left_press(Instant::now(), page_pos, e.click_count, &e.modifiers);
                     this.buttons |= 1;
                     this.last_click = clicks;
+                    this.ime_anchor = Some(e.position);
                     this.press_left(e.position, clicks, &e.modifiers, cx);
                 }))
                 .on_mouse_down(MouseButton::Middle, cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -3768,6 +3841,8 @@ impl Render for BrowserPanel {
                         })
                         .detach();
                     }
+                    let zoom = if this.own_size().is_none() { this.zoom() } else { 1.0 };
+                    let delta = point(delta.x / zoom, delta.y / zoom);
                     // Natural-scroll sign: the page moves with the fingers.
                     this.send("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": -(delta.x / px(1.0)), "deltaY": -(delta.y / px(1.0)), "modifiers": cdp_modifiers(&e.modifiers) }));
                 }))
@@ -3778,7 +3853,8 @@ impl Render for BrowserPanel {
                                 this.sync(bounds, scale, cx);
                             });
                         },
-                        move |bounds, _, window, _| {
+                        move |bounds, _, window, cx| {
+                            window.handle_input(&input_focus, ElementInputHandler::new(bounds, input_view.clone()), cx);
                             if let Some(image) = image {
                                 let rect = page_rect(bounds, own);
                                 let corners = if !undocked && own.is_none() {
@@ -3849,6 +3925,7 @@ impl Render for BrowserPanel {
             .when(loading, |d| {
                 d.child(div().h(px(2.0)).w_full().flex_shrink_0().bg(Hsla { a: 0.25, ..c.accent }).child(div().h_full().w_1_2().bg(c.accent)))
             })
+            .children(find_bar)
             .children(self.render_agent_bar(c))
             .when(certs_off || self.cert_prompt, |d| d.child(
                 div().flex_shrink_0().px_3().py_2().flex().flex_wrap().items_center().gap_2().text_size(px(11.0)).text_color(c.danger).bg(Hsla { a: 0.1, ..c.danger })
