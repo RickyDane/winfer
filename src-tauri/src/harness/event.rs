@@ -1035,6 +1035,26 @@ impl Mode {
     pub fn plans(self) -> bool {
         matches!(self, Mode::Plan | Mode::YoloPlan)
     }
+    /// The widest mode that allows nothing either of the two doesn't. Not a straight line:
+    /// yolo-plan runs commands unasked but edits nothing, so with ask or auto-edit it's plan.
+    pub fn meet(self, other: Mode) -> Mode {
+        // (edits, commands): 0 blocked, 1 asks, 2 goes through.
+        let caps = |m| match m {
+            Mode::Plan => (0, 1),
+            Mode::Ask => (1, 1),
+            Mode::AutoEdit => (2, 1),
+            Mode::YoloPlan => (0, 2),
+            Mode::Yolo => (2, 2),
+        };
+        let ((a, b), (c, d)) = (caps(self), caps(other));
+        match (a.min(c), b.min(d)) {
+            (0, 1) => Mode::Plan,
+            (1, _) => Mode::Ask,
+            (2, 1) => Mode::AutoEdit,
+            (0, _) => Mode::YoloPlan,
+            _ => Mode::Yolo,
+        }
+    }
 }
 
 pub type Events = Sender<Ev>;

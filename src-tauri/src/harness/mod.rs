@@ -241,6 +241,8 @@ Options:
   -p, --print                  Run the prompt without the UI and print the answer
       --json                   With --print: one JSON event per line
       --mode <ask|auto-edit|plan|yolo-plan|yolo>
+                               Permission mode for this chat (a resumed one keeps its own,
+                               which a stricter mode here narrows for this launch)
       --yolo                   Same as --mode yolo
       --effort <level>         Reasoning effort for this chat (a resumed one keeps its own)
       --append-system-prompt <text>

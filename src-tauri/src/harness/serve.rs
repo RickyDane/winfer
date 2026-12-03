@@ -34,7 +34,12 @@ struct Serve {
     kind: Kind,
     model: String,
     actual_model: String,
+    /// The mode running now. The chat's own is [`Saved::mode`].
     mode: Mode,
+    /// This launch's `--mode`/`--yolo`.
+    launch_mode: Option<Mode>,
+    /// While an app narrows `mode` for a turn (`persist: false`): what to go back to.
+    narrowed_from: Option<Mode>,
     /// Ultracode for this session only: off on launch, new and resume, never persisted to the config.
     ultracode: bool,
     system: Option<String>,
@@ -171,10 +176,52 @@ impl Serve {
         }));
     }
 
+    /// Sets the mode a restored chat keeps and runs in (see [`session::pick_mode`]). A narrowing
+    /// in force stays in force.
+    fn restore_mode(&mut self, saved: &mut Saved, at_launch: bool) {
+        let (own, live) = session::pick_mode(saved.mode, self.launch_mode, at_launch, Config::load().mode);
+        saved.mode = Some(own);
+        self.mode = match self.narrowed_from.as_mut() {
+            Some(before) => {
+                *before = live;
+                self.mode.meet(live)
+            }
+            None => live,
+        };
+    }
+
+    /// `set_mode`: the chat's own mode, kept with it (the global default is changed in Settings).
+    /// `persist: false` is an app narrowing one turn instead, and without a `mode` ends that.
+    fn set_mode(&mut self, mode: Option<Mode>, persist: bool) {
+        let mode = match (mode, persist) {
+            (Some(mode), true) => {
+                self.narrowed_from = None;
+                self.saved.mode = Some(mode);
+                self.save();
+                mode
+            }
+            (Some(mode), false) => {
+                self.narrowed_from.get_or_insert(self.mode);
+                mode
+            }
+            // The app doesn't know what ran before (the chat may have just been resumed).
+            (None, false) => {
+                let Some(before) = self.narrowed_from.take() else { return };
+                out(&super::event_json(&Ev::Mode(before)));
+                before
+            }
+            (None, true) => return,
+        };
+        self.mode = mode;
+        self.send(Cmd::SetMode(mode));
+    }
+
     /// Picks up a saved session: the web UI gets its transcript, the backend its conversation.
     /// `effort_flag` (the launch's `--effort`) only counts for a chat that never kept its own.
-    fn restore(&mut self, mut saved: Saved, effort_flag: Option<&str>) {
+    /// `at_launch`: it's the chat the launch opens, not one resumed from inside the pane.
+    fn restore(&mut self, mut saved: Saved, effort_flag: Option<&str>, at_launch: bool) {
         saved.effort = Some(session::pick_effort(saved.effort.as_deref(), effort_flag, Config::load().effort.as_deref()));
+        self.restore_mode(&mut saved, at_launch);
         let (mut kind, mut model) = backend::parse_spec(&saved.model);
         if session::is_local(&saved) && kind != Kind::Local {
             (kind, model) = (Kind::Local, String::new());
@@ -261,9 +308,11 @@ impl Serve {
     }
 
     fn fresh_session(&mut self) {
-        // A new chat in this pane keeps the last one's model and effort.
+        // A new chat in this pane keeps the last one's model, effort and mode (as it runs, so
+        // within this launch's flag; a turn's narrowing aside).
         let effort = self.saved.effort.take();
-        self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), effort, ..Default::default() };
+        let mode = Some(self.narrowed_from.unwrap_or(self.mode));
+        self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), effort, mode, ..Default::default() };
         self.assistant.clear();
         self.tools.clear();
         self.todos.clear();
@@ -285,7 +334,13 @@ impl Serve {
                 self.saved.backend_session = Some(id);
                 self.save();
             }
-            Ev::Mode(mode) => self.mode = mode,
+            Ev::Mode(mode) => {
+                self.mode = mode;
+                if self.narrowed_from.is_none() {
+                    self.saved.mode = Some(mode);
+                    self.save();
+                }
+            }
             Ev::Model(model) => self.actual_model = model,
             Ev::Account { id, .. } => {
                 self.saved.account = Some(id);
@@ -646,16 +701,7 @@ impl Serve {
                 self.send(Cmd::SetSubagent { model, effort });
                 self.ready();
             }
-            "set_mode" => {
-                if let Ok(mode) = serde_json::from_value::<Mode>(v["mode"].clone()) {
-                    self.mode = mode;
-                    // `persist: false`: for this session only (an app narrowing one turn).
-                    if v["persist"] != false {
-                        Config::update(|c| c.mode = mode);
-                    }
-                    self.send(Cmd::SetMode(mode));
-                }
-            }
+            "set_mode" => self.set_mode(serde_json::from_value::<Mode>(v["mode"].clone()).ok(), v["persist"] != false),
             "compact" => self.compact(),
             "set_compaction" => {
                 let pct = |k: &str| v.get(k).and_then(Value::as_u64).map(|p| p.min(99) as u8);
@@ -720,7 +766,7 @@ impl Serve {
                     }
                     self.save();
                     out(&json!({ "type": "cleared" }));
-                    self.restore(saved, None);
+                    self.restore(saved, None, false);
                     self.ready();
                     hook("session_start", json!({ "session_id": self.saved.id }));
                 }
@@ -829,6 +875,8 @@ pub fn run(launch: Launch) -> i32 {
         model,
         actual_model: String::new(),
         mode: launch.mode.unwrap_or(cfg.mode),
+        launch_mode: launch.mode,
+        narrowed_from: None,
         ultracode: false,
         system: launch.system.clone(),
         handle: None,
@@ -851,7 +899,7 @@ pub fn run(launch: Launch) -> i32 {
     let cwd_str = cwd.to_string_lossy().into_owned();
     let resume = launch.resume.clone().or_else(|| launch.cont.then(|| session::list().into_iter().find(|s| s.cwd == cwd_str).map(|s| s.id)).flatten());
     match resume.as_deref().and_then(session::find) {
-        Some(saved) => app.restore(saved, launch.effort.as_deref()),
+        Some(saved) => app.restore(saved, launch.effort.as_deref(), true),
         None => {
             if let Some(id) = &resume {
                 out(&json!({ "type": "notice", "text": format!("Couldn't resume the last chat ({id}): its saved file is missing or unreadable. This is a new chat.") }));
@@ -943,6 +991,8 @@ mod tests {
             model: "fable".into(),
             actual_model: "claude-fable-5-2".into(),
             mode: Mode::Ask,
+            launch_mode: None,
+            narrowed_from: None,
             ultracode: false,
             system: None,
             handle: None,
@@ -1022,6 +1072,77 @@ mod tests {
         s.fresh_session();
         assert_eq!((s.saved.model.as_str(), s.saved.effort.as_deref()), ("codex/gpt-6.1-sol-fast", Some("low")));
         let _ = std::fs::remove_file(super::config::dir().join("sessions").join("test-per-chat-effort.json"));
+    }
+
+    #[test]
+    fn mode_is_saved_with_the_chat_and_a_narrowing_is_not() {
+        let mut s = test_serve();
+        s.saved.id = "test-per-chat-mode".into();
+        s.user_message("hello");
+        let global = Config::load().mode;
+        let kept = || session::load("test-per-chat-mode").unwrap().mode;
+
+        s.on_line(r#"{"type":"set_mode","mode":"yolo"}"#);
+        assert_eq!((s.mode, kept()), (Mode::Yolo, Some(Mode::Yolo)));
+        assert_eq!(Config::load().mode, global, "only Settings changes the default");
+
+        // An app narrowing a turn, twice over, then handing back what was there.
+        s.on_line(r#"{"type":"set_mode","mode":"ask","persist":false}"#);
+        s.on_line(r#"{"type":"set_mode","mode":"ask","persist":false}"#);
+        s.save();
+        assert_eq!((s.mode, kept()), (Mode::Ask, Some(Mode::Yolo)));
+        s.on_line(r#"{"type":"set_mode","persist":false}"#);
+        assert_eq!(s.mode, Mode::Yolo);
+        // Nothing narrowed: ending it changes nothing.
+        s.on_line(r#"{"type":"set_mode","mode":"plan"}"#);
+        s.on_line(r#"{"type":"set_mode","persist":false}"#);
+        assert_eq!(s.mode, Mode::Plan);
+
+        // The backend leaving plan mode on its own is the chat's mode from then on.
+        s.on_event(Ev::Mode(Mode::Ask));
+        assert_eq!((s.mode, kept()), (Mode::Ask, Some(Mode::Ask)));
+
+        // A new chat in the pane keeps what runs, not a turn's narrowing.
+        s.on_line(r#"{"type":"set_mode","mode":"auto-edit"}"#);
+        s.on_line(r#"{"type":"set_mode","mode":"ask","persist":false}"#);
+        s.fresh_session();
+        assert_eq!((s.mode, s.saved.mode), (Mode::Ask, Some(Mode::AutoEdit)));
+        let _ = std::fs::remove_file(super::config::dir().join("sessions").join("test-per-chat-mode.json"));
+    }
+
+    #[test]
+    fn a_restored_chats_mode_stays_within_its_own_and_the_launch_flag() {
+        let mut s = test_serve();
+        let chat = |mode| Saved { mode, ..Default::default() };
+
+        // `--yolo` (a pane with auto-approve) doesn't widen a stricter chat.
+        s.launch_mode = Some(Mode::Yolo);
+        let mut saved = chat(Some(Mode::Plan));
+        s.restore_mode(&mut saved, true);
+        assert_eq!((s.mode, saved.mode), (Mode::Plan, Some(Mode::Plan)));
+
+        // A stricter flag narrows the run; the chat keeps its own, a new one stays narrowed.
+        s.launch_mode = Some(Mode::Ask);
+        let mut saved = chat(Some(Mode::Yolo));
+        s.restore_mode(&mut saved, true);
+        assert_eq!((s.mode, saved.mode), (Mode::Ask, Some(Mode::Yolo)));
+        s.saved = saved;
+        s.fresh_session();
+        assert_eq!(s.saved.mode, Some(Mode::Ask));
+
+        // A chat from before modes were kept.
+        s.launch_mode = None;
+        let mut saved = chat(None);
+        s.restore_mode(&mut saved, true);
+        assert_eq!((s.mode, saved.mode), (Config::load().mode, Some(Config::load().mode)));
+
+        // Resuming another chat doesn't lift a narrowing in force.
+        s.on_line(r#"{"type":"set_mode","mode":"ask","persist":false}"#);
+        let mut saved = chat(Some(Mode::Yolo));
+        s.restore_mode(&mut saved, false);
+        assert_eq!(s.mode, Mode::Ask);
+        s.on_line(r#"{"type":"set_mode","persist":false}"#);
+        assert_eq!(s.mode, Mode::Yolo);
     }
 
     #[test]
