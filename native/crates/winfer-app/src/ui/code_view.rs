@@ -1543,7 +1543,8 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
     let top = if first { 0.0 } else if env.compact { 10.0 } else { 22.0 };
     let text = display_user_text(text);
     let full = list_wraps(text, 13.0 * env.scale, env.width * 0.82 - 30.0);
-    enter(env, key, div().w_full().flex().flex_col().items_end().pt(px(top)).pb(px(6.0)).child(
+    let dbg_key = key.to_string();
+    enter(env, key, div().debug_selector(move || format!("cw-user-{dbg_key}")).w_full().flex().flex_col().items_end().pt(px(top)).pb(px(6.0)).child(
         div().max_w(relative(0.82)).when(full, |d| d.w(relative(0.82))).flex().flex_col().gap_2().rounded_2xl().bg(alpha(c.accent, 0.13)).border_1().border_color(alpha(c.accent, 0.28)).px_3p5().py_2p5().text_size(env.text()).line_height(relative(1.5)).text_color(c.fg)
             // Only add the image row when there are images: an empty row still takes a flex gap and pushes the text down.
             .when(!decoded.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().items_start().gap_1p5().children(decoded.into_iter().enumerate().map(|(i, image)| {
@@ -3652,7 +3653,8 @@ impl Render for CodeView {
             self.focus_composer(window, cx);
         }
         let compact_tools = self.compact_tools(cx);
-        let items = if self.prefs(cx).8 { items } else { items.into_iter().filter(|i| !matches!(i, Item::Notice { text, error: false, .. } if crate::code::bg_note::parse(text).is_some())).collect() };
+        // Rows index into this list, so the transcript draws from it too, not from the model's.
+        let items = Rc::new(if self.prefs(cx).8 { items } else { items.into_iter().filter(|i| !matches!(i, Item::Notice { text, error: false, .. } if crate::code::bg_note::parse(text).is_some())).collect() });
         let home = crate::voice::home_pane(&self.model.read(cx).pane_id).is_some();
         self.sync_list(&items, busy, compact_tools, now, home);
         // A newly sent message resumes following the bottom, even when scrolled up.
@@ -3673,7 +3675,6 @@ impl Render for CodeView {
         self.request_snapshots(&items, env.width, super::media::page_theme(&c, &fonts::sans(cx), &mono), cx);
         let covered = self.has_blocking_modal(cx) || self.popup != 0;
         super::live_html::set_state(cx.entity_id(), covered, self.list.viewport_bounds());
-        let model = self.model.clone();
         let rows = self.rows.clone();
         let transcript: AnyElement = if items.is_empty() {
             self.welcome(c, cx)
@@ -3682,7 +3683,8 @@ impl Render for CodeView {
             let hidden = self.hidden;
             let lm = (hidden > 0) as usize;
             let count = rows.len() + lm;
-            list(self.list.clone(), move |ix, _, cx| {
+            let items = items.clone();
+            list(self.list.clone(), move |ix, _, _| {
                 if lm == 1 && ix == 0 {
                     let (view, c) = (list_env.view.clone(), list_env.c);
                     let label = format!("Load more… ({hidden} older hidden)");
@@ -3694,7 +3696,7 @@ impl Render for CodeView {
                     ).into_any_element();
                 }
                 let ix = ix - lm;
-                let items = &model.read(cx).state.items;
+                let items: &[Item] = &items;
                 let Some(row) = rows.get(ix) else {
                     return div().into_any_element();
                 };
@@ -5015,6 +5017,44 @@ mod tests {
         vcx.simulate_mouse_up(hit, gpui_kit::MouseButton::Left, Modifiers::default());
         assert!(!got.borrow().is_empty(), "a re-render between press and release swallowed the click");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui_kit::test]
+    fn sent_message_shows_with_background_notes_hidden(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::code::state::Item;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| {
+                let mut s = AppState::new();
+                s.rest.insert("codeWeb".into(), serde_json::json!({ "showBgNotes": false }));
+                s
+            });
+            let model = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                for i in 0..3 {
+                    let text = format!("Background task bg{i} (`npm test`) exited with code 0 after 1s. No new output.");
+                    m.state.items.push(Item::Notice { key: format!("n{i}"), text, error: false });
+                }
+                m
+            });
+            CodeView::new(model, app, window, cx)
+        });
+        let model = vcx.read(|cx| view.read(cx).model.clone());
+        vcx.update(|_, cx| model.update(cx, |m, cx| m.submit("hello", None, cx)));
+        for _ in 0..2 {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        let key = vcx.read(|cx| model.read(cx).state.items.last().expect("the sent message").key().to_string());
+        let selector: &'static str = format!("cw-user-{key}").leak();
+        assert!(vcx.debug_bounds(selector).is_some(), "the sent message isn't drawn");
     }
 
     #[gpui_kit::test]
