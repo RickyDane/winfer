@@ -111,6 +111,8 @@ pub struct Launch {
     pub prompt: Option<String>,
     pub mode: Option<Mode>,
     pub system: Option<String>,
+    /// `--effort`: for this launch's chat, unless a resumed one kept its own.
+    pub effort: Option<String>,
 }
 
 pub(crate) const BTW_SYSTEM: &str = "You answer a quick side question from the user about their ongoing coding-agent session, \
@@ -318,7 +320,7 @@ impl App {
             launch.cont.then(|| session::list().into_iter().find(|s| s.cwd == app.saved.cwd).map(|s| s.id)).flatten()
         });
         match resume.and_then(|id| session::load(&id)) {
-            Some(saved) => app.restore(saved),
+            Some(saved) => app.restore(saved, launch.effort.as_deref()),
             None => app.start_backend(None),
         }
         app.load_async();
@@ -336,6 +338,8 @@ impl App {
         if let Some(m) = launch.mode {
             config.mode = m;
         }
+        // `config.model` and `config.effort` are this chat's from here on; neither is written back.
+        config.effort = session::effort_level(&session::pick_effort(None, launch.effort.as_deref(), config.effort.as_deref()));
         let spec = if !launch.model.is_empty() { launch.model.clone() } else { config.model.clone() };
         let (kind, model) = backend::parse_spec(&spec);
         let branch = git_branch(&cwd);
@@ -885,11 +889,15 @@ impl App {
         self.saved.transcript = transcript;
         self.saved.updated = session::now();
         self.saved.model = self.spec();
+        self.saved.effort = Some(self.config.effort.clone().unwrap_or_else(|| "default".into()));
         self.saved.usage = Some(self.usage.clone());
         session::save(&self.saved);
     }
 
-    fn restore(&mut self, saved: Saved) {
+    /// `effort_flag` (the launch's `--effort`) only counts for a chat that never kept its own.
+    fn restore(&mut self, saved: Saved, effort_flag: Option<&str>) {
+        let effort = session::pick_effort(saved.effort.as_deref(), effort_flag, Config::load().effort.as_deref());
+        self.config.effort = session::effort_level(&effort);
         let (kind, model) = backend::parse_spec(&saved.model);
         self.kind = kind;
         self.model = model;
@@ -2011,7 +2019,7 @@ impl App {
                 if let Some(saved) = session::load(&item.value) {
                     self.todos.clear();
                     self.usage = Usage::default();
-                    self.restore(saved);
+                    self.restore(saved, None);
                 }
             }
         }
@@ -2034,9 +2042,6 @@ impl App {
     fn switch_model(&mut self, spec: &str) {
         let (kind, model) = backend::parse_spec(spec);
         let label = if model.is_empty() { kind.label().to_string() } else { format!("{} · {model}", kind.label()) };
-        let spec = format!("{}/{}", kind.id(), model);
-        self.config.model = spec.clone();
-        Config::update(|c| c.model = spec);
         if kind == self.kind && self.alive {
             self.model = model.clone();
             self.actual_model = model.clone();
@@ -2075,6 +2080,7 @@ impl App {
             }
         }
         self.saved.model = self.spec();
+        self.save();
     }
 
     /// The effort levels ctrl+r steps through for this backend ("" = the model's default).
@@ -2096,8 +2102,7 @@ impl App {
     fn set_effort(&mut self, e: &str) {
         let e = Some(e.to_string()).filter(|e| !e.is_empty() && e != "default");
         self.config.effort = e.clone();
-        let saved = e.clone();
-        Config::update(|c| c.effort = saved);
+        self.save();
         self.send(Cmd::SetEffort(e.clone()));
         self.toast(format!("Effort: {}", e.as_deref().unwrap_or("default")), NoticeKind::Success);
     }
@@ -2979,7 +2984,7 @@ mod tests {
 
     fn app() -> App {
         let (tx, _rx) = channel();
-        let launch = Launch { model: "claude/opus".into(), resume: None, cont: false, prompt: None, mode: Some(Mode::Ask), system: None };
+        let launch = Launch { model: "claude/opus".into(), resume: None, cont: false, prompt: None, mode: Some(Mode::Ask), system: None, effort: None };
         let mut a = App::blank(tx, &launch);
         a.config = Config::default();
         a
@@ -3208,6 +3213,23 @@ mod tests {
     }
 
     #[test]
+    fn effort_and_fast_mode_are_saved_with_the_chat() {
+        let mut a = app();
+        a.kind = Kind::Codex;
+        a.model = "gpt-6.1-sol".into();
+        a.alive = true;
+        a.models = vec![ModelInfo { spec: "codex/gpt-6.1-sol-fast".into(), label: "GPT Fast".into(), detail: String::new(), efforts: None }];
+        a.items.push(Item::new(Block::User { text: "hello".into() }));
+        a.command("/fast");
+        a.set_effort("high");
+        let saved = session::load(&a.saved.id).unwrap();
+        assert_eq!((saved.model.as_str(), saved.effort.as_deref()), ("codex/gpt-6.1-sol-fast", Some("high")));
+        a.set_effort("default");
+        assert_eq!(session::load(&a.saved.id).unwrap().effort.as_deref(), Some("default"));
+        let _ = std::fs::remove_file(config::dir().join("sessions").join(format!("{}.json", a.saved.id)));
+    }
+
+    #[test]
     fn history_steps_past_slash_commands() {
         let mut a = app();
         a.config.history = vec!["fix it".into(), "/model".into()];
@@ -3238,7 +3260,8 @@ mod tests {
         assert!(a.composer.is_empty());
         assert!(a.is_fast());
         assert_eq!(a.model, "gpt-6.1-sol-fast");
-        assert_eq!(a.config.model, a.spec());
+        // The switch is this chat's alone: new agents keep the global default.
+        assert_eq!(a.config.model, Config::default().model);
         assert_eq!(a.saved.model, a.spec());
         // Reports of the underlying model must not hide the active speed tier.
         a.on_agent(a.generation, Ev::Model("gpt-6.1-sol".into()));
@@ -3252,7 +3275,8 @@ mod tests {
         a.command("/fast");
         assert!(!a.is_fast());
         assert_eq!(a.model, "gpt-6.1-sol");
-        assert_eq!(a.config.model, a.spec());
+        // The switch is this chat's alone: new agents keep the global default.
+        assert_eq!(a.config.model, Config::default().model);
         assert_eq!(a.saved.model, a.spec());
         let s = screen(&mut a, 100, 30);
         assert!(!s.contains('⚡'), "{s}");

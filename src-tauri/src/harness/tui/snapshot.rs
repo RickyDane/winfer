@@ -27,7 +27,7 @@ const H: u16 = 40;
 
 fn app() -> App {
     let (tx, _rx) = channel();
-    let launch = Launch { model: "claude/opus".into(), resume: None, cont: false, prompt: None, mode: Some(Mode::Ask), system: None };
+    let launch = Launch { model: "claude/opus".into(), resume: None, cont: false, prompt: None, mode: Some(Mode::Ask), system: None, effort: None };
     let mut a = App::blank(tx, &launch);
     a.kind = Kind::Claude;
     a.actual_model = "claude-opus-4-5".into();

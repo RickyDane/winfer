@@ -242,7 +242,7 @@ Options:
       --json                   With --print: one JSON event per line
       --mode <ask|auto-edit|plan|yolo-plan|yolo>
       --yolo                   Same as --mode yolo
-      --effort <level>         Reasoning effort
+      --effort <level>         Reasoning effort for this chat (a resumed one keeps its own)
       --append-system-prompt <text>
       --list-models            Print available models (id<TAB>label)
       --no-mouse               Don't capture the mouse (keeps terminal text selection)
@@ -251,13 +251,12 @@ Options:
 
 pub fn run(args: &[String]) {
     crate::env::use_process_env();
-    let mut launch = tui::app::Launch { model: String::new(), resume: None, cont: false, prompt: None, mode: None, system: None };
+    let mut launch = tui::app::Launch { model: String::new(), resume: None, cont: false, prompt: None, mode: None, system: None, effort: None };
     let mut print = false;
     let mut json = false;
     let mut serve = false;
     let mut mouse = true;
     let mut full_prompt = false;
-    let mut effort = None;
     let mut words = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -270,7 +269,7 @@ pub fn run(args: &[String]) {
             "--serve" => serve = true,
             "--yolo" => launch.mode = Some(Mode::Yolo),
             "--mode" => launch.mode = it.next().and_then(|m| serde_json::from_value(serde_json::json!(m)).ok()),
-            "--effort" => effort = it.next().cloned(),
+            "--effort" => launch.effort = it.next().cloned(),
             "--append-system-prompt" | "--system" => launch.system = it.next().cloned(),
             "--no-mouse" => mouse = false,
             "--full-prompt" => {
@@ -296,11 +295,6 @@ pub fn run(args: &[String]) {
     }
     if !words.is_empty() {
         launch.prompt = Some(words.join(" "));
-    }
-    if let Some(e) = effort {
-        let mut c = config::Config::load();
-        c.effort = Some(e).filter(|e| e != "default");
-        c.save();
     }
     if serve {
         let code = serve::run(launch);
@@ -341,7 +335,7 @@ fn headless(launch: tui::app::Launch, json: bool, full_prompt: bool) -> i32 {
         backend::Opts {
             cwd,
             model,
-            effort: cfg.effort.clone(),
+            effort: session::effort_level(&session::pick_effort(None, launch.effort.as_deref(), cfg.effort.as_deref())),
             ultracode: cfg.ultracode,
             mode,
             resume: None,

@@ -16,6 +16,10 @@ pub struct Saved {
     pub id: String,
     /// `backend/model`
     pub model: String,
+    /// This chat's reasoning effort: a level, or "default" for the model's own. `None`: never
+    /// set (saved before chats kept their own), so the launch flag or global default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub backend_session: Option<String>,
     pub cwd: String,
     pub title: String,
@@ -46,7 +50,23 @@ pub struct PendingHandoff {
     pub marker_index: Option<usize>,
 }
 
+/// A chat's effort as [`Saved::effort`] keeps it: its own saved one, else this launch's
+/// `--effort`, else the global default.
+pub fn pick_effort(saved: Option<&str>, flag: Option<&str>, global: Option<&str>) -> String {
+    saved.or(flag).or(global).filter(|e| !e.is_empty()).unwrap_or("default").to_string()
+}
+
+/// A kept effort as the backends take it ("default": none).
+pub fn effort_level(effort: &str) -> Option<String> {
+    Some(effort.to_string()).filter(|e| !e.is_empty() && e != "default")
+}
+
 impl Saved {
+    /// The reasoning effort to start the backend with.
+    pub fn effort_level(&self) -> Option<String> {
+        self.effort.as_deref().and_then(effort_level)
+    }
+
     pub fn restored_usage(&self) -> super::event::Usage {
         if let Some(u) = &self.usage {
             return u.clone();
@@ -315,6 +335,24 @@ mod tests {
         let old: Saved = serde_json::from_str(r#"{"id":"old","model":"claude/opus"}"#).unwrap();
         assert!(old.usage.is_none());
         assert_eq!(old.restored_usage().context, 0);
+    }
+
+    #[test]
+    fn effort_is_the_chats_own_and_default_differs_from_never_set() {
+        let old: Saved = serde_json::from_str(r#"{"id":"old","model":"codex/gpt-x-fast"}"#).unwrap();
+        assert_eq!(old.effort, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("effort"));
+        let kept = Saved { effort: Some("default".into()), ..Default::default() };
+        let kept: Saved = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+        assert_eq!(kept.effort.as_deref(), Some("default"));
+        assert_eq!(kept.effort_level(), None);
+
+        assert_eq!(pick_effort(Some("low"), Some("max"), Some("high")), "low");
+        assert_eq!(pick_effort(Some("default"), Some("max"), Some("high")), "default");
+        assert_eq!(pick_effort(None, Some("max"), Some("high")), "max");
+        assert_eq!(pick_effort(None, Some("default"), Some("high")), "default");
+        assert_eq!(pick_effort(None, None, Some("high")), "high");
+        assert_eq!(pick_effort(None, None, None), "default");
     }
 
     #[test]
