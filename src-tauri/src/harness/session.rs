@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::event::Mode;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Saved {
@@ -20,6 +22,10 @@ pub struct Saved {
     /// set (saved before chats kept their own), so the launch flag or global default applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// This chat's permission mode. `None`: saved before chats kept their own, so the launch
+    /// flag or global default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
     pub backend_session: Option<String>,
     pub cwd: String,
     pub title: String,
@@ -54,6 +60,16 @@ pub struct PendingHandoff {
 /// `--effort`, else the global default.
 pub fn pick_effort(saved: Option<&str>, flag: Option<&str>, global: Option<&str>) -> String {
     saved.or(flag).or(global).filter(|e| !e.is_empty()).unwrap_or("default").to_string()
+}
+
+/// A restored chat's permission mode: `.0` its own, as [`Saved::mode`] keeps it, `.1` the one
+/// it runs in now. Its own is the saved one; for a chat that never kept one, this launch's
+/// `--mode`/`--yolo` if it's the chat the launch opens (`at_launch`), else the global default.
+/// Unlike effort, the launch's flag also narrows what runs (and never widens it): a restore
+/// stays within both the chat's own mode and the flag.
+pub fn pick_mode(saved: Option<Mode>, flag: Option<Mode>, at_launch: bool, global: Mode) -> (Mode, Mode) {
+    let own = saved.or(flag.filter(|_| at_launch)).unwrap_or(global);
+    (own, flag.map_or(own, |f| own.meet(f)))
 }
 
 /// A kept effort as the backends take it ("default": none).
@@ -335,6 +351,39 @@ mod tests {
         let old: Saved = serde_json::from_str(r#"{"id":"old","model":"claude/opus"}"#).unwrap();
         assert!(old.usage.is_none());
         assert_eq!(old.restored_usage().context, 0);
+    }
+
+    #[test]
+    fn mode_is_the_chats_own_and_a_restore_never_widens_it() {
+        use Mode::*;
+        let old: Saved = serde_json::from_str(r#"{"id":"old","model":"claude/opus"}"#).unwrap();
+        assert_eq!(old.mode, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("mode\""));
+        let kept = serde_json::to_string(&Saved { mode: Some(YoloPlan), ..Default::default() }).unwrap();
+        assert!(kept.contains(r#""mode":"yolo-plan""#), "{kept}");
+        assert_eq!(serde_json::from_str::<Saved>(&kept).unwrap().mode, Some(YoloPlan));
+
+        // Its own beats the global default and a wider flag; a stricter flag narrows this run only.
+        assert_eq!(pick_mode(Some(Ask), Some(Yolo), true, Yolo), (Ask, Ask));
+        assert_eq!(pick_mode(Some(Yolo), None, true, Ask), (Yolo, Yolo));
+        assert_eq!(pick_mode(Some(Yolo), Some(Plan), true, Ask), (Yolo, Plan));
+        // Never kept one: the launch's flag, else the global default.
+        assert_eq!(pick_mode(None, Some(Yolo), true, Ask), (Yolo, Yolo));
+        assert_eq!(pick_mode(None, None, true, AutoEdit), (AutoEdit, AutoEdit));
+        // Resumed from inside a pane, the flag can only narrow.
+        assert_eq!(pick_mode(None, Some(Yolo), false, Ask), (Ask, Ask));
+        assert_eq!(pick_mode(None, Some(Plan), false, Yolo), (Yolo, Plan));
+        assert_eq!(pick_mode(Some(Ask), Some(Yolo), false, Yolo), (Ask, Ask));
+
+        let all = [Ask, AutoEdit, Plan, YoloPlan, Yolo];
+        for a in all {
+            assert_eq!((a.meet(a), a.meet(Yolo)), (a, a));
+            for b in all {
+                assert_eq!(a.meet(b), b.meet(a));
+                assert_eq!(a.meet(b).meet(a), a.meet(b), "{a:?} {b:?}");
+            }
+        }
+        assert_eq!((Ask.meet(YoloPlan), AutoEdit.meet(YoloPlan), AutoEdit.meet(Plan), AutoEdit.meet(Ask)), (Plan, Plan, Plan, Ask));
     }
 
     #[test]

@@ -286,6 +286,8 @@ pub struct App {
     pub quit_armed: Option<Instant>,
     pub quit: bool,
     pub saved: Saved,
+    /// This launch's `--mode`/`--yolo`.
+    launch_mode: Option<Mode>,
     system: Option<String>,
     shell_context: Vec<String>,
     shell_seq: u64,
@@ -320,7 +322,7 @@ impl App {
             launch.cont.then(|| session::list().into_iter().find(|s| s.cwd == app.saved.cwd).map(|s| s.id)).flatten()
         });
         match resume.and_then(|id| session::load(&id)) {
-            Some(saved) => app.restore(saved, launch.effort.as_deref()),
+            Some(saved) => app.restore(saved, launch.effort.as_deref(), true),
             None => app.start_backend(None),
         }
         app.load_async();
@@ -338,7 +340,9 @@ impl App {
         if let Some(m) = launch.mode {
             config.mode = m;
         }
-        // `config.model` and `config.effort` are this chat's from here on; neither is written back.
+        // `config.model`, `config.effort` and `config.mode` are this chat's from here on; none is
+        // written back.
+        let mode = Some(config.mode);
         config.effort = session::effort_level(&session::pick_effort(None, launch.effort.as_deref(), config.effort.as_deref()));
         let spec = if !launch.model.is_empty() { launch.model.clone() } else { config.model.clone() };
         let (kind, model) = backend::parse_spec(&spec);
@@ -393,7 +397,8 @@ impl App {
             expanded: false,
             quit_armed: None,
             quit: false,
-            saved: Saved { id: session::new_id(), created: session::now(), cwd: cwd.to_string_lossy().into_owned(), ..Default::default() },
+            saved: Saved { id: session::new_id(), created: session::now(), cwd: cwd.to_string_lossy().into_owned(), mode, ..Default::default() },
+            launch_mode: launch.mode,
             system: launch.system.clone(),
             shell_context: Vec::new(),
             shell_seq: 0,
@@ -629,8 +634,12 @@ impl App {
                 }
             }
             Ev::Model(m) => self.actual_model = m,
-            // Session only: the saved default mode stays what the user picked.
-            Ev::Mode(m) => self.config.mode = m,
+            // This chat's only: the saved default mode stays what the user picked.
+            Ev::Mode(m) => {
+                self.config.mode = m;
+                self.saved.mode = Some(m);
+                self.save();
+            }
             Ev::TextDelta { id, text } => {
                 self.end_reasoning();
                 match self.find(|b| matches!(b, Block::Assistant { id: i, .. } if *i == id)) {
@@ -895,7 +904,11 @@ impl App {
     }
 
     /// `effort_flag` (the launch's `--effort`) only counts for a chat that never kept its own.
-    fn restore(&mut self, saved: Saved, effort_flag: Option<&str>) {
+    /// `at_launch`: it's the chat the launch opens (see [`session::pick_mode`]).
+    fn restore(&mut self, mut saved: Saved, effort_flag: Option<&str>, at_launch: bool) {
+        let (own, live) = session::pick_mode(saved.mode, self.launch_mode, at_launch, Config::load().mode);
+        saved.mode = Some(own);
+        self.config.mode = live;
         let effort = session::pick_effort(saved.effort.as_deref(), effort_flag, Config::load().effort.as_deref());
         self.config.effort = session::effort_level(&effort);
         let (kind, model) = backend::parse_spec(&saved.model);
@@ -2019,7 +2032,7 @@ impl App {
                 if let Some(saved) = session::load(&item.value) {
                     self.todos.clear();
                     self.usage = Usage::default();
-                    self.restore(saved, None);
+                    self.restore(saved, None, false);
                 }
             }
         }
@@ -2108,8 +2121,10 @@ impl App {
     }
 
     pub fn set_mode(&mut self, m: Mode) {
+        // This chat's only: the global default is changed in Settings.
         self.config.mode = m;
-        Config::update(|c| c.mode = m);
+        self.saved.mode = Some(m);
+        self.save();
         self.send(Cmd::SetMode(m));
         self.toast(format!("Mode: {}", m.label()), if m == Mode::Yolo { NoticeKind::Error } else { NoticeKind::Success });
     }
@@ -2125,7 +2140,7 @@ impl App {
         self.turn_open = false;
         self.usage = Usage::default();
         self.ctx_shown = Tween::new(0.0);
-        self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), ..Default::default() };
+        self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), mode: Some(self.config.mode), ..Default::default() };
         self.forget_turns();
         // A fresh session is idle, not a finished turn; say so now (the backend may only name
         // its session once the next turn runs) so winfer drops the "working" its Enter guessed.
@@ -3227,6 +3242,19 @@ mod tests {
         a.set_effort("default");
         assert_eq!(session::load(&a.saved.id).unwrap().effort.as_deref(), Some("default"));
         let _ = std::fs::remove_file(config::dir().join("sessions").join(format!("{}.json", a.saved.id)));
+    }
+
+    #[test]
+    fn mode_is_saved_with_the_chat_and_a_resume_never_widens_it() {
+        let mut a = app();
+        a.items.push(Item::new(Block::User { text: "hello".into() }));
+        let (id, global) = (a.saved.id.clone(), Config::load().mode);
+        a.set_mode(Mode::Plan);
+        assert_eq!(session::load(&id).unwrap().mode, Some(Mode::Plan));
+        assert_eq!(Config::load().mode, global, "only Settings changes the default");
+        a.on_agent(a.generation, Ev::Mode(Mode::Ask));
+        assert_eq!((a.config.mode, session::load(&id).unwrap().mode), (Mode::Ask, Some(Mode::Ask)));
+        let _ = std::fs::remove_file(config::dir().join("sessions").join(format!("{id}.json")));
     }
 
     #[test]

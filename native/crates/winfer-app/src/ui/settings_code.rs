@@ -647,10 +647,10 @@ impl Root {
             .child(intro(c, "What new sessions may do without asking.", Some(div().flex().items_center().gap_1p5().child(kbd(c, &mono, "⇧ Tab")).child("cycles it in a session").into_any_element())))
             .when(approve_on, |d| d.child(div().flex().items_center().gap_2p5().px_3().py_2p5().rounded(px(9.0)).bg(alpha(c.warning, 0.12)).text_size(px(12.5)).text_color(c.warning)
                 .child(Icon::new(IconName::TriangleAlert).size(px(15.0)))
-                .child("Auto-approve is on: WinferCode panes start with --yolo and ignore the mode below.")))
+                .child("Auto-approve is on: WinferCode panes start with --yolo and ignore the mode below. A resumed chat keeps its own mode.")))
             .child(scale)
             .child(panel(c)
-                .child(row(c, "Auto-approve in panes", Some("Start WinferCode panes with --yolo, whatever the mode above. Applies to panes started after the change.".into()), approve))
+                .child(row(c, "Auto-approve in panes", Some("Start WinferCode panes with --yolo, whatever the mode above. A resumed chat keeps its own mode. Applies to panes started after the change.".into()), approve))
                 .child(div().border_t_1().border_color(c.border).child(row(c, "Always-allowed commands", Some("Commands starting with these never ask. ChatGPT account only; Claude Code and Codex use their own rules.".into()), tags)))
                 .child(div().border_t_1().border_color(c.border).child(row(c, "Resume after usage limits", Some("When every account is out of usage (e.g. the 5-hour limit), a Claude Code or Codex session waits for the reset, then continues and sends the messages queued meanwhile. Esc stops waiting.".into()), resume))))
     }

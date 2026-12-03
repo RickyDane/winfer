@@ -20,8 +20,6 @@ const UNDO_AFTER: Duration = Duration::from_millis(400);
 struct Restricted {
     /// The message in Home's chat it started with.
     key: Option<String>,
-    /// The session's permission mode before.
-    before: Permission,
 }
 
 /// The last request taken from continuous listening, while "not you" can still take it back.
@@ -390,11 +388,7 @@ impl Root {
     /// Before a message that may only answer goes into the conductor's idle session: it asks
     /// before it runs anything of its own, and the app answers (`listen_decides`).
     pub(super) fn listen_restrict(&mut self, model: &Entity<CodeModel>, cx: &mut Context<Self>) {
-        let st = &model.read(cx).state;
-        // The conductor starts with auto-approve; before it reports, its mode isn't known.
-        let now = if st.session.is_some() { st.mode } else { Permission::Yolo };
-        let before = self.listen.restricted.take().map_or(now, |r| r.before);
-        self.listen.restricted = Some(Restricted { key: None, before });
+        self.listen.restricted = Some(Restricted { key: None });
         model.update(cx, |m, cx| m.send(Cmd::SetModeOnce(Permission::Ask), cx));
     }
 
@@ -407,9 +401,11 @@ impl Root {
     }
 
     pub(super) fn listen_unrestrict(&mut self, cx: &mut Context<Self>) {
-        let Some(r) = self.listen.restricted.take() else { return };
+        if self.listen.restricted.take().is_none() {
+            return;
+        }
         if let Some(model) = self.home_model(CONDUCTOR) {
-            model.update(cx, |m, cx| m.send(Cmd::SetModeOnce(r.before), cx));
+            model.update(cx, |m, cx| m.send(Cmd::EndModeOnce, cx));
         }
     }
 
