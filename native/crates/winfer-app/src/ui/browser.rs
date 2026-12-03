@@ -16,11 +16,12 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use smallvec::smallvec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winfer_backend::browser::{self, BrowserManager};
 use winfer_backend::browser::inspect::PickHover;
+use winfer_core::input_queue;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Tab {
@@ -626,20 +627,35 @@ fn run_decoder(decoder: Arc<Mutex<Decoder>>, latest: Arc<Mutex<Option<Arc<Render
 
 fn input_loop(rx: async_channel::Receiver<InputMessage>) {
     tauri::async_runtime::spawn(async move {
-        while let Ok(mut message) = rx.recv().await {
-            // Only the latest pointer position matters to a page that's catching up.
-            let is_move = |m: &InputMessage| m.2 == "Input.dispatchMouseEvent" && m.3["type"] == "mouseMoved";
-            while is_move(&message) {
-                match rx.try_recv() {
-                    Ok(next) => message = next,
-                    Err(_) => break,
-                }
+        let mut waiting = VecDeque::new();
+        loop {
+            if waiting.is_empty() {
+                let Ok(message) = rx.recv().await else { break };
+                queue_input(&mut waiting, message);
             }
-            let (workspace, tab, method, params) = message;
+            // Whatever arrived during the last dispatch is merged before the next one starts.
+            while let Ok(message) = rx.try_recv() {
+                queue_input(&mut waiting, message);
+            }
+            let Some(((workspace, tab, method), params)) = waiting.pop_front() else { continue };
+            // A server's input isn't answered: pace its wheel to a frame, so an older server
+            // that doesn't merge isn't flooded.
+            let pace = ops::is_remote(&workspace) && params["type"] == "mouseWheel";
             let _ = ops::input(workspace, tab, method, params).await;
+            if pace {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
         }
     });
 }
+
+fn queue_input(waiting: &mut VecDeque<((String, String, String), Value)>, (workspace, tab, method, params): InputMessage) {
+    input_queue::push(waiting, (workspace, tab, method), params);
+}
+
+/// How far one "line" of a mouse wheel scrolls the page. Windows and Linux report three lines
+/// a notch, which browsers there scroll by about 100 pixels.
+const WHEEL_LINE_PX: f32 = if cfg!(target_os = "macos") { 16.0 } else { 100.0 / 3.0 };
 
 fn cdp_modifiers(m: &Modifiers) -> u32 {
     (m.alt as u32) | ((m.control as u32) << 1) | ((m.platform as u32) << 2) | ((m.shift as u32) << 3)
@@ -2732,7 +2748,7 @@ impl Render for BrowserPanel {
                     if this.select_menu.is_some() {
                         return;
                     }
-                    let delta = e.delta.pixel_delta(px(16.0));
+                    let delta = e.delta.pixel_delta(px(WHEEL_LINE_PX));
                     let (x, y) = this.page_point(e.position);
                     // The element under the pointer changes as the page scrolls: look again once it has.
                     if this.picking {

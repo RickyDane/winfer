@@ -12,7 +12,7 @@ use crate::host::{Host, send_to};
 use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::Manager;
 use winfer_backend::browser::{self, BrowserManager};
@@ -181,6 +181,11 @@ fn s(msg: &Value, key: &str) -> String {
 /// Input events, applied one after another (a press must not overtake the move before it).
 static INPUT: std::sync::OnceLock<async_channel::Sender<(String, Value)>> = std::sync::OnceLock::new();
 
+fn queue_input(waiting: &mut VecDeque<((String, Value), Value)>, client: String, mut msg: Value) {
+    let params = msg["params"].take();
+    winfer_core::input_queue::push(waiting, (client, msg), params);
+}
+
 /// Answers a `browser.call` from `client` (a paired desktop).
 pub fn on_request(host: &'static Host, client: &str, msg: &Value) {
     let (client, msg) = (client.to_string(), msg.clone());
@@ -188,7 +193,18 @@ pub fn on_request(host: &'static Host, client: &str, msg: &Value) {
         let queue = INPUT.get_or_init(|| {
             let (tx, rx) = async_channel::unbounded::<(String, Value)>();
             tauri::async_runtime::spawn(async move {
-                while let Ok((client, msg)) = rx.recv().await {
+                // Merged while the page is busy: a desktop's wheel mustn't pile up here.
+                let mut waiting = VecDeque::new();
+                loop {
+                    if waiting.is_empty() {
+                        let Ok((client, msg)) = rx.recv().await else { break };
+                        queue_input(&mut waiting, client, msg);
+                    }
+                    while let Ok((client, msg)) = rx.try_recv() {
+                        queue_input(&mut waiting, client, msg);
+                    }
+                    let Some(((client, mut msg), params)) = waiting.pop_front() else { continue };
+                    msg["params"] = params;
                     let _ = call(host, &client, &msg).await;
                 }
             });
