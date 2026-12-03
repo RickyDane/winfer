@@ -9,11 +9,10 @@
 //! as `browser.event {event, payload}`.
 
 use crate::host::{Host, send_to};
-use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use tauri::ipc::{Channel, InvokeResponseBody};
+use std::sync::Arc;
 use tauri::Manager;
 use winfer_backend::browser::{self, BrowserManager};
 use winfer_core::{backend, connect};
@@ -213,6 +212,21 @@ pub fn on_request(host: &'static Host, client: &str, msg: &Value) {
         let _ = queue.try_send((client, msg));
         return;
     }
+    if msg["op"] == "frameDone" && msg["id"].is_null() {
+        let ws = s(&msg, "workspaceId");
+        let attach = s(&msg, "attachId");
+        if host.with_state(|st| st.workspaces.iter().any(|w| w.id == ws)) {
+            let new_quality = frame_done(&attach);
+            let app = backend::app();
+            browser::browser_frame_done_sync(&app.state::<BrowserManager>(), &ws, &attach);
+            if let Some(quality) = new_quality {
+                tauri::async_runtime::spawn(async move {
+                    let _ = browser::set_live_quality(&app.state::<BrowserManager>(), &ws, &attach, quality).await;
+                });
+            }
+        }
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         let result = call(host, &client, &msg).await;
         // Input and frame acks aren't answered.
@@ -272,15 +286,12 @@ async fn call(host: &'static Host, client: &str, msg: &Value) -> Result<Value, S
             ADAPT.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), adapt);
             ATTACHED.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), (client.to_string(), ws.clone()));
             let (to, id) = (client.to_string(), attach.clone());
-            let channel = Channel::new(move |body| {
-                if let InvokeResponseBody::Raw(bytes) = body {
-                    frame_sent(&id);
-                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                    send_to(&to, json!({"t": "browser.frame", "attachId": id, "data": data}));
-                }
-                Ok(())
+            // Forward Chrome's base64 JPEG payload directly without decoding and re-encoding.
+            let on_frame: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |data| {
+                frame_sent(&id);
+                send_to(&to, json!({"t": "browser.frame", "attachId": id, "data": data}));
             });
-            done(browser::browser_attach(app.clone(), manager(), ws, tab, viewport, attach, channel).await.map_err(|e| e.to_string()))
+            done(browser::browser_attach_base64(app.clone(), &manager(), ws, tab, viewport, attach, on_frame).await.map_err(|e| e.to_string()))
         }
         "stream" => {
             let attach = s(msg, "attachId");
