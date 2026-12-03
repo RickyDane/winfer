@@ -106,6 +106,33 @@ struct Screencast {
     acked: u64,
     /// The ack's `sessionId` (the screencast's, the same for all its frames).
     ack_id: Value,
+    /// Active JPEG quality (`20..=95`).
+    quality: u8,
+    /// Optional frame rate cap (0 = uncapped, follows page paint rate).
+    max_fps: u32,
+    /// Earliest time to send the next paced `Page.screencastFrameAck`.
+    next_ack_at: Option<std::time::Instant>,
+}
+
+/// Computes how long to wait before sending the next screencast frame ack to respect `max_fps`.
+/// Zero (`max_fps == 0`) means uncapped; idle streams ack immediately so isolated UI updates
+/// have no added latency.
+fn pace_delay(now: std::time::Instant, next_ack_at: &mut Option<std::time::Instant>, max_fps: u32) -> std::time::Duration {
+    if max_fps == 0 {
+        *next_ack_at = None;
+        return std::time::Duration::ZERO;
+    }
+    let interval = std::time::Duration::from_micros(1_000_000 / u64::from(max_fps));
+    match *next_ack_at {
+        Some(at) if at > now => {
+            *next_ack_at = Some(at + interval);
+            at - now
+        }
+        _ => {
+            *next_ack_at = Some(now + interval);
+            std::time::Duration::ZERO
+        }
+    }
 }
 
 /// A frame the view never reports done (it went away mid-frame) is acked after this, so the
@@ -454,8 +481,8 @@ impl Instance {
 
     /// Acks the screencast's frames up to number `upto` (None: one more), never more than were
     /// sent. Only for the screencast `attach_id` started; a stale one's acks are dropped.
-    fn ack_frames(&self, attach_id: &str, upto: Option<u64>) {
-        let (session, ack_id, n) = {
+    fn ack_frames(self: &Arc<Self>, attach_id: &str, upto: Option<u64>) {
+        let (session, ack_id, n, delay) = {
             let mut screencast = self.screencast.lock().unwrap();
             let Some(sc) = screencast.as_mut().filter(|sc| sc.attach_id == attach_id) else {
                 return;
@@ -466,9 +493,31 @@ impl Instance {
             }
             let n = to - sc.acked;
             sc.acked = to;
-            (sc.session_id.clone(), sc.ack_id.clone(), n)
+            let delay = if upto.is_none() {
+                pace_delay(std::time::Instant::now(), &mut sc.next_ack_at, sc.max_fps)
+            } else {
+                std::time::Duration::ZERO
+            };
+            (sc.session_id.clone(), sc.ack_id.clone(), n, delay)
         };
-        self.send_frame_acks(&session, &ack_id, n);
+        if delay.is_zero() {
+            self.send_frame_acks(&session, &ack_id, n);
+        } else {
+            let instance = self.clone();
+            let attach_id = attach_id.to_string();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let still_active = instance
+                    .screencast
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|sc| sc.attach_id == attach_id && sc.session_id == session);
+                if still_active {
+                    instance.send_frame_acks(&session, &ack_id, n);
+                }
+            });
+        }
     }
 
     fn send_frame_acks(&self, session: &str, ack_id: &Value, n: u64) {
@@ -933,6 +982,7 @@ struct Browser {
     port: u16,
     exe: Executable,
     profile: PathBuf,
+    gpu: bool,
 }
 
 /// However the browser goes (`shutdown`, replaced after it quit, the manager dropped), its
@@ -969,11 +1019,41 @@ impl BrowserManager {
         }
         let exe = chrome::find(&managed_dir(app)?).ok_or("no browser installed")?;
         let profile = data_dir(app)?.join("browser-profiles").join("shared");
+        let gpu = chrome::hardware_acceleration();
         let launched = log::check(&format!("launch {}", exe.path.display()), chrome::launch(&exe, &profile))?;
         log::info!("browser launched on port {}", launched.port);
         let port = launched.port;
-        *browser = Some(Browser { child: launched.child, port, exe, profile });
+        *browser = Some(Browser { child: launched.child, port, exe, profile, gpu });
         Ok(port)
+    }
+
+    /// Whether a running browser was launched with a different GPU acceleration setting than the
+    /// one currently configured.
+    #[allow(dead_code)] // used by native app
+    pub fn gpu_restart_needed(&self) -> bool {
+        let mut browser = self.browser.lock().unwrap();
+        let Some(b) = browser.as_mut() else { return false };
+        if b.child.try_wait().ok().flatten().is_some() {
+            return false;
+        }
+        b.gpu != chrome::hardware_acceleration()
+    }
+
+    /// Saves cookies and ends the shared Chromium process so the next browser open/attach starts a
+    /// fresh one with updated launch flags (workspace CDP proxy ports stay valid).
+    #[allow(dead_code)] // used by native app
+    pub async fn restart(&self) {
+        let instances: Vec<_> = self.instances.lock().unwrap().values().cloned().collect();
+        let saves = instances.iter().map(|i| async move {
+            if let Err(err) = i.save_cookies().await {
+                log::warning!("[{}] saving cookies: {err}", i.workspace_id);
+            }
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), futures_util::future::join_all(saves)).await;
+        let old = self.browser.lock().unwrap().take();
+        if let Some(old) = old {
+            let _ = tauri::async_runtime::spawn_blocking(move || drop(old)).await;
+        }
     }
 
     /// The running browser's port, if one runs.
@@ -1013,7 +1093,9 @@ impl BrowserManager {
                     tokio::task::block_in_place(|| {
                         let mut browser = self.browser.lock().unwrap();
                         let b = browser.as_mut().ok_or("the browser was shut down")?;
+                        let gpu = chrome::hardware_acceleration();
                         let child = chrome::spawn(&b.exe, &b.profile, b.port)?;
+                        b.gpu = gpu;
                         // The one that quit: its helpers and watchdog go too.
                         let mut old = std::mem::replace(&mut b.child, child);
                         chrome::terminate(&mut old, b.port);
@@ -1554,31 +1636,91 @@ pub async fn browser_history(
     Ok(())
 }
 
-/// JPEG quality for a screencast about to attach (by attach id), when it isn't the default 80:
-/// a server streaming to a desktop over the relay sends lighter frames.
-static SCREENCAST_QUALITY: std::sync::LazyLock<Mutex<HashMap<String, u8>>> = std::sync::LazyLock::new(Default::default);
+pub const DEFAULT_SCREENCAST_QUALITY: u8 = 80;
+pub const MIN_SCREENCAST_QUALITY: u8 = 20;
+pub const MAX_SCREENCAST_QUALITY: u8 = 95;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreencastOptions {
+    pub quality: u8,
+    /// Maximum frames per second (0 = uncapped, follows page paint rate).
+    pub max_fps: u32,
+}
+
+impl Default for ScreencastOptions {
+    fn default() -> Self {
+        Self { quality: DEFAULT_SCREENCAST_QUALITY, max_fps: 0 }
+    }
+}
+
+pub fn clamp_quality(quality: u8) -> u8 {
+    quality.clamp(MIN_SCREENCAST_QUALITY, MAX_SCREENCAST_QUALITY)
+}
+
+/// Screencast options for an attach about to start (by attach id): JPEG quality and optional
+/// frame-rate cap.
+static SCREENCAST_OPTIONS: std::sync::LazyLock<Mutex<HashMap<String, ScreencastOptions>>> = std::sync::LazyLock::new(Default::default);
+
+#[allow(dead_code)] // used by winferd and native app
+pub fn set_screencast_options(attach_id: &str, quality: Option<u8>, max_fps: u32) {
+    let opts = ScreencastOptions {
+        quality: quality.map(clamp_quality).unwrap_or(DEFAULT_SCREENCAST_QUALITY),
+        max_fps,
+    };
+    SCREENCAST_OPTIONS.lock().unwrap().insert(attach_id.to_string(), opts);
+}
 
 #[allow(dead_code)] // used by winferd, not the Tauri app
 pub fn set_screencast_quality(attach_id: &str, quality: u8) {
-    SCREENCAST_QUALITY.lock().unwrap().insert(attach_id.to_string(), quality.clamp(20, 95));
+    let mut map = SCREENCAST_OPTIONS.lock().unwrap();
+    let entry = map.entry(attach_id.to_string()).or_default();
+    entry.quality = clamp_quality(quality);
+}
+
+/// Updates a running screencast's JPEG quality and/or frame-rate cap live. Only restarts
+/// `Page.startScreencast` when the JPEG quality actually changes.
+#[allow(dead_code)] // used by winferd and native app
+pub async fn set_live_stream(
+    manager: &BrowserManager,
+    workspace_id: &str,
+    attach_id: &str,
+    quality: Option<u8>,
+    max_fps: Option<u32>,
+) -> Res<()> {
+    let instance = manager.instances.lock().unwrap().get(workspace_id).cloned();
+    let Some(instance) = instance else { return Ok(()) };
+    let Some(cdp) = instance.live_cdp() else { return Ok(()) };
+    let restart = {
+        let mut screencast = instance.screencast.lock().unwrap();
+        let Some(sc) = screencast.as_mut().filter(|sc| sc.attach_id == attach_id) else { return Ok(()) };
+        if let Some(fps) = max_fps
+            && sc.max_fps != fps
+        {
+            sc.max_fps = fps;
+            sc.next_ack_at = None;
+        }
+        if let Some(q) = quality.map(clamp_quality)
+            && sc.quality != q
+        {
+            sc.quality = q;
+            sc.acked = sc.frames;
+            Some((sc.session_id.clone(), q))
+        } else {
+            None
+        }
+    };
+    if let Some((session, q)) = restart {
+        let _ = cdp.call("Page.stopScreencast", json!({}), Some(&session)).await;
+        cdp.call("Page.startScreencast", json!({ "format": "jpeg", "quality": q, "everyNthFrame": 1 }), Some(&session)).await?;
+    }
+    Ok(())
 }
 
 /// Restarts the running screencast `attach_id` at another JPEG quality (a server adapting to how
 /// fast the desktop takes frames). Frames Chrome had in flight are dropped with the old stream.
 #[allow(dead_code)] // used by winferd, not the Tauri app
 pub async fn set_live_quality(manager: &BrowserManager, workspace_id: &str, attach_id: &str, quality: u8) -> Res<()> {
-    let instance = manager.instances.lock().unwrap().get(workspace_id).cloned();
-    let Some(instance) = instance else { return Ok(()) };
-    let Some(cdp) = instance.live_cdp() else { return Ok(()) };
-    let session = {
-        let mut screencast = instance.screencast.lock().unwrap();
-        let Some(sc) = screencast.as_mut().filter(|sc| sc.attach_id == attach_id) else { return Ok(()) };
-        sc.acked = sc.frames;
-        sc.session_id.clone()
-    };
-    let _ = cdp.call("Page.stopScreencast", json!({}), Some(&session)).await;
-    cdp.call("Page.startScreencast", json!({ "format": "jpeg", "quality": quality.clamp(20, 95), "everyNthFrame": 1 }), Some(&session)).await?;
-    Ok(())
+    set_live_stream(manager, workspace_id, attach_id, Some(quality), None).await
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1653,6 +1795,7 @@ pub async fn browser_attach(
     // ignores typing.
     front(&cdp, &target_id, &session, &workspace_id).await;
     log::check(&what, apply_viewport(&cdp, &target_id, &session, &viewport).await)?;
+    let opts = SCREENCAST_OPTIONS.lock().unwrap().remove(&attach_id).unwrap_or_default();
     *instance.screencast.lock().unwrap() = Some(Screencast {
         attach_id: attach_id.clone(),
         target_id,
@@ -1663,11 +1806,14 @@ pub async fn browser_attach(
         frames: 0,
         acked: 0,
         ack_id: Value::Null,
+        quality: opts.quality,
+        max_fps: opts.max_fps,
+        next_ack_at: None,
     });
     let result = cdp
         .call(
             "Page.startScreencast",
-            json!({ "format": "jpeg", "quality": SCREENCAST_QUALITY.lock().unwrap().remove(&attach_id).unwrap_or(80), "everyNthFrame": 1 }),
+            json!({ "format": "jpeg", "quality": opts.quality, "everyNthFrame": 1 }),
             Some(&session),
         )
         .await;
@@ -1675,9 +1821,10 @@ pub async fn browser_attach(
     // Frames only come when the page paints; a static page that has painted already sends none
     // and the panel would stay blank. Show a screenshot until the first frame.
     let instance = instance.clone();
+    let initial_quality = opts.quality;
     tauri::async_runtime::spawn(async move {
         let shot = cdp
-            .call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": 80 }), Some(&session))
+            .call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": initial_quality }), Some(&session))
             .await;
         let Some(bytes) = shot
             .ok()
@@ -2565,5 +2712,30 @@ mod tests {
             assert_eq!(eval("a.value".into()).await, "Three");
             assert_eq!(eval("String(window.__winferSelect)".into()).await, "undefined");
         });
+    }
+
+    #[test]
+    fn pace_delay_caps_sustained_rate_without_delaying_idle_frames() {
+        let t0 = std::time::Instant::now();
+        let mut next = None;
+
+        // Uncapped (0 fps) never delays.
+        assert_eq!(pace_delay(t0, &mut next, 0), Duration::ZERO);
+        assert!(next.is_none());
+
+        // First frame after idle acks immediately and schedules the next slot 100ms later (10 fps).
+        assert_eq!(pace_delay(t0, &mut next, 10), Duration::ZERO);
+        assert_eq!(next, Some(t0 + Duration::from_millis(100)));
+
+        // Second frame arriving 20ms later waits 80ms; third arriving 20ms after that waits 180ms.
+        assert_eq!(pace_delay(t0 + Duration::from_millis(20), &mut next, 10), Duration::from_millis(80));
+        assert_eq!(pace_delay(t0 + Duration::from_millis(20), &mut next, 10), Duration::from_millis(180));
+
+        // After idle past the scheduled slot, acks immediately again.
+        assert_eq!(pace_delay(t0 + Duration::from_secs(1), &mut next, 10), Duration::ZERO);
+
+        // Switching back to uncapped clears the schedule.
+        assert_eq!(pace_delay(t0 + Duration::from_secs(1), &mut next, 0), Duration::ZERO);
+        assert!(next.is_none());
     }
 }

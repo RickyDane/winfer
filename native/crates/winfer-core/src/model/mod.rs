@@ -17,6 +17,84 @@ pub const MIN_TERMINAL_FONT_SIZE: f64 = 8.0;
 pub const MAX_TERMINAL_FONT_SIZE: f64 = 28.0;
 const MAX_RECENT_SESSIONS: usize = 200;
 
+pub const BROWSER_SETTINGS_GROUP: &str = "browser";
+pub const DEFAULT_BROWSER_QUALITY: u8 = winfer_backend::browser::DEFAULT_SCREENCAST_QUALITY;
+pub const MIN_BROWSER_QUALITY: u8 = winfer_backend::browser::MIN_SCREENCAST_QUALITY;
+pub const MAX_BROWSER_QUALITY: u8 = winfer_backend::browser::MAX_SCREENCAST_QUALITY;
+pub const BROWSER_QUALITY_STEP: u8 = 5;
+
+/// User-adjustable settings for the integrated browser panel, persisted under `ui.browser`.
+/// Defaults match the unconfigured behavior.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrowserSettings {
+    /// Local screencast JPEG quality (`20..=95`, default `80`).
+    pub quality: u8,
+    /// Maximum screencast frame rate (`0` = Auto/uncapped; otherwise `5..=120`).
+    pub max_fps: u32,
+    /// Display pixel scale override (`0.0` = Auto/display scale; otherwise `0.5..=3.0`).
+    pub scale: f64,
+    /// Paired server JPEG quality override (`None` = Auto/adaptive; `Some(q)` pins quality).
+    pub remote_quality: Option<u8>,
+    /// Launch headless Chromium with GPU/hardware acceleration enabled (default `true`).
+    pub hardware_acceleration: bool,
+}
+
+impl Default for BrowserSettings {
+    fn default() -> Self {
+        Self {
+            quality: DEFAULT_BROWSER_QUALITY,
+            max_fps: 0,
+            scale: 0.0,
+            remote_quality: None,
+            hardware_acceleration: true,
+        }
+    }
+}
+
+impl BrowserSettings {
+    pub fn read(rest: &serde_json::Map<String, Value>) -> Self {
+        let Some(b) = rest.get(BROWSER_SETTINGS_GROUP).and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let quality = b
+            .get("quality")
+            .and_then(Value::as_u64)
+            .map(|q| winfer_backend::browser::clamp_quality(q.min(u8::MAX as u64) as u8))
+            .unwrap_or(DEFAULT_BROWSER_QUALITY);
+        let max_fps = match b.get("maxFps").and_then(Value::as_u64) {
+            Some(0) | None => 0,
+            Some(fps) => (fps as u32).clamp(5, 120),
+        };
+        let scale = b
+            .get("scale")
+            .and_then(Value::as_f64)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(0.5, 3.0))
+            .unwrap_or(0.0);
+        let remote_quality = b
+            .get("remoteQuality")
+            .and_then(Value::as_u64)
+            .map(|q| winfer_backend::browser::clamp_quality(q.min(u8::MAX as u64) as u8));
+        let hardware_acceleration = b
+            .get("hardwareAcceleration")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        Self { quality, max_fps, scale, remote_quality, hardware_acceleration }
+    }
+
+    /// Effective `deviceScaleFactor` for a tab: the explicit override if set, else `2.0` in mobile
+    /// view or the window's scale factor.
+    pub fn effective_scale(&self, window_scale: f64, mobile: bool) -> f64 {
+        if self.scale > 0.0 {
+            self.scale
+        } else if mobile {
+            2.0
+        } else {
+            window_scale
+        }
+    }
+}
+
 pub const DEFAULT_SYSTEM_PROMPT: &str = "Use your tools (MCP, browser, skills, subagents, shell) wherever they're faster or more reliable than by hand, and to verify your work. Prefer winfer's integrated tools over external ones. Open and test web pages only in winfer's browser (its browser tools or open_url), never via `open`/`xdg-open`/`start` or other browser automation. Keep tool output small, it fills your context: search with line numbers before reading, read only the lines you need (your file-read tool with an offset and limit rather than printing whole files with cat or sed), don't re-read a file you haven't changed, and trim long command output to the part you need. Change existing files with your edit tool (only the changed lines), not by rewriting whole files with Write or shell heredocs. Run dev servers, watchers, loops and other long-running commands with winfer's bg tool, not by backgrounding them in your shell (&, nohup, run_in_background, a kept-open terminal session): wait on them with bg read until and stop them when done.";
 
 /// MCP tools agents rarely use, off by default (each one costs context in every request).
@@ -441,6 +519,10 @@ impl AppState {
         self.side_panel.unwrap_or(SidePanel::Browser)
     }
 
+    pub fn browser_settings(&self) -> BrowserSettings {
+        BrowserSettings::read(&self.rest)
+    }
+
     pub fn hydrate(&mut self, snapshot: Value) {
         let mut workspaces: Vec<Workspace> = snapshot["workspaces"]
             .as_array()
@@ -537,6 +619,8 @@ impl AppState {
         self.rest = ui.into_iter().filter(|(k, _)| !OWNED_UI.contains(&k.as_str())).collect();
         // "Alles lokal" holds before anything asks the network.
         winfer_backend::net_lock::set_locked(self.rest.get("voice").is_some_and(|v| v["allesLokal"] == true));
+        // Hardware acceleration flag holds before Chromium launches.
+        winfer_backend::browser::chrome::set_hardware_acceleration(self.browser_settings().hardware_acceleration);
         self.workspaces = workspaces;
         self.sync_overview();
         self.restore_tasks();
@@ -1135,6 +1219,50 @@ mod tests {
         s.focus_pane(&pane_b);
         assert_eq!(s.active_workspace_id, ws_b);
         assert_eq!(s.focused_pane_id.as_deref(), Some(pane_b.as_str()));
+    }
+
+    #[test]
+    fn browser_settings_defaults_clamping_and_roundtrip() {
+        let mut s = AppState::new();
+        let def = s.browser_settings();
+        assert_eq!(def, BrowserSettings::default());
+        assert_eq!(def.quality, 80);
+        assert_eq!(def.max_fps, 0);
+        assert_eq!(def.scale, 0.0);
+        assert_eq!(def.remote_quality, None);
+        assert!(def.hardware_acceleration);
+        assert_eq!(def.effective_scale(2.0, false), 2.0);
+        assert_eq!(def.effective_scale(1.0, true), 2.0);
+
+        s.hydrate(serde_json::json!({
+            "workspaces": [Workspace { id: "w".into(), ..Default::default() }],
+            "ui": {
+                "browser": {
+                    "quality": 99,
+                    "maxFps": 30,
+                    "scale": 1.5,
+                    "remoteQuality": 10,
+                    "hardwareAcceleration": false
+                }
+            }
+        }));
+        let cfg = s.browser_settings();
+        assert_eq!(cfg.quality, 95);
+        assert_eq!(cfg.max_fps, 30);
+        assert_eq!(cfg.scale, 1.5);
+        assert_eq!(cfg.remote_quality, Some(20));
+        assert!(!cfg.hardware_acceleration);
+        assert_eq!(cfg.effective_scale(2.0, true), 1.5);
+        assert!(!winfer_backend::browser::chrome::hardware_acceleration());
+
+        // Round-trips through snapshot -> hydrate.
+        let snap = s.snapshot();
+        let mut back = AppState::new();
+        back.hydrate(snap);
+        assert_eq!(back.browser_settings(), cfg);
+
+        // Restore global GPU flag for other tests.
+        winfer_backend::browser::chrome::set_hardware_acceleration(true);
     }
 }
 

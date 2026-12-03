@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -205,6 +206,52 @@ fn sso_hosts(value: &str) -> Result<String, String> {
     Ok(hosts.join(","))
 }
 
+/// Whether headless Chromium launches with GPU/hardware acceleration enabled (default: true).
+/// Turning it off passes `--disable-gpu` on the next browser launch.
+static HARDWARE_ACCELERATION: AtomicBool = AtomicBool::new(true);
+
+pub fn hardware_acceleration() -> bool {
+    HARDWARE_ACCELERATION.load(Ordering::Relaxed)
+}
+
+pub fn set_hardware_acceleration(enabled: bool) {
+    HARDWARE_ACCELERATION.store(enabled, Ordering::Relaxed);
+}
+
+fn launch_args(exe: &Executable, profile_dir: &Path, port: u16, trusted_hosts: &str, gpu: bool) -> Vec<String> {
+    let mut args = vec![
+        format!("--remote-debugging-port={port}"),
+        "--remote-debugging-address=127.0.0.1".into(),
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-features=Translate,MediaRouter".into(),
+        "--mute-audio".into(),
+    ];
+    if !gpu {
+        args.push("--disable-gpu".into());
+    }
+    if !trusted_hosts.is_empty() {
+        // Enables Negotiate/NTLM with the current OS login for these hosts only. No Kerberos
+        // delegation and no password storage; the OS must already have usable credentials.
+        args.push(format!("--auth-server-allowlist={trusted_hosts}"));
+    }
+    if !exe.is_headless_shell() {
+        args.push("--headless=new".into());
+    }
+    // Servers and containers: Chromium's sandbox refuses to run as root, and Docker's /dev/shm
+    // is too small for it.
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::geteuid() } == 0 || (exe.source == "managed" && userns_restricted()) {
+            args.push("--no-sandbox".into());
+        }
+        args.push("--disable-dev-shm-usage".into());
+    }
+    args.push("about:blank".into());
+    args
+}
+
 /// Starts the browser with its DevTools endpoint on a port chosen up front. Returns as soon as
 /// the process runs: callers (terminal spawns on the UI thread) must never wait for the
 /// browser. Use `ws_url` to get the endpoint once it's up.
@@ -223,33 +270,7 @@ pub fn spawn(exe: &Executable, profile_dir: &Path, port: u16) -> Result<Child, S
     wait_startup_reclaim();
     reclaim(profile_dir);
     let mut cmd = Command::new(&exe.path);
-    cmd.arg(format!("--remote-debugging-port={port}"))
-        .arg("--remote-debugging-address=127.0.0.1")
-        .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .args([
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-features=Translate,MediaRouter",
-            "--mute-audio",
-        ]);
-    if !trusted_hosts.is_empty() {
-        // Enables Negotiate/NTLM with the current OS login for these hosts only. No Kerberos
-        // delegation and no password storage; the OS must already have usable credentials.
-        cmd.arg(format!("--auth-server-allowlist={trusted_hosts}"));
-    }
-    if !exe.is_headless_shell() {
-        cmd.arg("--headless=new");
-    }
-    // Servers and containers: Chromium's sandbox refuses to run as root, and Docker's /dev/shm
-    // is too small for it.
-    #[cfg(target_os = "linux")]
-    {
-        if unsafe { libc::geteuid() } == 0 || (exe.source == "managed" && userns_restricted()) {
-            cmd.arg("--no-sandbox");
-        }
-        cmd.arg("--disable-dev-shm-usage");
-    }
-    cmd.arg("about:blank")
+    cmd.args(launch_args(exe, profile_dir, port, &trusted_hosts, hardware_acceleration()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1224,5 +1245,23 @@ mod tests {
         wait_startup_reclaim();
         assert!(orphan.0.try_wait().unwrap().is_some(), "the orphan still runs");
         assert!(!stale.join("SingletonLock").exists(), "the stale lock is still there");
+    }
+
+    #[test]
+    fn launch_args_include_disable_gpu_only_when_disabled() {
+        let exe = Executable { path: PathBuf::from("/usr/bin/chromium"), source: "system" };
+        let profile = PathBuf::from("/tmp/winfer-profile");
+        let with_gpu = launch_args(&exe, &profile, 9222, "", true);
+        assert!(!with_gpu.iter().any(|a| a == "--disable-gpu"));
+        assert!(with_gpu.iter().any(|a| a == "--headless=new"));
+
+        let without_gpu = launch_args(&exe, &profile, 9222, "", false);
+        assert!(without_gpu.iter().any(|a| a == "--disable-gpu"));
+        assert!(without_gpu.iter().any(|a| a == "--headless=new"));
+
+        let managed = Executable { path: PathBuf::from("/tmp/chrome-headless-shell"), source: "managed" };
+        let managed_args = launch_args(&managed, &profile, 9222, "", false);
+        assert!(managed_args.iter().any(|a| a == "--disable-gpu"));
+        assert!(!managed_args.iter().any(|a| a == "--headless=new"));
     }
 }
