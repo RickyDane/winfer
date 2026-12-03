@@ -11939,6 +11939,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tauri",
+ "tokio",
  "ureq 3.5.1",
  "winfer-backend",
  "winfer-connect",

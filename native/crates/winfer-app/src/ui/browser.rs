@@ -347,6 +347,18 @@ pub(crate) mod ops {
         browser::browser_input(app.clone(), app.state::<BrowserManager>(), ws, tab, method, params).await
     }
 
+    /// Enqueues one local CDP `Input.*` event onto the WebSocket in FIFO order and returns a
+    /// future that resolves when Chromium acknowledges it (for pipelined continuous input).
+    pub async fn input_start(
+        ws: String,
+        tab: String,
+        method: String,
+        params: Value,
+    ) -> Res<futures_util::future::BoxFuture<'static, Res<()>>> {
+        let app = app();
+        browser::browser_input_start(app.clone(), &app.state::<BrowserManager>(), ws, tab, method, params).await
+    }
+
     pub async fn resize(ws: String, tab: String, viewport: Value) -> Res<()> {
         if is_remote(&ws) {
             return remote::call(&ws, "resize", json!({"tab": tab, "viewport": viewport})).await.map(drop);
@@ -883,38 +895,66 @@ fn spawn_decoder(
 fn input_loop(rx: async_channel::Receiver<InputMessage>) {
     tauri::async_runtime::spawn(async move {
         let mut waiting = VecDeque::new();
+        let mut window = input_queue::AdaptiveWindow::new();
+        let mut in_flight: usize = 0;
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Duration>();
         let mut last_remote_wheel: Option<Instant> = None;
         loop {
-            if waiting.is_empty() {
-                let Ok(message) = rx.recv().await else { break };
-                queue_input(&mut waiting, message);
+            while let Ok(rtt) = done_rx.try_recv() {
+                in_flight = in_flight.saturating_sub(1);
+                window.record_rtt(rtt, Instant::now());
             }
-            // Whatever arrived during the last dispatch is merged before the next one starts.
             while let Ok(message) = rx.try_recv() {
                 queue_input(&mut waiting, message);
             }
-            let Some(((workspace, tab, method), params)) = waiting.pop_front() else { continue };
-            // A server's input isn't answered: pace consecutive remote wheel events to a frame
-            // without delaying clicks or keys that arrive right after a scroll.
-            let is_remote_wheel = ops::is_remote(&workspace) && params["type"] == "mouseWheel";
-            if is_remote_wheel {
-                if let Some(prev) = last_remote_wheel {
-                    let gap = Duration::from_millis(16);
-                    if let Some(rem) = gap.checked_sub(prev.elapsed()) {
-                        // Put the wheel back while waiting so new wheels merge and clicks aren't blocked.
-                        waiting.push_front(((workspace, tab, method), params));
-                        tokio::select! {
-                            _ = tokio::time::sleep(rem) => {}
-                            Ok(msg) = rx.recv() => {
-                                queue_input(&mut waiting, msg);
-                            }
-                        }
-                        continue;
+            let mut remote_pace: Option<Duration> = None;
+            while let Some(((ws, _, _), front_params)) = waiting.front() {
+                let is_cont = input_queue::is_continuous(front_params);
+                let is_remote = ops::is_remote(ws);
+                if !is_remote && is_cont && in_flight >= window.limit(Instant::now()) {
+                    break;
+                }
+                if is_remote && front_params["type"] == "mouseWheel" {
+                    if let Some(prev) = last_remote_wheel
+                        && let Some(rem) = Duration::from_millis(16).checked_sub(prev.elapsed())
+                    {
+                        remote_pace = Some(rem);
+                        break;
+                    }
+                    last_remote_wheel = Some(Instant::now());
+                }
+                let ((workspace, tab, method), params) = waiting.pop_front().unwrap();
+                if is_remote {
+                    let _ = ops::input(workspace, tab, method, params).await;
+                    continue;
+                }
+                let sent_at = Instant::now();
+                if let Ok(waiter) = ops::input_start(workspace, tab, method, params).await {
+                    if is_cont {
+                        in_flight += 1;
+                        let done_tx = done_tx.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = waiter.await;
+                            let _ = done_tx.send(sent_at.elapsed());
+                        });
+                    } else {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = waiter.await;
+                        });
                     }
                 }
-                last_remote_wheel = Some(Instant::now());
             }
-            let _ = ops::input(workspace, tab, method, params).await;
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Ok(message) => queue_input(&mut waiting, message),
+                    Err(_) => break,
+                },
+                Some(rtt) = done_rx.recv(), if in_flight > 0 => {
+                    in_flight = in_flight.saturating_sub(1);
+                    window.record_rtt(rtt, Instant::now());
+                }
+                _ = async { tokio::time::sleep(remote_pace.unwrap()).await }, if remote_pace.is_some() => {}
+            }
         }
     });
 }

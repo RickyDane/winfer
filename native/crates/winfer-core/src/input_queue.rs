@@ -3,9 +3,58 @@
 
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+pub fn is_continuous(params: &Value) -> bool {
+    matches!(params["type"].as_str(), Some("mouseWheel" | "mouseMoved"))
+}
 
 fn continuous(params: &Value) -> bool {
-    matches!(params["type"].as_str(), Some("mouseWheel" | "mouseMoved"))
+    is_continuous(params)
+}
+
+/// Adaptive in-flight credit window for continuous browser input (`mouseWheel` / `mouseMoved`).
+///
+/// Starts at `2` so normal pages immediately pipeline at 60–120 Hz (~14 ms wheel reversal, ~6 ms
+/// settle instead of ~31 Hz / ~45 ms reversal). Drops immediately to `1` whenever a slow page
+/// handler takes `>= SLOW_RTT` so no backlog builds up inside Chromium, and promotes back to `2`
+/// once replies return under `FAST_RTT`.
+#[derive(Debug, Clone)]
+pub struct AdaptiveWindow {
+    limit: usize,
+    last_activity: Option<Instant>,
+}
+
+impl Default for AdaptiveWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdaptiveWindow {
+    const FAST_RTT: Duration = Duration::from_millis(38);
+    const SLOW_RTT: Duration = Duration::from_millis(45);
+    const IDLE_RESET: Duration = Duration::from_secs(1);
+
+    pub fn new() -> Self {
+        Self { limit: 2, last_activity: None }
+    }
+
+    pub fn limit(&mut self, now: Instant) -> usize {
+        if self.last_activity.is_some_and(|t| now.saturating_duration_since(t) >= Self::IDLE_RESET) {
+            self.limit = 2;
+        }
+        self.limit
+    }
+
+    pub fn record_rtt(&mut self, rtt: Duration, now: Instant) {
+        self.last_activity = Some(now);
+        if rtt >= Self::SLOW_RTT {
+            self.limit = 1;
+        } else if rtt < Self::FAST_RTT {
+            self.limit = 2;
+        }
+    }
 }
 
 /// Queues one `Input.*` event's `params`; `key` is where it goes (tab, method).
@@ -106,5 +155,29 @@ mod tests {
     fn a_drag_does_not_swallow_a_hover() {
         let drag = json!({ "type": "mouseMoved", "modifiers": 0, "buttons": 1 });
         assert_eq!(run(vec![("a", event("mouseMoved")), ("a", drag.clone()), ("a", drag)]).len(), 2);
+    }
+
+    #[test]
+    fn adaptive_window_promotes_on_fast_pages_and_throttles_on_slow_pages() {
+        let t0 = Instant::now();
+        let mut w = AdaptiveWindow::new();
+        assert_eq!(w.limit(t0), 2, "starts at 2 for fast-page responsiveness");
+
+        // Slow completion immediately drops to 1 to prevent Chromium backlog.
+        w.record_rtt(Duration::from_millis(55), t0 + Duration::from_millis(55));
+        assert_eq!(w.limit(t0 + Duration::from_millis(60)), 1);
+
+        // Hysteresis band (38..45ms) keeps current window without flapping.
+        w.record_rtt(Duration::from_millis(41), t0 + Duration::from_millis(101));
+        assert_eq!(w.limit(t0 + Duration::from_millis(105)), 1);
+
+        // Fast completion promotes back to 2 in flight.
+        w.record_rtt(Duration::from_millis(16), t0 + Duration::from_millis(121));
+        assert_eq!(w.limit(t0 + Duration::from_millis(125)), 2);
+
+        // Drops again on slow page, then resets to 2 after idle.
+        w.record_rtt(Duration::from_millis(60), t0 + Duration::from_millis(185));
+        assert_eq!(w.limit(t0 + Duration::from_millis(190)), 1);
+        assert_eq!(w.limit(t0 + Duration::from_millis(1300)), 2);
     }
 }

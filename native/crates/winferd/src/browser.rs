@@ -192,19 +192,66 @@ pub fn on_request(host: &'static Host, client: &str, msg: &Value) {
         let queue = INPUT.get_or_init(|| {
             let (tx, rx) = async_channel::unbounded::<(String, Value)>();
             tauri::async_runtime::spawn(async move {
-                // Merged while the page is busy: a desktop's wheel mustn't pile up here.
+                // Merged while the page is busy, with adaptive 1-2 in-flight pipelining for smooth
+                // scrolling on fast pages and bounded backpressure on slow pages.
                 let mut waiting = VecDeque::new();
+                let mut window = winfer_core::input_queue::AdaptiveWindow::new();
+                let mut in_flight: usize = 0;
+                let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<std::time::Duration>();
                 loop {
-                    if waiting.is_empty() {
-                        let Ok((client, msg)) = rx.recv().await else { break };
-                        queue_input(&mut waiting, client, msg);
+                    while let Ok(rtt) = done_rx.try_recv() {
+                        in_flight = in_flight.saturating_sub(1);
+                        window.record_rtt(rtt, std::time::Instant::now());
                     }
                     while let Ok((client, msg)) = rx.try_recv() {
                         queue_input(&mut waiting, client, msg);
                     }
-                    let Some(((client, mut msg), params)) = waiting.pop_front() else { continue };
-                    msg["params"] = params;
-                    let _ = call(host, &client, &msg).await;
+                    while let Some((_, front_params)) = waiting.front() {
+                        let is_cont = winfer_core::input_queue::is_continuous(front_params);
+                        if is_cont && in_flight >= window.limit(std::time::Instant::now()) {
+                            break;
+                        }
+                        let ((_, msg), params) = waiting.pop_front().unwrap();
+                        let ws = s(&msg, "workspaceId");
+                        if !host.with_state(|st| st.workspaces.iter().any(|w| w.id == ws)) {
+                            continue;
+                        }
+                        let app = backend::app();
+                        let sent_at = std::time::Instant::now();
+                        if let Ok(waiter) = browser::browser_input_start(
+                            app.clone(),
+                            &app.state::<BrowserManager>(),
+                            ws,
+                            s(&msg, "tab"),
+                            s(&msg, "method"),
+                            params,
+                        )
+                        .await
+                        {
+                            if is_cont {
+                                in_flight += 1;
+                                let done_tx = done_tx.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = waiter.await;
+                                    let _ = done_tx.send(sent_at.elapsed());
+                                });
+                            } else {
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = waiter.await;
+                                });
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        ev = rx.recv() => match ev {
+                            Ok((client, msg)) => queue_input(&mut waiting, client, msg),
+                            Err(_) => break,
+                        },
+                        Some(rtt) = done_rx.recv(), if in_flight > 0 => {
+                            in_flight = in_flight.saturating_sub(1);
+                            window.record_rtt(rtt, std::time::Instant::now());
+                        }
+                    }
                 }
             });
             tx
