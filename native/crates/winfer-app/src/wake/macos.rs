@@ -115,6 +115,7 @@ extern "C" fn on_level(ctx: *mut c_void, rms: f32, secs: f32) -> i32 {
 }
 
 pub fn start(phrase: &str, language: &str, input_device: Option<&str>, pause: std::time::Duration, continuous: bool, tx: async_channel::Sender<Event>) {
+    crate::voice::mic::meter_native_captures();
     crate::dictation::set_language(language);
     let c_phrase = CString::new(phrase.replace('\0', "")).unwrap_or_default();
     let device = input_device.and_then(|d| CString::new(d).ok());

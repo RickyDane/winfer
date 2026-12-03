@@ -63,7 +63,29 @@ pub fn set_muted(muted: bool) {
     if GATE.set_muted(muted) {
         crate::wake::stop();
         crate::dictation::cancel();
+        crate::playback::reset_input();
     }
+}
+
+/// Has the Swift captures (dictation and the wake listener) report their samples to the input meter.
+#[cfg(target_os = "macos")]
+pub fn meter_native_captures() {
+    unsafe extern "C" {
+        fn wf_mic_set_level_sink(sink: extern "C" fn(*const f32, i32, f64));
+    }
+    unsafe { wf_mic_set_level_sink(native_samples) }
+}
+
+/// A block from CoreAudio's real-time thread; an empty one says the capture closed.
+#[cfg(target_os = "macos")]
+extern "C" fn native_samples(samples: *const f32, count: i32, rate: f64) {
+    if samples.is_null() || count <= 0 {
+        crate::playback::reset_input();
+        return;
+    }
+    // SAFETY: Swift passes `count` samples that live for this call.
+    let samples = unsafe { std::slice::from_raw_parts(samples, count as usize) };
+    crate::playback::meter_input(samples.iter().copied(), rate as u32);
 }
 
 /// For a capture in this process (cpal): held while its stream runs.

@@ -217,16 +217,27 @@ private final class Chunker {
     }
 }
 
+/// Where each render slice goes for the level meter (Rust's `voice::mic`); nothing is kept.
+typealias MicLevelSink = @convention(c) (UnsafePointer<Float>?, Int32, Double) -> Void
+private var micLevelSink: MicLevelSink?
+
+@_cdecl("wf_mic_set_level_sink")
+public func wfMicSetLevelSink(_ sink: @convention(c) (UnsafePointer<Float>?, Int32, Double) -> Void) {
+    micLevelSink = sink
+}
+
 /// What the render callback works with, allocated up front.
 private final class RenderContext {
     let unit: AudioUnit
     let chunker: Chunker
     let capacity: Int
     let channels: Int
+    let sampleRate: Double
     let samples: UnsafeMutablePointer<Float>
     let list: UnsafeMutableAudioBufferListPointer
 
-    init(unit: AudioUnit, chunker: Chunker, capacity: Int, channels: Int) {
+    init(unit: AudioUnit, chunker: Chunker, capacity: Int, channels: Int, sampleRate: Double) {
+        self.sampleRate = sampleRate
         self.unit = unit
         self.chunker = chunker
         self.capacity = capacity
@@ -260,6 +271,7 @@ private final class RenderContext {
             count = n
         }
         let chunker = self.chunker
+        mono.withUnsafeBufferPointer { micLevelSink?($0.baseAddress, Int32(n), sampleRate) }
         audioQueue.async { chunker.add(mono) }
         return noErr
     }
@@ -359,7 +371,7 @@ final class InputCapture {
         try check(AudioUnitGetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, &size))
 
         let chunker = Chunker(format: mono, size: Int((rate * chunk).rounded(.up)), deliver: onBuffer)
-        let context = Unmanaged.passRetained(RenderContext(unit: unit, chunker: chunker, capacity: max(Int(maxFrames), 8192), channels: channels))
+        let context = Unmanaged.passRetained(RenderContext(unit: unit, chunker: chunker, capacity: max(Int(maxFrames), 8192), channels: channels, sampleRate: rate))
         retained = context
         try check(set(unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, AURenderCallbackStruct(inputProc: renderInput, inputProcRefCon: context.toOpaque())))
         try check(AudioUnitInitialize(unit))
@@ -388,6 +400,7 @@ final class InputCapture {
         guard let unit else { return }
         self.unit = nil
         InputCapture.close(unit, context)
+        micLevelSink?(nil, 0, 0)
         OpenMics.add(-1)
         if flush { chunker.emit(chunker.pending.count) }
         chunker.closed = true
