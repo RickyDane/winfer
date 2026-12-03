@@ -90,12 +90,34 @@ struct TabsEvent {
     tabs: Vec<Tab>,
 }
 
+#[derive(Clone)]
+enum FrameSink {
+    Raw(Channel),
+    /// Forwards Chrome's base64-encoded JPEG string directly without decoding and re-encoding.
+    #[allow(dead_code)] // used by winferd, not the Tauri app
+    Base64(Arc<dyn Fn(String) + Send + Sync>),
+}
+
+impl FrameSink {
+    fn send_base64(&self, data: String) -> bool {
+        match self {
+            FrameSink::Raw(channel) => base64::engine::general_purpose::STANDARD
+                .decode(&data)
+                .is_ok_and(|bytes| channel.send(InvokeResponseBody::Raw(bytes)).is_ok()),
+            FrameSink::Base64(cb) => {
+                cb(data);
+                true
+            }
+        }
+    }
+}
+
 struct Screencast {
     /// Token from the view that started it, so a stale detach can't stop a newer screencast.
     attach_id: String,
     target_id: String,
     session_id: String,
-    channel: Channel,
+    sink: FrameSink,
     sizing: Sizing,
     /// A frame arrived; until then the panel shows nothing (frames only come when the page paints).
     got_frame: bool,
@@ -104,6 +126,10 @@ struct Screencast {
     /// paces the screencast to what the view can show instead of the page's paint rate.
     frames: u64,
     acked: u64,
+    /// When the oldest currently-unacked frame arrived, for the single fallback watchdog.
+    unacked_since: Option<std::time::Instant>,
+    /// Wakes the screencast's single fallback watchdog (also signals it to exit on drop).
+    watchdog: Arc<tokio::sync::Notify>,
     /// The ack's `sessionId` (the screencast's, the same for all its frames).
     ack_id: Value,
     /// Active JPEG quality (`20..=95`).
@@ -112,6 +138,12 @@ struct Screencast {
     max_fps: u32,
     /// Earliest time to send the next paced `Page.screencastFrameAck`.
     next_ack_at: Option<std::time::Instant>,
+}
+
+impl Drop for Screencast {
+    fn drop(&mut self) {
+        self.watchdog.notify_one();
+    }
 }
 
 /// Computes how long to wait before sending the next screencast frame ack to respect `max_fps`.
@@ -266,6 +298,8 @@ struct Instance {
     /// Page targets in creation order.
     tabs: Mutex<Vec<Tab>>,
     sessions: Mutex<HashMap<String, String>>,
+    /// Cached Chrome `windowId` per target so resizes skip `Browser.getWindowForTarget`.
+    window_ids: Mutex<HashMap<String, Value>>,
     /// Opt-in for this app run only, never for the app's own network requests. Applied to each
     /// of the workspace's tabs (the browser-wide switch would cover other workspaces too).
     ignore_certificate_errors: AtomicBool,
@@ -310,7 +344,7 @@ impl Instance {
         );
     }
 
-    fn on_event(self: &Arc<Self>, event: Event) {
+    fn on_event(self: &Arc<Self>, mut event: Event) {
         match event.method.as_str() {
             "Target.targetCreated" | "Target.targetInfoChanged" => {
                 let info = &event.params["targetInfo"];
@@ -358,6 +392,7 @@ impl Instance {
                 log::info!("[{}] tab {} closed", self.workspace_id, short(id));
                 self.tabs.lock().unwrap().retain(|t| t.id != id);
                 self.sessions.lock().unwrap().remove(id);
+                self.window_ids.lock().unwrap().remove(id);
                 self.attaching.lock().unwrap().remove(id);
                 self.console.lock().unwrap().remove(id);
                 self.agent_seen.lock().unwrap().remove(id);
@@ -436,40 +471,44 @@ impl Instance {
                 let Some(session) = event.session_id.as_deref() else {
                     return;
                 };
-                let mut screencast = self.screencast.lock().unwrap();
-                let Some(sc) = screencast.as_mut().filter(|sc| sc.session_id == session) else {
-                    // Not the screencast on show (it was just replaced).
-                    drop(screencast);
-                    self.send_frame_acks(session, &event.params["sessionId"], 1);
-                    return;
+                let data = match event.params.get_mut("data").map(Value::take) {
+                    Some(Value::String(s)) => s,
+                    _ => String::new(),
                 };
-                sc.got_frame = true;
-                sc.ack_id = event.params["sessionId"].clone();
-                sc.frames += 1;
-                let sent = base64::engine::general_purpose::STANDARD
-                    .decode(event.params["data"].as_str().unwrap_or_default())
-                    .is_ok_and(|bytes| sc.channel.send(InvokeResponseBody::Raw(bytes)).is_ok());
-                let (attach_id, frame) = (sc.attach_id.clone(), sc.frames);
-                let action = sc.sizing.on_frame(&event.params["metadata"]);
-                if action != FrameAction::None {
-                    let (instance, target, session, viewport) = (
-                        self.clone(),
-                        sc.target_id.clone(),
-                        session.to_string(),
-                        sc.sizing.viewport.clone(),
-                    );
+                let ack_id = event.params.get_mut("sessionId").map(Value::take).unwrap_or(Value::Null);
+                let metadata = event.params.get_mut("metadata").map(Value::take).unwrap_or(Value::Null);
+                let (sink, attach_id, frame, watchdog, wake_watchdog, resize_work) = {
+                    let mut screencast = self.screencast.lock().unwrap();
+                    let Some(sc) = screencast.as_mut().filter(|sc| sc.session_id == session) else {
+                        // Not the screencast on show (it was just replaced).
+                        drop(screencast);
+                        self.send_frame_acks(session, &ack_id, 1);
+                        return;
+                    };
+                    sc.got_frame = true;
+                    sc.ack_id = ack_id;
+                    let was_all_acked = sc.frames == sc.acked;
+                    sc.frames += 1;
+                    if was_all_acked {
+                        sc.unacked_since = Some(std::time::Instant::now());
+                    }
+                    let action = sc.sizing.on_frame(&metadata);
+                    let resize_work = (action != FrameAction::None).then(|| {
+                        (action, sc.target_id.clone(), session.to_string(), sc.sizing.viewport.clone())
+                    });
+                    (sc.sink.clone(), sc.attach_id.clone(), sc.frames, sc.watchdog.clone(), was_all_acked, resize_work)
+                };
+                if let Some((action, target, session, viewport)) = resize_work {
+                    let instance = self.clone();
                     tauri::async_runtime::spawn(async move {
                         instance.on_resized(action, target, session, viewport).await;
                     });
                 }
-                drop(screencast);
-                if sent {
-                    // Acked once the view drew it (`browser_frame_done`), or after a while.
-                    let instance = self.clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(FRAME_ACK_FALLBACK).await;
-                        instance.ack_frames(&attach_id, Some(frame));
-                    });
+                // Decode/deliver outside the screencast mutex so acks and resizes aren't blocked.
+                if sink.send_base64(data) {
+                    if wake_watchdog {
+                        watchdog.notify_one();
+                    }
                 } else {
                     // The view won't report a frame it never got.
                     self.ack_frames(&attach_id, Some(frame));
@@ -493,6 +532,7 @@ impl Instance {
             }
             let n = to - sc.acked;
             sc.acked = to;
+            sc.unacked_since = (sc.frames > sc.acked).then(std::time::Instant::now);
             let delay = if upto.is_none() {
                 pace_delay(std::time::Instant::now(), &mut sc.next_ack_at, sc.max_fps)
             } else {
@@ -518,6 +558,57 @@ impl Instance {
                 }
             });
         }
+    }
+
+    /// Single fallback watchdog task for a screencast: acks any frame that has gone unacked for
+    /// `FRAME_ACK_FALLBACK` without spawning a timer task per frame. Exits as soon as `attach_id`
+    /// is replaced or detached.
+    fn spawn_ack_watchdog(self: &Arc<Self>, attach_id: String, notify: Arc<tokio::sync::Notify>) {
+        let weak = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let Some(instance) = weak.upgrade() else { return };
+                enum Wait {
+                    Exit,
+                    Idle,
+                    Sleep(std::time::Duration),
+                    Ack(u64),
+                }
+                let action = {
+                    let screencast = instance.screencast.lock().unwrap();
+                    match screencast.as_ref() {
+                        Some(sc) if sc.attach_id == attach_id => {
+                            if sc.frames <= sc.acked {
+                                Wait::Idle
+                            } else if let Some(since) = sc.unacked_since {
+                                let elapsed = since.elapsed();
+                                if elapsed >= FRAME_ACK_FALLBACK {
+                                    Wait::Ack(sc.frames)
+                                } else {
+                                    Wait::Sleep(FRAME_ACK_FALLBACK - elapsed)
+                                }
+                            } else {
+                                Wait::Sleep(FRAME_ACK_FALLBACK)
+                            }
+                        }
+                        _ => Wait::Exit,
+                    }
+                };
+                match action {
+                    Wait::Exit => return,
+                    Wait::Idle => notify.notified().await,
+                    Wait::Sleep(dur) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(dur) => {}
+                            _ = notify.notified() => {}
+                        }
+                    }
+                    Wait::Ack(frames) => {
+                        instance.ack_frames(&attach_id, Some(frames));
+                    }
+                }
+            }
+        });
     }
 
     fn send_frame_acks(&self, session: &str, ack_id: &Value, n: u64) {
@@ -597,7 +688,7 @@ impl Instance {
         match action {
             FrameAction::None => {}
             FrameAction::Adopt(width, height) => {
-                let _ = apply_viewport(&cdp, &target, &session, &v).await;
+                let _ = self.apply_viewport(&cdp, &target, &session, &v, true).await;
                 let _ = crate::diagnostics::emit_logged(
                     &self.app,
                     "browser://viewport",
@@ -620,7 +711,7 @@ impl Instance {
                     .ok()
                     .and_then(|r| r["result"]["value"].as_f64());
                 if ratio.is_some_and(|r| (r - v.device_scale_factor).abs() > 0.01) {
-                    let _ = apply_viewport(&cdp, &target, &session, &v).await;
+                    let _ = self.apply_viewport(&cdp, &target, &session, &v, true).await;
                 }
             }
         }
@@ -645,6 +736,7 @@ impl Instance {
             log::warning!("[{}] browser connection dropped, reconnecting", self.workspace_id);
             // Sessions and the screencast belonged to the old connection.
             self.sessions.lock().unwrap().clear();
+            self.window_ids.lock().unwrap().clear();
             self.attaching.lock().unwrap().clear();
             *self.screencast.lock().unwrap() = None;
         }
@@ -1147,6 +1239,7 @@ impl BrowserManager {
             connecting: tokio::sync::Mutex::new(()),
             tabs: Mutex::default(),
             sessions: Mutex::default(),
+            window_ids: Mutex::default(),
             ignore_certificate_errors: AtomicBool::new(false),
             attaching: Mutex::default(),
             screencast: Mutex::default(),
@@ -1732,49 +1825,87 @@ pub struct Viewport {
     mobile: bool,
 }
 
-/// Emulates `v` in the tab and sizes its window to match, so the page keeps its size when an
-/// agent's disconnect clears all emulation.
-async fn apply_viewport(cdp: &Cdp, target_id: &str, session: &str, v: &Viewport) -> Res<()> {
-    cdp.call(
+async fn apply_viewport_inner(
+    cdp: &Cdp,
+    target_id: &str,
+    session: &str,
+    v: &Viewport,
+    touch_changed: bool,
+    cached_window: Option<Value>,
+) -> Res<Option<Value>> {
+    let metrics_fut = cdp.call(
         "Emulation.setDeviceMetricsOverride",
         json!({ "width": v.width, "height": v.height, "deviceScaleFactor": v.device_scale_factor, "mobile": v.mobile }),
         Some(session),
-    )
-    .await?;
-    cdp.call(
-        "Emulation.setTouchEmulationEnabled",
-        json!({ "enabled": v.mobile }),
-        Some(session),
-    )
-    .await?;
-    // Best effort: older browsers lack setContentsSize.
-    if let Ok(window) = cdp
-        .call("Browser.getWindowForTarget", json!({ "targetId": target_id }), None)
-        .await
-    {
-        let _ = cdp
-            .call(
-                "Browser.setContentsSize",
-                json!({ "windowId": window["windowId"], "width": v.width, "height": v.height }),
-                None,
-            )
-            .await;
-    }
-    Ok(())
+    );
+    let touch_fut = async {
+        if touch_changed {
+            let _ = cdp
+                .call(
+                    "Emulation.setTouchEmulationEnabled",
+                    json!({ "enabled": v.mobile }),
+                    Some(session),
+                )
+                .await;
+        }
+    };
+    let window_fut = async {
+        let win_id = match cached_window {
+            Some(id) => Some(id),
+            None => cdp
+                .call("Browser.getWindowForTarget", json!({ "targetId": target_id }), None)
+                .await
+                .ok()
+                .and_then(|w| w.get("windowId").cloned()),
+        };
+        if let Some(window_id) = &win_id {
+            let _ = cdp
+                .call(
+                    "Browser.setContentsSize",
+                    json!({ "windowId": window_id, "width": v.width, "height": v.height }),
+                    None,
+                )
+                .await;
+        }
+        win_id
+    };
+    let (metrics_res, (), win_id) = tokio::join!(metrics_fut, touch_fut, window_fut);
+    metrics_res?;
+    Ok(win_id)
 }
 
-/// Streams the tab's frames (JPEG bytes) to `on_frame`, replacing any previous screencast.
-#[tauri::command]
-pub async fn browser_attach(
+#[cfg(test)]
+async fn apply_viewport(cdp: &Cdp, target_id: &str, session: &str, v: &Viewport) -> Res<()> {
+    apply_viewport_inner(cdp, target_id, session, v, true, None).await.map(drop)
+}
+
+impl Instance {
+    /// Emulates `v` in the tab and sizes its window to match, so the page keeps its size when an
+    /// agent's disconnect clears all emulation. Caches Chrome's `windowId` per target and runs
+    /// the CDP calls concurrently so resizes take 1 round trip instead of 4.
+    async fn apply_viewport(&self, cdp: &Cdp, target_id: &str, session: &str, v: &Viewport, touch_changed: bool) -> Res<()> {
+        let cached = self.window_ids.lock().unwrap().get(target_id).cloned();
+        let had_cached = cached.is_some();
+        let win_id = apply_viewport_inner(cdp, target_id, session, v, touch_changed, cached).await?;
+        if !had_cached
+            && let Some(id) = win_id
+        {
+            self.window_ids.lock().unwrap().insert(target_id.to_string(), id);
+        }
+        Ok(())
+    }
+}
+
+async fn attach_with_sink(
     app: AppHandle,
-    manager: State<'_, BrowserManager>,
+    manager: &BrowserManager,
     workspace_id: String,
     target_id: String,
     viewport: Viewport,
     attach_id: String,
-    on_frame: Channel,
+    sink: FrameSink,
 ) -> Res<()> {
-    let instance = instance(&app, &manager, &workspace_id).await?;
+    let instance = instance(&app, manager, &workspace_id).await?;
     *instance.wanted_attach.lock().unwrap() = Some(attach_id.clone());
     let cdp = instance.cdp().await?;
     let _guard = instance.attach_lock.lock().await;
@@ -1794,22 +1925,26 @@ pub async fn browser_attach(
     // Whichever tab an agent last drove may be in front; a tab behind it shows nothing and
     // ignores typing.
     front(&cdp, &target_id, &session, &workspace_id).await;
-    log::check(&what, apply_viewport(&cdp, &target_id, &session, &viewport).await)?;
+    log::check(&what, instance.apply_viewport(&cdp, &target_id, &session, &viewport, true).await)?;
     let opts = SCREENCAST_OPTIONS.lock().unwrap().remove(&attach_id).unwrap_or_default();
+    let watchdog = Arc::new(tokio::sync::Notify::new());
     *instance.screencast.lock().unwrap() = Some(Screencast {
         attach_id: attach_id.clone(),
         target_id,
         session_id: session.clone(),
-        channel: on_frame,
+        sink: sink.clone(),
         sizing: Sizing::new(viewport),
         got_frame: false,
         frames: 0,
         acked: 0,
+        unacked_since: None,
+        watchdog: watchdog.clone(),
         ack_id: Value::Null,
         quality: opts.quality,
         max_fps: opts.max_fps,
         next_ack_at: None,
     });
+    instance.spawn_ack_watchdog(attach_id.clone(), watchdog);
     let result = cdp
         .call(
             "Page.startScreencast",
@@ -1824,20 +1959,68 @@ pub async fn browser_attach(
     let initial_quality = opts.quality;
     tauri::async_runtime::spawn(async move {
         let shot = cdp
-            .call("Page.captureScreenshot", json!({ "format": "jpeg", "quality": initial_quality }), Some(&session))
+            .call(
+                "Page.captureScreenshot",
+                json!({ "format": "jpeg", "quality": initial_quality, "optimizeForSpeed": true }),
+                Some(&session),
+            )
             .await;
-        let Some(bytes) = shot
-            .ok()
-            .and_then(|r| r["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()))
-        else {
+        let Some(data) = shot.ok().and_then(|mut r| match r.get_mut("data").map(Value::take) {
+            Some(Value::String(s)) if !s.is_empty() => Some(s),
+            _ => None,
+        }) else {
             return;
         };
-        let screencast = instance.screencast.lock().unwrap();
-        if let Some(sc) = screencast.as_ref().filter(|sc| sc.attach_id == attach_id && !sc.got_frame) {
-            let _ = sc.channel.send(InvokeResponseBody::Raw(bytes));
+        let sink = {
+            let screencast = instance.screencast.lock().unwrap();
+            screencast
+                .as_ref()
+                .filter(|sc| sc.attach_id == attach_id && !sc.got_frame)
+                .map(|sc| sc.sink.clone())
+        };
+        if let Some(sink) = sink {
+            let _ = sink.send_base64(data);
         }
     });
     Ok(())
+}
+
+/// Streams the tab's frames (JPEG bytes) to `on_frame`, replacing any previous screencast.
+#[tauri::command]
+pub async fn browser_attach(
+    app: AppHandle,
+    manager: State<'_, BrowserManager>,
+    workspace_id: String,
+    target_id: String,
+    viewport: Viewport,
+    attach_id: String,
+    on_frame: Channel,
+) -> Res<()> {
+    attach_with_sink(app, &manager, workspace_id, target_id, viewport, attach_id, FrameSink::Raw(on_frame)).await
+}
+
+/// Like [`browser_attach`], forwarding Chrome's base64 JPEG payload directly without a redundant
+/// base64 decode + re-encode round trip (used by `winferd` for Winfer Connect streaming).
+#[allow(dead_code)] // used by winferd, not the Tauri app
+pub async fn browser_attach_base64(
+    app: AppHandle,
+    manager: &BrowserManager,
+    workspace_id: String,
+    target_id: String,
+    viewport: Viewport,
+    attach_id: String,
+    on_frame: Arc<dyn Fn(String) + Send + Sync>,
+) -> Res<()> {
+    attach_with_sink(app, manager, workspace_id, target_id, viewport, attach_id, FrameSink::Base64(on_frame)).await
+}
+
+/// Synchronous local frame ack (avoids spawning an async task per frame from the native decoder).
+#[allow(dead_code)] // used by native app
+pub fn browser_frame_done_sync(manager: &BrowserManager, workspace_id: &str, attach_id: &str) {
+    let instance = manager.instances.lock().unwrap().get(workspace_id).cloned();
+    if let Some(instance) = instance {
+        instance.ack_frames(attach_id, None);
+    }
 }
 
 /// The view drew (or skipped for a newer one) a frame of the screencast `attach_id` started.
@@ -1847,10 +2030,7 @@ pub async fn browser_frame_done(
     workspace_id: String,
     attach_id: String,
 ) -> Res<()> {
-    let instance = manager.instances.lock().unwrap().get(&workspace_id).cloned();
-    if let Some(instance) = instance {
-        instance.ack_frames(&attach_id, None);
-    }
+    browser_frame_done_sync(&manager, &workspace_id, &attach_id);
     Ok(())
 }
 
@@ -1903,19 +2083,64 @@ pub async fn browser_resize(
     let instance = instance(&app, &manager, &workspace_id).await?;
     let session = instance.session(&target_id).await?;
     let cdp = instance.cdp().await?;
-    if let Some(sc) = instance
-        .screencast
-        .lock()
-        .unwrap()
-        .as_mut()
-        .filter(|sc| sc.session_id == session)
-    {
-        sc.sizing.set(viewport.clone());
-    }
-    log::check(
+    let (touch_changed, resize_watch) = {
+        let mut guard = instance.screencast.lock().unwrap();
+        if let Some(sc) = guard.as_mut().filter(|sc| sc.session_id == session) {
+            let touch_changed = sc.sizing.viewport.mobile != viewport.mobile;
+            sc.sizing.set(viewport.clone());
+            (touch_changed, Some((sc.attach_id.clone(), sc.frames, sc.quality)))
+        } else {
+            (true, None)
+        }
+    };
+    let result = log::check(
         &format!("[{workspace_id}] resize tab {} to {}x{}", short(&target_id), viewport.width, viewport.height),
-        apply_viewport(&cdp, &target_id, &session, &viewport).await,
-    )
+        instance.apply_viewport(&cdp, &target_id, &session, &viewport, touch_changed).await,
+    );
+    // Headless Chromium doesn't always emit a screencast frame after resizing a static page,
+    // which would leave the panel stretching the old frame until the user interacts. If no frame
+    // arrives shortly after the resize, capture one at the new dimensions.
+    if result.is_ok()
+        && let Some((attach_id, before_frames, quality)) = resize_watch
+    {
+        let instance = instance.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+            let still_waiting = {
+                let guard = instance.screencast.lock().unwrap();
+                guard
+                    .as_ref()
+                    .is_some_and(|sc| sc.attach_id == attach_id && sc.frames == before_frames)
+            };
+            if !still_waiting {
+                return;
+            }
+            let shot = cdp
+                .call(
+                    "Page.captureScreenshot",
+                    json!({ "format": "jpeg", "quality": quality, "optimizeForSpeed": true }),
+                    Some(&session),
+                )
+                .await;
+            let Some(data) = shot.ok().and_then(|mut r| match r.get_mut("data").map(Value::take) {
+                Some(Value::String(s)) if !s.is_empty() => Some(s),
+                _ => None,
+            }) else {
+                return;
+            };
+            let sink = {
+                let guard = instance.screencast.lock().unwrap();
+                guard
+                    .as_ref()
+                    .filter(|sc| sc.attach_id == attach_id && sc.frames == before_frames)
+                    .map(|sc| sc.sink.clone())
+            };
+            if let Some(sink) = sink {
+                let _ = sink.send_base64(data);
+            }
+        });
+    }
+    result
 }
 
 /// Forwards one input event; `event` is a CDP Input.* method name plus its params.
@@ -2013,10 +2238,12 @@ pub async fn browser_fill_secret(
 }
 
 /// Script for `browser_select_probe`: describes the `<select>` at the point and remembers it.
+/// Blurs it so headless Chrome's unrendered native popup (if opened by the immediately-dispatched
+/// mouse press) is dismissed and can't swallow subsequent input.
 fn select_probe_js(x: f64, y: f64) -> String {
     format!(
         "(() => {{ const el = document.elementFromPoint({x}, {y}); const s = el && el.closest && el.closest('select'); \
-         if (!s || s.disabled || s.multiple || s.size > 1) return null; window.__winferSelect = s; \
+         if (!s || s.disabled || s.multiple || s.size > 1) return null; window.__winferSelect = s; s.blur(); \
          const r = s.getBoundingClientRect(); const options = []; \
          const add = (o, group) => {{ if (!o.hidden) options.push({{ index: o.index, label: o.label || o.text, disabled: o.disabled, group }}); }}; \
          for (const c of s.children) {{ \
@@ -2737,5 +2964,31 @@ mod tests {
         // Switching back to uncapped clears the schedule.
         assert_eq!(pace_delay(t0 + Duration::from_secs(1), &mut next, 0), Duration::ZERO);
         assert!(next.is_none());
+    }
+
+    #[test]
+    fn frame_sink_forwards_base64_without_reencode_and_decodes_raw() {
+        let got_b64 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_b64 = FrameSink::Base64({
+            let out = got_b64.clone();
+            Arc::new(move |s| out.lock().unwrap().push(s))
+        });
+        assert!(sink_b64.send_base64("SGVsbG8=".into()));
+        assert_eq!(*got_b64.lock().unwrap(), vec!["SGVsbG8=".to_string()]);
+
+        let got_raw = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let ch = Channel::new({
+            let out = got_raw.clone();
+            move |body| {
+                if let InvokeResponseBody::Raw(bytes) = body {
+                    out.lock().unwrap().push(bytes);
+                }
+                Ok(())
+            }
+        });
+        let sink_raw = FrameSink::Raw(ch);
+        assert!(sink_raw.send_base64("SGVsbG8=".into()));
+        assert_eq!(*got_raw.lock().unwrap(), vec![b"Hello".to_vec()]);
+        assert!(!sink_raw.send_base64("!!!not-base64!!!".into()));
     }
 }

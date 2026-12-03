@@ -43,7 +43,7 @@ impl Cdp {
         let config = WebSocketConfig::default()
             .max_message_size(None)
             .max_frame_size(None);
-        let (ws, _) = tokio_tungstenite::connect_async_with_config(ws_url, Some(config), false)
+        let (ws, _) = tokio_tungstenite::connect_async_with_config(ws_url, Some(config), true)
             .await
             .map_err(|e| format!("CDP connect failed: {e}"))?;
         let (mut sink, mut stream) = ws.split();
@@ -85,29 +85,31 @@ impl Cdp {
                     break format!("closed by browser ({frame:?})");
                 }
                 let Message::Text(text) = msg else { continue };
-                let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+                let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(text.as_str()) else {
                     continue;
                 };
-                if let Some(id) = value.get("id").and_then(Value::as_u64) {
-                    let result = match value.get("error") {
+                if let Some(id) = obj.get("id").and_then(Value::as_u64) {
+                    let result = match obj.remove("error") {
                         Some(err) => Err(err
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("CDP error")
                             .to_string()),
-                        None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+                        None => Ok(obj.remove("result").unwrap_or(Value::Null)),
                     };
                     if let Some(tx) = reader_pending.lock().unwrap().remove(&id) {
                         let _ = tx.send(result);
                     }
-                } else if let Some(method) = value.get("method").and_then(Value::as_str) {
+                } else if let Some(Value::String(method)) = obj.remove("method") {
+                    let params = obj.remove("params").unwrap_or(Value::Null);
+                    let session_id = match obj.remove("sessionId") {
+                        Some(Value::String(s)) => Some(s),
+                        _ => None,
+                    };
                     on_event(Event {
-                        method: method.to_string(),
-                        params: value.get("params").cloned().unwrap_or(Value::Null),
-                        session_id: value
-                            .get("sessionId")
-                            .and_then(Value::as_str)
-                            .map(String::from),
+                        method,
+                        params,
+                        session_id,
                     });
                 }
             };
