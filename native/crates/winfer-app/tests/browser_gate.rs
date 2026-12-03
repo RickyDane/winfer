@@ -1,13 +1,35 @@
 //! The browser gate as it runs: `winfer-native mcp-filter` in front of a stand-in browser
-//! server (`cat`, which echoes what reaches it). A gated filter that can't reach winfer passes
-//! nothing that acts on the browser (fail closed); everything else goes through.
+//! server (this test binary again, echoing what reaches it, so it exists on every platform).
+//! A gated filter that can't reach winfer passes nothing that acts on the browser (fail
+//! closed); everything else goes through.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+/// Set on the filter, which hands it on to its server: [`stand_in_browser_server`] then echoes.
+const STAND_IN: &str = "WINFER_TEST_STAND_IN";
+
+/// Not a test of its own: the stand-in browser server, when the filter starts this binary as one.
+#[test]
+fn stand_in_browser_server() {
+    if std::env::var_os(STAND_IN).is_none() {
+        return;
+    }
+    let mut out = std::io::stdout();
+    // Ends the line the test runner has begun.
+    writeln!(out).unwrap();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        writeln!(out, "{line}").unwrap();
+        out.flush().unwrap();
+    }
+    std::process::exit(0);
+}
+
 fn filter(gated: bool) -> std::process::Child {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_winfer-native"));
-    cmd.args(["mcp-filter", "", "--", "/bin/cat"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+    cmd.args(["mcp-filter", "", "--"]).arg(std::env::current_exe().expect("this test binary"));
+    cmd.args(["stand_in_browser_server", "--exact", "--nocapture", "--test-threads=1"]);
+    cmd.env(STAND_IN, "1").stdin(Stdio::piped()).stdout(Stdio::piped());
     cmd.env_remove("WINFER_BROWSER_GATE");
     if gated {
         // Nothing listens on port 9 (discard): winfer can't be reached.
@@ -23,15 +45,9 @@ fn exchange(gated: bool, lines: &[&str], expect: usize) -> Vec<String> {
         writeln!(stdin, "{l}").unwrap();
     }
     stdin.flush().unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut got = Vec::new();
-    for _ in 0..expect {
-        let mut line = String::new();
-        if out.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
-        got.push(line.trim().to_string());
-    }
+    // Only the JSON-RPC lines: the stand-in's test runner prints a few of its own first.
+    let out = BufReader::new(child.stdout.take().unwrap());
+    let got = out.lines().map_while(Result::ok).filter(|l| l.starts_with('{')).take(expect).collect();
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
