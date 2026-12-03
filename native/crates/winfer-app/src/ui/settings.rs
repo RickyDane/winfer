@@ -1,6 +1,7 @@
 //! The settings window (port of `src/features/settings/SettingsModal.tsx`).
 
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
+use super::settings_kit::{panel, section};
 use super::*;
 use crate::model::{
     AppState, BROWSER_QUALITY_STEP, BROWSER_SETTINGS_GROUP, MAX_BROWSER_QUALITY, MIN_BROWSER_QUALITY,
@@ -552,7 +553,8 @@ impl Root {
             this.set_rest(BROWSER_SETTINGS_GROUP, "hardwareAcceleration", json!(!gpu_on), cx);
         });
         let restart_needed = crate::backend::app().state::<winfer_backend::browser::BrowserManager>().gpu_restart_needed();
-        let engine_card = card(c, "Engine", Some("Chromium launch flags for this machine's integrated browser."))
+        let engine_card = panel(c)
+            .overflow_hidden()
             .child(row_marked(
                 c,
                 "Hardware acceleration",
@@ -588,9 +590,11 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap_4()
+            .child(section(c, "Streaming", Some("applied immediately to open tabs".into())))
             .child(
-                card(c, "Streaming", Some("Applied immediately to open tabs."))
+                panel(c)
+                    .overflow_hidden()
                     .child(row_marked(
                         c,
                         "Frame rate",
@@ -621,8 +625,9 @@ impl Root {
                         .border_color(c.border),
                     ),
             )
+            .child(section(c, "Paired machines", Some("applied immediately to remote browser tabs over Winfer Connect".into())))
             .child(
-                card(c, "Paired machines", Some("Applied immediately to remote browser tabs over Winfer Connect.")).child(row_marked(
+                panel(c).overflow_hidden().child(row_marked(
                     c,
                     "Remote quality",
                     self.reset_mark("browser.remoteQuality", c, cx),
@@ -630,6 +635,7 @@ impl Root {
                     remote_quality_control,
                 )),
             )
+            .child(section(c, "Engine", Some("Chromium launch flags for this machine's integrated browser".into())))
             .child(engine_card)
     }
 
