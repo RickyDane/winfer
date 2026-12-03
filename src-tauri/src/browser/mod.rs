@@ -8,10 +8,17 @@
 
 mod cdp;
 pub mod chrome;
+pub mod clipboard;
+pub mod context;
 mod cookies;
+pub mod cursor;
 pub mod inspect;
 pub mod log;
 mod proxy;
+
+pub use clipboard::{browser_paste_image, browser_paste_text, browser_selection, browser_selection_info};
+pub use context::browser_context_at;
+pub use cursor::browser_cursor_at;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -37,6 +44,11 @@ pub struct Tab {
     title: String,
     /// The page's icon URL, read from the page when it loads ("" until then, or if it has none).
     favicon: String,
+    /// True while the tab's top-level frame is loading.
+    loading: bool,
+    /// Whether back/forward navigation is available in this tab's history.
+    can_go_back: bool,
+    can_go_forward: bool,
 }
 
 /// Icons fetched so far, by URL: their data URL, or None if there was none to get.
@@ -551,33 +563,64 @@ impl Instance {
                     url: info["url"].as_str().unwrap_or_default().into(),
                     title: info["title"].as_str().unwrap_or_default().into(),
                     favicon: String::new(),
+                    loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
                     id: id.clone(),
                 };
                 // Attach to every page right away so its console errors are captured
                 // even before anyone looks at it (agents open tabs in the background).
-                if event.method == "Target.targetCreated" {
+                let popup_opener = if event.method == "Target.targetCreated" {
+                    let opener = info["openerId"].as_str().map(str::to_string);
+                    let from_shown = opener.as_deref().is_some_and(|op| {
+                        self.screencast
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|sc| sc.target_id == op)
+                    });
                     log::info!("[{}] tab {} opened ({})", self.workspace_id, short(&id), tab.url);
                     let instance = self.clone();
                     let target = id.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = log::check(&format!("[{}] attach to new tab {}", instance.workspace_id, short(&target)), instance.session(&target).await);
-                        // The new tab took the front, which hides the one on screen: it'd stop
-                        // painting and taking input. Showing the new tab brings it back in front.
-                        instance.front_shown_tab().await;
+                        // For background/agent tabs, keep the currently shown tab in front so it
+                        // keeps painting. For user popups (`target=_blank` / `window.open`) opened
+                        // from the shown tab, let the panel switch to and front the new tab.
+                        if !from_shown {
+                            instance.front_shown_tab().await;
+                        }
                     });
-                }
+                    from_shown.then_some(opener).flatten()
+                } else {
+                    None
+                };
                 {
                     let mut tabs = self.tabs.lock().unwrap();
                     match tabs.iter_mut().find(|t| t.id == id) {
                         Some(existing) => {
-                            // Keep the icon until the next page load reads it again.
+                            // Keep the icon and navigation/loading flags until page events update them.
                             tab.favicon = std::mem::take(&mut existing.favicon);
+                            tab.loading = existing.loading;
+                            tab.can_go_back = existing.can_go_back;
+                            tab.can_go_forward = existing.can_go_forward;
                             *existing = tab;
                         }
                         None => tabs.push(tab),
                     }
                 }
                 self.emit_tabs();
+                if let Some(opener) = popup_opener {
+                    let _ = crate::diagnostics::emit_logged(
+                        &self.app,
+                        "browser://popup",
+                        json!({
+                            "workspaceId": self.workspace_id,
+                            "targetId": id,
+                            "openerId": opener,
+                        }),
+                    );
+                }
             }
             "Target.targetDestroyed" => {
                 let id = event.params["targetId"].as_str().unwrap_or_default();
@@ -653,6 +696,64 @@ impl Instance {
                 if let Some(target) = target {
                     self.record_console(&target, entry);
                 }
+            }
+            // Top-level frame loading state & navigation history updates.
+            "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
+                let Some(session) = event.session_id.clone() else { return };
+                let frame_id = event.params["frameId"].as_str().unwrap_or_default();
+                let target = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, s)| s.as_str() == session)
+                    .map(|(t, _)| t.clone());
+                let Some(target) = target else { return };
+                if !frame_id.is_empty() && frame_id != target {
+                    return;
+                }
+                let is_loading = event.method == "Page.frameStartedLoading";
+                let changed = {
+                    let mut tabs = self.tabs.lock().unwrap();
+                    match tabs.iter_mut().find(|t| t.id == target) {
+                        Some(tab) if tab.loading != is_loading => {
+                            tab.loading = is_loading;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
+                    self.emit_tabs();
+                }
+                if !is_loading {
+                    let instance = self.clone();
+                    tauri::async_runtime::spawn(async move { instance.refresh_history_state(&session, &target).await });
+                }
+            }
+            "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
+                let Some(session) = event.session_id.clone() else { return };
+                let is_subframe = event.method == "Page.frameNavigated"
+                    && event.params["frame"]["parentId"].as_str().is_some();
+                if is_subframe {
+                    return;
+                }
+                let target = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(_, s)| s.as_str() == session)
+                    .map(|(t, _)| t.clone());
+                let Some(target) = target else { return };
+                if event.method == "Page.navigatedWithinDocument" {
+                    let frame_id = event.params["frameId"].as_str().unwrap_or_default();
+                    if !frame_id.is_empty() && frame_id != target {
+                        return;
+                    }
+                }
+                let instance = self.clone();
+                tauri::async_runtime::spawn(async move { instance.refresh_history_state(&session, &target).await });
             }
             // A page (re)loaded: read its icon, early at DOMContentLoaded and again once scripts ran.
             "Page.domContentEventFired" | "Page.loadEventFired" => {
@@ -1126,6 +1227,35 @@ impl Instance {
             })
             .await?;
         Ok(session.clone())
+    }
+
+    /// Refreshes `can_go_back` / `can_go_forward` for `target` from Chrome's navigation history.
+    async fn refresh_history_state(self: &Arc<Self>, session: &str, target: &str) {
+        let Some(cdp) = self.live_cdp() else { return };
+        let Ok(history) = cdp
+            .call("Page.getNavigationHistory", json!({}), Some(session))
+            .await
+        else {
+            return;
+        };
+        let idx = history["currentIndex"].as_i64().unwrap_or(0);
+        let len = history["entries"].as_array().map_or(0, Vec::len) as i64;
+        let can_back = idx > 0;
+        let can_fwd = idx + 1 < len;
+        let changed = {
+            let mut tabs = self.tabs.lock().unwrap();
+            match tabs.iter_mut().find(|t| t.id == target) {
+                Some(tab) if tab.can_go_back != can_back || tab.can_go_forward != can_fwd => {
+                    tab.can_go_back = can_back;
+                    tab.can_go_forward = can_fwd;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.emit_tabs();
+        }
     }
 
     /// Reads the icon of the page behind `session` and, if it changed, updates its tab.
@@ -1631,7 +1761,15 @@ pub async fn browser_open(
         // A new context has no tab yet (a browser of its own would have opened one).
         let id = log::check(&format!("[{workspace_id}] first tab"), instance.open_tab("about:blank").await)?;
         if !instance.has_tab(&id) {
-            instance.tabs.lock().unwrap().push(Tab { id, url: "about:blank".into(), title: String::new(), favicon: String::new() });
+            instance.tabs.lock().unwrap().push(Tab {
+                id,
+                url: "about:blank".into(),
+                title: String::new(),
+                favicon: String::new(),
+                loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            });
         }
     }
     {
@@ -1644,6 +1782,9 @@ pub async fn browser_open(
                     url: info["url"].as_str().unwrap_or_default().into(),
                     title: info["title"].as_str().unwrap_or_default().into(),
                     favicon: String::new(),
+                    loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
                 });
             }
         }
@@ -1887,6 +2028,41 @@ pub async fn browser_navigate(
         log::warning!("[{workspace_id}] tab {} didn't load {url}: {error}", short(&target_id));
     }
     Ok(())
+}
+
+/// Reloads a tab, optionally bypassing the cache (hard reload).
+pub async fn browser_reload(
+    app: AppHandle,
+    manager: State<'_, BrowserManager>,
+    workspace_id: String,
+    target_id: String,
+    ignore_cache: bool,
+) -> Res<()> {
+    let instance = instance(&app, &manager, &workspace_id).await?;
+    let shown = instance.screencast.lock().unwrap().as_ref().is_some_and(|sc| sc.target_id == target_id);
+    if shown {
+        instance.front_shown_tab().await;
+    }
+    let what = format!("[{workspace_id}] reload (ignore_cache={ignore_cache}) tab {}", short(&target_id));
+    log::check(
+        &what,
+        instance
+            .call_target(&target_id, "Page.reload", json!({ "ignoreCache": ignore_cache }))
+            .await,
+    )
+    .map(drop)
+}
+
+/// Stops an in-progress page load in a tab.
+pub async fn browser_stop_loading(
+    app: AppHandle,
+    manager: State<'_, BrowserManager>,
+    workspace_id: String,
+    target_id: String,
+) -> Res<()> {
+    let instance = instance(&app, &manager, &workspace_id).await?;
+    let what = format!("[{workspace_id}] stop loading tab {}", short(&target_id));
+    log::check(&what, instance.call_target(&target_id, "Page.stopLoading", json!({})).await).map(drop)
 }
 
 /// Back (-1), forward (+1) or reload (0).
@@ -2371,6 +2547,10 @@ pub async fn browser_input_start(
     if params["type"] == "mouseWheel" {
         instance.note_scroll_activity(&session);
     }
+    let mut params = params;
+    if method == "Input.dispatchKeyEvent" {
+        clipboard::normalize_edit_key_event(&mut params, cfg!(target_os = "macos"));
+    }
     let (id, rx) = cdp.call_start(&method, params.clone(), Some(&session))?;
     Ok(Box::pin(async move {
         let what = format!("[{workspace_id}] {method} {} in tab {}", params["type"].as_str().unwrap_or_default(), short(&target_id));
@@ -2538,29 +2718,6 @@ pub async fn browser_select_pick(
     log::check(&format!("[{workspace_id}] select pick in tab {}", short(&target_id)), res).map(drop)
 }
 
-/// Selected text in the page (for ⌘C).
-#[tauri::command]
-pub async fn browser_selection(
-    app: AppHandle,
-    manager: State<'_, BrowserManager>,
-    workspace_id: String,
-    target_id: String,
-) -> Res<String> {
-    let instance = instance(&app, &manager, &workspace_id).await?;
-    let res = instance
-        .call_target(
-            &target_id,
-            "Runtime.evaluate",
-            json!({ "expression": "window.getSelection().toString()", "returnByValue": true }),
-        )
-        .await;
-    let res = log::check(&format!("[{workspace_id}] selection in tab {}", short(&target_id)), res)?;
-    Ok(res["result"]["value"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string())
-}
-
 /// Script for `browser_image_at`. `__X__`, `__Y__` and `__DATA__` are filled in: with data, it
 /// reads the image's pixels as a PNG data URL (which cross-origin or SVG images refuse; the caller
 /// then screenshots `rect` instead).
@@ -2641,51 +2798,6 @@ pub async fn browser_image_at(
         }
     };
     Ok(Some(json!({ "src": src, "data": data })))
-}
-
-/// Script for `browser_paste_image`: fires a `paste` event carrying the image on the focused
-/// element, as a real paste would. A file input with nothing handling the event gets the file.
-const PASTE_IMAGE_JS: &str = "(() => { \
-  const bin = atob(__DATA__); const bytes = new Uint8Array(bin.length); \
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); \
-  const file = new File([bytes], __NAME__, { type: __MIME__ }); \
-  const transfer = new DataTransfer(); transfer.items.add(file); \
-  let target = document.activeElement; \
-  while (target && target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement; \
-  if (!target) target = document.body; \
-  const event = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true, composed: true }); \
-  target.dispatchEvent(event); \
-  if (!event.defaultPrevented && target.tagName === 'INPUT' && target.type === 'file') { \
-    target.files = transfer.files; \
-    target.dispatchEvent(new Event('input', { bubbles: true })); target.dispatchEvent(new Event('change', { bubbles: true })); \
-  } \
-})()";
-
-/// Pastes an image (base64 `data` of type `mime`) into the tab: headless Chrome has no system
-/// clipboard to paste from, so the page gets the `paste` event with the image attached.
-#[tauri::command]
-pub async fn browser_paste_image(
-    app: AppHandle,
-    manager: State<'_, BrowserManager>,
-    workspace_id: String,
-    target_id: String,
-    data: String,
-    mime: String,
-) -> Res<()> {
-    if !mime.starts_with("image/") || !data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
-        return Err("not an image".into());
-    }
-    let ext = mime.trim_start_matches("image/").split(['+', ';']).next().unwrap_or("png");
-    let quote = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    let expression = PASTE_IMAGE_JS
-        .replace("__DATA__", &quote(&data))
-        .replace("__NAME__", &quote(&format!("image.{ext}")))
-        .replace("__MIME__", &quote(&mime));
-    let instance = instance(&app, &manager, &workspace_id).await?;
-    let res = instance
-        .call_target(&target_id, "Runtime.evaluate", json!({ "expression": expression }))
-        .await;
-    log::check(&format!("[{workspace_id}] paste image in tab {}", short(&target_id)), res).map(drop)
 }
 
 #[cfg(test)]
@@ -3245,5 +3357,73 @@ mod tests {
             screencast_start_params(80, Some((900, 600))),
             json!({ "format": "jpeg", "quality": 80, "everyNthFrame": 1, "maxWidth": 900, "maxHeight": 600 })
         );
+    }
+
+    #[test]
+    fn real_chromium_target_blank_and_window_open_report_opener_id() {
+        let tmp = std::env::temp_dir().join(format!("winfer-popup-{:x}", rand::random::<u32>()));
+        let Some(exe) = chrome::find(&tmp.join("managed")) else {
+            eprintln!("no Chrome found; skipping");
+            return;
+        };
+        let launched = chrome::launch(&exe, &tmp.join("profile")).unwrap();
+        let _guard = chrome::ChromeGuard(launched.child);
+        tauri::async_runtime::block_on(async {
+            let (tx, rx) = mpsc::channel::<(String, String)>();
+            let ws = chrome::wait_ws_url(launched.port, Duration::from_secs(45)).unwrap();
+            let cdp = Cdp::connect(&ws, move |ev| {
+                if ev.method == "Target.targetCreated"
+                    && ev.params["targetInfo"]["type"] == "page"
+                    && let Some(opener) = ev.params["targetInfo"]["openerId"].as_str()
+                    && let Some(id) = ev.params["targetInfo"]["targetId"].as_str()
+                {
+                    let _ = tx.send((id.to_string(), opener.to_string()));
+                }
+            })
+            .await
+            .unwrap();
+            cdp.call("Target.setDiscoverTargets", json!({ "discover": true }), None)
+                .await
+                .unwrap();
+            let target = cdp
+                .call("Target.createTarget", json!({ "url": "about:blank" }), None)
+                .await
+                .unwrap()["targetId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let session = cdp
+                .call(
+                    "Target.attachToTarget",
+                    json!({ "targetId": target, "flatten": true }),
+                    None,
+                )
+                .await
+                .unwrap()["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            // 1. target="_blank" click
+            cdp.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": r#"document.body.innerHTML = '<a id="b" href="about:blank#1" target="_blank" style="display:block;width:100px;height:40px;">open</a><button id="w" onclick="window.open(\'about:blank#2\', \'_blank\')" style="display:block;width:100px;height:40px;">pop</button>'"#
+                }),
+                Some(&session),
+            )
+            .await
+            .unwrap();
+            for (y, label) in [(20.0, "target=_blank"), (60.0, "window.open")] {
+                cdp.call("Input.dispatchMouseEvent", json!({"type":"mousePressed","x":30.0,"y":y,"button":"left","buttons":1,"clickCount":1}), Some(&session)).await.unwrap();
+                cdp.call("Input.dispatchMouseEvent", json!({"type":"mouseReleased","x":30.0,"y":y,"button":"left","buttons":0,"clickCount":1}), Some(&session)).await.unwrap();
+                let (child_id, opener_id) = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|_| panic!("{label} did not emit Target.targetCreated with openerId"));
+                assert_ne!(child_id, target);
+                assert_eq!(opener_id, target, "{label} openerId mismatch");
+                let _ = cdp.call("Target.closeTarget", json!({ "targetId": child_id }), None).await;
+            }
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

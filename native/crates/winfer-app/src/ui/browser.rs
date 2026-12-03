@@ -1,6 +1,15 @@
 //! The browser side panel: tabs from each workspace's headless Chromium, shown through a CDP
 //! screencast (port of `src/features/browser/BrowserPanel.tsx` and `BrowserView.tsx`).
 
+mod context_menu;
+mod cursor;
+mod selection;
+pub mod shortcuts;
+
+use context_menu::{ContextAction, ContextMenu, ContextProbe};
+use cursor::CursorProbeState;
+use selection::ClickTracker;
+use shortcuts::{MAC, NavAction, Shortcut, TabAction, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut, nav_shortcut, primary_mod, tab_shortcut};
 use crate::backend;
 use crate::model::{AppState, View};
 use crate::terminal::SESSIONS;
@@ -23,7 +32,8 @@ use winfer_backend::browser::{self, BrowserManager};
 use winfer_backend::browser::inspect::PickHover;
 use winfer_core::input_queue;
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Tab {
     pub id: String,
     pub url: String,
@@ -31,6 +41,14 @@ pub struct Tab {
     /// The page's icon as a data URL ("" until it loaded, or if it has none).
     #[serde(default)]
     pub favicon: String,
+    /// True while the tab's top-level frame is loading.
+    #[serde(default)]
+    pub loading: bool,
+    /// Present from newer backends/servers; `None` from older servers (keep buttons enabled).
+    #[serde(default)]
+    pub can_go_back: Option<bool>,
+    #[serde(default)]
+    pub can_go_forward: Option<bool>,
 }
 
 /// The phone size of the mobile view.
@@ -337,6 +355,32 @@ pub(crate) mod ops {
         browser::browser_history(app.clone(), app.state::<BrowserManager>(), ws, tab, delta).await
     }
 
+    pub async fn reload(ws: String, tab: String, ignore_cache: bool) -> Res<()> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "reload", json!({"tab": tab, "ignoreCache": ignore_cache})).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.contains("can't reload") => {
+                    return remote::call(&ws, "history", json!({"tab": tab, "delta": 0})).await.map(drop);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        browser::browser_reload(app.clone(), app.state::<BrowserManager>(), ws, tab, ignore_cache).await
+    }
+
+    pub async fn stop_loading(ws: String, tab: String) -> Res<()> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "stopLoading", json!({"tab": tab})).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.contains("can't stopLoading") => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        browser::browser_stop_loading(app.clone(), app.state::<BrowserManager>(), ws, tab).await
+    }
+
     /// One input event; a server's isn't answered (pointer moves come many a second).
     pub async fn input(ws: String, tab: String, method: String, params: Value) -> Res<()> {
         if is_remote(&ws) {
@@ -487,6 +531,88 @@ pub(crate) mod ops {
         browser::browser_selection(app.clone(), app.state::<BrowserManager>(), ws, tab).await
     }
 
+    /// Reads selection and editability (`fire_copy = false` for cut pre-check). Falls back to
+    /// `selection` on older remote servers that don't have `selectionInfo` yet.
+    pub async fn selection_for_cut(ws: String, tab: String) -> Res<(String, bool)> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "selectionInfo", json!({"tab": tab, "fireCopy": false})).await {
+                Ok(v) => {
+                    return Ok((
+                        v["text"].as_str().unwrap_or_default().to_string(),
+                        v["editable"].as_bool().unwrap_or(true),
+                    ));
+                }
+                Err(e) if e.contains("can't selectionInfo") => {
+                    let text: String = parse(remote::call(&ws, "selection", json!({"tab": tab})).await)?;
+                    return Ok((text, true));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        let v = browser::browser_selection_info(app.clone(), app.state::<BrowserManager>(), ws, tab, false).await?;
+        Ok((
+            v["text"].as_str().unwrap_or_default().to_string(),
+            v["editable"].as_bool().unwrap_or(false),
+        ))
+    }
+
+    pub async fn paste_text(ws: String, tab: String, text: String) -> Res<()> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "pasteText", json!({"tab": tab, "text": text})).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.contains("can't pasteText") => {
+                    // Older winferd server: fall back to Input.insertText.
+                    remote::fire(&ws, "input", json!({"tab": tab, "method": "Input.insertText", "params": {"text": text}}));
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        browser::browser_paste_text(app.clone(), app.state::<BrowserManager>(), ws, tab, text).await
+    }
+
+    pub async fn cursor_at(ws: String, tab: String, x: f64, y: f64) -> Res<String> {
+        if is_remote(&ws) {
+            return parse(remote::call(&ws, "cursorAt", json!({"tab": tab, "x": x, "y": y})).await);
+        }
+        let app = app();
+        browser::browser_cursor_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
+    }
+
+    pub async fn context_at(ws: String, tab: String, x: f64, y: f64) -> Res<Value> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "contextAt", json!({"tab": tab, "x": x, "y": y})).await {
+                Ok(v) => return Ok(v),
+                Err(e) if e.contains("can't contextAt") => {
+                    // Graceful degradation on older winferd servers: synthesize context from imageAt + selection.
+                    let img = remote::call(&ws, "imageAt", json!({"tab": tab, "x": x, "y": y, "withData": false}))
+                        .await
+                        .ok()
+                        .filter(|v| v.is_object());
+                    let sel = remote::call(&ws, "selection", json!({"tab": tab}))
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    return Ok(json!({
+                        "linkUrl": "",
+                        "hasImage": img.is_some(),
+                        "imageSrc": img.as_ref().and_then(|v| v["src"].as_str()).unwrap_or_default(),
+                        "editable": true,
+                        "hasSelection": !sel.is_empty(),
+                        "canGoBack": true,
+                        "canGoForward": true,
+                    }));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        browser::browser_context_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
+    }
+
     pub async fn image_at(ws: String, tab: String, x: f64, y: f64, with_data: bool) -> Res<Option<Value>> {
         if is_remote(&ws) {
             return remote::call(&ws, "imageAt", json!({"tab": tab, "x": x, "y": y, "withData": with_data})).await.map(|v| (!v.is_null()).then_some(v));
@@ -635,17 +761,6 @@ fn decide_select_probe(probe_found: bool, same_press: bool, still_same_tab: bool
     } else {
         SelectProbeAction::Ignore
     }
-}
-
-/// The right-click menu over an image in the page (port of the one in `BrowserView.tsx`).
-struct ImageMenu {
-    workspace: String,
-    tab: String,
-    /// Where it opened, in window coordinates.
-    at: Point<Pixels>,
-    /// The image's place in the page, in page pixels.
-    page: (f32, f32),
-    src: String,
 }
 
 /// A clipboard image as the MIME type and bytes a page's paste event carries; formats pages
@@ -967,81 +1082,6 @@ fn queue_input(waiting: &mut VecDeque<((String, String, String), Value)>, (works
 /// a notch, which browsers there scroll by about 100 pixels.
 const WHEEL_LINE_PX: f32 = if cfg!(target_os = "macos") { 16.0 } else { 100.0 / 3.0 };
 
-fn cdp_modifiers(m: &Modifiers) -> u32 {
-    (m.alt as u32) | ((m.control as u32) << 1) | ((m.platform as u32) << 2) | ((m.shift as u32) << 3)
-}
-
-const MAC: bool = cfg!(target_os = "macos");
-
-#[derive(Debug, PartialEq)]
-enum Shortcut {
-    Copy,
-    Paste,
-    /// A Chromium editing command.
-    Edit(&'static str),
-}
-
-/// The clipboard or editing shortcut a key press is: ⌘ on macOS, Ctrl elsewhere (never with
-/// Alt, which is AltGr typing).
-fn edit_shortcut(key: &str, m: &Modifiers, mac: bool) -> Option<Shortcut> {
-    if !(if mac { m.platform } else { m.control && !m.alt && !m.platform }) {
-        return None;
-    }
-    // Ctrl+Shift+C and the like are other things off macOS.
-    let plain = mac || !m.shift;
-    Some(match key {
-        "c" if plain => Shortcut::Copy,
-        "v" => Shortcut::Paste,
-        "a" if plain => Shortcut::Edit("selectAll"),
-        "x" if plain => Shortcut::Edit("cut"),
-        "z" => Shortcut::Edit(if m.shift { "redo" } else { "undo" }),
-        "y" if !mac && !m.shift => Shortcut::Edit("redo"),
-        _ => return None,
-    })
-}
-
-/// CDP `key`, `code` and virtual-key code for a GPUI key name.
-fn cdp_key(key: &str, typed: Option<&str>) -> (String, String, u32) {
-    let named = |k: &str, code: &str, vk: u32| (k.to_string(), code.to_string(), vk);
-    match key {
-        "enter" => named("Enter", "Enter", 13),
-        "tab" => named("Tab", "Tab", 9),
-        "backspace" => named("Backspace", "Backspace", 8),
-        "escape" => named("Escape", "Escape", 27),
-        "space" => (" ".into(), "Space".into(), 32),
-        "pageup" => named("PageUp", "PageUp", 33),
-        "pagedown" => named("PageDown", "PageDown", 34),
-        "end" => named("End", "End", 35),
-        "home" => named("Home", "Home", 36),
-        "left" => named("ArrowLeft", "ArrowLeft", 37),
-        "up" => named("ArrowUp", "ArrowUp", 38),
-        "right" => named("ArrowRight", "ArrowRight", 39),
-        "down" => named("ArrowDown", "ArrowDown", 40),
-        "delete" => named("Delete", "Delete", 46),
-        k => {
-            let shown = typed.unwrap_or(k).to_string();
-            let c = k.chars().next().unwrap_or(' ');
-            let (code, vk) = match c {
-                'a'..='z' => (format!("Key{}", c.to_ascii_uppercase()), c.to_ascii_uppercase() as u32),
-                '0'..='9' => (format!("Digit{c}"), c as u32),
-                ';' => ("Semicolon".into(), 186),
-                '=' => ("Equal".into(), 187),
-                ',' => ("Comma".into(), 188),
-                '-' => ("Minus".into(), 189),
-                '.' => ("Period".into(), 190),
-                '/' => ("Slash".into(), 191),
-                '`' => ("Backquote".into(), 192),
-                '[' => ("BracketLeft".into(), 219),
-                '\\' => ("Backslash".into(), 220),
-                ']' => ("BracketRight".into(), 221),
-                '\'' => ("Quote".into(), 222),
-                _ => (String::new(), 0),
-            };
-            (shown, code, vk)
-        }
-    }
-}
-
 /// Resolves which workspace's browser tab the panel displays:
 /// - In `View::Workspace` (`!show_all`), always limited to the active workspace.
 /// - In Overview and other views (`show_all`), keeps `current` while that workspace still exists
@@ -1141,9 +1181,11 @@ pub struct BrowserPanel {
     visible: bool,
     buttons: u32,
     last_click: u32,
+    clicks: ClickTracker,
+    cursor_probe: CursorProbeState,
     /// The page's open dropdown, shown as an option list of the panel's own.
     select_menu: Option<SelectMenu>,
-    image_menu: Option<ImageMenu>,
+    context_menu: Option<ContextMenu>,
     /// Monotonic counter for left presses so a slow `select_probe` from an earlier click can't
     /// pop up a menu after a newer click.
     press_seq: u64,
@@ -1185,6 +1227,8 @@ pub struct BrowserPanel {
     dev_url_opened: bool,
     /// Workspaces where a blank replacement tab was requested after the last tab closed.
     blank_pending: HashSet<String>,
+    /// Recently closed tab URLs per workspace (for Cmd/Ctrl+Shift+T reopen).
+    closed_tabs: HashMap<String, Vec<String>>,
     /// Paired servers' browsers seen (`‹peer›|‹workspace›` ids): "‹machine› · ‹workspace›".
     remote_names: HashMap<String, String>,
     /// A paired server whose browser was asked for (its row's menu), shown in any workspace.
@@ -1222,9 +1266,15 @@ impl BrowserPanel {
             .detach();
         }
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter address"));
-        cx.subscribe_in(&address, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_address(cx);
+        cx.subscribe_in(&address, window, |this, input, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    this.submit_address(window, cx);
+                }
+                InputEvent::Focus => {
+                    input.update(cx, |i, cx| i.select_all(window, cx));
+                }
+                _ => {}
             }
         })
         .detach();
@@ -1256,8 +1306,10 @@ impl BrowserPanel {
             visible: true,
             buttons: 0,
             last_click: 1,
+            clicks: ClickTracker::default(),
+            cursor_probe: CursorProbeState::default(),
             select_menu: None,
-            image_menu: None,
+            context_menu: None,
             press_seq: 0,
             swallowed: false,
             menu_keys: HashSet::new(),
@@ -1284,6 +1336,7 @@ impl BrowserPanel {
             #[cfg(debug_assertions)]
             dev_url_opened: false,
             blank_pending: HashSet::new(),
+            closed_tabs: HashMap::new(),
             remote_names: HashMap::new(),
             shown_server: None,
         }
@@ -1389,6 +1442,23 @@ impl BrowserPanel {
                         self.invalid_certs.remove(ws);
                     }
                     cx.notify();
+                }
+            }
+            "browser://popup" => {
+                // `target=_blank` or `window.open` triggered from the tab the user is looking at:
+                // switch to and focus the new tab immediately.
+                let (Some(ws), Some(target), Some(opener)) = (
+                    payload["workspaceId"].as_str(),
+                    payload["targetId"].as_str(),
+                    payload["openerId"].as_str(),
+                ) else {
+                    return;
+                };
+                if self.active_tab.get(ws).map(String::as_str) == Some(opener) {
+                    self.active_tab.insert(ws.to_string(), target.to_string());
+                    if self.workspace.as_deref() == Some(ws) {
+                        cx.notify();
+                    }
                 }
             }
             "browser://disconnected" => {
@@ -1880,6 +1950,8 @@ impl BrowserPanel {
 
     fn attach(&mut self, workspace: String, tab: String, width: u32, height: u32, scale: f64, mobile: bool, cx: &mut Context<Self>) {
         self.detach();
+        self.clicks.reset();
+        self.cursor_probe.reset();
         // The previous tab's last frame mustn't show on this one: drop it and give the new
         // screencast its own slot, so a late frame of the old one can't land here.
         self.latest = Arc::default();
@@ -2009,6 +2081,56 @@ impl BrowserPanel {
         self.send("Input.dispatchMouseEvent", params);
     }
 
+    /// Cheap, throttled 1-in-flight cursor shape query for hover moves.
+    fn probe_cursor(&mut self, pos: (f32, f32), cx: &mut Context<Self>) {
+        if self.buttons != 0 || self.picking || self.select_menu.is_some() || self.context_menu.is_some() {
+            return;
+        }
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        let remote = ops::is_remote(&workspace);
+        if let Some(peer) = remote_peer(&workspace)
+            && self.cursor_probe.is_peer_unsupported(peer)
+        {
+            return;
+        }
+        let Some((x, y)) = self.cursor_probe.on_move(pos, Instant::now(), remote) else { return };
+        self.dispatch_cursor_probe(workspace, tab, x, y, cx);
+    }
+
+    fn dispatch_cursor_probe(&mut self, workspace: String, tab: String, x: f32, y: f32, cx: &mut Context<Self>) {
+        let remote = ops::is_remote(&workspace);
+        cx.spawn(async move |this, cx| {
+            let (w, t) = (workspace.clone(), tab.clone());
+            let result = tauri::async_runtime::spawn(async move {
+                ops::cursor_at(w, t, x as f64, y as f64).await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(css)) => {
+                        if this.active().is_some_and(|(w, t)| *w == workspace && t.id == tab)
+                            && this.cursor_probe.set_css(&css)
+                        {
+                            cx.notify();
+                        }
+                    }
+                    Ok(Err(err)) if err.contains("can't cursorAt") => {
+                        if let Some(peer) = remote_peer(&workspace) {
+                            this.cursor_probe.mark_peer_unsupported(peer.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some((nx, ny)) = this.cursor_probe.on_finish(Instant::now(), remote)
+                    && let Some((w, t)) = this.active().map(|(w, t)| (w.clone(), t.id.clone()))
+                {
+                    this.dispatch_cursor_probe(w, t, nx, ny, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// A left press on the page: dispatches `mousePressed` immediately for zero click latency,
     /// and probes in parallel for a `<select>` (headless Chromium's native option popup isn't in
     /// the screencast, so the panel draws its own option list when one is hit).
@@ -2020,7 +2142,7 @@ impl BrowserPanel {
         let seq = self.press_seq;
         // Dispatch immediately — never block clicks waiting on a JS hit-test round trip.
         self.mouse("mousePressed", position, "left", clicks, modifiers);
-        if clicks != 1 || self.picking {
+        if clicks != 1 || modifiers.shift || self.picking {
             return;
         }
         let release_modifiers = cdp_modifiers(modifiers);
@@ -2107,34 +2229,127 @@ impl BrowserPanel {
     }
 
     fn key(&self, down: bool, stroke: &Keystroke) {
-        let m = stroke.modifiers;
-        let typed = stroke.key_char.as_deref();
-        let (key, code, vk) = cdp_key(&stroke.key, typed);
-        // AltGr arrives as Ctrl+Alt on Windows: with a character, it's typing, not a shortcut.
-        let alt_gr = !MAC && m.control && m.alt && typed.is_some();
-        let modifiers = cdp_modifiers(&m) & if alt_gr { !3 } else { !0 };
-        let base = json!({ "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers });
-        let mut params = base.clone();
-        if !down {
-            params["type"] = "keyUp".into();
-        } else if key == "Enter" {
-            params["type"] = "keyDown".into();
-            params["text"] = "\r".into();
-        } else if key.chars().count() == 1 {
-            // Option composes characters on macOS ("@" is ⌥L): sent as Alt, Chrome would treat it
-            // as a shortcut and drop the text.
-            params["type"] = "keyDown".into();
-            params["modifiers"] = (modifiers & !1).into();
-            params["text"] = key.clone().into();
-        } else {
-            params["type"] = "rawKeyDown".into();
-        }
-        self.send("Input.dispatchKeyEvent", params);
+        self.send("Input.dispatchKeyEvent", dispatch_key_params(down, stroke, MAC));
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// True when the browser page (or its own UI inputs) currently has keyboard focus.
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window) || self.address.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn send_edit_command(&self, key: &str, command: &'static str, modifiers: &Modifiers, cx: &mut Context<Self>) {
+        let remote = self.active().is_some_and(|(w, _)| ops::is_remote(w));
+        let params = edit_command_params(key, command, modifiers, MAC, remote);
+        if command == "cut" {
+            self.cut_selection(params, cx);
+        } else {
+            self.send("Input.dispatchKeyEvent", params);
+        }
+    }
+
+    fn handle_nav_action(&mut self, action: NavAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            NavAction::Back => self.history(-1),
+            NavAction::Forward => self.history(1),
+            NavAction::Reload => self.reload(false, cx),
+            NavAction::HardReload => self.reload(true, cx),
+            NavAction::Stop => self.stop_loading(),
+            NavAction::FocusAddress => self.focus_address(window, cx),
+        }
+    }
+
+    fn handle_tab_action(&mut self, action: TabAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            TabAction::NewTab => {
+                self.new_tab(cx);
+                self.focus_address(window, cx);
+            }
+            TabAction::CloseTab => self.close_current(),
+            TabAction::ReopenTab => self.reopen_closed_tab(cx),
+            TabAction::NextTab => self.switch_tab_relative(1, cx),
+            TabAction::PrevTab => self.switch_tab_relative(-1, cx),
+            TabAction::SwitchTo(index) => self.switch_tab_index(index, cx),
+            TabAction::SwitchLast => self.switch_tab_last(cx),
+        }
+    }
+
+    fn switch_tab_relative(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let Some(tabs) = self.tabs.get(&ws).filter(|t| t.len() > 1) else { return };
+        let cur = self
+            .active_tab
+            .get(&ws)
+            .and_then(|id| tabs.iter().position(|t| t.id == *id))
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(tabs.len() as isize) as usize;
+        self.active_tab.insert(ws, tabs[next].id.clone());
+        cx.notify();
+    }
+
+    fn switch_tab_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let Some(tab) = self.tabs.get(&ws).and_then(|t| t.get(index)) else { return };
+        self.active_tab.insert(ws, tab.id.clone());
+        cx.notify();
+    }
+
+    fn switch_tab_last(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let Some(tab) = self.tabs.get(&ws).and_then(|t| t.last()) else { return };
+        self.active_tab.insert(ws, tab.id.clone());
+        cx.notify();
+    }
+
+    fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let Some(url) = self.closed_tabs.get_mut(&ws).and_then(Vec::pop) else { return };
+        self.open_url_in_new_tab(ws, url, true, cx);
+    }
+
+    /// Probes for a link under `position` on middle-click or Cmd/Ctrl+left-click. Opens openable
+    /// links in a new tab (focused when Shift is held, otherwise background); if no link is there,
+    /// forwards the click to Chromium so web apps' own middle/modifier-click handlers still work.
+    fn link_click_or_forward(&mut self, position: Point<Pixels>, button: &'static str, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        let (x, y) = self.page_point(position);
+        let focus_new = modifiers.shift;
+        let mods = cdp_modifiers(&modifiers);
+        let input = self.input.clone();
+        let bit = if button == "middle" { 4u32 } else { 1u32 };
+        cx.spawn(async move |this, cx| {
+            let (w, t) = (workspace.clone(), tab.clone());
+            let link = tauri::async_runtime::spawn(async move {
+                ops::context_at(w, t, x as f64, y as f64).await
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|v| v["linkUrl"].as_str().map(str::to_string))
+            .unwrap_or_default();
+            if context_menu::is_openable_link(&link) {
+                let _ = this.update(cx, |this, cx| {
+                    this.open_url_in_new_tab(workspace, link, focus_new, cx);
+                });
+            } else {
+                // Not a link: forward press+release to the page.
+                let press = json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "buttons": bit, "clickCount": 1, "modifiers": mods });
+                let release = json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": 1, "modifiers": mods });
+                let _ = input.try_send((workspace.clone(), tab.clone(), "Input.dispatchMouseEvent".into(), press));
+                let _ = input.try_send((workspace, tab, "Input.dispatchMouseEvent".into(), release));
+            }
+        })
+        .detach();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.select_menu.is_some() {
             self.menu_key(&event.keystroke.key, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.context_menu.is_some() && event.keystroke.key == "escape" {
+            self.context_menu = None;
+            cx.notify();
             cx.stop_propagation();
             return;
         }
@@ -2144,25 +2359,26 @@ impl BrowserPanel {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key == "escape" && !m.platform && !m.control && !m.alt && self.active().is_some_and(|(_, t)| t.loading) {
+            self.stop_loading();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(action) = tab_shortcut(&event.keystroke.key, &m, MAC) {
+            self.handle_tab_action(action, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(action) = nav_shortcut(&event.keystroke.key, &m, MAC) {
+            self.handle_nav_action(action, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if let Some(shortcut) = edit_shortcut(&event.keystroke.key, &m, MAC) {
-            let (key, code, vk) = cdp_key(&event.keystroke.key, None);
-            let mut params = json!({ "type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": cdp_modifiers(&m) });
             match shortcut {
-                Shortcut::Copy => self.copy_selection(None, cx),
+                Shortcut::Copy => self.copy_selection(cx),
                 Shortcut::Paste => self.paste(cx),
-                Shortcut::Edit(command) => {
-                    // macOS pages need telling what the keys mean; elsewhere Chromium knows,
-                    // and being told too could do it twice.
-                    if MAC {
-                        params["commands"] = json!([command]);
-                    }
-                    // The page's own cut only reaches headless Chromium's clipboard: copy first.
-                    if command == "cut" {
-                        self.copy_selection(Some(params), cx);
-                    } else {
-                        self.send("Input.dispatchKeyEvent", params);
-                    }
-                }
+                Shortcut::Edit(command) => self.send_edit_command(&event.keystroke.key, command, &m, cx),
             }
             cx.stop_propagation();
             return;
@@ -2175,12 +2391,15 @@ impl BrowserPanel {
         cx.stop_propagation();
     }
 
-    /// Pastes the clipboard's text, else its image (a screenshot, "Copy image") as a paste of that
-    /// file into the page.
+    /// Pastes the clipboard's text (firing a real `ClipboardEvent('paste')` so page paste handlers
+    /// see it), else its image (a screenshot, "Copy image") as a paste of that file into the page.
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { return };
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
         if let Some(text) = item.text() {
-            self.send("Input.insertText", json!({ "text": text }));
+            tauri::async_runtime::spawn(async move {
+                let _ = ops::paste_text(workspace, tab, text).await;
+            });
             return;
         }
         let Some((mime, bytes)) = item.entries().iter().find_map(|e| match e {
@@ -2189,31 +2408,29 @@ impl BrowserPanel {
         }) else {
             return;
         };
-        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         tauri::async_runtime::spawn(async move {
             let _ = ops::paste_image(workspace, tab, data, mime.into()).await;
         });
     }
 
-    /// Opens the image menu when the page has an image under the point.
-    fn probe_image(&self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Opens the full browser context menu for the point under a right click.
+    fn open_context_menu(&self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
         let (x, y) = self.page_point(position);
         cx.spawn(async move |this, cx| {
             let (w, t) = (workspace.clone(), tab.clone());
-            let found = tauri::async_runtime::spawn(async move {
-                ops::image_at(w, t, x as f64, y as f64, false).await
+            let probe = tauri::async_runtime::spawn(async move {
+                ops::context_at(w, t, x as f64, y as f64).await
             })
             .await
             .ok()
             .and_then(Result::ok)
-            .flatten();
-            let Some(found) = found else { return };
-            let src = found["src"].as_str().unwrap_or_default().to_string();
+            .and_then(|v| serde_json::from_value::<ContextProbe>(v).ok())
+            .unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 if this.active().is_some_and(|(w, t)| *w == workspace && t.id == tab) {
-                    this.image_menu = Some(ImageMenu { workspace, tab, at: position, page: (x, y), src });
+                    this.context_menu = Some(ContextMenu { workspace, tab, at: position, page: (x, y), info: probe });
                     cx.notify();
                 }
             });
@@ -2221,11 +2438,73 @@ impl BrowserPanel {
         .detach();
     }
 
-    /// Puts the image the menu opened over on the clipboard.
-    fn copy_image(&self, menu: ImageMenu, cx: &mut Context<Self>) {
+    /// Runs an item picked from the browser context menu.
+    fn run_context_action(&mut self, action: ContextAction, cx: &mut Context<Self>) {
+        self.swallowed = true;
+        let Some(menu) = self.context_menu.take() else { return };
+        match action {
+            ContextAction::Back => self.history(-1),
+            ContextAction::Forward => self.history(1),
+            ContextAction::Reload => self.history(0),
+            ContextAction::OpenLinkNewTab => {
+                if context_menu::is_openable_link(&menu.info.link_url) {
+                    self.open_url_in_new_tab(menu.workspace, menu.info.link_url, true, cx);
+                }
+            }
+            ContextAction::CopyLink => {
+                if !menu.info.link_url.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(menu.info.link_url));
+                }
+            }
+            ContextAction::CopyImage => self.copy_image(menu.workspace, menu.tab, menu.page, cx),
+            ContextAction::CopyImageAddress => {
+                if !menu.info.image_src.is_empty() && !menu.info.image_src.starts_with("data:") {
+                    cx.write_to_clipboard(ClipboardItem::new_string(menu.info.image_src));
+                }
+            }
+            ContextAction::SaveImage => self.save_image(menu.workspace, menu.tab, menu.page, menu.info.image_src, cx),
+            ContextAction::Cut => {
+                let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                self.send_edit_command("x", "cut", &m, cx);
+            }
+            ContextAction::Copy => self.copy_selection(cx),
+            ContextAction::Paste => self.paste(cx),
+            ContextAction::SelectAll => {
+                let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                self.send_edit_command("a", "selectAll", &m, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens `url` in a new tab of `workspace`, optionally focusing it.
+    fn open_url_in_new_tab(&mut self, workspace: String, url: String, focus_tab: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let ws = workspace.clone();
+            let id = tauri::async_runtime::spawn(async move {
+                ops::new_tab(ws, url).await
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            if focus_tab
+                && let Some(id) = id
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.workspace = Some(workspace.clone());
+                    this.active_tab.insert(workspace, id);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Puts the image at `page` onto the host clipboard.
+    fn copy_image(&self, workspace: String, tab: String, page: (f32, f32), cx: &mut Context<Self>) {
         cx.spawn(async move |_, cx| {
             let found = tauri::async_runtime::spawn(async move {
-                ops::image_at(menu.workspace, menu.tab, menu.page.0 as f64, menu.page.1 as f64, true).await
+                ops::image_at(workspace, tab, page.0 as f64, page.1 as f64, true).await
             })
             .await
             .ok()
@@ -2239,100 +2518,123 @@ impl BrowserPanel {
         .detach();
     }
 
-    /// The image menu, at the pointer. Deferred so it shows above the page image.
-    fn render_image_menu(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.image_menu.as_ref()?;
-        let origin = menu.at - self.panel_bounds.origin;
-        let row = |id: &'static str, label: &'static str, disabled: bool, run: fn(&mut Self, &mut Context<Self>)| {
-            div()
-                .id(id)
-                .h(px(MENU_ROW_H))
-                .px_3()
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .when(disabled, |d| d.opacity(0.4))
-                .when(!disabled, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(c.hover)).on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.swallowed = true;
-                        run(this, cx);
-                    }))
-                })
-                .child(label)
-        };
-        let list = div()
-            .absolute()
-            .left(origin.x)
-            .top(origin.y)
-            .w(px(180.0))
-            .py_1()
-            .flex()
-            .flex_col()
-            .rounded_md()
-            .border_1()
-            .border_color(c.border_strong)
-            .bg(c.raised)
-            .text_size(px(12.0))
-            .text_color(c.fg)
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(row("image-menu-copy", "Copy image", false, |this, cx| {
-                if let Some(menu) = this.image_menu.take() {
-                    this.copy_image(menu, cx);
-                }
-                cx.notify();
-            }))
-            .child(row("image-menu-address", "Copy image address", menu.src.is_empty() || menu.src.starts_with("data:"), |this, cx| {
-                if let Some(menu) = this.image_menu.take() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(menu.src));
-                }
-                cx.notify();
-            }));
-        // Anything else pressed closes it without reaching the page.
-        let dismiss = |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-            cx.stop_propagation();
-            this.swallowed = true;
-            this.image_menu = None;
-            cx.notify();
-        };
-        let backdrop = div()
-            .absolute()
-            .size_full()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(dismiss))
-            .on_mouse_down(MouseButton::Right, cx.listener(dismiss))
-            .child(list);
-        Some(deferred(backdrop).with_priority(2).into_any_element())
+    /// Saves the image at `page` into the user's Downloads folder with a strictly sanitized
+    /// filename (never writing outside Downloads and never auto-opening/executing).
+    fn save_image(&self, workspace: String, tab: String, page: (f32, f32), src: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let saved = tauri::async_runtime::spawn(async move {
+                let found = ops::image_at(workspace, tab, page.0 as f64, page.1 as f64, true)
+                    .await?
+                    .ok_or_else(|| "No image found at that position.".to_string())?;
+                let data = found["data"]
+                    .as_str()
+                    .ok_or_else(|| "Couldn't read image bytes.".to_string())?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|e| e.to_string())?;
+                let dir = browser::context::downloads_dir()?;
+                let raw_name = if src.is_empty() || src.starts_with("data:") {
+                    "image.png".to_string()
+                } else {
+                    let base = browser::context::sanitize_filename(&src, "image", Some("png"));
+                    // `browser_image_at` always encodes PNG bytes, so ensure a `.png` extension.
+                    let stem = std::path::Path::new(&base)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image");
+                    format!("{stem}.png")
+                };
+                let dest = browser::context::unique_path_in_dir(&dir, &raw_name)?;
+                std::fs::write(&dest, &bytes).map_err(|e| format!("Couldn't save image: {e}"))?;
+                Ok::<String, String>(
+                    dest.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image.png")
+                        .to_string(),
+                )
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| match saved {
+                Ok(Ok(name)) => this.flash(format!("Saved {name} to Downloads"), cx),
+                Ok(Err(err)) => this.flash(err, cx),
+                Err(err) => this.flash(err.to_string(), cx),
+            });
+        })
+        .detach();
     }
 
-    /// Copies the page's selection to the clipboard, then sends the key event `then`.
-    fn copy_selection(&self, then: Option<Value>, cx: &mut Context<Self>) {
+    fn render_context_menu(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        Some(context_menu::render_context_menu(
+            menu,
+            self.panel_bounds,
+            c,
+            cx,
+            |this, action, _, cx| this.run_context_action(action, cx),
+            |this, cx| {
+                this.swallowed = true;
+                this.context_menu = None;
+                cx.notify();
+            },
+        ))
+    }
+
+    /// Copies the page's selection to the host clipboard.
+    fn copy_selection(&self, cx: &mut Context<Self>) {
         let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
-        let input = self.input.clone();
         cx.spawn(async move |_, cx| {
-            let to = (workspace.clone(), tab.clone());
             let text = tauri::async_runtime::spawn(async move {
                 ops::selection(workspace, tab).await
             })
             .await;
-            if let Ok(Ok(text)) = text {
-                if !text.is_empty() {
-                    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
-                }
-            }
-            if let Some(params) = then {
-                let _ = input.try_send((to.0, to.1, "Input.dispatchKeyEvent".into(), params));
+            if let Ok(Ok(text)) = text
+                && !text.is_empty()
+            {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
             }
         })
         .detach();
     }
 
-    fn submit_address(&mut self, cx: &mut Context<Self>) {
+    /// Copies the selection in an editable field to the host clipboard, and ONLY deletes it if the
+    /// selection was non-empty, editable, and actually written to the host clipboard.
+    fn cut_selection(&self, cut_event: Value, cx: &mut Context<Self>) {
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        let input = self.input.clone();
+        cx.spawn(async move |_, cx| {
+            let to = (workspace.clone(), tab.clone());
+            let result = tauri::async_runtime::spawn(async move {
+                ops::selection_for_cut(workspace, tab).await
+            })
+            .await;
+            let Ok(Ok((text, editable))) = result else {
+                // Never delete text we couldn't read & copy.
+                return;
+            };
+            if !editable || text.is_empty() {
+                return;
+            }
+            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+            let _ = input.try_send((to.0, to.1, "Input.dispatchKeyEvent".into(), cut_event));
+        })
+        .detach();
+    }
+
+    fn submit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = normalize_url(self.address.read(cx).value().as_ref());
+        self.focus.focus(window, cx);
         self.navigate(url, cx);
+    }
+
+    /// Restores the active tab's URL in the address bar and returns keyboard focus to the page.
+    fn restore_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self
+            .active()
+            .map(|(_, t)| if t.url == "about:blank" { String::new() } else { t.url.clone() })
+            .unwrap_or_default();
+        self.address.update(cx, |input, cx| input.set_value(url, window, cx));
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     /// Shows `url` in the current tab (opening the panel's browser if needed).
@@ -2498,7 +2800,7 @@ impl BrowserPanel {
         Some(self.tabs.get(workspace)?.iter().find(|t| t.id == *id)?.url.clone())
     }
 
-    pub fn close_current(&self) {
+    pub fn close_current(&mut self) {
         if let Some((workspace, id)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) {
             self.close_tab(workspace, id);
         }
@@ -2507,16 +2809,29 @@ impl BrowserPanel {
     /// Back, forward, or (0) reload.
     pub fn go(&mut self, delta: i64, cx: &mut Context<Self>) {
         if delta == 0 {
-            if let Some(url) = self.active().map(|(_, t)| t.url.clone()) {
-                self.navigate(url, cx);
-            }
+            self.reload(false, cx);
         } else {
             self.history(delta);
         }
     }
 
+    pub fn reload(&mut self, ignore_cache: bool, _cx: &mut Context<Self>) {
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        tauri::async_runtime::spawn(async move {
+            let _ = ops::reload(workspace, tab, ignore_cache).await;
+        });
+    }
+
+    pub fn stop_loading(&self) {
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        tauri::async_runtime::spawn(async move {
+            let _ = ops::stop_loading(workspace, tab).await;
+        });
+    }
+
     pub fn focus_address(&self, window: &mut Window, cx: &mut App) {
         self.address.read(cx).focus_handle(cx).focus(window, cx);
+        self.address.update(cx, |input, cx| input.select_all(window, cx));
     }
 
     fn history(&self, delta: i64) {
@@ -2547,7 +2862,20 @@ impl BrowserPanel {
         .detach();
     }
 
-    fn close_tab(&self, workspace: String, tab: String) {
+    fn close_tab(&mut self, workspace: String, tab: String) {
+        if let Some(url) = self
+            .tabs
+            .get(&workspace)
+            .and_then(|list| list.iter().find(|t| t.id == tab))
+            .map(|t| t.url.clone())
+            .filter(|u| !u.is_empty() && u != "about:blank")
+        {
+            let stack = self.closed_tabs.entry(workspace.clone()).or_default();
+            stack.push(url);
+            if stack.len() > 25 {
+                stack.remove(0);
+            }
+        }
         tauri::async_runtime::spawn(async move {
             let _ = ops::close_tab(workspace, tab).await;
         });
@@ -2635,7 +2963,16 @@ impl BrowserPanel {
             for tab in tabs {
                 let is_active = shown_workspace.as_deref() == Some(workspace.as_str()) && active.as_ref() == Some(&tab.id);
                 let agent = self.agent_tabs.get(&tab.id).is_some_and(|at| now.duration_since(*at) < AGENT_LINGER);
-                let icon: AnyElement = if let Some(image) = self.favicon(&tab, dark) {
+                let icon: AnyElement = if tab.loading {
+                    div()
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(8.0)).rounded_full().bg(c.accent))
+                        .into_any_element()
+                } else if let Some(image) = self.favicon(&tab, dark) {
                     img(image).size(px(14.0)).flex_shrink_0().rounded(px(3.0)).into_any_element()
                 } else {
                     Icon::new(IconName::Globe).size(px(13.0)).text_color(c.subtle).into_any_element()
@@ -2699,7 +3036,11 @@ impl BrowserPanel {
         let certs_off = self.workspace.as_ref().is_some_and(|w| self.invalid_certs.contains(w));
         let sized = self.active().is_some_and(|(_, t)| self.sizes.contains_key(&t.id));
         let errors = self.active().map_or(0, |(_, t)| self.console.get(&t.id).map_or(0, |l| l.iter().filter(|e| e.level == "error").count()));
-        let url = self.active().map(|(_, t)| t.url.clone()).unwrap_or_default();
+        let active_tab = self.active().map(|(_, t)| t);
+        let loading = active_tab.is_some_and(|t| t.loading);
+        let can_back = active_tab.and_then(|t| t.can_go_back).unwrap_or(true);
+        let can_forward = active_tab.and_then(|t| t.can_go_forward).unwrap_or(true);
+        let url = active_tab.map(|t| t.url.clone()).unwrap_or_default();
         let local = url.contains("://localhost") || url.contains("://127.0.0.1") || url.contains("://0.0.0.0");
         let (sec_icon, sec_color, sec_tip) = if url.starts_with("https://") {
             (IconName::Lock, c.success, "Secure connection")
@@ -2716,7 +3057,18 @@ impl BrowserPanel {
             .hover(move |d| d)
             .child(div().id("connection").size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().text_color(sec_color)
                 .tooltip(tip(sec_tip)).child(Icon::new(sec_icon).size(px(12.0))))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.address).appearance(false).small()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape" && !e.keystroke.modifiers.platform && !e.keystroke.modifiers.control && !e.keystroke.modifiers.alt {
+                            this.restore_address(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Input::new(&self.address).appearance(false).small()),
+            )
             .child(
                 div().id("tls").flex_shrink_0().rounded_full().px_1p5().py_0p5().text_size(px(10.0)).cursor_pointer()
                     .text_color(if certs_off { c.danger } else { c.subtle }).when(certs_off, |d| d.bg(Hsla { a: 0.14, ..c.danger }))
@@ -2735,13 +3087,37 @@ impl BrowserPanel {
             .px_2()
             .py(px(7.0))
             .bg(c.raised)
-            .child(button("back", IconName::ArrowLeft, false).tooltip(tip("Back")).on_click(cx.listener(|this, _, _, _| this.history(-1))))
-            .child(button("forward", IconName::ArrowRight, false).tooltip(tip("Forward")).on_click(cx.listener(|this, _, _, _| this.history(1))))
-            .child(button("reload", IconName::RotateCw, false).tooltip(tip("Reload")).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(url) = this.active().map(|(_, t)| t.url.clone()) {
-                    this.navigate(url, cx);
-                }
-            })))
+            .child(
+                button("back", IconName::ArrowLeft, false)
+                    .when(!can_back, |d| d.opacity(0.35))
+                    .tooltip(tip("Back"))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        if can_back {
+                            this.history(-1);
+                        }
+                    })),
+            )
+            .child(
+                button("forward", IconName::ArrowRight, false)
+                    .when(!can_forward, |d| d.opacity(0.35))
+                    .tooltip(tip("Forward"))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        if can_forward {
+                            this.history(1);
+                        }
+                    })),
+            )
+            .child(
+                button("reload", if loading { IconName::X } else { IconName::RotateCw }, false)
+                    .tooltip(tip(if loading { "Stop loading" } else { "Reload" }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if loading {
+                            this.stop_loading();
+                        } else {
+                            this.reload(false, cx);
+                        }
+                    })),
+            )
             .child(omni)
             .child(button("pick", IconName::MousePointer2, self.picking).tooltip(tip("Pick an element and send it to the agent")).on_click(cx.listener(|this, _, _, cx| this.toggle_pick(cx))))
             .child(button("console", IconName::Code, self.console_open).tooltip(tip("Console and network errors")).on_click(cx.listener(|this, _, _, cx| {
@@ -3043,11 +3419,11 @@ impl Render for BrowserPanel {
             self.close_select(None, cx);
         }
         let handles = self.render_handles(rect, c, cx);
-        if self.image_menu.as_ref().is_some_and(|m| !self.active().is_some_and(|(w, t)| *w == m.workspace && t.id == m.tab)) {
-            self.image_menu = None;
+        if self.context_menu.as_ref().is_some_and(|m| !self.active().is_some_and(|(w, t)| *w == m.workspace && t.id == m.tab)) {
+            self.context_menu = None;
         }
         let select_menu = self.render_select_menu(rect, c, cx);
-        let image_menu = self.render_image_menu(c, cx);
+        let context_menu = self.render_context_menu(c, cx);
         let cursor = self.render_cursor(rect, c);
         let (pick_box, pick_frac) = self.render_pick_box(rect, c).unzip();
         let accent = c.accent;
@@ -3086,8 +3462,33 @@ impl Render for BrowserPanel {
                 .id("browser-page")
                 .size_full()
                 .relative()
+                .cursor(if picking { CursorStyle::Crosshair } else { self.cursor_probe.style })
                 .track_focus(&self.focus)
                 .key_context("Browser")
+                // Handle Edit menu / OS actions so macOS menu bar Copy/Cut/Paste/SelectAll/Undo/Redo
+                // work when the browser page has focus.
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Copy, _, cx| {
+                    this.copy_selection(cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Cut, _, cx| {
+                    let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                    this.send_edit_command("x", "cut", &m, cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Paste, _, cx| {
+                    this.paste(cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::SelectAll, _, cx| {
+                    let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                    this.send_edit_command("a", "selectAll", &m, cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, _, cx| {
+                    let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                    this.send_edit_command("z", "undo", &m, cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Redo, _, cx| {
+                    let m = if MAC { Modifiers { platform: true, shift: true, ..Default::default() } } else { Modifiers { control: true, shift: true, ..Default::default() } };
+                    this.send_edit_command("z", "redo", &m, cx);
+                }))
                 .on_key_down(cx.listener(Self::key_down))
                 .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, _| {
                     // Keys the option list took (or took the press of) aren't the page's.
@@ -3103,31 +3504,79 @@ impl Render for BrowserPanel {
                     if !this.bounds.contains(&e.position) {
                         return;
                     }
+                    // Cmd+click (macOS) or Ctrl+click (Win/Linux) opens links in a new tab.
+                    if primary_mod(&e.modifiers, MAC) && !this.picking {
+                        this.swallowed = true;
+                        this.link_click_or_forward(e.position, "left", e.modifiers, cx);
+                        return;
+                    }
+                    let page_pos = this.page_point(e.position);
+                    let clicks = this.clicks.record_left_press(Instant::now(), page_pos, e.click_count, &e.modifiers);
                     this.buttons |= 1;
-                    this.last_click = e.click_count as u32;
-                    this.press_left(e.position, e.click_count as u32, &e.modifiers, cx);
+                    this.last_click = clicks;
+                    this.press_left(e.position, clicks, &e.modifiers, cx);
+                }))
+                .on_mouse_down(MouseButton::Middle, cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    if !this.bounds.contains(&e.position) || this.picking {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    this.link_click_or_forward(e.position, "middle", e.modifiers, cx);
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, _, _| {
                     if this.size_drag.take().is_some() {
                         return;
                     }
+                    let was_pressed = this.buttons & 1 != 0;
                     this.buttons &= !1;
-                    if std::mem::take(&mut this.swallowed) {
+                    if std::mem::take(&mut this.swallowed) || !was_pressed {
                         return;
                     }
                     let clicks = this.last_click;
                     this.mouse("mouseReleased", e.position, "left", clicks, &e.modifiers);
                 }))
-                .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, _, _| {
+                    if this.size_drag.take().is_some() {
+                        return;
+                    }
+                    let was_pressed = this.buttons & 1 != 0;
+                    this.buttons &= !1;
+                    if std::mem::take(&mut this.swallowed) || !was_pressed {
+                        return;
+                    }
+                    let clicks = this.last_click;
+                    this.mouse("mouseReleased", e.position, "left", clicks, &e.modifiers);
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
                     this.buttons |= 2;
                     this.mouse("mousePressed", e.position, "right", 1, &e.modifiers);
                     if this.bounds.contains(&e.position) {
-                        this.probe_image(e.position, cx);
+                        this.open_context_menu(e.position, cx);
                     }
                 }))
                 .on_mouse_up(MouseButton::Right, cx.listener(|this, e: &MouseUpEvent, _, _| {
+                    let was_pressed = this.buttons & 2 != 0;
                     this.buttons &= !2;
-                    this.mouse("mouseReleased", e.position, "right", 1, &e.modifiers);
+                    if was_pressed {
+                        this.mouse("mouseReleased", e.position, "right", 1, &e.modifiers);
+                    }
+                }))
+                .on_mouse_up_out(MouseButton::Right, cx.listener(|this, e: &MouseUpEvent, _, _| {
+                    let was_pressed = this.buttons & 2 != 0;
+                    this.buttons &= !2;
+                    if was_pressed {
+                        this.mouse("mouseReleased", e.position, "right", 1, &e.modifiers);
+                    }
+                }))
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.history(-1);
+                }))
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.history(1);
                 }))
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                     if let Some(d) = this.size_drag {
@@ -3145,6 +3594,13 @@ impl Render for BrowserPanel {
                     if this.select_menu.is_some() {
                         return;
                     }
+                    // If a button was released outside the window, release the drag cleanly so
+                    // text selection never gets stuck.
+                    if this.buttons & 1 != 0 && e.pressed_button != Some(MouseButton::Left) {
+                        this.buttons &= !1;
+                        let clicks = this.last_click;
+                        this.mouse("mouseReleased", e.position, "left", clicks, &e.modifiers);
+                    }
                     let button = if this.buttons & 1 != 0 { "left" } else { "none" };
                     this.mouse("mouseMoved", e.position, button, 0, &e.modifiers);
                     if this.picking {
@@ -3154,6 +3610,12 @@ impl Render for BrowserPanel {
                             this.pick_next = None;
                             cx.notify();
                         }
+                    } else if this.bounds.contains(&e.position) {
+                        let pt = this.page_point(e.position);
+                        this.probe_cursor(pt, cx);
+                    } else if this.cursor_probe.style != CursorStyle::Arrow {
+                        this.cursor_probe.style = CursorStyle::Arrow;
+                        cx.notify();
                     }
                 }))
                 .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
@@ -3205,7 +3667,7 @@ impl Render for BrowserPanel {
                 .children(pick_box)
                 .children(cursor)
                 .children(select_menu)
-                .children(image_menu)
+                .children(context_menu)
                 .when_some(self.message.clone().filter(|_| !has_tab), |d, text| {
                     let failed = self.workspace.as_ref().is_some_and(|w| self.failed.contains(w));
                     d.child(
@@ -3228,12 +3690,28 @@ impl Render for BrowserPanel {
                 })
                 .into_any_element()
         };
+        let loading = self.active().is_some_and(|(_, t)| t.loading);
         div()
             .size_full()
             .flex()
             .flex_col()
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                // Allow tab & reload/address shortcuts even while focus is in the address bar.
+                if this.address.read(cx).focus_handle(cx).is_focused(window) {
+                    if let Some(action) = tab_shortcut(&e.keystroke.key, &e.keystroke.modifiers, MAC) {
+                        this.handle_tab_action(action, window, cx);
+                        cx.stop_propagation();
+                    } else if let Some(action) = nav_shortcut(&e.keystroke.key, &e.keystroke.modifiers, MAC) {
+                        this.handle_nav_action(action, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, &theme_id, cx))
             .child(self.render_toolbar(c, cx))
+            .when(loading, |d| {
+                d.child(div().h(px(2.0)).w_full().flex_shrink_0().bg(Hsla { a: 0.25, ..c.accent }).child(div().h_full().w_1_2().bg(c.accent)))
+            })
             .children(self.render_agent_bar(c))
             .when(certs_off || self.cert_prompt, |d| d.child(
                 div().flex_shrink_0().px_3().py_2().flex().flex_wrap().items_center().gap_2().text_size(px(11.0)).text_color(c.danger).bg(Hsla { a: 0.1, ..c.danger })
@@ -3279,13 +3757,13 @@ mod tests {
         assert_eq!(edit_shortcut("k", &ctrl, false), None);
     }
 
-    use super::{OpenMode, OpenPlan, Shortcut, Tab, cdp_key, edit_shortcut, exact_tab, favicon_image, normalize_url, page_rect, plan_open_tab, related_tab, resolve_shown_workspace, visible_tab_groups};
+    use super::{OpenMode, OpenPlan, Shortcut, Tab, edit_shortcut, exact_tab, favicon_image, normalize_url, page_rect, plan_open_tab, related_tab, resolve_shown_workspace, shortcuts::cdp_key, visible_tab_groups};
     use gpui_kit::{Bounds, Modifiers, point, px, size};
     use std::collections::HashMap;
 
     #[test]
     fn related_tabs_match_by_site() {
-        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), title: String::new(), favicon: String::new() };
+        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), ..Default::default() };
         let tabs = vec![tab("a", "http://127.0.0.1:5173/x"), tab("b", "https://example.com/docs/a"), tab("c", "https://www.example.com/docs/b/c")];
         assert_eq!(related_tab(&tabs, "http://localhost:5173/y").unwrap().id, "a");
         assert_eq!(related_tab(&tabs, "https://example.com/docs/b/d").unwrap().id, "c");
@@ -3294,7 +3772,7 @@ mod tests {
 
     #[test]
     fn exact_tabs_match_normalized_pages() {
-        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), title: String::new(), favicon: String::new() };
+        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), ..Default::default() };
         let tabs = vec![
             tab("root", "https://example.com/"),
             tab("docs", "https://example.com/docs/"),
@@ -3319,7 +3797,7 @@ mod tests {
 
     #[test]
     fn plan_open_tab_reuses_exact_or_falls_back() {
-        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), title: String::new(), favicon: String::new() };
+        let tab = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), ..Default::default() };
         let tabs = vec![tab("a", "https://example.com/docs/"), tab("blank", "about:blank")];
         assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://example.com/docs#sec", OpenMode::ReuseExact), OpenPlan::Focus("a".into()));
         assert_eq!(plan_open_tab(&tabs, Some("blank"), "https://example.com/other", OpenMode::ReuseExact), OpenPlan::New);
@@ -3372,7 +3850,7 @@ mod tests {
 
     #[test]
     fn overview_shows_all_tabs_and_workspace_view_limits_to_active() {
-        let tab = |id: &str| Tab { id: id.into(), url: "https://example.com".into(), title: id.into(), favicon: String::new() };
+        let tab = |id: &str| Tab { id: id.into(), url: "https://example.com".into(), title: id.into(), ..Default::default() };
         let workspaces: Vec<(String, String)> = vec![("ws-a".into(), "Alpha".into()), ("ws-b".into(), "Beta".into()), ("ws-c".into(), "Gamma".into())];
         let ids: Vec<String> = workspaces.iter().map(|(id, _)| id.clone()).collect();
         let mut tabs = HashMap::new();
