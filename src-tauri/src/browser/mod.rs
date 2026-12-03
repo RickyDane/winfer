@@ -26,7 +26,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::OnceCell;
 
-use cdp::{Cdp, Event};
+use cdp::{Cdp, Event, Incoming, ScreencastFrame};
 use chrome::Executable;
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,6 +99,10 @@ enum FrameSink {
 }
 
 impl FrameSink {
+    fn is_remote(&self) -> bool {
+        matches!(self, FrameSink::Base64(_))
+    }
+
     fn send_base64(&self, data: String) -> bool {
         match self {
             FrameSink::Raw(channel) => base64::engine::general_purpose::STANDARD
@@ -110,7 +114,49 @@ impl FrameSink {
             }
         }
     }
+
+    /// Zero-copy borrowed fast path for `Page.screencastFrame`: local streams decode directly
+    /// from the WebSocket text buffer without allocating an intermediate base64 `String`.
+    fn send_base64_ref(&self, data: &str) -> bool {
+        match self {
+            FrameSink::Raw(channel) => base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .is_ok_and(|bytes| channel.send(InvokeResponseBody::Raw(bytes)).is_ok()),
+            FrameSink::Base64(cb) => {
+                cb(data.to_owned());
+                true
+            }
+        }
+    }
 }
+
+/// Optional reduced capture dimensions `(maxWidth, maxHeight)` while actively scrolling fast.
+/// On HiDPI (`scale > 1.0`) drops to 1x CSS pixels (4x fewer pixels on full Chrome HiDPI); on
+/// large 1x remote viewports drops to 75% CSS (~45% smaller JPEGs). Restored to full sharpness
+/// once scrolling pauses.
+fn scroll_capture_cap(viewport: &Viewport, is_remote: bool) -> Option<(u32, u32)> {
+    if viewport.device_scale_factor > 1.05 {
+        Some((viewport.width.max(200), viewport.height.max(200)))
+    } else if is_remote && viewport.width >= 900 {
+        Some(((viewport.width * 3 / 4).max(400), (viewport.height * 3 / 4).max(300)))
+    } else {
+        None
+    }
+}
+
+fn screencast_start_params(quality: u8, cap: Option<(u32, u32)>) -> Value {
+    let mut params = json!({ "format": "jpeg", "quality": quality, "everyNthFrame": 1 });
+    if let Some((w, h)) = cap {
+        params["maxWidth"] = json!(w);
+        params["maxHeight"] = json!(h);
+    }
+    params
+}
+
+/// Time without wheel events before restoring full crisp HiDPI screencast resolution.
+const SCROLL_RESTORE_IDLE: std::time::Duration = std::time::Duration::from_millis(180);
+/// Consecutive wheel events within this window count as sustained fast scrolling.
+const SCROLL_STREAK_GAP: std::time::Duration = std::time::Duration::from_millis(150);
 
 struct Screencast {
     /// Token from the view that started it, so a stale detach can't stop a newer screencast.
@@ -138,6 +184,11 @@ struct Screencast {
     max_fps: u32,
     /// Earliest time to send the next paced `Page.screencastFrameAck`.
     next_ack_at: Option<std::time::Instant>,
+    /// Whether screencast capture is currently capped to scroll resolution (restored when idle).
+    scroll_downscaled: bool,
+    last_wheel_at: Option<std::time::Instant>,
+    scroll_streak: u8,
+    scroll_restore_gen: u64,
 }
 
 impl Drop for Screencast {
@@ -245,10 +296,14 @@ impl Sizing {
 
     /// What to do about a screencast frame with this `metadata`.
     fn on_frame(&mut self, metadata: &Value) -> FrameAction {
-        let (Some(w), Some(h)) = (
+        self.on_frame_dims(
             metadata["deviceWidth"].as_f64(),
             metadata["deviceHeight"].as_f64(),
-        ) else {
+        )
+    }
+
+    fn on_frame_dims(&mut self, w: Option<f64>, h: Option<f64>) -> FrameAction {
+        let (Some(w), Some(h)) = (w, h) else {
             return FrameAction::None;
         };
         let (w, h) = (w.round() as u32, h.round() as u32);
@@ -342,6 +397,146 @@ impl Instance {
                 tabs,
             },
         );
+    }
+
+    /// Zero-copy fast path for `Page.screencastFrame` from `Cdp::connect_with_screencast`.
+    fn on_screencast_frame(self: &Arc<Self>, frame: ScreencastFrame<'_>) {
+        let ack_id = Value::from(frame.ack_id);
+        let (sink, attach_id, frame_no, watchdog, wake_watchdog, resize_work) = {
+            let mut screencast = self.screencast.lock().unwrap();
+            let Some(sc) = screencast.as_mut().filter(|sc| sc.session_id == frame.session_id) else {
+                drop(screencast);
+                self.send_frame_acks(frame.session_id, &ack_id, 1);
+                return;
+            };
+            sc.got_frame = true;
+            sc.ack_id = ack_id;
+            let was_all_acked = sc.frames == sc.acked;
+            sc.frames += 1;
+            if was_all_acked {
+                sc.unacked_since = Some(std::time::Instant::now());
+            }
+            let action = sc.sizing.on_frame_dims(frame.device_width, frame.device_height);
+            let resize_work = (action != FrameAction::None).then(|| {
+                (action, sc.target_id.clone(), frame.session_id.to_string(), sc.sizing.viewport.clone())
+            });
+            (sc.sink.clone(), sc.attach_id.clone(), sc.frames, sc.watchdog.clone(), was_all_acked, resize_work)
+        };
+        if let Some((action, target, session, viewport)) = resize_work {
+            let instance = self.clone();
+            tauri::async_runtime::spawn(async move {
+                instance.on_resized(action, target, session, viewport).await;
+            });
+        }
+        // Decode/deliver outside the screencast mutex directly from the borrowed WebSocket slice.
+        if sink.send_base64_ref(frame.data) {
+            if wake_watchdog {
+                watchdog.notify_one();
+            }
+        } else {
+            self.ack_frames(&attach_id, Some(frame_no));
+        }
+    }
+
+    /// Notes sustained wheel scrolling on `session`: temporarily caps screencast capture size
+    /// (HiDPI -> 1x CSS, large 1x remote -> 75%) and restores full sharpness after scrolling stops.
+    fn note_scroll_activity(self: &Arc<Self>, session: &str) {
+        let now = std::time::Instant::now();
+        let work = {
+            let mut guard = self.screencast.lock().unwrap();
+            let Some(sc) = guard.as_mut().filter(|sc| sc.session_id == session) else {
+                return;
+            };
+            let Some(cap) = scroll_capture_cap(&sc.sizing.viewport, sc.sink.is_remote()) else {
+                return;
+            };
+            if sc.last_wheel_at.is_some_and(|t| now.saturating_duration_since(t) <= SCROLL_STREAK_GAP) {
+                sc.scroll_streak = sc.scroll_streak.saturating_add(1);
+            } else {
+                sc.scroll_streak = 1;
+            }
+            sc.last_wheel_at = Some(now);
+            sc.scroll_restore_gen = sc.scroll_restore_gen.wrapping_add(1);
+            let restore_gen = sc.scroll_restore_gen;
+            if !sc.scroll_downscaled && sc.scroll_streak >= 2 {
+                sc.scroll_downscaled = true;
+                sc.acked = sc.frames;
+                Some((true, sc.attach_id.clone(), sc.session_id.clone(), sc.quality, cap, restore_gen))
+            } else if sc.scroll_downscaled {
+                Some((false, sc.attach_id.clone(), sc.session_id.clone(), sc.quality, cap, restore_gen))
+            } else {
+                None
+            }
+        };
+        let Some((engage_now, attach_id, session, quality, cap, restore_gen)) = work else {
+            return;
+        };
+        let instance = self.clone();
+        tauri::async_runtime::spawn(async move {
+            if engage_now
+                && let Some(cdp) = instance.live_cdp()
+            {
+                let _ = cdp.call("Page.stopScreencast", json!({}), Some(&session)).await;
+                let _ = cdp
+                    .call("Page.startScreencast", screencast_start_params(quality, Some(cap)), Some(&session))
+                    .await;
+            }
+            tokio::time::sleep(SCROLL_RESTORE_IDLE).await;
+            let restore = {
+                let mut guard = instance.screencast.lock().unwrap();
+                match guard.as_mut() {
+                    Some(sc) if sc.attach_id == attach_id && sc.scroll_downscaled && sc.scroll_restore_gen == restore_gen => {
+                        sc.scroll_downscaled = false;
+                        sc.scroll_streak = 0;
+                        sc.acked = sc.frames;
+                        Some((sc.session_id.clone(), sc.quality, sc.frames))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((session, quality, before_frames)) = restore else {
+                return;
+            };
+            let Some(cdp) = instance.live_cdp() else { return };
+            let _ = cdp.call("Page.stopScreencast", json!({}), Some(&session)).await;
+            let _ = cdp
+                .call("Page.startScreencast", screencast_start_params(quality, None), Some(&session))
+                .await;
+            // If the page is now idle and doesn't paint again, deliver one crisp full-res frame.
+            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+            let still_idle = {
+                let guard = instance.screencast.lock().unwrap();
+                guard
+                    .as_ref()
+                    .is_some_and(|sc| sc.attach_id == attach_id && !sc.scroll_downscaled && sc.frames == before_frames)
+            };
+            if !still_idle {
+                return;
+            }
+            let shot = cdp
+                .call(
+                    "Page.captureScreenshot",
+                    json!({ "format": "jpeg", "quality": quality, "optimizeForSpeed": true }),
+                    Some(&session),
+                )
+                .await;
+            let Some(data) = shot.ok().and_then(|mut r| match r.get_mut("data").map(Value::take) {
+                Some(Value::String(s)) if !s.is_empty() => Some(s),
+                _ => None,
+            }) else {
+                return;
+            };
+            let sink = {
+                let guard = instance.screencast.lock().unwrap();
+                guard
+                    .as_ref()
+                    .filter(|sc| sc.attach_id == attach_id && !sc.scroll_downscaled && sc.frames == before_frames)
+                    .map(|sc| sc.sink.clone())
+            };
+            if let Some(sink) = sink {
+                let _ = sink.send_base64(data);
+            }
+        });
     }
 
     fn on_event(self: &Arc<Self>, mut event: Event) {
@@ -744,9 +939,12 @@ impl Instance {
         let ws_url = log::check(&format!("[{}] browser start", self.workspace_id), manager.ws_url(&self.app).await)?;
         log::info!("[{}] connecting to {ws_url}", self.workspace_id);
         let weak: Weak<Self> = Arc::downgrade(self);
-        let cdp = Cdp::connect(&ws_url, move |event| {
+        let cdp = Cdp::connect_with_screencast(&ws_url, move |incoming| {
             if let Some(instance) = weak.upgrade() {
-                instance.on_event(event);
+                match incoming {
+                    Incoming::Screencast(frame) => instance.on_screencast_frame(frame),
+                    Incoming::Other(event) => instance.on_event(event),
+                }
             }
         })
         .await?;
@@ -1797,14 +1995,15 @@ pub async fn set_live_stream(
         {
             sc.quality = q;
             sc.acked = sc.frames;
-            Some((sc.session_id.clone(), q))
+            let cap = sc.scroll_downscaled.then(|| scroll_capture_cap(&sc.sizing.viewport, sc.sink.is_remote())).flatten();
+            Some((sc.session_id.clone(), q, cap))
         } else {
             None
         }
     };
-    if let Some((session, q)) = restart {
+    if let Some((session, q, cap)) = restart {
         let _ = cdp.call("Page.stopScreencast", json!({}), Some(&session)).await;
-        cdp.call("Page.startScreencast", json!({ "format": "jpeg", "quality": q, "everyNthFrame": 1 }), Some(&session)).await?;
+        cdp.call("Page.startScreencast", screencast_start_params(q, cap), Some(&session)).await?;
     }
     Ok(())
 }
@@ -1943,6 +2142,10 @@ async fn attach_with_sink(
         quality: opts.quality,
         max_fps: opts.max_fps,
         next_ack_at: None,
+        scroll_downscaled: false,
+        last_wheel_at: None,
+        scroll_streak: 0,
+        scroll_restore_gen: 0,
     });
     instance.spawn_ack_watchdog(attach_id.clone(), watchdog);
     let result = cdp
@@ -2143,6 +2346,47 @@ pub async fn browser_resize(
     result
 }
 
+/// Enqueues one CDP `Input.*` event onto the browser WebSocket in strict FIFO order and returns
+/// a future that resolves once Chromium acknowledges it. Callers can pipeline up to 2 continuous
+/// events (via `input_queue::AdaptiveWindow`) and send discrete clicks/keys immediately without
+/// waiting for an earlier wheel/move reply.
+#[allow(dead_code)] // used by native app and winferd
+pub async fn browser_input_start(
+    app: AppHandle,
+    manager: &BrowserManager,
+    workspace_id: String,
+    target_id: String,
+    method: String,
+    params: Value,
+) -> Res<futures_util::future::BoxFuture<'static, Res<()>>> {
+    if !matches!(
+        method.as_str(),
+        "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText"
+    ) {
+        return Err(format!("unsupported input method {method}"));
+    }
+    let instance = instance(&app, manager, &workspace_id).await?;
+    let session = instance.session(&target_id).await?;
+    let cdp = instance.cdp().await?;
+    if params["type"] == "mouseWheel" {
+        instance.note_scroll_activity(&session);
+    }
+    let (id, rx) = cdp.call_start(&method, params.clone(), Some(&session))?;
+    Ok(Box::pin(async move {
+        let what = format!("[{workspace_id}] {method} {} in tab {}", params["type"].as_str().unwrap_or_default(), short(&target_id));
+        let res = match cdp.call_wait(&method, id, rx).await {
+            Err(err) if err.contains("ession") => {
+                log::warning!("[{workspace_id}] {method} on tab {}: {err}; attaching again", short(&target_id));
+                instance.forget_session(&target_id, &session);
+                let session = instance.session(&target_id).await?;
+                cdp.call(&method, params, Some(&session)).await
+            }
+            other => other,
+        };
+        log::check(&what, res).map(drop)
+    }))
+}
+
 /// Forwards one input event; `event` is a CDP Input.* method name plus its params.
 #[tauri::command]
 pub async fn browser_input(
@@ -2153,16 +2397,7 @@ pub async fn browser_input(
     method: String,
     params: Value,
 ) -> Res<()> {
-    if !matches!(
-        method.as_str(),
-        "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText"
-    ) {
-        return Err(format!("unsupported input method {method}"));
-    }
-    let instance = instance(&app, &manager, &workspace_id).await?;
-    // Only the event type: key events would put what the user types in the log.
-    let what = format!("[{workspace_id}] {method} {} in tab {}", params["type"].as_str().unwrap_or_default(), short(&target_id));
-    log::check(&what, instance.call_target(&target_id, &method, params).await).map(drop)
+    browser_input_start(app, &manager, workspace_id, target_id, method, params).await?.await
 }
 
 /// Puts a tab in front, focused, so it paints and takes typing (a phone showing it).
@@ -2990,5 +3225,25 @@ mod tests {
         assert!(sink_raw.send_base64("SGVsbG8=".into()));
         assert_eq!(*got_raw.lock().unwrap(), vec![b"Hello".to_vec()]);
         assert!(!sink_raw.send_base64("!!!not-base64!!!".into()));
+    }
+
+    #[test]
+    fn scroll_capture_cap_reduces_hidpi_and_large_remote_only() {
+        let hidpi = Viewport { width: 1200, height: 800, device_scale_factor: 2.0, mobile: false };
+        assert_eq!(scroll_capture_cap(&hidpi, false), Some((1200, 800)));
+        assert_eq!(scroll_capture_cap(&hidpi, true), Some((1200, 800)));
+
+        let lo_res = Viewport { width: 1200, height: 800, device_scale_factor: 1.0, mobile: false };
+        assert_eq!(scroll_capture_cap(&lo_res, false), None);
+        assert_eq!(scroll_capture_cap(&lo_res, true), Some((900, 600)));
+
+        let small_remote = Viewport { width: 600, height: 400, device_scale_factor: 1.0, mobile: false };
+        assert_eq!(scroll_capture_cap(&small_remote, true), None);
+
+        assert_eq!(screencast_start_params(80, None), json!({ "format": "jpeg", "quality": 80, "everyNthFrame": 1 }));
+        assert_eq!(
+            screencast_start_params(80, Some((900, 600))),
+            json!({ "format": "jpeg", "quality": 80, "everyNthFrame": 1, "maxWidth": 900, "maxHeight": 600 })
+        );
     }
 }
