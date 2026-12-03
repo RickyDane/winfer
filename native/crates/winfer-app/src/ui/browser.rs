@@ -356,13 +356,29 @@ pub(crate) mod ops {
     }
 
     /// Starts the tab's screencast; its frames go to `on_frame` (JPEG bytes).
-    pub async fn attach(ws: String, tab: String, viewport: Value, attach_id: String, on_frame: std::sync::Arc<dyn Fn(Vec<u8>) + Send + Sync>) -> Res<()> {
+    pub async fn attach(
+        ws: String,
+        tab: String,
+        viewport: Value,
+        attach_id: String,
+        quality: Option<u8>,
+        max_fps: u32,
+        on_frame: std::sync::Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    ) -> Res<()> {
         if is_remote(&ws) {
             remote::on_frames(&attach_id, move |bytes| on_frame(bytes));
-            return remote::call(&ws, "attach", json!({"tab": tab, "viewport": viewport, "attachId": attach_id})).await.map(drop);
+            let mut args = json!({"tab": tab, "viewport": viewport, "attachId": attach_id});
+            if let Some(q) = quality {
+                args["quality"] = json!(q);
+            }
+            if max_fps > 0 {
+                args["maxFps"] = json!(max_fps);
+            }
+            return remote::call(&ws, "attach", args).await.map(drop);
         }
         let app = app();
         let viewport = serde_json::from_value(viewport).map_err(|e| e.to_string())?;
+        browser::set_screencast_options(&attach_id, quality, max_fps);
         let channel = tauri::ipc::Channel::new(move |body| {
             if let tauri::ipc::InvokeResponseBody::Raw(bytes) = body {
                 on_frame(bytes);
@@ -370,6 +386,15 @@ pub(crate) mod ops {
             Ok(())
         });
         browser::browser_attach(app.clone(), app.state::<BrowserManager>(), ws, tab, viewport, attach_id, channel).await
+    }
+
+    /// Applies updated quality and/or frame-rate cap to a live screencast.
+    pub async fn update_stream(ws: String, attach_id: String, quality: Option<u8>, max_fps: u32) -> Res<()> {
+        if is_remote(&ws) {
+            remote::fire(&ws, "stream", json!({"attachId": attach_id, "quality": quality, "maxFps": max_fps}));
+            return Ok(());
+        }
+        browser::set_live_stream(&backend::app().state::<BrowserManager>(), &ws, &attach_id, quality, Some(max_fps)).await
     }
 
     pub async fn frame_done(ws: String, attach_id: String) -> Res<()> {
@@ -474,6 +499,8 @@ struct Attachment {
     height: u32,
     scale: f64,
     mobile: bool,
+    quality: Option<u8>,
+    max_fps: u32,
 }
 
 /// The frame decoder: keeps only the newest undecoded frame.
@@ -1455,7 +1482,20 @@ impl BrowserPanel {
         cx.notify();
         self.attach_count += 1;
         let attach_id = format!("native-{}-{:08x}", self.attach_count, rand::random::<u32>());
-        self.attachment = Some(Attachment { workspace: workspace.clone(), tab: tab.clone(), id: attach_id.clone(), width, height, scale, mobile });
+        let settings = self.state.read(cx).browser_settings();
+        let quality = if ops::is_remote(&workspace) { settings.remote_quality } else { Some(settings.quality) };
+        let max_fps = settings.max_fps;
+        self.attachment = Some(Attachment {
+            workspace: workspace.clone(),
+            tab: tab.clone(),
+            id: attach_id.clone(),
+            width,
+            height,
+            scale,
+            mobile,
+            quality,
+            max_fps,
+        });
         let decoder: Arc<Mutex<Decoder>> = Arc::default();
         let (latest, notify, for_workspace, for_attach) = (self.latest.clone(), self.frames.clone(), workspace.clone(), attach_id.clone());
         let on_frame: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |bytes| {
@@ -1473,7 +1513,7 @@ impl BrowserPanel {
         let viewport = json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile });
         cx.spawn(async move |this, cx| {
             let attached = tauri::async_runtime::spawn(async move {
-                ops::attach(workspace, tab, viewport, attach_id, on_frame).await
+                ops::attach(workspace, tab, viewport, attach_id, quality, max_fps, on_frame).await
             })
             .await;
             let failure = match attached {
@@ -1495,10 +1535,11 @@ impl BrowserPanel {
     fn sync(&mut self, bounds: Bounds<Pixels>, scale: f64, cx: &mut Context<Self>) {
         let own = self.own_size();
         let mobile = self.is_mobile();
+        let settings = self.state.read(cx).browser_settings();
         self.panel_bounds = bounds;
         self.bounds = page_rect(bounds, own);
         let (width, height) = own.unwrap_or(((bounds.size.width / px(1.0)).round() as u32, (bounds.size.height / px(1.0)).round() as u32));
-        let scale = if mobile { 2.0 } else { scale };
+        let scale = settings.effective_scale(scale, mobile);
         if width < 2 || height < 2 {
             return;
         }
@@ -1506,19 +1547,35 @@ impl BrowserPanel {
             self.detach();
             return;
         };
+        let desired_quality = if ops::is_remote(&workspace) { settings.remote_quality } else { Some(settings.quality) };
+        let desired_fps = settings.max_fps;
         match &self.attachment {
             Some(a) if a.workspace == workspace && a.tab == tab => {
-                if a.width != width || a.height != height || a.scale != scale || a.mobile != mobile {
+                let resize_needed = a.width != width || a.height != height || a.scale != scale || a.mobile != mobile;
+                let stream_needed = a.quality != desired_quality || a.max_fps != desired_fps;
+                let attach_id = a.id.clone();
+                if resize_needed {
                     if let Some(a) = self.attachment.as_mut() {
                         (a.width, a.height, a.scale, a.mobile) = (width, height, scale, mobile);
                     }
                     let viewport = json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile });
+                    let (ws, tab) = (workspace.clone(), tab.clone());
                     self.resize_task = Some(cx.spawn(async move |_, cx| {
                         cx.background_executor().timer(Duration::from_millis(50)).await;
                         tauri::async_runtime::spawn(async move {
-                            let _ = ops::resize(workspace, tab, viewport).await;
+                            let _ = ops::resize(ws, tab, viewport).await;
                         });
                     }));
+                }
+                if stream_needed {
+                    if let Some(a) = self.attachment.as_mut() {
+                        a.quality = desired_quality;
+                        a.max_fps = desired_fps;
+                    }
+                    let ws = workspace.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = ops::update_stream(ws, attach_id, desired_quality, desired_fps).await;
+                    });
                 }
             }
             _ => self.attach(workspace, tab, width, height, scale, mobile, cx),

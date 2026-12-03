@@ -518,6 +518,7 @@ impl Root {
         let (tx, rx) = async_channel::unbounded::<SessionEvent>();
         let state = cx.new(|_| AppState::new());
         cx.observe(&state, |this, _, cx| {
+            winfer_backend::browser::chrome::set_hardware_acceleration(this.state.read(cx).browser_settings().hardware_acceleration);
             this.schedule_save(cx);
             cx.notify();
         })

@@ -72,10 +72,12 @@ pub fn drop_client(client: &str) {
 }
 
 /// Picture quality per screencast, following the link: frames that take long from here to the
-/// desktop's `frameDone` (a slow relay, a busy desktop) get lighter; quick ones heavier.
+/// desktop's `frameDone` (a slow relay, a busy desktop) get lighter; quick ones heavier. When the
+/// desktop pins a quality (`fixed = Some(q)`), adaptation is paused.
 struct Adapt {
     quality: u8,
     max: u8,
+    fixed: Option<u8>,
     sent: std::collections::VecDeque<std::time::Instant>,
     /// Smoothed send → frameDone time, ms.
     ms: f64,
@@ -83,6 +85,31 @@ struct Adapt {
 }
 
 static ADAPT: Mutex<Option<HashMap<String, Adapt>>> = Mutex::new(None);
+
+/// Parses optional `quality` and `maxFps` fields from an `attach` or `stream` message.
+fn parse_stream_request(msg: &Value) -> (Option<u8>, Option<u32>) {
+    let quality = msg
+        .get("quality")
+        .and_then(Value::as_u64)
+        .map(|q| browser::clamp_quality(q.min(u8::MAX as u64) as u8));
+    let max_fps = msg
+        .get("maxFps")
+        .and_then(Value::as_u64)
+        .map(|f| if f == 0 { 0 } else { (f as u32).clamp(5, 120) });
+    (quality, max_fps)
+}
+
+/// Builds the initial `Adapt` state for a screencast: pinned when the desktop picked a quality,
+/// otherwise adaptive from `relay_rtt`.
+fn init_adapt(relay_rtt: Option<Option<u32>>, requested_quality: Option<u8>) -> (u8, Adapt) {
+    match requested_quality.map(browser::clamp_quality) {
+        Some(q) => (q, Adapt { quality: q, max: q, fixed: Some(q), sent: Default::default(), ms: 0.0, since_change: 0 }),
+        None => {
+            let (quality, max) = start_quality(relay_rtt);
+            (quality, Adapt { quality, max, fixed: None, sent: Default::default(), ms: 0.0, since_change: 0 })
+        }
+    }
+}
 
 /// Where a screencast starts: full quality on the LAN; on the relay by its round trip.
 fn start_quality(relay_rtt: Option<Option<u32>>) -> (u8, u8) {
@@ -109,7 +136,9 @@ fn next_quality(quality: u8, max: u8, ms: f64, since_change: u32) -> Option<u8> 
 
 /// A frame of `attach` went out.
 fn frame_sent(attach: &str) {
-    if let Some(a) = ADAPT.lock().as_mut().and_then(|m| m.get_mut(attach)) {
+    if let Some(a) = ADAPT.lock().as_mut().and_then(|m| m.get_mut(attach))
+        && a.fixed.is_none()
+    {
         a.sent.push_back(std::time::Instant::now());
     }
 }
@@ -118,6 +147,9 @@ fn frame_sent(attach: &str) {
 fn frame_done(attach: &str) -> Option<u8> {
     let mut adapt = ADAPT.lock();
     let a = adapt.as_mut()?.get_mut(attach)?;
+    if a.fixed.is_some() {
+        return None;
+    }
     let at = a.sent.pop_front()?;
     let ms = at.elapsed().as_secs_f64() * 1000.0;
     a.ms = if a.since_change == 0 { ms } else { a.ms * 0.8 + ms * 0.2 };
@@ -130,6 +162,16 @@ fn frame_done(attach: &str) -> Option<u8> {
     a.sent.clear();
     a.since_change = 0;
     Some(next)
+}
+
+fn peer_relay_rtt(client: &str) -> Option<Option<u32>> {
+    winfer_core::connect::get().and_then(|c| {
+        c.status()
+            .peers
+            .into_iter()
+            .find(|p| p.peer_id == client && p.link.via == Some("relay"))
+            .map(|p| p.link.rtt_ms)
+    })
 }
 
 fn s(msg: &Value, key: &str) -> String {
@@ -207,13 +249,11 @@ async fn call(host: &'static Host, client: &str, msg: &Value) -> Result<Value, S
         "attach" => {
             let viewport = serde_json::from_value(msg["viewport"].clone()).map_err(|e| e.to_string())?;
             let attach = s(msg, "attachId");
-            // Over the relay (not the LAN), lighter frames, then whatever the link carries.
-            let relay_rtt = winfer_core::connect::get().and_then(|c| c.status().peers.into_iter().find(|p| p.peer_id == client && p.link.via == Some("relay")).map(|p| p.link.rtt_ms));
-            let (quality, max) = start_quality(relay_rtt);
-            if quality != 80 {
-                browser::set_screencast_quality(&attach, quality);
-            }
-            ADAPT.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), Adapt { quality, max, sent: Default::default(), ms: 0.0, since_change: 0 });
+            let (req_quality, req_fps) = parse_stream_request(msg);
+            // Over the relay (not the LAN), lighter frames unless the desktop pinned a quality.
+            let (quality, adapt) = init_adapt(peer_relay_rtt(client), req_quality);
+            browser::set_screencast_options(&attach, Some(quality), req_fps.unwrap_or(0));
+            ADAPT.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), adapt);
             ATTACHED.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), (client.to_string(), ws.clone()));
             let (to, id) = (client.to_string(), attach.clone());
             let channel = Channel::new(move |body| {
@@ -225,6 +265,18 @@ async fn call(host: &'static Host, client: &str, msg: &Value) -> Result<Value, S
                 Ok(())
             });
             done(browser::browser_attach(app.clone(), manager(), ws, tab, viewport, attach, channel).await.map_err(|e| e.to_string()))
+        }
+        "stream" => {
+            let attach = s(msg, "attachId");
+            let (req_quality, req_fps) = parse_stream_request(msg);
+            let live_quality = if msg.get("quality").is_some() {
+                let (quality, adapt) = init_adapt(peer_relay_rtt(client), req_quality);
+                ADAPT.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), adapt);
+                Some(quality)
+            } else {
+                None
+            };
+            done(browser::set_live_stream(&manager(), &ws, &attach, live_quality, req_fps).await.map_err(|e| e.to_string()))
         }
         "frameDone" => {
             let attach = s(msg, "attachId");
@@ -279,5 +331,24 @@ mod tests {
         assert_eq!(next_quality(70, 75, 80.0, 40), Some(75));
         assert_eq!(next_quality(75, 75, 80.0, 40), None);
         assert_eq!(next_quality(55, 75, 250.0, 100), None);
+    }
+
+    #[test]
+    fn stream_request_parsing_and_pinned_vs_adaptive_mode() {
+        // Omitted fields preserve legacy defaults.
+        assert_eq!(parse_stream_request(&json!({"op": "attach"})), (None, None));
+        assert_eq!(parse_stream_request(&json!({"quality": null, "maxFps": 0})), (None, Some(0)));
+        assert_eq!(parse_stream_request(&json!({"quality": 10, "maxFps": 300})), (Some(20), Some(120)));
+        assert_eq!(parse_stream_request(&json!({"quality": 65, "maxFps": 15})), (Some(65), Some(15)));
+
+        // Pinned quality stays fixed regardless of relay RTT.
+        let (q, pinned) = init_adapt(Some(Some(400)), Some(85));
+        assert_eq!(q, 85);
+        assert_eq!(pinned.fixed, Some(85));
+
+        // Auto mode follows relay RTT.
+        let (q, auto) = init_adapt(Some(Some(400)), None);
+        assert_eq!(q, 40);
+        assert_eq!(auto.fixed, None);
     }
 }

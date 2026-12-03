@@ -2,7 +2,9 @@
 
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
 use super::*;
-use crate::model::AppState;
+use crate::model::{
+    AppState, BROWSER_QUALITY_STEP, BROWSER_SETTINGS_GROUP, MAX_BROWSER_QUALITY, MIN_BROWSER_QUALITY,
+};
 use crate::theme::THEMES;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use serde_json::json;
@@ -16,6 +18,7 @@ const GROUPS: [(&str, &[Page]); 5] = [
     ("Workspace", &[
         ("general", "General", IconName::SlidersHorizontal, "Terminals, your code editor and keyboard shortcuts."),
         ("theme", "Appearance", IconName::Palette, "Light or dark, and the theme for each."),
+        ("browser", "Browser", IconName::Globe, "Stream quality, frame rate, resolution and GPU acceleration."),
     ]),
     ("Agents", &[
         ("agents", "Agents", IconName::Bot, "Your agents, new panes, the system prompt, tools and review."),
@@ -77,6 +80,15 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
                 None => merged.push((page, e.label, e.words)),
             }
         }
+    }
+    for (page, label, words) in [
+        ("browser", "Frame rate", "fps framerate cap screencast stream throttle bandwidth cpu browser"),
+        ("browser", "Image quality", "jpeg quality bitrate compression sharpness screencast local browser"),
+        ("browser", "Resolution", "scale retina hidpi dpi pixel density viewport browser"),
+        ("browser", "Remote quality", "paired server connect relay lan stream quality adaptive browser"),
+        ("browser", "Hardware acceleration", "gpu graphics disable-gpu software rendering chromium engine restart browser"),
+    ] {
+        merged.push((page.into(), label.into(), words.into()));
     }
     merged.into_iter().map(|(p, l, w)| (&*p.leak(), &*l.leak(), &*w.leak())).collect()
 });
@@ -472,6 +484,155 @@ impl Root {
             )))
     }
 
+    fn page_browser(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let cfg = self.state.read(cx).browser_settings();
+        let quality = cfg.quality;
+        let can_dec = quality > MIN_BROWSER_QUALITY;
+        let can_inc = quality < MAX_BROWSER_QUALITY;
+        let step = move |id: &'static str, label: &'static str, enabled: bool| {
+            div().id(id).w(px(26.0)).h(px(26.0)).flex().items_center().justify_center().rounded_md().border_1().border_color(c.edge).text_xs()
+                .when(enabled, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
+                .when(!enabled, |d| d.opacity(0.4))
+                .child(label)
+        };
+        let fps_control = self.seg_control(
+            "browser-fps",
+            vec![(0u32, "Auto"), (60, "60 fps"), (30, "30 fps"), (15, "15 fps"), (10, "10 fps")],
+            cfg.max_fps,
+            c,
+            cx,
+            |this, fps, cx| this.set_rest(BROWSER_SETTINGS_GROUP, "maxFps", json!(fps), cx),
+        );
+        let quality_control = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(step("browser-quality-down", "−", can_dec).when(can_dec, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    let next = quality.saturating_sub(BROWSER_QUALITY_STEP).max(MIN_BROWSER_QUALITY);
+                    this.set_rest(BROWSER_SETTINGS_GROUP, "quality", json!(next), cx);
+                }))
+            }))
+            .child(div().w(px(48.0)).text_center().text_xs().text_color(c.muted).child(format!("{quality}%")))
+            .child(step("browser-quality-up", "+", can_inc).when(can_inc, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    let next = quality.saturating_add(BROWSER_QUALITY_STEP).min(MAX_BROWSER_QUALITY);
+                    this.set_rest(BROWSER_SETTINGS_GROUP, "quality", json!(next), cx);
+                }))
+            }));
+        let scale_tenths = (cfg.scale * 10.0).round() as u8;
+        let scale_control = self.seg_control(
+            "browser-scale",
+            vec![(0u8, "Auto"), (10, "1×"), (15, "1.5×"), (20, "2×")],
+            scale_tenths,
+            c,
+            cx,
+            |this, v, cx| this.set_rest(BROWSER_SETTINGS_GROUP, "scale", json!(f64::from(v) / 10.0), cx),
+        );
+        let remote_quality_control = self.seg_control(
+            "browser-remote-quality",
+            vec![(None, "Auto"), (Some(45u8), "Low"), (Some(65), "Medium"), (Some(85), "High")],
+            cfg.remote_quality,
+            c,
+            cx,
+            |this, q, cx| {
+                this.set_rest(
+                    BROWSER_SETTINGS_GROUP,
+                    "remoteQuality",
+                    match q {
+                        Some(q) => json!(q),
+                        None => Value::Null,
+                    },
+                    cx,
+                )
+            },
+        );
+        let gpu_on = cfg.hardware_acceleration;
+        let gpu_control = self.toggle("browser-gpu", gpu_on, c, cx, move |this, cx| {
+            this.set_rest(BROWSER_SETTINGS_GROUP, "hardwareAcceleration", json!(!gpu_on), cx);
+        });
+        let restart_needed = crate::backend::app().state::<winfer_backend::browser::BrowserManager>().gpu_restart_needed();
+        let engine_card = card(c, "Engine", Some("Chromium launch flags for this machine's integrated browser."))
+            .child(row_marked(
+                c,
+                "Hardware acceleration",
+                self.reset_mark("browser.hardwareAcceleration", c, cx),
+                Some("Use GPU acceleration in headless Chromium. Turn off if pages glitch or to reduce GPU memory. Takes effect after restarting the browser.".to_string()),
+                gpu_control,
+            ))
+            .when(restart_needed, |d| {
+                d.child(
+                    row(
+                        c,
+                        "Restart required",
+                        Some("Chromium is running with the previous GPU setting. Restarting saves cookies and closes open tabs.".to_string()),
+                        plain_button(c, "browser-restart", "Restart browser").on_click(cx.listener(|_, _, _, cx| {
+                            cx.spawn(async move |this, cx| {
+                                tauri::async_runtime::spawn(async {
+                                    crate::backend::app().state::<winfer_backend::browser::BrowserManager>().restart().await;
+                                })
+                                .await
+                                .ok();
+                                let _ = this.update(cx, |this, cx| {
+                                    this.toast("Browser restarted", cx);
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        })),
+                    )
+                    .border_t_1()
+                    .border_color(c.border),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(
+                card(c, "Streaming", Some("Applied immediately to open tabs."))
+                    .child(row_marked(
+                        c,
+                        "Frame rate",
+                        self.reset_mark("browser.maxFps", c, cx),
+                        Some("Auto follows the page's paint rate. Lower caps reduce CPU and bandwidth usage.".to_string()),
+                        fps_control,
+                    ))
+                    .child(
+                        row_marked(
+                            c,
+                            "Image quality",
+                            self.reset_mark("browser.quality", c, cx),
+                            Some("JPEG quality for local browser frames (20–95%). Higher is sharper; lower uses less CPU.".to_string()),
+                            quality_control,
+                        )
+                        .border_t_1()
+                        .border_color(c.border),
+                    )
+                    .child(
+                        row_marked(
+                            c,
+                            "Resolution",
+                            self.reset_mark("browser.scale", c, cx),
+                            Some("Display pixel scale. Auto matches your display (2× on Retina); 1× cuts pixel count by 4×.".to_string()),
+                            scale_control,
+                        )
+                        .border_t_1()
+                        .border_color(c.border),
+                    ),
+            )
+            .child(
+                card(c, "Paired machines", Some("Applied immediately to remote browser tabs over Winfer Connect.")).child(row_marked(
+                    c,
+                    "Remote quality",
+                    self.reset_mark("browser.remoteQuality", c, cx),
+                    Some("Auto adapts JPEG quality to LAN and relay speed (30–80%). Low (45%), Medium (65%) and High (85%) pin the quality.".to_string()),
+                    remote_quality_control,
+                )),
+            )
+            .child(engine_card)
+    }
+
     /// Appearance: light, dark or follow the system, then the themes of each mode.
     fn page_theme(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let s = self.state.read(cx);
@@ -713,6 +874,7 @@ impl Root {
             let content: AnyElement = match id {
                 "general" => self.page_general(c, cx).into_any_element(),
                 "theme" => self.page_theme(c, window, cx).into_any_element(),
+                "browser" => self.page_browser(c, cx).into_any_element(),
                 "agents" => self.page_agents(c, window, cx).into_any_element(),
                 "data" => self.page_data(c, cx).into_any_element(),
                 "diagnostics" => self.page_diagnostics(c, window, cx).into_any_element(),
@@ -919,6 +1081,9 @@ mod settings_search_tests {
         assert!(!matches_words("Export", &["port".to_string()]));
         assert_eq!(search_settings("auto-approve").iter().filter(|h| h.0 == "agents").count(), 1);
         assert!(search_settings("zzz-nothing").is_empty());
+        assert!(search_settings("fps").iter().any(|h| h.0 == "browser"));
+        assert!(search_settings("gpu").iter().any(|h| h.0 == "browser"));
+        assert!(search_settings("remote quality").iter().any(|h| h.0 == "browser"));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! a reset button for their entry, the menu dots pages that have changes, and "Reset page"
 //! resets them all. The Tauri app has the same list (`src/features/settings/resets.ts`).
 
-use crate::model::{AppState, DEFAULT_TERMINAL_FONT_SIZE};
+use crate::model::{AppState, BROWSER_SETTINGS_GROUP, DEFAULT_BROWSER_QUALITY, DEFAULT_TERMINAL_FONT_SIZE};
 use serde_json::{Value, json};
 
 pub struct Reset {
@@ -80,6 +80,11 @@ pub const RESETS: &[Reset] = &[
     },
     Reset { id: "usage.cost", page: "usage", label: "Show task cost on panes", changed: |s| s.show_pane_cost, reset: |s| s.show_pane_cost = false },
     Reset { id: "plugins.icons", page: "plugins", label: "Hide names on plugin tabs", changed: |s| s.page_tab_icons_only, reset: |s| s.page_tab_icons_only = false },
+    Reset { id: "browser.maxFps", page: "browser", label: "Frame rate", changed: |s| s.browser_settings().max_fps != 0, reset: |s| rest_set(s, BROWSER_SETTINGS_GROUP, "maxFps", json!(0)) },
+    Reset { id: "browser.quality", page: "browser", label: "Image quality", changed: |s| s.browser_settings().quality != DEFAULT_BROWSER_QUALITY, reset: |s| rest_set(s, BROWSER_SETTINGS_GROUP, "quality", json!(DEFAULT_BROWSER_QUALITY)) },
+    Reset { id: "browser.scale", page: "browser", label: "Resolution", changed: |s| s.browser_settings().scale != 0.0, reset: |s| rest_set(s, BROWSER_SETTINGS_GROUP, "scale", json!(0.0)) },
+    Reset { id: "browser.remoteQuality", page: "browser", label: "Remote quality", changed: |s| s.browser_settings().remote_quality.is_some(), reset: |s| rest_set(s, BROWSER_SETTINGS_GROUP, "remoteQuality", Value::Null) },
+    Reset { id: "browser.hardwareAcceleration", page: "browser", label: "Hardware acceleration", changed: |s| !s.browser_settings().hardware_acceleration, reset: |s| rest_set(s, BROWSER_SETTINGS_GROUP, "hardwareAcceleration", Value::Bool(true)) },
 ];
 
 pub fn find(id: &str) -> Option<&'static Reset> {
@@ -111,7 +116,7 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), RESETS.len());
         for r in RESETS {
-            assert!(["general", "theme", "agents", "voice", "usage", "plugins"].contains(&r.page), "{}", r.id);
+            assert!(["general", "theme", "browser", "agents", "voice", "usage", "plugins"].contains(&r.page), "{}", r.id);
         }
     }
 
@@ -167,5 +172,19 @@ mod tests {
         assert_eq!(s.theme_for_system(true), "github-dark");
         assert_eq!(s.theme_for_system(false), "github-light");
         assert_eq!(AppState::new().theme_for_system(false), crate::theme::theme_by_id("dark").pair);
+    }
+
+    #[test]
+    fn browser_resets_restore_defaults() {
+        let mut s = AppState::new();
+        rest_set(&mut s, BROWSER_SETTINGS_GROUP, "maxFps", json!(30));
+        rest_set(&mut s, BROWSER_SETTINGS_GROUP, "quality", json!(60));
+        rest_set(&mut s, BROWSER_SETTINGS_GROUP, "scale", json!(1.0));
+        rest_set(&mut s, BROWSER_SETTINGS_GROUP, "remoteQuality", json!(45));
+        rest_set(&mut s, BROWSER_SETTINGS_GROUP, "hardwareAcceleration", Value::Bool(false));
+        assert_eq!(changed_on(&s, "browser").len(), 5);
+        assert_eq!(reset_page(&mut s, "browser"), 5);
+        assert!(changed_on(&s, "browser").is_empty());
+        assert_eq!(s.browser_settings(), crate::model::BrowserSettings::default());
     }
 }
