@@ -1,6 +1,9 @@
 //! The browser side panel: tabs from each workspace's headless Chromium, shown through a CDP
 //! screencast (port of `src/features/browser/BrowserPanel.tsx` and `BrowserView.tsx`).
 
+pub mod shortcuts;
+
+use shortcuts::{MAC, Shortcut, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut};
 use crate::backend;
 use crate::model::{AppState, View};
 use crate::terminal::SESSIONS;
@@ -487,6 +490,48 @@ pub(crate) mod ops {
         browser::browser_selection(app.clone(), app.state::<BrowserManager>(), ws, tab).await
     }
 
+    /// Reads selection and editability (`fire_copy = false` for cut pre-check). Falls back to
+    /// `selection` on older remote servers that don't have `selectionInfo` yet.
+    pub async fn selection_for_cut(ws: String, tab: String) -> Res<(String, bool)> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "selectionInfo", json!({"tab": tab, "fireCopy": false})).await {
+                Ok(v) => {
+                    return Ok((
+                        v["text"].as_str().unwrap_or_default().to_string(),
+                        v["editable"].as_bool().unwrap_or(true),
+                    ));
+                }
+                Err(e) if e.contains("can't selectionInfo") => {
+                    let text: String = parse(remote::call(&ws, "selection", json!({"tab": tab})).await)?;
+                    return Ok((text, true));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        let v = browser::browser_selection_info(app.clone(), app.state::<BrowserManager>(), ws, tab, false).await?;
+        Ok((
+            v["text"].as_str().unwrap_or_default().to_string(),
+            v["editable"].as_bool().unwrap_or(false),
+        ))
+    }
+
+    pub async fn paste_text(ws: String, tab: String, text: String) -> Res<()> {
+        if is_remote(&ws) {
+            match remote::call(&ws, "pasteText", json!({"tab": tab, "text": text})).await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.contains("can't pasteText") => {
+                    // Older winferd server: fall back to Input.insertText.
+                    remote::fire(&ws, "input", json!({"tab": tab, "method": "Input.insertText", "params": {"text": text}}));
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let app = app();
+        browser::browser_paste_text(app.clone(), app.state::<BrowserManager>(), ws, tab, text).await
+    }
+
     pub async fn image_at(ws: String, tab: String, x: f64, y: f64, with_data: bool) -> Res<Option<Value>> {
         if is_remote(&ws) {
             return remote::call(&ws, "imageAt", json!({"tab": tab, "x": x, "y": y, "withData": with_data})).await.map(|v| (!v.is_null()).then_some(v));
@@ -966,81 +1011,6 @@ fn queue_input(waiting: &mut VecDeque<((String, String, String), Value)>, (works
 /// How far one "line" of a mouse wheel scrolls the page. Windows and Linux report three lines
 /// a notch, which browsers there scroll by about 100 pixels.
 const WHEEL_LINE_PX: f32 = if cfg!(target_os = "macos") { 16.0 } else { 100.0 / 3.0 };
-
-fn cdp_modifiers(m: &Modifiers) -> u32 {
-    (m.alt as u32) | ((m.control as u32) << 1) | ((m.platform as u32) << 2) | ((m.shift as u32) << 3)
-}
-
-const MAC: bool = cfg!(target_os = "macos");
-
-#[derive(Debug, PartialEq)]
-enum Shortcut {
-    Copy,
-    Paste,
-    /// A Chromium editing command.
-    Edit(&'static str),
-}
-
-/// The clipboard or editing shortcut a key press is: ⌘ on macOS, Ctrl elsewhere (never with
-/// Alt, which is AltGr typing).
-fn edit_shortcut(key: &str, m: &Modifiers, mac: bool) -> Option<Shortcut> {
-    if !(if mac { m.platform } else { m.control && !m.alt && !m.platform }) {
-        return None;
-    }
-    // Ctrl+Shift+C and the like are other things off macOS.
-    let plain = mac || !m.shift;
-    Some(match key {
-        "c" if plain => Shortcut::Copy,
-        "v" => Shortcut::Paste,
-        "a" if plain => Shortcut::Edit("selectAll"),
-        "x" if plain => Shortcut::Edit("cut"),
-        "z" => Shortcut::Edit(if m.shift { "redo" } else { "undo" }),
-        "y" if !mac && !m.shift => Shortcut::Edit("redo"),
-        _ => return None,
-    })
-}
-
-/// CDP `key`, `code` and virtual-key code for a GPUI key name.
-fn cdp_key(key: &str, typed: Option<&str>) -> (String, String, u32) {
-    let named = |k: &str, code: &str, vk: u32| (k.to_string(), code.to_string(), vk);
-    match key {
-        "enter" => named("Enter", "Enter", 13),
-        "tab" => named("Tab", "Tab", 9),
-        "backspace" => named("Backspace", "Backspace", 8),
-        "escape" => named("Escape", "Escape", 27),
-        "space" => (" ".into(), "Space".into(), 32),
-        "pageup" => named("PageUp", "PageUp", 33),
-        "pagedown" => named("PageDown", "PageDown", 34),
-        "end" => named("End", "End", 35),
-        "home" => named("Home", "Home", 36),
-        "left" => named("ArrowLeft", "ArrowLeft", 37),
-        "up" => named("ArrowUp", "ArrowUp", 38),
-        "right" => named("ArrowRight", "ArrowRight", 39),
-        "down" => named("ArrowDown", "ArrowDown", 40),
-        "delete" => named("Delete", "Delete", 46),
-        k => {
-            let shown = typed.unwrap_or(k).to_string();
-            let c = k.chars().next().unwrap_or(' ');
-            let (code, vk) = match c {
-                'a'..='z' => (format!("Key{}", c.to_ascii_uppercase()), c.to_ascii_uppercase() as u32),
-                '0'..='9' => (format!("Digit{c}"), c as u32),
-                ';' => ("Semicolon".into(), 186),
-                '=' => ("Equal".into(), 187),
-                ',' => ("Comma".into(), 188),
-                '-' => ("Minus".into(), 189),
-                '.' => ("Period".into(), 190),
-                '/' => ("Slash".into(), 191),
-                '`' => ("Backquote".into(), 192),
-                '[' => ("BracketLeft".into(), 219),
-                '\\' => ("Backslash".into(), 220),
-                ']' => ("BracketRight".into(), 221),
-                '\'' => ("Quote".into(), 222),
-                _ => (String::new(), 0),
-            };
-            (shown, code, vk)
-        }
-    }
-}
 
 /// Resolves which workspace's browser tab the panel displays:
 /// - In `View::Workspace` (`!show_all`), always limited to the active workspace.
@@ -2107,29 +2077,22 @@ impl BrowserPanel {
     }
 
     fn key(&self, down: bool, stroke: &Keystroke) {
-        let m = stroke.modifiers;
-        let typed = stroke.key_char.as_deref();
-        let (key, code, vk) = cdp_key(&stroke.key, typed);
-        // AltGr arrives as Ctrl+Alt on Windows: with a character, it's typing, not a shortcut.
-        let alt_gr = !MAC && m.control && m.alt && typed.is_some();
-        let modifiers = cdp_modifiers(&m) & if alt_gr { !3 } else { !0 };
-        let base = json!({ "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers });
-        let mut params = base.clone();
-        if !down {
-            params["type"] = "keyUp".into();
-        } else if key == "Enter" {
-            params["type"] = "keyDown".into();
-            params["text"] = "\r".into();
-        } else if key.chars().count() == 1 {
-            // Option composes characters on macOS ("@" is ⌥L): sent as Alt, Chrome would treat it
-            // as a shortcut and drop the text.
-            params["type"] = "keyDown".into();
-            params["modifiers"] = (modifiers & !1).into();
-            params["text"] = key.clone().into();
+        self.send("Input.dispatchKeyEvent", dispatch_key_params(down, stroke, MAC));
+    }
+
+    /// True when the browser page (or its own UI inputs) currently has keyboard focus.
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window) || self.address.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn send_edit_command(&self, key: &str, command: &'static str, modifiers: &Modifiers, cx: &mut Context<Self>) {
+        let remote = self.active().is_some_and(|(w, _)| ops::is_remote(w));
+        let params = edit_command_params(key, command, modifiers, MAC, remote);
+        if command == "cut" {
+            self.cut_selection(params, cx);
         } else {
-            params["type"] = "rawKeyDown".into();
+            self.send("Input.dispatchKeyEvent", params);
         }
-        self.send("Input.dispatchKeyEvent", params);
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2145,24 +2108,10 @@ impl BrowserPanel {
             return;
         }
         if let Some(shortcut) = edit_shortcut(&event.keystroke.key, &m, MAC) {
-            let (key, code, vk) = cdp_key(&event.keystroke.key, None);
-            let mut params = json!({ "type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": cdp_modifiers(&m) });
             match shortcut {
-                Shortcut::Copy => self.copy_selection(None, cx),
+                Shortcut::Copy => self.copy_selection(cx),
                 Shortcut::Paste => self.paste(cx),
-                Shortcut::Edit(command) => {
-                    // macOS pages need telling what the keys mean; elsewhere Chromium knows,
-                    // and being told too could do it twice.
-                    if MAC {
-                        params["commands"] = json!([command]);
-                    }
-                    // The page's own cut only reaches headless Chromium's clipboard: copy first.
-                    if command == "cut" {
-                        self.copy_selection(Some(params), cx);
-                    } else {
-                        self.send("Input.dispatchKeyEvent", params);
-                    }
-                }
+                Shortcut::Edit(command) => self.send_edit_command(&event.keystroke.key, command, &m, cx),
             }
             cx.stop_propagation();
             return;
@@ -2175,12 +2124,15 @@ impl BrowserPanel {
         cx.stop_propagation();
     }
 
-    /// Pastes the clipboard's text, else its image (a screenshot, "Copy image") as a paste of that
-    /// file into the page.
+    /// Pastes the clipboard's text (firing a real `ClipboardEvent('paste')` so page paste handlers
+    /// see it), else its image (a screenshot, "Copy image") as a paste of that file into the page.
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { return };
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
         if let Some(text) = item.text() {
-            self.send("Input.insertText", json!({ "text": text }));
+            tauri::async_runtime::spawn(async move {
+                let _ = ops::paste_text(workspace, tab, text).await;
+            });
             return;
         }
         let Some((mime, bytes)) = item.entries().iter().find_map(|e| match e {
@@ -2189,7 +2141,6 @@ impl BrowserPanel {
         }) else {
             return;
         };
-        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         tauri::async_runtime::spawn(async move {
             let _ = ops::paste_image(workspace, tab, data, mime.into()).await;
@@ -2308,24 +2259,43 @@ impl BrowserPanel {
         Some(deferred(backdrop).with_priority(2).into_any_element())
     }
 
-    /// Copies the page's selection to the clipboard, then sends the key event `then`.
-    fn copy_selection(&self, then: Option<Value>, cx: &mut Context<Self>) {
+    /// Copies the page's selection to the host clipboard.
+    fn copy_selection(&self, cx: &mut Context<Self>) {
         let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
-        let input = self.input.clone();
         cx.spawn(async move |_, cx| {
-            let to = (workspace.clone(), tab.clone());
             let text = tauri::async_runtime::spawn(async move {
                 ops::selection(workspace, tab).await
             })
             .await;
-            if let Ok(Ok(text)) = text {
-                if !text.is_empty() {
-                    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
-                }
+            if let Ok(Ok(text)) = text
+                && !text.is_empty()
+            {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
             }
-            if let Some(params) = then {
-                let _ = input.try_send((to.0, to.1, "Input.dispatchKeyEvent".into(), params));
+        })
+        .detach();
+    }
+
+    /// Copies the selection in an editable field to the host clipboard, and ONLY deletes it if the
+    /// selection was non-empty, editable, and actually written to the host clipboard.
+    fn cut_selection(&self, cut_event: Value, cx: &mut Context<Self>) {
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        let input = self.input.clone();
+        cx.spawn(async move |_, cx| {
+            let to = (workspace.clone(), tab.clone());
+            let result = tauri::async_runtime::spawn(async move {
+                ops::selection_for_cut(workspace, tab).await
+            })
+            .await;
+            let Ok(Ok((text, editable))) = result else {
+                // Never delete text we couldn't read & copy.
+                return;
+            };
+            if !editable || text.is_empty() {
+                return;
             }
+            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+            let _ = input.try_send((to.0, to.1, "Input.dispatchKeyEvent".into(), cut_event));
         })
         .detach();
     }
@@ -3088,6 +3058,30 @@ impl Render for BrowserPanel {
                 .relative()
                 .track_focus(&self.focus)
                 .key_context("Browser")
+                // Handle Edit menu / OS actions so macOS menu bar Copy/Cut/Paste/SelectAll/Undo/Redo
+                // work when the browser page has focus.
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Copy, _, cx| {
+                    this.copy_selection(cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Cut, _, cx| {
+                    let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                    this.send_edit_command("x", "cut", &m, cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Paste, _, cx| {
+                    this.paste(cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::SelectAll, _, cx| {
+                    let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                    this.send_edit_command("a", "selectAll", &m, cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, _, cx| {
+                    let m = if MAC { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+                    this.send_edit_command("z", "undo", &m, cx);
+                }))
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Redo, _, cx| {
+                    let m = if MAC { Modifiers { platform: true, shift: true, ..Default::default() } } else { Modifiers { control: true, shift: true, ..Default::default() } };
+                    this.send_edit_command("z", "redo", &m, cx);
+                }))
                 .on_key_down(cx.listener(Self::key_down))
                 .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, _| {
                     // Keys the option list took (or took the press of) aren't the page's.
@@ -3279,7 +3273,7 @@ mod tests {
         assert_eq!(edit_shortcut("k", &ctrl, false), None);
     }
 
-    use super::{OpenMode, OpenPlan, Shortcut, Tab, cdp_key, edit_shortcut, exact_tab, favicon_image, normalize_url, page_rect, plan_open_tab, related_tab, resolve_shown_workspace, visible_tab_groups};
+    use super::{OpenMode, OpenPlan, Shortcut, Tab, edit_shortcut, exact_tab, favicon_image, normalize_url, page_rect, plan_open_tab, related_tab, resolve_shown_workspace, shortcuts::cdp_key, visible_tab_groups};
     use gpui_kit::{Bounds, Modifiers, point, px, size};
     use std::collections::HashMap;
 

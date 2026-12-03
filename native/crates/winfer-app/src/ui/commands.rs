@@ -1184,6 +1184,13 @@ impl Root {
 
     /// Handles an app shortcut; true if the key press was one.
     pub(super) fn handle_shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // When the browser panel has keyboard focus, let it keep browser shortcuts (copy/paste,
+        // tabs, find, zoom, navigation) instead of running pane/terminal bindings like ⌘T/⌘W/⌘F.
+        if self.browser.read(cx).has_focus(window, cx)
+            && crate::ui::browser::shortcuts::browser_owns_keystroke(&event.keystroke, crate::ui::browser::shortcuts::MAC)
+        {
+            return false;
+        }
         let Some(chord) = event_chord(&event.keystroke) else { return false };
         let s = self.state.read(cx);
         // ⌘1–9 pick a model while a chat pane's model picker is open.

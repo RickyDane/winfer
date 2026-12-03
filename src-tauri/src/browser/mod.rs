@@ -8,10 +8,13 @@
 
 mod cdp;
 pub mod chrome;
+pub mod clipboard;
 mod cookies;
 pub mod inspect;
 pub mod log;
 mod proxy;
+
+pub use clipboard::{browser_paste_image, browser_paste_text, browser_selection, browser_selection_info};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -2371,6 +2374,10 @@ pub async fn browser_input_start(
     if params["type"] == "mouseWheel" {
         instance.note_scroll_activity(&session);
     }
+    let mut params = params;
+    if method == "Input.dispatchKeyEvent" {
+        clipboard::normalize_edit_key_event(&mut params, cfg!(target_os = "macos"));
+    }
     let (id, rx) = cdp.call_start(&method, params.clone(), Some(&session))?;
     Ok(Box::pin(async move {
         let what = format!("[{workspace_id}] {method} {} in tab {}", params["type"].as_str().unwrap_or_default(), short(&target_id));
@@ -2538,29 +2545,6 @@ pub async fn browser_select_pick(
     log::check(&format!("[{workspace_id}] select pick in tab {}", short(&target_id)), res).map(drop)
 }
 
-/// Selected text in the page (for ⌘C).
-#[tauri::command]
-pub async fn browser_selection(
-    app: AppHandle,
-    manager: State<'_, BrowserManager>,
-    workspace_id: String,
-    target_id: String,
-) -> Res<String> {
-    let instance = instance(&app, &manager, &workspace_id).await?;
-    let res = instance
-        .call_target(
-            &target_id,
-            "Runtime.evaluate",
-            json!({ "expression": "window.getSelection().toString()", "returnByValue": true }),
-        )
-        .await;
-    let res = log::check(&format!("[{workspace_id}] selection in tab {}", short(&target_id)), res)?;
-    Ok(res["result"]["value"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string())
-}
-
 /// Script for `browser_image_at`. `__X__`, `__Y__` and `__DATA__` are filled in: with data, it
 /// reads the image's pixels as a PNG data URL (which cross-origin or SVG images refuse; the caller
 /// then screenshots `rect` instead).
@@ -2641,51 +2625,6 @@ pub async fn browser_image_at(
         }
     };
     Ok(Some(json!({ "src": src, "data": data })))
-}
-
-/// Script for `browser_paste_image`: fires a `paste` event carrying the image on the focused
-/// element, as a real paste would. A file input with nothing handling the event gets the file.
-const PASTE_IMAGE_JS: &str = "(() => { \
-  const bin = atob(__DATA__); const bytes = new Uint8Array(bin.length); \
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); \
-  const file = new File([bytes], __NAME__, { type: __MIME__ }); \
-  const transfer = new DataTransfer(); transfer.items.add(file); \
-  let target = document.activeElement; \
-  while (target && target.shadowRoot && target.shadowRoot.activeElement) target = target.shadowRoot.activeElement; \
-  if (!target) target = document.body; \
-  const event = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true, composed: true }); \
-  target.dispatchEvent(event); \
-  if (!event.defaultPrevented && target.tagName === 'INPUT' && target.type === 'file') { \
-    target.files = transfer.files; \
-    target.dispatchEvent(new Event('input', { bubbles: true })); target.dispatchEvent(new Event('change', { bubbles: true })); \
-  } \
-})()";
-
-/// Pastes an image (base64 `data` of type `mime`) into the tab: headless Chrome has no system
-/// clipboard to paste from, so the page gets the `paste` event with the image attached.
-#[tauri::command]
-pub async fn browser_paste_image(
-    app: AppHandle,
-    manager: State<'_, BrowserManager>,
-    workspace_id: String,
-    target_id: String,
-    data: String,
-    mime: String,
-) -> Res<()> {
-    if !mime.starts_with("image/") || !data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
-        return Err("not an image".into());
-    }
-    let ext = mime.trim_start_matches("image/").split(['+', ';']).next().unwrap_or("png");
-    let quote = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    let expression = PASTE_IMAGE_JS
-        .replace("__DATA__", &quote(&data))
-        .replace("__NAME__", &quote(&format!("image.{ext}")))
-        .replace("__MIME__", &quote(&mime));
-    let instance = instance(&app, &manager, &workspace_id).await?;
-    let res = instance
-        .call_target(&target_id, "Runtime.evaluate", json!({ "expression": expression }))
-        .await;
-    log::check(&format!("[{workspace_id}] paste image in tab {}", short(&target_id)), res).map(drop)
 }
 
 #[cfg(test)]

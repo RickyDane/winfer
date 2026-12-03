@@ -374,10 +374,12 @@ async fn call(host: &'static Host, client: &str, msg: &Value) -> Result<Value, S
         "selectProbe" => browser::browser_select_probe(app.clone(), manager(), ws, tab, f("x"), f("y")).await.map(|v| v.unwrap_or_default()).map_err(|e| e.to_string()),
         "selectPick" => done(browser::browser_select_pick(app.clone(), manager(), ws, tab, msg["index"].as_i64()).await.map_err(|e| e.to_string())),
         "selection" => browser::browser_selection(app.clone(), manager(), ws, tab).await.map(Value::String).map_err(|e| e.to_string()),
+        "selectionInfo" => browser::browser_selection_info(app.clone(), manager(), ws, tab, msg["fireCopy"] != false).await.map_err(|e| e.to_string()),
         "imageAt" => browser::browser_image_at(app.clone(), manager(), ws, tab, f("x"), f("y"), msg["withData"] == true).await.map(|v| v.unwrap_or_default()).map_err(|e| e.to_string()),
         "pickStart" => done(browser::inspect::browser_pick_start(app.clone(), manager(), ws, tab).await.map_err(|e| e.to_string())),
         "pickCancel" => done(browser::inspect::browser_pick_cancel(app.clone(), manager(), ws, tab).await.map_err(|e| e.to_string())),
         "pickHover" => browser::inspect::browser_pick_hover(app.clone(), manager(), ws, tab, f("x"), f("y")).await.map(|v| json!(v)).map_err(|e| e.to_string()),
+        "pasteText" => done(browser::browser_paste_text(app.clone(), manager(), ws, tab, s(msg, "text")).await.map_err(|e| e.to_string())),
         "pasteImage" => done(browser::browser_paste_image(app.clone(), manager(), ws, tab, s(msg, "data"), s(msg, "mime")).await.map_err(|e| e.to_string())),
         _ => Err(format!("A winfer server's browser can't {op} yet.")),
     }

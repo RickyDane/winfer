@@ -253,8 +253,11 @@ impl Render for UndockedBrowser {
             .bg(c.panel)
             .text_color(c.fg)
             .font_family(crate::fonts::sans(cx))
-            // App shortcuts (⌘L, ⌘⇧U, ⌘⇧C, …) work from this window too.
+            // App shortcuts (⌘K, ⌘⇧U, ⌘⇧C, …) work from this window too, unless the browser owns the key.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if crate::ui::browser::shortcuts::browser_owns_keystroke(&event.keystroke, crate::ui::browser::shortcuts::MAC) {
+                    return;
+                }
                 let root = this.root.clone();
                 let handled = this.main.update(cx, |_, window, cx| root.update(cx, |r, cx| r.handle_shortcut(event, window, cx)).unwrap_or(false));
                 if handled.unwrap_or(false) {
