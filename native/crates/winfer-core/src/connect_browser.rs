@@ -114,9 +114,11 @@ pub fn intercept(app: &tauri::AppHandle, peer: &str, msg: &Value) -> bool {
             true
         }
         "browser.frame" => {
-            let bytes = msg["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok());
+            // Check for a live sink before base64-decoding so late frames after detach cost nothing.
             let sink = msg["attachId"].as_str().and_then(|id| SHARED.lock().frames.get(id).cloned());
-            if let (Some(sink), Some(bytes)) = (sink, bytes) {
+            if let Some(sink) = sink
+                && let Some(bytes) = msg["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
+            {
                 sink(bytes);
             }
             true

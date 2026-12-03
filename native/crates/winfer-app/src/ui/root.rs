@@ -2082,6 +2082,8 @@ impl Render for Root {
         let indicator = self.drop_indicator(&c, cx);
         let device_on = side_open && self.state.read(cx).side_panel() == SidePanel::Device;
         self.android.update(cx, |a, cx| a.set_visible(device_on, cx));
+        let browser_on = (side_open && self.state.read(cx).side_panel() == SidePanel::Browser) || self.browser_window.is_some();
+        self.browser.update(cx, |b, cx| b.set_visible(browser_on, window, cx));
         let viewer_on = side_open && self.state.read(cx).side_panel() == SidePanel::Viewer && !self.modal_layer_open(cx);
         self.viewer.update(cx, |v, cx| v.set_html_allowed(viewer_on, window, cx));
         let mut side_panel = side_open.then(|| self.render_side_panel(&c, cx));

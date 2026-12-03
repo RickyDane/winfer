@@ -75,6 +75,11 @@ pub fn offer_encoded(source: Source, bytes: &[u8]) {
     keep(source, Picture::Encoded(Arc::new(bytes.to_vec())));
 }
 
+/// Like [`offer_encoded`], taking ownership of the buffer to avoid copying every frame.
+pub fn offer_encoded_owned(source: Source, bytes: Vec<u8>) {
+    keep(source, Picture::Encoded(Arc::new(bytes)));
+}
+
 /// The panel's newest decoded picture.
 pub fn offer_image(source: Source, image: &Arc<RenderImage>) {
     keep(source, Picture::Image(image.clone()));
@@ -201,6 +206,8 @@ mod tests {
         assert!(take().is_empty(), "sent once");
         offer_encoded(Source::Browser, b"\x89PNGtwo");
         assert_eq!(take()[0].1.mime, "image/png");
+        offer_encoded_owned(Source::Browser, b"\xff\xd8three".to_vec());
+        assert_eq!(take()[0].1.mime, "image/jpeg");
 
         let bgra = image::RgbaImage::from_raw(2, 2, vec![255; 16]).unwrap();
         offer_image(Source::Android, &Arc::new(RenderImage::new(smallvec![image::Frame::new(bgra)])));

@@ -225,7 +225,11 @@ fn launch_args(exe: &Executable, profile_dir: &Path, port: u16, trusted_hosts: &
         format!("--user-data-dir={}", profile_dir.display()),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
-        "--disable-features=Translate,MediaRouter".into(),
+        "--disable-features=Translate,MediaRouter,CalculateNativeWinOcclusion".into(),
+        "--disable-smooth-scrolling".into(),
+        "--disable-background-timer-throttling".into(),
+        "--disable-renderer-backgrounding".into(),
+        "--disable-ipc-flooding-protection".into(),
         "--mute-audio".into(),
     ];
     if !gpu {
@@ -1254,6 +1258,9 @@ mod tests {
         let with_gpu = launch_args(&exe, &profile, 9222, "", true);
         assert!(!with_gpu.iter().any(|a| a == "--disable-gpu"));
         assert!(with_gpu.iter().any(|a| a == "--headless=new"));
+        assert!(with_gpu.iter().any(|a| a == "--disable-smooth-scrolling"));
+        assert!(with_gpu.iter().any(|a| a == "--disable-background-timer-throttling"));
+        assert!(with_gpu.iter().any(|a| a == "--disable-renderer-backgrounding"));
 
         let without_gpu = launch_args(&exe, &profile, 9222, "", false);
         assert!(without_gpu.iter().any(|a| a == "--disable-gpu"));

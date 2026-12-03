@@ -9,11 +9,10 @@
 //! as `browser.event {event, payload}`.
 
 use crate::host::{Host, send_to};
-use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use tauri::ipc::{Channel, InvokeResponseBody};
+use std::sync::Arc;
 use tauri::Manager;
 use winfer_backend::browser::{self, BrowserManager};
 use winfer_core::{backend, connect};
@@ -193,24 +192,86 @@ pub fn on_request(host: &'static Host, client: &str, msg: &Value) {
         let queue = INPUT.get_or_init(|| {
             let (tx, rx) = async_channel::unbounded::<(String, Value)>();
             tauri::async_runtime::spawn(async move {
-                // Merged while the page is busy: a desktop's wheel mustn't pile up here.
+                // Merged while the page is busy, with adaptive 1-2 in-flight pipelining for smooth
+                // scrolling on fast pages and bounded backpressure on slow pages.
                 let mut waiting = VecDeque::new();
+                let mut window = winfer_core::input_queue::AdaptiveWindow::new();
+                let mut in_flight: usize = 0;
+                let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<std::time::Duration>();
                 loop {
-                    if waiting.is_empty() {
-                        let Ok((client, msg)) = rx.recv().await else { break };
-                        queue_input(&mut waiting, client, msg);
+                    while let Ok(rtt) = done_rx.try_recv() {
+                        in_flight = in_flight.saturating_sub(1);
+                        window.record_rtt(rtt, std::time::Instant::now());
                     }
                     while let Ok((client, msg)) = rx.try_recv() {
                         queue_input(&mut waiting, client, msg);
                     }
-                    let Some(((client, mut msg), params)) = waiting.pop_front() else { continue };
-                    msg["params"] = params;
-                    let _ = call(host, &client, &msg).await;
+                    while let Some((_, front_params)) = waiting.front() {
+                        let is_cont = winfer_core::input_queue::is_continuous(front_params);
+                        if is_cont && in_flight >= window.limit(std::time::Instant::now()) {
+                            break;
+                        }
+                        let ((_, msg), params) = waiting.pop_front().unwrap();
+                        let ws = s(&msg, "workspaceId");
+                        if !host.with_state(|st| st.workspaces.iter().any(|w| w.id == ws)) {
+                            continue;
+                        }
+                        let app = backend::app();
+                        let sent_at = std::time::Instant::now();
+                        if let Ok(waiter) = browser::browser_input_start(
+                            app.clone(),
+                            &app.state::<BrowserManager>(),
+                            ws,
+                            s(&msg, "tab"),
+                            s(&msg, "method"),
+                            params,
+                        )
+                        .await
+                        {
+                            if is_cont {
+                                in_flight += 1;
+                                let done_tx = done_tx.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = waiter.await;
+                                    let _ = done_tx.send(sent_at.elapsed());
+                                });
+                            } else {
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = waiter.await;
+                                });
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        ev = rx.recv() => match ev {
+                            Ok((client, msg)) => queue_input(&mut waiting, client, msg),
+                            Err(_) => break,
+                        },
+                        Some(rtt) = done_rx.recv(), if in_flight > 0 => {
+                            in_flight = in_flight.saturating_sub(1);
+                            window.record_rtt(rtt, std::time::Instant::now());
+                        }
+                    }
                 }
             });
             tx
         });
         let _ = queue.try_send((client, msg));
+        return;
+    }
+    if msg["op"] == "frameDone" && msg["id"].is_null() {
+        let ws = s(&msg, "workspaceId");
+        let attach = s(&msg, "attachId");
+        if host.with_state(|st| st.workspaces.iter().any(|w| w.id == ws)) {
+            let new_quality = frame_done(&attach);
+            let app = backend::app();
+            browser::browser_frame_done_sync(&app.state::<BrowserManager>(), &ws, &attach);
+            if let Some(quality) = new_quality {
+                tauri::async_runtime::spawn(async move {
+                    let _ = browser::set_live_quality(&app.state::<BrowserManager>(), &ws, &attach, quality).await;
+                });
+            }
+        }
         return;
     }
     tauri::async_runtime::spawn(async move {
@@ -272,15 +333,12 @@ async fn call(host: &'static Host, client: &str, msg: &Value) -> Result<Value, S
             ADAPT.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), adapt);
             ATTACHED.lock().get_or_insert_with(HashMap::new).insert(attach.clone(), (client.to_string(), ws.clone()));
             let (to, id) = (client.to_string(), attach.clone());
-            let channel = Channel::new(move |body| {
-                if let InvokeResponseBody::Raw(bytes) = body {
-                    frame_sent(&id);
-                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-                    send_to(&to, json!({"t": "browser.frame", "attachId": id, "data": data}));
-                }
-                Ok(())
+            // Forward Chrome's base64 JPEG payload directly without decoding and re-encoding.
+            let on_frame: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |data| {
+                frame_sent(&id);
+                send_to(&to, json!({"t": "browser.frame", "attachId": id, "data": data}));
             });
-            done(browser::browser_attach(app.clone(), manager(), ws, tab, viewport, attach, channel).await.map_err(|e| e.to_string()))
+            done(browser::browser_attach_base64(app.clone(), &manager(), ws, tab, viewport, attach, on_frame).await.map_err(|e| e.to_string()))
         }
         "stream" => {
             let attach = s(msg, "attachId");

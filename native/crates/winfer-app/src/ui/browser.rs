@@ -347,6 +347,18 @@ pub(crate) mod ops {
         browser::browser_input(app.clone(), app.state::<BrowserManager>(), ws, tab, method, params).await
     }
 
+    /// Enqueues one local CDP `Input.*` event onto the WebSocket in FIFO order and returns a
+    /// future that resolves when Chromium acknowledges it (for pipelined continuous input).
+    pub async fn input_start(
+        ws: String,
+        tab: String,
+        method: String,
+        params: Value,
+    ) -> Res<futures_util::future::BoxFuture<'static, Res<()>>> {
+        let app = app();
+        browser::browser_input_start(app.clone(), &app.state::<BrowserManager>(), ws, tab, method, params).await
+    }
+
     pub async fn resize(ws: String, tab: String, viewport: Value) -> Res<()> {
         if is_remote(&ws) {
             return remote::call(&ws, "resize", json!({"tab": tab, "viewport": viewport})).await.map(drop);
@@ -398,12 +410,13 @@ pub(crate) mod ops {
         browser::set_live_stream(&backend::app().state::<BrowserManager>(), &ws, &attach_id, quality, Some(max_fps)).await
     }
 
-    pub async fn frame_done(ws: String, attach_id: String) -> Res<()> {
-        if is_remote(&ws) {
-            remote::fire(&ws, "frameDone", json!({"attachId": attach_id}));
-            return Ok(());
+    /// Synchronous frame ack for both local and remote screencasts (zero async task spawn).
+    pub fn frame_done_sync(ws: &str, attach_id: &str) {
+        if is_remote(ws) {
+            remote::fire(ws, "frameDone", json!({"attachId": attach_id}));
+            return;
         }
-        browser::browser_frame_done(backend::app().state::<BrowserManager>(), ws, attach_id).await
+        browser::browser_frame_done_sync(&backend::app().state::<BrowserManager>(), ws, attach_id);
     }
 
     pub async fn detach(ws: String, attach_id: String) -> Res<()> {
@@ -502,13 +515,69 @@ struct Attachment {
     mobile: bool,
     quality: Option<u8>,
     max_fps: u32,
+    /// Signals the attachment's persistent decoder thread to exit on detach/replacement.
+    _decoder: DecoderHandle,
 }
 
-/// The frame decoder: keeps only the newest undecoded frame.
+/// Bounded 1-in-flight + 1-pending newest-frame-wins decoder queue with exact 1:1 ack accounting.
 #[derive(Default)]
-struct Decoder {
+struct DecoderQueue {
     busy: bool,
-    pending: Option<Vec<u8>>,
+    /// Pending encoded frame plus whether it still needs a screencast ack when picked up.
+    pending: Option<(Vec<u8>, bool)>,
+    closed: bool,
+}
+
+impl DecoderQueue {
+    /// Accepts an incoming frame. Returns `(wake_worker, ack_now)`.
+    /// When idle, acks immediately so Chrome can capture/encode the next frame in parallel with
+    /// our decode (1-frame pipelining). When busy, holds backpressure until the frame starts
+    /// decoding or is superseded by a newer frame.
+    fn push(&mut self, bytes: Vec<u8>) -> (bool, bool) {
+        if self.closed {
+            return (false, false);
+        }
+        if !self.busy {
+            self.busy = true;
+            self.pending = Some((bytes, false));
+            (true, true)
+        } else {
+            let replaced = self.pending.replace((bytes, true));
+            (false, replaced.is_some_and(|(_, needs_ack)| needs_ack))
+        }
+    }
+
+    /// Pops the next frame for the worker thread. Returns `(bytes, ack_now)`.
+    fn pop(&mut self) -> Option<(Vec<u8>, bool)> {
+        if self.closed {
+            self.busy = false;
+            self.pending = None;
+            return None;
+        }
+        match self.pending.take() {
+            Some(item) => Some(item),
+            None => {
+                self.busy = false;
+                None
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.pending = None;
+    }
+}
+
+struct DecoderHandle {
+    shared: Arc<(Mutex<DecoderQueue>, parking_lot::Condvar)>,
+}
+
+impl Drop for DecoderHandle {
+    fn drop(&mut self) {
+        self.shared.0.lock().close();
+        self.shared.1.notify_one();
+    }
 }
 
 type InputMessage = (String, String, String, Value);
@@ -550,11 +619,22 @@ struct SelectMenu {
     active: i64,
 }
 
-/// A left press waiting for the look for a `<select>` under it; a release meanwhile is kept
-/// so the page still gets press then release.
-struct PendingPress {
-    params: Value,
-    release: Option<Value>,
+/// Outcome when a parallel `<select>` probe finishes after `mousePressed` was already sent.
+#[derive(Debug, PartialEq, Eq)]
+enum SelectProbeAction {
+    /// Ignore (stale press, tab changed, or no `<select>` under the click).
+    Ignore,
+    /// Open the panel's option list; `release_button` is true when the mouse is still held down so
+    /// we send a matching `mouseReleased` once and swallow the user's physical release.
+    Open { release_button: bool },
+}
+
+fn decide_select_probe(probe_found: bool, same_press: bool, still_same_tab: bool, left_button_held: bool) -> SelectProbeAction {
+    if probe_found && same_press && still_same_tab {
+        SelectProbeAction::Open { release_button: left_button_held }
+    } else {
+        SelectProbeAction::Ignore
+    }
 }
 
 /// The right-click menu over an image in the page (port of the one in `BrowserView.tsx`).
@@ -589,61 +669,291 @@ fn clipboard_image(image: &Image) -> Option<(&'static str, Vec<u8>)> {
 const MENU_ROW_H: f32 = 24.0;
 const MENU_MAX_H: f32 = 320.0;
 
-fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.into_rgba8();
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
+/// Swaps R and B channels in-place (RGBA <-> BGRA) using word-level bit operations.
+fn swap_rb_in_place(buf: &mut [u8]) {
+    for chunk in buf.chunks_exact_mut(4) {
+        let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let swapped = (v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16);
+        chunk.copy_from_slice(&swapped.to_le_bytes());
     }
-    Some(Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)])))
 }
 
-fn frame_done(workspace: String, attach: String) {
-    tauri::async_runtime::spawn(async move {
-        let _ = ops::frame_done(workspace, attach).await;
-    });
+/// Portable JPEG -> BGRA decoder using `zune-jpeg`'s SIMD RGBA path (NEON/AVX2) plus fast swap.
+fn decode_zune(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    use zune_core::bytestream::ZCursor;
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+    use zune_jpeg::JpegDecoder;
+
+    let options = DecoderOptions::default()
+        .set_strict_mode(false)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    let w = u32::try_from(w).ok()?;
+    let h = u32::try_from(h).ok()?;
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut buf = vec![0u8; len];
+    decoder.decode_into(&mut buf).ok()?;
+    swap_rb_in_place(&mut buf);
+    let img = image::RgbaImage::from_raw(w, h, buf)?;
+    Some(Arc::new(RenderImage::new(smallvec![image::Frame::new(img)])))
 }
 
-fn run_decoder(decoder: Arc<Mutex<Decoder>>, latest: Arc<Mutex<Option<Arc<RenderImage>>>>, notify: async_channel::Sender<()>, workspace: String, attach: String, first: Vec<u8>) {
-    backend::background(move || {
-        let mut bytes = first;
-        loop {
-            super::capture::offer_encoded(super::capture::Source::Browser, &bytes);
-            if let Some(image) = decode(&bytes) {
-                *latest.lock() = Some(image);
-                let _ = notify.try_send(());
-            }
-            frame_done(workspace.clone(), attach.clone());
-            let mut d = decoder.lock();
-            match d.pending.take() {
-                Some(next) => bytes = next,
-                None => {
-                    d.busy = false;
-                    return;
-                }
-            }
+/// macOS hardware-accelerated JPEG -> BGRA decoder via system ImageIO + CoreGraphics.
+/// Decodes straight into top-down BGRA (`kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst`)
+/// in ~2 ms with zero third-party C dependencies.
+#[cfg(target_os = "macos")]
+mod macos_jpeg {
+    use gpui_kit::RenderImage;
+    use smallvec::smallvec;
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+    use std::sync::Arc;
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CGImageSourceRef = *const c_void;
+    type CGImageRef = *const c_void;
+    type CGColorSpaceRef = *const c_void;
+    type CGContextRef = *const c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    // kCGBitmapByteOrder32Little (2 << 12) | kCGImageAlphaPremultipliedFirst (2) => BGRA8888 (opaque A=255)
+    const BGRA_BITMAP_INFO: u32 = (2 << 12) | 2;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFAllocatorNull: CFAllocatorRef;
+        fn CFDataCreateWithBytesNoCopy(
+            allocator: CFAllocatorRef,
+            bytes: *const u8,
+            length: isize,
+            bytes_deallocator: CFAllocatorRef,
+        ) -> CFDataRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef) -> CGImageSourceRef;
+        fn CGImageSourceCreateImageAtIndex(
+            isrc: CGImageSourceRef,
+            index: usize,
+            options: CFDictionaryRef,
+        ) -> CGImageRef;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+        fn CGImageGetWidth(image: CGImageRef) -> usize;
+        fn CGImageGetHeight(image: CGImageRef) -> usize;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: CGColorSpaceRef,
+            bitmap_info: u32,
+        ) -> CGContextRef;
+        fn CGContextDrawImage(c: CGContextRef, rect: CGRect, image: CGImageRef);
+    }
+
+    struct CfGuard(NonNull<c_void>);
+    impl CfGuard {
+        fn new(ptr: CFTypeRef) -> Option<Self> {
+            NonNull::new(ptr as *mut c_void).map(Self)
         }
-    });
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0.as_ptr() as CFTypeRef
+        }
+    }
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0.as_ptr() as CFTypeRef) };
+        }
+    }
+
+    struct DeviceRgb(usize);
+    impl DeviceRgb {
+        fn get() -> CGColorSpaceRef {
+            static CS: std::sync::LazyLock<DeviceRgb> = std::sync::LazyLock::new(|| {
+                DeviceRgb(unsafe { CGColorSpaceCreateDeviceRGB() } as usize)
+            });
+            CS.0 as CGColorSpaceRef
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+        let len = isize::try_from(bytes.len()).ok()?;
+        let data = CfGuard::new(unsafe {
+            CFDataCreateWithBytesNoCopy(std::ptr::null(), bytes.as_ptr(), len, kCFAllocatorNull)
+        })?;
+        let src = CfGuard::new(unsafe { CGImageSourceCreateWithData(data.as_ptr(), std::ptr::null()) })?;
+        let cg_img = CfGuard::new(unsafe { CGImageSourceCreateImageAtIndex(src.as_ptr(), 0, std::ptr::null()) })?;
+        let w = u32::try_from(unsafe { CGImageGetWidth(cg_img.as_ptr()) }).ok()?;
+        let h = u32::try_from(unsafe { CGImageGetHeight(cg_img.as_ptr()) }).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let mut bgra = vec![0u8; byte_len];
+        let cs = DeviceRgb::get();
+        if cs.is_null() {
+            return None;
+        }
+        let ctx = CfGuard::new(unsafe {
+            CGBitmapContextCreate(
+                bgra.as_mut_ptr() as *mut c_void,
+                w as usize,
+                h as usize,
+                8,
+                (w as usize) * 4,
+                cs,
+                BGRA_BITMAP_INFO,
+            )
+        })?;
+        let rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: w as f64, height: h as f64 },
+        };
+        unsafe { CGContextDrawImage(ctx.as_ptr(), rect, cg_img.as_ptr()) };
+        drop(ctx);
+        let img = image::RgbaImage::from_raw(w, h, bgra)?;
+        Some(Arc::new(RenderImage::new(smallvec![image::Frame::new(img)])))
+    }
+}
+
+/// Decodes a JPEG screencast frame directly into a GPUI `RenderImage` (BGRA).
+fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    #[cfg(target_os = "macos")]
+    if let Some(img) = macos_jpeg::decode(bytes) {
+        return Some(img);
+    }
+    decode_zune(bytes)
+}
+
+fn spawn_decoder(
+    shared: Arc<(Mutex<DecoderQueue>, parking_lot::Condvar)>,
+    latest: Arc<Mutex<Option<Arc<RenderImage>>>>,
+    notify: async_channel::Sender<()>,
+    workspace: String,
+    attach: String,
+) {
+    let _ = std::thread::Builder::new()
+        .name("winfer-browser-decode".into())
+        .spawn(move || {
+            let (lock, cvar) = &*shared;
+            loop {
+                let (bytes, ack_now) = {
+                    let mut q = lock.lock();
+                    loop {
+                        if let Some(item) = q.pop() {
+                            break item;
+                        }
+                        if q.closed {
+                            return;
+                        }
+                        cvar.wait(&mut q);
+                    }
+                };
+                if ack_now {
+                    ops::frame_done_sync(&workspace, &attach);
+                }
+                if let Some(image) = decode(&bytes) {
+                    *latest.lock() = Some(image);
+                    let _ = notify.try_send(());
+                }
+                super::capture::offer_encoded_owned(super::capture::Source::Browser, bytes);
+            }
+        });
 }
 
 fn input_loop(rx: async_channel::Receiver<InputMessage>) {
     tauri::async_runtime::spawn(async move {
         let mut waiting = VecDeque::new();
+        let mut window = input_queue::AdaptiveWindow::new();
+        let mut in_flight: usize = 0;
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Duration>();
+        let mut last_remote_wheel: Option<Instant> = None;
         loop {
-            if waiting.is_empty() {
-                let Ok(message) = rx.recv().await else { break };
-                queue_input(&mut waiting, message);
+            while let Ok(rtt) = done_rx.try_recv() {
+                in_flight = in_flight.saturating_sub(1);
+                window.record_rtt(rtt, Instant::now());
             }
-            // Whatever arrived during the last dispatch is merged before the next one starts.
             while let Ok(message) = rx.try_recv() {
                 queue_input(&mut waiting, message);
             }
-            let Some(((workspace, tab, method), params)) = waiting.pop_front() else { continue };
-            // A server's input isn't answered: pace its wheel to a frame, so an older server
-            // that doesn't merge isn't flooded.
-            let pace = ops::is_remote(&workspace) && params["type"] == "mouseWheel";
-            let _ = ops::input(workspace, tab, method, params).await;
-            if pace {
-                tokio::time::sleep(Duration::from_millis(16)).await;
+            let mut remote_pace: Option<Duration> = None;
+            while let Some(((ws, _, _), front_params)) = waiting.front() {
+                let is_cont = input_queue::is_continuous(front_params);
+                let is_remote = ops::is_remote(ws);
+                if !is_remote && is_cont && in_flight >= window.limit(Instant::now()) {
+                    break;
+                }
+                if is_remote && front_params["type"] == "mouseWheel" {
+                    if let Some(prev) = last_remote_wheel
+                        && let Some(rem) = Duration::from_millis(16).checked_sub(prev.elapsed())
+                    {
+                        remote_pace = Some(rem);
+                        break;
+                    }
+                    last_remote_wheel = Some(Instant::now());
+                }
+                let ((workspace, tab, method), params) = waiting.pop_front().unwrap();
+                if is_remote {
+                    let _ = ops::input(workspace, tab, method, params).await;
+                    continue;
+                }
+                let sent_at = Instant::now();
+                if let Ok(waiter) = ops::input_start(workspace, tab, method, params).await {
+                    if is_cont {
+                        in_flight += 1;
+                        let done_tx = done_tx.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = waiter.await;
+                            let _ = done_tx.send(sent_at.elapsed());
+                        });
+                    } else {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = waiter.await;
+                        });
+                    }
+                }
+            }
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Ok(message) => queue_input(&mut waiting, message),
+                    Err(_) => break,
+                },
+                Some(rtt) = done_rx.recv(), if in_flight > 0 => {
+                    in_flight = in_flight.saturating_sub(1);
+                    window.record_rtt(rtt, Instant::now());
+                }
+                _ = async { tokio::time::sleep(remote_pace.unwrap()).await }, if remote_pace.is_some() => {}
             }
         }
     });
@@ -823,14 +1133,22 @@ pub struct BrowserPanel {
     bounds: Bounds<Pixels>,
     input: async_channel::Sender<InputMessage>,
     frames: async_channel::Sender<()>,
-    resize_task: Option<Task<()>>,
+    /// Coalesced 1-in-flight resize queue (leading edge fires immediately; newer sizes collapse
+    /// into `pending_resize` while one is running so resizes never race out of order).
+    resize_busy: bool,
+    pending_resize: Option<(String, String, Value)>,
+    /// Whether the panel is currently visible (side panel open on Browser, or undocked window).
+    visible: bool,
     buttons: u32,
     last_click: u32,
     /// The page's open dropdown, shown as an option list of the panel's own.
     select_menu: Option<SelectMenu>,
     image_menu: Option<ImageMenu>,
-    press: Option<PendingPress>,
-    /// The last press opened (or closed) an option list instead of reaching the page, so its release mustn't either.
+    /// Monotonic counter for left presses so a slow `select_probe` from an earlier click can't
+    /// pop up a menu after a newer click.
+    press_seq: u64,
+    /// The last press opened (or closed) an option list or already released its button, so the
+    /// physical mouse-up mustn't send a duplicate `mouseReleased`.
     swallowed: bool,
     /// Keys the option list took the press of; their releases aren't the page's.
     menu_keys: HashSet<String>,
@@ -933,12 +1251,14 @@ impl BrowserPanel {
             bounds: Bounds::default(),
             input,
             frames,
-            resize_task: None,
+            resize_busy: false,
+            pending_resize: None,
+            visible: true,
             buttons: 0,
             last_click: 1,
             select_menu: None,
             image_menu: None,
-            press: None,
+            press_seq: 0,
             swallowed: false,
             menu_keys: HashSet::new(),
             menu_scroll: ScrollHandle::new(),
@@ -1510,12 +1830,52 @@ impl BrowserPanel {
         .detach();
     }
 
+    /// Shown or hidden with the side panel (or undocked window): pauses the screencast and
+    /// releases the GPU atlas image when hidden so an off-screen tab doesn't decode frames or
+    /// hold a large GPU texture.
+    pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if !visible && !self.undocked && !super::capture::wanted(super::capture::Source::Browser) {
+            self.detach();
+            self.latest = Arc::default();
+            if let Some(old) = self.shown.take() {
+                cx.drop_image(old, Some(window));
+            }
+            self.clear_shown = false;
+        } else if visible {
+            cx.notify();
+        }
+    }
+
     fn detach(&mut self) {
+        self.pending_resize = None;
         if let Some(a) = self.attachment.take() {
             tauri::async_runtime::spawn(async move {
                 let _ = ops::detach(a.workspace, a.id).await;
             });
         }
+    }
+
+    fn flush_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resize_busy {
+            return;
+        }
+        let Some((ws, tab, viewport)) = self.pending_resize.take() else { return };
+        self.resize_busy = true;
+        cx.spawn(async move |this, cx| {
+            let _ = tauri::async_runtime::spawn(async move {
+                let _ = ops::resize(ws, tab, viewport).await;
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.resize_busy = false;
+                this.flush_resize(cx);
+            });
+        })
+        .detach();
     }
 
     fn attach(&mut self, workspace: String, tab: String, width: u32, height: u32, scale: f64, mobile: bool, cx: &mut Context<Self>) {
@@ -1530,6 +1890,8 @@ impl BrowserPanel {
         let settings = self.state.read(cx).browser_settings();
         let quality = if ops::is_remote(&workspace) { settings.remote_quality } else { Some(settings.quality) };
         let max_fps = settings.max_fps;
+        let shared = Arc::new((Mutex::new(DecoderQueue::default()), parking_lot::Condvar::new()));
+        spawn_decoder(shared.clone(), self.latest.clone(), self.frames.clone(), workspace.clone(), attach_id.clone());
         self.attachment = Some(Attachment {
             workspace: workspace.clone(),
             tab: tab.clone(),
@@ -1540,19 +1902,16 @@ impl BrowserPanel {
             mobile,
             quality,
             max_fps,
+            _decoder: DecoderHandle { shared: shared.clone() },
         });
-        let decoder: Arc<Mutex<Decoder>> = Arc::default();
-        let (latest, notify, for_workspace, for_attach) = (self.latest.clone(), self.frames.clone(), workspace.clone(), attach_id.clone());
+        let (for_workspace, for_attach) = (workspace.clone(), attach_id.clone());
         let on_frame: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |bytes| {
-            let mut d = decoder.lock();
-            if d.busy {
-                if d.pending.replace(bytes).is_some() {
-                    frame_done(for_workspace.clone(), for_attach.clone());
-                }
-            } else {
-                d.busy = true;
-                drop(d);
-                run_decoder(decoder.clone(), latest.clone(), notify.clone(), for_workspace.clone(), for_attach.clone(), bytes);
+            let (wake, ack_now) = shared.0.lock().push(bytes);
+            if wake {
+                shared.1.notify_one();
+            }
+            if ack_now {
+                ops::frame_done_sync(&for_workspace, &for_attach);
             }
         });
         let viewport = json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile });
@@ -1604,13 +1963,8 @@ impl BrowserPanel {
                         (a.width, a.height, a.scale, a.mobile) = (width, height, scale, mobile);
                     }
                     let viewport = json!({ "width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile });
-                    let (ws, tab) = (workspace.clone(), tab.clone());
-                    self.resize_task = Some(cx.spawn(async move |_, cx| {
-                        cx.background_executor().timer(Duration::from_millis(50)).await;
-                        tauri::async_runtime::spawn(async move {
-                            let _ = ops::resize(ws, tab, viewport).await;
-                        });
-                    }));
+                    self.pending_resize = Some((workspace.clone(), tab.clone(), viewport));
+                    self.flush_resize(cx);
                 }
                 if stream_needed {
                     if let Some(a) = self.attachment.as_mut() {
@@ -1655,14 +2009,21 @@ impl BrowserPanel {
         self.send("Input.dispatchMouseEvent", params);
     }
 
-    /// A left press on the page. Headless Chromium's native option popup isn't in the screencast,
-    /// so first look for a `<select>` under the point: one opens the panel's option list instead
-    /// of reaching the page.
+    /// A left press on the page: dispatches `mousePressed` immediately for zero click latency,
+    /// and probes in parallel for a `<select>` (headless Chromium's native option popup isn't in
+    /// the screencast, so the panel draws its own option list when one is hit).
     fn press_left(&mut self, position: Point<Pixels>, clicks: u32, modifiers: &Modifiers, cx: &mut Context<Self>) {
         let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
         let (x, y) = self.page_point(position);
         self.swallowed = false;
-        self.press = Some(PendingPress { params: self.mouse_params("mousePressed", position, "left", clicks, modifiers), release: None });
+        self.press_seq = self.press_seq.wrapping_add(1);
+        let seq = self.press_seq;
+        // Dispatch immediately — never block clicks waiting on a JS hit-test round trip.
+        self.mouse("mousePressed", position, "left", clicks, modifiers);
+        if clicks != 1 || self.picking {
+            return;
+        }
+        let release_modifiers = cdp_modifiers(modifiers);
         cx.spawn(async move |this, cx| {
             let (w, t) = (workspace.clone(), tab.clone());
             let probe = tauri::async_runtime::spawn(async move {
@@ -1674,23 +2035,32 @@ impl BrowserPanel {
             .flatten()
             .and_then(|v| serde_json::from_value::<SelectProbe>(v).ok());
             let _ = this.update(cx, |this, cx| {
-                let Some(press) = this.press.take() else { return };
                 let still_here = this.active().is_some_and(|(w, t)| *w == workspace && t.id == tab);
-                match probe.filter(|_| still_here) {
-                    Some(probe) => {
-                        this.swallowed = true;
-                        this.buttons &= !1;
+                match decide_select_probe(probe.is_some(), this.press_seq == seq, still_here, this.buttons & 1 != 0) {
+                    SelectProbeAction::Ignore => {}
+                    SelectProbeAction::Open { release_button } => {
+                        let Some(probe) = probe else { return };
+                        if release_button {
+                            // `mousePressed` already reached the page: balance it once now and
+                            // swallow the user's physical release so Chrome isn't stuck dragging.
+                            this.buttons &= !1;
+                            this.swallowed = true;
+                            let release = json!({
+                                "type": "mouseReleased",
+                                "x": x,
+                                "y": y,
+                                "button": "left",
+                                "buttons": this.buttons,
+                                "clickCount": 1,
+                                "modifiers": release_modifiers
+                            });
+                            let _ = this.input.try_send((workspace.clone(), tab.clone(), "Input.dispatchMouseEvent".into(), release));
+                        }
                         this.menu_keys.clear();
                         let active = probe.options.iter().find(|o| o.index == probe.selected && !o.disabled && !o.group).or_else(|| probe.options.iter().find(|o| !o.disabled && !o.group)).map_or(-1, |o| o.index);
                         this.select_menu = Some(SelectMenu { workspace, tab, probe, active });
                         this.menu_scroll.set_offset(point(px(0.0), px(0.0)));
                         cx.notify();
-                    }
-                    None => {
-                        let _ = this.input.try_send((workspace.clone(), tab.clone(), "Input.dispatchMouseEvent".into(), press.params));
-                        if let Some(release) = press.release {
-                            let _ = this.input.try_send((workspace, tab, "Input.dispatchMouseEvent".into(), release));
-                        }
                     }
                 }
             });
@@ -1700,6 +2070,7 @@ impl BrowserPanel {
 
     /// Closes the option list, applying the picked option (`None`: dismissed).
     fn close_select(&mut self, index: Option<i64>, cx: &mut Context<Self>) {
+        self.press_seq = self.press_seq.wrapping_add(1);
         let Some(menu) = self.select_menu.take() else { return };
         tauri::async_runtime::spawn(async move {
             let _ = ops::select_pick(menu.workspace, menu.tab, index).await;
@@ -2741,14 +3112,11 @@ impl Render for BrowserPanel {
                         return;
                     }
                     this.buttons &= !1;
-                    let clicks = this.last_click;
-                    let params = this.mouse_params("mouseReleased", e.position, "left", clicks, &e.modifiers);
-                    // The press is still being looked at: the release follows it.
-                    if let Some(press) = this.press.as_mut() {
-                        press.release = Some(params);
-                    } else if !this.swallowed {
-                        this.send("Input.dispatchMouseEvent", params);
+                    if std::mem::take(&mut this.swallowed) {
+                        return;
                     }
+                    let clicks = this.last_click;
+                    this.mouse("mouseReleased", e.position, "left", clicks, &e.modifiers);
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| {
                     this.buttons |= 2;
@@ -3032,5 +3400,272 @@ mod tests {
         assert_eq!(resolve_shown_workspace(true, Some("ws-b"), Some("ws-a"), &ids, &tabs).as_deref(), Some("ws-b"));
         assert_eq!(resolve_shown_workspace(true, Some("ws-c"), Some("ws-a"), &ids, &tabs).as_deref(), Some("ws-a"));
         assert_eq!(resolve_shown_workspace(true, Some("ws-c"), Some("ws-c"), &ids, &tabs).as_deref(), Some("ws-a"));
+    }
+
+    #[test]
+    fn select_probe_decision_prevents_stale_popups_and_double_release() {
+        use super::{SelectProbeAction, decide_select_probe};
+        // Normal non-select click: ignored (mousePressed/Released already dispatched once).
+        assert_eq!(decide_select_probe(false, true, true, true), SelectProbeAction::Ignore);
+        assert_eq!(decide_select_probe(false, true, true, false), SelectProbeAction::Ignore);
+        // Select hit while user still holds button: opens menu and balances the press once.
+        assert_eq!(decide_select_probe(true, true, true, true), SelectProbeAction::Open { release_button: true });
+        // Select hit after user already released: opens menu without sending a duplicate release.
+        assert_eq!(decide_select_probe(true, true, true, false), SelectProbeAction::Open { release_button: false });
+        // Stale probe after a newer click or tab switch: ignored.
+        assert_eq!(decide_select_probe(true, false, true, false), SelectProbeAction::Ignore);
+        assert_eq!(decide_select_probe(true, true, false, false), SelectProbeAction::Ignore);
+    }
+
+    #[test]
+    fn decoder_queue_pipelines_and_accounts_acks_exactly() {
+        use super::DecoderQueue;
+        let mut q = DecoderQueue::default();
+        let mut acks = 0usize;
+
+        // 1. Idle push: wakes worker and acks immediately (1-frame pipelining).
+        let (wake, ack) = q.push(vec![1]);
+        assert!(wake && ack);
+        acks += usize::from(ack);
+        let (f1, pop_ack) = q.pop().unwrap();
+        assert_eq!(f1, vec![1]);
+        assert!(!pop_ack, "already acked on idle push");
+
+        // 2. While busy: first pending frame holds backpressure (no ack yet).
+        let (wake, ack) = q.push(vec![2]);
+        assert!(!wake && !ack);
+
+        // 3. Second frame while still busy supersedes [2] and acks the dropped frame.
+        let (wake, ack) = q.push(vec![3]);
+        assert!(!wake && ack);
+        acks += usize::from(ack);
+
+        // 4. Worker finishes [1] and pops newest [3], acking [3] as decode starts.
+        let (f3, pop_ack) = q.pop().unwrap();
+        assert_eq!(f3, vec![3]);
+        assert!(pop_ack);
+        acks += usize::from(pop_ack);
+
+        // 5. Queue empty -> transitions back to idle.
+        assert!(q.pop().is_none());
+        assert_eq!(acks, 3, "every pushed frame accounted for 1:1");
+
+        // 6. Closing drops pending and ignores further pushes.
+        let (wake, _) = q.push(vec![4]);
+        assert!(wake);
+        q.close();
+        assert!(q.pop().is_none());
+        assert_eq!(q.push(vec![5]), (false, false));
+    }
+
+    #[test]
+    fn decode_produces_correct_bgra_pixels_and_orientation() {
+        // Top half pure red (255, 0, 0), bottom half pure blue (0, 0, 255).
+        let mut rgb = image::RgbImage::new(32, 32);
+        for (x, y, p) in rgb.enumerate_pixels_mut() {
+            let _ = x;
+            *p = if y < 16 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) };
+        }
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&rgb)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+
+        for (name, img) in [
+            ("decode", super::decode(&jpeg).expect("decode")),
+            ("decode_zune", super::decode_zune(&jpeg).expect("decode_zune")),
+        ] {
+            let sz = img.size(0);
+            assert_eq!((sz.width.0, sz.height.0), (32, 32), "{name} size");
+            let bytes = img.as_bytes(0).unwrap();
+            // Sample inside top-red region (y=4, x=16): BGRA should be [~0, ~0, ~255, 255].
+            let top = (4 * 32 + 16) * 4;
+            assert!(bytes[top] < 20 && bytes[top + 1] < 20 && bytes[top + 2] > 235 && bytes[top + 3] == 255,
+                "{name} top pixel BGRA = {:?}", &bytes[top..top + 4]);
+            // Sample inside bottom-blue region (y=28, x=16): BGRA should be [~255, ~0, ~0, 255].
+            let bot = (28 * 32 + 16) * 4;
+            assert!(bytes[bot] > 235 && bytes[bot + 1] < 20 && bytes[bot + 2] < 20 && bytes[bot + 3] == 255,
+                "{name} bottom pixel BGRA = {:?}", &bytes[bot..bot + 4]);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn browser_panel_releases_replaced_and_hidden_images_from_atlas(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        use std::sync::Arc;
+
+        cx.update(gpui_kit::init);
+        let state = cx.new(|_| crate::model::AppState::default());
+        let (panel, vcx) = cx.add_window_view(move |window, cx| super::BrowserPanel::new(state, window, cx));
+
+        let make_frame = |val: u8| {
+            let img = image::RgbaImage::from_raw(16, 16, vec![val; 16 * 16 * 4]).unwrap();
+            Arc::new(gpui_kit::RenderImage::new(smallvec::smallvec![image::Frame::new(img)]))
+        };
+        let f1 = make_frame(10);
+        let f2 = make_frame(20);
+
+        // Draw frame 1: uploaded to the window's sprite atlas.
+        let latest = panel.read_with(vcx, |p, _| p.latest.clone());
+        *latest.lock() = Some(f1.clone());
+        panel.update(vcx, |_, cx| cx.notify());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.has_image_atlas_entry(&f1), "frame 1 should be in atlas");
+        });
+
+        // Draw frame 2: frame 1 must be evicted from the atlas when replaced.
+        *latest.lock() = Some(f2.clone());
+        panel.update(vcx, |_, cx| cx.notify());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(!window.has_image_atlas_entry(&f1), "replaced frame 1 must be dropped from atlas");
+            assert!(window.has_image_atlas_entry(&f2), "frame 2 should be in atlas");
+        });
+
+        // Hide the panel: frame 2 must be evicted from the atlas immediately.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| p.set_visible(false, window, cx));
+            assert!(!window.has_image_atlas_entry(&f2), "hidden panel must drop shown frame from atlas");
+        });
+    }
+
+    fn make_test_jpeg(w: u32, h: u32, quality: u8) -> Vec<u8> {
+        let mut img = image::RgbImage::new(w, h);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            // Mix smooth gradients + high-frequency stripes (like text/cards) for realistic JPEG size.
+            let stripe = if (y / 16) % 2 == 0 && (x % 7) < 3 { 40u8 } else { 0u8 };
+            *p = image::Rgb([
+                ((x * 255 / w.max(1)) as u8).saturating_add(stripe),
+                ((y * 255 / h.max(1)) as u8).saturating_add(stripe),
+                (((x ^ y) & 0xff) as u8).saturating_sub(stripe),
+            ]);
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+            .encode_image(&img)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    #[ignore = "performance measurement"]
+    fn bench_decode_and_capture() {
+        use std::time::Instant;
+        for (label, w, h) in [("1x 1200x800", 1200, 800), ("2x 2400x1600", 2400, 1600)] {
+            let jpeg = make_test_jpeg(w, h, 80);
+            let mut total = Vec::new();
+            let mut step_jpeg = Vec::new();
+            let mut step_rgba = Vec::new();
+            let mut step_swap = Vec::new();
+            let mut step_wrap = Vec::new();
+            let mut step_cap = Vec::new();
+            // Warmup
+            let _ = super::decode(&jpeg).unwrap();
+            for _ in 0..10 {
+                let t0 = Instant::now();
+                super::super::capture::offer_encoded(super::super::capture::Source::Browser, &jpeg);
+                let t1 = Instant::now();
+                let dyn_img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+                let t2 = Instant::now();
+                let mut rgba = dyn_img.into_rgba8();
+                let t3 = Instant::now();
+                for pixel in rgba.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                let t4 = Instant::now();
+                let img = std::sync::Arc::new(gpui_kit::RenderImage::new(smallvec::smallvec![image::Frame::new(rgba)]));
+                let t5 = Instant::now();
+                std::hint::black_box(&img);
+                step_cap.push((t1 - t0).as_secs_f64() * 1000.0);
+                step_jpeg.push((t2 - t1).as_secs_f64() * 1000.0);
+                step_rgba.push((t3 - t2).as_secs_f64() * 1000.0);
+                step_swap.push((t4 - t3).as_secs_f64() * 1000.0);
+                step_wrap.push((t5 - t4).as_secs_f64() * 1000.0);
+                total.push((t5 - t0).as_secs_f64() * 1000.0);
+            }
+            let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            println!(
+                "BEFORE {label:<14} ({:5.1} KB): total={:6.2}ms [cap={:.2} jpeg_rgb={:.2} to_rgba={:.2} rb_swap={:.2} wrap={:.2}]",
+                jpeg.len() as f64 / 1024.0,
+                avg(&total), avg(&step_cap), avg(&step_jpeg), avg(&step_rgba), avg(&step_swap), avg(&step_wrap)
+            );
+        }
+        if let Ok(jpeg) = std::fs::read("/tmp/winfer-bench-2x.jpg") {
+            let mut total = Vec::new();
+            let _ = super::decode(&jpeg).unwrap();
+            for _ in 0..20 {
+                let bytes = jpeg.clone();
+                let t0 = Instant::now();
+                let img = super::decode(&bytes).unwrap();
+                super::super::capture::offer_encoded_owned(super::super::capture::Source::Browser, bytes);
+                std::hint::black_box(&img);
+                total.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            println!(
+                "AFTER real-chrome-2x ({:5.1} KB): total={:6.2}ms",
+                jpeg.len() as f64 / 1024.0,
+                avg(&total)
+            );
+        }
+        for (label, w, h) in [("1x 1200x800", 1200, 800), ("2x 2400x1600", 2400, 1600)] {
+            let jpeg = make_test_jpeg(w, h, 80);
+            let mut total = Vec::new();
+            let _ = super::decode(&jpeg).unwrap();
+            for _ in 0..10 {
+                let bytes = jpeg.clone();
+                let t0 = Instant::now();
+                let img = super::decode(&bytes).unwrap();
+                super::super::capture::offer_encoded_owned(super::super::capture::Source::Browser, bytes);
+                std::hint::black_box(&img);
+                total.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            println!(
+                "AFTER {label:<14} ({:5.1} KB): total={:6.2}ms",
+                jpeg.len() as f64 / 1024.0,
+                avg(&total)
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "performance measurement"]
+    fn bench_ui_frame_draw(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        cx.update(gpui_kit::init);
+        let state = cx.new(|_| crate::model::AppState::default());
+        let (panel, vcx) = cx.add_window_view(move |window, cx| super::BrowserPanel::new(state, window, cx));
+        // Pre-populate 30 decoded frames (1200x800 BGRA).
+        let frames: Vec<Arc<gpui_kit::RenderImage>> = (0..30)
+            .map(|i| {
+                let buf = vec![(i * 7) as u8; 1200 * 800 * 4];
+                let img = image::RgbaImage::from_raw(1200, 800, buf).unwrap();
+                Arc::new(gpui_kit::RenderImage::new(smallvec::smallvec![image::Frame::new(img)]))
+            })
+            .collect();
+        // Warmup draw.
+        vcx.update(|window, cx| { let _ = window.draw(cx); });
+        let mut draw_ms = Vec::new();
+        for frame in &frames {
+            let latest = panel.read_with(vcx, |p, _| p.latest.clone());
+            *latest.lock() = Some(frame.clone());
+            let t0 = Instant::now();
+            panel.update(vcx, |_, cx| cx.notify());
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            draw_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        draw_ms.sort_by(|a, b| a.total_cmp(b));
+        let avg = draw_ms.iter().sum::<f64>() / draw_ms.len() as f64;
+        let p50 = draw_ms[draw_ms.len() / 2];
+        let p95 = draw_ms[(draw_ms.len() * 95) / 100];
+        println!("UI thread BrowserPanel frame draw+atlas (1200x800, n=30): avg={avg:6.2}ms  p50={p50:6.2}ms  p95={p95:6.2}ms  max={:6.2}ms", draw_ms.last().unwrap());
     }
 }

@@ -11825,6 +11825,8 @@ dependencies = [
  "winfer-desktop-helper",
  "winresource",
  "wry",
+ "zune-core 0.5.3",
+ "zune-jpeg 0.5.15",
 ]
 
 [[package]]
@@ -11937,6 +11939,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tauri",
+ "tokio",
  "ureq 3.5.1",
  "winfer-backend",
  "winfer-connect",
