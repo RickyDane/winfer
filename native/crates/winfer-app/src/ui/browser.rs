@@ -1198,6 +1198,8 @@ pub struct BrowserPanel {
     context_menu: Option<ContextMenu>,
     /// The JavaScript dialog open on each tab, by (workspace, tab).
     dialogs: HashMap<(String, String), JsDialogState>,
+    /// The latest download of each workspace's browser: (download id, what to say).
+    downloads: HashMap<String, (String, String)>,
     /// Monotonic counter for left presses so a slow `select_probe` from an earlier click can't
     /// pop up a menu after a newer click.
     press_seq: u64,
@@ -1323,6 +1325,7 @@ impl BrowserPanel {
             select_menu: None,
             context_menu: None,
             dialogs: HashMap::new(),
+            downloads: HashMap::new(),
             press_seq: 0,
             swallowed: false,
             menu_keys: HashSet::new(),
@@ -1378,6 +1381,12 @@ impl BrowserPanel {
                         self.dialogs.insert(key, new);
                     }
                 }
+                cx.notify();
+            }
+            "browser://download" => {
+                let (Some(ws), Some(id)) = (payload["workspaceId"].as_str(), payload["id"].as_str()) else { return };
+                let text = download_text(payload, ops::is_remote(ws));
+                self.downloads.insert(ws.to_string(), (id.to_string(), text));
                 cx.notify();
             }
             "browser://console" => {
@@ -3806,14 +3815,44 @@ impl Render for BrowserPanel {
                     .child("Reload the page after changing this setting."),
             ))
             .when(picking, |d| d.child(div().flex_shrink_0().px_3().py_1().text_size(px(11.0)).text_color(c.accent).bg(Hsla { a: 0.12, ..c.accent }).child("Click an element to send it to the agent · Esc to cancel")))
+            .when_some(self.workspace.clone().and_then(|ws| self.downloads.get(&ws).map(|(_, text)| (ws.clone(), text.clone()))), |d, (ws, text)| {
+                d.child(
+                    div().flex_shrink_0().px_3().py_1().flex().items_center().gap_2().text_size(px(11.0)).text_color(c.fg).bg(c.raised)
+                        .child(div().flex_1().min_w_0().truncate().child(text))
+                        .child(div().id("download-dismiss").cursor_pointer().text_color(c.muted).child("✕").on_click(cx.listener(move |this, _, _, cx| {
+                            this.downloads.remove(&ws);
+                            cx.notify();
+                        }))),
+                )
+            })
             .when_some(notice, |d, t| d.child(div().flex_shrink_0().px_3().py_1().text_size(px(11.0)).text_color(c.fg).bg(c.raised).child(t)))
             .children(console)
             .child(div().flex_1().min_h_0().relative().when(!undocked, |d| d.rounded_b(px(15.0)).overflow_hidden()).bg(if own.is_some() { c.app } else { hsla(0.0, 0.0, 1.0, 1.0) }).child(body))
     }
 }
 
+/// The panel's line about a `browser://download` event.
+fn download_text(payload: &Value, remote: bool) -> String {
+    let name = payload["name"].as_str().unwrap_or("download");
+    let (received, total) = (payload["received"].as_f64().unwrap_or(0.0), payload["total"].as_f64().unwrap_or(0.0));
+    match payload["state"].as_str() {
+        Some("progress") if total > 0.0 => format!("Downloading {name}: {:.0}%", (received / total * 100.0).min(100.0)),
+        Some("progress") => format!("Downloading {name}: {:.1} MB", received / 1_048_576.0),
+        Some("saved") if remote => format!("Saved {name} to the server's Downloads folder"),
+        Some("saved") => format!("Saved {name} to Downloads"),
+        _ => format!("{name}: {}", payload["message"].as_str().unwrap_or("the download failed")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn download_lines() {
+        let line = |state: &str, remote| super::download_text(&serde_json::json!({"name": "a.zip", "state": state, "received": 1.0, "total": 4.0}), remote);
+        assert_eq!(line("progress", false), "Downloading a.zip: 25%");
+        assert_eq!(line("saved", true), "Saved a.zip to the server's Downloads folder");
+    }
+
     #[test]
     fn editing_shortcuts_per_platform() {
         let ctrl = Modifiers { control: true, ..Default::default() };

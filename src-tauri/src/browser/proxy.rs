@@ -92,6 +92,10 @@ pub enum Activity<'a> {
     Navigated(&'a str),
     /// It moved, pressed or released the mouse in the tab (so the panel can draw its cursor).
     Pointer(&'a str, Pointer),
+    /// Connection `.0` set the context's download behaviour; its files land in `.1` under their ids.
+    DownloadsSet(u64, Option<std::path::PathBuf>),
+    /// A connection that had set it ended.
+    DownloadsReleased(u64),
 }
 
 /// An agent's mouse event, in page CSS pixels.
@@ -379,6 +383,10 @@ async fn websocket(
         let _ = browser_tx.close().await;
     };
     let opened_by = on_activity.clone();
+    static CONNECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let number = CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let set_downloads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (released_by, had_set) = (on_activity.clone(), set_downloads.clone());
     let commands = {
         let (conn, to_client, to_browser) = (conn.clone(), to_client.clone(), to_browser.clone());
         async move {
@@ -403,7 +411,12 @@ async fn websocket(
                         };
                         let sent = rewritten.as_deref().unwrap_or(text);
                         let target = c.tracker.command(sent);
+                        let downloads = c.scope.as_ref().and_then(|s| download_behavior(sent, &s.context));
                         drop(c);
+                        if let Some(dir) = downloads {
+                            set_downloads.store(true, std::sync::atomic::Ordering::SeqCst);
+                            on_activity(Activity::DownloadsSet(number, dir));
+                        }
                         if let Some(target) = target {
                             on_activity(Activity::Acted(&target));
                             if sent.contains("\"Page.navigate\"") {
@@ -469,7 +482,22 @@ async fn websocket(
         _ = client_writer => {}
         _ = browser_writer => {}
     }
+    if had_set.load(std::sync::atomic::Ordering::SeqCst) {
+        released_by(Activity::DownloadsReleased(number));
+    }
     Ok(())
+}
+
+/// If `text` sets the download behaviour of `context`: the folder files will land in under their
+/// ids, if it names one.
+fn download_behavior(text: &str, context: &str) -> Option<Option<std::path::PathBuf>> {
+    if !text.contains("\"Browser.setDownloadBehavior\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    let p = &v["params"];
+    (v["method"] == "Browser.setDownloadBehavior" && p["browserContextId"] == context)
+        .then(|| p["downloadPath"].as_str().filter(|_| p["behavior"] == "allowAndName").map(Into::into))
 }
 
 /// What one agent connection keeps track of.

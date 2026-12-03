@@ -13,6 +13,7 @@ pub mod context;
 mod cookies;
 pub mod cursor;
 pub mod dialogs;
+mod downloads;
 pub mod inspect;
 pub mod log;
 mod proxy;
@@ -389,6 +390,8 @@ struct Instance {
     agent_opened: Mutex<HashSet<String>>,
     /// The JavaScript dialog open on each tab, as sent to the panel.
     dialogs: Mutex<HashMap<String, Value>>,
+    /// Downloads under way.
+    downloads: Mutex<downloads::Downloads>,
 }
 
 impl Instance {
@@ -703,6 +706,15 @@ impl Instance {
                 }
             }
             // Top-level frame loading state & navigation history updates.
+            "Browser.downloadWillBegin" => self.download_began(None, &event.params),
+            "Page.downloadWillBegin" => {
+                let Some(session) = event.session_id.as_deref() else { return };
+                let target = self.sessions.lock().unwrap().iter().find(|(_, s)| s.as_str() == session).map(|(t, _)| t.clone());
+                if let Some(target) = target {
+                    self.download_began(Some(&target), &event.params);
+                }
+            }
+            "Browser.downloadProgress" | "Page.downloadProgress" => self.download_progress(&event.params),
             "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed" => {
                 let Some(session) = event.session_id.as_deref() else { return };
                 let target = self.sessions.lock().unwrap().iter().find(|(_, s)| s.as_str() == session).map(|(t, _)| t.clone());
@@ -928,8 +940,10 @@ impl Instance {
     }
 
     /// An agent acted on a tab: tell the panel (throttled), which highlights it.
-    fn on_agent_activity(&self, activity: proxy::Activity) {
+    fn on_agent_activity(self: &Arc<Self>, activity: proxy::Activity) {
         let target = match activity {
+            proxy::Activity::DownloadsSet(conn, dir) => return self.agent_download_behavior(conn, dir),
+            proxy::Activity::DownloadsReleased(conn) => return self.agent_downloads_released(conn),
             proxy::Activity::Opened(target) => {
                 self.agent_opened.lock().unwrap().insert(target.to_string());
                 return;
@@ -1063,6 +1077,7 @@ impl Instance {
         .await?;
         // Before discovery, so the context's tabs are told apart from the first event on.
         log::check(&format!("[{}] browser context", self.workspace_id), self.ensure_context(&cdp).await)?;
+        self.apply_download_behavior(&cdp).await;
         cdp.call("Target.setDiscoverTargets", json!({ "discover": true }), None)
             .await?;
         *self.cdp.lock().unwrap() = Some(cdp.clone());
@@ -1600,6 +1615,7 @@ impl BrowserManager {
             agent_seen: Mutex::default(),
             agent_opened: Mutex::default(),
             dialogs: Mutex::default(),
+            downloads: Mutex::default(),
         });
         instances.insert(workspace_id.to_string(), instance.clone());
         let weak = Arc::downgrade(&instance);
