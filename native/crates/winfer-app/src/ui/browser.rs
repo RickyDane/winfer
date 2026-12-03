@@ -3,11 +3,13 @@
 
 mod context_menu;
 mod cursor;
+mod dialogs;
 mod selection;
 pub mod shortcuts;
 
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
+use dialogs::JsDialogState;
 use selection::ClickTracker;
 use shortcuts::{MAC, NavAction, Shortcut, TabAction, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut, nav_shortcut, primary_mod, tab_shortcut};
 use crate::backend;
@@ -579,6 +581,14 @@ pub(crate) mod ops {
         }
         let app = app();
         browser::browser_cursor_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
+    }
+
+    pub async fn handle_dialog(ws: String, tab: String, accept: bool, text: Option<String>) -> Res<()> {
+        if is_remote(&ws) {
+            return remote::call(&ws, "dialog", json!({"tab": tab, "accept": accept, "promptText": text})).await.map(drop);
+        }
+        let app = app();
+        browser::browser_handle_dialog(app.clone(), app.state::<BrowserManager>(), ws, tab, accept, text).await
     }
 
     pub async fn context_at(ws: String, tab: String, x: f64, y: f64) -> Res<Value> {
@@ -1186,6 +1196,8 @@ pub struct BrowserPanel {
     /// The page's open dropdown, shown as an option list of the panel's own.
     select_menu: Option<SelectMenu>,
     context_menu: Option<ContextMenu>,
+    /// The JavaScript dialog open on each tab, by (workspace, tab).
+    dialogs: HashMap<(String, String), JsDialogState>,
     /// Monotonic counter for left presses so a slow `select_probe` from an earlier click can't
     /// pop up a menu after a newer click.
     press_seq: u64,
@@ -1310,6 +1322,7 @@ impl BrowserPanel {
             cursor_probe: CursorProbeState::default(),
             select_menu: None,
             context_menu: None,
+            dialogs: HashMap::new(),
             press_seq: 0,
             swallowed: false,
             menu_keys: HashSet::new(),
@@ -1352,6 +1365,20 @@ impl BrowserPanel {
                 }
                 let tabs: Vec<Tab> = serde_json::from_value(payload["tabs"].clone()).unwrap_or_default();
                 self.set_tabs(workspace.to_string(), tabs, cx);
+            }
+            "browser://dialog" => {
+                let (Some(ws), Some(tab)) = (payload["workspaceId"].as_str(), payload["targetId"].as_str()) else { return };
+                let key = (ws.to_string(), tab.to_string());
+                if payload["open"] != true {
+                    self.dialogs.remove(&key);
+                } else {
+                    let new = JsDialogState::from_event(payload);
+                    // Sent again on attach: keep what was typed into an open prompt.
+                    if !self.dialogs.get(&key).is_some_and(|d| d.dialog_type == new.dialog_type && d.message == new.message) {
+                        self.dialogs.insert(key, new);
+                    }
+                }
+                cx.notify();
             }
             "browser://console" => {
                 let (Some(tab), Ok(entry)) = (payload["targetId"].as_str(), serde_json::from_value::<ConsoleEntry>(payload["entry"].clone())) else { return };
@@ -1462,6 +1489,7 @@ impl BrowserPanel {
                 }
             }
             "browser://disconnected" => {
+                self.dialogs.retain(|(ws, _), _| payload.as_str() != Some(ws.as_str()));
                 if payload.as_str() == self.workspace.as_deref() {
                     self.detach();
                     cx.notify();
@@ -1484,6 +1512,7 @@ impl BrowserPanel {
     }
 
     fn set_tabs(&mut self, workspace: String, tabs: Vec<Tab>, cx: &mut Context<Self>) {
+        self.dialogs.retain(|(ws, tab), _| *ws != workspace || tabs.iter().any(|t| t.id == *tab));
         let active = self.active_tab.get(&workspace).filter(|id| tabs.iter().any(|t| t.id == **id)).cloned();
         match active.or_else(|| tabs.last().map(|t| t.id.clone())) {
             Some(id) => {
@@ -2234,7 +2263,9 @@ impl BrowserPanel {
 
     /// True when the browser page (or its own UI inputs) currently has keyboard focus.
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.is_focused(window) || self.address.read(cx).focus_handle(cx).is_focused(window)
+        self.focus.is_focused(window)
+            || self.address.read(cx).focus_handle(cx).is_focused(window)
+            || self.active_dialog().and_then(|d| d.prompt_input.as_ref()).is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn send_edit_command(&self, key: &str, command: &'static str, modifiers: &Modifiers, cx: &mut Context<Self>) {
@@ -2341,7 +2372,52 @@ impl BrowserPanel {
         .detach();
     }
 
+    fn active_dialog(&self) -> Option<&JsDialogState> {
+        let (ws, tab) = self.active()?;
+        self.dialogs.get(&(ws.clone(), tab.id.clone()))
+    }
+
+    /// Answers the shown tab's dialog.
+    fn answer_dialog(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        let Some(dialog) = self.dialogs.remove(&key) else { return };
+        let text = dialog.prompt_input.filter(|_| accept).map(|i| i.read(cx).value().to_string());
+        tauri::async_runtime::spawn(async move {
+            let _ = ops::handle_dialog(key.0, key.1, accept, text).await;
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn render_dialog(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let key = self.active().map(|(w, t)| (w.clone(), t.id.clone()))?;
+        let panel_focused = self.focus.is_focused(window);
+        let dialog = self.dialogs.get_mut(&key)?;
+        if dialog.dialog_type == "prompt" && dialog.prompt_input.is_none() {
+            let value = dialog.default_prompt.clone();
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+            // Only take the keyboard if the page had it.
+            if panel_focused {
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            dialog.prompt_input = Some(input);
+        }
+        Some(dialogs::render_js_dialog(dialog, c, cx, Self::answer_dialog))
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The page can't take input while its dialog is open.
+        if let Some(escape) = self.active_dialog().map(JsDialogState::escape_accepts) {
+            if self.focus.is_focused(window) {
+                match event.keystroke.key.as_str() {
+                    "enter" => self.answer_dialog(true, window, cx),
+                    "escape" => self.answer_dialog(escape, window, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.select_menu.is_some() {
             self.menu_key(&event.keystroke.key, cx);
             cx.stop_propagation();
@@ -3424,6 +3500,7 @@ impl Render for BrowserPanel {
         }
         let select_menu = self.render_select_menu(rect, c, cx);
         let context_menu = self.render_context_menu(c, cx);
+        let dialog = self.render_dialog(c, window, cx);
         let cursor = self.render_cursor(rect, c);
         let (pick_box, pick_frac) = self.render_pick_box(rect, c).unzip();
         let accent = c.accent;
@@ -3668,6 +3745,7 @@ impl Render for BrowserPanel {
                 .children(cursor)
                 .children(select_menu)
                 .children(context_menu)
+                .children(dialog)
                 .when_some(self.message.clone().filter(|_| !has_tab), |d, text| {
                     let failed = self.workspace.as_ref().is_some_and(|w| self.failed.contains(w));
                     d.child(

@@ -379,6 +379,7 @@ async fn call(host: &'static Host, client: &str, msg: &Value) -> Result<Value, S
         "selectionInfo" => browser::browser_selection_info(app.clone(), manager(), ws, tab, msg["fireCopy"] != false).await.map_err(|e| e.to_string()),
         "cursorAt" => browser::browser_cursor_at(app.clone(), manager(), ws, tab, f("x"), f("y")).await.map(Value::String).map_err(|e| e.to_string()),
         "contextAt" => browser::browser_context_at(app.clone(), manager(), ws, tab, f("x"), f("y")).await.map_err(|e| e.to_string()),
+        "dialog" => done(browser::browser_handle_dialog(app.clone(), manager(), ws, tab, msg["accept"] == true, msg["promptText"].as_str().map(str::to_string)).await.map_err(|e| e.to_string())),
         "imageAt" => browser::browser_image_at(app.clone(), manager(), ws, tab, f("x"), f("y"), msg["withData"] == true).await.map(|v| v.unwrap_or_default()).map_err(|e| e.to_string()),
         "pickStart" => done(browser::inspect::browser_pick_start(app.clone(), manager(), ws, tab).await.map_err(|e| e.to_string())),
         "pickCancel" => done(browser::inspect::browser_pick_cancel(app.clone(), manager(), ws, tab).await.map_err(|e| e.to_string())),

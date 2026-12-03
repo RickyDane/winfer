@@ -12,6 +12,7 @@ pub mod clipboard;
 pub mod context;
 mod cookies;
 pub mod cursor;
+pub mod dialogs;
 pub mod inspect;
 pub mod log;
 mod proxy;
@@ -19,6 +20,7 @@ mod proxy;
 pub use clipboard::{browser_paste_image, browser_paste_text, browser_selection, browser_selection_info};
 pub use context::browser_context_at;
 pub use cursor::browser_cursor_at;
+pub use dialogs::browser_handle_dialog;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -385,6 +387,8 @@ struct Instance {
     agent_seen: Mutex<HashMap<String, std::time::Instant>>,
     /// Tabs agents opened themselves; acting on any other tab takes it over.
     agent_opened: Mutex<HashSet<String>>,
+    /// The JavaScript dialog open on each tab, as sent to the panel.
+    dialogs: Mutex<HashMap<String, Value>>,
 }
 
 impl Instance {
@@ -635,6 +639,7 @@ impl Instance {
                 self.console.lock().unwrap().remove(id);
                 self.agent_seen.lock().unwrap().remove(id);
                 self.agent_opened.lock().unwrap().remove(id);
+                self.dialogs.lock().unwrap().remove(id);
                 self.emit_tabs();
             }
             // Our session ended without the tab closing (the page's process swapped or died):
@@ -698,6 +703,13 @@ impl Instance {
                 }
             }
             // Top-level frame loading state & navigation history updates.
+            "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed" => {
+                let Some(session) = event.session_id.as_deref() else { return };
+                let target = self.sessions.lock().unwrap().iter().find(|(_, s)| s.as_str() == session).map(|(t, _)| t.clone());
+                if let Some(target) = target {
+                    self.dialog_changed(&target, (event.method == "Page.javascriptDialogOpening").then_some(&event.params));
+                }
+            }
             "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
                 let Some(session) = event.session_id.clone() else { return };
                 let frame_id = event.params["frameId"].as_str().unwrap_or_default();
@@ -1587,6 +1599,7 @@ impl BrowserManager {
             },
             agent_seen: Mutex::default(),
             agent_opened: Mutex::default(),
+            dialogs: Mutex::default(),
         });
         instances.insert(workspace_id.to_string(), instance.clone());
         let weak = Arc::downgrade(&instance);
@@ -2281,6 +2294,7 @@ async fn attach_with_sink(
     sink: FrameSink,
 ) -> Res<()> {
     let instance = instance(&app, manager, &workspace_id).await?;
+    instance.resend_dialog(&target_id);
     *instance.wanted_attach.lock().unwrap() = Some(attach_id.clone());
     let cdp = instance.cdp().await?;
     let _guard = instance.attach_lock.lock().await;
