@@ -3,17 +3,20 @@
 
 mod context_menu;
 mod cursor;
+mod dialogs;
 mod selection;
 pub mod shortcuts;
 
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
+use dialogs::JsDialogState;
 use selection::ClickTracker;
 use shortcuts::{MAC, NavAction, Shortcut, TabAction, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut, nav_shortcut, primary_mod, tab_shortcut};
 use crate::backend;
 use crate::model::{AppState, View};
 use crate::terminal::SESSIONS;
 use crate::theme::{self, Colors};
+use gpui_kit::PathPromptOptions;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable};
@@ -579,6 +582,20 @@ pub(crate) mod ops {
         }
         let app = app();
         browser::browser_cursor_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
+    }
+
+    /// This machine's browser only.
+    pub async fn set_files(ws: String, tab: String, node: i64, files: Vec<std::path::PathBuf>) -> Res<()> {
+        let app = app();
+        browser::browser_set_files(app.clone(), app.state::<BrowserManager>(), ws, tab, node, files).await
+    }
+
+    pub async fn handle_dialog(ws: String, tab: String, accept: bool, text: Option<String>) -> Res<()> {
+        if is_remote(&ws) {
+            return remote::call(&ws, "dialog", json!({"tab": tab, "accept": accept, "promptText": text})).await.map(drop);
+        }
+        let app = app();
+        browser::browser_handle_dialog(app.clone(), app.state::<BrowserManager>(), ws, tab, accept, text).await
     }
 
     pub async fn context_at(ws: String, tab: String, x: f64, y: f64) -> Res<Value> {
@@ -1186,6 +1203,12 @@ pub struct BrowserPanel {
     /// The page's open dropdown, shown as an option list of the panel's own.
     select_menu: Option<SelectMenu>,
     context_menu: Option<ContextMenu>,
+    /// The JavaScript dialog open on each tab, by (workspace, tab).
+    dialogs: HashMap<(String, String), JsDialogState>,
+    /// The latest download of each workspace's browser: (download id, what to say).
+    downloads: HashMap<String, (String, String)>,
+    /// The native file picker is open for a page.
+    choosing_files: bool,
     /// Monotonic counter for left presses so a slow `select_probe` from an earlier click can't
     /// pop up a menu after a newer click.
     press_seq: u64,
@@ -1310,6 +1333,9 @@ impl BrowserPanel {
             cursor_probe: CursorProbeState::default(),
             select_menu: None,
             context_menu: None,
+            dialogs: HashMap::new(),
+            downloads: HashMap::new(),
+            choosing_files: false,
             press_seq: 0,
             swallowed: false,
             menu_keys: HashSet::new(),
@@ -1352,6 +1378,40 @@ impl BrowserPanel {
                 }
                 let tabs: Vec<Tab> = serde_json::from_value(payload["tabs"].clone()).unwrap_or_default();
                 self.set_tabs(workspace.to_string(), tabs, cx);
+            }
+            "browser://dialog" => {
+                let (Some(ws), Some(tab)) = (payload["workspaceId"].as_str(), payload["targetId"].as_str()) else { return };
+                let key = (ws.to_string(), tab.to_string());
+                if payload["open"] != true {
+                    self.dialogs.remove(&key);
+                } else {
+                    let new = JsDialogState::from_event(payload);
+                    // Sent again on attach: keep what was typed into an open prompt.
+                    if !self.dialogs.get(&key).is_some_and(|d| d.dialog_type == new.dialog_type && d.message == new.message) {
+                        self.dialogs.insert(key, new);
+                    }
+                }
+                cx.notify();
+            }
+            "browser://download" => {
+                let (Some(ws), Some(id)) = (payload["workspaceId"].as_str(), payload["id"].as_str()) else { return };
+                let text = download_text(payload, ops::is_remote(ws));
+                self.downloads.insert(ws.to_string(), (id.to_string(), text));
+                cx.notify();
+            }
+            "browser://file-chooser" => {
+                let (Some(ws), Some(tab), Some(node)) = (payload["workspaceId"].as_str(), payload["targetId"].as_str(), payload["node"].as_i64()) else { return };
+                // Only for the page the user is looking at.
+                if !self.state.read(cx).browser_open || !self.active().is_some_and(|(w, t)| w == ws && t.id == tab) {
+                    return;
+                }
+                if ops::is_remote(ws) {
+                    let text = "Uploading files to a server's browser isn't supported yet.".to_string();
+                    self.downloads.insert(ws.to_string(), (String::new(), text));
+                    cx.notify();
+                    return;
+                }
+                self.choose_files(ws.to_string(), tab.to_string(), node, payload["multiple"] == true, cx);
             }
             "browser://console" => {
                 let (Some(tab), Ok(entry)) = (payload["targetId"].as_str(), serde_json::from_value::<ConsoleEntry>(payload["entry"].clone())) else { return };
@@ -1462,6 +1522,7 @@ impl BrowserPanel {
                 }
             }
             "browser://disconnected" => {
+                self.dialogs.retain(|(ws, _), _| payload.as_str() != Some(ws.as_str()));
                 if payload.as_str() == self.workspace.as_deref() {
                     self.detach();
                     cx.notify();
@@ -1484,6 +1545,7 @@ impl BrowserPanel {
     }
 
     fn set_tabs(&mut self, workspace: String, tabs: Vec<Tab>, cx: &mut Context<Self>) {
+        self.dialogs.retain(|(ws, tab), _| *ws != workspace || tabs.iter().any(|t| t.id == *tab));
         let active = self.active_tab.get(&workspace).filter(|id| tabs.iter().any(|t| t.id == **id)).cloned();
         match active.or_else(|| tabs.last().map(|t| t.id.clone())) {
             Some(id) => {
@@ -2234,7 +2296,9 @@ impl BrowserPanel {
 
     /// True when the browser page (or its own UI inputs) currently has keyboard focus.
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.is_focused(window) || self.address.read(cx).focus_handle(cx).is_focused(window)
+        self.focus.is_focused(window)
+            || self.address.read(cx).focus_handle(cx).is_focused(window)
+            || self.active_dialog().and_then(|d| d.prompt_input.as_ref()).is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn send_edit_command(&self, key: &str, command: &'static str, modifiers: &Modifiers, cx: &mut Context<Self>) {
@@ -2341,7 +2405,78 @@ impl BrowserPanel {
         .detach();
     }
 
+    /// Opens the native picker for a page's file input; only what the user picks is sent.
+    fn choose_files(&mut self, ws: String, tab: String, node: i64, multiple: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.choosing_files, true) {
+            return;
+        }
+        let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple, prompt: Some("Upload".into()) });
+        cx.spawn(async move |this, cx| {
+            let picked = paths.await.ok().and_then(Result::ok).flatten().filter(|p| !p.is_empty());
+            let sent = match picked {
+                Some(files) => {
+                    let (w, t) = (ws.clone(), tab);
+                    tauri::async_runtime::spawn(async move { ops::set_files(w, t, node, files).await }).await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()))
+                }
+                None => Ok(()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.choosing_files = false;
+                if let Err(err) = sent {
+                    this.downloads.insert(ws, (String::new(), format!("Upload failed: {err}")));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn active_dialog(&self) -> Option<&JsDialogState> {
+        let (ws, tab) = self.active()?;
+        self.dialogs.get(&(ws.clone(), tab.id.clone()))
+    }
+
+    /// Answers the shown tab's dialog.
+    fn answer_dialog(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        let Some(dialog) = self.dialogs.remove(&key) else { return };
+        let text = dialog.prompt_input.filter(|_| accept).map(|i| i.read(cx).value().to_string());
+        tauri::async_runtime::spawn(async move {
+            let _ = ops::handle_dialog(key.0, key.1, accept, text).await;
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn render_dialog(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let key = self.active().map(|(w, t)| (w.clone(), t.id.clone()))?;
+        let panel_focused = self.focus.is_focused(window);
+        let dialog = self.dialogs.get_mut(&key)?;
+        if dialog.dialog_type == "prompt" && dialog.prompt_input.is_none() {
+            let value = dialog.default_prompt.clone();
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+            // Only take the keyboard if the page had it.
+            if panel_focused {
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            dialog.prompt_input = Some(input);
+        }
+        Some(dialogs::render_js_dialog(dialog, c, cx, Self::answer_dialog))
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The page can't take input while its dialog is open.
+        if let Some(escape) = self.active_dialog().map(JsDialogState::escape_accepts) {
+            if self.focus.is_focused(window) {
+                match event.keystroke.key.as_str() {
+                    "enter" => self.answer_dialog(true, window, cx),
+                    "escape" => self.answer_dialog(escape, window, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.select_menu.is_some() {
             self.menu_key(&event.keystroke.key, cx);
             cx.stop_propagation();
@@ -3424,6 +3559,7 @@ impl Render for BrowserPanel {
         }
         let select_menu = self.render_select_menu(rect, c, cx);
         let context_menu = self.render_context_menu(c, cx);
+        let dialog = self.render_dialog(c, window, cx);
         let cursor = self.render_cursor(rect, c);
         let (pick_box, pick_frac) = self.render_pick_box(rect, c).unzip();
         let accent = c.accent;
@@ -3668,6 +3804,7 @@ impl Render for BrowserPanel {
                 .children(cursor)
                 .children(select_menu)
                 .children(context_menu)
+                .children(dialog)
                 .when_some(self.message.clone().filter(|_| !has_tab), |d, text| {
                     let failed = self.workspace.as_ref().is_some_and(|w| self.failed.contains(w));
                     d.child(
@@ -3728,14 +3865,44 @@ impl Render for BrowserPanel {
                     .child("Reload the page after changing this setting."),
             ))
             .when(picking, |d| d.child(div().flex_shrink_0().px_3().py_1().text_size(px(11.0)).text_color(c.accent).bg(Hsla { a: 0.12, ..c.accent }).child("Click an element to send it to the agent · Esc to cancel")))
+            .when_some(self.workspace.clone().and_then(|ws| self.downloads.get(&ws).map(|(_, text)| (ws.clone(), text.clone()))), |d, (ws, text)| {
+                d.child(
+                    div().flex_shrink_0().px_3().py_1().flex().items_center().gap_2().text_size(px(11.0)).text_color(c.fg).bg(c.raised)
+                        .child(div().flex_1().min_w_0().truncate().child(text))
+                        .child(div().id("download-dismiss").cursor_pointer().text_color(c.muted).child("✕").on_click(cx.listener(move |this, _, _, cx| {
+                            this.downloads.remove(&ws);
+                            cx.notify();
+                        }))),
+                )
+            })
             .when_some(notice, |d, t| d.child(div().flex_shrink_0().px_3().py_1().text_size(px(11.0)).text_color(c.fg).bg(c.raised).child(t)))
             .children(console)
             .child(div().flex_1().min_h_0().relative().when(!undocked, |d| d.rounded_b(px(15.0)).overflow_hidden()).bg(if own.is_some() { c.app } else { hsla(0.0, 0.0, 1.0, 1.0) }).child(body))
     }
 }
 
+/// The panel's line about a `browser://download` event.
+fn download_text(payload: &Value, remote: bool) -> String {
+    let name = payload["name"].as_str().unwrap_or("download");
+    let (received, total) = (payload["received"].as_f64().unwrap_or(0.0), payload["total"].as_f64().unwrap_or(0.0));
+    match payload["state"].as_str() {
+        Some("progress") if total > 0.0 => format!("Downloading {name}: {:.0}%", (received / total * 100.0).min(100.0)),
+        Some("progress") => format!("Downloading {name}: {:.1} MB", received / 1_048_576.0),
+        Some("saved") if remote => format!("Saved {name} to the server's Downloads folder"),
+        Some("saved") => format!("Saved {name} to Downloads"),
+        _ => format!("{name}: {}", payload["message"].as_str().unwrap_or("the download failed")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn download_lines() {
+        let line = |state: &str, remote| super::download_text(&serde_json::json!({"name": "a.zip", "state": state, "received": 1.0, "total": 4.0}), remote);
+        assert_eq!(line("progress", false), "Downloading a.zip: 25%");
+        assert_eq!(line("saved", true), "Saved a.zip to the server's Downloads folder");
+    }
+
     #[test]
     fn editing_shortcuts_per_platform() {
         let ctrl = Modifiers { control: true, ..Default::default() };
