@@ -4,6 +4,7 @@
 mod context_menu;
 mod cursor;
 mod dialogs;
+pub mod find;
 mod selection;
 pub mod shortcuts;
 pub mod zoom;
@@ -583,6 +584,14 @@ pub(crate) mod ops {
         }
         let app = app();
         browser::browser_cursor_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
+    }
+
+    pub async fn find(ws: String, tab: String, query: String, index: Option<i64>) -> Res<Value> {
+        if is_remote(&ws) {
+            return remote::call(&ws, "find", json!({"tab": tab, "query": query, "index": index})).await;
+        }
+        let app = app();
+        browser::browser_find(app.clone(), app.state::<BrowserManager>(), ws, tab, query, index).await
     }
 
     /// This machine's browser only.
@@ -1240,6 +1249,7 @@ pub struct BrowserPanel {
     sizes: HashMap<String, (u32, u32)>,
     /// Page zoom by tab, where it isn't 100%.
     zooms: HashMap<String, f32>,
+    find: Option<find::FindBar>,
     size_drag: Option<SizeDrag>,
     cursors: HashMap<String, AgentCursor>,
     /// Tabs an agent used lately, by tab id.
@@ -1357,6 +1367,7 @@ impl BrowserPanel {
             mobile: HashSet::new(),
             sizes: HashMap::new(),
             zooms: HashMap::new(),
+            find: None,
             size_drag: None,
             cursors: HashMap::new(),
             agent_tabs: HashMap::new(),
@@ -2324,6 +2335,7 @@ impl BrowserPanel {
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window)
             || self.address.read(cx).focus_handle(cx).is_focused(window)
+            || self.find_focused(window, cx)
             || self.active_dialog().and_then(|d| d.prompt_input.as_ref()).is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
     }
 
@@ -2527,6 +2539,16 @@ impl BrowserPanel {
         }
         if let Some(action) = tab_shortcut(&event.keystroke.key, &m, MAC) {
             self.handle_tab_action(action, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if find::is_find_shortcut(&event.keystroke.key, &m, MAC) {
+            self.open_find(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape" && self.find.is_some() && self.focus.is_focused(window) {
+            self.close_find(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -3598,6 +3620,7 @@ impl Render for BrowserPanel {
         let select_menu = self.render_select_menu(rect, c, cx);
         let context_menu = self.render_context_menu(c, cx);
         let dialog = self.render_dialog(c, window, cx);
+        let find_bar = self.render_find(c, cx);
         let cursor = self.render_cursor(rect, c);
         let (pick_box, pick_frac) = self.render_pick_box(rect, c).unzip();
         let accent = c.accent;
@@ -3889,6 +3912,7 @@ impl Render for BrowserPanel {
             .when(loading, |d| {
                 d.child(div().h(px(2.0)).w_full().flex_shrink_0().bg(Hsla { a: 0.25, ..c.accent }).child(div().h_full().w_1_2().bg(c.accent)))
             })
+            .children(find_bar)
             .children(self.render_agent_bar(c))
             .when(certs_off || self.cert_prompt, |d| d.child(
                 div().flex_shrink_0().px_3().py_2().flex().flex_wrap().items_center().gap_2().text_size(px(11.0)).text_color(c.danger).bg(Hsla { a: 0.1, ..c.danger })
