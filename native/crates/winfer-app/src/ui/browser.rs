@@ -1,9 +1,11 @@
 //! The browser side panel: tabs from each workspace's headless Chromium, shown through a CDP
 //! screencast (port of `src/features/browser/BrowserPanel.tsx` and `BrowserView.tsx`).
 
+mod cursor;
 mod selection;
 pub mod shortcuts;
 
+use cursor::CursorProbeState;
 use selection::ClickTracker;
 use shortcuts::{MAC, Shortcut, cdp_modifiers, dispatch_key_params, edit_command_params, edit_shortcut};
 use crate::backend;
@@ -532,6 +534,14 @@ pub(crate) mod ops {
         }
         let app = app();
         browser::browser_paste_text(app.clone(), app.state::<BrowserManager>(), ws, tab, text).await
+    }
+
+    pub async fn cursor_at(ws: String, tab: String, x: f64, y: f64) -> Res<String> {
+        if is_remote(&ws) {
+            return parse(remote::call(&ws, "cursorAt", json!({"tab": tab, "x": x, "y": y})).await);
+        }
+        let app = app();
+        browser::browser_cursor_at(app.clone(), app.state::<BrowserManager>(), ws, tab, x, y).await
     }
 
     pub async fn image_at(ws: String, tab: String, x: f64, y: f64, with_data: bool) -> Res<Option<Value>> {
@@ -1114,6 +1124,7 @@ pub struct BrowserPanel {
     buttons: u32,
     last_click: u32,
     clicks: ClickTracker,
+    cursor_probe: CursorProbeState,
     /// The page's open dropdown, shown as an option list of the panel's own.
     select_menu: Option<SelectMenu>,
     image_menu: Option<ImageMenu>,
@@ -1230,6 +1241,7 @@ impl BrowserPanel {
             buttons: 0,
             last_click: 1,
             clicks: ClickTracker::default(),
+            cursor_probe: CursorProbeState::default(),
             select_menu: None,
             image_menu: None,
             press_seq: 0,
@@ -1855,6 +1867,7 @@ impl BrowserPanel {
     fn attach(&mut self, workspace: String, tab: String, width: u32, height: u32, scale: f64, mobile: bool, cx: &mut Context<Self>) {
         self.detach();
         self.clicks.reset();
+        self.cursor_probe.reset();
         // The previous tab's last frame mustn't show on this one: drop it and give the new
         // screencast its own slot, so a late frame of the old one can't land here.
         self.latest = Arc::default();
@@ -1982,6 +1995,56 @@ impl BrowserPanel {
     fn mouse(&mut self, kind: &str, position: Point<Pixels>, button: &str, clicks: u32, modifiers: &Modifiers) {
         let params = self.mouse_params(kind, position, button, clicks, modifiers);
         self.send("Input.dispatchMouseEvent", params);
+    }
+
+    /// Cheap, throttled 1-in-flight cursor shape query for hover moves.
+    fn probe_cursor(&mut self, pos: (f32, f32), cx: &mut Context<Self>) {
+        if self.buttons != 0 || self.picking || self.select_menu.is_some() || self.image_menu.is_some() {
+            return;
+        }
+        let Some((workspace, tab)) = self.active().map(|(w, t)| (w.clone(), t.id.clone())) else { return };
+        let remote = ops::is_remote(&workspace);
+        if let Some(peer) = remote_peer(&workspace)
+            && self.cursor_probe.is_peer_unsupported(peer)
+        {
+            return;
+        }
+        let Some((x, y)) = self.cursor_probe.on_move(pos, Instant::now(), remote) else { return };
+        self.dispatch_cursor_probe(workspace, tab, x, y, cx);
+    }
+
+    fn dispatch_cursor_probe(&mut self, workspace: String, tab: String, x: f32, y: f32, cx: &mut Context<Self>) {
+        let remote = ops::is_remote(&workspace);
+        cx.spawn(async move |this, cx| {
+            let (w, t) = (workspace.clone(), tab.clone());
+            let result = tauri::async_runtime::spawn(async move {
+                ops::cursor_at(w, t, x as f64, y as f64).await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(css)) => {
+                        if this.active().is_some_and(|(w, t)| *w == workspace && t.id == tab)
+                            && this.cursor_probe.set_css(&css)
+                        {
+                            cx.notify();
+                        }
+                    }
+                    Ok(Err(err)) if err.contains("can't cursorAt") => {
+                        if let Some(peer) = remote_peer(&workspace) {
+                            this.cursor_probe.mark_peer_unsupported(peer.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some((nx, ny)) = this.cursor_probe.on_finish(Instant::now(), remote)
+                    && let Some((w, t)) = this.active().map(|(w, t)| (w.clone(), t.id.clone()))
+                {
+                    this.dispatch_cursor_probe(w, t, nx, ny, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// A left press on the page: dispatches `mousePressed` immediately for zero click latency,
@@ -3061,6 +3124,7 @@ impl Render for BrowserPanel {
                 .id("browser-page")
                 .size_full()
                 .relative()
+                .cursor(if picking { CursorStyle::Crosshair } else { self.cursor_probe.style })
                 .track_focus(&self.focus)
                 .key_context("Browser")
                 // Handle Edit menu / OS actions so macOS menu bar Copy/Cut/Paste/SelectAll/Undo/Redo
@@ -3185,6 +3249,12 @@ impl Render for BrowserPanel {
                             this.pick_next = None;
                             cx.notify();
                         }
+                    } else if this.bounds.contains(&e.position) {
+                        let pt = this.page_point(e.position);
+                        this.probe_cursor(pt, cx);
+                    } else if this.cursor_probe.style != CursorStyle::Arrow {
+                        this.cursor_probe.style = CursorStyle::Arrow;
+                        cx.notify();
                     }
                 }))
                 .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
