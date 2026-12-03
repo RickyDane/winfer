@@ -94,7 +94,7 @@ impl Serve {
         let opts = Opts {
             cwd: self.cwd.clone(),
             model: self.model.clone(),
-            effort: cfg.effort.clone(),
+            effort: self.saved.effort_level(),
             ultracode: self.ultracode,
             mode: self.mode,
             resume,
@@ -159,7 +159,7 @@ impl Serve {
             "title": self.saved.title,
             "model": self.spec(),
             "mode": self.mode,
-            "effort": cfg.effort,
+            "effort": self.saved.effort_level(),
             "ultracode": self.ultracode,
             "subagent_model": cfg.subagent_for(self.kind.id()).0,
             "subagent_effort": cfg.subagent_for(self.kind.id()).1,
@@ -172,7 +172,9 @@ impl Serve {
     }
 
     /// Picks up a saved session: the web UI gets its transcript, the backend its conversation.
-    fn restore(&mut self, saved: Saved) {
+    /// `effort_flag` (the launch's `--effort`) only counts for a chat that never kept its own.
+    fn restore(&mut self, mut saved: Saved, effort_flag: Option<&str>) {
+        saved.effort = Some(session::pick_effort(saved.effort.as_deref(), effort_flag, Config::load().effort.as_deref()));
         let (mut kind, mut model) = backend::parse_spec(&saved.model);
         if session::is_local(&saved) && kind != Kind::Local {
             (kind, model) = (Kind::Local, String::new());
@@ -259,7 +261,9 @@ impl Serve {
     }
 
     fn fresh_session(&mut self) {
-        self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), ..Default::default() };
+        // A new chat in this pane keeps the last one's model and effort.
+        let effort = self.saved.effort.take();
+        self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), effort, ..Default::default() };
         self.assistant.clear();
         self.tools.clear();
         self.todos.clear();
@@ -426,7 +430,6 @@ impl Serve {
             return;
         }
         let spec = format!("{}/{}", kind.id(), model);
-        Config::update(|c| c.model = spec.clone());
         if kind == self.kind {
             self.model = model.clone();
             self.send(Cmd::SetModel(model));
@@ -440,7 +443,6 @@ impl Serve {
                     }
                 }
                 let (from_model, from_actual, to_model) = (pending.from_spec.clone(), pending.from_actual.clone(), pending.to_spec.clone());
-                self.save();
                 out(&json!({
                     "type": "handoff",
                     "from_model": from_model,
@@ -449,6 +451,7 @@ impl Serve {
                     "replace": true,
                 }));
             }
+            self.save();
         } else {
             let returning_to_origin = self
                 .saved
@@ -622,8 +625,10 @@ impl Serve {
             }
             "set_model" => self.switch_model(&s("model")),
             "set_effort" => {
-                let effort = v.get("effort").and_then(Value::as_str).filter(|e| *e != "default").map(String::from);
-                Config::update(|c| c.effort = effort.clone());
+                // This chat's only: the global default is changed in Settings.
+                let effort = v.get("effort").and_then(Value::as_str).and_then(session::effort_level);
+                self.saved.effort = Some(effort.clone().unwrap_or_else(|| "default".into()));
+                self.save();
                 self.send(Cmd::SetEffort(effort));
             }
             "set_ultracode" => {
@@ -715,7 +720,7 @@ impl Serve {
                     }
                     self.save();
                     out(&json!({ "type": "cleared" }));
-                    self.restore(saved);
+                    self.restore(saved, None);
                     self.ready();
                     hook("session_start", json!({ "session_id": self.saved.id }));
                 }
@@ -840,12 +845,13 @@ pub fn run(launch: Launch) -> i32 {
         tool_notes: HashMap::new(),
         origin_session: None,
     };
+    app.saved.effort = Some(session::pick_effort(None, launch.effort.as_deref(), cfg.effort.as_deref()));
     app.fresh_session();
 
     let cwd_str = cwd.to_string_lossy().into_owned();
     let resume = launch.resume.clone().or_else(|| launch.cont.then(|| session::list().into_iter().find(|s| s.cwd == cwd_str).map(|s| s.id)).flatten());
     match resume.as_deref().and_then(session::find) {
-        Some(saved) => app.restore(saved),
+        Some(saved) => app.restore(saved, launch.effort.as_deref()),
         None => {
             if let Some(id) = &resume {
                 out(&json!({ "type": "notice", "text": format!("Couldn't resume the last chat ({id}): its saved file is missing or unreadable. This is a new chat.") }));
@@ -992,6 +998,30 @@ mod tests {
         let mut next = UserMsg { text: "Looks good".into(), images: Vec::new(), skill: None };
         assert!(!s.apply_pending_handoff(&mut next));
         assert_eq!(next.text, "Looks good");
+    }
+
+    #[test]
+    fn effort_and_fast_mode_are_saved_with_the_chat() {
+        let mut s = test_serve();
+        s.saved.id = "test-per-chat-effort".into();
+        s.kind = Kind::Codex;
+        s.model = "gpt-6.1-sol".into();
+        s.user_message("hello");
+        s.on_line(r#"{"type":"set_effort","effort":"high"}"#);
+        s.on_line(r#"{"type":"set_model","model":"codex/gpt-6.1-sol-fast"}"#);
+        let saved = session::load(&s.saved.id).unwrap();
+        assert_eq!((saved.model.as_str(), saved.effort.as_deref()), ("codex/gpt-6.1-sol-fast", Some("high")));
+
+        s.on_line(r#"{"type":"set_effort","effort":"default"}"#);
+        assert_eq!(session::load(&s.saved.id).unwrap().effort.as_deref(), Some("default"));
+        assert_eq!(s.saved.effort_level(), None);
+        let _ = std::fs::remove_file(super::config::dir().join("sessions").join(format!("{}.json", s.saved.id)));
+
+        // A new chat in the same pane keeps them.
+        s.on_line(r#"{"type":"set_effort","effort":"low"}"#);
+        s.fresh_session();
+        assert_eq!((s.saved.model.as_str(), s.saved.effort.as_deref()), ("codex/gpt-6.1-sol-fast", Some("low")));
+        let _ = std::fs::remove_file(super::config::dir().join("sessions").join("test-per-chat-effort.json"));
     }
 
     #[test]
