@@ -6,6 +6,7 @@ mod cursor;
 mod dialogs;
 mod selection;
 pub mod shortcuts;
+pub mod zoom;
 
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
@@ -1237,6 +1238,8 @@ pub struct BrowserPanel {
     mobile: HashSet<String>,
     /// Page sizes set by dragging the page's edges or by an agent, per tab id.
     sizes: HashMap<String, (u32, u32)>,
+    /// Page zoom by tab, where it isn't 100%.
+    zooms: HashMap<String, f32>,
     size_drag: Option<SizeDrag>,
     cursors: HashMap<String, AgentCursor>,
     /// Tabs an agent used lately, by tab id.
@@ -1353,6 +1356,7 @@ impl BrowserPanel {
             notice: None,
             mobile: HashSet::new(),
             sizes: HashMap::new(),
+            zooms: HashMap::new(),
             size_drag: None,
             cursors: HashMap::new(),
             agent_tabs: HashMap::new(),
@@ -1756,6 +1760,27 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    fn zoom(&self) -> f32 {
+        self.active().and_then(|(_, t)| self.zooms.get(&t.id).copied()).unwrap_or(1.0)
+    }
+
+    /// Zooms the shown tab. A page with a size of its own (dragged, or an agent's) goes back to
+    /// fitting the panel; the phone view keeps the phone's size and doesn't zoom.
+    fn zoom_page(&mut self, action: zoom::ZoomAction, cx: &mut Context<Self>) {
+        if self.is_mobile() {
+            return;
+        }
+        let Some(id) = self.active().map(|(_, t)| t.id.clone()) else { return };
+        let next = zoom::step(self.zoom(), action);
+        self.sizes.remove(&id);
+        if next == 1.0 {
+            self.zooms.remove(&id);
+        } else {
+            self.zooms.insert(id, next);
+        }
+        cx.notify();
+    }
+
     fn fit_page(&mut self, cx: &mut Context<Self>) {
         if let Some((_, tab)) = self.active() {
             let id = tab.id.clone();
@@ -2078,6 +2103,7 @@ impl BrowserPanel {
         self.bounds = page_rect(bounds, own);
         let (width, height) = own.unwrap_or(((bounds.size.width / px(1.0)).round() as u32, (bounds.size.height / px(1.0)).round() as u32));
         let scale = settings.effective_scale(scale, mobile);
+        let (width, height, scale) = if own.is_none() { zoom::zoomed(width, height, scale, self.zoom()) } else { (width, height, scale) };
         if width < 2 || height < 2 {
             return;
         }
@@ -2501,6 +2527,11 @@ impl BrowserPanel {
         }
         if let Some(action) = tab_shortcut(&event.keystroke.key, &m, MAC) {
             self.handle_tab_action(action, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(action) = zoom::zoom_shortcut(&event.keystroke.key, &m, MAC) {
+            self.zoom_page(action, cx);
             cx.stop_propagation();
             return;
         }
@@ -3254,6 +3285,13 @@ impl BrowserPanel {
                     })),
             )
             .child(omni)
+            .when(self.zoom() != 1.0 && !mobile && !sized, |d| d.child(
+                div().id("zoom").h(px(28.0)).px(px(6.0)).flex_shrink_0().flex().items_center().rounded(px(7.0)).cursor_pointer()
+                    .text_size(px(11.0)).text_color(c.accent).bg(Hsla { a: 0.14, ..c.accent })
+                    .tooltip(tip("Reset zoom"))
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom_page(zoom::ZoomAction::Reset, cx)))
+                    .child(format!("{}%", (self.zoom() * 100.0).round() as u32)),
+            ))
             .child(button("pick", IconName::MousePointer2, self.picking).tooltip(tip("Pick an element and send it to the agent")).on_click(cx.listener(|this, _, _, cx| this.toggle_pick(cx))))
             .child(button("console", IconName::Code, self.console_open).tooltip(tip("Console and network errors")).on_click(cx.listener(|this, _, _, cx| {
                 this.console_open = !this.console_open;
@@ -3768,6 +3806,8 @@ impl Render for BrowserPanel {
                         })
                         .detach();
                     }
+                    let zoom = if this.own_size().is_none() { this.zoom() } else { 1.0 };
+                    let delta = point(delta.x / zoom, delta.y / zoom);
                     // Natural-scroll sign: the page moves with the fingers.
                     this.send("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": -(delta.x / px(1.0)), "deltaY": -(delta.y / px(1.0)), "modifiers": cdp_modifiers(&e.modifiers) }));
                 }))

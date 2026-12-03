@@ -181,6 +181,7 @@ pub fn browser_owns_keystroke(k: &Keystroke, mac: bool) -> bool {
         return true;
     }
     edit_shortcut(&k.key, &m, mac).is_some()
+        || super::zoom::zoom_shortcut(&k.key, &m, mac).is_some()
         || nav_shortcut(&k.key, &m, mac).is_some()
         || tab_shortcut(&k.key, &m, mac).is_some()
 }
