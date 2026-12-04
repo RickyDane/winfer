@@ -416,18 +416,6 @@ const TREE_X_TASK: f32 = 6.0 + 13.0;
 /// …and under the "Other agents" icon (row padding 8 + half its 12px icon).
 const TREE_X_OTHER: f32 = 8.0 + 6.0;
 
-/// Which groups of an expanded workspace (its tasks in order, then "Other agents" if any) get a
-/// separator above them: every one but the first, so none sits above the first or below the last.
-fn group_separators(tasks: usize, other: bool) -> Vec<bool> {
-    (0..tasks + usize::from(other)).map(|i| i > 0).collect()
-}
-
-/// The line between two task groups: 1px, centered in the column's 2px gap above the row (so
-/// heights and gaps stay as they are), inset to the rows' padding. The row must be `relative()`.
-fn group_separator(c: Colors) -> Div {
-    div().absolute().left(px(6.0)).right(px(6.0)).top(px(-(TREE_GAP + 1.0) / 2.0)).h(px(1.0)).bg(c.edge)
-}
-
 /// A line centered on `x` (so it sits on whole device pixels at 2x) and the elbow's width from it
 /// to the agent tile, which starts after the indent and the row's own 6px padding.
 fn tree_geometry(x: f32) -> (f32, f32) {
@@ -738,7 +726,7 @@ impl Root {
 
     /// A task in an expanded workspace: its dot, number, goal and stage. Calm on purpose: no live
     /// step or percent (the tooltip has the step), and it never moves when its status changes.
-    fn render_task_row(&self, ws_id: &str, g: &TaskGroup, open: bool, asks: bool, sep: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_task_row(&self, ws_id: &str, g: &TaskGroup, open: bool, asks: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let t = g.task;
         let statuses: Vec<AgentStatus> = g.panes.iter().filter(|p| p.provider != "shell").map(|p| p.status).collect();
@@ -796,7 +784,6 @@ impl Root {
                 items.extend(this.task_menu(&menu_task, menu_pane.as_deref(), cx));
                 this.open_menu(e.position, Some(menu_task.title()), items, cx);
             }))
-            .when(sep, |d| d.child(group_separator(c)))
             .when(open, |d| d.child(tree_trunk(TREE_X_TASK, c)))
             .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(8.0)).rounded_full().bg(status_color(dot, &c))))
             .child(div().flex_1().min_w_0().flex().flex_col()
@@ -809,13 +796,12 @@ impl Root {
     }
 
     /// "Other agents · N": the panes of no open task, folded away.
-    fn render_other_row(&self, ws_id: &str, n: usize, showing: bool, sep: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_other_row(&self, ws_id: &str, n: usize, showing: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let flip = ws_id.to_string();
         div().id(SharedString::from(format!("other-{ws_id}"))).relative().flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0)).text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
             .hover(move |d| d.bg(c.hover).text_color(c.fg))
             .tooltip(move |window, cx| Tooltip::new(if showing { "Hide agents that belong to no task" } else { "Show agents that belong to no task" }).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| toggle_expanded(s, "expandedOther", &flip))))
-            .when(sep, |d| d.child(group_separator(c)))
             .when(showing, |d| d.child(tree_trunk(TREE_X_OTHER, c)))
             .child(Icon::new(IconName::Users).size(px(12.0)))
             .child(div().flex_1().child(format!("Other agents · {n}")))
@@ -1009,10 +995,9 @@ impl Root {
                     Some(groups) => {
                         // Rows keep their place among all live panes, so dragging still reorders them.
                         let at = |p: &Pane| live.iter().position(|x| x.id == p.id).unwrap_or(0);
-                        let seps = group_separators(groups.tasks.len(), !groups.other.is_empty());
-                        for (i, g) in groups.tasks.iter().enumerate() {
+                        for g in &groups.tasks {
                             let open = expanded_tasks.contains(&g.task.id) && !g.panes.is_empty();
-                            panes = panes.child(self.render_task_row(&ws.id, g, open, asking.contains(&g.task.id), seps[i], c, cx));
+                            panes = panes.child(self.render_task_row(&ws.id, g, open, asking.contains(&g.task.id), c, cx));
                             if open {
                                 for (k, p) in g.panes.iter().enumerate() {
                                     panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, c, cx), TREE_X_TASK, k + 1 == g.panes.len(), c));
@@ -1021,7 +1006,7 @@ impl Root {
                         }
                         if !groups.other.is_empty() {
                             let showing = expanded_other.contains(&ws.id);
-                            panes = panes.child(self.render_other_row(&ws.id, groups.other.len(), showing, seps[groups.tasks.len()], c, cx));
+                            panes = panes.child(self.render_other_row(&ws.id, groups.other.len(), showing, c, cx));
                             if showing {
                                 for (k, p) in groups.other.iter().enumerate() {
                                     panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, c, cx), TREE_X_OTHER, k + 1 == groups.other.len(), c));
@@ -1101,7 +1086,7 @@ impl Root {
             let mut sec = div().flex().flex_col().gap_0p5().px_1()
                 .child(div().flex().h(px(26.0)).mt_2().items_center().pl_1p5().mx(px(-4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("Tasks elsewhere"));
             for t in rest {
-                sec = sec.child(self.render_task_row("elsewhere", &TaskGroup { task: t, panes: Vec::new() }, false, asking.contains(&t.id), false, c, cx));
+                sec = sec.child(self.render_task_row("elsewhere", &TaskGroup { task: t, panes: Vec::new() }, false, asking.contains(&t.id), c, cx));
             }
             sec
         });
@@ -1348,7 +1333,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
-        task_focus_target, task_row_labels, task_row_state, task_swap_key, toggle_expanded, tree_geometry, group_separators, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
+        task_focus_target, task_row_labels, task_row_state, task_swap_key, toggle_expanded, tree_geometry, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
     };
     use super::super::home::{HomeTask, Stage};
     use serde_json::json;
@@ -1364,15 +1349,6 @@ mod tests {
 
     fn workspace(panes: Vec<Pane>) -> Workspace {
         Workspace { id: "w1".into(), name: "winfer".into(), root_dir: "/repo".into(), panes, ..Default::default() }
-    }
-
-    #[test]
-    fn separators_go_between_groups_only() {
-        assert!(group_separators(0, false).is_empty());
-        assert_eq!(group_separators(1, false), [false], "a single task gets none");
-        assert_eq!(group_separators(3, false), [false, true, true]);
-        assert_eq!(group_separators(2, true), [false, true, true], "one before Other agents");
-        assert_eq!(group_separators(0, true), [false], "Other agents alone gets none");
     }
 
     #[test]
