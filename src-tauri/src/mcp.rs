@@ -279,7 +279,8 @@ pub fn dispatch(app: &AppHandle, mut call: Call) -> Reply {
         return Reply { ok, text };
     }
     if call.tool == "show_html" {
-        let (ok, text) = crate::media::show_html(&call.args);
+        use tauri::Manager;
+        let (ok, text) = crate::media::show_html(&call.args, app.path().app_data_dir().ok().as_deref());
         return Reply { ok, text };
     }
     call.id = format!("{:016x}", rand::random::<u64>());

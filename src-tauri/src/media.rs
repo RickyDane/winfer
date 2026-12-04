@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 pub const MAX_IMAGE: usize = 20 * 1024 * 1024;
 /// Largest page `show_html` takes.
 pub const MAX_HTML: usize = 512 * 1024;
+/// Largest page file `show_html` and desktop cards read by `path`.
+pub const MAX_HTML_FILE: usize = 2 * 1024 * 1024;
+/// The folder under the app's data folder with copies of the pages shown by `path`.
+pub const HTML_SOURCE_DIR: &str = "chat-html-src";
 pub const MIN_HEIGHT: u32 = 80;
 pub const MAX_HEIGHT: u32 = 1600;
 /// The height of a page whose content has none of its own (it fills the viewport).
@@ -195,14 +199,28 @@ pub struct HtmlSpec {
 }
 
 impl HtmlSpec {
+    /// A call's page: `html` itself, or the file at `path` (absolute or `~/…`), read now.
     pub fn parse(input: &Value) -> Result<Self, String> {
-        let v = args_of(input, &["html"]);
-        let html = v.get("html").and_then(Value::as_str).filter(|h| !h.trim().is_empty()).ok_or("`html` is empty")?;
-        if html.len() > MAX_HTML {
-            return Err(format!("`html` is {} KB; at most {} KB", html.len() / 1024, MAX_HTML / 1024));
+        let v = args_of(input, &["html", "path"]);
+        let inline = v.get("html").and_then(Value::as_str).filter(|h| !h.trim().is_empty());
+        match (inline, text(v, "path")) {
+            (Some(_), Some(_)) => Err("give `html` or `path`, not both".into()),
+            (None, Some(path)) => Self::with(v, read_html_file(&path)?),
+            (Some(html), None) if html.len() > MAX_HTML => Err(format!("`html` is {} KB; at most {} KB (for a larger local file give its `path`)", html.len() / 1024, MAX_HTML / 1024)),
+            (Some(html), None) => Self::with(v, html.to_string()),
+            (None, None) => Err("`html` is empty (give `html`, or `path` to a local .html file)".into()),
         }
+    }
+
+    /// A page already taken in (a desktop card's spec), which may have come from a file.
+    pub fn kept(spec: &Value) -> Result<Self, String> {
+        let html = spec.get("html").and_then(Value::as_str).filter(|h| !h.trim().is_empty() && h.len() <= MAX_HTML_FILE).ok_or("the page is empty or too large")?;
+        Self::with(spec, html.to_string())
+    }
+
+    fn with(v: &Value, html: String) -> Result<Self, String> {
         let height = v.get("height").and_then(|h| h.as_f64().or_else(|| h.as_str()?.trim().trim_end_matches("px").parse().ok())).map(|h| (h.round().max(0.0) as u32).clamp(MIN_HEIGHT, MAX_HEIGHT));
-        Ok(Self { html: html.to_string(), title: text(v, "title"), height })
+        Ok(Self { html, title: text(v, "title"), height })
     }
 
     pub fn id(&self) -> String {
@@ -210,9 +228,75 @@ impl HtmlSpec {
     }
 }
 
-pub fn show_html(args: &Value) -> (bool, String) {
-    match HtmlSpec::parse(args) {
-        Ok(_) => (true, "Shown to the user in the chat as a rendered preview; clicking it opens it interactive. Don't repeat what it shows; add what it means.".into()),
+/// The page in the file at `path`: absolute or `~/…`, a regular UTF-8 `.html`/`.htm` file (also
+/// after following links) of at most `MAX_HTML_FILE`.
+pub fn read_html_file(path: &str) -> Result<String, String> {
+    let named = resolve(path.strip_prefix("file://").map(|p| crate::files::strip_drive_slash(p)).as_deref().unwrap_or(path), Path::new(""));
+    if !named.is_absolute() {
+        return Err(format!("`path` must be absolute (or start with ~/): {path}"));
+    }
+    let is_page = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+    let cant = |e: std::io::Error| format!("can't read {}: {e}", named.display());
+    let file = std::fs::canonicalize(&named).map_err(cant)?;
+    if !is_page(&named) || !is_page(&file) {
+        return Err(format!("{} isn't an .html or .htm file", named.display()));
+    }
+    // Checked before opening: opening a pipe would block.
+    if !std::fs::metadata(&file).map_err(cant)?.is_file() {
+        return Err(format!("{} isn't a regular file", named.display()));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(&file).map_err(cant)?, MAX_HTML_FILE as u64 + 1), &mut bytes).map_err(cant)?;
+    if bytes.len() > MAX_HTML_FILE {
+        return Err(format!("{} is larger than {} MB", named.display(), MAX_HTML_FILE >> 20));
+    }
+    let html = String::from_utf8(bytes).map_err(|_| format!("{} isn't UTF-8 text", named.display()))?;
+    if html.trim().is_empty() {
+        return Err(format!("{} is empty", named.display()));
+    }
+    Ok(html)
+}
+
+/// A finished `show_html` call's arguments as they're drawn: a call by `path` names the copy its
+/// reply points to, never the original file (which may have changed, or be on another machine).
+/// `None` while there is no copy.
+pub fn shown_html_args(input: &Value, output: &str) -> Option<Value> {
+    let mut v = args_of(input, &["html", "path"]).clone();
+    if text(&v, "path").is_some() && text(&v, "html").is_none() {
+        let stored = stored_of(output).filter(|p| Path::new(p).parent().and_then(Path::file_name).is_some_and(|d| d == HTML_SOURCE_DIR))?;
+        v["path"] = json!(stored);
+    }
+    Some(v)
+}
+
+/// Keeps a page shown by `path` in `<data>/chat-html-src`, named by its content.
+fn store_page(html: &str, data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = data_dir.join(HTML_SOURCE_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("{}.html", hash(html.as_bytes())));
+    if !file.is_file() {
+        let tmp = file.with_extension("part");
+        std::fs::write(&tmp, html).and_then(|()| std::fs::rename(&tmp, &file)).map_err(|e| e.to_string())?;
+    }
+    Ok(file)
+}
+
+/// Runs a `show_html` call: the reply, and whether it worked.
+pub fn show_html(args: &Value, data_dir: Option<&Path>) -> (bool, String) {
+    let shown = HtmlSpec::parse(args).and_then(|spec| {
+        if text(args_of(args, &["html", "path"]), "path").is_none() {
+            return Ok(None);
+        }
+        store_page(&spec.html, data_dir.ok_or("winfer has no data folder")?).map(Some)
+    });
+    match shown {
+        Ok(stored) => {
+            let mut reply = "Shown to the user in the chat as a rendered preview; clicking it opens it interactive. Don't repeat what it shows; add what it means.".to_string();
+            if let Some(file) = stored {
+                reply.push_str(&format!("\n{STORED}{}", file.display()));
+            }
+            (true, reply)
+        }
         Err(e) => (false, format!("Not shown: {e}")),
     }
 }
@@ -301,12 +385,13 @@ pub fn image_tool() -> Value {
 pub fn html_tool() -> Value {
     json!({
         "name": "show_html",
-        "description": format!("Show the user a custom visualization you write in HTML (with inline CSS and JS), rendered inline in the chat as a preview; clicking it opens it interactive in the side panel. Use it for visuals `visualize` can't draw: diagrams, timelines, flows, architecture maps, styled mockups, small interactive widgets. Prefer `visualize` for ordinary charts, tables and KPI tiles, and show_image for existing images. The page is sandboxed: self-contained only (inline <style> and <script>, data: images and fonts; no network, CDNs, fetch or external links). Use winfer's theme through CSS variables: --bg, --fg, --muted, --accent, --border, --card, --good, --warn, --bad, --font, --mono (the body already uses --bg, --fg and --font, with 14px padding). Keep it at most {} KB. height ({MIN_HEIGHT}-{MAX_HEIGHT} px) fixes the preview's height; without it, it fits the content (up to 900 px).", MAX_HTML / 1024),
+        "description": format!("Show the user a custom visualization you write in HTML (with inline CSS and JS), rendered inline in the chat as a preview; clicking it opens it interactive in the side panel. Use it for visuals `visualize` can't draw: diagrams, timelines, flows, architecture maps, styled mockups, small interactive widgets. Prefer `visualize` for ordinary charts, tables and KPI tiles, and show_image for existing images. Give either `html` or `path` (not both): prefer `path` for an existing local .html/.htm file (absolute or ~/…, UTF-8, at most {} MB), so you needn't paste its content. The page is sandboxed: self-contained only, relative files next to it are not loaded (inline <style> and <script>, data: images and fonts; no network, CDNs, fetch or external links). Use winfer's theme through CSS variables: --bg, --fg, --muted, --accent, --border, --card, --good, --warn, --bad, --font, --mono (the body already uses --bg, --fg and --font, with 14px padding). Keep inline `html` at most {} KB. height ({MIN_HEIGHT}-{MAX_HEIGHT} px) fixes the preview's height; without it, it fits the content (up to 900 px).", MAX_HTML_FILE >> 20, MAX_HTML / 1024),
         "inputSchema": { "type": "object", "properties": {
             "html": { "type": "string", "description": "The page: a fragment or a full document" },
+            "path": { "type": "string", "description": "Instead of html: a local self-contained .html file (absolute or ~/…)" },
             "title": { "type": "string", "description": "Shown above it" },
             "height": { "type": "number", "description": "Preview height in px" }
-        }, "required": ["html"] }
+        } }
     })
 }
 
@@ -386,6 +471,37 @@ mod tests {
         assert!(HtmlSpec::parse(&json!({ "html": "  " })).is_err());
         assert!(HtmlSpec::parse(&json!({ "html": "x".repeat(MAX_HTML + 1) })).unwrap_err().contains("at most"));
         assert_eq!(s.id(), HtmlSpec::parse(&json!({ "html": "<b>hi</b>" })).unwrap().id());
+    }
+
+    #[test]
+    fn html_pages_load_by_path() {
+        let dir = tmp("html-path");
+        let file = dir.join("page.html");
+        std::fs::write(&file, "<b>from disk</b>").unwrap();
+        let path = file.display().to_string();
+        assert_eq!(HtmlSpec::parse(&json!({ "path": path, "title": "T" })).unwrap().html, "<b>from disk</b>");
+        let err = |v: Value| HtmlSpec::parse(&v).unwrap_err();
+        assert!(err(json!({ "path": path, "html": "x" })).contains("not both"));
+        assert!(err(json!({ "path": dir.join("missing.html").display().to_string() })).contains("can't read"));
+        assert!(err(json!({ "path": "page.html" })).contains("absolute"));
+        std::fs::write(dir.join("notes.txt"), "hi").unwrap();
+        assert!(err(json!({ "path": dir.join("notes.txt").display().to_string() })).contains(".html"));
+        std::fs::create_dir(dir.join("folder.html")).unwrap();
+        assert!(err(json!({ "path": dir.join("folder.html").display().to_string() })).contains("regular file"));
+        std::fs::write(dir.join("big.htm"), "x".repeat(MAX_HTML_FILE + 1)).unwrap();
+        assert!(err(json!({ "path": dir.join("big.htm").display().to_string() })).contains("larger than"));
+        // A file may be larger than inline `html`, and is kept as such.
+        let large = "x".repeat(MAX_HTML + 1);
+        std::fs::write(&file, &large).unwrap();
+        assert!(HtmlSpec::kept(&json!({ "html": HtmlSpec::parse(&json!({ "path": path })).unwrap().html })).is_ok());
+        // The chat draws the copy, which outlives the original.
+        let input = json!({ "path": path });
+        let (ok, reply) = show_html(&input, Some(&dir.join("data")));
+        assert!(ok, "{reply}");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(HtmlSpec::parse(&shown_html_args(&input, &reply).unwrap()).unwrap().html, large);
+        assert!(shown_html_args(&input, "").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

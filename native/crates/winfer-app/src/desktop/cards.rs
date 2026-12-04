@@ -673,7 +673,17 @@ pub fn of_chat_with(item: &Item, default_to_desktop: bool) -> Option<(Result<Wan
             None => ImageSpec::parse(input).map(Wanted::Image),
         }
     } else if winfer_backend::media::is_show_html(name) {
-        Content::new(Kind::Html, args).map(Wanted::Content)
+        match winfer_backend::media::shown_html_args(args, output) {
+            Some(page) => {
+                // The call's size and subject, with the page its copy holds.
+                let mut spec = args.clone();
+                if let Some(path) = page.get("path") {
+                    spec["path"] = path.clone();
+                }
+                Content::new(Kind::Html, &spec).map(Wanted::Content)
+            }
+            None => Err("winfer kept no copy of the page".into()),
+        }
     } else {
         return None;
     };
@@ -1304,6 +1314,18 @@ impl Board {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn html_cards_load_by_path() {
+        let file = std::env::temp_dir().join(format!("winfer-card-{}.html", std::process::id()));
+        std::fs::write(&file, "<svg>disk</svg>").unwrap();
+        let path = file.display().to_string();
+        let (Wanted::Content(c), _) = parse_show(&json!({ "kind": "html", "spec": { "path": path, "width": 640 } })).unwrap() else { panic!("not a page") };
+        assert_eq!((c.spec["html"].as_str(), c.spec["width"].as_f64()), (Some("<svg>disk</svg>"), Some(640.0)));
+        assert!(parse_show(&json!({ "kind": "html", "spec": { "path": path, "html": "x" } })).is_err());
+        let _ = std::fs::remove_file(&file);
+        assert!(parse_show(&json!({ "kind": "html", "spec": { "path": path } })).unwrap_err().contains("can't read"));
+    }
+
     #[test]
     fn diagram_call_compiles_to_sized_html_card_with_options() {
         let (wanted, options) = parse_diagram(&json!({ "kind": "timeline", "title": "T", "spec": { "events": [{ "title": "a" }, { "title": "b" }] }, "replace": "latest", "pin": true, "position": "right" })).unwrap();

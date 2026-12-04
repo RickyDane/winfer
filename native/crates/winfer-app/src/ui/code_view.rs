@@ -2435,7 +2435,7 @@ pub(super) fn render_item(env: &Env, item: &Item, first: bool, prev: Option<&Ite
         Item::Reasoning { key, text, streaming, started, ended } => reasoning_row(env, key, text, *streaming, *started, *ended),
         Item::Tool { key, .. } if is_chart(item) => report_row(env, key, std::iter::once(item)),
         Item::Tool { key, name, input, output, ok, .. } if let Some(shown) = crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()).filter(|_| !env.remote) => super::media::image_row(env, key, &shown),
-        Item::Tool { key, name, input, ok, ended, .. } if let Some(spec) = crate::code::media::html_of(name, input, *ok) => super::media::html_row(env, key, &spec, *ok == Some(true) || ended.is_some()),
+        Item::Tool { key, name, input, output, ok, ended, .. } if let Some(spec) = crate::code::media::html_of(name, input, output, *ok) => super::media::html_row(env, key, &spec, *ok == Some(true) || ended.is_some()),
         Item::Tool { key, name, title, input, output, ok, diff, started, ended } => tool_row(env, key, name, title, input, output, *ok, diff.as_deref(), *started, *ended, link_up, link_down),
         Item::Notice { key, text, error, .. } => notice_row(env, key, text, *error),
         Item::Handoff { key, from_model, from_actual, to_model } => handoff_row(env, key, from_model, from_actual.as_deref(), to_model),
