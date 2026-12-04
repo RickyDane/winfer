@@ -139,6 +139,9 @@ impl Root {
             this.viewer.update(cx, |v, cx| v.open(path, line, false, cx));
         })
         .detach();
+        if pane_id == CONDUCTOR {
+            view.update(cx, |v, cx| v.set_changes(&self.home.changes, cx));
+        }
         self.home.views.insert(pane_id.to_string(), view.clone());
         Some(view)
     }
@@ -166,6 +169,9 @@ impl Root {
         let refs = self.home_refs();
         for v in self.home.views.values() {
             v.update(cx, |v, cx| v.set_refs(refs.clone(), cx));
+        }
+        if let Some(v) = self.home.views.get(CONDUCTOR) {
+            v.update(cx, |v, cx| v.set_changes(&self.home.changes, cx));
         }
         // The sidebar's task rows and "Needs you" show what waits when it lists tasks.
         let waiting = if self.sidebar_lists_tasks(cx) { Vec::new() } else { self.home_waiting(cx) };

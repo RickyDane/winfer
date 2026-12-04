@@ -147,6 +147,8 @@ pub struct CodeView {
     plan_hide_armed: Option<u64>,
     /// In Home: the task numbers and machine names its text links (see `home_nav::link_refs`).
     refs: Option<Rc<super::root::home_nav::Refs>>,
+    /// Home's change cards, shown after the turns they belong to.
+    changes: Vec<Rc<winfer_core::change_summary::ChangeCard>>,
     /// The composer hint set by `set_placeholder` (None: the default one).
     hint: Option<String>,
 }
@@ -224,6 +226,8 @@ pub(super) enum DisplayRow {
     },
     /// `visualize` calls made in a row (only work between them), drawn as one report.
     Report { key: String, items: Vec<usize> },
+    /// Home's "what changed" card for a task, placed by `home_events`.
+    Changes { key: String, card: Rc<winfer_core::change_summary::ChangeCard> },
     Working,
 }
 
@@ -231,7 +235,7 @@ impl DisplayRow {
     fn key<'a>(&'a self, items: &'a [Item]) -> &'a str {
         match self {
             DisplayRow::Item(ix) => items.get(*ix).map_or("", Item::key),
-            DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } => key.as_str(),
+            DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } | DisplayRow::Changes { key, .. } => key.as_str(),
             DisplayRow::Working => "cw-working",
         }
     }
@@ -479,6 +483,11 @@ fn row_signature(row: &DisplayRow, items: &[Item], env_flipped: &HashSet<String>
     match row {
         DisplayRow::Item(ix) => items.get(*ix).map_or(0, |i| signature(i, env_flipped, env_toggled, now)),
         DisplayRow::Working => u64::MAX,
+        DisplayRow::Changes { key, card } => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (key, &card.title, card.summary.files(), card.summary.insertions, card.summary.deletions, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
+            h.finish()
+        }
         DisplayRow::Events { key, events } => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (key, events, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
@@ -684,7 +693,7 @@ impl CodeView {
         let list = ListState::new(0, ListAlignment::Bottom, px(800.0));
         list.set_follow_mode(FollowMode::Tail);
         let sky = cx.new(|cx| SpaceSkyView::new(model.clone(), app.clone(), cx));
-        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: 0, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, hint: None }
+        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: 0, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), hint: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -744,6 +753,13 @@ impl CodeView {
     pub(super) fn set_refs(&mut self, refs: super::root::home_nav::Refs, cx: &mut Context<Self>) {
         if self.refs.as_deref() != Some(&refs) {
             self.refs = Some(Rc::new(refs));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_changes(&mut self, changes: &[winfer_core::change_summary::ChangeCard], cx: &mut Context<Self>) {
+        if !self.changes.iter().map(|c| &**c).eq(changes) {
+            self.changes = changes.iter().cloned().map(Rc::new).collect();
             cx.notify();
         }
     }
@@ -1277,6 +1293,7 @@ impl CodeView {
         let mut rows = build_display_rows(items, busy, compact_tools);
         if home {
             rows = super::home_events::fold(items, rows);
+            rows = super::home_events::place_changes(items, rows, &self.changes);
         }
         if items.len() != self.seen_items {
             self.seen_items = items.len();
@@ -3737,6 +3754,7 @@ impl Render for CodeView {
                 let inner: AnyElement = match row {
                     DisplayRow::Working => working_row(&list_env),
                     DisplayRow::Events { key, events } => super::home_events::events_row(&list_env, items, key, events),
+                    DisplayRow::Changes { key, card } => super::home_events::changes_card(&list_env, key, card),
                     DisplayRow::Report { key, items: charts } => report_row(&list_env, key, charts.iter().filter_map(|ix| items.get(*ix))),
                     DisplayRow::WorkGroup { key, start, end, active } => {
                         work_group_row(&list_env, items, key, *start, *end, *active)

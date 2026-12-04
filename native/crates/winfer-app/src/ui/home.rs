@@ -23,6 +23,7 @@ use crate::model::{Pane, Workspace};
 use crate::listen::Authority;
 use crate::voice::stream::{Origin, VOICE_PREFIX};
 use crate::voice::{CONDUCTOR, HomePane, home_pane, task_pane};
+use winfer_core::change_summary::{self, ChangeCard};
 use winfer_core::proactive::Level;
 use winfer_core::quota::is_quota_stop;
 use serde::{Deserialize, Serialize};
@@ -178,6 +179,9 @@ impl HomeTask {
         }
     }
 }
+
+/// Change cards kept (with their patch files).
+const MAX_CHANGE_CARDS: usize = 40;
 
 pub(super) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -430,6 +434,8 @@ pub(super) struct Home {
     /// Forked tasks' orchestrators on this machine, by task id.
     forks: HashMap<String, Orch>,
     pub tasks: Vec<HomeTask>,
+    /// The "what changed" cards in the conductor's chat, oldest first (kept as `home.changes`).
+    pub(super) changes: Vec<ChangeCard>,
     pub(super) loaded: bool,
     /// The thread the Home chat shows: None for the conductor, else the task drilled into.
     pub thread: Option<String>,
@@ -751,6 +757,7 @@ impl Root {
         let s = self.state.read(cx);
         self.home.tasks = s.rest.get("home").and_then(|h| serde_json::from_value(h["tasks"].clone()).ok()).unwrap_or_default();
         self.home.models = s.rest.get("home").and_then(|h| serde_json::from_value(h["models"].clone()).ok()).unwrap_or_default();
+        self.home.changes = s.rest.get("home").and_then(|h| serde_json::from_value(h["changes"].clone()).ok()).unwrap_or_default();
         // Panes that closed while winfer was off.
         let live: HashSet<String> = s.workspaces.iter().flat_map(|w| w.panes.iter().map(|p| p.id.clone())).collect();
         for t in &mut self.home.tasks {
@@ -881,10 +888,88 @@ impl Root {
         if changed {
             t.updated = now_secs();
             self.save_home(cx);
+            if stage == Some(Stage::Ready) {
+                // Before settling: a task with nothing left to merge is removed there.
+                self.post_change_card(id, None, cx);
+            }
             self.settle_home_tasks(cx);
             cx.notify();
         }
         changed
+    }
+
+    /// Adds a "what changed" card for the task's worktrees to the conductor's chat, once git (off
+    /// the UI thread) found changes. `anchor`: the event it follows; None: the latest message.
+    fn post_change_card(&mut self, task_id: &str, anchor: Option<String>, cx: &mut Context<Self>) {
+        let anchor = anchor.or_else(|| {
+            let items = &self.home.conductor.as_ref()?.model.read(cx).state.items;
+            items.iter().rev().find_map(|i| match i {
+                Item::User { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        });
+        let (Some(anchor), Some(t)) = (anchor, self.task(task_id)) else { return };
+        let s = self.state.read(cx);
+        let live: Vec<_> = t.panes.iter().filter_map(|p| s.pane(p)).filter(|p| p.remote.is_none()).filter_map(|p| p.worktree.as_ref()).collect();
+        let mut worktrees: Vec<(String, Option<String>)> = Vec::new();
+        for path in live.iter().map(|w| &w.path).chain(&t.worktrees) {
+            if !worktrees.iter().any(|(p, _)| p == path) {
+                let base = s.workspaces.iter().flat_map(|w| &w.panes).filter_map(|p| p.worktree.as_ref()).find(|w| w.path == *path).map(|w| w.base.clone());
+                worktrees.push((path.clone(), base));
+            }
+        }
+        if worktrees.is_empty() {
+            return;
+        }
+        let title = if t.name.is_empty() { super::home_nav::one_line(&t.goal) } else { t.name.clone() };
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let mut card = ChangeCard { id: format!("{}-{ms}", t.id), anchor, task_id: t.id.clone(), task: t.number, title: title.chars().take(120).collect(), ..Default::default() };
+        let dir = crate::backend::app().path().app_data_dir().ok().map(|d| d.join("change-diffs"));
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async move {
+                let (summary, patch) = change_summary::summarize(&worktrees)?;
+                card.summary = summary;
+                card.patch = dir.and_then(|dir| {
+                    let file = dir.join(format!("task-{}-{ms}.diff", card.task));
+                    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, patch)).ok()?;
+                    Some(file.to_string_lossy().into_owned())
+                });
+                Some(card)
+            });
+            if let Some(card) = found.await {
+                let _ = this.update(cx, |this, cx| this.add_change_card(card, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The same changes reported again (finished, then ready) move the card down instead.
+    fn add_change_card(&mut self, card: ChangeCard, cx: &mut Context<Self>) {
+        let mut dropped: Vec<ChangeCard> = Vec::new();
+        self.home.changes.retain(|c| {
+            let same = c.task_id == card.task_id && c.summary == card.summary;
+            if same {
+                dropped.push(c.clone());
+            }
+            !same
+        });
+        self.home.changes.push(card);
+        let over = self.home.changes.len().saturating_sub(MAX_CHANGE_CARDS);
+        dropped.extend(self.home.changes.drain(..over));
+        for patch in dropped.into_iter().filter_map(|c| c.patch) {
+            let _ = std::fs::remove_file(patch);
+        }
+        let changes = serde_json::to_value(&self.home.changes).unwrap_or_default();
+        self.update_state(cx, |s| {
+            let entry = s.rest.entry("home".to_string()).or_insert_with(|| json!({}));
+            if entry.is_object() {
+                entry["changes"] = changes;
+            }
+        });
+        if let Some(view) = self.home.views.get(CONDUCTOR) {
+            view.update(cx, |v, cx| v.set_changes(&self.home.changes, cx));
+        }
+        cx.notify();
     }
 
     // ---- orchestrator sessions ----
@@ -1570,6 +1655,8 @@ impl Root {
         };
         o.owned.retain(|id, _| s.pane(id).is_some());
         let mut events = Vec::new();
+        // Light tasks whose agent just finished, with the event that says so.
+        let mut finished_light: Vec<(String, String)> = Vec::new();
         for (id, watch) in o.owned.iter_mut() {
             let Some(pane) = s.pane(id) else { continue };
             let Some(what) = watch.tick(pane.status) else { continue };
@@ -1581,7 +1668,16 @@ impl Root {
             let place = if conductor { address(ws, id) } else { format!("pane {}", numbered(ws).iter().position(|p| p == id).map_or(0, |n| n + 1)) };
             let task = conductor.then(|| tasks.iter().find(|t| t.panes.contains(id))).flatten();
             let message = questions.get(id).or_else(|| s.status_messages.get(id)).map(String::as_str);
-            events.push(pane_event(task, &place, &s.provider_name(&pane.provider), pane.worktree.as_ref().map(|t| t.branch.as_str()), what, message));
+            let event = pane_event(task, &place, &s.provider_name(&pane.provider), pane.worktree.as_ref().map(|t| t.branch.as_str()), what, message);
+            if what == "finished"
+                && let Some(t) = task.filter(|t| t.mode == TaskMode::Light)
+            {
+                finished_light.push((t.id.clone(), event.clone()));
+            }
+            events.push(event);
+        }
+        for (task, event) in finished_light {
+            self.post_change_card(&task, Some(event), cx);
         }
         events
     }
