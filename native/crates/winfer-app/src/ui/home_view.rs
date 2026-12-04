@@ -280,7 +280,7 @@ impl Root {
             .when(!picked, |d| d.text_color(c.fg).font_weight(FontWeight::MEDIUM))
             .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(None), cx)))
             .child(div().flex_shrink_0().child(t.title()))
-            .child(div().min_w_0().max_w(px(320.0)).truncate().text_color(if picked { c.subtle } else { c.muted }).font_weight(FontWeight::NORMAL).child(home_nav::one_line(&t.goal)));
+            .child(div().min_w_0().max_w(px(320.0)).truncate().text_color(if picked { c.subtle } else { c.muted }).font_weight(FontWeight::NORMAL).child(if t.name.trim().is_empty() { home_nav::one_line(&t.goal) } else { t.name.trim().to_string() }));
         let crumbs = div().flex().items_center().gap_0p5().min_w_0().overflow_hidden().child(home_crumb).child(sep()).child(task_crumb).when(picked, |d| {
             let status = match &who {
                 Who::Pane(id) => self.state.read(cx).pane(id).map(|p| p.status).unwrap_or_default(),

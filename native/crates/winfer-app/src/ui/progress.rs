@@ -12,6 +12,8 @@ use winfer_backend::{llm, worktree};
 
 const NAMING: &str = "You name a coding agent's session for a list of sessions, like a short issue title. Given the user's first message to the agent, reply with a title of 2 to 6 words summarizing the goal of the work, e.g. \"Fix login redirect loop\", \"Persist session titles\", \"Dark mode for settings\". Describe the work, don't quote or paraphrase the message: no filler (please, I noticed, can you), no trailing punctuation, no quotes. Reply with the title only.";
 
+const TASK_NAMING: &str = "You name a task on a list of a developer's tasks, like a short issue title. Given the task's goal, reply with a title of 2 to 5 words saying what the task achieves, e.g. \"Fix login redirect loop\", \"CSV export for reports\", \"Summarize quizzy project\". No filler (demo, please, task), no trailing punctuation, no quotes. Reply with the title only.";
+
 const SYSTEM: &str = "You estimate how far a coding agent is with its current task, from the task and the agent's recent terminal output. Evidence: its plan or todo list (count checked items), files it edited, tests or builds it ran and their results, what it says it is doing. 100 only when the task is complete and the agent stopped; exploring and planning is early (5–20), implementing is the middle, testing and fixing is late. An agent that stopped to ask a question or wait for approval isn't done. If the output shows no work on the task yet, answer 0. Reply with JSON only: {\"percent\": <integer 0-100>, \"step\": \"<what it is doing now, max 8 words>\", \"title\": \"<the task, max 6 words>\"}.";
 
 #[derive(Default)]
@@ -21,6 +23,8 @@ pub(super) struct ProgressUi {
     seq: u64,
     /// The task each pane was last named from, so a failed naming isn't retried every second.
     named_from: HashMap<String, String>,
+    /// Home tasks already sent for naming (a failed naming isn't retried every second).
+    named_tasks: std::collections::HashSet<String>,
     seconds: u64,
     sessions_key: String,
     /// The Sessions panel's filter: all, working, needs you, done.
@@ -84,7 +88,9 @@ impl Root {
         // A paired machine's tiles keep the titles that machine gives them (naming them here would
         // spend this machine's model on another machine's sessions).
         // Local-only panes aren't named or estimated by the writing model.
-        let unnamed: Vec<(String, String, Option<String>)> = s.all_panes().filter(|p| p.remote.is_none() && !p.local_only).filter_map(|p| {
+        // Grouped by task, the orchestrator's name for its agent is the pane's (see `pane_label`).
+        let by_task = s.groups_by_task();
+        let unnamed: Vec<(String, String, Option<String>)> = s.all_panes().filter(|p| p.remote.is_none() && !p.local_only && !(by_task && p.orchestrator_title.is_some())).filter_map(|p| {
             let progress = s.progress.get(&p.id)?;
             Some((p.id.clone(), progress.task.clone()?, progress.title.clone()))
         }).collect();
@@ -106,6 +112,14 @@ impl Root {
                 continue;
             }
             self.name_session(id, task, title, cx);
+        }
+        // Grouped by task, Home's open tasks get a short name for their sidebar row.
+        if by_task {
+            let due: Vec<(String, String)> = self.home.tasks.iter().filter(|t| t.stage.open() && t.name.is_empty() && !self.progress_ui.named_tasks.contains(&t.id)).map(|t| (t.id.clone(), t.goal.clone())).collect();
+            for (id, goal) in due {
+                self.progress_ui.named_tasks.insert(id.clone());
+                self.name_task(id, goal, cx);
+            }
         }
         self.progress_ui.seconds += 1;
         if self.progress_ui.seconds % 5 != 0 || !self.progress_on(cx) {
@@ -164,6 +178,23 @@ impl Root {
                         s.patch_progress(&id, |p| p.title = Some(title.clone()));
                     }
                 });
+            });
+        })
+        .detach();
+    }
+
+    /// Names a Home task from its goal, like a session (its sidebar row shows it).
+    fn name_task(&mut self, id: String, goal: String, cx: &mut Context<Self>) {
+        let Some((provider, model)) = self.llm_provider(cx) else { return };
+        let system = format!("{TASK_NAMING} Write it in {}.", reply_language(&goal));
+        let first: String = goal.chars().take(2000).collect();
+        cx.spawn(async move |this, cx| {
+            let answer = compose(provider, model, system, format!("Task goal:\n{first}"), true).await;
+            let _ = this.update(cx, |this, cx| {
+                let Ok(answer) = answer else { return };
+                if let Some(name) = clean_title(&answer).filter(|t| !wrong_script(t, &goal)) {
+                    this.name_home_task(&id, name, cx);
+                }
             });
         })
         .detach();

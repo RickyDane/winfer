@@ -585,6 +585,8 @@ impl Root {
                 };
                 let opts = AddPane {
                     task_goal,
+                    // The name the spawning agent gives it (its orchestrator's, for a task's agents).
+                    orchestrator_title: a["title"].as_str().map(str::to_string),
                     workspace_id: Some(ws.id.clone()),
                     prompt: a["prompt"].as_str().map(str::to_string),
                     worktree: a["worktree"].as_bool(),

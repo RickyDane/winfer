@@ -8,7 +8,7 @@ use super::menu::MenuItem;
 use super::review::ReviewStatus;
 use super::*;
 use super::home::{HomeTask, Stage};
-use crate::model::{AppState, Overlay, Workspace};
+use crate::model::{AppState, Overlay, SIDEBAR_GROUP, Workspace};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use std::collections::HashSet;
@@ -229,8 +229,6 @@ fn reveal_label() -> &'static str {
 // Tasks-first grouping: an expanded workspace lists Home's open tasks, each with its agents
 // folded away, and the panes of no task under "Other agents".
 
-/// The `ui` group the sidebar keeps its own settings in.
-const SIDEBAR_GROUP: &str = "sidebar";
 
 /// How an expanded workspace lists its panes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -244,10 +242,7 @@ pub(super) enum SidebarGrouping {
 
 impl SidebarGrouping {
     pub fn read(s: &AppState) -> Self {
-        match s.rest.get(SIDEBAR_GROUP).and_then(|g| g.get("grouping")).and_then(Value::as_str) {
-            Some("agents") => Self::Agents,
-            _ => Self::Tasks,
-        }
+        if s.groups_by_task() { Self::Tasks } else { Self::Agents }
     }
 
     pub fn write(self, s: &mut AppState) {
@@ -370,6 +365,21 @@ pub(super) fn task_focus_target<'a>(panes: &[&'a Pane]) -> Option<&'a Pane> {
         .find(|p| p.status == AgentStatus::NeedsInput)
         .or_else(|| agents().find(|p| p.status == AgentStatus::Working))
         .or_else(|| panes.last().copied())
+}
+
+/// A task row's two lines: its smart name over "Task N · goal", or "Task N" over its goal until
+/// it has a name.
+pub(super) fn task_row_labels(t: &HomeTask) -> (String, String) {
+    if t.name.trim().is_empty() {
+        (t.title(), short_goal(&t.goal))
+    } else {
+        (t.name.trim().to_string(), format!("{} · {}", t.title(), short_goal(&t.goal)))
+    }
+}
+
+/// The key a task's name animates under (smart naming's dust swap), apart from pane ids.
+pub(super) fn task_swap_key(id: &str) -> String {
+    format!("task:{id}")
 }
 
 /// The count on a collapsed workspace: its open tasks, else its agents, else its panes.
@@ -696,9 +706,12 @@ impl Root {
         };
         let target = task_focus_target(&g.panes).map(|p| p.id.clone());
         let step = target.as_ref().and_then(|id| s.progress.get(id)).and_then(|e| e.step.clone());
+        let (label, detail) = task_row_labels(t);
         // A task no local workspace shows (another machine's): where it runs goes first.
-        let goal = if t.machine.is_some() { format!("{} · {}", t.workspace, short_goal(&t.goal)) } else { short_goal(&t.goal) };
-        let mut tip = vec![format!("{} · {}", t.title(), t.goal.chars().take(300).collect::<String>().trim()), format!("Stage: {stage}")];
+        let goal = if t.machine.is_some() { format!("{} · {detail}", t.workspace) } else { detail };
+        let full_goal = t.goal.chars().take(300).collect::<String>().trim().to_string();
+        let mut tip = if t.name.trim().is_empty() { vec![format!("{} · {full_goal}", t.title())] } else { vec![format!("{} · {}", t.title(), t.name.trim()), full_goal] };
+        tip.push(format!("Stage: {stage}"));
         tip.push(match g.panes.len() {
             0 => "No agents here yet".into(),
             n => format!("Agents: {n}"),
@@ -741,7 +754,7 @@ impl Root {
             .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(8.0)).rounded_full().bg(status_color(dot, &c))))
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
-                    .child(div().flex_1().min_w_0().truncate().when(focused, |d| d.font_weight(FontWeight::MEDIUM)).child(t.title()))
+                    .child(div().flex_1().min_w_0().truncate().when(focused, |d| d.font_weight(FontWeight::MEDIUM)).child(super::title_swap::title("side", &task_swap_key(&t.id), &label)))
                     .child(div().flex_shrink_0().text_size(px(10.5)).text_color(tone).child(stage))
                     .children(chevron))
                 .when(!goal.is_empty(), |d| d.child(div().truncate().line_height(px(13.0)).text_size(px(11.0)).text_color(c.subtle).child(goal))))
@@ -1285,7 +1298,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
-        task_focus_target, task_row_state, toggle_expanded, workspace_tooltip,
+        task_focus_target, task_row_labels, task_row_state, task_swap_key, toggle_expanded, workspace_tooltip,
     };
     use super::super::home::{HomeTask, Stage};
     use serde_json::json;
@@ -1381,6 +1394,16 @@ mod tests {
         assert_eq!(task_focus_target(&[&b.clone(), &a, &sh]).map(|p| p.id.as_str()), Some("b"));
         assert_eq!(task_focus_target(&[&a, &sh]).map(|p| p.id.as_str()), Some("sh"));
         assert!(task_focus_target(&[]).is_none());
+    }
+
+    #[test]
+    fn a_named_task_shows_its_name_over_its_number_and_goal() {
+        let mut t = task("t1", 1, Stage::Running, &[]);
+        t.goal = "Demo: summarize the quizzy project and its open issues".into();
+        assert_eq!(task_row_labels(&t), ("Task 1".to_string(), "Demo: summarize the quizzy project and its open issues".to_string()));
+        t.name = "Summarize quizzy project".into();
+        assert_eq!(task_row_labels(&t), ("Summarize quizzy project".to_string(), "Task 1 · Demo: summarize the quizzy project and its open issues".to_string()));
+        assert_ne!(task_swap_key("p1"), "p1");
     }
 
     #[test]
