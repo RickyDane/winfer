@@ -15,6 +15,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use winfer_core::change_summary::{ChangeCard, shorten_path};
 
 /// Runs this many events or more fold into one summary row.
 const FOLD: usize = 3;
@@ -35,7 +36,7 @@ fn is_silent_row(row: &DisplayRow, items: &[Item]) -> bool {
 fn says_something(rows: &[DisplayRow], items: &[Item]) -> bool {
     rows.iter().any(|r| match r {
         DisplayRow::Item(i) => matches!(items.get(*i), Some(Item::Text { .. } | Item::Notice { .. } | Item::Handoff { .. })) && !is_silent_row(r, items),
-        DisplayRow::Report { .. } | DisplayRow::Working => true,
+        DisplayRow::Report { .. } | DisplayRow::Changes { .. } | DisplayRow::Working => true,
         DisplayRow::WorkGroup { active, .. } => *active,
         DisplayRow::Events { .. } => true,
     })
@@ -91,6 +92,78 @@ pub(super) fn fold(items: &[Item], rows: Vec<DisplayRow>) -> Vec<DisplayRow> {
     }
     flush(&mut run, &mut out);
     out
+}
+
+/// Puts each change card after the turn of the last message containing its anchor.
+pub(super) fn place_changes(items: &[Item], mut rows: Vec<DisplayRow>, cards: &[Rc<ChangeCard>]) -> Vec<DisplayRow> {
+    for card in cards.iter().filter(|c| !c.anchor.is_empty()) {
+        let user = |i: &Item| matches!(i, Item::User { .. });
+        let Some(from) = items.iter().rposition(|i| matches!(i, Item::User { text, .. } if text.contains(&card.anchor))) else { continue };
+        let end = items.iter().skip(from + 1).position(user).map_or(items.len(), |n| from + 1 + n);
+        let at = rows.iter().position(|r| match r {
+            DisplayRow::Item(i) => *i >= end,
+            DisplayRow::Events { events, .. } => events.first().is_some_and(|e| e.0 >= end),
+            DisplayRow::WorkGroup { start, .. } => *start >= end,
+            DisplayRow::Report { items, .. } => items.first().is_some_and(|i| *i >= end),
+            DisplayRow::Changes { .. } | DisplayRow::Working => false,
+        });
+        rows.insert(at.unwrap_or(rows.len()), DisplayRow::Changes { key: format!("chg-{}", card.id), card: card.clone() });
+    }
+    rows
+}
+
+/// Longest file path a change card shows before cutting its front.
+const PATH_CHARS: usize = 44;
+
+fn counts(env: &Env, added: u64, deleted: u64) -> Div {
+    div().flex().flex_shrink_0().gap_1()
+        .child(div().text_color(env.c.success).child(format!("+{added}")))
+        .child(div().text_color(env.c.danger).child(format!("−{deleted}")))
+}
+
+/// A task's "what changed" card: one line, and its biggest files and the full diff on demand.
+pub(super) fn changes_card(env: &Env, key: &str, card: &ChangeCard) -> AnyElement {
+    let c = env.c;
+    let s = &card.summary;
+    let open = env.open(key, false);
+    let toggled = env.toggled.get(key).copied();
+    let (view, k) = (env.view.clone(), key.to_string());
+    let files = s.files();
+    let head = div().w_full().flex().items_center().gap_2().px_2p5().pt_2()
+        .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(c.success))
+        .child(link(env, format!("{key}-task"), format!("Task {}", card.task), format!("winfer://task/{}", card.task), true))
+        .child(div().min_w_0().truncate().text_color(c.fg).child(card.title.clone()))
+        .child(div().flex_1())
+        .child(div().flex().flex_shrink_0().gap_1().text_size(px(11.5 * env.scale)).text_color(c.muted)
+            .child(format!("{files} file{} ·", if files == 1 { "" } else { "s" }))
+            .child(counts(env, s.insertions, s.deletions)));
+    let disclosure = div().id(SharedString::from(format!("{key}-more"))).w_full().flex().items_center().gap_1p5().px_2p5().pt_1().pb_2().cursor_pointer().text_size(px(11.5 * env.scale)).text_color(c.subtle).hover(move |d| d.text_color(c.muted))
+        .on_click(move |_, _, cx| {
+            let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
+        })
+        .child(toggle_chevron(key, open, toggled, c.subtle))
+        .child(format!("{} edited · {} added · {} deleted — {} files", s.edited, s.added, s.deleted, if open { "hide" } else { "show" }));
+    let wrap = div().w_full().flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised).overflow_hidden().text_size(px(12.5 * env.scale))
+        .child(head)
+        .child(disclosure);
+    let wrap = wrap.when(open || matches!(toggled, Some((_, false))), |d| {
+        let rows = s.top.iter().map(|f| {
+            div().w_full().flex().gap_2()
+                .child(div().min_w_0().truncate().text_color(c.muted).child(shorten_path(&f.path, PATH_CHARS)))
+                .child(div().flex_1())
+                .child(match f.lines {
+                    Some((a, d)) => counts(env, a, d),
+                    None => div().flex_shrink_0().text_color(c.subtle).child("bin"),
+                })
+        });
+        let more = files.saturating_sub(s.top.len());
+        let body = div().w_full().flex().flex_col().gap_0p5().pl(px(28.0)).pr_2p5().pb_2().text_size(px(11.5 * env.scale))
+            .child(div().w_full().flex().flex_col().gap_0p5().font_family(env.mono.clone()).children(rows))
+            .when(more > 0, |d| d.child(div().text_color(c.subtle).child(format!("+ {more} more"))))
+            .children(card.patch.clone().map(|p| div().flex().pt_1().child(link(env, format!("{key}-diff"), "Open full diff →".into(), p, false))));
+        d.child(toggle_body(key, toggled, body))
+    });
+    enter(env, key, div().w_full().py_1().child(wrap))
 }
 
 /// "2 done · 1 needs input · 1 error" for a folded run.
@@ -485,6 +558,16 @@ mod tests {
     }
     fn rows(items: &[Item]) -> Vec<DisplayRow> {
         fold(items, super::super::code_view::build_display_rows(items, false, true))
+    }
+
+    #[test]
+    fn change_cards_follow_their_turn() {
+        let items = [user("u0", "[winfer] Task 1 · a/1 (c) finished."), said("t0", "done"), user("u1", "thanks"), said("t1", "sure")];
+        let card = |anchor: &str| Rc::new(winfer_core::change_summary::ChangeCard { id: anchor.into(), anchor: anchor.into(), ..Default::default() });
+        let out = super::place_changes(&items, rows(&items), &[card("Task 1 · a/1 (c) finished."), card("gone")]);
+        let at = out.iter().position(|r| matches!(r, DisplayRow::Changes { .. })).expect("placed");
+        assert_eq!(out.iter().filter(|r| matches!(r, DisplayRow::Changes { .. })).count(), 1);
+        assert_eq!(out[at + 1], DisplayRow::Item(2));
     }
 
     #[test]
