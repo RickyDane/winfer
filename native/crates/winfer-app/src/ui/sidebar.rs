@@ -1,7 +1,7 @@
 //! The sidebar (port of `src/features/workspaces/Sidebar.tsx`, `ActivityFeed.tsx`,
 //! `sidebarMenus.ts` and `sidebarTooltips.ts`), Graphite layout: search and the Sessions ·
-//! Review · History control, agents that need you, the workspaces with their sessions, the
-//! "Latest" feed and the footer. Collapsed, it is a 60 px icon rail.
+//! Review · History control, agents that need you, the workspaces with their sessions and the
+//! footer. Collapsed, it is a 60 px icon rail.
 
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::menu::MenuItem;
@@ -40,7 +40,6 @@ pub(super) struct SidebarUi {
     /// The rename field is drawn in the pane header, not the sidebar row (never both: one input can't be focused twice in a frame).
     pub rename_in_header: bool,
     show_archived: HashSet<String>,
-    feed_expanded: bool,
     listings: HashMap<String, Option<Vec<Value>>>,
     pending: HashSet<String>,
 }
@@ -1141,13 +1140,11 @@ impl Root {
             sec
         });
         let connected = self.render_connected(c, cx);
-        let feed = self.render_activity_feed(&active_ws, c, cx);
         let footer = self.render_sidebar_footer(false, &settings_tip, c, cx);
         let width = px(self.state.read(cx).sidebar_width as f32);
         div().w(width).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel)
             .child(top)
             .child(div().id("sidebar-list").flex_1().min_h_0().overflow_y_scroll().px_2().pb_3().children(needs).child(label).child(list).children(elsewhere).children(connected))
-            .children(feed)
             .child(footer)
     }
 
@@ -1335,42 +1332,6 @@ impl Root {
             .child(top)
             .child(div().id("sidebar-rail-list").flex_1().min_h_0().overflow_y_scroll().child(body))
             .child(footer)
-    }
-
-    /// "Latest": what agents and you did recently in this workspace.
-    fn render_activity_feed(&self, workspace: &str, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
-        let s = self.state.read(cx);
-        let events: Vec<_> = s.activity.iter().filter(|e| e.workspace_id == workspace).collect();
-        if events.is_empty() {
-            return None;
-        }
-        let expanded = self.sidebar.feed_expanded;
-        let shown = events.iter().take(if expanded { 40 } else { 4 });
-        let mut rows = div().id("activity-rows").flex().flex_col().when(expanded, |d| d.max_h(px(288.0)).overflow_y_scroll());
-        for e in shown {
-            let at = e.at.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64);
-            let text = e.text.clone();
-            rows = rows.child(
-                div().id(SharedString::from(format!("activity-{}", e.id))).flex().items_start().gap_2().rounded_md().px_2().py_1p5().text_size(px(12.0))
-                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
-                    .child(div().mt(px(3.0)).size(px(10.0)).flex_shrink_0().rounded_full().bg(if e.provider.is_some() { c.accent } else { c.border_strong }))
-                    .child(div().flex_1().text_color(c.muted).line_clamp(2).child(e.text.clone()))
-                    .child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child(super::dialogs::relative_time(at))),
-            );
-        }
-        let more = events.len() > 4;
-        Some(
-            div().mx_2().pt_2().pb_1().border_t_1().border_color(c.border)
-                .child(div().flex().items_center().justify_between().pr_1().pl_2p5().pb_1()
-                    .child(div().text_size(px(10.5)).text_color(c.subtle).child("LATEST"))
-                    .when(more, |d| d.child(div().id("feed-toggle").text_size(px(11.0)).text_color(c.accent).cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar.feed_expanded = !this.sidebar.feed_expanded;
-                            cx.notify();
-                        }))
-                        .child(if expanded { "Show less" } else { "View all" }))))
-                .child(rows),
-        )
     }
 }
 
