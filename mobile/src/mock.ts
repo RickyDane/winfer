@@ -468,8 +468,10 @@ export class MockClient extends BaseClient {
         this.apply(reply);
         return reply;
       }
+      case "upload":
+        return { t: "ack", id, ok: true, received: msg.offset + Math.floor((msg.data.length * 3) / 4) };
       case "send":
-        this.push(msg.paneId, { role: "user", text: msg.text });
+        this.push(msg.paneId, { role: "user", text: [msg.text, ...(msg.files ?? []).map((f) => `@"/tmp/winfer-code/uploads/${f.key}/${f.name}"`)].filter(Boolean).join("\n") });
         this.update(msg.paneId, { status: "working", message: null, request: null });
         this.finishLater(msg.paneId, `Got it — "${msg.text.slice(0, 40)}". Done.`);
         return { t: "ack", id, ok: true };

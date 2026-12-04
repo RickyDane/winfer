@@ -120,6 +120,38 @@ describe("mobile bridge", () => {
     expect(sent()[2].msg).toMatchObject({ t: "ack", id: "4", ok: false });
   });
 
+  it("saves the phone's uploads and sends them as mentions", async () => {
+    h.invoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "upload_chunk") return { received: 4 };
+      if (cmd === "upload_mentions") return `${(args as { text: string }).text}\n@"/tmp/winfer-code/uploads/k/Spec 1.zip"`;
+      return null;
+    });
+    try {
+      const chunk = { t: "upload", id: "u1", paneId: "p1", key: "0123456789abcdef", name: "Spec 1.zip", offset: 0, size: 4, data: "UEsDBA==", last: true };
+      request(chunk);
+      await flush();
+      expect(h.invoke).toHaveBeenCalledWith("upload_chunk", { args: chunk });
+      expect(sent()[0].msg).toEqual({ t: "ack", id: "u1", ok: true, received: 4 });
+      request({ t: "send", id: "u2", paneId: "p1", text: " read this ", files: [{ key: "0123456789abcdef", name: "Spec 1.zip" }] });
+      await flush();
+      expect(h.invoke).toHaveBeenCalledWith("upload_mentions", { text: "read this", files: [{ key: "0123456789abcdef", name: "Spec 1.zip" }] });
+      expect(h.execute).toHaveBeenCalledWith({ type: "pane.sendText", target: { id: "p1" }, text: 'read this\n@"/tmp/winfer-code/uploads/k/Spec 1.zip"', submit: true });
+      expect(sent()[1].msg).toEqual({ t: "ack", id: "u2", ok: true });
+      // A file that didn't arrive fails the message; nothing is typed.
+      h.execute.mockClear();
+      h.invoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "upload_mentions") throw "Spec 1.zip didn't arrive here; send it again.";
+        return null;
+      });
+      request({ t: "send", id: "u3", paneId: "p1", text: "again", files: [{ key: "0123456789abcdef", name: "Spec 1.zip" }] });
+      await flush();
+      expect(h.execute).not.toHaveBeenCalled();
+      expect(sent().at(-1)!.msg).toEqual({ t: "ack", id: "u3", ok: false, error: "Spec 1.zip didn't arrive here; send it again." });
+    } finally {
+      h.invoke.mockImplementation(async () => null);
+    }
+  });
+
   it("reads the thread from the session, else the screen", async () => {
     h.screen = "❯ hello";
     request({ t: "thread.get", id: "5", paneId: "p1" });

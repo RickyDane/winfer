@@ -639,6 +639,16 @@ impl Root {
                 return self.on_phone_panel(&device, &kind, &req, reply, cx);
             }
         }
+        // A phone's attached file, a chunk at a time (machines send theirs with `file.call`).
+        if kind == "upload" {
+            std::thread::spawn(move || {
+                reply(match winfer_backend::uploads::handle(&req) {
+                    Ok(v) => json!({ "t": "ack", "ok": true, "received": v["received"] }),
+                    Err(e) => json!({ "t": "ack", "ok": false, "error": e }),
+                })
+            });
+            return;
+        }
         if kind == "panes.get" {
             let mut all = self.mobile_mirror(cx);
             all["t"] = json!("panes");
@@ -725,6 +735,11 @@ impl Root {
                 self.mobile_thread(pane, limit, reply, cx)
             }
             "send" => {
+                // Files the phone uploaded first go with the text as `@"path"` mentions.
+                let text = match winfer_backend::uploads::mention_files(&text, &req["files"]) {
+                    Ok(text) => text,
+                    Err(e) => return reply(json!({ "t": "ack", "ok": false, "error": e })),
+                };
                 if text.is_empty() {
                     return reply(json!({ "t": "ack", "ok": false, "error": "Nothing to send." }));
                 }

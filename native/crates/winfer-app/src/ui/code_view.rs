@@ -803,9 +803,10 @@ impl CodeView {
         if t.is_empty() && model.read(cx).attachments.is_empty() {
             return;
         }
-        let effect = model.update(cx, |m, cx| m.run(&t, cx));
+        // Cleared first: a message that can't go yet (its files still uploading) comes back into it.
         self.set_input("", window, cx);
         self.model.update(cx, |m, _| m.set_draft(String::new()));
+        let effect = model.update(cx, |m, cx| m.run(&t, cx));
         if let Some(Effect::Copy(text)) = effect {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.model.update(cx, |m, cx| {
@@ -3225,6 +3226,10 @@ impl CodeView {
         let st = &m.state;
         let busy = st.busy;
         let attachments = m.attachments.clone();
+        let uploading = m.uploading.map(|(sent, total)| {
+            let machine = m.remote_peer.as_deref().and_then(crate::connect::peer_name).unwrap_or_else(|| "the other machine".into());
+            (machine, if total > 0 { (sent as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 })
+        });
         let animate_send = self.app.read(cx).rest.get("codeWeb").and_then(|v| v["sendAnimation"].as_bool()).unwrap_or(true);
         // Fast mode: the model's fast twin, on the backends that list one (Codex, Cursor, Anthropic API).
         // Codex lists a twin only for models with a fast tier; the button still shows on every Codex
@@ -3389,6 +3394,14 @@ impl CodeView {
         } else {
             card.border_1().rounded_2xl()
         };
+        if let Some((machine, done)) = uploading {
+            // The last message's files on their way to the machine the chat runs on.
+            card = card.child(
+                div().w_full().px_3().pt_2().flex().flex_col().gap_1().debug_selector(|| "cw-uploading".to_string())
+                    .child(div().text_xs().text_color(c.muted).child(format!("Sending files to {machine}… {}%", (done * 100.0).round() as u32)))
+                    .child(div().h(px(3.0)).w_full().rounded_full().bg(c.hover).child(div().h_full().rounded_full().bg(c.accent).w(relative(done)))),
+            );
+        }
         if !attachments.is_empty() {
             let thumb_sz = if lay.compact_v { 40.0 } else { 48.0 };
             let chip_max = if lay.tight_x { 150.0 } else { 220.0 };

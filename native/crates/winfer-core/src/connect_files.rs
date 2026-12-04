@@ -12,6 +12,8 @@ use std::process::{Command, Output};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::code::state::Attachment;
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ENTRIES: usize = 1000;
 /// Biggest text file served over Connect (matches `src-tauri/src/files.rs`).
@@ -287,6 +289,7 @@ pub fn handle(msg: &Value) -> Result<Value, String> {
             msg["roots"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()),
         ),
         "git_show" => handle_git_show(msg["path"].as_str().unwrap_or_default()),
+        "upload" => winfer_backend::uploads::handle(msg),
         other => Err(format!("Unknown file op: {other}")),
     }
 }
@@ -475,9 +478,166 @@ fn handle_git_show(path: &str) -> Result<Value, String> {
     }
 }
 
+// ---- sending files to a paired machine (attachments for a chat that runs there) ----
+
+/// Chunk size for files sent to a paired machine: each is one `file.call`, well inside its
+/// timeout on a slow link.
+const UPLOAD_CHUNK: usize = 2 * 1024 * 1024;
+
+/// The error for an upload `peer` refused: a machine whose winfer predates uploads says so plainly.
+pub fn upload_error(machine: &str, error: String) -> String {
+    // Only the explicit refusal: a timeout is as likely a slow link as an old machine.
+    if error.starts_with("Unknown file op") {
+        format!("{machine} needs a newer winfer to receive attached files. Update it, then send again.")
+    } else {
+        error
+    }
+}
+
+/// Sends the attachments that are local files (`path`) to paired machine `peer`; returns them
+/// pointing at the copies there. Inline ones (pasted images, data) go as they are. `progress`
+/// gets (bytes sent, bytes in all).
+pub async fn upload_attachments(peer: &str, attachments: Vec<Attachment>, progress: impl FnMut(u64, u64)) -> Result<Vec<Attachment>, String> {
+    let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "The other machine".into());
+    send_attachments(attachments, progress, |args| call(peer, "upload", args)).await.map_err(|e| upload_error(&machine, e))
+}
+
+/// [`upload_attachments`] over any transport: `send` carries one `upload` request and answers it.
+pub async fn send_attachments<F, Fut>(attachments: Vec<Attachment>, mut progress: impl FnMut(u64, u64), mut send: F) -> Result<Vec<Attachment>, String>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    use winfer_backend::uploads;
+    // Every file checked before any is sent: a message goes with all of them or none.
+    let mut sizes = Vec::with_capacity(attachments.len());
+    for a in &attachments {
+        let Some(path) = &a.path else {
+            sizes.push(0);
+            continue;
+        };
+        let meta = std::fs::metadata(path).map_err(|e| format!("Can't read {}: {e}", a.name))?;
+        if !meta.is_file() {
+            return Err(format!("{} isn't a file.", a.name));
+        }
+        if meta.len() > uploads::MAX_FILE {
+            return Err(uploads::too_big(&a.name, meta.len()));
+        }
+        sizes.push(meta.len());
+    }
+    let total: u64 = sizes.iter().sum();
+    let mut sent = 0u64;
+    progress(0, total);
+    let mut out = Vec::with_capacity(attachments.len());
+    for (mut a, size) in attachments.into_iter().zip(sizes) {
+        let Some(path) = a.path.clone() else {
+            out.push(a);
+            continue;
+        };
+        let mut file = std::fs::File::open(&path).map_err(|e| format!("Can't read {}: {e}", a.name))?;
+        let key = uploads::new_key();
+        let mut offset = 0u64;
+        let remote = loop {
+            let len = UPLOAD_CHUNK.min((size - offset) as usize);
+            let mut buf = vec![0u8; len];
+            file.read_exact(&mut buf).map_err(|e| format!("Can't read {}: {e}", a.name))?;
+            let last = offset + len as u64 == size;
+            let data = base64::engine::general_purpose::STANDARD.encode(&buf);
+            let answer = send(json!({ "key": key, "name": a.name, "offset": offset, "size": size, "data": data, "last": last })).await?;
+            offset += len as u64;
+            sent += len as u64;
+            progress(sent, total);
+            if last {
+                break answer["path"].as_str().map(str::to_string).ok_or_else(|| format!("The other machine didn't say where it saved {}.", a.name))?;
+            }
+        };
+        a.path = Some(remote);
+        out.push(a);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback(mut args: Value) -> std::future::Ready<Result<Value, String>> {
+        args["op"] = json!("upload");
+        std::future::ready(handle(&args))
+    }
+
+    #[test]
+    fn uploads_attachments_and_points_them_at_the_copies() {
+        let dir = std::env::temp_dir().join(format!("winfer-upload-src-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Bigger than a chunk, a name with spaces and letters beyond ASCII.
+        let name = "Spec v2 – Ünïcode.zip";
+        let local = dir.join(name);
+        let bytes: Vec<u8> = (0..(UPLOAD_CHUNK + 12_345)).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&local, &bytes).unwrap();
+        let image = Attachment { data: "aW1hZ2U=".into(), mime: "image/png".into(), name: "shot.png".into(), path: None };
+        let file = Attachment { data: String::new(), mime: String::new(), name: name.into(), path: Some(local.to_string_lossy().into_owned()) };
+
+        let mut seen = Vec::new();
+        let mut calls = 0;
+        let out = tauri::async_runtime::block_on(send_attachments(vec![image.clone(), file], |sent, total| seen.push((sent, total)), |args| {
+            calls += 1;
+            loopback(args)
+        }))
+        .unwrap();
+        assert_eq!(calls, 2);
+        let total = bytes.len() as u64;
+        assert_eq!(seen, vec![(0, total), (UPLOAD_CHUNK as u64, total), (total, total)]);
+        assert_eq!(out[0], image);
+        let remote = out[1].path.clone().unwrap();
+        assert_ne!(remote, local.to_string_lossy());
+        assert!(std::path::Path::new(&remote).starts_with(winfer_backend::uploads::root()));
+        assert!(remote.ends_with("Spec v2 _ Ünïcode.zip"), "{remote}");
+        assert_eq!(out[1].name, name);
+        assert_eq!(std::fs::read(&remote).unwrap(), bytes);
+
+        // The message names the copy, not the file on this machine.
+        let mut state = crate::code::state::CodeState::default();
+        state.submit("see attached", &out, None);
+        let line = state.outbox.last().unwrap().line();
+        let sent: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(sent["files"][0]["path"], json!(remote));
+        assert_eq!(sent["files"][0]["name"], json!(name));
+        assert_eq!(sent["images"][0]["mime"], "image/png");
+
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&remote).parent().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_fails_whole_and_clearly() {
+        let dir = std::env::temp_dir().join(format!("winfer-upload-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "hi").unwrap();
+        let big = dir.join("big.iso");
+        std::fs::File::create(&big).unwrap().set_len(winfer_backend::uploads::MAX_FILE + 1).unwrap();
+        let at = |p: &std::path::Path| Attachment { data: String::new(), mime: String::new(), name: p.file_name().unwrap().to_string_lossy().into_owned(), path: Some(p.to_string_lossy().into_owned()) };
+
+        // Too big: nothing is sent at all.
+        let mut calls = 0;
+        let err = tauri::async_runtime::block_on(send_attachments(vec![at(&small), at(&big)], |_, _| {}, |args| {
+            calls += 1;
+            loopback(args)
+        }))
+        .unwrap_err();
+        assert_eq!(calls, 0);
+        assert_eq!(err, "big.iso is too big to send (101 MB; the limit is 100 MB).");
+
+        // A machine from before uploads.
+        let old = tauri::async_runtime::block_on(send_attachments(vec![at(&small)], |_, _| {}, |_| std::future::ready(Err("Unknown file op: upload".to_string())))).unwrap_err();
+        assert_eq!(upload_error("Mac Studio", old), "Mac Studio needs a newer winfer to receive attached files. Update it, then send again.");
+        assert_eq!(upload_error("Mac Studio", "Lost the link to Mac Studio.".into()), "Lost the link to Mac Studio.");
+
+        let missing = tauri::async_runtime::block_on(send_attachments(vec![at(&dir.join("gone.txt"))], |_, _| {}, loopback)).unwrap_err();
+        assert!(missing.starts_with("Can't read gone.txt"), "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn remote_doc_round_trips() {

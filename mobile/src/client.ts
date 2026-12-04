@@ -1,5 +1,6 @@
 import { applyTheme } from "./theme";
-import type { DesktopMsg, Message, Pane, PhoneMsg, Provider, ThreadSource, Workspace } from "./protocol";
+import type { DesktopMsg, Message, Pane, PhoneMsg, Provider, ThreadSource, UploadedFile, Workspace } from "./protocol";
+import { shownText } from "./upload";
 
 export interface Thread {
   messages: Message[];
@@ -53,8 +54,8 @@ export interface DesktopClient {
   fire(msg: PhoneMsg): void;
   /** Every message from the desktop as it comes (streams: terminal output, panel frames). */
   onMessage(fn: (msg: DesktopMsg) => void): () => void;
-  /** Show the user's message immediately, then reconcile it with the desktop transcript. */
-  sendMessage(paneId: string, text: string): Promise<DesktopMsg>;
+  /** Show the user's message immediately, then reconcile it with the desktop transcript. `files`: uploaded first (upload.ts). */
+  sendMessage(paneId: string, text: string, files?: UploadedFile[]): Promise<DesktopMsg>;
   reconnect(): void;
   close(): void;
   /** A bare pane id (from a notification) in this client's terms, when it names them differently. */
@@ -79,7 +80,8 @@ export const initialState = (): ClientState => ({
 /** Shared state + reducer for real and mock clients. */
 export abstract class BaseClient implements DesktopClient {
   protected state = initialState();
-  private optimistic = new Map<string, { paneId: string; message: Message; known: Set<string> }>();
+  /** `prefix`: a message with files echoes as its text and then the files' paths. */
+  private optimistic = new Map<string, { paneId: string; message: Message; known: Set<string>; prefix?: string }>();
   private messageSeq = 0;
   private listeners = new Set<() => void>();
   private streams = new Set<(msg: DesktopMsg) => void>();
@@ -111,14 +113,15 @@ export abstract class BaseClient implements DesktopClient {
     for (const fn of this.listeners) fn();
   }
 
-  async sendMessage(paneId: string, text: string): Promise<DesktopMsg> {
+  async sendMessage(paneId: string, text: string, files?: UploadedFile[]): Promise<DesktopMsg> {
     const id = `local-${Date.now()}-${++this.messageSeq}`;
     const thread = this.state.threads[paneId];
-    const message: Message = { id, role: "user", text, ts: Date.now() };
-    this.optimistic.set(id, { paneId, message, known: new Set(thread?.messages.map((m) => m.id)) });
+    const withFiles = !!files?.length;
+    const message: Message = { id, role: "user", text: withFiles ? shownText(text, files) : text, ts: Date.now() };
+    this.optimistic.set(id, { paneId, message, known: new Set(thread?.messages.map((m) => m.id)), prefix: withFiles ? text : undefined });
     this.set({ threads: { ...this.state.threads, [paneId]: { source: thread?.source ?? "screen", loadedAt: thread?.loadedAt ?? 0, messages: [...(thread?.messages ?? []), message] } } });
     try {
-      const reply = await this.request({ t: "send", paneId, text });
+      const reply = await this.request(withFiles ? { t: "send", paneId, text, files } : { t: "send", paneId, text });
       if (reply.t === "ack" && !reply.ok) throw new Error(reply.error || "Desktop refused");
       void this.request({ t: "thread.get", paneId, limit: 200 }).catch(() => {});
       return reply;
@@ -163,7 +166,8 @@ export abstract class BaseClient implements DesktopClient {
         const claimed = new Set<string>();
         for (const [id, pending] of this.optimistic) {
           if (pending.paneId !== msg.paneId) continue;
-          const echo = msg.messages.find((m) => m.role === "user" && m.text === pending.message.text && !pending.known.has(m.id) && !claimed.has(m.id));
+          const same = (m: Message) => m.text === pending.message.text || (pending.prefix !== undefined && m.text.startsWith(pending.prefix) && m.text.includes('@"'));
+          const echo = msg.messages.find((m) => m.role === "user" && same(m) && !pending.known.has(m.id) && !claimed.has(m.id));
           if (echo) {
             claimed.add(echo.id);
             this.optimistic.delete(id);

@@ -397,6 +397,15 @@ impl Host {
                 });
             }
             "term.attach" | "term.in" | "term.resize" | "term.detach" => self.on_term(peer, msg),
+            // A phone's attached file, a chunk at a time (machines send theirs with `file.call`).
+            "upload" => {
+                let (msg, peer) = (msg.clone(), peer.to_string());
+                std::thread::spawn(move || {
+                    let mut answer = upload_answer(&msg);
+                    answer["id"] = msg["id"].clone();
+                    send_to(&peer, answer);
+                });
+            }
             "browser.call" if !peer.starts_with("phone:") => {
                 if let Some(host) = HOST.get() {
                     crate::browser::on_request(host, peer, msg);
@@ -609,6 +618,12 @@ impl Host {
                 match kind {
                     "send" => {
                         let text = msg["text"].as_str().map(str::trim).unwrap_or_default();
+                        // Files the phone uploaded first go with the text as `@"path"` mentions.
+                        let text = match winfer_backend::uploads::mention_files(text, &msg["files"]) {
+                            Ok(text) => text,
+                            Err(e) => return reply(no(&e)),
+                        };
+                        let text = text.as_str();
                         if text.is_empty() {
                             return reply(no("Nothing to send."));
                         }
@@ -1319,6 +1334,14 @@ fn screen_thread(pane_id: &str) -> Value {
     let screen = screen.trim_end();
     let messages = if screen.is_empty() { json!([]) } else { json!([{"id": "screen", "role": "assistant", "text": format!("```\n{screen}\n```"), "ts": winfer_core::usage::now_ms()}]) };
     json!({"t": "thread", "paneId": pane_id, "messages": messages, "source": "screen"})
+}
+
+/// The answer to a phone's `upload` chunk.
+fn upload_answer(msg: &Value) -> Value {
+    match winfer_backend::uploads::handle(msg) {
+        Ok(v) => json!({"t": "ack", "ok": true, "received": v["received"]}),
+        Err(e) => json!({"t": "ack", "ok": false, "error": e}),
+    }
 }
 
 pub(crate) fn write_chat(pane_id: &str, cmd: &Cmd) {
