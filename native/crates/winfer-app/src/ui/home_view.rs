@@ -85,8 +85,10 @@ impl Root {
         let c = *c;
         self.load_home(cx);
         let chat = self.render_home_chat(c, window, cx);
-        let rail = self.render_home_rail(c, cx);
-        div().size_full().flex().gap_2().child(chat).child(rail)
+        // The sidebar lists the tasks when it groups by them; the panel only when it doesn't (or is closed).
+        let s = self.state.read(cx);
+        let rail = (!s.sidebar_open || super::sidebar::SidebarGrouping::read(s) == super::sidebar::SidebarGrouping::Agents).then(|| self.render_home_rail(c, cx));
+        div().size_full().flex().gap_2().child(chat).children(rail)
     }
 
     /// The thread's chat view, made on first use.
@@ -429,7 +431,7 @@ impl Root {
     }
 
     /// The ⋯ menu of a task's chat: the pane, the worktree, all the task's panes, closing it.
-    fn task_menu(&self, t: &HomeTask, shown: Option<&str>, cx: &App) -> Vec<MenuItem> {
+    pub(super) fn task_menu(&self, t: &HomeTask, shown: Option<&str>, cx: &App) -> Vec<MenuItem> {
         let s = self.state.read(cx);
         let mut items = Vec::new();
         let pane = shown.and_then(|p| s.pane(p));

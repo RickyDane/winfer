@@ -720,7 +720,7 @@ impl Root {
             .child(mode_button("sidebar-group-tasks", IconName::ListTodo, "Tasks", grouping == super::sidebar::SidebarGrouping::Tasks).on_click(cx.listener(group_by(super::sidebar::SidebarGrouping::Tasks))))
             .child(mode_button("sidebar-group-agents", IconName::Users, "Agents", grouping == super::sidebar::SidebarGrouping::Agents).on_click(cx.listener(group_by(super::sidebar::SidebarGrouping::Agents))));
         let grouping_mark = self.reset_mark("sidebar.grouping", c, cx);
-        let grouping_hint = "Tasks: one row per Home task, its agents folded under it, the rest under “Other agents”. Agents: every agent on its own row. Also the button next to “Workspaces”.".to_string();
+        let grouping_hint = "Tasks: one row per Home task, its agents folded under it, the rest under “Other agents”. Home's task panel hides then. Agents: every agent on its own row. Also the button next to “Workspaces”.".to_string();
         div()
             .flex()
             .flex_col()
