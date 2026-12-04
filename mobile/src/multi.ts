@@ -1,5 +1,5 @@
 import type { ClientState, DesktopClient, Machine, Thread } from "./client";
-import type { DesktopMsg, Pane, PhoneMsg, Workspace } from "./protocol";
+import type { DesktopMsg, Pane, PhoneMsg, UploadedFile, Workspace } from "./protocol";
 
 /** Joins a machine's id to one of its pane or workspace ids. Device ids are base64url: never a `~`. */
 const SEP = "~";
@@ -225,9 +225,9 @@ export class MultiClient implements DesktopClient {
     return () => void this.streamListeners.delete(fn);
   };
 
-  sendMessage(paneId: string, text: string): Promise<DesktopMsg> {
+  sendMessage(paneId: string, text: string, files?: UploadedFile[]): Promise<DesktopMsg> {
     const { member, id } = this.split(paneId, "pane");
-    return member.client.sendMessage(id, text).then((r) => this.lift(member, r));
+    return member.client.sendMessage(id, text, files).then((r) => this.lift(member, r));
   }
 
   reconnect() {

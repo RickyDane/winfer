@@ -676,6 +676,20 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
   font-size: 16px; line-height: 1.45;
 }
 .composer textarea::placeholder { color: var(--subtle); }
+/* Files picked for the next message, and their upload's progress. */
+.attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 10px 0; }
+.attachment {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; height: 28px; padding: 0 4px 0 9px;
+  border-radius: var(--r-lg); border: 1px solid var(--edge); background: var(--hover); font-size: 12px; color: var(--fg);
+}
+.attachment > svg { flex: none; color: var(--muted); }
+.attachment-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-size { flex: none; color: var(--subtle); padding-right: 5px; }
+.attachment-x { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; color: var(--muted); }
+.attachment-x:active { background: var(--edge); color: var(--fg); }
+.upload-progress { position: relative; flex-basis: 100%; display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted); }
+.upload-progress::after { content: ""; height: 3px; border-radius: 2px; background: var(--edge); }
+.upload-progress i { position: absolute; left: 0; bottom: 0; height: 3px; border-radius: 2px; background: var(--accent); transition: width 0.2s; z-index: 1; }
 .composer-bar { display: flex; align-items: center; gap: 6px; padding: 2px 7px 7px 7px; }
 .pills { flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; }
 .pills::-webkit-scrollbar { display: none; }

@@ -17,7 +17,7 @@ fn key() -> String {
     format!("k{}", SEQ.fetch_add(1, Ordering::Relaxed) + 1)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
     /// Base64 data (no `data:` prefix); empty for a desktop path.
     pub data: String,
@@ -301,6 +301,11 @@ pub fn shown_text<'a>(text: &str, skill: Option<&str>, files: impl Iterator<Item
 impl CodeState {
     pub fn notice(&mut self, text: impl Into<String>) {
         self.items.push(Item::Notice { key: key(), text: text.into(), error: false });
+    }
+
+    /// A notice shown as an error.
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.items.push(Item::Notice { key: key(), text: text.into(), error: true });
     }
 
     pub fn set_sheet(&mut self, sheet: Option<Sheet>) {

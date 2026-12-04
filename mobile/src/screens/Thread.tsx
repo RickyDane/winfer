@@ -13,6 +13,7 @@ import { Markdown } from "./Markdown";
 import { EffortIcon, EffortPicker, ModelPicker, Sheet, backendOf, effortLabel } from "./Pickers";
 import { PanelSheet, hasPanel } from "./Panel";
 import { Sky } from "./Sky";
+import { tooBig, uploadFiles } from "../upload";
 
 type ToolState = "running" | "done" | "failed" | "stopped" | "unknown";
 
@@ -415,6 +416,10 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
   const [typing, setTyping] = useState<number | null>(null);
   const [picker, setPicker] = useState<"model" | "effort" | "menu" | "bg" | "panel" | null>(null);
   const [confirm, setConfirm] = useState(false);
+  /** Files picked for the next message; they stay until it's sent. */
+  const [files, setFiles] = useState<File[]>([]);
+  const [upload, setUpload] = useState<{ sent: number; total: number } | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
@@ -466,9 +471,21 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
     else setUnseen(true);
   }, [messages.length, raw.at(-1)?.id, raw.at(-1)?.text, pane?.request, pane?.status]);
 
+  function pickFiles(list: FileList | null) {
+    const picked = Array.from(list ?? []);
+    const big = picked.map(tooBig).find(Boolean);
+    if (big) setErr(big);
+    setFiles((current) => [...current, ...picked.filter((f) => !tooBig(f))]);
+  }
+
   async function act(kind: "send" | "approve" | "decline" | "interrupt", text = draft.trim()) {
     if (busy) return;
-    if (kind === "send" && !text) return;
+    const attached = kind === "send" ? files : [];
+    if (kind === "send" && !text && !attached.length) return;
+    if (attached.length && typing !== null) {
+      setErr("Files go with a message, not with a choice's answer.");
+      return;
+    }
     setBusy(kind);
     setErr(null);
     haptic(kind === "interrupt" ? [6, 30, 6] : 8);
@@ -481,17 +498,29 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
       // Text for a "Type something" row answers through that row.
       const msg =
         kind === "send" && typing !== null ? ({ t: "choose", paneId, option: typing, text } as const) : kind === "send" ? ({ t: "send", paneId, text } as const) : ({ t: kind, paneId } as const);
-      if (msg.t === "send" && !pane?.request) await client.sendMessage(paneId, text);
+      if (msg.t === "send" && attached.length) {
+        // The files go to the pane's machine first; the message then names them.
+        setBusy("upload");
+        const machine = pane?.machineName ?? state.welcome?.desktop;
+        const uploaded = await uploadFiles((m) => client.request(m), paneId, attached, (sent, total) => setUpload({ sent, total }), machine);
+        setUpload(null);
+        setBusy("send");
+        if (!pane?.request) await client.sendMessage(paneId, text, uploaded);
+        else await client.request({ ...msg, files: uploaded });
+        setFiles((current) => current.filter((f) => !attached.includes(f)));
+      } else if (msg.t === "send" && !pane?.request) await client.sendMessage(paneId, text);
       else await client.request(msg);
       if (kind === "send") {
         setTyping(null);
       }
       stick.current = true;
     } catch (e) {
+      // Nothing is lost: the text comes back, the files never left the composer.
       if (kind === "send") setDraft((current) => current || text);
       setErr((e as Error).message);
       throw e;
     } finally {
+      setUpload(null);
       setBusy(null);
     }
   }
@@ -533,7 +562,8 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
   // The foreground call in flight: the newest running one that isn't background work.
   const current = working ? ([...messages].reverse().find((m) => m.role === "tool" && !m.background && m.state === "running") ?? null) : null;
   const quick = !draft && !req && pane?.status === "done" ? QUICK_DONE : !draft && req?.kind === "question" && !options.length ? QUICK_Q : null;
-  const mode = working && !draft.trim() ? "stop" : draft.trim() ? "send" : "idle";
+  const hasContent = !!draft.trim() || files.length > 0;
+  const mode = working && !hasContent ? "stop" : hasContent ? "send" : "idle";
 
 
   const cfg = pane?.config ?? null;
@@ -575,9 +605,35 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
     back();
   };
 
+  const attachPill = pane ? <Pill icon={<PillIcon name="attach" />} title="Attach files" disabled={!ready || !!busy} onClick={() => (haptic(5), fileInput.current?.click())} /> : null;
+  const attachments =
+    files.length || upload ? (
+      <div className="attachments">
+        {files.map((f, i) => (
+          <span key={`${f.name}-${i}`} className="attachment" title={f.name}>
+            <Icon name="file" size={13} />
+            <span className="attachment-name">{f.name}</span>
+            <span className="attachment-size">{fileSize(f.size)}</span>
+            {!busy && (
+              <button className="attachment-x" aria-label={`Remove ${f.name}`} onClick={() => setFiles((current) => current.filter((_, j) => j !== i))}>
+                <Icon name="x" size={12} />
+              </button>
+            )}
+          </span>
+        ))}
+        {upload && (
+          <div className="upload-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={upload.total ? Math.round((upload.sent / upload.total) * 100) : 0}>
+            <span>Sending files… {upload.total ? Math.round((upload.sent / upload.total) * 100) : 0}%</span>
+            <i style={{ width: `${upload.total ? (upload.sent / upload.total) * 100 : 0}%` }} />
+          </div>
+        )}
+      </div>
+    ) : null;
+
   const pills = pane ? (
     cfg ? (
       <>
+        {attachPill}
         {cfg.mode && <Pill icon={<PillIcon name={cfg.yolo ? "bolt" : "shield"} />} label={cfg.mode} tone={cfg.yolo ? "warn" : undefined} title={`Mode: ${cfg.mode}`} />}
         <Pill
           icon={backend ? <ProviderMark provider={backend.id} size={14} /> : <PillIcon name="sparkle" />}
@@ -592,7 +648,10 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
         {cfg.branch && <Pill icon={<PillIcon name="branch" />} label={cfg.branch} title={`Branch: ${cfg.branch}`} />}
       </>
     ) : (
-      info && <Pill icon={<span style={{ color: info.mark, display: "grid" }}><ProviderMark provider={pane.provider} size={14} /></span>} label={info.name} />
+      <>
+        {attachPill}
+        {info && <Pill icon={<span style={{ color: info.mark, display: "grid" }}><ProviderMark provider={pane.provider} size={14} /></span>} label={info.name} />}
+      </>
     )
   ) : null;
 
@@ -824,7 +883,9 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
           onSend={() => void act(mode === "stop" ? "interrupt" : "send").catch(() => {})}
           placeholder={typingLabel ? `${typingLabel.replace(/\.$/, "")}…` : req?.kind === "question" ? "Type your answer…" : working ? "Steer the agent…" : `Message ${info?.name ?? "the agent"}…`}
           pills={pills}
+          above={attachments}
         />
+        <input ref={fileInput} type="file" multiple hidden onChange={(e) => (pickFiles(e.target.files), (e.target.value = ""))} />
       </footer>
       {picker === "model" && pane && cfg && <ModelPicker client={client} pane={pane} config={cfg} online={ready} onClose={() => setPicker(null)} />}
       {picker === "effort" && pane && cfg && <EffortPicker client={client} pane={pane} config={cfg} online={ready} onClose={() => setPicker(null)} />}
@@ -861,6 +922,12 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
       )}
     </div>
   );
+}
+
+/** "2.4 MB", "830 KB". */
+export function fileSize(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
 }
 
 /** A question's text: its header line (a form's "Style (1/2)") small above the question. */

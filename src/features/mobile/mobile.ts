@@ -60,7 +60,18 @@ export interface MobileProvider {
   name: string;
 }
 
-type Request = { t: string; id?: string; paneId?: string; workspaceId?: string; provider?: string; text?: string; limit?: number; option?: number };
+type Request = {
+  t: string;
+  id?: string;
+  paneId?: string;
+  workspaceId?: string;
+  provider?: string;
+  text?: string;
+  limit?: number;
+  option?: number;
+  /** `send`: files the phone uploaded first. */
+  files?: { key: string; name: string }[];
+};
 
 /** Each pane's latest status message (the hook's or notify_user's) and when its status changed. */
 const messages = new Map<string, string | null>();
@@ -160,6 +171,15 @@ async function onRequest(device: string, req: Request) {
     return reply({ t: "panes", ...mirror() });
   }
   if (req.t === "pane.new") return reply(newPane(req));
+  // A phone's attached file, a chunk at a time (src-tauri/src/uploads.rs writes it).
+  if (req.t === "upload") {
+    try {
+      const { received } = await invoke<{ received: number }>("upload_chunk", { args: req });
+      return reply({ t: "ack", ok: true, received });
+    } catch (e) {
+      return reply({ t: "ack", ok: false, error: String(e) });
+    }
+  }
   const pane = allPanes().find((p) => p.id === req.paneId);
   if (!pane) return reply({ t: req.t === "thread.get" ? "error" : "ack", ok: false, error: "That agent is gone." });
   const target = { id: pane.id };
@@ -171,7 +191,15 @@ async function onRequest(device: string, req: Request) {
       return reply({ t: "thread", paneId: pane.id, messages, source });
     }
     case "send": {
-      const text = req.text?.trim();
+      let text = req.text?.trim() ?? "";
+      // Files the phone uploaded first go with the text as `@"path"` mentions.
+      if (req.files?.length) {
+        try {
+          text = await invoke<string>("upload_mentions", { text, files: req.files });
+        } catch (e) {
+          return reply({ t: "ack", ok: false, error: String(e) });
+        }
+      }
       if (!text) return reply({ t: "ack", ok: false, error: "Nothing to send." });
       // A reply to an `ask_user` question answers it.
       const asked = questionsFor(pane.id);

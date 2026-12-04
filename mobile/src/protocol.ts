@@ -233,13 +233,21 @@ export interface Provider {
   name: string;
 }
 
+/** A file the phone uploaded to the pane's machine, as `send` names it. */
+export interface UploadedFile {
+  key: string;
+  name: string;
+}
+
 export type ThreadSource = "claude" | "codex" | "opencode" | "winfer" | "screen";
 
 export type PhoneMsg =
   | { t: "hello"; device: string; ua: string }
   | { t: "panes.get" }
   | { t: "thread.get"; paneId: string; limit?: number }
-  | { t: "send"; paneId: string; text: string }
+  | { t: "send"; paneId: string; text: string; files?: UploadedFile[] }
+  // A chunk of a file to attach (upload.ts); `send` then names it in `files`.
+  | { t: "upload"; paneId: string; key: string; name: string; offset: number; size: number; data: string; last: boolean }
   | { t: "approve" | "decline" | "interrupt"; paneId: string }
   | { t: "choose"; paneId: string; option: number; text?: string }
   | { t: "config.get"; paneId: string }
@@ -361,7 +369,7 @@ export type DesktopMsg =
   | { t: "config"; id?: string; paneId: string; models: ModelOption[] }
   | { t: "models"; id?: string; provider: string; models: ModelOption[]; defaultModel?: string | null; defaultEffort?: string | null; defaultEfforts?: string[] }
   | { t: "usage"; id?: string; providers: UsageProvider[]; tokens?: UsageTokens | null; now: number }
-  | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown }
+  | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown; received?: number }
   | { t: "error"; id?: string; error: string }
   | StreamMsg;
 

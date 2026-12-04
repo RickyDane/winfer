@@ -162,7 +162,7 @@ the user confirms) and `list_sign_ins`/`push_sign_in` (`account.push`). Not for 
 |---|---|---|
 | `server.update` | client | — → `ack {ok, version?, error?}`; the server updates to the newest release and restarts |
 | `fs.list` | client | `path` (`~` for home) → `fs {path, parent?, git, dirs: [{name, git}], truncated, error?}` |
-| `file.call` | client | `op` (`list`, `stat`, `read_text`, `write_text`, `read_bytes`, `resolve`, `git_show`), op fields → `ack {ok, value?, error?}` (remote file browsing, viewing, editing, diffing and link resolution in the desktop's Files side panel) |
+| `file.call` | client | `op` (`list`, `stat`, `read_text`, `write_text`, `read_bytes`, `resolve`, `git_show`, `upload`), op fields → `ack {ok, value?, error?}` (remote file browsing, viewing, editing, diffing and link resolution in the desktop's Files side panel). `upload` (`key`, `name`, `offset`, `size` ≤ 100 MiB, `data` base64 ≤ 4 MiB decoded, `last`) → `{received, path?}`: a file attached to a chat that runs on that machine, sent in 2 MiB chunks; once `last` is in, `path` is where it is there and the chat's `send` names that path. Machines from before this answer `Unknown file op: upload`, shown as "needs a newer winfer" |
 | `file.open` | server | `path`, `line?`, `workspaceId?` — asks connected desktops to open a file from this machine in their Files side panel (sent when a server agent calls `open_file`) |
 | `workspace.new` | client | `path`, `name?` → `ack {ok, workspaceId}` (an existing workspace for that folder is reused) |
 | `workspace.remove` | client | `workspaceId` → `ack {ok}`: its sessions close, the folder and worktrees stay (servers and desktops) |

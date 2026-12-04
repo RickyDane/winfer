@@ -2,7 +2,7 @@ import type { CSSProperties } from "react";
 import {
   ArrowDown, ArrowUp, Bell, Bot, Brain, Bug, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleDashed, CircleQuestionMark, Compass, Copy, Ellipsis,
   FilePen, FileText, Gauge, FlaskConical, Folder, FolderSearch, Globe, GitBranch, Hand, Info, Laptop, Lightbulb, Link, Minus, Pencil, Plus, RefreshCw, Search, Settings,
-  ShieldQuestionMark, Sparkles, Square, SquareTerminal, Wrench, X, Zap,
+  Paperclip, ShieldQuestionMark, Sparkles, Square, SquareTerminal, Wrench, X, Zap,
   PanelRight, Smartphone, ArrowLeft, ArrowRight, Keyboard, House, Layers, Power, Delete, CornerDownLeft, Image, ExternalLink, MessageSquare, MessagesSquare, Save, Eye, Code,
 } from "lucide-react";
 import type { ClientState } from "../client";
@@ -30,6 +30,7 @@ const ICONS = {
   plus: Plus,
   check: Check,
   x: X,
+  attach: Paperclip,
   chevron: ChevronDown,
   right: ChevronRight,
   down: ArrowDown,

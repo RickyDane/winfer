@@ -18,3 +18,10 @@ export function utf8(s: string): Uint8Array<ArrayBuffer> {
   out.set(e);
   return out;
 }
+
+/** Standard base64 (with padding), as the desktop's decoders take file data. */
+export function b64Encode(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}

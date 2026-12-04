@@ -28,6 +28,7 @@ mod review;
 mod store;
 mod tool_stats;
 mod undock;
+mod uploads;
 mod usage;
 mod usage_history;
 mod vault;
@@ -151,6 +152,8 @@ pub fn run() {
             plugins::plugins_source,
             plugins::plugins_read_file,
             files::files_resolve,
+            uploads::upload_chunk,
+            uploads::upload_mentions,
             files::files_read_text,
             files::files_modified,
             files::files_write_text,
