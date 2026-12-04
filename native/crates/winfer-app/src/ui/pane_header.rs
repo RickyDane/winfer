@@ -2,7 +2,7 @@
 //! meter in `UsageMeter.tsx` and `TaskCostChip.tsx`): title and rename, progress, context use,
 //! cost, branch, model, dev server link, the "…" menu and the pane buttons.
 
-use super::super::code_view::spinner;
+use super::super::code_view::{dot_spinner, spinner};
 use super::commands::{Command, PaneRef};
 use super::menu::MenuItem;
 use super::orchestration::{format_cost, format_tokens};
@@ -577,7 +577,10 @@ impl Root {
                     .child(crate::ui::code_pickers::mark(c, &pane.provider, 14.0, 1.0))
                     .child(
                         div().absolute().right(px(-3.0)).bottom(px(-3.0)).rounded_full().bg(fill).p(px(2.0))
-                            .child(div().size(px(6.0)).rounded_full().bg(status_color(status, &c))),
+                            .child(match status {
+                                AgentStatus::Working => dot_spinner(status_color(status, &c), 6.0, SharedString::from(format!("head-sp-{}", pane.id))).into_any_element(),
+                                _ => div().size(px(6.0)).rounded_full().bg(status_color(status, &c)).into_any_element(),
+                            }),
                     ),
             )
             // Center: Identity two-line stack (#index + title, then branch/model/alert)

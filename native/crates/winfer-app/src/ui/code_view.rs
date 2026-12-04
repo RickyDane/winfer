@@ -1369,6 +1369,27 @@ pub(super) fn spinner(color: Hsla, size: f32, id: impl Into<ElementId>) -> Anima
         .with_animation(id, Animation::new(Duration::from_millis(900)).repeat().with_max_fps(30.0), |i, t| i.rotate(radians(t * std::f32::consts::TAU)))
 }
 
+/// A status dot that is busy: a three-quarter arc spinning in the dot's own size and color. Only
+/// a mounted one asks for frames, so nothing redraws once the work is over.
+pub(super) fn dot_spinner(color: Hsla, size: f32, id: impl Into<ElementId>) -> impl IntoElement {
+    div().size(px(size)).flex_shrink_0().with_animation(id, Animation::new(Duration::from_millis(900)).repeat().with_max_fps(30.0), move |d, t| {
+        d.child(canvas(|_, _, _| {}, move |bounds, _, window, _| {
+            const STROKE: f32 = 1.5;
+            const STEPS: usize = 32;
+            let (center, radius) = (bounds.center(), px((size - STROKE) / 2.0));
+            let mut path = PathBuilder::stroke(px(STROKE));
+            for i in 0..=STEPS {
+                let angle = (t + 0.75 * i as f32 / STEPS as f32) * std::f32::consts::TAU;
+                let p = point(center.x + radius * angle.cos(), center.y + radius * angle.sin());
+                if i == 0 { path.move_to(p) } else { path.line_to(p) }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        }).size_full())
+    })
+}
+
 /// A column-width wrapper: content centered, never wider than `COLUMN`.
 fn col(el: impl IntoElement) -> Div {
     col_inset(el, false)

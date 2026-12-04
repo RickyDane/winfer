@@ -1988,7 +1988,7 @@ impl Root {
                 let items = this.remote_pane_menu(&menu_peer, &menu_pane, menu_status);
                 this.open_menu(e.position, None, items, cx);
             }))
-            .child(Self::agent_tile(&pane.provider, pane.status, c))
+            .child(Self::agent_tile(&pane.id, &pane.provider, pane.status, c))
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
                     .child(div().flex_1().min_w_0().truncate().child(pane.title.clone()))
