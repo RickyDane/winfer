@@ -725,6 +725,69 @@ impl Root {
         quiet && view.is_none_or(|v| v.read(cx).composer_empty(cx))
     }
 
+    /// A task card's ×, over the end of its meta (no room taken until hovered). A finished
+    /// card's removes the card; an open task's turns in place into "Remove agents | Keep
+    /// agents", like "Close task" in its menu (a click elsewhere folds it back).
+    fn render_card_close(&self, id: &str, done: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let id = id.to_string();
+        if !done && self.home.closing_card.as_deref() == Some(id.as_str()) {
+            let choice = |key: &str, label: &'static str, tip: &'static str, danger: bool, keep: bool| {
+                let task = id.clone();
+                let color = if danger { c.danger } else { c.fg };
+                div().id(SharedString::from(format!("home-task-{key}-{id}"))).h(px(22.0)).px_2().flex().items_center().rounded_md().border_1()
+                    .border_color(if danger { Hsla { a: 0.4, ..c.danger } } else { c.edge })
+                    .bg(if danger { Hsla { a: 0.08, ..c.danger } } else { c.panel })
+                    .text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(color).cursor_pointer()
+                    .hover(move |d| d.bg(if danger { Hsla { a: 0.16, ..c.danger } } else { c.hover }))
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.home.closing_card = None;
+                        this.close_task_with(&task, keep, cx);
+                    }))
+                    .child(label)
+            };
+            return div()
+                .id(SharedString::from(format!("home-task-closing-{id}")))
+                .absolute().top(px(3.0)).right(px(3.0))
+                .flex().items_center().gap_1().p(px(2.0)).rounded_lg().bg(c.raised).shadow_md()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.home.closing_card = None;
+                    cx.notify();
+                }))
+                .child(choice("remove", "Remove agents", "Close the task and its agents' panes (their worktrees stay)", true, false))
+                .child(choice("keep", "Keep agents", "Close the task; its agents stay, under \"Other agents\"", false, true))
+                .into_any_element();
+        }
+        div()
+            .id(SharedString::from(format!("home-task-close-{id}")))
+            .absolute()
+            .top(px(4.0))
+            .right(px(4.0))
+            .invisible()
+            .group_hover("home-task", |d| d.visible())
+            .rounded_sm()
+            .p_0p5()
+            .bg(c.panel)
+            .text_color(c.subtle)
+            .hover(move |d| d.text_color(c.fg))
+            .tooltip(move |window, cx| Tooltip::new(if done { "Remove the card" } else { "Close the task…" }).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if done {
+                    this.home.tasks.retain(|x| x.id != id);
+                    this.save_home(cx);
+                } else {
+                    this.home.closing_card = Some(id.clone());
+                }
+                cx.notify();
+            }))
+            .child(Icon::new(IconName::Close).size(px(12.0)))
+            .into_any_element()
+    }
+
     /// The sidebar shows the tasks (grouped by them, and open): Home's task panel and waiting
     /// banner step aside then.
     pub(super) fn sidebar_lists_tasks(&self, cx: &App) -> bool {
@@ -912,33 +975,7 @@ impl Root {
                                     .child(div().flex_1().min_w_0().truncate().child(meta))
                                     .tooltip(move |window, cx| Tooltip::new(meta_tip.clone()).build(window, cx)),
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("home-task-close-{}", t.id)))
-                                    // Over the end of the meta, so it takes no room until hovered.
-                                    .absolute()
-                                    .top(px(4.0))
-                                    .right(px(4.0))
-                                    .invisible()
-                                    .group_hover("home-task", |d| d.visible())
-                                    .rounded_sm()
-                                    .p_0p5()
-                                    .bg(c.panel)
-                                    .text_color(c.subtle)
-                                    .hover(move |d| d.text_color(c.fg))
-                                    .tooltip(move |window, cx| Tooltip::new(if done { "Remove the card" } else { "Close the task (its agents stay)" }).build(window, cx))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if done {
-                                            this.home.tasks.retain(|x| x.id != close);
-                                            this.save_home(cx);
-                                        } else {
-                                            this.close_task(&close, Stage::Cancelled, cx);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::Close).size(px(12.0))),
-                            ),
+                            .child(self.render_card_close(&close, done, c, cx)),
                     )
                     .child({
                         let tip = t.goal.clone();

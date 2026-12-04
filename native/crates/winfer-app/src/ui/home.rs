@@ -433,6 +433,8 @@ pub(super) struct Home {
     pub(super) loaded: bool,
     /// The thread the Home chat shows: None for the conductor, else the task drilled into.
     pub thread: Option<String>,
+    /// The task card whose × turned into "Remove agents | Keep agents".
+    pub closing_card: Option<String>,
     /// The open picker of a task's threads.
     pub thread_combo: Option<super::home_view::ThreadCombo>,
     /// A click outside just closed it: that click on its button must not reopen it.
