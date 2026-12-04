@@ -605,6 +605,13 @@ pub(crate) fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// `/name args`: this loop has no skill tool, so the SKILL.md goes into the message itself.
+/// An unknown skill is sent as typed, like any other `/text`.
+fn expand_skill(msg: &mut UserMsg, home: &std::path::Path, cwd: &std::path::Path) {
+    let Some(name) = msg.skill.take() else { return };
+    msg.text = crate::harness::claude_skills::expand_in(home, cwd, &name, &msg.text).unwrap_or_else(|| format!("/{name} {}", msg.text).trim_end().to_string());
+}
+
 fn user_item(msg: &UserMsg) -> Value {
     let mut content = vec![json!({ "type": "input_text", "text": msg.text })];
     for path in &msg.images {
@@ -1577,6 +1584,9 @@ fn turn(shared: &Arc<Shared>, msg: Option<UserMsg>) {
             let users = st.items.iter().filter(|i| i["role"] == "user").count();
             st.undo.push(UndoTurn { users, files: HashMap::new() });
             let mut msg = msg.clone();
+            if let Some(home) = dirs::home_dir() {
+                expand_skill(&mut msg, &home, &shared.cwd);
+            }
             if let Some(note) = take_mode_change(&mut st) {
                 msg.text = if msg.text.is_empty() { note } else { format!("{note}\n\n{}", msg.text) };
             }
@@ -1656,6 +1666,11 @@ fn take_mode_change(st: &mut State) -> Option<String> {
 /// The user's messages for the running turn, as conversation items.
 fn take_steer(shared: &Shared) -> Vec<Value> {
     let mut msgs = std::mem::take(&mut *shared.steer.lock().unwrap());
+    if let Some(home) = dirs::home_dir() {
+        for msg in &mut msgs {
+            expand_skill(msg, &home, &shared.cwd);
+        }
+    }
     if let Some(first) = msgs.first_mut() {
         if let Some(note) = take_mode_change(&mut shared.state.lock().unwrap()) {
             first.text = if first.text.is_empty() { note } else { format!("{note}\n\n{}", first.text) };
@@ -2268,6 +2283,34 @@ fn undo(shared: &Shared, files: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_skill_call_sends_the_skill_md_itself() {
+        let home = std::env::temp_dir().join(format!("winfer-chatgpt-skill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let cwd = home.join("proj");
+        std::fs::create_dir_all(home.join(".claude/skills/usage")).unwrap();
+        std::fs::write(home.join(".claude/skills/usage/SKILL.md"), "---\nname: usage\ndescription: Usage\n---\nRun the PostHog queries.").unwrap();
+        std::fs::create_dir_all(cwd.join(".agents/skills/proj-only")).unwrap();
+        std::fs::write(cwd.join(".agents/skills/proj-only/SKILL.md"), "Project steps.").unwrap();
+
+        let mut bare = UserMsg { text: String::new(), images: Vec::new(), skill: Some("usage".into()) };
+        expand_skill(&mut bare, &home, &cwd);
+        assert!(bare.skill.is_none());
+        assert!(bare.text.contains("<skill name=\"usage\">") && bare.text.contains("Run the PostHog queries."), "{}", bare.text);
+        assert!(bare.text.ends_with("Run this skill now, following its instructions."));
+
+        let mut args = UserMsg { text: "last week".into(), images: Vec::new(), skill: Some("proj-only".into()) };
+        expand_skill(&mut args, &home, &cwd);
+        assert!(args.text.contains("Project steps.") && args.text.ends_with("\n\nlast week"));
+        // What reaches the model is the expanded text.
+        assert!(user_item(&args)["content"][0]["text"].as_str().unwrap().contains("Project steps."));
+
+        let mut unknown = UserMsg { text: "x".into(), images: Vec::new(), skill: Some("nope".into()) };
+        expand_skill(&mut unknown, &home, &cwd);
+        assert_eq!(unknown.text, "/nope x");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn list_details_name_the_task_tiers() {
