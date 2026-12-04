@@ -6,7 +6,7 @@ use crate::ui::code_view::spinner;
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Shown, Stage, TaskMode, home_settings};
 use super::home_nav::{self, Refs, Who};
-use super::menu::MenuItem;
+use super::menu::{MenuChoice, MenuItem};
 use super::sidebar::{card_bg, monogram_tile};
 use super::*;
 use crate::model::AgentStatus;
@@ -630,7 +630,11 @@ impl Root {
         if t.stage.open() {
             let id = t.id.clone();
             items.push(MenuItem::Separator);
-            items.push(MenuItem::run("Close task (its agents stay)", move |this, _, cx| this.close_task(&id, Stage::Cancelled, cx)).danger());
+            let keep = id.clone();
+            items.push(MenuItem::choice("Close task", vec![
+                MenuChoice::new("Remove agents", move |this, _, cx| this.close_task_with(&id, false, cx)).danger().tip("Close the task and its agents' panes (their worktrees stay)"),
+                MenuChoice::new("Keep agents", move |this, _, cx| this.close_task_with(&keep, true, cx)).tip("Close the task; its agents stay, under \"Other agents\""),
+            ]).danger());
         }
         items
     }

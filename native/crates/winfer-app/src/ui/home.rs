@@ -2266,6 +2266,37 @@ impl Root {
         self.cleanup_worktrees(cx);
     }
 
+    /// Closes a task from its menu (cancelled). `keep_agents`: its agents stay as agents of no
+    /// task (the sidebar lists them under "Other agents", and closing it doesn't tidy them away);
+    /// else their panes close too. Their worktrees stay either way, uncommitted work included.
+    pub(super) fn close_task_with(&mut self, id: &str, keep_agents: bool, cx: &mut Context<Self>) {
+        let panes = self.task(id).map(|t| t.panes.clone()).unwrap_or_default();
+        if keep_agents {
+            // Out of the task first: cleanup only closes a finished task's own agents.
+            if let Some(t) = self.task_mut(id) {
+                t.panes.clear();
+            }
+        }
+        self.close_task(id, Stage::Cancelled, cx);
+        if keep_agents {
+            if let Some(o) = self.home.conductor.as_mut() {
+                for p in &panes {
+                    o.owned.remove(p);
+                }
+            }
+            self.save_home(cx);
+        } else {
+            let local: Vec<String> = {
+                let s = self.state.read(cx);
+                panes.into_iter().filter(|p| s.pane(p).is_some_and(|p| p.remote.is_none())).collect()
+            };
+            for p in local {
+                self.close_pane(&p, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn tasks_text(&self, all: bool, cx: &App) -> String {
         let s = self.state.read(cx);
         let rows: Vec<String> = self
