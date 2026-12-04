@@ -405,6 +405,39 @@ pub(super) fn short_goal(goal: &str) -> String {
 }
 
 
+/// Tree lines in the Tasks sidebar: a task's (or "Other agents"') children hang off a 1px line
+/// (`border_strong`: `edge` vanishes on a selected row) that drops from under the parent's dot
+/// and ends in └ at the last child.
+const TREE_INDENT: f32 = 22.0;
+/// The pane column's gap between rows (`gap_0p5`), which the line bridges.
+const TREE_GAP: f32 = 2.0;
+/// Where the line runs: under a task row's dot (row padding 6 + half its 26px box)…
+const TREE_X_TASK: f32 = 6.0 + 13.0;
+/// …and under the "Other agents" icon (row padding 8 + half its 12px icon).
+const TREE_X_OTHER: f32 = 8.0 + 6.0;
+
+/// A line centered on `x` (so it sits on whole device pixels at 2x) and the elbow's width from it
+/// to the agent tile, which starts after the indent and the row's own 6px padding.
+fn tree_geometry(x: f32) -> (f32, f32) {
+    let left = x - 0.5;
+    (left, TREE_INDENT + 6.0 - left)
+}
+
+/// The trunk under an open parent row: from its dot's center (the dot covers the end) down
+/// through the gap to its first child. The parent row must be `relative()`.
+fn tree_trunk(x: f32, c: Colors) -> Div {
+    div().absolute().left(px(tree_geometry(x).0)).w(px(1.0)).top(relative(0.5)).bottom(px(-TREE_GAP)).bg(c.border_strong)
+}
+
+/// A child row on the tree: the line comes down from above (bridging the gap), and turns into
+/// the row's tile; at the `last` child it stops there in a └, so nothing runs below it.
+fn tree_child(row: AnyElement, x: f32, last: bool, c: Colors) -> Div {
+    let (left, elbow) = tree_geometry(x);
+    div().relative().pl(px(TREE_INDENT)).child(row)
+        .child(div().absolute().left(px(left)).w(px(1.0)).top(px(-TREE_GAP)).bg(c.border_strong).map(|d| if last { d.bottom(relative(0.5)) } else { d.bottom_0() }))
+        .child(div().absolute().left(px(left)).w(px(elbow)).h(px(1.0)).top(relative(0.5)).mt(px(-0.5)).bg(c.border_strong))
+}
+
 impl Root {
     fn refresh_listing(&mut self, dir: String, cx: &mut Context<Self>) {
         if !self.sidebar.pending.insert(dir.clone()) {
@@ -739,7 +772,7 @@ impl Root {
                 .child(div().text_size(px(10.5)).font_family(mono.clone()).child(count.to_string()))
                 .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)))
         });
-        div().id(SharedString::from(format!("task-{ws_id}-{}", t.id))).flex().items_center().gap(px(9.0)).rounded(px(7.0)).px_1p5().py(px(5.5)).cursor_pointer()
+        div().id(SharedString::from(format!("task-{ws_id}-{}", t.id))).relative().flex().items_center().gap(px(9.0)).rounded(px(7.0)).px_1p5().py(px(5.5)).cursor_pointer()
             .text_size(px(12.5))
             .when(focused, |d| d.bg(c.active).text_color(c.fg))
             .when(!focused, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
@@ -751,6 +784,7 @@ impl Root {
                 items.extend(this.task_menu(&menu_task, menu_pane.as_deref(), cx));
                 this.open_menu(e.position, Some(menu_task.title()), items, cx);
             }))
+            .when(open, |d| d.child(tree_trunk(TREE_X_TASK, c)))
             .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(8.0)).rounded_full().bg(status_color(dot, &c))))
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
@@ -764,10 +798,11 @@ impl Root {
     /// "Other agents · N": the panes of no open task, folded away.
     fn render_other_row(&self, ws_id: &str, n: usize, showing: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let flip = ws_id.to_string();
-        div().id(SharedString::from(format!("other-{ws_id}"))).flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0)).text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
+        div().id(SharedString::from(format!("other-{ws_id}"))).relative().flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0)).text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
             .hover(move |d| d.bg(c.hover).text_color(c.fg))
             .tooltip(move |window, cx| Tooltip::new(if showing { "Hide agents that belong to no task" } else { "Show agents that belong to no task" }).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| toggle_expanded(s, "expandedOther", &flip))))
+            .when(showing, |d| d.child(tree_trunk(TREE_X_OTHER, c)))
             .child(Icon::new(IconName::Users).size(px(12.0)))
             .child(div().flex_1().child(format!("Other agents · {n}")))
             .child(Icon::new(if showing { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)))
@@ -964,8 +999,8 @@ impl Root {
                             let open = expanded_tasks.contains(&g.task.id) && !g.panes.is_empty();
                             panes = panes.child(self.render_task_row(&ws.id, g, open, asking.contains(&g.task.id), c, cx));
                             if open {
-                                for p in &g.panes {
-                                    panes = panes.child(div().pl(px(14.0)).child(self.render_pane_row(p, at(p), true, c, cx)));
+                                for (k, p) in g.panes.iter().enumerate() {
+                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, c, cx), TREE_X_TASK, k + 1 == g.panes.len(), c));
                                 }
                             }
                         }
@@ -973,8 +1008,8 @@ impl Root {
                             let showing = expanded_other.contains(&ws.id);
                             panes = panes.child(self.render_other_row(&ws.id, groups.other.len(), showing, c, cx));
                             if showing {
-                                for p in &groups.other {
-                                    panes = panes.child(div().pl(px(14.0)).child(self.render_pane_row(p, at(p), true, c, cx)));
+                                for (k, p) in groups.other.iter().enumerate() {
+                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, c, cx), TREE_X_OTHER, k + 1 == groups.other.len(), c));
                                 }
                             }
                         }
@@ -1298,7 +1333,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
-        task_focus_target, task_row_labels, task_row_state, task_swap_key, toggle_expanded, workspace_tooltip,
+        task_focus_target, task_row_labels, task_row_state, task_swap_key, toggle_expanded, tree_geometry, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
     };
     use super::super::home::{HomeTask, Stage};
     use serde_json::json;
@@ -1314,6 +1349,17 @@ mod tests {
 
     fn workspace(panes: Vec<Pane>) -> Workspace {
         Workspace { id: "w1".into(), name: "winfer".into(), root_dir: "/repo".into(), panes, ..Default::default() }
+    }
+
+    #[test]
+    fn tree_lines_center_on_the_parent_and_end_at_the_agent_tile() {
+        for x in [TREE_X_TASK, TREE_X_OTHER] {
+            let (left, elbow) = tree_geometry(x);
+            assert_eq!(left + 0.5, x, "1px line centered under the parent's dot/icon");
+            assert_eq!(left + elbow, TREE_INDENT + 6.0, "elbow reaches the tile, past the row's 6px padding");
+            assert!(elbow >= 8.0, "elbow stays visible: {elbow}");
+            assert_eq!((left * 2.0).fract(), 0.0, "whole device pixels at 2x");
+        }
     }
 
     #[test]
