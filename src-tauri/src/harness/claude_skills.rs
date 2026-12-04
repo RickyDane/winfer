@@ -123,6 +123,34 @@ pub fn pickable() -> Vec<ClaudeSkill> {
     dirs::home_dir().map(|h| pickable_in(&h)).unwrap_or_default()
 }
 
+/// The skills winfer's own agent loop (ChatGPT, local and OpenAI-compatible models) offers as
+/// `/name`: the user's Claude Code and Codex skills, then the project's. First name wins.
+pub fn harness_in(home: &Path, cwd: &Path) -> Vec<ClaudeSkill> {
+    let mut out = pickable_in(home);
+    for dir in [".claude/skills", ".agents/skills"] {
+        for skill in in_dir(&cwd.join(dir), "project") {
+            if !out.iter().any(|o| o.name == skill.name) {
+                out.push(skill);
+            }
+        }
+    }
+    out
+}
+
+/// What the model gets for `/name args` in winfer's own agent loop. Those models have no skill
+/// tool, so the SKILL.md itself goes into the message (the CLIs load it themselves from `/name`).
+/// `None` when no skill of that name exists.
+pub fn expand_in(home: &Path, cwd: &Path, name: &str, args: &str) -> Option<String> {
+    let skill = harness_in(home, cwd).into_iter().find(|s| s.name == name)?;
+    let body = std::fs::read_to_string(skill.dir.join("SKILL.md")).ok()?;
+    let request = if args.trim().is_empty() { "Run this skill now, following its instructions." } else { args.trim() };
+    Some(format!(
+        "The user invoked the skill /{name}. Its instructions (SKILL.md, from {}; resolve relative paths there):\n\n<skill name=\"{name}\">\n{}\n</skill>\n\n{request}",
+        skill.dir.display(),
+        body.trim()
+    ))
+}
+
 /// Codex `-c` arguments that turn off each of the user's Codex skills not `selected`. Skills match
 /// by name, so picking a Claude Code skill keeps Codex's skill of the same name too.
 pub fn codex_args_in(home: &Path, selected: &[String]) -> Vec<String> {

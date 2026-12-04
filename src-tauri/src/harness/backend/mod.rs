@@ -520,7 +520,12 @@ fn preloaded_skills(kind: Kind, home: &std::path::Path, cwd: &std::path::Path, l
         }
     };
     match kind {
-        Kind::ChatGpt | Kind::Local => {}
+        // winfer's own loop: `chatgpt::turn` inlines the SKILL.md (see `claude_skills::expand_in`).
+        Kind::ChatGpt | Kind::Local => {
+            for s in claude_skills::harness_in(home, cwd) {
+                push(s.name, s.description);
+            }
+        }
         Kind::Claude => {
             let available = claude_skills::available_in(home);
             let picked = match lean {
@@ -1105,10 +1110,13 @@ mod preload_tests {
         skill(&home.join(".codex/skills/wrangler"), "Workers");
         skill(&cwd.join(".claude/skills/projskill"), "Project");
         let names = |v: Vec<super::Skill>| v.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-        // Claude sees its user + project skills, Codex its own, ChatGPT none.
+        // Claude sees its user + project skills, Codex its own; winfer's own loop (ChatGPT,
+        // local/OpenAI-compatible models) and Muse all of them, so `/name` is a skill call there too.
         assert_eq!(names(preloaded_skills(Kind::Claude, &home, &cwd, &LeanSkills::All)), ["graphify", "projskill"]);
         assert_eq!(names(preloaded_skills(Kind::Codex, &home, &cwd, &LeanSkills::All)), ["wrangler"]);
-        assert!(preloaded_skills(Kind::ChatGpt, &home, &cwd, &LeanSkills::All).is_empty());
+        for kind in [Kind::ChatGpt, Kind::Local, Kind::Muse] {
+            assert_eq!(names(preloaded_skills(kind, &home, &cwd, &LeanSkills::All)), ["graphify", "wrangler", "projskill"], "{kind:?}");
+        }
         // Lean mode keeps only the picked Claude skills (project skills still load).
         assert_eq!(names(preloaded_skills(Kind::Claude, &home, &cwd, &LeanSkills::Only(vec![]))), ["projskill"]);
         let _ = std::fs::remove_dir_all(&root);
