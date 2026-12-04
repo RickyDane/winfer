@@ -684,7 +684,12 @@ impl Root {
         let t = g.task;
         let statuses: Vec<AgentStatus> = g.panes.iter().filter(|p| p.provider != "shell").map(|p| p.status).collect();
         let (dot, stage) = task_row_state(t.stage, &statuses);
-        let focused = g.panes.iter().any(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str()) && s.active_workspace_id == p.workspace_id);
+        // Lit while its thread shows in Home, or (elsewhere) while one of its agents has focus.
+        let focused = if s.view() == View::Home {
+            self.home.thread.as_deref() == Some(t.id.as_str())
+        } else {
+            g.panes.iter().any(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str()) && s.active_workspace_id == p.workspace_id)
+        };
         let target = task_focus_target(&g.panes).map(|p| p.id.clone());
         let step = target.as_ref().and_then(|id| s.progress.get(id)).and_then(|e| e.step.clone());
         // A task no local workspace shows (another machine's): where it runs goes first.
@@ -695,7 +700,7 @@ impl Root {
             n => format!("Agents: {n}"),
         });
         tip.extend(step.map(|a| format!("Now: {}", super::home_nav::one_line(&a))));
-        tip.push(if target.is_some() { "Click to open its agent · ▸ shows its agents · right-click for more".into() } else { "Click to open its chat in Home · right-click for more".into() });
+        tip.push(if !g.panes.is_empty() { "Click to open its thread in Home · ▸ shows its agents · right-click for more".into() } else { "Click to open its thread in Home · right-click for more".into() });
         let tip = tip.join("\n");
         let tone = match dot {
             AgentStatus::NeedsInput => c.warning,
@@ -722,13 +727,10 @@ impl Root {
             .when(focused, |d| d.bg(c.active).text_color(c.fg))
             .when(!focused, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, window, cx| match &target {
-                Some(id) => this.execute(Command::Focus(PaneRef::Id(id.clone())), window, cx),
-                None => this.home_drill(&drill, None, cx),
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&drill, None, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 let id = menu_task.id.clone();
-                let mut items = vec![MenuItem::run("Open its chat in Home", move |this, _, cx| this.home_drill(&id, None, cx)), MenuItem::Separator];
+                let mut items = vec![MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&id, None, cx)), MenuItem::Separator];
                 items.extend(this.task_menu(&menu_task, menu_pane.as_deref(), cx));
                 this.open_menu(e.position, Some(menu_task.title()), items, cx);
             }))
