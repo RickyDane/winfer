@@ -775,7 +775,7 @@ impl Root {
                         this.review.selected = Some(pick.clone());
                         cx.notify();
                     }))
-                    .child(Self::agent_tile(&r.provider, crate::model::AgentStatus::Done, c))
+                    .child(Self::agent_tile(&r.id, &r.provider, crate::model::AgentStatus::Done, c))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                         .child(div().flex().items_center().gap_1p5()
                             .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
@@ -911,7 +911,7 @@ impl Root {
         let pane = s.pane(&r.pane_id).cloned();
         let elapsed = r.finished_at.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64);
         let mut header = div().flex().items_center().gap_2().text_xs().pb_3()
-            .child(Self::agent_tile(&r.provider, crate::model::AgentStatus::Done, c))
+            .child(Self::agent_tile(&r.id, &r.provider, crate::model::AgentStatus::Done, c))
             .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(agent))
             .when_some(r.remote.as_ref().map(|(p, _)| crate::connect::peer_name(p).unwrap_or_else(|| "the server".into())), |d, m| d.child(div().flex().items_center().gap_1().text_color(c.subtle).child(Icon::new(IconName::Server).size(px(11.0))).child(format!("on {m}"))))
             .when_some(r.branch.clone(), |d, b| d.child(div().font_family(mono.clone()).text_color(c.subtle).truncate().child(b)))

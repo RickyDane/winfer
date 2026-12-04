@@ -637,12 +637,20 @@ impl Root {
         lines.join("\n")
     }
 
-    /// The agent's brand mark on a rounded tile, with its status as a dot in the corner.
-    pub(super) fn agent_tile(provider: &str, status: AgentStatus, c: Colors) -> Div {
+    /// The agent's brand mark on a rounded tile, with its status as a dot in the corner (a
+    /// spinner while it works). `key`: the pane, naming the spinner.
+    pub(super) fn agent_tile(key: &str, provider: &str, status: AgentStatus, c: Colors) -> Div {
         let shell = provider == "shell";
         div().relative().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(7.0)).bg(c.hover)
             .child(crate::ui::code_pickers::mark(c, provider, 14.0, 1.0))
-            .when(!shell, |d| d.child(div().absolute().right(px(-2.0)).bottom(px(-2.0)).size(px(8.0)).rounded_full().bg(status_color(status, &c))))
+            .when(!shell, |d| {
+                let color = status_color(status, &c);
+                let dot = div().absolute().right(px(-2.0)).bottom(px(-2.0)).size(px(8.0));
+                d.child(match status {
+                    AgentStatus::Working => dot.child(crate::ui::code_view::dot_spinner(color, 8.0, SharedString::from(format!("tile-sp-{key}")))),
+                    _ => dot.rounded_full().bg(color),
+                })
+            })
     }
 
     /// Middle click on a session row closes it, like a browser tab.
@@ -728,7 +736,7 @@ impl Root {
                 let title = menu_pane.worktree.as_ref().map_or(menu_pane.cwd.clone(), |t| t.branch.clone());
                 this.open_menu(e.position, Some(title), items, cx);
             }))
-            .child(Self::agent_tile(&pane.provider, status, c))
+            .child(Self::agent_tile(&pane.id, &pane.provider, status, c))
             .child(
                 div().flex_1().min_w_0().flex().flex_col()
                     .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
@@ -823,7 +831,11 @@ impl Root {
                 this.open_menu(e.position, Some(menu_task.title()), items, cx);
             }))
             .when(open, |d| d.child(tree_trunk(TREE_X_TASK, c)))
-            .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(8.0)).rounded_full().bg(status_color(dot, &c))))
+            .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().child(if dot == AgentStatus::Working {
+                crate::ui::code_view::dot_spinner(status_color(dot, &c), 8.0, SharedString::from(format!("task-sp-{ws_id}-{}", t.id))).into_any_element()
+            } else {
+                div().size(px(8.0)).rounded_full().bg(status_color(dot, &c)).into_any_element()
+            }))
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
                     .child(div().flex_1().min_w_0().truncate().when(focused, |d| d.font_weight(FontWeight::MEDIUM)).child(super::title_swap::title("side", &task_swap_key(&t.id), &label)))
@@ -921,7 +933,7 @@ impl Root {
                         .hover(move |d| d.bg(Hsla { a: 0.08, ..c.warning }))
                         .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx)))
                         .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
-                        .child(Self::agent_tile(&p.provider, p.status, c))
+                        .child(Self::agent_tile(&p.id, &p.provider, p.status, c))
                         .child(div().flex_1().min_w_0().flex().flex_col()
                             .child(div().truncate().text_size(px(12.5)).text_color(c.fg).child(s.pane_label(p)))
                             .child(div().truncate().text_size(px(11.5)).text_color(c.muted).child(ask)))
@@ -1247,7 +1259,7 @@ impl Root {
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx)))
                 .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
-                .child(Self::agent_tile(&p.provider, p.status, c))
+                .child(Self::agent_tile(&p.id, &p.provider, p.status, c))
         };
         let mut body = div().flex().flex_col().items_center().gap_1p5().py_2();
         let waiting = self.waiting_panes(cx);
