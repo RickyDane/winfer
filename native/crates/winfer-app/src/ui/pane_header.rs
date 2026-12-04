@@ -40,19 +40,69 @@ struct HeaderBgItem {
     persistent: bool,
 }
 
+/// Lines of output an expanded background row shows.
+const BG_OUTPUT_LINES: usize = 12;
+
 fn pane_header_cursor(archived: bool, dragging: bool) -> Option<CursorStyle> {
     (!archived).then_some(if dragging { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
 }
 
-/// Last non-empty line of a shell's log file (reads only its final 4 KB).
-fn bg_log_last_line(path: &str) -> Option<String> {
+/// The last `n` non-empty lines of a log's text as a terminal would show them: color codes
+/// dropped, and a line a progress bar redrew (`\r`) only as it ended.
+fn tail_lines(text: &str, n: usize) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .lines()
+        .rev()
+        .map(|l| strip_ansi(l.rsplit('\r').find(|part| !part.trim().is_empty()).unwrap_or("")).trim_end().to_string())
+        .filter(|l| !l.trim().is_empty())
+        .take(n)
+        .collect();
+    out.reverse();
+    out
+}
+
+/// `text` without ANSI escape sequences (colors, cursor moves).
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            // Parameters, then one final letter (or ~).
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() || c == '~' {
+                    break;
+                }
+            }
+        } else {
+            chars.next();
+        }
+    }
+    out
+}
+
+/// The last `n` lines of a background shell's or watcher's log file (reads only its final 16 KB).
+fn bg_log_tail(path: &str, n: usize) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(4096))).ok()?;
+    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let len = f.metadata().map_or(0, |m| m.len());
+    if f.seek(SeekFrom::Start(len.saturating_sub(16 * 1024))).is_err() {
+        return Vec::new();
+    }
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    String::from_utf8_lossy(&buf).lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    tail_lines(&String::from_utf8_lossy(&buf), n)
+}
+
+/// Last non-empty line of a shell's log file.
+fn bg_log_last_line(path: &str) -> Option<String> {
+    bg_log_tail(path, 1).pop()
 }
 
 fn bg_clock(ms: u64) -> String {
@@ -805,6 +855,61 @@ impl Root {
         Some(chip.into_any_element())
     }
 
+    /// A popover row's output, shown under it: the log's last lines (live, the popover redraws
+    /// every second), then explicit actions: "Open log" (the file viewer) and, for a chat's
+    /// task, "Show in chat".
+    fn render_bg_output(&self, pane_id: &str, item: &HeaderBgItem, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Div {
+        let mut lines = item.log_file.as_deref().map(|p| bg_log_tail(p, BG_OUTPUT_LINES)).unwrap_or_default();
+        if lines.is_empty() {
+            lines = item.recent_lines.iter().rev().take(BG_OUTPUT_LINES).rev().cloned().collect();
+        }
+        let mut out = div().id(SharedString::from(format!("bg-out-{}", item.id))).max_h(px(180.0)).overflow_y_scroll().flex().flex_col().rounded_md().bg(c.app).border_1().border_color(c.edge).px_2().py_1p5()
+            .font_family(mono).text_size(px(10.5)).text_color(c.muted);
+        if lines.is_empty() {
+            out = out.child(div().text_color(c.subtle).child("No output yet"));
+        }
+        for line in lines {
+            out = out.child(div().whitespace_nowrap().overflow_hidden().child(line));
+        }
+        let action = |id: String, icon: IconName, label: &'static str| {
+            div().id(SharedString::from(id)).flex().items_center().gap_1().h(px(20.0)).px_1p5().rounded_md().text_size(px(10.5)).text_color(c.subtle).cursor_pointer()
+                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                .child(Icon::new(icon).size(px(10.0)))
+                .child(label)
+        };
+        let mut actions = div().flex().items_center().gap_1().pt_1();
+        if let Some(path) = item.log_file.clone() {
+            actions = actions.child(action(format!("bg-open-log-{}", item.id), IconName::FileText, "Open log")
+                .tooltip(|window, cx| Tooltip::new("Open the whole log in the file viewer").build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.bg_popover = None;
+                    this.viewer.update(cx, |v, cx| v.open(path.clone(), None, false, cx));
+                    this.update_state(cx, |s| {
+                        s.browser_open = true;
+                        s.side_panel = Some(SidePanel::Viewer);
+                    });
+                })));
+        }
+        if item.from_code {
+            let (pid, id) = (pane_id.to_string(), item.id.clone());
+            actions = actions.child(action(format!("bg-in-chat-{}", item.id), IconName::MessageSquareText, "Show in chat")
+                .tooltip(|window, cx| Tooltip::new("Show its output in the chat").build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.bg_popover = None;
+                    if let Some(model) = this.chat_model(&pid) {
+                        let id = id.clone();
+                        model.update(cx, |m, cx| {
+                            m.state.open_task_log(&id);
+                            m.flush(cx);
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                })));
+        }
+        div().flex().flex_col().pl(px(38.0)).pr_2p5().pb_2().child(out).child(actions)
+    }
+
     /// Anchored popover listing all running subagents & background shells for a pane, with log viewer and stop actions.
     pub(super) fn render_bg_popover(&mut self, c: &Colors, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (pane_id, anchor) = self.bg_popover.clone()?;
@@ -857,7 +962,7 @@ impl Root {
         }
 
         let mut rows = div().id("bg-pop-list").flex().flex_col().gap_1().p_1p5().max_h(px(320.0)).overflow_y_scroll();
-        for (i, item) in items.into_iter().enumerate() {
+        for item in items {
             let is_agent = item.agent.is_some();
             let kind_label = match (&item.agent, &item.model) {
                 (Some(a), Some(m)) => format!("{a} · {}", crate::code::names::model_name(m, None)),
@@ -874,59 +979,54 @@ impl Root {
                     .or_else(|| item.last.clone())
                     .unwrap_or_else(|| "running…".into())
             };
-            let (open_pid, open_id, open_log, open_code) = (pane_id.clone(), item.id.clone(), item.log_file.clone(), item.from_code);
             let (stop_pid, stop_id, stop_code) = (pane_id.clone(), item.id.clone(), item.from_code);
-            let tip = item.description.clone().map(|d| format!("{d}\nClick to view output")).unwrap_or_else(|| "Click to view output".into());
-
-            rows = rows.child(
-                div().id(("bg-row", i)).flex().flex_col().gap_1().rounded_lg().px_2p5().py_2().cursor_pointer().hover(move |d| d.bg(c.hover))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.bg_popover = None;
-                        if open_code {
-                            if let Some(model) = this.chat_model(&open_pid) {
-                                let id = open_id.clone();
-                                model.update(cx, |m, cx| {
-                                    m.state.open_task_log(&id);
-                                    m.flush(cx);
-                                    cx.notify();
-                                });
-                            }
-                        } else if let Some(path) = &open_log {
-                            this.viewer.update(cx, |v, cx| v.open(path.clone(), None, false, cx));
-                            this.update_state(cx, |s| {
-                                s.browser_open = true;
-                                s.side_panel = Some(SidePanel::Viewer);
-                            });
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div().flex().items_center().gap_2()
-                            .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(Hsla { a: 0.14, ..if is_agent { c.accent } else { c.success } })
-                                .child(Icon::new(if is_agent { IconName::Bot } else { IconName::SquareTerminal }).size(px(11.0)).text_color(if is_agent { c.accent } else { c.success })))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(item.title))
-                            .child(div().flex_shrink_0().rounded_sm().bg(c.hover).px_1p5().py(px(1.0)).text_size(px(10.0)).text_color(c.subtle).child(kind_label))
-                            .child(
-                                div().flex_shrink_0().flex().items_center().gap_1().text_size(px(10.5)).text_color(c.subtle)
-                                    .child(spinner(c.accent, 11.0, SharedString::from(format!("bg-sp-{}", item.id))))
-                                    .child("running"),
-                            )
-                            .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(elapsed_str))
-                            .child(
-                                div().id(("bg-stop", i)).flex_shrink_0().flex().items_center().gap_1().h(px(22.0)).px_2().rounded_md().bg(Hsla { a: 0.10, ..c.danger }).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c.danger).cursor_pointer()
-                                    .hover(move |d| d.bg(Hsla { a: 0.22, ..c.danger }))
-                                    .tooltip(|window, cx| Tooltip::new("Stop this background task").build(window, cx))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.stop_bg_item(&stop_pid, &stop_id, stop_code, cx);
-                                    }))
-                                    .child(Icon::new(IconName::Square).size(px(9.0)))
-                                    .child("Stop"),
-                            ),
-                    )
-                    .child(div().pl(px(28.0)).truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(sub_line)),
-            );
+            let expanded = self.bg_expanded.contains(&item.id);
+            let tip = item.description.clone().map(|d| format!("{d}\nClick to {} its output", if expanded { "hide" } else { "show" })).unwrap_or_else(|| format!("Click to {} its output", if expanded { "hide" } else { "show" }));
+            // Keyed by id, not position: the list re-renders every second and shifts as items
+            // start and end, and a click must stay on the row it began on.
+            let key = item.id.clone();
+            let toggle = item.id.clone();
+            let header = div().id(SharedString::from(format!("bg-row-{key}"))).flex().flex_col().gap_1().rounded_lg().px_2p5().py_2().cursor_pointer().hover(move |d| d.bg(c.hover))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                // Shows or hides its output right here; the full log only opens from "Open log".
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.bg_expanded.remove(&toggle) {
+                        this.bg_expanded.insert(toggle.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div().flex().items_center().gap_2()
+                        .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(Hsla { a: 0.14, ..if is_agent { c.accent } else { c.success } })
+                            .child(Icon::new(if is_agent { IconName::Bot } else { IconName::SquareTerminal }).size(px(11.0)).text_color(if is_agent { c.accent } else { c.success })))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(item.title.clone()))
+                        .child(div().flex_shrink_0().rounded_sm().bg(c.hover).px_1p5().py(px(1.0)).text_size(px(10.0)).text_color(c.subtle).child(kind_label))
+                        .child(
+                            div().flex_shrink_0().flex().items_center().gap_1().text_size(px(10.5)).text_color(c.subtle)
+                                .child(spinner(c.accent, 11.0, SharedString::from(format!("bg-sp-{}", item.id))))
+                                .child("running"),
+                        )
+                        .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(elapsed_str))
+                        .child(
+                            div().id(SharedString::from(format!("bg-stop-{key}"))).flex_shrink_0().flex().items_center().gap_1().h(px(22.0)).px_2().rounded_md().bg(Hsla { a: 0.10, ..c.danger }).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c.danger).cursor_pointer()
+                                .hover(move |d| d.bg(Hsla { a: 0.22, ..c.danger }))
+                                .tooltip(|window, cx| Tooltip::new("Stop this background task").build(window, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.stop_bg_item(&stop_pid, &stop_id, stop_code, cx);
+                                }))
+                                .child(Icon::new(IconName::Square).size(px(9.0)))
+                                .child("Stop"),
+                        )
+                        .child(Icon::new(if expanded { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(11.0)).flex_shrink_0().text_color(c.subtle)),
+                )
+                .when(!expanded, |d| d.child(div().pl(px(28.0)).truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(sub_line)));
+            let mut row = div().flex().flex_col().child(header);
+            if expanded {
+                row = row.child(self.render_bg_output(&pane_id, &item, c, mono.clone(), cx));
+            }
+            rows = rows.child(row);
         }
 
         Some(
@@ -948,7 +1048,30 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{cost_breakdown, pane_header_cursor};
+    use super::{bg_log_last_line, bg_log_tail, cost_breakdown, pane_header_cursor, strip_ansi, tail_lines};
+
+    #[test]
+    fn a_background_rows_output_is_the_logs_tail_as_a_terminal_shows_it() {
+        let log = "start\n\n\u{1b}[32mok\u{1b}[0m 3 tests\ndownloading 10%\rdownloading 55%\rdownloading 100%\n  \nwaiting for build\n";
+        assert_eq!(tail_lines(log, 3), vec!["ok 3 tests", "downloading 100%", "waiting for build"]);
+        assert_eq!(tail_lines(log, 10).first().map(String::as_str), Some("start"));
+        assert!(tail_lines("", 5).is_empty());
+        assert_eq!(strip_ansi("\u{1b}[1;31merror\u{1b}[0m: \u{1b}[2Kdone"), "error: done");
+    }
+
+    #[test]
+    fn a_watchers_log_is_read_from_its_end() {
+        let dir = std::env::temp_dir().join(format!("winfer-bg-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w1.log");
+        let body: String = (0..5000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        assert_eq!(bg_log_tail(&path, 2), vec!["line 4998", "line 4999"]);
+        assert_eq!(bg_log_last_line(&path).as_deref(), Some("line 4999"));
+        assert!(bg_log_tail("/nonexistent/w9.log", 3).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
     use gpui_kit::CursorStyle;
     use serde_json::json;
 
