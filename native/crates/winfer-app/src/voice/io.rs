@@ -40,6 +40,7 @@ pub fn start(input_device: Option<String>, capture: mpsc::UnboundedSender<Vec<f3
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 drop(streams);
+                crate::playback::reset_input();
                 drop(open);
             }
             Err(e) => {
@@ -66,6 +67,7 @@ fn build(input_device: Option<String>, capture: mpsc::UnboundedSender<Vec<f32>>)
     let in_stream_config = in_config.config();
     let mut up = Resampler::new(in_rate, RATE);
     let mut feed = move |mono: Vec<f32>| {
+        crate::playback::meter_input(mono.iter().copied(), in_rate);
         let out = up.process(&mono);
         if !out.is_empty() {
             let _ = capture.send(out);

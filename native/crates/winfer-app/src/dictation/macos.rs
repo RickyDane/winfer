@@ -36,6 +36,7 @@ extern "C" fn on_event(ctx: *mut c_void, kind: i32, text: *const c_char) {
 }
 
 pub fn start(input_device: Option<&str>, tx: async_channel::Sender<Event>) {
+    crate::voice::mic::meter_native_captures();
     let device = input_device.and_then(|d| std::ffi::CString::new(d).ok());
     let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
     // Swift copies the name before returning.

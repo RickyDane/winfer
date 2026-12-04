@@ -5,6 +5,7 @@
 //! [`level`] / [`levels`] at 60 fps to animate in real time with Jarvis's voice.
 
 use std::f32::consts::TAU;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Number of real-time frequency bands published by the output level meter.
@@ -35,6 +36,50 @@ static LEVEL_BANDS: [AtomicU32; BAND_COUNT] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+
+/// The microphone's levels, a channel of their own so playback and mic never overwrite each other.
+/// Only these numbers are kept; no samples are stored.
+static INPUT: [AtomicU32; 2 + BAND_COUNT] = [const { AtomicU32::new(0) }; 2 + BAND_COUNT];
+static INPUT_METER: Mutex<Option<(u32, AudioMeter)>> = Mutex::new(None);
+
+/// Meters a block of mono microphone samples. Safe on the audio thread: it never waits (a block
+/// that meets a reset is skipped) and doesn't allocate.
+pub fn meter_input(samples: impl Iterator<Item = f32>, sample_rate: u32) {
+    let Ok(mut slot) = INPUT_METER.try_lock() else { return };
+    if crate::voice::mic::muted() {
+        *slot = None;
+        store_input(Levels::ZERO);
+        return;
+    }
+    if slot.as_ref().is_none_or(|(rate, _)| *rate != sample_rate) {
+        *slot = Some((sample_rate, AudioMeter::new(sample_rate)));
+    }
+    let Some((_, meter)) = slot.as_mut() else { return };
+    for sample in samples {
+        meter.feed_sample(sample);
+    }
+    store_input(meter.commit_block());
+}
+
+/// The microphone's current levels (lock-free).
+pub fn input_levels() -> Levels {
+    let v: [f32; 2 + BAND_COUNT] = std::array::from_fn(|i| load_unit(&INPUT[i]));
+    Levels { fast: v[0], slow: v[1], bands: std::array::from_fn(|i| v[2 + i]) }
+}
+
+/// Zeroes the microphone's meter and levels: a capture closed, or the mic was muted. Not for the
+/// audio thread.
+pub fn reset_input() {
+    let mut slot = INPUT_METER.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+    store_input(Levels::ZERO);
+}
+
+fn store_input(levels: Levels) {
+    for (slot, v) in INPUT.iter().zip([levels.fast, levels.slow].into_iter().chain(levels.bands)) {
+        store_unit(slot, v);
+    }
+}
 
 /// Held while a player is making sound; dropping it says it went quiet.
 #[must_use]
@@ -285,10 +330,31 @@ impl AudioMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     /// Serializes tests touching the process-wide atomics so parallel test runs don't race.
     static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn input_levels_are_their_own_channel_and_reset() {
+        let _lock = GLOBAL_LOCK.lock().unwrap();
+        let tone: Vec<f32> = (0..2400).map(|i| 0.2 * (TAU * 220.0 * i as f32 / 24_000.0).sin()).collect();
+        reset_input();
+        reset_level();
+        // Other tests mute the process-wide gate for a moment.
+        for _ in 0..100 {
+            meter_input(tone.iter().copied(), 24_000);
+            if input_levels().fast > 0.3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(input_levels().fast > 0.3, "{:?}", input_levels());
+        assert_eq!(levels(), Levels::ZERO, "the mic never drives the output meter");
+        stop_all();
+        assert!(input_levels().fast > 0.0, "stopping playback leaves the mic alone");
+        reset_input();
+        assert_eq!(input_levels(), Levels::ZERO);
+    }
 
     #[test]
     fn guards_and_stops() {
