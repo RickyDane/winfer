@@ -111,7 +111,7 @@ fn body_of(content: &Content) -> Body {
     let text = |key: &str| content.spec[key].as_str().map(str::to_string);
     match content.kind {
         Kind::Chart => Report::parse(&content.spec).map_or_else(Body::Broken, Body::Chart),
-        Kind::Html => HtmlSpec::parse(&content.spec).map_or_else(Body::Broken, Body::Html),
+        Kind::Html => HtmlSpec::kept(&content.spec).map_or_else(Body::Broken, Body::Html),
         Kind::Web => text("url").map_or_else(|| Body::Broken("missing URL".into()), |u| crate::desktop::cards::validate_web_url(&u).map_or_else(Body::Broken, Body::Web)),
         Kind::Image => {
             let file = text("file").map(PathBuf::from);
