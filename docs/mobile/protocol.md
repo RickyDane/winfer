@@ -54,7 +54,7 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 | `panes.get` | | `panes` |
 | `thread.get` | `paneId`, `limit?` (default 200) | `thread` |
 | `send` | `paneId`, `text`, `files?` (`{key, name}[]`: files sent with `upload` first; the machine adds them to the text as `@"path"` mentions; one that didn't arrive fails the message) | `ack` |
-| `upload` | `paneId` (routes it; ignored), `key` (32 hex chars, one per file), `name` (only its last component is kept, cleaned), `offset`, `size` (≤ 100 MiB), `data` (standard base64, ≤ 384 KiB decoded so a frame stays under 1 MiB), `last` | `ack` + `received`. Chunks go in order; offset 0 starts the file over. Saved to `<temp>/winfer-code/uploads/<key>/<name>` (removed after 3 days). Machines from before this answer `unknown request upload` (or "That agent is gone.") |
+| `upload` | `paneId` (routes it; ignored), `key` (32 hex chars, one per file), `name` (only its last component is kept, cleaned), `offset`, `size` (≤ 100 MiB), `data` (standard base64, ≤ 384 KiB decoded so a frame stays under 1 MiB), `last` | `ack` + `received`. Chunks go in order; offset 0 starts the file over. Saved to `<user cache>/winfer/uploads/<key>/<name>` (only this user may read it) (removed after 3 days). Machines from before this answer `unknown request upload` (or "That agent is gone.") |
 | `approve` / `decline` / `interrupt` | `paneId` | `ack` |
 | `choose` | `paneId`, `option` (an option's `n`), `text?` (answer for a "Type something" row) | `ack` |
 | `config.get` | `paneId` | `config` (`models: {id, name, detail?, efforts[]}[]`; empty unless the pane is a winfer code chat) |

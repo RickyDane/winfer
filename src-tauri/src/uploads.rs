@@ -1,7 +1,7 @@
 //! Files another device sends to this machine for a chat: a paired machine attaching files to a
 //! session that runs here (Winfer Connect `file.call` op `upload`), or a phone attaching files
 //! (`upload` on the mobile protocol). They arrive in chunks and land in their own folder,
-//! `<temp>/winfer-code/uploads/<key>/<name>`; the sender then refers to them by that path (a
+//! `<user cache>/winfer/uploads/<key>/<name>`; the sender then refers to them by that path (a
 //! machine) or by key and name (a phone).
 //!
 //! A supplied name is never trusted as a path: only its last component is kept, cleaned of
@@ -23,9 +23,23 @@ const KEEP: Duration = Duration::from_secs(3 * 24 * 3600);
 /// Longest file name kept (in characters).
 const MAX_NAME: usize = 120;
 
-/// Where uploads go on this machine.
+/// Where uploads go on this machine: the user's own cache folder, not the temp folder (on Linux
+/// that's the shared `/tmp`, where another user could plant the folder or a link to read the files
+/// or have [`sweep`] clear someone else's).
 pub fn root() -> PathBuf {
-    std::env::temp_dir().join("winfer-code").join("uploads")
+    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("winfer").join("uploads")
+}
+
+/// Creates the folder of one upload under [`root`], which only this user may open.
+fn make_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let root = root();
+    std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    std::fs::create_dir_all(dir)
 }
 
 /// A fresh upload key (one per file).
@@ -84,17 +98,14 @@ pub fn write_chunk(key: &str, name: &str, offset: u64, size: u64, data: &[u8], l
     if data.len() > MAX_CHUNK {
         return Err("Upload chunk too big.".into());
     }
-    let end = offset + data.len() as u64;
-    if end > size {
-        return Err(format!("{shown} came in bigger than announced."));
-    }
+    let end = offset.checked_add(data.len() as u64).filter(|end| *end <= size).ok_or_else(|| format!("{shown} came in bigger than announced."))?;
     let dest = path_of(key, name)?;
     let dir = dest.parent().ok_or("Bad upload path.")?.to_path_buf();
     let part = dir.join(format!("{shown}.part"));
     let io = |e: std::io::Error| format!("Couldn't save {shown} here: {e}");
     let mut file = if offset == 0 {
         sweep();
-        std::fs::create_dir_all(&dir).map_err(io)?;
+        make_dir(&dir).map_err(io)?;
         OpenOptions::new().create(true).write(true).truncate(true).open(&part).map_err(io)?
     } else {
         let file = OpenOptions::new().write(true).open(&part).map_err(|_| format!("The upload of {shown} was interrupted; send it again."))?;
@@ -126,7 +137,12 @@ pub fn handle(msg: &Value) -> Result<Value, String> {
     let name = msg["name"].as_str().unwrap_or_default();
     let offset = msg["offset"].as_u64().unwrap_or(0);
     let size = msg["size"].as_u64().ok_or("Upload size missing.")?;
-    let data = base64::engine::general_purpose::STANDARD.decode(msg["data"].as_str().unwrap_or_default()).map_err(|_| "Upload data isn't base64.".to_string())?;
+    let data = msg["data"].as_str().unwrap_or_default();
+    // Refused before decoding: a sender may not make this machine hold more than a chunk.
+    if data.len() > MAX_CHUNK.div_ceil(3) * 4 {
+        return Err("Upload chunk too big.".into());
+    }
+    let data = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| "Upload data isn't base64.".to_string())?;
     let done = write_chunk(key, name, offset, size, &data, msg["last"] == true)?;
     let mut answer = json!({ "received": offset + data.len() as u64 });
     if let Some(path) = done {
@@ -268,6 +284,26 @@ mod tests {
         assert!(resolve(&key, "a.bin").is_err());
         let path = write_chunk(&key, "a.bin", 0, 3, b"xyz", true).unwrap().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"xyz");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn hostile_offsets_and_chunks_are_refused() {
+        let key = new_key();
+        let err = write_chunk(&key, "a.bin", u64::MAX, 6, b"abc", true).unwrap_err();
+        assert!(err.contains("bigger"), "{err}");
+        let huge = b64(&vec![0u8; MAX_CHUNK + 3]);
+        let err = handle(&json!({ "key": key, "name": "a.bin", "offset": 0, "size": MAX_FILE, "data": huge, "last": false })).unwrap_err();
+        assert_eq!(err, "Upload chunk too big.");
+        assert!(!root().join(&key).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uploads_are_private_to_this_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = write_chunk(&new_key(), "p.txt", 0, 1, b"x", true).unwrap().unwrap();
+        assert_eq!(std::fs::metadata(root()).unwrap().permissions().mode() & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

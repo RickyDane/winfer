@@ -486,7 +486,8 @@ const UPLOAD_CHUNK: usize = 2 * 1024 * 1024;
 
 /// The error for an upload `peer` refused: a machine whose winfer predates uploads says so plainly.
 pub fn upload_error(machine: &str, error: String) -> String {
-    if error.starts_with("Unknown file op") || error.contains("may need a newer winfer") {
+    // Only the explicit refusal: a timeout is as likely a slow link as an old machine.
+    if error.starts_with("Unknown file op") {
         format!("{machine} needs a newer winfer to receive attached files. Update it, then send again.")
     } else {
         error
