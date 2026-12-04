@@ -12,10 +12,32 @@ use super::*;
 use crate::model::AgentStatus;
 use crate::voice::{CONDUCTOR, task_pane};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState, MoveDown, MoveUp};
 
 const RAIL_WIDTH: f32 = 320.0;
-/// The thread list beside a task's chat.
-const THREADS_WIDTH: f32 = 230.0;
+
+/// One of a task's threads, as its picker lists it; `pick` is what `home_drill` shows (None: its
+/// orchestrator).
+struct Thread {
+    pick: Option<String>,
+    name: String,
+    status: AgentStatus,
+    sub: String,
+    asks: bool,
+    on: bool,
+}
+
+/// A task's thread picker, open.
+pub(super) struct ThreadCombo {
+    task: String,
+    search: Entity<InputState>,
+    /// The row Enter picks, moved by the arrow keys and the pointer.
+    cursor: usize,
+    scroll: ScrollHandle,
+    /// Had the keyboard before, and gets it back.
+    before: Option<FocusHandle>,
+    _events: Subscription,
+}
 
 /// A card's stage pill colors.
 fn shown_color(status: Shown, c: &Colors) -> Hsla {
@@ -316,8 +338,9 @@ impl Root {
                 .child(Icon::new(IconName::Ellipsis).size(px(14.0)))
             });
 
-        let threads = self.render_thread_list(t, &who, c, cx);
+        let threads = self.render_thread_combo(t, &who, c, cx);
         let mut out: Vec<AnyElement> = vec![header.into_any_element()];
+        out.extend(threads.map(IntoElement::into_any_element));
         if let Some(text) = latest {
             out.push(
                 div()
@@ -346,67 +369,194 @@ impl Root {
             );
         }
         out.extend(self.render_waiting(waiting, c, cx).map(IntoElement::into_any_element));
-        let body = self.render_task_body(t, &who, &label, c, window, cx);
-        out.push(match threads {
-            // Its threads on the left, the picked one's chat on the right.
-            Some(list) => div().flex_1().min_h_0().flex().child(list).child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(body)).into_any_element(),
-            None => body,
-        });
+        out.push(self.render_task_body(t, &who, &label, c, window, cx));
         out
     }
 
-    /// A task's threads (a fork's orchestrator, its agents), to switch between: each with its
-    /// status and what it asks or does. None when there's only one.
-    fn render_thread_list(&self, t: &HomeTask, who: &Who, c: Colors, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        struct Thread {
-            pick: Option<String>,
-            name: String,
-            status: AgentStatus,
-            sub: String,
-            asks: bool,
-            on: bool,
-        }
+    /// A task's threads: a fork's orchestrator, then its agents here, each with its status and
+    /// what it asks or does. `who`: the one shown (marked `on`).
+    fn task_threads(&self, t: &HomeTask, who: Option<&Who>, cx: &App) -> Vec<Thread> {
+        let s = self.state.read(cx);
+        let ask = |m: Option<&Entity<crate::code::session::CodeModel>>| m.and_then(|m| m.read(cx).state.approvals.first().map(home_nav::ask_text));
         let mut threads = Vec::new();
-        {
-            let s = self.state.read(cx);
-            let ask = |m: Option<&Entity<crate::code::session::CodeModel>>| m.and_then(|m| m.read(cx).state.approvals.first().map(home_nav::ask_text));
-            if t.mode == TaskMode::Fork {
-                let asked = ask(self.home_model(&task_pane(&t.id)).as_ref());
-                let step = self.fork_step(&t.id, cx);
-                let status = if asked.is_some() { AgentStatus::NeedsInput } else if step.is_some() { AgentStatus::Working } else { AgentStatus::Idle };
-                let (sub, asks) = home_nav::thread_sub(asked.as_deref(), step.as_deref(), status);
-                threads.push(Thread { pick: None, name: "Orchestrator".into(), status, sub, asks, on: *who == Who::Orchestrator });
-            }
-            for p in t.panes.iter().filter_map(|p| s.pane(p)) {
-                let asked = ask(self.code_models.get(&p.id));
-                let status = if asked.is_some() { AgentStatus::NeedsInput } else { p.status };
-                let step = s.progress.get(&p.id).and_then(|e| e.step.clone());
-                let (sub, asks) = home_nav::thread_sub(asked.as_deref(), step.as_deref(), status);
-                threads.push(Thread { pick: Some(p.id.clone()), name: s.pane_label(p), status, sub, asks, on: *who == Who::Pane(p.id.clone()) });
-            }
+        if t.mode == TaskMode::Fork {
+            let asked = ask(self.home_model(&task_pane(&t.id)).as_ref());
+            let step = self.fork_step(&t.id, cx);
+            let status = if asked.is_some() { AgentStatus::NeedsInput } else if step.is_some() { AgentStatus::Working } else { AgentStatus::Idle };
+            let (sub, asks) = home_nav::thread_sub(asked.as_deref(), step.as_deref(), status);
+            threads.push(Thread { pick: None, name: "Orchestrator".into(), status, sub, asks, on: who == Some(&Who::Orchestrator) });
         }
+        for p in t.panes.iter().filter_map(|p| s.pane(p)) {
+            let asked = ask(self.code_models.get(&p.id));
+            let status = if asked.is_some() { AgentStatus::NeedsInput } else { p.status };
+            let step = s.progress.get(&p.id).and_then(|e| e.step.clone());
+            let (sub, asks) = home_nav::thread_sub(asked.as_deref(), step.as_deref(), status);
+            threads.push(Thread { pick: Some(p.id.clone()), name: s.pane_label(p), status, sub, asks, on: who == Some(&Who::Pane(p.id.clone())) });
+        }
+        threads
+    }
+
+    /// The open thread picker's task, its threads matching the search, and the search.
+    fn thread_matches(&mut self, cx: &mut Context<Self>) -> Option<(String, Vec<Thread>)> {
+        let open = self.home.thread_combo.as_ref()?;
+        let (task_id, query) = (open.task.clone(), open.search.read(cx).value().to_string());
+        let t = self.task(&task_id)?.clone();
+        let who = self.home_who(&t, cx);
+        let found = self.task_threads(&t, Some(&who), cx).into_iter().filter(|th| crate::ui::android::matches_query(&format!("{} {}", th.name, th.sub), &query)).collect();
+        Some((task_id, found))
+    }
+
+    fn toggle_thread_combo(&mut self, task_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.thread_combo_dismissed.take().is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(300)) {
+            return;
+        }
+        if self.home.thread_combo.is_some() {
+            return self.close_thread_combo(window, cx);
+        }
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
+        let events = cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => this.reset_thread_cursor(cx),
+            InputEvent::PressEnter { .. } => this.choose_thread_cursor(window, cx),
+            _ => {}
+        });
+        let before = window.focused(cx);
+        search.read(cx).focus_handle(cx).focus(window, cx);
+        self.home.thread_combo = Some(ThreadCombo { task: task_id.to_string(), search, cursor: 0, scroll: ScrollHandle::new(), before, _events: events });
+        self.reset_thread_cursor(cx);
+    }
+
+    fn close_thread_combo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.home.thread_combo.take() else { return };
+        if let Some(before) = open.before {
+            before.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Puts the cursor on the thread shown, or on the first match once something is searched.
+    fn reset_thread_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some((_, found)) = self.thread_matches(cx) else { return };
+        let searching = self.home.thread_combo.as_ref().is_some_and(|o| !o.search.read(cx).value().trim().is_empty());
+        let at = if searching { 0 } else { found.iter().position(|th| th.on).unwrap_or(0) };
+        if let Some(open) = self.home.thread_combo.as_mut() {
+            open.cursor = at;
+            open.scroll.scroll_to_item(at);
+        }
+        cx.notify();
+    }
+
+    fn move_thread_cursor(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some((_, found)) = self.thread_matches(cx) else { return };
+        let last = found.len().saturating_sub(1);
+        if let Some(open) = self.home.thread_combo.as_mut() {
+            open.cursor = if down { (open.cursor + 1).min(last) } else { open.cursor.min(last).saturating_sub(1) };
+            open.scroll.scroll_to_item(open.cursor);
+        }
+        cx.notify();
+    }
+
+    fn choose_thread_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((task_id, mut found)) = self.thread_matches(cx) else { return };
+        if found.is_empty() {
+            return;
+        }
+        let cursor = self.home.thread_combo.as_ref().map_or(0, |o| o.cursor).min(found.len() - 1);
+        let pick = found.swap_remove(cursor).pick;
+        self.choose_thread(&task_id, pick, window, cx);
+    }
+
+    fn choose_thread(&mut self, task_id: &str, pick: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_thread_combo(window, cx);
+        self.home_drill(task_id, Some(pick), cx);
+    }
+
+    /// A task's thread picker (like the side panel's device picker): a button naming the thread
+    /// shown and how many others ask; open, a search field over its threads. None with one thread.
+    fn render_thread_combo(&mut self, t: &HomeTask, who: &Who, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
+        let threads = self.task_threads(t, Some(who), cx);
         if threads.len() < 2 {
+            if self.home.thread_combo.as_ref().is_some_and(|o| o.task == t.id) {
+                self.home.thread_combo = None;
+            }
             return None;
         }
-        let mut list = div().id("home-threads").w(px(THREADS_WIDTH)).flex_shrink_0().h_full().overflow_y_scroll().border_r_1().border_color(c.edge).p(px(6.0)).flex().flex_col().gap_0p5()
-            .child(div().px_2().pt_1p5().pb_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(format!("THREADS · {}", threads.len())));
-        for (i, th) in threads.into_iter().enumerate() {
-            let (task_id, pick, tip) = (t.id.clone(), th.pick.clone(), format!("{}\n{}", th.name, th.sub));
-            list = list.child(
-                div().id(SharedString::from(format!("home-thread-{i}"))).flex().items_start().gap(px(9.0)).px_2().py(px(7.0)).rounded(px(8.0)).cursor_pointer().text_size(px(12.5))
-                    .when(th.on, |d| d.bg(c.active).text_color(c.fg))
-                    .when(!th.on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(pick.clone()), cx)))
-                    .child(div().mt(px(5.0)).size(px(7.0)).flex_shrink_0().rounded_full().bg(status_color(th.status, &c)))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
-                        .child(div().flex().items_center().gap_1p5()
-                            .child(div().flex_1().min_w_0().truncate().when(th.on, |d| d.font_weight(FontWeight::MEDIUM)).child(th.name))
-                            .when(th.asks, |d| d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(c.warning).child("asks"))))
-                        .child(div().truncate().text_size(px(11.0)).text_color(if th.asks { c.warning } else { c.subtle }).child(th.sub))),
-            );
+        let open = self.home.thread_combo.as_ref().filter(|o| o.task == t.id);
+        let asking = threads.iter().filter(|th| th.asks && !th.on).count();
+        let shown = threads.iter().find(|th| th.on);
+        let (dot, name, sub, sub_warn) = shown.map_or((AgentStatus::Idle, "Pick a thread".to_string(), String::new(), false), |th| (th.status, th.name.clone(), th.sub.clone(), th.asks));
+        let border = if open.is_some() { Hsla { a: 0.45, ..c.accent } } else { c.edge };
+        let task_id = t.id.clone();
+        let tip = format!("{} threads · click or type to switch", threads.len());
+        let trigger = div().id("home-thread-combo").w(px(360.0)).max_w_full().h(px(30.0)).flex().items_center().gap_2().rounded_md().border_1().border_color(border).bg(c.raised).px_2().text_size(px(12.0)).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| this.toggle_thread_combo(&task_id, window, cx)))
+            .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(status_color(dot, &c)))
+            .child(div().flex_shrink_0().max_w(px(160.0)).truncate().font_weight(FontWeight::MEDIUM).child(name))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(11.0)).text_color(if sub_warn { c.warning } else { c.subtle }).child(sub))
+            .when(asking > 0, |d| d.child(div().flex_shrink_0().px_1p5().rounded(px(5.0)).bg(Hsla { a: 0.16, ..c.warning }).text_size(px(10.5)).text_color(c.warning).child(format!("{asking} more ask{}", if asking == 1 { "s" } else { "" }))))
+            .child(Icon::new(IconName::ChevronDown).size(px(12.0)).flex_shrink_0().text_color(c.subtle));
+        let combo = div().relative().child(trigger);
+        let row = div().flex_shrink_0().flex().items_center().gap_2().px_3().pt_2().child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(format!("THREADS · {}", threads.len())));
+        let Some(open) = open else { return Some(row.child(combo)) };
+        let query = open.search.read(cx).value().to_string();
+        let found: Vec<Thread> = threads.into_iter().filter(|th| crate::ui::android::matches_query(&format!("{} {}", th.name, th.sub), &query)).collect();
+        let cursor = open.cursor.min(found.len().saturating_sub(1));
+        let (search_state, scroll) = (open.search.clone(), open.scroll.clone());
+        let mut list = div().id("home-thread-combo-list").max_h(px(320.0)).overflow_y_scroll().track_scroll(&scroll).flex().flex_col().p_1();
+        if found.is_empty() {
+            list = list.child(div().px_2().py_3().text_center().text_color(c.subtle).child(format!("No thread matches “{}”", query.trim())));
         }
-        Some(list)
+        for (i, th) in found.into_iter().enumerate() {
+            let (task_id, pick) = (t.id.clone(), th.pick.clone());
+            list = list.child(div().id(("home-thread-option", i)).flex().flex_shrink_0().items_start().gap_2().rounded_md().px_2().py_1p5().cursor_pointer()
+                .when(i == cursor, |d| d.bg(c.hover))
+                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    if let Some(o) = this.home.thread_combo.as_mut().filter(|o| o.cursor != i) {
+                        o.cursor = i;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| this.choose_thread(&task_id, pick.clone(), window, cx)))
+                .child(div().mt(px(4.0)).size(px(7.0)).flex_shrink_0().rounded_full().bg(status_color(th.status, &c)))
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().flex().items_center().gap_1p5()
+                        .child(div().flex_1().min_w_0().truncate().text_color(c.fg).when(th.on, |d| d.font_weight(FontWeight::MEDIUM)).child(th.name))
+                        .when(th.asks, |d| d.child(div().flex_shrink_0().text_size(px(10.0)).text_color(c.warning).child("asks"))))
+                    .child(div().truncate().text_size(px(10.5)).text_color(if th.asks { c.warning } else { c.subtle }).child(th.sub)))
+                .when(th.on, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).flex_shrink_0().text_color(c.accent))));
+        }
+        let search = div().flex().items_center().gap_2().h(px(34.0)).px_2p5().border_b_1().border_color(c.edge)
+            .child(Icon::new(IconName::Search).size(px(13.0)).flex_shrink_0().text_color(c.subtle))
+            .child(div().flex_1().min_w_0().child(Input::new(&search_state).appearance(false).text_size(px(12.0))))
+            .when(!query.is_empty(), |d| d.child(div().id("home-thread-combo-clear").rounded_sm().p_0p5().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let Some(search) = this.home.thread_combo.as_ref().map(|o| o.search.clone()) else { return };
+                    search.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.reset_thread_cursor(cx);
+                }))
+                .child(Icon::new(IconName::X).size(px(12.0)))));
+        let panel = div().id("home-thread-combo-pop").w(px(360.0)).flex().flex_col().overflow_hidden().rounded_lg().border_1().border_color(c.edge).bg(c.raised).shadow_lg().text_xs()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.home.thread_combo_dismissed = Some(std::time::Instant::now());
+                this.close_thread_combo(window, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                cx.stop_propagation();
+                this.move_thread_cursor(true, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                cx.stop_propagation();
+                this.move_thread_cursor(false, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                cx.stop_propagation();
+                this.close_thread_combo(window, cx);
+            }))
+            .child(search)
+            .child(list);
+        Some(row.child(combo.child(deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1().child(panel))).with_priority(10))))
     }
 
     fn render_task_body(&mut self, t: &HomeTask, who: &Who, label: &str, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

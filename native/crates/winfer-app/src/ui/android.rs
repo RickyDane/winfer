@@ -172,7 +172,7 @@ struct OpenCombo {
 }
 
 /// Whether every word of `query` is somewhere in `text`, in any order and case.
-fn matches_query(text: &str, query: &str) -> bool {
+pub(crate) fn matches_query(text: &str, query: &str) -> bool {
     let text = text.to_lowercase();
     query.to_lowercase().split_whitespace().all(|word| text.contains(word))
 }

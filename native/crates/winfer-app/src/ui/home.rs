@@ -430,6 +430,10 @@ pub(super) struct Home {
     pub(super) loaded: bool,
     /// The thread the Home chat shows: None for the conductor, else the task drilled into.
     pub thread: Option<String>,
+    /// The open picker of a task's threads.
+    pub thread_combo: Option<super::home_view::ThreadCombo>,
+    /// A click outside just closed it: that click on its button must not reopen it.
+    pub thread_combo_dismissed: Option<std::time::Instant>,
     /// The agent picked in a task's chat, by task id: one of its panes (else its main chat).
     pub agent: HashMap<String, String>,
     /// How many of the conductor's items were there when the user left its chat ("n new").
