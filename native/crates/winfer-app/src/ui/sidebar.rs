@@ -416,6 +416,27 @@ const TREE_X_TASK: f32 = 6.0 + 13.0;
 /// …and under the "Other agents" icon (row padding 8 + half its 12px icon).
 const TREE_X_OTHER: f32 = 8.0 + 6.0;
 
+/// What a click on an agent row does.
+#[derive(Debug, PartialEq, Eq)]
+enum RowClick {
+    /// Open Home on its task's thread, switched to this agent.
+    Thread,
+    /// Focus its pane.
+    Pane,
+    Rename,
+}
+
+/// An agent under a task opens in its task's thread, and a double-click goes on to its pane
+/// (renaming stays in its menu and the pane header). Any other row focuses its pane, and a
+/// double-click renames it, as before.
+fn row_click(in_task: bool, clicks: usize) -> RowClick {
+    match (in_task, clicks >= 2) {
+        (true, false) => RowClick::Thread,
+        (true, true) | (false, false) => RowClick::Pane,
+        (false, true) => RowClick::Rename,
+    }
+}
+
 /// A line centered on `x` (so it sits on whole device pixels at 2x) and the elbow's width from it
 /// to the agent tile, which starts after the indent and the row's own 6px padding.
 fn tree_geometry(x: f32) -> (f32, f32) {
@@ -632,14 +653,23 @@ impl Root {
         })
     }
 
-    fn render_pane_row(&self, pane: &Pane, index: usize, sortable: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    /// `task`: the open task the row sits under (Tasks mode), whose thread a click opens.
+    fn render_pane_row(&self, pane: &Pane, index: usize, sortable: bool, task: Option<&str>, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
-        let focused = s.focused_pane_id.as_deref() == Some(&pane.id) && s.active_workspace_id == pane.workspace_id;
+        // Under a task in Home: lit while its thread shows this agent.
+        let focused = match task {
+            Some(t) if s.view() == View::Home => self.home.thread.as_deref() == Some(t) && self.home.agent.get(t) == Some(&pane.id),
+            _ => s.focused_pane_id.as_deref() == Some(&pane.id) && s.active_workspace_id == pane.workspace_id,
+        };
         let label = s.pane_label(pane);
         let percent = s.progress.get(&pane.id).filter(|_| pane.provider != "shell" && pane.status != AgentStatus::Idle).and_then(|e| e.percent);
         let branch = pane.worktree.as_ref().map(|t| t.branch.trim_start_matches("winfer/").to_string());
         let doing = if pane.status == AgentStatus::NeedsInput { Some("Needs your input".to_string()) } else { s.progress.get(&pane.id).and_then(|e| e.step.clone()) };
-        let tooltip = self.pane_tooltip(pane, cx);
+        let mut tooltip = self.pane_tooltip(pane, cx);
+        if task.is_some() {
+            tooltip.push_str("\nClick to open its thread in Home · double-click opens its pane");
+        }
+        let (task, menu_task) = (task.map(str::to_string), task.map(str::to_string));
         let renaming = self.sidebar.renaming.as_ref().filter(|(id, _)| *id == pane.id && !self.sidebar.rename_in_header).map(|(_, input)| input.clone());
         let status = pane.status;
         let (focus, menu_pane, rename, hover_dir) = (pane.id.clone(), pane.clone(), pane.id.clone(), pane.cwd.clone());
@@ -677,16 +707,24 @@ impl Root {
                     this.refresh_listing(hover_dir.clone(), cx);
                 }
             }))
-            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                if e.click_count() == 2 {
-                    this.start_rename(&rename, window, cx);
-                } else {
-                    this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx);
-                }
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| match row_click(task.is_some(), e.click_count()) {
+                RowClick::Thread => this.home_drill(task.as_deref().unwrap_or_default(), Some(Some(focus.clone())), cx),
+                // From a task's row, leave Home for the pane (Focus alone would stay in Home).
+                RowClick::Pane if task.is_some() => this.home_focus_pane(&focus, window, cx),
+                RowClick::Pane => this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx),
+                RowClick::Rename => this.start_rename(&rename, window, cx),
             }))
             .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                let items = this.pane_menu(&menu_pane, cx);
+                let mut items = this.pane_menu(&menu_pane, cx);
+                // Under a task: its thread first, and "Focus" says where it goes.
+                if let Some(t) = menu_task.clone() {
+                    let (id, pane) = (menu_pane.id.clone(), menu_pane.id.clone());
+                    items.splice(0..1, [
+                        MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&t, Some(Some(id.clone())), cx)),
+                        MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&pane, window, cx)),
+                    ]);
+                }
                 let title = menu_pane.worktree.as_ref().map_or(menu_pane.cwd.clone(), |t| t.branch.clone());
                 this.open_menu(e.position, Some(title), items, cx);
             }))
@@ -989,7 +1027,7 @@ impl Root {
                 match groups {
                     None => {
                         for (j, p) in live.iter().enumerate() {
-                            panes = panes.child(self.render_pane_row(p, j, true, c, cx));
+                            panes = panes.child(self.render_pane_row(p, j, true, None, c, cx));
                         }
                     }
                     Some(groups) => {
@@ -1000,7 +1038,7 @@ impl Root {
                             panes = panes.child(self.render_task_row(&ws.id, g, open, asking.contains(&g.task.id), c, cx));
                             if open {
                                 for (k, p) in g.panes.iter().enumerate() {
-                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, c, cx), TREE_X_TASK, k + 1 == g.panes.len(), c));
+                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, Some(&g.task.id), c, cx), TREE_X_TASK, k + 1 == g.panes.len(), c));
                                 }
                             }
                         }
@@ -1009,7 +1047,7 @@ impl Root {
                             panes = panes.child(self.render_other_row(&ws.id, groups.other.len(), showing, c, cx));
                             if showing {
                                 for (k, p) in groups.other.iter().enumerate() {
-                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, c, cx), TREE_X_OTHER, k + 1 == groups.other.len(), c));
+                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, None, c, cx), TREE_X_OTHER, k + 1 == groups.other.len(), c));
                                 }
                             }
                         }
@@ -1034,7 +1072,7 @@ impl Root {
                     );
                     if showing {
                         for (j, p) in archived.iter().enumerate() {
-                            panes = panes.child(self.render_pane_row(p, j, false, c, cx));
+                            panes = panes.child(self.render_pane_row(p, j, false, None, c, cx));
                         }
                     }
                 }
@@ -1333,7 +1371,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
-        task_focus_target, task_row_labels, task_row_state, task_swap_key, toggle_expanded, tree_geometry, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
+        task_focus_target, task_row_labels, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
     };
     use super::super::home::{HomeTask, Stage};
     use serde_json::json;
@@ -1349,6 +1387,14 @@ mod tests {
 
     fn workspace(panes: Vec<Pane>) -> Workspace {
         Workspace { id: "w1".into(), name: "winfer".into(), root_dir: "/repo".into(), panes, ..Default::default() }
+    }
+
+    #[test]
+    fn agent_rows_under_a_task_open_its_thread() {
+        assert_eq!(row_click(true, 1), RowClick::Thread);
+        assert_eq!(row_click(true, 2), RowClick::Pane, "double-click goes on to the pane");
+        assert_eq!(row_click(false, 1), RowClick::Pane, "Other agents and Agents mode focus the pane");
+        assert_eq!(row_click(false, 2), RowClick::Rename);
     }
 
     #[test]
