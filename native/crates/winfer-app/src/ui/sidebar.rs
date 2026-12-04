@@ -7,7 +7,8 @@ use super::commands::{Command, PaneRef, ViewTarget};
 use super::menu::MenuItem;
 use super::review::ReviewStatus;
 use super::*;
-use super::home::{HomeTask, Stage};
+use super::home::{HomeTask, Stage, TaskMode};
+use super::home_nav;
 use crate::model::{AppState, Overlay, SIDEBAR_GROUP, Workspace};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -365,6 +366,13 @@ pub(super) fn task_focus_target<'a>(panes: &[&'a Pane]) -> Option<&'a Pane> {
         .find(|p| p.status == AgentStatus::NeedsInput)
         .or_else(|| agents().find(|p| p.status == AgentStatus::Working))
         .or_else(|| panes.last().copied())
+}
+
+/// Whether the chat of a task on screen is its main one (what a click on its row opens), so the
+/// row is lit and not one of its other agents'. `shown`: the agent picked in its thread, or the
+/// focused pane outside Home.
+fn task_row_lit(mode: TaskMode, shown: Option<&str>, panes: &[String], open: impl Fn(&str) -> bool) -> bool {
+    home_nav::who(mode, shown, panes, &open, None, None) == home_nav::who(mode, None, panes, &open, None, None)
 }
 
 /// A task row's two lines: its smart name over "Task N · goal", or "Task N" over its goal until
@@ -769,11 +777,14 @@ impl Root {
         let t = g.task;
         let statuses: Vec<AgentStatus> = g.panes.iter().filter(|p| p.provider != "shell").map(|p| p.status).collect();
         let (dot, stage) = task_row_state(t.stage, &statuses, asks);
-        // Lit while its thread shows in Home, or (elsewhere) while one of its agents has focus.
+        // Lit while its main chat shows: its thread in Home, or (elsewhere) its focused pane. An
+        // other agent's chat lights only that agent's row.
+        let open_pane = |id: &str| s.pane(id).is_some();
         let focused = if s.view() == View::Home {
-            self.home.thread.as_deref() == Some(t.id.as_str())
+            self.home.thread.as_deref() == Some(t.id.as_str()) && task_row_lit(t.mode, self.home.agent.get(&t.id).map(String::as_str), &t.panes, open_pane)
         } else {
-            g.panes.iter().any(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str()) && s.active_workspace_id == p.workspace_id)
+            // A forked or remote task's main chat is no pane of it, only Home shows it.
+            g.panes.iter().any(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str()) && s.active_workspace_id == p.workspace_id && t.mode == TaskMode::Light && task_row_lit(t.mode, Some(&p.id), &t.panes, open_pane))
         };
         let target = task_focus_target(&g.panes).map(|p| p.id.clone());
         let step = target.as_ref().and_then(|id| s.progress.get(id)).and_then(|e| e.step.clone());
@@ -815,10 +826,10 @@ impl Root {
             .when(focused, |d| d.bg(c.active).text_color(c.fg))
             .when(!focused, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&drill, None, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&drill, Some(None), cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 let id = menu_task.id.clone();
-                let mut items = vec![MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&id, None, cx)), MenuItem::Separator];
+                let mut items = vec![MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&id, Some(None), cx)), MenuItem::Separator];
                 items.extend(this.task_menu(&menu_task, menu_pane.as_deref(), cx));
                 this.open_menu(e.position, Some(menu_task.title()), items, cx);
             }))
@@ -1371,7 +1382,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
-        task_focus_target, task_row_labels, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
+        task_focus_target, task_row_labels, task_row_lit, TaskMode, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
     };
     use super::super::home::{HomeTask, Stage};
     use serde_json::json;
@@ -1486,6 +1497,21 @@ mod tests {
         assert_eq!(task_focus_target(&[&b.clone(), &a, &sh]).map(|p| p.id.as_str()), Some("b"));
         assert_eq!(task_focus_target(&[&a, &sh]).map(|p| p.id.as_str()), Some("sh"));
         assert!(task_focus_target(&[]).is_none());
+    }
+
+    #[test]
+    fn a_task_row_is_lit_only_while_its_main_chat_shows() {
+        let panes = vec!["a".to_string(), "b".to_string()];
+        let all = |_: &str| true;
+        // A fork's main chat is its orchestrator's.
+        assert!(task_row_lit(TaskMode::Fork, None, &panes, all));
+        assert!(!task_row_lit(TaskMode::Fork, Some("a"), &panes, all));
+        // A light task's is its agent's, whether opened from the task row or the agent's.
+        assert!(task_row_lit(TaskMode::Light, None, &panes, all));
+        assert!(task_row_lit(TaskMode::Light, Some("a"), &panes, all));
+        assert!(!task_row_lit(TaskMode::Light, Some("b"), &panes, all));
+        // A picked agent that closed falls back to the main chat.
+        assert!(task_row_lit(TaskMode::Fork, Some("b"), &panes, |p| p != "b"));
     }
 
     #[test]
