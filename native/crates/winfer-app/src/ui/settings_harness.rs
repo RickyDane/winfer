@@ -483,8 +483,8 @@ impl Root {
                         true
                     });
                     list_ref.extend(discovered);
-                    let list: Vec<String> = models.iter().map(|m| m.context.map_or(m.id.clone(), |c| format!("{} ({}k)", m.id, (c as f64 / 1000.0).round()))).collect();
-                    Ok(format!("Connected · {}", list.join(", ")))
+                    let n = models.len();
+                    Ok(format!("Connected · {} {}", n, if n == 1 { "model" } else { "models" }))
                 });
                 this.harness_page.local_tests.insert(ep_id, test_res);
                 cx.notify();

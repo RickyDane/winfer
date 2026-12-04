@@ -1379,7 +1379,7 @@ function LocalModelSettings({ value, onSave }: { value: LocalLlm | undefined; on
       const models = await invoke<{ id: string; context: number | null }[]>("local_llm_test", { settings: toTest });
       setTest(
         models.length
-          ? { ok: true, text: `Connected · ${models.map((m) => (m.context ? `${m.id} (${Math.round(m.context / 1000)}k)` : m.id)).join(", ")}` }
+          ? { ok: true, text: `Connected · ${models.length} ${models.length === 1 ? "model" : "models"}` }
           : { ok: false, text: "Connected, but the server lists no models." },
       );
     } catch (err) {
