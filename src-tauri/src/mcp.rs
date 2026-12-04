@@ -69,7 +69,8 @@ fn tools() -> Value {
                 "worktree": { "type": "boolean" },
                 "workspace": { "type": "string", "description": "Another workspace's name (\"machine/name\" on a paired machine); default: yours" },
                 "model": { "type": "string", "description": "The agent's model (default: its own default). WinferCode takes any provider's model spec, e.g. codex/gpt-…" },
-                "effort": { "type": "string", "description": "Reasoning effort, e.g. low, medium, high" }
+                "effort": { "type": "string", "description": "Reasoning effort, e.g. low, medium, high" },
+                "title": { "type": "string", "description": "A short name for its pane (2–4 words, what it works on, e.g. \"CSV export API\"). Task orchestrators: always name your agents" }
             }, "required": ["provider"] }
         },
         {

@@ -73,6 +73,28 @@ pub fn ask_text(a: &Approval) -> String {
 /// One agent of a task, for the needs-you banner: its pane (None: the task's main chat, e.g. a
 /// fork's orchestrator or a remote task's), name, first pending approval, and whether its pane
 /// says it needs input.
+/// The line under a thread in a task's thread list, and whether it asks for the user: what it
+/// asks, else what it does, else its status.
+pub fn thread_sub(ask: Option<&str>, step: Option<&str>, status: crate::model::AgentStatus) -> (String, bool) {
+    use crate::model::AgentStatus;
+    if let Some(a) = ask.map(str::trim).filter(|a| !a.is_empty()) {
+        return (a.to_string(), true);
+    }
+    if status == AgentStatus::NeedsInput {
+        return ("needs your input".into(), true);
+    }
+    if let Some(s) = step.map(one_line).filter(|s| !s.is_empty()) {
+        return (s, false);
+    }
+    let what = match status {
+        AgentStatus::Working => "working",
+        AgentStatus::Done => "done",
+        AgentStatus::Error => "stopped with an error",
+        _ => "idle",
+    };
+    (what.into(), false)
+}
+
 pub struct Asker<'a> {
     pub pane: Option<String>,
     pub name: String,
@@ -399,6 +421,16 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
     use gpui_kit::component::text::TextView;
+
+    #[test]
+    fn a_thread_line_shows_its_ask_then_its_step_then_its_status() {
+        use crate::model::AgentStatus;
+        assert_eq!(thread_sub(Some("wants to run ls"), Some("Reading files"), AgentStatus::Working), ("wants to run ls".to_string(), true));
+        assert_eq!(thread_sub(None, Some("Reading files"), AgentStatus::NeedsInput), ("needs your input".to_string(), true));
+        assert_eq!(thread_sub(Some("  "), Some("**Reading** files"), AgentStatus::Working).1, false);
+        assert_eq!(thread_sub(None, None, AgentStatus::Done), ("done".to_string(), false));
+        assert_eq!(thread_sub(None, Some(""), AgentStatus::Idle), ("idle".to_string(), false));
+    }
 
     fn refs() -> Refs {
         Refs { tasks: vec![1, 2, 12], machines: vec!["mac-studio".into(), "hetzner-01".into(), "mac".into()] }

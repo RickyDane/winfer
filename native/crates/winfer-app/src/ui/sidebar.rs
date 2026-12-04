@@ -7,7 +7,8 @@ use super::commands::{Command, PaneRef, ViewTarget};
 use super::menu::MenuItem;
 use super::review::ReviewStatus;
 use super::*;
-use crate::model::{Overlay, Workspace};
+use super::home::{HomeTask, Stage};
+use crate::model::{AppState, Overlay, SIDEBAR_GROUP, Workspace};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use std::collections::HashSet;
@@ -224,6 +225,239 @@ fn reveal_label() -> &'static str {
     if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show in Explorer" }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Tasks-first grouping: an expanded workspace lists Home's open tasks, each with its agents
+// folded away, and the panes of no task under "Other agents".
+
+
+/// How an expanded workspace lists its panes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SidebarGrouping {
+    /// One row per open task; its agents show when the task is expanded.
+    #[default]
+    Tasks,
+    /// Every pane on its own row.
+    Agents,
+}
+
+impl SidebarGrouping {
+    pub fn read(s: &AppState) -> Self {
+        if s.groups_by_task() { Self::Tasks } else { Self::Agents }
+    }
+
+    pub fn write(self, s: &mut AppState) {
+        sidebar_group(s).insert("grouping".into(), Value::String(self.name().into()));
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tasks => "tasks",
+            Self::Agents => "agents",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Tasks => Self::Agents,
+            Self::Agents => Self::Tasks,
+        }
+    }
+}
+
+fn sidebar_group(s: &mut AppState) -> &mut serde_json::Map<String, Value> {
+    let entry = s.rest.entry(SIDEBAR_GROUP.to_string()).or_insert_with(|| Value::Object(Default::default()));
+    if !entry.is_object() {
+        *entry = Value::Object(Default::default());
+    }
+    entry.as_object_mut().expect("object")
+}
+
+/// Expanded task rows ("expandedTasks", by task id) and "Other agents" groups ("expandedOther",
+/// by workspace id), saved like the expanded workspaces.
+pub(super) fn expanded_list(s: &AppState, key: &str) -> Vec<String> {
+    s.rest.get(SIDEBAR_GROUP).and_then(|g| g.get(key)).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
+
+pub(super) fn toggle_expanded(s: &mut AppState, key: &str, id: &str) {
+    let mut list = expanded_list(s, key);
+    match list.iter().position(|x| x == id) {
+        Some(i) => {
+            list.remove(i);
+        }
+        None => list.push(id.to_string()),
+    }
+    // Ids of closed tasks and removed workspaces linger; keep the newest.
+    let extra = list.len().saturating_sub(100);
+    list.drain(..extra);
+    sidebar_group(s).insert(key.into(), serde_json::json!(list));
+}
+
+/// An open task and its live panes in one workspace.
+pub(super) struct TaskGroup<'a> {
+    pub task: &'a HomeTask,
+    pub panes: Vec<&'a Pane>,
+}
+
+/// An expanded workspace's live panes: by open task (in task number order), then the rest.
+pub(super) struct PaneGroups<'a> {
+    pub tasks: Vec<TaskGroup<'a>>,
+    pub other: Vec<&'a Pane>,
+}
+
+pub(super) fn group_panes<'a>(ws: &'a Workspace, tasks: &'a [HomeTask]) -> PaneGroups<'a> {
+    let live: Vec<&Pane> = ws.panes.iter().filter(|p| !p.archived).collect();
+    let mut open: Vec<&HomeTask> = tasks
+        .iter()
+        .filter(|t| t.stage.open())
+        .filter(|t| (t.machine.is_none() && t.workspace_id.as_deref() == Some(ws.id.as_str())) || live.iter().any(|p| t.panes.contains(&p.id)))
+        .collect();
+    open.sort_by_key(|t| (t.number, t.created));
+    let mut taken: HashSet<&str> = HashSet::new();
+    let mut groups = Vec::new();
+    for task in open {
+        // A pane two tasks list belongs to the lower-numbered one.
+        let panes: Vec<&Pane> = live.iter().copied().filter(|p| task.panes.contains(&p.id) && !taken.contains(p.id.as_str())).collect();
+        taken.extend(panes.iter().map(|p| p.id.as_str()));
+        groups.push(TaskGroup { task, panes });
+    }
+    let other = live.into_iter().filter(|p| !taken.contains(p.id.as_str())).collect();
+    PaneGroups { tasks: groups, other }
+}
+
+/// Open tasks no local workspace lists (another machine's, or whose workspace is gone), by number.
+pub(super) fn tasks_elsewhere<'a>(workspaces: &[Workspace], tasks: &'a [HomeTask]) -> Vec<&'a HomeTask> {
+    let shown: HashSet<&str> = workspaces.iter().filter(|w| w.remote.is_none()).flat_map(|w| group_panes(w, tasks).tasks.into_iter().map(|g| g.task.id.as_str())).collect();
+    let mut rest: Vec<&HomeTask> = tasks.iter().filter(|t| t.stage.open() && !shown.contains(t.id.as_str())).collect();
+    rest.sort_by_key(|t| (t.number, t.created));
+    rest
+}
+
+/// A task row's dot (as an agent status, for its color) and label: its most urgent agent, else
+/// its stage.
+/// `asks`: something of it (its orchestrator too) waits for the user.
+pub(super) fn task_row_state(stage: Stage, statuses: &[AgentStatus], asks: bool) -> (AgentStatus, &'static str) {
+    if asks {
+        return (AgentStatus::NeedsInput, "needs you");
+    }
+    match most_urgent_status(statuses.iter().copied()) {
+        Some(AgentStatus::NeedsInput) => return (AgentStatus::NeedsInput, "needs you"),
+        Some(AgentStatus::Error) => return (AgentStatus::Error, "failed"),
+        Some(AgentStatus::Working) => return (AgentStatus::Working, if stage == Stage::Checking { "checking" } else { "running" }),
+        _ => {}
+    }
+    match stage {
+        Stage::NeedsYou => (AgentStatus::NeedsInput, "needs you"),
+        Stage::Failed => (AgentStatus::Error, "failed"),
+        Stage::Ready | Stage::Merged => (AgentStatus::Done, "ready"),
+        Stage::Cancelled => (AgentStatus::Idle, "cancelled"),
+        // Nothing of it works here: its orchestrator may still be planning.
+        Stage::Planning if statuses.is_empty() => (AgentStatus::Working, "planning"),
+        Stage::Running | Stage::Checking if statuses.is_empty() => (AgentStatus::Working, if stage == Stage::Checking { "checking" } else { "running" }),
+        _ if statuses.contains(&AgentStatus::Done) => (AgentStatus::Done, "done"),
+        _ => (AgentStatus::Idle, "idle"),
+    }
+}
+
+/// The pane a task row's click opens: one that needs you, else one working, else the last.
+pub(super) fn task_focus_target<'a>(panes: &[&'a Pane]) -> Option<&'a Pane> {
+    let agents = || panes.iter().copied().filter(|p| p.provider != "shell");
+    agents()
+        .find(|p| p.status == AgentStatus::NeedsInput)
+        .or_else(|| agents().find(|p| p.status == AgentStatus::Working))
+        .or_else(|| panes.last().copied())
+}
+
+/// A task row's two lines: its smart name over "Task N · goal", or "Task N" over its goal until
+/// it has a name.
+pub(super) fn task_row_labels(t: &HomeTask) -> (String, String) {
+    if t.name.trim().is_empty() {
+        (t.title(), short_goal(&t.goal))
+    } else {
+        (t.name.trim().to_string(), format!("{} · {}", t.title(), short_goal(&t.goal)))
+    }
+}
+
+/// The key a task's name animates under (smart naming's dust swap), apart from pane ids.
+pub(super) fn task_swap_key(id: &str) -> String {
+    format!("task:{id}")
+}
+
+/// The count on a collapsed workspace: its open tasks, else its agents, else its panes.
+pub(super) fn header_count(tasks: usize, agents: usize, live: usize) -> Option<String> {
+    let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    if tasks > 0 {
+        Some(plural(tasks, "task"))
+    } else if agents > 0 {
+        Some(plural(agents, "agent"))
+    } else {
+        (live > 0).then(|| live.to_string())
+    }
+}
+
+/// A task's goal on one short line.
+pub(super) fn short_goal(goal: &str) -> String {
+    let line = goal.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let mut out: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        out = format!("{}…", out.trim_end());
+    }
+    out
+}
+
+
+/// Tree lines in the Tasks sidebar: a task's (or "Other agents"') children hang off a 1px line
+/// (`border_strong`: `edge` vanishes on a selected row) that drops from under the parent's dot
+/// and ends in └ at the last child.
+const TREE_INDENT: f32 = 22.0;
+/// The pane column's gap between rows (`gap_0p5`), which the line bridges.
+const TREE_GAP: f32 = 2.0;
+/// Where the line runs: under a task row's dot (row padding 6 + half its 26px box)…
+const TREE_X_TASK: f32 = 6.0 + 13.0;
+/// …and under the "Other agents" icon (row padding 8 + half its 12px icon).
+const TREE_X_OTHER: f32 = 8.0 + 6.0;
+
+/// What a click on an agent row does.
+#[derive(Debug, PartialEq, Eq)]
+enum RowClick {
+    /// Open Home on its task's thread, switched to this agent.
+    Thread,
+    /// Focus its pane.
+    Pane,
+    Rename,
+}
+
+/// An agent under a task opens in its task's thread, and a double-click goes on to its pane
+/// (renaming stays in its menu and the pane header). Any other row focuses its pane, and a
+/// double-click renames it, as before.
+fn row_click(in_task: bool, clicks: usize) -> RowClick {
+    match (in_task, clicks >= 2) {
+        (true, false) => RowClick::Thread,
+        (true, true) | (false, false) => RowClick::Pane,
+        (false, true) => RowClick::Rename,
+    }
+}
+
+/// A line centered on `x` (so it sits on whole device pixels at 2x) and the elbow's width from it
+/// to the agent tile, which starts after the indent and the row's own 6px padding.
+fn tree_geometry(x: f32) -> (f32, f32) {
+    let left = x - 0.5;
+    (left, TREE_INDENT + 6.0 - left)
+}
+
+/// The trunk under an open parent row: from its dot's center (the dot covers the end) down
+/// through the gap to its first child. The parent row must be `relative()`.
+fn tree_trunk(x: f32, c: Colors) -> Div {
+    div().absolute().left(px(tree_geometry(x).0)).w(px(1.0)).top(relative(0.5)).bottom(px(-TREE_GAP)).bg(c.border_strong)
+}
+
+/// A child row on the tree: the line comes down from above (bridging the gap), and turns into
+/// the row's tile; at the `last` child it stops there in a └, so nothing runs below it.
+fn tree_child(row: AnyElement, x: f32, last: bool, c: Colors) -> Div {
+    let (left, elbow) = tree_geometry(x);
+    div().relative().pl(px(TREE_INDENT)).child(row)
+        .child(div().absolute().left(px(left)).w(px(1.0)).top(px(-TREE_GAP)).bg(c.border_strong).map(|d| if last { d.bottom(relative(0.5)) } else { d.bottom_0() }))
+        .child(div().absolute().left(px(left)).w(px(elbow)).h(px(1.0)).top(relative(0.5)).mt(px(-0.5)).bg(c.border_strong))
+}
 
 impl Root {
     fn refresh_listing(&mut self, dir: String, cx: &mut Context<Self>) {
@@ -419,14 +653,23 @@ impl Root {
         })
     }
 
-    fn render_pane_row(&self, pane: &Pane, index: usize, sortable: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    /// `task`: the open task the row sits under (Tasks mode), whose thread a click opens.
+    fn render_pane_row(&self, pane: &Pane, index: usize, sortable: bool, task: Option<&str>, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
-        let focused = s.focused_pane_id.as_deref() == Some(&pane.id) && s.active_workspace_id == pane.workspace_id;
+        // Under a task in Home: lit while its thread shows this agent.
+        let focused = match task {
+            Some(t) if s.view() == View::Home => self.home.thread.as_deref() == Some(t) && self.home.agent.get(t) == Some(&pane.id),
+            _ => s.focused_pane_id.as_deref() == Some(&pane.id) && s.active_workspace_id == pane.workspace_id,
+        };
         let label = s.pane_label(pane);
         let percent = s.progress.get(&pane.id).filter(|_| pane.provider != "shell" && pane.status != AgentStatus::Idle).and_then(|e| e.percent);
         let branch = pane.worktree.as_ref().map(|t| t.branch.trim_start_matches("winfer/").to_string());
         let doing = if pane.status == AgentStatus::NeedsInput { Some("Needs your input".to_string()) } else { s.progress.get(&pane.id).and_then(|e| e.step.clone()) };
-        let tooltip = self.pane_tooltip(pane, cx);
+        let mut tooltip = self.pane_tooltip(pane, cx);
+        if task.is_some() {
+            tooltip.push_str("\nClick to open its thread in Home · double-click opens its pane");
+        }
+        let (task, menu_task) = (task.map(str::to_string), task.map(str::to_string));
         let renaming = self.sidebar.renaming.as_ref().filter(|(id, _)| *id == pane.id && !self.sidebar.rename_in_header).map(|(_, input)| input.clone());
         let status = pane.status;
         let (focus, menu_pane, rename, hover_dir) = (pane.id.clone(), pane.clone(), pane.id.clone(), pane.cwd.clone());
@@ -464,16 +707,24 @@ impl Root {
                     this.refresh_listing(hover_dir.clone(), cx);
                 }
             }))
-            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                if e.click_count() == 2 {
-                    this.start_rename(&rename, window, cx);
-                } else {
-                    this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx);
-                }
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| match row_click(task.is_some(), e.click_count()) {
+                RowClick::Thread => this.home_drill(task.as_deref().unwrap_or_default(), Some(Some(focus.clone())), cx),
+                // From a task's row, leave Home for the pane (Focus alone would stay in Home).
+                RowClick::Pane if task.is_some() => this.home_focus_pane(&focus, window, cx),
+                RowClick::Pane => this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx),
+                RowClick::Rename => this.start_rename(&rename, window, cx),
             }))
             .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                let items = this.pane_menu(&menu_pane, cx);
+                let mut items = this.pane_menu(&menu_pane, cx);
+                // Under a task: its thread first, and "Focus" says where it goes.
+                if let Some(t) = menu_task.clone() {
+                    let (id, pane) = (menu_pane.id.clone(), menu_pane.id.clone());
+                    items.splice(0..1, [
+                        MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&t, Some(Some(id.clone())), cx)),
+                        MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&pane, window, cx)),
+                    ]);
+                }
                 let title = menu_pane.worktree.as_ref().map_or(menu_pane.cwd.clone(), |t| t.branch.clone());
                 this.open_menu(e.position, Some(title), items, cx);
             }))
@@ -508,6 +759,91 @@ impl Root {
                     w.panes = if pane.archived { rest.into_iter().chain(group).collect() } else { group.into_iter().chain(rest).collect() };
                 });
             }))
+            .into_any_element()
+    }
+
+    /// A task in an expanded workspace: its dot, number, goal and stage. Calm on purpose: no live
+    /// step or percent (the tooltip has the step), and it never moves when its status changes.
+    fn render_task_row(&self, ws_id: &str, g: &TaskGroup, open: bool, asks: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.state.read(cx);
+        let t = g.task;
+        let statuses: Vec<AgentStatus> = g.panes.iter().filter(|p| p.provider != "shell").map(|p| p.status).collect();
+        let (dot, stage) = task_row_state(t.stage, &statuses, asks);
+        // Lit while its thread shows in Home, or (elsewhere) while one of its agents has focus.
+        let focused = if s.view() == View::Home {
+            self.home.thread.as_deref() == Some(t.id.as_str())
+        } else {
+            g.panes.iter().any(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str()) && s.active_workspace_id == p.workspace_id)
+        };
+        let target = task_focus_target(&g.panes).map(|p| p.id.clone());
+        let step = target.as_ref().and_then(|id| s.progress.get(id)).and_then(|e| e.step.clone());
+        let (label, detail) = task_row_labels(t);
+        // A task no local workspace shows (another machine's): where it runs goes first.
+        let goal = if t.machine.is_some() { format!("{} · {detail}", t.workspace) } else { detail };
+        let full_goal = t.goal.chars().take(300).collect::<String>().trim().to_string();
+        let mut tip = if t.name.trim().is_empty() { vec![format!("{} · {full_goal}", t.title())] } else { vec![format!("{} · {}", t.title(), t.name.trim()), full_goal] };
+        tip.push(format!("Stage: {stage}"));
+        tip.push(match g.panes.len() {
+            0 => "No agents here yet".into(),
+            n => format!("Agents: {n}"),
+        });
+        tip.extend(step.map(|a| format!("Now: {}", super::home_nav::one_line(&a))));
+        tip.push(if !g.panes.is_empty() { "Click to open its thread in Home · ▸ shows its agents · right-click for more".into() } else { "Click to open its thread in Home · right-click for more".into() });
+        let tip = tip.join("\n");
+        let tone = match dot {
+            AgentStatus::NeedsInput => c.warning,
+            AgentStatus::Error => c.danger,
+            AgentStatus::Done => c.success,
+            _ => c.subtle,
+        };
+        let mono = crate::fonts::mono(cx);
+        let (task_id, count) = (t.id.clone(), g.panes.len());
+        let (drill, menu_task, menu_pane) = (t.id.clone(), t.clone(), target.clone());
+        let chevron = (count > 0).then(|| {
+            div().id(SharedString::from(format!("task-chevron-{ws_id}-{}", t.id))).flex().items_center().gap_1().flex_shrink_0().rounded_sm().px_0p5().text_color(c.subtle)
+                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                .tooltip(move |window, cx| Tooltip::new(if open { "Hide its agents" } else { "Show its agents" }).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.update_state(cx, |s| toggle_expanded(s, "expandedTasks", &task_id));
+                }))
+                .child(div().text_size(px(10.5)).font_family(mono.clone()).child(count.to_string()))
+                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)))
+        });
+        div().id(SharedString::from(format!("task-{ws_id}-{}", t.id))).relative().flex().items_center().gap(px(9.0)).rounded(px(7.0)).px_1p5().py(px(5.5)).cursor_pointer()
+            .text_size(px(12.5))
+            .when(focused, |d| d.bg(c.active).text_color(c.fg))
+            .when(!focused, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&drill, None, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                let id = menu_task.id.clone();
+                let mut items = vec![MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&id, None, cx)), MenuItem::Separator];
+                items.extend(this.task_menu(&menu_task, menu_pane.as_deref(), cx));
+                this.open_menu(e.position, Some(menu_task.title()), items, cx);
+            }))
+            .when(open, |d| d.child(tree_trunk(TREE_X_TASK, c)))
+            .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().child(div().size(px(8.0)).rounded_full().bg(status_color(dot, &c))))
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
+                    .child(div().flex_1().min_w_0().truncate().when(focused, |d| d.font_weight(FontWeight::MEDIUM)).child(super::title_swap::title("side", &task_swap_key(&t.id), &label)))
+                    .child(div().flex_shrink_0().text_size(px(10.5)).text_color(tone).child(stage))
+                    .children(chevron))
+                .when(!goal.is_empty(), |d| d.child(div().truncate().line_height(px(13.0)).text_size(px(11.0)).text_color(c.subtle).child(goal))))
+            .into_any_element()
+    }
+
+    /// "Other agents · N": the panes of no open task, folded away.
+    fn render_other_row(&self, ws_id: &str, n: usize, showing: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let flip = ws_id.to_string();
+        div().id(SharedString::from(format!("other-{ws_id}"))).relative().flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0)).text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
+            .hover(move |d| d.bg(c.hover).text_color(c.fg))
+            .tooltip(move |window, cx| Tooltip::new(if showing { "Hide agents that belong to no task" } else { "Show agents that belong to no task" }).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| toggle_expanded(s, "expandedOther", &flip))))
+            .when(showing, |d| d.child(tree_trunk(TREE_X_OTHER, c)))
+            .child(Icon::new(IconName::Users).size(px(12.0)))
+            .child(div().flex_1().child(format!("Other agents · {n}")))
+            .child(Icon::new(if showing { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)))
             .into_any_element()
     }
 
@@ -605,6 +941,10 @@ impl Root {
         let s = self.state.read(cx);
         let workspaces = s.workspaces.clone();
         let expanded_ids = s.expanded_workspaces.clone();
+        let grouping = SidebarGrouping::read(s);
+        let (expanded_tasks, expanded_other) = (expanded_list(s, "expandedTasks"), expanded_list(s, "expandedOther"));
+        let tasks = self.home.tasks.clone();
+        let asking = if grouping == SidebarGrouping::Tasks { self.waiting_task_ids(cx) } else { HashSet::new() };
         let card_bg = card_bg(c);
         let mut list = div().mt_1().flex().flex_col().gap_1p5();
         for (i, ws) in workspaces.iter().enumerate() {
@@ -625,12 +965,13 @@ impl Root {
             let count = |st: AgentStatus| agents.iter().filter(|p| p.status == st).count();
             let (working, waiting_here, done) = (count(AgentStatus::Working), count(AgentStatus::NeedsInput), count(AgentStatus::Done));
             let summary = (!expanded && !agents.is_empty()).then(|| agent_summary(working, waiting_here, done, c));
+            let task_count = if grouping == SidebarGrouping::Tasks { group_panes(ws, &tasks).tasks.len() } else { 0 };
+            let count_text = header_count(task_count, agents.len(), live.len());
             let top_row = div().flex().items_center().gap_2()
                 .child(monogram_tile(&ws.name))
                 .child(div().flex_1().min_w_0().truncate().child(ws.name.clone()))
                 .when(active, |d| d.child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(color)))
-                .when(!expanded && !live.is_empty(), |d| d.child(div().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle).font_family(mono.clone())
-                    .child(if agents.is_empty() { format!("{}", live.len()) } else { format!("{} agent{}", agents.len(), if agents.len() == 1 { "" } else { "s" }) })))
+                .when_some(count_text.filter(|_| !expanded), |d, n| d.child(div().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle).font_family(mono.clone()).child(n)))
                 .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.0)).text_color(c.subtle));
             let header = div().id(SharedString::from(format!("ws-{}", ws.id))).flex().flex_col().justify_center().px_2().py(px(6.0)).cursor_pointer().text_size(px(13.0))
                 .when(expanded, |d| d.rounded_t(px(10.0)))
@@ -680,8 +1021,37 @@ impl Root {
                 let mut panes = div().flex().flex_col().gap_0p5().p_1();
                 let live: Vec<Pane> = ws.panes.iter().filter(|p| !p.archived).cloned().collect();
                 let archived: Vec<Pane> = ws.panes.iter().filter(|p| p.archived).cloned().collect();
-                for (j, p) in live.iter().enumerate() {
-                    panes = panes.child(self.render_pane_row(p, j, true, c, cx));
+                // Tasks: even a workspace without one folds its panes under "Other agents" (those
+                // that need you are in the "Needs you" section anyway).
+                let groups = (grouping == SidebarGrouping::Tasks).then(|| group_panes(ws, &tasks));
+                match groups {
+                    None => {
+                        for (j, p) in live.iter().enumerate() {
+                            panes = panes.child(self.render_pane_row(p, j, true, None, c, cx));
+                        }
+                    }
+                    Some(groups) => {
+                        // Rows keep their place among all live panes, so dragging still reorders them.
+                        let at = |p: &Pane| live.iter().position(|x| x.id == p.id).unwrap_or(0);
+                        for g in &groups.tasks {
+                            let open = expanded_tasks.contains(&g.task.id) && !g.panes.is_empty();
+                            panes = panes.child(self.render_task_row(&ws.id, g, open, asking.contains(&g.task.id), c, cx));
+                            if open {
+                                for (k, p) in g.panes.iter().enumerate() {
+                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, Some(&g.task.id), c, cx), TREE_X_TASK, k + 1 == g.panes.len(), c));
+                                }
+                            }
+                        }
+                        if !groups.other.is_empty() {
+                            let showing = expanded_other.contains(&ws.id);
+                            panes = panes.child(self.render_other_row(&ws.id, groups.other.len(), showing, c, cx));
+                            if showing {
+                                for (k, p) in groups.other.iter().enumerate() {
+                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, None, c, cx), TREE_X_OTHER, k + 1 == groups.other.len(), c));
+                                }
+                            }
+                        }
+                    }
                 }
                 if !archived.is_empty() {
                     let showing = self.sidebar.show_archived.contains(&ws.id);
@@ -702,7 +1072,7 @@ impl Root {
                     );
                     if showing {
                         for (j, p) in archived.iter().enumerate() {
-                            panes = panes.child(self.render_pane_row(p, j, false, c, cx));
+                            panes = panes.child(self.render_pane_row(p, j, false, None, c, cx));
                         }
                     }
                 }
@@ -732,6 +1102,13 @@ impl Root {
         let label = div().flex().h(px(26.0)).mt_1().items_center().justify_between().pl_1p5()
             .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("Workspaces"))
             .child(div().flex().items_center()
+                .child(div().id("sidebar-grouping").rounded_sm().p_1().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .tooltip(move |window, cx| Tooltip::new(match grouping {
+                        SidebarGrouping::Tasks => "Grouped by task · click to list every agent",
+                        SidebarGrouping::Agents => "Listing every agent · click to group by task",
+                    }).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| grouping.other().write(s))))
+                    .child(Icon::new(if grouping == SidebarGrouping::Tasks { IconName::ListTodo } else { IconName::Users }).size(px(13.0))))
                 .child(div().id("collapse-all").rounded_sm().p_1().text_color(c.subtle).when(!any_expanded, |d| d.opacity(0.4))
                     .when(any_expanded, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)))
                     .tooltip(|window, cx| Tooltip::new("Collapse all workspaces").build(window, cx))
@@ -742,13 +1119,22 @@ impl Root {
                     .on_click(cx.listener(|this, _, window, cx| this.execute(Command::WorkspaceCreate, window, cx)))
                     .child(Icon::new(IconName::Plus).size(px(13.0)))));
 
+        // Tasks: the ones no workspace above lists (Home's task panel is hidden then).
+        let elsewhere = (grouping == SidebarGrouping::Tasks).then(|| tasks_elsewhere(&workspaces, &tasks)).filter(|t| !t.is_empty()).map(|rest| {
+            let mut sec = div().flex().flex_col().gap_0p5().px_1()
+                .child(div().flex().h(px(26.0)).mt_2().items_center().pl_1p5().mx(px(-4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("Tasks elsewhere"));
+            for t in rest {
+                sec = sec.child(self.render_task_row("elsewhere", &TaskGroup { task: t, panes: Vec::new() }, false, asking.contains(&t.id), c, cx));
+            }
+            sec
+        });
         let connected = self.render_connected(c, cx);
         let feed = self.render_activity_feed(&active_ws, c, cx);
         let footer = self.render_sidebar_footer(false, &settings_tip, c, cx);
         let width = px(self.state.read(cx).sidebar_width as f32);
         div().w(width).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel)
             .child(top)
-            .child(div().id("sidebar-list").flex_1().min_h_0().overflow_y_scroll().px_2().pb_3().children(needs).child(label).child(list).children(connected))
+            .child(div().id("sidebar-list").flex_1().min_h_0().overflow_y_scroll().px_2().pb_3().children(needs).child(label).child(list).children(elsewhere).children(connected))
             .children(feed)
             .child(footer)
     }
@@ -983,9 +1369,173 @@ pub(super) fn reveal_path(path: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{checkout_details, collapsed_agents_summary, monogram, most_urgent_status, move_item, name_hue, workspace_tooltip};
+    use super::{
+        SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
+        task_focus_target, task_row_labels, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
+    };
+    use super::super::home::{HomeTask, Stage};
     use serde_json::json;
-    use winfer_core::model::{AgentStatus, Workspace};
+    use winfer_core::model::{AgentStatus, AppState, Pane, Workspace};
+
+    fn pane(id: &str, provider: &str, status: AgentStatus) -> Pane {
+        Pane { id: id.into(), provider: provider.into(), status, workspace_id: "w1".into(), ..Default::default() }
+    }
+
+    fn task(id: &str, number: u32, stage: Stage, panes: &[&str]) -> HomeTask {
+        HomeTask { id: id.into(), number, goal: format!("goal {number}"), stage, panes: panes.iter().map(|p| p.to_string()).collect(), ..Default::default() }
+    }
+
+    fn workspace(panes: Vec<Pane>) -> Workspace {
+        Workspace { id: "w1".into(), name: "winfer".into(), root_dir: "/repo".into(), panes, ..Default::default() }
+    }
+
+    #[test]
+    fn agent_rows_under_a_task_open_its_thread() {
+        assert_eq!(row_click(true, 1), RowClick::Thread);
+        assert_eq!(row_click(true, 2), RowClick::Pane, "double-click goes on to the pane");
+        assert_eq!(row_click(false, 1), RowClick::Pane, "Other agents and Agents mode focus the pane");
+        assert_eq!(row_click(false, 2), RowClick::Rename);
+    }
+
+    #[test]
+    fn tree_lines_center_on_the_parent_and_end_at_the_agent_tile() {
+        for x in [TREE_X_TASK, TREE_X_OTHER] {
+            let (left, elbow) = tree_geometry(x);
+            assert_eq!(left + 0.5, x, "1px line centered under the parent's dot/icon");
+            assert_eq!(left + elbow, TREE_INDENT + 6.0, "elbow reaches the tile, past the row's 6px padding");
+            assert!(elbow >= 8.0, "elbow stays visible: {elbow}");
+            assert_eq!((left * 2.0).fract(), 0.0, "whole device pixels at 2x");
+        }
+    }
+
+    #[test]
+    fn panes_group_by_open_task_in_number_order_and_the_rest_go_to_other() {
+        let mut archived = pane("arch", "claude", AgentStatus::Idle);
+        archived.archived = true;
+        let ws = workspace(vec![
+            pane("a", "claude", AgentStatus::Idle),
+            pane("b", "codex", AgentStatus::Working),
+            pane("sh", "shell", AgentStatus::Idle),
+            pane("c", "claude", AgentStatus::Done),
+            pane("d", "claude", AgentStatus::Idle),
+            archived,
+        ]);
+        let mut planned = task("t-plan", 1, Stage::Planning, &[]);
+        planned.workspace_id = Some("w1".into());
+        let mut elsewhere = task("t-else", 9, Stage::Running, &["zz"]);
+        elsewhere.workspace_id = Some("w2".into());
+        let tasks = vec![
+            task("t3", 3, Stage::Running, &["c", "b"]),
+            task("t2", 2, Stage::Running, &["b", "arch"]),
+            task("t-merged", 4, Stage::Merged, &["d"]),
+            planned,
+            elsewhere,
+        ];
+        let g = group_panes(&ws, &tasks);
+        let order: Vec<(u32, Vec<&str>)> = g.tasks.iter().map(|t| (t.task.number, t.panes.iter().map(|p| p.id.as_str()).collect())).collect();
+        // Task number order; a pane two tasks list goes to the lower number; archived panes never show.
+        assert_eq!(order, vec![(1, vec![]), (2, vec!["b"]), (3, vec!["c"])]);
+        // Merged tasks are closed, so their panes are "other" (shells too).
+        let other: Vec<&str> = g.other.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(other, vec!["a", "sh", "d"]);
+    }
+
+    #[test]
+    fn a_workspace_without_open_tasks_folds_every_pane_into_other() {
+        let ws = workspace(vec![pane("a", "claude", AgentStatus::Idle), pane("b", "codex", AgentStatus::NeedsInput), pane("sh", "shell", AgentStatus::Idle)]);
+        let tasks = vec![task("t1", 1, Stage::Merged, &["a"])];
+        let g = group_panes(&ws, &tasks);
+        assert!(g.tasks.is_empty());
+        assert_eq!(g.other.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["a", "b", "sh"]);
+    }
+
+    #[test]
+    fn tasks_no_local_workspace_lists_show_elsewhere() {
+        let ws = workspace(vec![pane("a", "claude", AgentStatus::Idle)]);
+        let mut remote = task("t-remote", 3, Stage::Ready, &[]);
+        remote.machine = Some("peer".into());
+        let mut gone = task("t-gone", 2, Stage::Running, &["closed-pane"]);
+        gone.workspace_id = Some("removed".into());
+        let tasks = vec![remote, task("t-here", 1, Stage::Running, &["a"]), gone, task("t-done", 4, Stage::Cancelled, &[])];
+        let rest: Vec<u32> = tasks_elsewhere(&[ws], &tasks).iter().map(|t| t.number).collect();
+        assert_eq!(rest, vec![2, 3]);
+    }
+
+    #[test]
+    fn a_task_row_shows_its_most_urgent_agent_else_its_stage() {
+        use AgentStatus::*;
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Working, NeedsInput], false), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Ready, &[Done, Error], false), (Error, "failed"));
+        assert_eq!(task_row_state(Stage::Checking, &[Working], false), (Working, "checking"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Working], false), (Working, "running"));
+        assert_eq!(task_row_state(Stage::NeedsYou, &[Idle], false), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Failed, &[], false), (Error, "failed"));
+        assert_eq!(task_row_state(Stage::Ready, &[Done], false), (Done, "ready"));
+        assert_eq!(task_row_state(Stage::Planning, &[], false), (Working, "planning"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Done], false), (Done, "done"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle], false), (Idle, "idle"));
+        // Its orchestrator asking counts even when every agent is idle.
+        assert_eq!(task_row_state(Stage::Running, &[Idle], true), (NeedsInput, "needs you"));
+    }
+
+    #[test]
+    fn a_task_row_opens_the_agent_that_needs_you_then_one_working_then_the_last() {
+        let (a, b, c, sh) = (pane("a", "claude", AgentStatus::Idle), pane("b", "codex", AgentStatus::Working), pane("c", "claude", AgentStatus::NeedsInput), pane("sh", "shell", AgentStatus::Idle));
+        assert_eq!(task_focus_target(&[&a, &b, &c]).map(|p| p.id.as_str()), Some("c"));
+        assert_eq!(task_focus_target(&[&a, &b, &sh]).map(|p| p.id.as_str()), Some("b"));
+        assert_eq!(task_focus_target(&[&b.clone(), &a, &sh]).map(|p| p.id.as_str()), Some("b"));
+        assert_eq!(task_focus_target(&[&a, &sh]).map(|p| p.id.as_str()), Some("sh"));
+        assert!(task_focus_target(&[]).is_none());
+    }
+
+    #[test]
+    fn a_named_task_shows_its_name_over_its_number_and_goal() {
+        let mut t = task("t1", 1, Stage::Running, &[]);
+        t.goal = "Demo: summarize the quizzy project and its open issues".into();
+        assert_eq!(task_row_labels(&t), ("Task 1".to_string(), "Demo: summarize the quizzy project and its open issues".to_string()));
+        t.name = "Summarize quizzy project".into();
+        assert_eq!(task_row_labels(&t), ("Summarize quizzy project".to_string(), "Task 1 · Demo: summarize the quizzy project and its open issues".to_string()));
+        assert_ne!(task_swap_key("p1"), "p1");
+    }
+
+    #[test]
+    fn collapsed_header_counts_tasks_then_agents_then_panes() {
+        assert_eq!(header_count(3, 43, 44).as_deref(), Some("3 tasks"));
+        assert_eq!(header_count(1, 2, 2).as_deref(), Some("1 task"));
+        assert_eq!(header_count(0, 43, 44).as_deref(), Some("43 agents"));
+        assert_eq!(header_count(0, 1, 1).as_deref(), Some("1 agent"));
+        assert_eq!(header_count(0, 0, 2).as_deref(), Some("2"));
+        assert_eq!(header_count(0, 0, 0), None);
+    }
+
+    #[test]
+    fn goals_shorten_to_one_line() {
+        assert_eq!(short_goal("\n  Fix the login bug\nmore detail"), "Fix the login bug");
+        let long = "x".repeat(80);
+        assert_eq!(short_goal(&long), format!("{}…", "x".repeat(60)));
+    }
+
+    #[test]
+    fn grouping_defaults_to_tasks_and_survives_a_save() {
+        let mut s = AppState::new();
+        s.workspaces.push(workspace(vec![]));
+        assert_eq!(SidebarGrouping::read(&s), SidebarGrouping::Tasks);
+        SidebarGrouping::Agents.write(&mut s);
+        assert_eq!(SidebarGrouping::read(&s), SidebarGrouping::Agents);
+        toggle_expanded(&mut s, "expandedTasks", "t1");
+        toggle_expanded(&mut s, "expandedTasks", "t2");
+        toggle_expanded(&mut s, "expandedTasks", "t1");
+        let mut back = AppState::new();
+        back.hydrate(s.snapshot());
+        assert_eq!(SidebarGrouping::read(&back), SidebarGrouping::Agents);
+        assert_eq!(expanded_list(&back, "expandedTasks"), vec!["t2".to_string()]);
+        assert_eq!(SidebarGrouping::Agents.other(), SidebarGrouping::Tasks);
+        let reset = super::super::settings_resets::find("sidebar.grouping").unwrap();
+        assert!((reset.changed)(&back));
+        (reset.reset)(&mut back);
+        assert_eq!(SidebarGrouping::read(&back), SidebarGrouping::Tasks);
+        assert!(!(reset.changed)(&back));
+    }
 
     #[test]
     fn monograms_use_the_last_word() {

@@ -18,6 +18,8 @@ pub const MAX_TERMINAL_FONT_SIZE: f64 = 28.0;
 const MAX_RECENT_SESSIONS: usize = 200;
 
 pub const BROWSER_SETTINGS_GROUP: &str = "browser";
+/// The `ui` group the sidebar keeps its settings in (grouping, expanded tasks).
+pub const SIDEBAR_GROUP: &str = "sidebar";
 pub const DEFAULT_BROWSER_QUALITY: u8 = winfer_backend::browser::DEFAULT_SCREENCAST_QUALITY;
 pub const MIN_BROWSER_QUALITY: u8 = winfer_backend::browser::MIN_SCREENCAST_QUALITY;
 pub const MAX_BROWSER_QUALITY: u8 = winfer_backend::browser::MAX_SCREENCAST_QUALITY;
@@ -175,6 +177,10 @@ pub struct Pane {
     pub effort: Option<String>,
     #[serde(default)]
     pub agent_title: Option<String>,
+    /// The name the agent (a Home orchestrator) that started it gave it. Grouped by task, it
+    /// names the pane instead of smart naming; grouped by agent, only when nothing else does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator_title: Option<String>,
     #[serde(default)]
     pub custom_title: Option<String>,
     #[serde(default)]
@@ -484,6 +490,8 @@ pub struct AddPane {
     pub race_id: Option<String>,
     pub plain: bool,
     pub custom_title: Option<String>,
+    /// The agent that starts it names it (see `Pane::orchestrator_title`).
+    pub orchestrator_title: Option<String>,
     pub workspace_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -741,16 +749,26 @@ impl AppState {
         let task = self.pane_tasks.get(&pane.id);
         let session = pane.session_id.as_ref().and_then(|s| self.session_titles.get(s));
         let title = task.and_then(|t| t.title.as_ref());
+        // Grouped by task, the orchestrator's name for its agent beats smart naming.
+        let named = pane.orchestrator_title.clone().filter(|_| self.groups_by_task());
         pane.custom_title
             .clone()
+            .or(named)
             .or_else(|| session.cloned())
             .or_else(|| title.cloned())
             .or_else(|| pane.agent_title.clone())
+            .or_else(|| pane.orchestrator_title.clone())
             .or_else(|| {
                 let fallback = task.and_then(|t| t.task.as_ref()).or(pane.prompt.as_ref())?;
                 Some(fallback.lines().next().unwrap_or("").chars().take(80).collect())
             })
             .unwrap_or_else(|| self.provider_name(&pane.provider))
+    }
+
+    /// The sidebar lists Home's tasks with their agents under them (its default), not every
+    /// agent on its own row (`ui.sidebar.grouping` = "agents").
+    pub fn groups_by_task(&self) -> bool {
+        self.rest.get(SIDEBAR_GROUP).and_then(|g| g.get("grouping")).and_then(Value::as_str) != Some("agents")
     }
 
     pub fn log_activity(&mut self, workspace: &str, text: String, provider: Option<String>) {
@@ -900,6 +918,7 @@ impl AppState {
                 resume: opts.resume_session.is_some(),
                 session_id: opts.resume_session,
                 custom_title: opts.custom_title,
+                orchestrator_title: opts.orchestrator_title.map(|t| t.trim().chars().take(60).collect::<String>()).filter(|t| !t.is_empty()),
                 race_id: opts.race_id,
                 plain: opts.plain,
                 prompt: opts.prompt,
@@ -1219,6 +1238,25 @@ mod tests {
         s.focus_pane(&pane_b);
         assert_eq!(s.active_workspace_id, ws_b);
         assert_eq!(s.focused_pane_id.as_deref(), Some(pane_b.as_str()));
+    }
+
+    #[test]
+    fn an_orchestrators_name_wins_only_when_grouped_by_task() {
+        let mut s = AppState::new();
+        let pane = Pane { id: "p1".into(), provider: "claude".into(), session_id: Some("s1".into()), orchestrator_title: Some("CSV export API".into()), ..Default::default() };
+        s.session_titles.insert("s1".into(), "Add CSV export endpoint".into());
+        // Grouped by task (the default): the orchestrator's name.
+        assert!(s.groups_by_task());
+        assert_eq!(s.pane_label(&pane), "CSV export API");
+        // The user's own name beats it.
+        let renamed = Pane { custom_title: Some("mine".into()), ..pane.clone() };
+        assert_eq!(s.pane_label(&renamed), "mine");
+        // Grouped by agent: smart naming, the orchestrator's name only as a fallback.
+        s.rest.insert(SIDEBAR_GROUP.into(), serde_json::json!({ "grouping": "agents" }));
+        assert!(!s.groups_by_task());
+        assert_eq!(s.pane_label(&pane), "Add CSV export endpoint");
+        let unnamed = Pane { session_id: None, ..pane };
+        assert_eq!(s.pane_label(&unnamed), "CSV export API");
     }
 
     #[test]

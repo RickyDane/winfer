@@ -129,6 +129,9 @@ pub struct HomeTask {
     pub id: String,
     pub number: u32,
     pub goal: String,
+    /// A short name smart naming gave it (grouped by task, its sidebar row shows it); "" until then.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
     /// The workspace as the user knows it: "api", or "mac-mini/web" on another machine.
     pub workspace: String,
     /// This machine's workspace id (light and fork tasks).
@@ -430,6 +433,12 @@ pub(super) struct Home {
     pub(super) loaded: bool,
     /// The thread the Home chat shows: None for the conductor, else the task drilled into.
     pub thread: Option<String>,
+    /// The task card whose × turned into "Remove agents | Keep agents".
+    pub closing_card: Option<String>,
+    /// The open picker of a task's threads.
+    pub thread_combo: Option<super::home_view::ThreadCombo>,
+    /// A click outside just closed it: that click on its button must not reopen it.
+    pub thread_combo_dismissed: Option<std::time::Instant>,
     /// The agent picked in a task's chat, by task id: one of its panes (else its main chat).
     pub agent: HashMap<String, String>,
     /// How many of the conductor's items were there when the user left its chat ("n new").
@@ -614,6 +623,7 @@ pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
                 "fork": { "type": "boolean" },
                 "new": { "type": "boolean", "description": "Force a new task even when an open task in this workspace looks related (otherwise start_task answers with it so you can reuse it)" },
                 "worktree": { "type": "boolean", "description": "Light: its own git worktree (default true)" },
+                "agent_name": { "type": "string", "description": "Light: a short name for its agent's pane (2–4 words, what it works on, e.g. \"CSV export API\")" },
                 "model": model.clone(),
                 "effort": effort.clone(),
                 "reason": { "type": "string", "description": "One line: why this model (shown on the task)" }
@@ -834,6 +844,15 @@ impl Root {
             entry["tasks"] = tasks;
         });
         self.mobile_home_status(cx);
+    }
+
+    /// Smart naming named a task: its sidebar row's name turns into it.
+    pub(super) fn name_home_task(&mut self, id: &str, name: String, cx: &mut Context<Self>) {
+        let Some(t) = self.task_mut(id).filter(|t| t.name.is_empty()) else { return };
+        t.name = name.clone();
+        super::title_swap::arm(&super::sidebar::task_swap_key(id), &name);
+        self.save_home(cx);
+        cx.notify();
     }
 
     pub(super) fn task(&self, id: &str) -> Option<&HomeTask> {
@@ -2249,6 +2268,37 @@ impl Root {
         self.cleanup_worktrees(cx);
     }
 
+    /// Closes a task from its menu (cancelled). `keep_agents`: its agents stay as agents of no
+    /// task (the sidebar lists them under "Other agents", and closing it doesn't tidy them away);
+    /// else their panes close too. Their worktrees stay either way, uncommitted work included.
+    pub(super) fn close_task_with(&mut self, id: &str, keep_agents: bool, cx: &mut Context<Self>) {
+        let panes = self.task(id).map(|t| t.panes.clone()).unwrap_or_default();
+        if keep_agents {
+            // Out of the task first: cleanup only closes a finished task's own agents.
+            if let Some(t) = self.task_mut(id) {
+                t.panes.clear();
+            }
+        }
+        self.close_task(id, Stage::Cancelled, cx);
+        if keep_agents {
+            if let Some(o) = self.home.conductor.as_mut() {
+                for p in &panes {
+                    o.owned.remove(p);
+                }
+            }
+            self.save_home(cx);
+        } else {
+            let local: Vec<String> = {
+                let s = self.state.read(cx);
+                panes.into_iter().filter(|p| s.pane(p).is_some_and(|p| p.remote.is_none())).collect()
+            };
+            for p in local {
+                self.close_pane(&p, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn tasks_text(&self, all: bool, cx: &App) -> String {
         let s = self.state.read(cx);
         let rows: Vec<String> = self
@@ -2366,7 +2416,7 @@ impl Root {
                     }
                     task.mode = TaskMode::Light;
                     task.stage = Stage::Running;
-                    let pane = self.spawn_for_task(&ws_id, provider, &prompt, a["worktree"].as_bool().or(Some(true)), model.as_deref(), effort.as_deref(), &task, cx)?;
+                    let pane = self.spawn_for_task(&ws_id, provider, &prompt, a["worktree"].as_bool().or(Some(true)), model.as_deref(), effort.as_deref(), text("agent_name"), &task, cx)?;
                     task.panes.push(pane.clone());
                     self.add_task(task.clone(), cx);
                     self.home_owns(CONDUCTOR, &pane, cx);
@@ -2427,13 +2477,13 @@ impl Root {
 
     /// Starts an agent pane for a task in a workspace here; its id.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn spawn_for_task(&mut self, ws_id: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<&str>, effort: Option<&str>, task: &HomeTask, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(super) fn spawn_for_task(&mut self, ws_id: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<&str>, effort: Option<&str>, name: Option<String>, task: &HomeTask, cx: &mut Context<Self>) -> Result<String, String> {
         let s = self.state.read(cx);
         let Some(p) = s.providers.iter().find(|p| p.id == provider && p.installed).cloned() else {
             let available: Vec<&str> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.as_str()).collect();
             return Err(format!("Unknown or uninstalled provider “{provider}”. Available: {}.", available.join(", ")));
         };
-        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal: Some(task.goal.clone()), ..Default::default() };
+        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal: Some(task.goal.clone()), orchestrator_title: name, ..Default::default() };
         let title = task.title();
         let id = self.state.update(cx, |s, cx| {
             let id = s.add_pane(&p.id, opts);

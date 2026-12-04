@@ -713,11 +713,20 @@ impl Root {
         let hint = if system { "Follows your system's light/dark setting, with the theme picked for each below.".to_string() } else { "Also the sun/moon button in the sidebar.".to_string() };
         let dark_grid = grid_for("dark", &dark_pick, cx);
         let light_grid = grid_for("light", &light_pick, cx);
+        // How an expanded workspace in the sidebar lists its panes.
+        let grouping = super::sidebar::SidebarGrouping::read(self.state.read(cx));
+        let group_by = |g: super::sidebar::SidebarGrouping| move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.update_state(cx, |s| g.write(s));
+        let grouping_picker = div().flex().gap_0p5().p(px(2.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(c.app)
+            .child(mode_button("sidebar-group-tasks", IconName::ListTodo, "Tasks", grouping == super::sidebar::SidebarGrouping::Tasks).on_click(cx.listener(group_by(super::sidebar::SidebarGrouping::Tasks))))
+            .child(mode_button("sidebar-group-agents", IconName::Users, "Agents", grouping == super::sidebar::SidebarGrouping::Agents).on_click(cx.listener(group_by(super::sidebar::SidebarGrouping::Agents))));
+        let grouping_mark = self.reset_mark("sidebar.grouping", c, cx);
+        let grouping_hint = "Tasks: one row per Home task, its agents folded under it, the rest under “Other agents”. Home's task panel hides then. Agents: every agent on its own row. Also the button next to “Workspaces”.".to_string();
         div()
             .flex()
             .flex_col()
             .gap_6()
             .child(card(c, "Mode", None).child(row_marked(c, "Light or dark", mark, Some(hint), mode)))
+            .child(card(c, "Sidebar", None).child(row_marked(c, "Group workspaces by", grouping_mark, Some(grouping_hint), grouping_picker)))
             // Only the themes of the selected mode; System shows both, one for each.
             .when(system || dark, |d| d.child(card(c, if system { "Dark theme" } else { "Dark themes" }, None).child(dark_grid)))
             .when(system || !dark, |d| d.child(card(c, if system { "Light theme" } else { "Light themes" }, Some("Also from the command palette (⌘K, “Theme:”).")).child(light_grid)))
