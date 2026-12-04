@@ -339,7 +339,11 @@ pub(super) fn tasks_elsewhere<'a>(workspaces: &[Workspace], tasks: &'a [HomeTask
 
 /// A task row's dot (as an agent status, for its color) and label: its most urgent agent, else
 /// its stage.
-pub(super) fn task_row_state(stage: Stage, statuses: &[AgentStatus]) -> (AgentStatus, &'static str) {
+/// `asks`: something of it (its orchestrator too) waits for the user.
+pub(super) fn task_row_state(stage: Stage, statuses: &[AgentStatus], asks: bool) -> (AgentStatus, &'static str) {
+    if asks {
+        return (AgentStatus::NeedsInput, "needs you");
+    }
     match most_urgent_status(statuses.iter().copied()) {
         Some(AgentStatus::NeedsInput) => return (AgentStatus::NeedsInput, "needs you"),
         Some(AgentStatus::Error) => return (AgentStatus::Error, "failed"),
@@ -679,11 +683,11 @@ impl Root {
 
     /// A task in an expanded workspace: its dot, number, goal and stage. Calm on purpose: no live
     /// step or percent (the tooltip has the step), and it never moves when its status changes.
-    fn render_task_row(&self, ws_id: &str, g: &TaskGroup, open: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_task_row(&self, ws_id: &str, g: &TaskGroup, open: bool, asks: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let t = g.task;
         let statuses: Vec<AgentStatus> = g.panes.iter().filter(|p| p.provider != "shell").map(|p| p.status).collect();
-        let (dot, stage) = task_row_state(t.stage, &statuses);
+        let (dot, stage) = task_row_state(t.stage, &statuses, asks);
         // Lit while its thread shows in Home, or (elsewhere) while one of its agents has focus.
         let focused = if s.view() == View::Home {
             self.home.thread.as_deref() == Some(t.id.as_str())
@@ -854,6 +858,7 @@ impl Root {
         let grouping = SidebarGrouping::read(s);
         let (expanded_tasks, expanded_other) = (expanded_list(s, "expandedTasks"), expanded_list(s, "expandedOther"));
         let tasks = self.home.tasks.clone();
+        let asking = if grouping == SidebarGrouping::Tasks { self.waiting_task_ids(cx) } else { HashSet::new() };
         let card_bg = card_bg(c);
         let mut list = div().mt_1().flex().flex_col().gap_1p5();
         for (i, ws) in workspaces.iter().enumerate() {
@@ -944,7 +949,7 @@ impl Root {
                         let at = |p: &Pane| live.iter().position(|x| x.id == p.id).unwrap_or(0);
                         for g in &groups.tasks {
                             let open = expanded_tasks.contains(&g.task.id) && !g.panes.is_empty();
-                            panes = panes.child(self.render_task_row(&ws.id, g, open, c, cx));
+                            panes = panes.child(self.render_task_row(&ws.id, g, open, asking.contains(&g.task.id), c, cx));
                             if open {
                                 for p in &g.panes {
                                     panes = panes.child(div().pl(px(14.0)).child(self.render_pane_row(p, at(p), true, c, cx)));
@@ -1033,7 +1038,7 @@ impl Root {
             let mut sec = div().flex().flex_col().gap_0p5().px_1()
                 .child(div().flex().h(px(26.0)).mt_2().items_center().pl_1p5().mx(px(-4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("Tasks elsewhere"));
             for t in rest {
-                sec = sec.child(self.render_task_row("elsewhere", &TaskGroup { task: t, panes: Vec::new() }, false, c, cx));
+                sec = sec.child(self.render_task_row("elsewhere", &TaskGroup { task: t, panes: Vec::new() }, false, asking.contains(&t.id), c, cx));
             }
             sec
         });
@@ -1354,16 +1359,18 @@ mod tests {
     #[test]
     fn a_task_row_shows_its_most_urgent_agent_else_its_stage() {
         use AgentStatus::*;
-        assert_eq!(task_row_state(Stage::Running, &[Idle, Working, NeedsInput]), (NeedsInput, "needs you"));
-        assert_eq!(task_row_state(Stage::Ready, &[Done, Error]), (Error, "failed"));
-        assert_eq!(task_row_state(Stage::Checking, &[Working]), (Working, "checking"));
-        assert_eq!(task_row_state(Stage::Running, &[Idle, Working]), (Working, "running"));
-        assert_eq!(task_row_state(Stage::NeedsYou, &[Idle]), (NeedsInput, "needs you"));
-        assert_eq!(task_row_state(Stage::Failed, &[]), (Error, "failed"));
-        assert_eq!(task_row_state(Stage::Ready, &[Done]), (Done, "ready"));
-        assert_eq!(task_row_state(Stage::Planning, &[]), (Working, "planning"));
-        assert_eq!(task_row_state(Stage::Running, &[Idle, Done]), (Done, "done"));
-        assert_eq!(task_row_state(Stage::Running, &[Idle]), (Idle, "idle"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Working, NeedsInput], false), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Ready, &[Done, Error], false), (Error, "failed"));
+        assert_eq!(task_row_state(Stage::Checking, &[Working], false), (Working, "checking"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Working], false), (Working, "running"));
+        assert_eq!(task_row_state(Stage::NeedsYou, &[Idle], false), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Failed, &[], false), (Error, "failed"));
+        assert_eq!(task_row_state(Stage::Ready, &[Done], false), (Done, "ready"));
+        assert_eq!(task_row_state(Stage::Planning, &[], false), (Working, "planning"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Done], false), (Done, "done"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle], false), (Idle, "idle"));
+        // Its orchestrator asking counts even when every agent is idle.
+        assert_eq!(task_row_state(Stage::Running, &[Idle], true), (NeedsInput, "needs you"));
     }
 
     #[test]

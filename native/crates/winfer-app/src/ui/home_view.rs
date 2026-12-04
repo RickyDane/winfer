@@ -14,6 +14,8 @@ use crate::voice::{CONDUCTOR, task_pane};
 use gpui_kit::component::tooltip::Tooltip;
 
 const RAIL_WIDTH: f32 = 320.0;
+/// The thread list beside a task's chat.
+const THREADS_WIDTH: f32 = 230.0;
 
 /// A card's stage pill colors.
 fn shown_color(status: Shown, c: &Colors) -> Hsla {
@@ -86,8 +88,7 @@ impl Root {
         self.load_home(cx);
         let chat = self.render_home_chat(c, window, cx);
         // The sidebar lists the tasks when it groups by them; the panel only when it doesn't (or is closed).
-        let s = self.state.read(cx);
-        let rail = (!s.sidebar_open || super::sidebar::SidebarGrouping::read(s) == super::sidebar::SidebarGrouping::Agents).then(|| self.render_home_rail(c, cx));
+        let rail = (!self.sidebar_lists_tasks(cx)).then(|| self.render_home_rail(c, cx));
         div().size_full().flex().gap_2().child(chat).children(rail)
     }
 
@@ -144,7 +145,8 @@ impl Root {
         for v in self.home.views.values() {
             v.update(cx, |v, cx| v.set_refs(refs.clone(), cx));
         }
-        let waiting = self.home_waiting(cx);
+        // The sidebar's task rows and "Needs you" show what waits when it lists tasks.
+        let waiting = if self.sidebar_lists_tasks(cx) { Vec::new() } else { self.home_waiting(cx) };
         let panel = |d: Div| d.flex_1().min_w_0().h_full().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel);
         if let Some(task_id) = self.home.thread.clone()
             && let Some(t) = self.task(&task_id).cloned()
@@ -314,10 +316,8 @@ impl Root {
                 .child(Icon::new(IconName::Ellipsis).size(px(14.0)))
             });
 
+        let threads = self.render_thread_list(t, &who, c, cx);
         let mut out: Vec<AnyElement> = vec![header.into_any_element()];
-        if t.mode == TaskMode::Fork {
-            out.push(self.render_agent_chips(t, &who, c, cx).into_any_element());
-        }
         if let Some(text) = latest {
             out.push(
                 div()
@@ -346,39 +346,67 @@ impl Root {
             );
         }
         out.extend(self.render_waiting(waiting, c, cx).map(IntoElement::into_any_element));
-        out.push(self.render_task_body(t, &who, &label, c, window, cx));
+        let body = self.render_task_body(t, &who, &label, c, window, cx);
+        out.push(match threads {
+            // Its threads on the left, the picked one's chat on the right.
+            Some(list) => div().flex_1().min_h_0().flex().child(list).child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(body)).into_any_element(),
+            None => body,
+        });
         out
     }
 
-    /// A fork's orchestrator and agents, to switch between.
-    fn render_agent_chips(&self, t: &HomeTask, who: &Who, c: Colors, cx: &mut Context<Self>) -> Div {
-        let s = self.state.read(cx);
-        let chip = |id: SharedString, on: bool| {
-            div().id(id).flex().items_center().gap_1p5().h(px(26.0)).px_2p5().rounded(px(7.0)).text_size(px(12.0)).cursor_pointer().border_1()
-                .when(on, |d| d.bg(c.active).border_color(c.edge).text_color(c.fg))
-                .when(!on, |d| d.border_color(gpui::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-        };
-        let busy = self.fork_step(&t.id, cx).is_some();
-        let needs = self.home_model(&task_pane(&t.id)).is_some_and(|m| !m.read(cx).state.approvals.is_empty());
-        let orch_color = if needs { c.warning } else if busy { c.success } else { c.subtle };
-        let task_id = t.id.clone();
-        let mut row = div().flex().flex_wrap().items_center().gap_1().flex_shrink_0().px_2().py_1p5().border_b_1().border_color(c.edge)
-            .child(div().px_1().mr_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("AGENTS"))
-            .child(chip("home-agent-orch".into(), *who == Who::Orchestrator)
-                .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(None), cx)))
-                .child(div().size(px(6.0)).rounded_full().bg(orch_color))
-                .child("Orchestrator"));
-        for p in t.panes.iter().filter_map(|p| s.pane(p)) {
-            let on = *who == Who::Pane(p.id.clone());
-            let (task_id, pane_id) = (t.id.clone(), p.id.clone());
-            let approvals = self.code_models.get(&p.id).is_some_and(|m| !m.read(cx).state.approvals.is_empty());
-            let status = if approvals { AgentStatus::NeedsInput } else { p.status };
-            row = row.child(chip(SharedString::from(format!("home-agent-{}", p.id)), on)
-                .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(Some(pane_id.clone())), cx)))
-                .child(div().size(px(6.0)).rounded_full().bg(status_color(status, &c)))
-                .child(div().max_w(px(180.0)).truncate().child(s.pane_label(p))));
+    /// A task's threads (a fork's orchestrator, its agents), to switch between: each with its
+    /// status and what it asks or does. None when there's only one.
+    fn render_thread_list(&self, t: &HomeTask, who: &Who, c: Colors, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        struct Thread {
+            pick: Option<String>,
+            name: String,
+            status: AgentStatus,
+            sub: String,
+            asks: bool,
+            on: bool,
         }
-        row
+        let mut threads = Vec::new();
+        {
+            let s = self.state.read(cx);
+            let ask = |m: Option<&Entity<crate::code::session::CodeModel>>| m.and_then(|m| m.read(cx).state.approvals.first().map(home_nav::ask_text));
+            if t.mode == TaskMode::Fork {
+                let asked = ask(self.home_model(&task_pane(&t.id)).as_ref());
+                let step = self.fork_step(&t.id, cx);
+                let status = if asked.is_some() { AgentStatus::NeedsInput } else if step.is_some() { AgentStatus::Working } else { AgentStatus::Idle };
+                let (sub, asks) = home_nav::thread_sub(asked.as_deref(), step.as_deref(), status);
+                threads.push(Thread { pick: None, name: "Orchestrator".into(), status, sub, asks, on: *who == Who::Orchestrator });
+            }
+            for p in t.panes.iter().filter_map(|p| s.pane(p)) {
+                let asked = ask(self.code_models.get(&p.id));
+                let status = if asked.is_some() { AgentStatus::NeedsInput } else { p.status };
+                let step = s.progress.get(&p.id).and_then(|e| e.step.clone());
+                let (sub, asks) = home_nav::thread_sub(asked.as_deref(), step.as_deref(), status);
+                threads.push(Thread { pick: Some(p.id.clone()), name: s.pane_label(p), status, sub, asks, on: *who == Who::Pane(p.id.clone()) });
+            }
+        }
+        if threads.len() < 2 {
+            return None;
+        }
+        let mut list = div().id("home-threads").w(px(THREADS_WIDTH)).flex_shrink_0().h_full().overflow_y_scroll().border_r_1().border_color(c.edge).p(px(6.0)).flex().flex_col().gap_0p5()
+            .child(div().px_2().pt_1p5().pb_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(format!("THREADS · {}", threads.len())));
+        for (i, th) in threads.into_iter().enumerate() {
+            let (task_id, pick, tip) = (t.id.clone(), th.pick.clone(), format!("{}\n{}", th.name, th.sub));
+            list = list.child(
+                div().id(SharedString::from(format!("home-thread-{i}"))).flex().items_start().gap(px(9.0)).px_2().py(px(7.0)).rounded(px(8.0)).cursor_pointer().text_size(px(12.5))
+                    .when(th.on, |d| d.bg(c.active).text_color(c.fg))
+                    .when(!th.on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(pick.clone()), cx)))
+                    .child(div().mt(px(5.0)).size(px(7.0)).flex_shrink_0().rounded_full().bg(status_color(th.status, &c)))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
+                        .child(div().flex().items_center().gap_1p5()
+                            .child(div().flex_1().min_w_0().truncate().when(th.on, |d| d.font_weight(FontWeight::MEDIUM)).child(th.name))
+                            .when(th.asks, |d| d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(c.warning).child("asks"))))
+                        .child(div().truncate().text_size(px(11.0)).text_color(if th.asks { c.warning } else { c.subtle }).child(th.sub))),
+            );
+        }
+        Some(list)
     }
 
     fn render_task_body(&mut self, t: &HomeTask, who: &Who, label: &str, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -541,6 +569,18 @@ impl Root {
             !st.busy && st.approvals.is_empty() && st.sheet.is_none()
         });
         quiet && view.is_none_or(|v| v.read(cx).composer_empty(cx))
+    }
+
+    /// The sidebar shows the tasks (grouped by them, and open): Home's task panel and waiting
+    /// banner step aside then.
+    pub(super) fn sidebar_lists_tasks(&self, cx: &App) -> bool {
+        let s = self.state.read(cx);
+        s.sidebar_open && super::sidebar::SidebarGrouping::read(s) == super::sidebar::SidebarGrouping::Tasks
+    }
+
+    /// The tasks something waits in for the user (an agent's or orchestrator's request, or "needs you").
+    pub(super) fn waiting_task_ids(&self, cx: &App) -> std::collections::HashSet<String> {
+        self.home_waiting(cx).into_iter().map(|w| w.0).collect()
     }
 
     /// What waits for the user in each task: approvals and questions of its agents and
