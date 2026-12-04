@@ -695,6 +695,10 @@ pub(super) fn output_budget(window: u64, bytes: usize) -> u64 {
 /// Whether a server refused a request for not fitting its context window.
 fn too_long(e: &str) -> bool {
     let e = e.to_ascii_lowercase();
+    // A rate limit's "too many tokens" is per minute, not the context.
+    if e.starts_with("api server 429") {
+        return false;
+    }
     ["context length", "context window", "context_length", "maximum context", "too many tokens", "exceeds the context", "prompt is too long"].iter().any(|p| e.contains(p))
 }
 
@@ -1268,9 +1272,16 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
     }
     trace(&json!({ "request": { "bytes": body.to_string().len(), "items": body["input"].as_array().map(Vec::len), "prefix_hash": prefix_hash(&body) } }));
     let reader: Box<dyn std::io::Read + Send> = if let Some(local) = &req_local {
-        match &local.server {
-            Some(server) => crate::local_llm::open_stream_with(server, &body)?,
-            None => crate::local_llm::open_stream(&body)?,
+        let stop = || stopped(shared, sub);
+        let opened = match &local.server {
+            Some(server) => crate::local_llm::open_stream_with(server, &body, &stop),
+            None => crate::local_llm::open_stream(&body, &stop),
+        };
+        match opened {
+            Ok(reader) => reader,
+            // Stopped while waiting out a rate limit.
+            Err(_) if stop() => return Ok(None),
+            Err(e) => return Err(e),
         }
     } else {
         Box::new(crate::chatgpt::open_stream(&body)?)
@@ -2690,6 +2701,7 @@ mod tests {
         assert_eq!(reply_room(e), Some(27_885));
         assert!(!too_long("Local model server 200: insufficient memory"));
         assert!(too_long("API server 400: prompt is too long: 210000 tokens > 200000 maximum"));
+        assert!(!too_long("API server 429 (Venice): too many tokens per minute"));
     }
 
     #[test]
