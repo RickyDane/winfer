@@ -12,7 +12,9 @@ export const isReport = (m: Message) => m.role === "tool" && !!m.report && m.sta
 export type DisplayRow =
   | { kind: "msg"; msg: Message }
   | { kind: "tools"; key: string; msgs: Message[] }
-  | { kind: "work-group"; key: string; msgs: Message[]; active: boolean; thinking: boolean };
+  | { kind: "work-group"; key: string; msgs: Message[]; active: boolean; thinking: boolean }
+  /** The folded middle of a finished turn; its rows follow it when expanded. */
+  | { kind: "turn"; key: string; ms: number | null; steps: number };
 
 function truncateChars(s: string, max: number): string {
   const clean = s.trim().replace(/\s+/g, " ");
@@ -201,6 +203,64 @@ export function buildDisplayRows(
 /** Label for a finished compacted work group: `"4 tool calls"`. */
 export function workGroupSummary(msgs: Message[]): string {
   return `${msgs.length} ${msgs.length === 1 ? "tool call" : "tool calls"}`;
+}
+
+/** `Worked for 2m 14s · 12 steps`. */
+export function turnLabel(ms: number | null, steps: number): string {
+  const count = `${steps} ${steps === 1 ? "step" : "steps"}`;
+  if (ms === null) return `Worked · ${count}`;
+  const s = Math.max(1, Math.floor(ms / 1000));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const time = s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${pad(s % 60)}s` : `${Math.floor(s / 3600)}h ${pad(Math.floor((s % 3600) / 60))}m`;
+  return `Worked for ${time} · ${count}`;
+}
+
+const rowMsgs = (r: DisplayRow): Message[] => (r.kind === "msg" ? [r.msg] : r.kind === "turn" ? [] : r.msgs);
+
+/**
+ * Folds each finished turn: after a user message only the final assistant text and any notices
+ * after it stay; the rest goes under one `turn` row, followed by all of it again when its key is
+ * in `expanded`. The running turn is left as it is.
+ */
+export function collapseTurns(rows: DisplayRow[], busy: boolean, expanded: ReadonlySet<string>): DisplayRow[] {
+  const isUser = (r: DisplayRow) => r.kind === "msg" && r.msg.role === "user";
+  const lastUser = rows.reduce((last, r, i) => (isUser(r) ? i : last), -1);
+  const out: DisplayRow[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    const at = i;
+    const head = rows[i++];
+    out.push(head);
+    if (head.kind !== "msg" || head.msg.role !== "user") continue;
+    const user = head.msg;
+    const body: DisplayRow[] = [];
+    while (i < rows.length && !isUser(rows[i])) body.push(rows[i++]);
+    if (busy && (at === lastUser || user.live)) {
+      out.push(...body);
+      continue;
+    }
+    let answer = -1;
+    body.forEach((r, j) => {
+      if (r.kind === "msg" && r.msg.role === "assistant" && !r.msg.report && r.msg.text.trim()) answer = j;
+    });
+    const stays = body.map(
+      (r, j) => j === answer || (answer >= 0 && j > answer && r.kind === "msg" && r.msg.role === "notice"),
+    );
+    const folded = body.filter((_, j) => !stays[j]).flatMap(rowMsgs);
+    if (!folded.length) {
+      out.push(...body);
+      continue;
+    }
+    const key = `turn-${user.id}`;
+    const open = expanded.has(key);
+    // Session files don't say when a turn ended: its last timestamp then.
+    const end = user.ended ?? Math.max(0, ...body.flatMap(rowMsgs).map((m) => m.ended ?? m.ts ?? 0));
+    const ms = user.ts && end > user.ts ? end - user.ts : null;
+    const steps = folded.filter((m) => m.role === "tool").length || folded.length;
+    out.push({ kind: "turn", key, ms, steps });
+    out.push(...body.filter((_, j) => open || stays[j]));
+  }
+  return out;
 }
 
 /* ---------- Phone-side preference (defaults to desktop's compactTools setting) ---------- */

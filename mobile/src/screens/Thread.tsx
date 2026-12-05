@@ -7,7 +7,7 @@ import { activeIsServer } from "../pairing";
 import { forMachine } from "../multi";
 import { Avatar, ConnNotice, Icon, ProviderMark, STATUS_LABEL, providerInfo, toolIcon, toolText, toolTint, type IconName } from "./common";
 import { VizReport } from "./Viz";
-import { buildDisplayRows, describeStep, useCompactTools, workGroupSummary } from "./compactTools";
+import { buildDisplayRows, collapseTurns, describeStep, turnLabel, useCompactTools, workGroupSummary } from "./compactTools";
 import { useShowBgNotes } from "./bgNotes";
 import { Markdown } from "./Markdown";
 import { EffortIcon, EffortPicker, ModelPicker, Sheet, backendOf, effortLabel } from "./Pickers";
@@ -557,7 +557,11 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
   const info = providerInfo(pane?.provider ?? null);
   const active = working || pane?.status === "needs-input";
   const compactTools = useCompactTools(state.compactTools);
-  const { rows: displayRows, hasLiveGroup } = buildDisplayRows(messages, working, thinking, compactTools);
+  const built = buildDisplayRows(messages, working, thinking, compactTools);
+  const { hasLiveGroup } = built;
+  const [expandedTurns, setExpandedTurns] = useState<ReadonlySet<string>>(() => new Set());
+  // Home's threads fold their own events; elsewhere finished turns fold up.
+  const displayRows = pane?.home ? built.rows : collapseTurns(built.rows, active, expandedTurns);
   const background = messages.filter((m) => m.background && toolState(m, active) === "running");
   // The foreground call in flight: the newest running one that isn't background work.
   const current = working ? ([...messages].reverse().find((m) => m.role === "tool" && !m.background && m.state === "running") ?? null) : null;
@@ -729,6 +733,26 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
           )}
           {empty && <Welcome status={welcomeStatus} where={where} server={link.welcome?.server} disabled={!ready || !!busy} onPick={pane?.request ? undefined : sendPrompt} />}
           {displayRows.map((b, i) => {
+            if (b.kind === "turn") {
+              const open = expandedTurns.has(b.key);
+              return (
+                <div key={b.key} className="wg" data-open={open}>
+                  <button
+                    className="wg-head"
+                    aria-expanded={open}
+                    onClick={() => {
+                      haptic(5);
+                      const next = new Set(expandedTurns);
+                      if (!next.delete(b.key)) next.add(b.key);
+                      setExpandedTurns(next);
+                    }}
+                  >
+                    <span className="wg-label">{turnLabel(b.ms, b.steps)}</span>
+                    <Icon name="right" size={13} className="wg-chev" />
+                  </button>
+                </div>
+              );
+            }
             if (b.kind === "work-group")
               return (
                 <WorkGroup

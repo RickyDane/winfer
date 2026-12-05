@@ -27,7 +27,7 @@ import { useCodeWeb } from "./styles";
 import { bgNoteTitle, parseBgNote, type BgNote } from "./bgNote";
 import { modelName } from "./names";
 import { elapsed } from "../usage/toolStats";
-import { buildDisplayRows, describeStep, summarizeGroup } from "./workGroup";
+import { buildDisplayRows, collapseTurns, describeStep, summarizeGroup, turnLabel } from "./workGroup";
 
 const TOOL_ICONS: Record<string, typeof Bot> = {
   Read: FileText,
@@ -458,9 +458,11 @@ export const Transcript = memo(function Transcript({ dark }: { dark: boolean }) 
     () => (showBgNotes ? allItems : allItems.filter((i) => !(i.kind === "notice" && i.tone === "info" && parseBgNote(i.text)))),
     [allItems, showBgNotes],
   );
+  const turnEnds = useCode((s) => s.turnEnds);
+  const [expandedTurns, setExpandedTurns] = useState<ReadonlySet<string>>(() => new Set());
   const rows = useMemo(
-    () => buildDisplayRows(items, busy, compactTools),
-    [items, busy, compactTools],
+    () => collapseTurns(items, buildDisplayRows(items, busy, compactTools), busy, turnEnds, expandedTurns),
+    [items, busy, compactTools, turnEnds, expandedTurns],
   );
   const scroller = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
@@ -658,6 +660,27 @@ export const Transcript = memo(function Transcript({ dark }: { dark: boolean }) 
                   dark={dark}
                 />
               );
+            case "turn": {
+              const open = expandedTurns.has(row.key);
+              return (
+                <div key={row.key} className="cw-work done cw-enter">
+                  <button
+                    type="button"
+                    className="cw-work-head done"
+                    aria-expanded={open}
+                    onClick={() => {
+                      if (selecting()) return;
+                      const next = new Set(expandedTurns);
+                      if (!next.delete(row.key)) next.add(row.key);
+                      setExpandedTurns(next);
+                    }}
+                  >
+                    <span className="cw-work-label">{turnLabel(row.ms, row.steps)}</span>
+                    <ChevronRight size={14} className={clsx("cw-chev", open && "open")} />
+                  </button>
+                </div>
+              );
+            }
             case "working":
               return (
                 <div key={row.key} className="cw-working cw-enter">

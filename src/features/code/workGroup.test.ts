@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Item } from "./store";
-import { buildDisplayRows, describeStep, summarizeGroup } from "./workGroup";
+import { buildDisplayRows, collapseTurns, describeStep, settleTurns, summarizeGroup, turnLabel } from "./workGroup";
 
 const user = (key: string): Item => ({ kind: "user", key, text: "hi", at: 1 });
 const text = (key: string, streaming = false): Item => ({ kind: "text", key, text: "hello", streaming });
@@ -117,5 +117,39 @@ describe("summarizeGroup & describeStep", () => {
     expect(
       describeStep({ kind: "tool", key: "t7", name: "winfer · bg", title: "start web-os static server", input: {}, output: "", started: 1 }),
     ).toBe("Start web-os static server");
+  });
+});
+
+describe("collapseTurns", () => {
+  const error = (key: string): Item => ({ kind: "notice", key, text: "boom", tone: "error" });
+  const rows = (items: Item[], busy = false, open: string[] = [], ends: Record<string, number> = { u1: 134_001 }) =>
+    collapseTurns(items, buildDisplayRows(items, busy, true), busy, ends, new Set(open));
+  const keys = (r: ReturnType<typeof rows>) => r.map((x) => x.key);
+
+  it("folds a finished turn into one row, expandable to the whole middle", () => {
+    const items = [user("u1"), tool("t1", true), text("a1"), tool("t2", true), text("a2")];
+    expect(keys(rows(items))).toEqual(["u1", "turn-u1", "a2"]);
+    expect(rows(items)[1]).toMatchObject({ ms: 134_000, steps: 2 });
+    expect(turnLabel(134_000, 2)).toBe("Worked for 2m 14s · 2 steps");
+    expect(turnLabel(null, 1)).toBe("Worked · 1 step");
+    expect(keys(rows(items, false, ["turn-u1"]))).toEqual(["u1", "turn-u1", "wg-t1", "a2"]);
+  });
+
+  it("keeps a running turn, steered messages included, as it is", () => {
+    const items = [user("u1"), tool("t1", true), text("a1"), user("u2"), tool("t2")];
+    expect(rows(items, true, [], {})).toEqual(buildDisplayRows(items, true, true));
+  });
+
+  it("handles no middle, no answer, errors and work after the answer", () => {
+    expect(keys(rows([user("u1"), text("a1")]))).toEqual(["u1", "a1"]);
+    expect(keys(rows([user("u1"), tool("t1", true)]))).toEqual(["u1", "turn-u1"]);
+    expect(keys(rows([user("u1"), tool("t1", true), error("e1"), text("a1"), notice("n1")]))).toEqual(["u1", "turn-u1", "e1", "a1", "n1"]);
+    expect(keys(rows([user("u1"), tool("t1", true), text("a1"), tool("t2", true)]))).toEqual(["u1", "turn-u1", "a1"]);
+  });
+
+  it("records turn ends per user message", () => {
+    const at = (key: string, time: number): Item => ({ kind: "user", key, text: "hi", at: time });
+    expect(settleTurns([at("u1", 10), at("u2", 20)], {}, 50)).toEqual({ u1: 20, u2: 50 });
+    expect(settleTurns([at("u1", 10), at("u2", 20)], { u1: 15 }, 50)).toEqual({ u1: 15, u2: 50 });
   });
 });

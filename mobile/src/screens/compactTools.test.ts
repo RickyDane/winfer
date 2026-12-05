@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "../protocol";
-import { buildDisplayRows, describeStep, workGroupSummary } from "./compactTools";
+import { buildDisplayRows, collapseTurns, describeStep, turnLabel, workGroupSummary } from "./compactTools";
 
 const user = (id: string): Message => ({ id, role: "user", text: "hi", ts: 1000 });
 const assistant = (id: string): Message => ({ id, role: "assistant", text: "ok", ts: null });
@@ -96,5 +96,34 @@ describe("describeStep", () => {
     expect(describeStep(tool("t3", "WebFetch", "https://docs.rs/gpui"))).toBe("Fetching docs.rs");
     expect(describeStep(tool("t4", "Write", ""))).toBe("Writing file");
     expect(describeStep(tool("t5", "winfer · bg", "start web-os static server"))).toBe("Start web-os static server");
+  });
+});
+
+describe("collapseTurns", () => {
+  const rows = (msgs: Message[], busy = false, open: string[] = []) =>
+    collapseTurns(buildDisplayRows(msgs, busy, false, true).rows, busy, new Set(open));
+  const ids = (r: ReturnType<typeof rows>) => r.map((x) => (x.kind === "msg" ? x.msg.id : x.key));
+  const done = (id: string): Message => ({ ...user(id), ended: 135_000 });
+
+  it("folds a finished turn into one row, expandable to the whole middle", () => {
+    const msgs = [done("u1"), tool("t1"), tool("t2"), assistant("a1"), tool("t3"), assistant("a2")];
+    expect(ids(rows(msgs))).toEqual(["u1", "turn-u1", "a2"]);
+    expect(rows(msgs)[1]).toMatchObject({ ms: 134_000, steps: 3 });
+    expect(turnLabel(134_000, 3)).toBe("Worked for 2m 14s · 3 steps");
+    expect(turnLabel(null, 1)).toBe("Worked · 1 step");
+    expect(ids(rows(msgs, false, ["turn-u1"]))).toEqual(["u1", "turn-u1", "wg-t1", "a1", "t-t3", "a2"]);
+  });
+
+  it("keeps the running turn as it is while older ones fold", () => {
+    const msgs = [done("u0"), tool("t0"), assistant("a0"), { ...user("u1"), live: true }, tool("t1"), user("u2"), tool("t2")];
+    expect(ids(rows(msgs, true))).toEqual(["u0", "turn-u0", "a0", "u1", "t-t1", "u2", "wg-t2"]);
+  });
+
+  it("shows no row without a middle, and only the row without an answer", () => {
+    expect(ids(rows([user("u1"), assistant("a1")]))).toEqual(["u1", "a1"]);
+    const only = rows([user("u1"), tool("t1")]);
+    expect(ids(only)).toEqual(["u1", "turn-u1"]);
+    // No recorded end (a session file): the last timestamp.
+    expect(only[1]).toMatchObject({ ms: 1000 });
   });
 });
