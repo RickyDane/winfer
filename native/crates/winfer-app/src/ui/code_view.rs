@@ -229,13 +229,16 @@ pub(super) enum DisplayRow {
     /// Home's "what changed" card for a task, placed by `home_events`.
     Changes { key: String, card: Rc<winfer_core::change_summary::ChangeCard> },
     Working,
+    /// Everything between a user message and the final answer of a finished turn, folded into one
+    /// header row; its rows follow it when expanded.
+    Turn { key: String, ms: Option<u64>, steps: usize },
 }
 
 impl DisplayRow {
     fn key<'a>(&'a self, items: &'a [Item]) -> &'a str {
         match self {
             DisplayRow::Item(ix) => items.get(*ix).map_or("", Item::key),
-            DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } | DisplayRow::Changes { key, .. } => key.as_str(),
+            DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } | DisplayRow::Changes { key, .. } | DisplayRow::Turn { key, .. } => key.as_str(),
             DisplayRow::Working => "cw-working",
         }
     }
@@ -330,6 +333,102 @@ pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool
     }
 
     rows
+}
+
+/// Folds each finished turn: of the rows after a user message, only the final assistant text,
+/// errors and any notices after that text stay; the rest goes under one `Turn` row, which is
+/// followed by all of them again when its key is in `expanded`. `ends` holds when turns ended; a
+/// running turn (including what was steered into it) is left as it is.
+pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, ends: &HashMap<String, u64>, expanded: &HashSet<String>) -> Vec<DisplayRow> {
+    let is_user = |r: &DisplayRow| matches!(r, DisplayRow::Item(i) if matches!(items.get(*i), Some(Item::User { .. })));
+    let last_user = items.iter().rposition(|i| matches!(i, Item::User { .. }));
+    let mut out = Vec::with_capacity(rows.len());
+    let mut rows = rows.into_iter().peekable();
+    while let Some(row) = rows.next() {
+        let user = match &row {
+            DisplayRow::Item(i) => match items.get(*i) {
+                Some(Item::User { key, at, .. }) => Some((*i, key, *at)),
+                _ => None,
+            },
+            _ => None,
+        };
+        out.push(row);
+        let Some((ix, key, at)) = user else { continue };
+        let mut body = Vec::new();
+        while let Some(r) = rows.next_if(|r| !is_user(r)) {
+            body.push(r);
+        }
+        let end = ends.get(key).copied();
+        if busy && (Some(ix) == last_user || (end.is_none() && at > 0)) {
+            out.extend(body);
+            continue;
+        }
+        let item = |r: &DisplayRow| match r {
+            DisplayRow::Item(i) => items.get(*i),
+            _ => None,
+        };
+        let answer = body.iter().rposition(|r| matches!(item(r), Some(Item::Text { text, .. }) if !text.trim().is_empty()));
+        let stays: Vec<bool> = body.iter().enumerate().map(|(j, r)| {
+            Some(j) == answer
+                || matches!(item(r), Some(Item::Notice { error: true, .. }))
+                || (answer.is_some_and(|a| j > a) && matches!(item(r), Some(Item::Notice { .. } | Item::Handoff { .. })))
+        }).collect();
+        let (mut folded, mut steps) = (0, 0);
+        for (r, _) in body.iter().zip(&stays).filter(|(_, stays)| !**stays) {
+            let covered: Vec<usize> = match r {
+                DisplayRow::Item(i) => vec![*i],
+                DisplayRow::WorkGroup { start, end, .. } => (*start..=*end).collect(),
+                DisplayRow::Report { items, .. } => items.clone(),
+                _ => Vec::new(),
+            };
+            folded += covered.len();
+            steps += covered.iter().filter(|i| matches!(items.get(**i), Some(Item::Tool { .. } | Item::Reasoning { .. }))).count();
+        }
+        if folded == 0 {
+            out.extend(body);
+            continue;
+        }
+        let turn = format!("turn-{key}");
+        let open = expanded.contains(&turn);
+        let ms = end.filter(|_| at > 0).map(|end| end.saturating_sub(at));
+        out.push(DisplayRow::Turn { key: turn, ms, steps: if steps > 0 { steps } else { folded } });
+        out.extend(body.into_iter().zip(stays).filter(|(_, stays)| open || *stays).map(|(r, _)| r));
+    }
+    out
+}
+
+fn turn_label(ms: Option<u64>, steps: usize) -> String {
+    let unit = if steps == 1 { "step" } else { "steps" };
+    match ms {
+        Some(ms) => format!("Worked for {} · {steps} {unit}", elapsed(ms.max(1000))),
+        None => format!("Worked · {steps} {unit}"),
+    }
+}
+
+fn turn_row(env: &Env, key: &str, ms: Option<u64>, steps: usize) -> AnyElement {
+    let c = env.c;
+    let open = env.open(key, false);
+    let toggled = env.toggled.get(key).copied();
+    let (view, k) = (env.view.clone(), key.to_string());
+    let selector = key.to_string();
+    let pad = if env.compact { 1.5 } else { 3.0 };
+    let head = div()
+        .id(SharedString::from(key.to_string()))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .h(px(28.0))
+        .cursor_pointer()
+        .text_size(px(12.5 * env.scale))
+        .text_color(c.muted)
+        .hover(move |d| d.text_color(c.fg))
+        .on_click(move |_, _, cx| {
+            let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
+        })
+        .child(turn_label(ms, steps))
+        .child(div().flex_shrink_0().flex().items_center().opacity(0.55).child(toggle_chevron(key, open, toggled, c.fg)));
+    enter(env, key, div().w_full().flex().py(px(pad)).child(head))
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -460,6 +559,11 @@ fn row_signature(row: &DisplayRow, items: &[Item], env_flipped: &HashSet<String>
     match row {
         DisplayRow::Item(ix) => items.get(*ix).map_or(0, |i| signature(i, env_flipped, env_toggled, now)),
         DisplayRow::Working => u64::MAX,
+        DisplayRow::Turn { key, ms, steps } => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (key, ms, steps, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
+            h.finish()
+        }
         DisplayRow::Changes { key, card } => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (key, &card.title, card.summary.files(), card.summary.insertions, card.summary.deletions, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
@@ -1265,11 +1369,13 @@ impl CodeView {
     }
 
     /// Splices what changed since the last frame into the list state.
-    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool) {
+    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_ends: &HashMap<String, u64>) {
         let mut rows = build_display_rows(items, busy, compact_tools);
         if home {
             rows = super::home_events::fold(items, rows);
             rows = super::home_events::place_changes(items, rows, &self.changes);
+        } else {
+            rows = collapse_turns(items, rows, busy, turn_ends, &self.flipped);
         }
         if items.len() != self.seen_items {
             self.seen_items = items.len();
@@ -3671,7 +3777,8 @@ impl Render for CodeView {
         // Rows index into this list, so the transcript draws from it too, not from the model's.
         let items = Rc::new(if self.prefs(cx).8 { items } else { items.into_iter().filter(|i| !matches!(i, Item::Notice { text, error: false, .. } if crate::code::bg_note::parse(text).is_some())).collect() });
         let home = crate::voice::home_pane(&self.model.read(cx).pane_id).is_some();
-        self.sync_list(&items, busy, compact_tools, now, home);
+        let turn_ends = self.model.read(cx).state.turn_ends.clone();
+        self.sync_list(&items, busy, compact_tools, now, home, &turn_ends);
         // A newly sent message resumes following the bottom, even when scrolled up.
         let last_user = items.iter().rev().find(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string());
         if last_user != self.last_user {
@@ -3717,6 +3824,7 @@ impl Render for CodeView {
                 };
                 let inner: AnyElement = match row {
                     DisplayRow::Working => working_row(&list_env),
+                    DisplayRow::Turn { key, ms, steps } => turn_row(&list_env, key, *ms, *steps),
                     DisplayRow::Events { key, events } => super::home_events::events_row(&list_env, items, key, events),
                     DisplayRow::Changes { key, card } => super::home_events::changes_card(&list_env, key, card),
                     DisplayRow::Report { key, items: charts } => report_row(&list_env, key, charts.iter().filter_map(|ix| items.get(*ix))),
@@ -4128,6 +4236,54 @@ mod tests {
         assert!(matches!(build_display_rows(&failed, false, true)[1], DisplayRow::WorkGroup { start: 1, end: 2, .. }));
         assert_eq!(describe_step(Some(&items[6])), "Rendering Pipeline");
         assert_eq!(describe_step(Some(&items[3])), "Showing an image");
+    }
+
+    #[::core::prelude::v1::test]
+    fn finished_turns_collapse_into_one_row() {
+        use super::{DisplayRow, build_display_rows, collapse_turns, turn_label};
+        use crate::code::state::Item;
+        use serde_json::Value;
+        use std::collections::{HashMap, HashSet};
+
+        let user = |k: &str| Item::User { key: k.into(), text: "hi".into(), at: 1000, images: vec![] };
+        let text = |k: &str| Item::Text { key: k.into(), text: "hello".into(), streaming: false };
+        let tool = |k: &str| Item::Tool { key: k.into(), name: "Bash".into(), title: "ls".into(), input: Value::Null, output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
+        let notice = |k: &str, error: bool| Item::Notice { key: k.into(), text: "note".into(), error };
+        let ends: HashMap<String, u64> = [("u1".to_string(), 135_000)].into();
+        let rows = |items: &[Item], busy: bool, open: &[&str]| {
+            let open: HashSet<String> = open.iter().map(|k| k.to_string()).collect();
+            collapse_turns(items, build_display_rows(items, busy, true), busy, &ends, &open)
+        };
+        let turn = |k: &str, ms: Option<u64>, steps: usize| DisplayRow::Turn { key: format!("turn-{k}"), ms, steps };
+        use DisplayRow::Item as Row;
+
+        let done = [user("u1"), tool("t1"), tool("t2"), text("a1"), tool("t3"), text("a2")];
+        assert_eq!(rows(&done, false, &[]), vec![Row(0), turn("u1", Some(134_000), 3), Row(5)]);
+        assert_eq!(turn_label(Some(134_000), 3), "Worked for 2m 14s · 3 steps");
+        // Expanded: the whole middle follows, groups still groups.
+        let open = rows(&done, false, &["turn-u1"]);
+        assert_eq!(open[2], DisplayRow::WorkGroup { key: "wg-t1".into(), start: 1, end: 2, active: false });
+        assert_eq!(open[3..], [Row(3), Row(4), Row(5)]);
+
+        // Running: unchanged.
+        assert_eq!(rows(&done, true, &[]), build_display_rows(&done, true, true));
+        // No middle: no row.
+        assert_eq!(rows(&[user("u1"), text("a1")], false, &[]), vec![Row(0), Row(1)]);
+        // No assistant text: the row only.
+        assert_eq!(rows(&[user("u1"), tool("t1")], false, &[]), vec![Row(0), turn("u1", Some(134_000), 1)]);
+        // Errors stay visible; other notices fold unless they follow the answer.
+        let noted = [user("u1"), tool("t1"), notice("n1", false), notice("e1", true), text("a1"), notice("n2", false)];
+        assert_eq!(rows(&noted, false, &[]), vec![Row(0), turn("u1", Some(134_000), 1), Row(3), Row(4), Row(5)]);
+        // Older turns stay folded while a new one runs; without an end there's no duration.
+        let two = [user("u0"), tool("t0"), text("a0"), user("u1"), tool("t1"), text("a1"), user("u2"), tool("t2")];
+        let ends: HashMap<String, u64> = [("u0".to_string(), 3000), ("u1".to_string(), 4000)].into();
+        let live = collapse_turns(&two, build_display_rows(&two, true, true), true, &ends, &HashSet::new());
+        assert_eq!(live[..6], [Row(0), turn("u0", Some(2000), 1), Row(2), Row(3), turn("u1", Some(3000), 1), Row(5)]);
+        assert!(!live[6..].iter().any(|r| matches!(r, DisplayRow::Turn { .. })));
+        // A message steered into the running turn keeps what came before it live.
+        let steered = [user("u8"), tool("t1"), text("a1"), user("u9"), tool("t2")];
+        assert_eq!(rows(&steered, true, &[]), build_display_rows(&steered, true, true));
+        assert_eq!(turn_label(None, 1), "Worked · 1 step");
     }
 
     #[::core::prelude::v1::test]
@@ -4603,6 +4759,7 @@ mod tests {
         // Open both the 22-tool group ("wg-t0") and the 2-tool group ("wg-s0").
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
+                v.flipped.extend(["turn-u0", "turn-u1", "turn-u2"].map(String::from));
                 v.flipped.insert("wg-t0".into());
                 v.flipped.insert("wg-s0".into());
                 cx.notify();
@@ -4722,7 +4879,7 @@ mod tests {
             let app = cx.new(|_| AppState::new());
             let model = cx.new(|_| {
                 let mut m = CodeModel::for_test(app.clone());
-                let mut items = vec![Item::User { key: "u0".into(), text: "earlier prompt".into(), at: 1, images: vec![] }];
+                let mut items = vec![Item::Text { key: "u0".into(), text: "earlier text".into(), streaming: false }];
                 for i in 0..14 {
                     items.push(Item::Text {
                         key: format!("fill-{i}"),

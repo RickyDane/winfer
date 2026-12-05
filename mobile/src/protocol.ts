@@ -140,8 +140,10 @@ export interface Message {
   /** Short human-readable tool description (e.g. Bash/Agent `description`), used in compact rows. */
   desc?: string | null;
   ts: number | null;
-  /** Tool completion timestamp (ms epoch), when known. */
+  /** Tool completion timestamp (ms epoch), when known. Your messages: when their turn ended. */
   ended?: number | null;
+  /** Your messages: part of the turn that is still running. */
+  live?: boolean;
   /** Tools: whether the call is still running, when the session says. */
   state?: "running" | "done" | "failed";
   /** Tools: a background shell or subagent, which keeps running after its call returns. */

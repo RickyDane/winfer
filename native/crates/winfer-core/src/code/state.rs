@@ -213,6 +213,8 @@ pub struct CodeState {
     pub usage: Usage,
     pub busy: bool,
     pub turn_started: Option<u64>,
+    /// When the turn answering a user message (by item key) ended.
+    pub turn_ends: std::collections::HashMap<String, u64>,
     pub exited: Option<String>,
     /// Out of usage: when the session continues by itself (unix ms).
     pub paused_until: Option<u64>,
@@ -243,7 +245,7 @@ impl Default for CodeState {
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
             sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
             items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
-            usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, exited: None, paused_until: None, queued: 0,
+            usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, turn_ends: Default::default(), exited: None, paused_until: None, queued: 0,
             account: None,
             account_label: String::new(), outbox: Vec::new(),
             show_plan: None, surface: Default::default(), speed_armed: false, speed: None, turn_errored: false,
@@ -432,6 +434,22 @@ impl CodeState {
             None => t.to_string(),
         };
         self.send(Cmd::Send { text: sent, images, files, skill: skill.map(str::to_string), steer });
+    }
+
+    /// Records when each not yet settled user message's turn ended: a message steered into the
+    /// turn closes the one before it, the last one ends now (again after a follow-up turn).
+    fn settle_turns(&mut self) {
+        let mut next = now_ms();
+        let mut last = true;
+        for item in self.items.iter().rev() {
+            if let Item::User { key, at, .. } = item {
+                if *at == 0 || (!last && self.turn_ends.contains_key(key)) {
+                    break;
+                }
+                self.turn_ends.insert(key.clone(), next);
+                (next, last) = (*at, false);
+            }
+        }
     }
 
     pub fn apply(&mut self, ev: Ev) {
@@ -645,10 +663,14 @@ impl CodeState {
                         *streaming = false;
                     }
                 }
+                self.settle_turns();
                 self.busy = false;
                 self.approvals.clear();
             }
             Ev::Exited { text } => {
+                if self.busy {
+                    self.settle_turns();
+                }
                 (self.speed, self.speed_armed) = (None, false);
                 self.busy = false;
                 self.exited = Some(text);
@@ -702,6 +724,7 @@ impl CodeState {
             Ev::Answered { id } => self.approvals.retain(|a| a.id != id),
             Ev::Cleared => {
                 self.items.clear();
+                self.turn_ends.clear();
                 self.approvals.clear();
                 self.tasks.clear();
                 self.todos.clear();
@@ -734,6 +757,9 @@ impl CodeState {
                 self.notice("Resumed session");
             }
             Ev::Handoff { from_model, from_actual, to_model, replace } => {
+                if self.busy {
+                    self.settle_turns();
+                }
                 self.busy = false;
                 self.approvals.clear();
                 self.usage.context = 0;
@@ -1010,6 +1036,22 @@ mod tests {
         assert_eq!(s.outbox.last().unwrap().json()["type"], "steer");
         s.submit("  ", &[], None);
         assert_eq!(s.outbox.len(), 2);
+    }
+
+    #[test]
+    fn turn_ends_are_recorded_per_user_message() {
+        let mut s = CodeState::default();
+        s.submit("one", &[], None);
+        s.apply(Ev::TurnStart);
+        s.submit("steer", &[], None);
+        assert!(s.turn_ends.is_empty());
+        s.apply(Ev::TurnDone);
+        let users: Vec<(&str, u64)> = s.items.iter().filter_map(|i| match i {
+            Item::User { key, at, .. } => Some((key.as_str(), *at)),
+            _ => None,
+        }).collect();
+        assert_eq!(s.turn_ends[users[0].0], users[1].1);
+        assert!(s.turn_ends[users[1].0] >= users[1].1);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { createStore, useStore, type StoreApi } from "zustand";
 import type { Approval, Cmd, Ev, Mode, ModelInfo, SessionInfo, TaskEv, Todo, Transport, Usage } from "./protocol";
 import type { ContextPart } from "@/features/usage/usage";
 import { batchEvents } from "./eventBatcher";
+import { settleTurns } from "./workGroup";
 
 export interface Attachment {
   id: string;
@@ -95,6 +96,8 @@ export interface CodeState {
   usage: Usage;
   busy: boolean;
   turnStarted?: number;
+  /** When the turn answering a user message (by item key) ended. */
+  turnEnds: Record<string, number>;
   exited?: string;
   transport?: Transport;
   apply(ev: Ev): void;
@@ -147,6 +150,7 @@ export const createCodeStore = () =>
   subModel: null,
   subEffort: null,
   items: [],
+  turnEnds: {},
   approvals: [],
   tasks: {},
   todos: [],
@@ -313,10 +317,10 @@ export const createCodeStore = () =>
           return { busy: true, turnStarted: Date.now(), rate: null, usage: { ...s.usage, turn: 0, turn_input: 0, turn_cached: 0, turn_streamed: 0, turn_active_ms: 0 } };
         case "turn_done": {
           const closed = closeReasoning(items).map((i) => (i.kind === "text" && i.streaming ? { ...i, streaming: false } : i));
-          return { busy: false, approvals: [], items: closed };
+          return { busy: false, approvals: [], items: closed, turnEnds: settleTurns(closed, s.turnEnds, Date.now()) };
         }
         case "exited":
-          return { busy: false, exited: ev.text };
+          return { busy: false, exited: ev.text, ...(s.busy ? { turnEnds: settleTurns(items, s.turnEnds, Date.now()) } : {}) };
         case "ready":
           return {
             session: ev.session,
@@ -352,7 +356,7 @@ export const createCodeStore = () =>
         case "answered":
           return { approvals: s.approvals.filter((a) => a.id !== ev.id) };
         case "cleared":
-          return { items: [], approvals: [], tasks: {}, todos: [], planDoneAt: null, busy: false, usage: { ...s.usage, context: 0, input: 0, cached: 0, output: 0, cost: null, turn: 0 }, rate: null, lastRate: null };
+          return { items: [], turnEnds: {}, approvals: [], tasks: {}, todos: [], planDoneAt: null, busy: false, usage: { ...s.usage, context: 0, input: 0, cached: 0, output: 0, cost: null, turn: 0 }, rate: null, lastRate: null };
         case "restore": {
           const restored: Item[] = ev.transcript.map((e): Item => {
             if (e.role === "user") return { kind: "user", key: key(), text: e.text, at: 0 };

@@ -6,5 +6,6 @@ export function historyStart(length: number, previous?: number, following = fals
   if (previous === undefined || previous >= length || (following && length - previous > HISTORY_PAGE * 2))
     return Math.max(0, length - HISTORY_PAGE);
   // Do not slide the window on every new message: the user may be reading its top.
-  return previous;
+  // Rows shrink when a finished turn folds up: keep a full page on screen.
+  return Math.min(previous, Math.max(0, length - HISTORY_PAGE));
 }
