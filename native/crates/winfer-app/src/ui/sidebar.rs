@@ -359,6 +359,20 @@ pub(super) fn task_row_state(stage: Stage, statuses: &[AgentStatus], asks: bool)
     }
 }
 
+/// The one thread of a task that has only one: its row stands for it, with no disclosure and no
+/// child row. None with no agents or several (which expand).
+fn lone_thread<'a>(panes: &[&'a Pane]) -> Option<&'a Pane> {
+    match panes {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// Whether a task row discloses its agents' rows.
+fn task_expandable(panes: &[&Pane]) -> bool {
+    panes.len() > 1
+}
+
 /// The pane a task row's click opens: one that needs you, else one working, else the last.
 pub(super) fn task_focus_target<'a>(panes: &[&'a Pane]) -> Option<&'a Pane> {
     let agents = || panes.iter().copied().filter(|p| p.provider != "shell");
@@ -960,7 +974,11 @@ impl Root {
         // Lit while its main chat shows: its thread in Home, or (elsewhere) its focused pane. An
         // other agent's chat lights only that agent's row.
         let open_pane = |id: &str| s.pane(id).is_some();
-        let focused = if s.view() == View::Home {
+        let lone = lone_thread(&g.panes);
+        let focused = if let Some(p) = lone {
+            // The task's only row: lit for any of its chats in Home, else for its focused pane.
+            if s.view() == View::Home { self.home.thread.as_deref() == Some(t.id.as_str()) } else { s.focused_pane_id.as_deref() == Some(p.id.as_str()) && s.active_workspace_id == p.workspace_id }
+        } else if s.view() == View::Home {
             self.home.thread.as_deref() == Some(t.id.as_str()) && task_row_lit(t.mode, self.home.agent.get(&t.id).map(String::as_str), &t.panes, open_pane)
         } else {
             // A forked or remote task's main chat is no pane of it, only Home shows it.
@@ -983,13 +1001,20 @@ impl Root {
             format!("• {} · {model} ({})", s.pane_label(p), status_label(p.status))
         }));
         tip.extend(step.map(|a| format!("Now: {}", super::home_nav::one_line(&a))));
-        tip.push(if !g.panes.is_empty() { "Click to open its thread in Home · ▸ shows its agents · right-click for more".into() } else { "Click to open its thread in Home · right-click for more".into() });
+        tip.push(if task_expandable(&g.panes) {
+            "Click to open its thread in Home · ▸ shows its agents · right-click for more".into()
+        } else if lone.is_some() {
+            "Click to open its thread in Home · double-click opens its pane · right-click for more".into()
+        } else {
+            "Click to open its thread in Home · right-click for more".into()
+        });
         let tip = tip.join("\n");
         let tone = tone_color(ring.tone, c);
         let stage = if agents.len() > 1 { format!("{stage} · {}", agents.len()) } else { stage.to_string() };
-        let (task_id, count) = (t.id.clone(), g.panes.len());
+        let task_id = t.id.clone();
+        let (lone_click, lone_menu, orchestrated) = (lone.map(|p| p.id.clone()), lone.cloned(), t.mode != TaskMode::Light);
         let (drill, menu_task, menu_pane) = (t.id.clone(), t.clone(), target.clone());
-        let chevron = (count > 0).then(|| {
+        let chevron = task_expandable(&g.panes).then(|| {
             div().id(SharedString::from(format!("task-chevron-{ws_id}-{}", t.id))).flex().items_center().flex_shrink_0().rounded_sm().px_0p5().text_color(c.subtle)
                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
                 .tooltip(move |window, cx| Tooltip::new(if open { "Hide its agents" } else { "Show its agents" }).build(window, cx))
@@ -1004,11 +1029,41 @@ impl Root {
             .when(focused, |d| d.bg(c.active).text_color(c.fg))
             .when(!focused, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&drill, Some(None), cx)))
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| match &lone_click {
+                // As a click on its agent's row would.
+                Some(pane) => match row_click(true, e.click_count()) {
+                    RowClick::Thread => this.home_drill(&drill, Some(Some(pane.clone())), cx),
+                    _ => this.home_focus_pane(pane, window, cx),
+                },
+                None => this.home_drill(&drill, Some(None), cx),
+            }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 let id = menu_task.id.clone();
-                let mut items = vec![MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&id, Some(None), cx)), MenuItem::Separator];
-                items.extend(this.task_menu(&menu_task, menu_pane.as_deref(), cx));
+                let items = match &lone_menu {
+                    // Its agent's actions, then the task's.
+                    Some(pane) => {
+                        let mut items = this.pane_menu(pane, cx);
+                        let (thread, agent, open_pane) = (id.clone(), pane.id.clone(), pane.id.clone());
+                        let mut first = vec![
+                            MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&thread, Some(Some(agent.clone())), cx)),
+                            MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&open_pane, window, cx)),
+                        ];
+                        // A fork's or remote task's main chat is not its agent's.
+                        if orchestrated {
+                            first.push(MenuItem::run("Open orchestrator chat", move |this, _, cx| this.home_drill(&id, Some(None), cx)));
+                        }
+                        items.splice(0..1, first);
+                        items.push(MenuItem::Separator);
+                        // The agent's menu already reveals the worktree.
+                        items.extend(this.task_menu(&menu_task, None, cx).into_iter().filter(|i| !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree"))));
+                        items
+                    }
+                    None => {
+                        let mut items = vec![MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&id, Some(None), cx)), MenuItem::Separator];
+                        items.extend(this.task_menu(&menu_task, menu_pane.as_deref(), cx));
+                        items
+                    }
+                };
                 this.open_menu(e.position, Some(menu_task.title()), items, cx);
             }))
             .when(open, |d| d.child(tree_trunk(TREE_X_TASK, RING / 2.0, c)))
@@ -1225,7 +1280,7 @@ impl Root {
                         // Rows keep their place among all live panes, so dragging still reorders them.
                         let at = |p: &Pane| live.iter().position(|x| x.id == p.id).unwrap_or(0);
                         for g in &groups.tasks {
-                            let open = expanded_tasks.contains(&g.task.id) && !g.panes.is_empty();
+                            let open = expanded_tasks.contains(&g.task.id) && task_expandable(&g.panes);
                             panes = panes.child(self.render_task_row(&ws.id, g, open, asking.contains(&g.task.id), c, cx));
                             if open {
                                 for (k, p) in g.panes.iter().enumerate() {
@@ -1524,7 +1579,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
-        task_focus_target, task_row_title, task_ring, RingIcon, RingTone, task_row_lit, TaskMode, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
+        task_focus_target, lone_thread, task_expandable, task_row_title, task_ring, RingIcon, RingTone, task_row_lit, TaskMode, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
     };
     use super::super::home::{HomeTask, Stage};
     use serde_json::json;
@@ -1639,6 +1694,15 @@ mod tests {
         assert_eq!(task_focus_target(&[&b.clone(), &a, &sh]).map(|p| p.id.as_str()), Some("b"));
         assert_eq!(task_focus_target(&[&a, &sh]).map(|p| p.id.as_str()), Some("sh"));
         assert!(task_focus_target(&[]).is_none());
+    }
+
+    #[test]
+    fn only_a_task_with_several_threads_expands() {
+        let (a, b) = (pane("a", "claude", AgentStatus::Idle), pane("b", "codex", AgentStatus::Idle));
+        for (panes, lone, expands) in [(vec![], None, false), (vec![&a], Some("a"), false), (vec![&a, &b], None, true)] {
+            assert_eq!(lone_thread(&panes).map(|p| p.id.as_str()), lone);
+            assert_eq!(task_expandable(&panes), expands);
+        }
     }
 
     #[test]
