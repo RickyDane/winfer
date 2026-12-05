@@ -74,6 +74,27 @@ fn family(spec: &str, name: &str) -> Family {
     }
 }
 
+/// The logo (`providers/<file>.svg`) and its colour for an agent ("claude", "Claude Code") and its
+/// model; None when neither names a maker we have a logo for.
+pub(in crate::ui) fn mark(c: Colors, provider: Option<&str>, model: Option<&str>) -> Option<(Hsla, &'static str)> {
+    let provider = provider.map(|p| p.to_lowercase());
+    let name = provider.as_deref().unwrap_or("");
+    let of_agent = [("claude", Family::Claude), ("codex", Family::OpenAi), ("gemini", Family::Gemini), ("antigravity", Family::Gemini), ("agy", Family::Gemini), ("grok", Family::Grok), ("cursor", Family::Cursor)]
+        .into_iter().find(|(id, _)| name.starts_with(id)).map(|(_, f)| f);
+    let family = model.and_then(|m| model_badge(name, None, Some(m))).map(|b| b.family).filter(|f| *f != Family::Other).or(of_agent)?;
+    let hex = crate::theme::hex;
+    let mono = hex(if c.light { "#1f1f1f" } else { "#e6e6e6" });
+    Some(match family {
+        Family::Claude => (hex("#d97757"), "claude"),
+        Family::OpenAi => (mono, "openai"),
+        Family::Gemini => (hex("#5b8def"), "agy"),
+        Family::Grok => (mono, "grok"),
+        Family::Muse => (hex("#fb7185"), "muse"),
+        Family::Cursor => (hex("#a0a0ff"), "cursor"),
+        Family::MiniMax | Family::Other => return None,
+    })
+}
+
 /// The 15px disc in the model maker's colour, ringed by `ring` (what the row sits on).
 pub(super) fn disc(c: Colors, family: Family, ring: Hsla) -> Div {
     let hex = crate::theme::hex;

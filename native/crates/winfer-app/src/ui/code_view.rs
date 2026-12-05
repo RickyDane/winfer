@@ -2254,11 +2254,6 @@ pub(crate) fn paint_edge_fades(bounds: Bounds<Pixels>, top_strength: f32, bottom
     }
 }
 
-/// Paint a full-strength eased bottom edge fade inside `bounds`.
-pub(crate) fn paint_bottom_edge_fade(bounds: Bounds<Pixels>, color: Hsla, fade: EdgeFade, window: &mut Window) {
-    paint_edge_fades(bounds, 0.0, 1.0, color, fade, window);
-}
-
 pub(crate) fn paint_scroll_edge_fades_with(bounds: Bounds<Pixels>, handle: &ScrollHandle, color: Hsla, fade: EdgeFade, window: &mut Window) {
     let (top_s, bot_s) = scroll_edge_fade_strengths(handle.offset().y / px(1.0), handle.max_offset().y / px(1.0));
     paint_edge_fades(bounds, top_s, bot_s, color, fade, window);
