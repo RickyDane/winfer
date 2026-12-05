@@ -304,6 +304,7 @@ impl Root {
         self.update_state(cx, |s| {
             if let Some(p) = s.pane_mut(id) {
                 p.model = choice.spec.clone();
+                p.current_model = None;
                 if !matches!(how, CliSwitch::Type(_)) {
                     p.resume = true;
                     p.prompt = None;

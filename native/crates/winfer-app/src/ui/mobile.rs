@@ -280,6 +280,15 @@ impl Root {
     pub(super) fn on_code_changed(&mut self, id: &str, cx: &mut Context<Self>) {
         self.show_handed_plan(id, cx);
         let Some(pane) = self.state.read(cx).pane(id).cloned() else { return };
+        // The sidebar's model badge follows the chat's model.
+        let model = self.chat(id).map(|m| m.read(cx).state.model.clone()).filter(|m| !m.is_empty());
+        if model.is_some() && model != pane.current_model {
+            self.update_state(cx, |s| {
+                if let Some(p) = s.pane_mut(id) {
+                    p.current_model = model;
+                }
+            });
+        }
         let (asking, busy) = self.chat(id).map_or((false, false), |m| {
             let st = &m.read(cx).state;
             (!st.approvals.is_empty(), st.busy)

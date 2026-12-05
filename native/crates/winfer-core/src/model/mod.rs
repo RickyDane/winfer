@@ -173,6 +173,9 @@ pub struct Pane {
     pub plain: bool,
     #[serde(default)]
     pub model: Option<String>,
+    /// The model its chat last reported running (a handoff or picker switch moves it), for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
@@ -422,12 +425,13 @@ pub struct AppState {
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 28] = [
+const OWNED_UI: [&str; 29] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
     "recentSessions", "paneTasks", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
+    "paneModels",
 ];
 
 #[derive(Clone, Debug)]
@@ -618,6 +622,10 @@ impl AppState {
         for p in workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()) {
             p.local_only |= local.contains(&p.id);
         }
+        let mut models: HashMap<String, String> = ui.get("paneModels").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        for p in workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()) {
+            p.current_model = models.remove(&p.id).or(p.current_model.take());
+        }
         let remote: HashMap<String, RemoteWorkspace> = ui.get("remoteWorkspaces").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         for w in &mut workspaces {
             if let Some(r) = remote.get(&w.id) {
@@ -661,6 +669,7 @@ impl AppState {
             "sessionTitles": self.session_titles,
             "remoteTiles": self.all_panes().filter_map(|p| Some((p.id.clone(), p.remote.clone()?))).collect::<HashMap<_, _>>(),
             "localOnlyPanes": self.all_panes().filter(|p| p.local_only).map(|p| p.id.clone()).collect::<Vec<_>>(),
+            "paneModels": self.all_panes().filter_map(|p| Some((p.id.clone(), p.current_model.clone()?))).collect::<HashMap<_, _>>(),
             "remoteWorkspaces": self.workspaces.iter().filter_map(|w| Some((w.id.clone(), w.remote.clone()?))).collect::<HashMap<_, _>>(),
         });
         ui.extend(owned.as_object().unwrap().clone());
