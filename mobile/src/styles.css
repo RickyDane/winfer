@@ -507,8 +507,7 @@ textarea, input, .md, .ask-code, .ask-q p, .turn-user p, .screen-text, .tool-bod
 .end-mark { display: flex; align-items: center; gap: 12px; margin: 14px 0 2px; font-size: 11px; color: var(--subtle); white-space: nowrap; }
 .end-mark::before, .end-mark::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 .end-mark span { display: inline-flex; align-items: center; gap: 5px; }
-.end-mark svg { color: var(--ok); }
-.end-mark[data-status="error"] svg { color: var(--danger); }
+.end-mark svg { color: var(--danger); }
 
 /* ---------- Welcome: a fresh session under the night sky ---------- */
 .thread[data-empty] { background: var(--panel); }

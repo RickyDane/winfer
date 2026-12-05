@@ -7,46 +7,11 @@ export type DisplayRow =
       key: string;
       start: number;
       end: number;
-      workedMs: number | null;
       active: boolean;
     }
   | { kind: "working"; key: string };
 
 const isWorkItem = (it: Item) => it.kind === "tool" || it.kind === "reasoning";
-
-/** "Worked for 12s" / "Worked for 3m 24s" / "Worked for 1h 02m". */
-export function fmtWorkedFor(ms: number): string {
-  const t = Math.max(1, Math.round(ms / 1000));
-  const h = Math.floor(t / 3600);
-  const m = Math.floor((t % 3600) / 60);
-  const sec = t % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `Worked for ${h ? `${h}h ${pad(m)}m` : m ? `${m}m ${pad(sec)}s` : `${sec}s`}`;
-}
-
-/** Duration in ms for a compacted work group, or null when timestamps are unavailable (e.g. restored history). */
-export function groupDurationMs(
-  items: Item[],
-  start: number,
-  end: number,
-  workedMs: number | null,
-): number | null {
-  if (workedMs != null && workedMs > 0) return workedMs;
-  let minStart = Infinity;
-  let maxEnd = 0;
-  for (let i = start; i <= end; i++) {
-    const it = items[i];
-    if (it.kind === "tool" || it.kind === "reasoning") {
-      if (it.started > 0) minStart = Math.min(minStart, it.started);
-      const ended = it.ended ?? 0;
-      if (ended > maxEnd) maxEnd = ended;
-    }
-  }
-  if (minStart < Infinity && maxEnd >= minStart) {
-    return Math.max(1000, maxEnd - minStart);
-  }
-  return null;
-}
 
 export interface GroupSummary {
   /** The most recent tool or reasoning step in the group. */
@@ -199,12 +164,7 @@ export function buildDisplayRows(
     const turnEnd = i;
     const isLastTurn = turnEnd === items.length;
 
-    let hasWork = false;
-    let turnWorkedIdx = -1;
-    for (let k = turnStart; k < turnEnd; k++) {
-      if (isWorkItem(items[k])) hasWork = true;
-      if (items[k].kind === "worked") turnWorkedIdx = k;
-    }
+    const hasWork = items.slice(turnStart, turnEnd).some(isWorkItem);
 
     if (!hasWork) {
       for (let k = turnStart; k < turnEnd; k++) {
@@ -219,17 +179,9 @@ export function buildDisplayRows(
       continue;
     }
 
-    const turnWorkedMs =
-      turnWorkedIdx >= 0 ? (items[turnWorkedIdx] as Extract<Item, { kind: "worked" }>).ms : null;
-
     // Split the turn on `notice` items so warnings/errors are never hidden inside a collapsed group.
-    const workRowIndices: number[] = [];
     let segStart = turnStart;
     while (segStart < turnEnd) {
-      if (segStart === turnWorkedIdx) {
-        segStart++;
-        continue;
-      }
       if (items[segStart].kind === "notice") {
         rows.push({ kind: "item", index: segStart, key: items[segStart].key });
         segStart++;
@@ -237,7 +189,7 @@ export function buildDisplayRows(
       }
 
       let segEnd = segStart;
-      while (segEnd < turnEnd && items[segEnd].kind !== "notice" && segEnd !== turnWorkedIdx) {
+      while (segEnd < turnEnd && items[segEnd].kind !== "notice") {
         segEnd++;
       }
 
@@ -252,16 +204,13 @@ export function buildDisplayRows(
         }
       } else {
         // Group from the first item in this segment through its last tool/reasoning step.
-        const isTrailingInTurn =
-          isLastTurn && lastWork === segEnd - 1 && (segEnd === turnEnd || segEnd === turnWorkedIdx);
+        const isTrailingInTurn = isLastTurn && lastWork === segEnd - 1 && segEnd === turnEnd;
         const active = busy && isTrailingInTurn;
-        workRowIndices.push(rows.length);
         rows.push({
           kind: "work",
           key: `wg-${items[segStart].key}`,
           start: segStart,
           end: lastWork,
-          workedMs: null,
           active,
         });
         for (let k = lastWork + 1; k < segEnd; k++) {
@@ -270,14 +219,6 @@ export function buildDisplayRows(
       }
 
       segStart = segEnd;
-    }
-
-    // Attach the turn's authoritative Worked duration to its single work group (suppressing a duplicate divider).
-    if (workRowIndices.length === 1 && turnWorkedMs != null) {
-      const row = rows[workRowIndices[0]];
-      if (row.kind === "work") row.workedMs = turnWorkedMs;
-    } else if (turnWorkedIdx >= 0 && workRowIndices.length === 0) {
-      rows.push({ kind: "item", index: turnWorkedIdx, key: items[turnWorkedIdx].key });
     }
   }
 

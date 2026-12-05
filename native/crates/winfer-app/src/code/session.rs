@@ -482,7 +482,6 @@ pub fn screen_text(state: &CodeState) -> String {
                 let to = super::names::model_name(to_model, None);
                 out.push_str(&format!("⇄ Context handoff: {from} → {to}\n"));
             }
-            Item::Worked { .. } => {}
         }
     }
     for a in &state.approvals {

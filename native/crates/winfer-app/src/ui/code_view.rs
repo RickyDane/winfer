@@ -299,8 +299,8 @@ pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool
         let turn_end = i;
         let is_last_turn = turn_end == items.len();
 
-        // Each run of work between text, notices and charts gets its own group; the turn's total
-        // "Worked for" row stays where it is. A finished run of one step shows that step directly.
+        // Each run of work between text, notices and charts gets its own group. A finished run of
+        // one step shows that step directly.
         let mut k = turn_start;
         while k < turn_end {
             if !is_work_item(&items[k]) {
@@ -330,29 +330,6 @@ pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool
     }
 
     rows
-}
-
-fn group_duration_ms(items: &[Item], start: usize, end: usize) -> Option<u64> {
-    let mut min_start = u64::MAX;
-    let mut max_end = 0u64;
-    for it in items.get(start..=end).unwrap_or(&[]) {
-        match it {
-            Item::Tool { started, ended, .. } | Item::Reasoning { started, ended, .. } => {
-                if *started > 0 {
-                    min_start = min_start.min(*started);
-                }
-                if let Some(e) = ended {
-                    max_end = max_end.max(*e);
-                }
-            }
-            _ => {}
-        }
-    }
-    if min_start < u64::MAX && max_end >= min_start {
-        Some((max_end - min_start).max(1000))
-    } else {
-        None
-    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -538,7 +515,7 @@ fn row_signature(row: &DisplayRow, items: &[Item], env_flipped: &HashSet<String>
                         _ => {}
                     }
                 }
-                (tool_count, group_duration_ms(items, *start, *end)).hash(&mut h);
+                tool_count.hash(&mut h);
                 if *active {
                     describe_step(last_work).hash(&mut h);
                 }
@@ -578,7 +555,6 @@ fn signature(item: &Item, env_flipped: &HashSet<String>, env_toggled: &HashMap<S
         Item::Handoff { from_model, from_actual, to_model, .. } => {
             (from_model.as_str(), from_actual.as_deref(), to_model.as_str(), model_name(from_model, from_actual.as_deref()), model_name(to_model, None)).hash(&mut h);
         }
-        Item::Worked { ms, .. } => ms.hash(&mut h),
     }
     h.finish()
 }
@@ -2062,14 +2038,6 @@ fn handoff_row(env: &Env, key: &str, from_model: &str, from_actual: Option<&str>
     )
 }
 
-fn worked_row(env: &Env, key: &str, ms: u64) -> AnyElement {
-    let c = env.c;
-    enter(env, key, div().w_full().flex().items_center().gap_3().pt_3().pb_1().text_size(px(11.0)).text_color(c.subtle)
-        .child(div().h(px(1.0)).flex_1().bg(c.border))
-        .child(div().flex().items_center().gap_1().child(Icon::new(IconName::Check).size(px(11.0)).text_color(c.success)).child(format!("Worked for {}", elapsed(ms.max(1000)))))
-        .child(div().h(px(1.0)).flex_1().bg(c.border)))
-}
-
 fn working_row(env: &Env) -> AnyElement {
     let pad = if env.compact { 1.5 } else { 3.0 };
     div()
@@ -2380,10 +2348,7 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
             (false, true) => "step",
             (false, false) => "steps",
         };
-        let label = match group_duration_ms(items, start, end) {
-            Some(ms) => format!("Worked for {} · {count} {unit}", elapsed(ms.max(1000))),
-            None => format!("Worked · {count} {unit}"),
-        };
+        let label = format!("{count} {unit}");
         div()
             .flex()
             .child(
@@ -2456,7 +2421,6 @@ pub(super) fn render_item(env: &Env, item: &Item, first: bool, prev: Option<&Ite
         Item::Tool { key, name, title, input, output, ok, diff, started, ended } => tool_row(env, key, name, title, input, output, *ok, diff.as_deref(), *started, *ended, link_up, link_down),
         Item::Notice { key, text, error, .. } => notice_row(env, key, text, *error),
         Item::Handoff { key, from_model, from_actual, to_model } => handoff_row(env, key, from_model, from_actual.as_deref(), to_model),
-        Item::Worked { key, ms, .. } => worked_row(env, key, *ms),
     }
 }
 
@@ -4168,7 +4132,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn display_rows_compact_tools_into_updating_work_group() {
-        use super::{DisplayRow, build_display_rows, group_duration_ms};
+        use super::{DisplayRow, build_display_rows};
         use crate::code::state::Item;
         use serde_json::Value;
 
@@ -4177,7 +4141,6 @@ mod tests {
         let reason = |k: &str, started: u64, ended: Option<u64>| Item::Reasoning { key: k.into(), text: "hmm".into(), streaming: ended.is_none(), started, ended };
         let tool = |k: &str, ok: Option<bool>, started: u64, ended: Option<u64>| Item::Tool { key: k.into(), name: "Bash".into(), title: "ls".into(), input: Value::Null, output: String::new(), ok, diff: None, started, ended };
         let notice = |k: &str| Item::Notice { key: k.into(), text: "note".into(), error: false };
-        let worked = |k: &str, ms: u64| Item::Worked { key: k.into(), ms };
 
         // Right after sending a message while busy: "Working…"
         assert_eq!(build_display_rows(&[user("u1")], true, true), vec![DisplayRow::Item(0), DisplayRow::Working]);
@@ -4197,8 +4160,8 @@ mod tests {
         // Between finished text and the next step, "Working…" keeps the turn visibly alive.
         assert_eq!(build_display_rows(&live[..4], true, true).last(), Some(&DisplayRow::Working));
 
-        // Finished turn: a one-step run shows directly, and the total "Worked" row stays.
-        let done = vec![user("u1"), reason("r1", 1000, Some(2000)), tool("t1", Some(true), 2000, Some(4000)), text("a1", false), tool("t2", Some(true), 4000, Some(8000)), text("a2", false), worked("w1", 92_000)];
+        // Finished turn: a one-step run shows directly.
+        let done = vec![user("u1"), reason("r1", 1000, Some(2000)), tool("t1", Some(true), 2000, Some(4000)), text("a1", false), tool("t2", Some(true), 4000, Some(8000)), text("a2", false)];
         assert_eq!(
             build_display_rows(&done, false, true),
             vec![
@@ -4207,13 +4170,11 @@ mod tests {
                 DisplayRow::Item(3),
                 DisplayRow::Item(4),
                 DisplayRow::Item(5),
-                DisplayRow::Item(6),
             ]
         );
-        assert_eq!(group_duration_ms(&done, 1, 2), Some(3000));
 
         // Notice stays outside work groups
-        let with_notice = vec![user("u1"), tool("t1", Some(true), 1000, Some(2000)), tool("t2", Some(true), 2000, Some(3000)), notice("n1"), text("a2", false), worked("w1", 5000)];
+        let with_notice = vec![user("u1"), tool("t1", Some(true), 1000, Some(2000)), tool("t2", Some(true), 2000, Some(3000)), notice("n1"), text("a2", false)];
         assert_eq!(
             build_display_rows(&with_notice, false, true),
             vec![
@@ -4221,7 +4182,6 @@ mod tests {
                 DisplayRow::WorkGroup { key: "wg-t1".into(), start: 1, end: 2, active: false },
                 DisplayRow::Item(3),
                 DisplayRow::Item(4),
-                DisplayRow::Item(5),
             ]
         );
 
@@ -4233,12 +4193,8 @@ mod tests {
             vec![DisplayRow::Item(0), DisplayRow::Item(1), DisplayRow::Item(2), DisplayRow::Item(3), DisplayRow::Item(4)]
         );
 
-        // Restored session without timestamps yields None duration
-        let restored = vec![tool("t1", Some(true), 0, Some(0))];
-        assert_eq!(group_duration_ms(&restored, 0, 0), None);
-
         // Compact disabled preserves flat rows
-        assert_eq!(build_display_rows(&with_notice, false, false).len(), 6);
+        assert_eq!(build_display_rows(&with_notice, false, false).len(), 5);
 
         // Active compact row uses short subtle descriptions rather than full tool cards
         use super::describe_step;
