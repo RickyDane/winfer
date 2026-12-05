@@ -375,14 +375,155 @@ fn task_row_lit(mode: TaskMode, shown: Option<&str>, panes: &[String], open: imp
     home_nav::who(mode, shown, panes, &open, None, None) == home_nav::who(mode, None, panes, &open, None, None)
 }
 
-/// A task row's two lines: its smart name over "Task N · goal", or "Task N" over its goal until
-/// it has a name.
-pub(super) fn task_row_labels(t: &HomeTask) -> (String, String) {
-    if t.name.trim().is_empty() {
-        (t.title(), short_goal(&t.goal))
-    } else {
-        (t.name.trim().to_string(), format!("{} · {}", t.title(), short_goal(&t.goal)))
+/// A task row's title: its smart name, else its goal on one line ("Task N" sits below it).
+pub(super) fn task_row_title(t: &HomeTask) -> String {
+    let name = t.name.trim();
+    let title = if name.is_empty() { short_goal(&t.goal) } else { name.to_string() };
+    if title.is_empty() { t.title() } else { title }
+}
+
+/// The icon inside a task's ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingIcon {
+    Working,
+    Attention,
+    Ready,
+    Failed,
+    Planning,
+    Checking,
+    Merged,
+    Cancelled,
+    Idle,
+}
+
+/// The colour of a task's ring and stage text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingTone {
+    Running,
+    NeedsYou,
+    Ready,
+    Failed,
+    Merged,
+    Muted,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TaskRing {
+    icon: RingIcon,
+    tone: RingTone,
+    label: &'static str,
+    /// How much of the ring is filled, 0 to 1.
+    progress: f32,
+}
+
+/// The ring of a task whose row state is `label` ([`task_row_state`]), with `done` of its
+/// `total` agents finished.
+fn task_ring(stage: Stage, label: &'static str, done: usize, total: usize) -> TaskRing {
+    let agents = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+    // Never empty or full while still going.
+    let going = 0.2 + 0.65 * agents;
+    let (icon, tone, label, progress) = match label {
+        "needs you" => (RingIcon::Attention, RingTone::NeedsYou, label, going),
+        "failed" => (RingIcon::Failed, RingTone::Failed, label, 1.0),
+        "ready" if stage == Stage::Merged => (RingIcon::Merged, RingTone::Merged, "merged", 1.0),
+        "ready" => (RingIcon::Ready, RingTone::Ready, label, 1.0),
+        "done" => (RingIcon::Ready, RingTone::Ready, label, 1.0),
+        "planning" => (RingIcon::Planning, RingTone::Running, label, 0.12),
+        "checking" => (RingIcon::Checking, RingTone::Running, label, 0.9),
+        "running" => (RingIcon::Working, RingTone::Running, label, going),
+        "cancelled" => (RingIcon::Cancelled, RingTone::Muted, label, 1.0),
+        _ => (RingIcon::Idle, RingTone::Muted, label, going),
+    };
+    TaskRing { icon, tone, label, progress }
+}
+
+fn tone_color(tone: RingTone, c: Colors) -> Hsla {
+    match tone {
+        RingTone::Running => crate::theme::hex(if c.light { "#2f6bd8" } else { "#8fb8ff" }),
+        RingTone::NeedsYou => c.warning,
+        RingTone::Ready => c.success,
+        RingTone::Failed => c.danger,
+        RingTone::Merged => crate::theme::hex(if c.light { "#6d56d6" } else { "#9a8cff" }),
+        RingTone::Muted => c.subtle,
     }
+}
+
+/// A task's ring, as big as `RING`.
+const RING: f32 = 30.0;
+
+/// An arc of a circle, in turns clockwise from the top.
+fn paint_arc(window: &mut Window, center: Point<Pixels>, radius: f32, start: f32, sweep: f32, color: Hsla) {
+    const STROKE: f32 = 2.5;
+    let steps = ((sweep * 64.0).ceil() as usize).max(2);
+    let mut path = PathBuilder::stroke(px(STROKE));
+    for i in 0..=steps {
+        let angle = (start + sweep * i as f32 / steps as f32 - 0.25) * std::f32::consts::TAU;
+        let p = point(center.x + px(radius * angle.cos()), center.y + px(radius * angle.sin()));
+        if i == 0 { path.move_to(p) } else { path.line_to(p) }
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// The progress ring with the stage's icon inside; `spin`: a short arc circles it.
+fn task_ring_view(ring: TaskRing, spin: bool, id: SharedString, c: Colors) -> Div {
+    let color = tone_color(ring.tone, c);
+    let progress = ring.progress;
+    // `turn`: where the circling arc starts. Under it the progress is dimmed, so it shows.
+    let arcs = move |turn: Option<f32>| {
+        canvas(|_, _, _| {}, move |bounds, _, window, _| {
+            let (center, radius) = (bounds.center(), (RING - 3.5) / 2.0);
+            paint_arc(window, center, radius, 0.0, 1.0, c.border_strong.opacity(0.6));
+            paint_arc(window, center, radius, 0.0, progress, if turn.is_some() { color.opacity(0.45) } else { color });
+            if let Some(t) = turn {
+                paint_arc(window, center, radius, t, 0.14, color);
+            }
+        })
+        .size_full()
+    };
+    let layer = div().absolute().inset_0();
+    let layer = if spin {
+        layer.with_animation(id, Animation::new(Duration::from_millis(1400)).repeat().with_max_fps(30.0), move |d, t| d.child(arcs(Some(t)))).into_any_element()
+    } else {
+        layer.child(arcs(None)).into_any_element()
+    };
+    let icon = |name: IconName| Icon::new(name).size(px(13.0)).text_color(color).into_any_element();
+    let glyph = match ring.icon {
+        RingIcon::Working => icon(IconName::Sparkle),
+        // The icon set has no bare exclamation mark: a bar over a dot.
+        RingIcon::Attention => div().flex().flex_col().items_center().gap(px(2.0))
+            .child(div().w(px(2.5)).h(px(7.0)).rounded_full().bg(color))
+            .child(div().size(px(2.5)).rounded_full().bg(color))
+            .into_any_element(),
+        RingIcon::Ready => icon(IconName::Check),
+        RingIcon::Failed => icon(IconName::X),
+        RingIcon::Planning => icon(IconName::ListTodo),
+        RingIcon::Checking => icon(IconName::ListChecks),
+        RingIcon::Merged => icon(IconName::GitMerge),
+        RingIcon::Cancelled => icon(IconName::Ban),
+        RingIcon::Idle => icon(IconName::Minus),
+    };
+    div().relative().size(px(RING)).flex_shrink_0().flex().items_center().justify_center().child(layer).child(glyph)
+}
+
+/// The most agent logos a task row shows before "+N".
+const TASK_LOGOS: usize = 6;
+
+/// A task's agents as small overlapping model logos (the agent's own mark when its model is
+/// unknown).
+fn agent_logos(panes: &[&Pane], c: Colors) -> Div {
+    let ring = card_bg(c);
+    let mut row = div().flex().items_center().flex_shrink_0();
+    for (i, p) in panes.iter().take(TASK_LOGOS).enumerate() {
+        let disc = match model_badge(&p.provider, p.current_model.as_deref(), p.model.as_deref()) {
+            Some(b) => model_badge::sized_disc(c, b.family, ring, 12.0),
+            None => div().size(px(16.0)).rounded_full().bg(ring).flex().items_center().justify_center()
+                .child(div().size(px(12.0)).rounded_full().bg(c.hover).flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, &p.provider, 8.0, 1.0))),
+        };
+        row = row.child(disc.when(i > 0, |d| d.ml(px(-6.0))));
+    }
+    row.when(panes.len() > TASK_LOGOS, |d| d.child(div().ml_0p5().text_size(px(10.0)).child(format!("+{}", panes.len() - TASK_LOGOS))))
 }
 
 /// The key a task's name animates under (smart naming's dust swap), apart from pane ids.
@@ -416,11 +557,11 @@ pub(super) fn short_goal(goal: &str) -> String {
 /// Tree lines in the Tasks sidebar: a task's (or "Other agents"') children hang off a 1px line
 /// (`border_strong`: `edge` vanishes on a selected row) that drops from under the parent's dot
 /// and ends in └ at the last child.
-const TREE_INDENT: f32 = 22.0;
+const TREE_INDENT: f32 = 24.0;
 /// The pane column's gap between rows (`gap_0p5`), which the line bridges.
 const TREE_GAP: f32 = 2.0;
-/// Where the line runs: under a task row's dot (row padding 6 + half its 26px box)…
-const TREE_X_TASK: f32 = 6.0 + 13.0;
+/// Where the line runs: under a task row's ring (row padding 6 + half of it)…
+const TREE_X_TASK: f32 = 6.0 + RING / 2.0;
 /// …and under the "Other agents" icon (row padding 8 + half its 12px icon).
 const TREE_X_OTHER: f32 = 8.0 + 6.0;
 
@@ -452,10 +593,10 @@ fn tree_geometry(x: f32) -> (f32, f32) {
     (left, TREE_INDENT + 6.0 - left)
 }
 
-/// The trunk under an open parent row: from its dot's center (the dot covers the end) down
+/// The trunk under an open parent row: from `below` its center (clear of a task's ring) down
 /// through the gap to its first child. The parent row must be `relative()`.
-fn tree_trunk(x: f32, c: Colors) -> Div {
-    div().absolute().left(px(tree_geometry(x).0)).w(px(1.0)).top(relative(0.5)).bottom(px(-TREE_GAP)).bg(c.border_strong)
+fn tree_trunk(x: f32, below: f32, c: Colors) -> Div {
+    div().absolute().left(px(tree_geometry(x).0)).w(px(1.0)).top(relative(0.5)).mt(px(below)).bottom(px(-TREE_GAP)).bg(c.border_strong)
 }
 
 /// A child row on the tree: the line comes down from above (bridging the gap), and turns into
@@ -802,13 +943,17 @@ impl Root {
             .into_any_element()
     }
 
-    /// A task in an expanded workspace: its dot, number, goal and stage. Calm on purpose: no live
-    /// step or percent (the tooltip has the step), and it never moves when its status changes.
+    /// A task in an expanded workspace: its stage ring, name and stage over its agents' logos and
+    /// number. Calm on purpose: no live step or percent (the tooltip has the step), and it never
+    /// moves when its status changes.
     fn render_task_row(&self, ws_id: &str, g: &TaskGroup, open: bool, asks: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let t = g.task;
         let statuses: Vec<AgentStatus> = g.panes.iter().filter(|p| p.provider != "shell").map(|p| p.status).collect();
         let (dot, stage) = task_row_state(t.stage, &statuses, asks);
+        let ring = task_ring(t.stage, stage, statuses.iter().filter(|s| **s == AgentStatus::Done).count(), statuses.len());
+        let stage = ring.label;
+        let agents: Vec<&Pane> = g.panes.iter().copied().filter(|p| p.provider != "shell").collect();
         // Lit while its main chat shows: its thread in Home, or (elsewhere) its focused pane. An
         // other agent's chat lights only that agent's row.
         let open_pane = |id: &str| s.pane(id).is_some();
@@ -820,9 +965,9 @@ impl Root {
         };
         let target = task_focus_target(&g.panes).map(|p| p.id.clone());
         let step = target.as_ref().and_then(|id| s.progress.get(id)).and_then(|e| e.step.clone());
-        let (label, detail) = task_row_labels(t);
+        let label = task_row_title(t);
         // A task no local workspace shows (another machine's): where it runs goes first.
-        let goal = if t.machine.is_some() { format!("{} · {detail}", t.workspace) } else { detail };
+        let number = if t.machine.is_some() { format!("{} · {}", t.workspace, t.title()) } else { t.title() };
         let full_goal = t.goal.chars().take(300).collect::<String>().trim().to_string();
         let mut tip = if t.name.trim().is_empty() { vec![format!("{} · {full_goal}", t.title())] } else { vec![format!("{} · {}", t.title(), t.name.trim()), full_goal] };
         tip.push(format!("Stage: {stage}"));
@@ -830,27 +975,25 @@ impl Root {
             0 => "No agents here yet".into(),
             n => format!("Agents: {n}"),
         });
+        tip.extend(agents.iter().map(|p| {
+            let model = Self::pane_badge(p).map_or_else(|| s.provider_name(&p.provider), |b| b.name);
+            format!("• {} · {model} ({})", s.pane_label(p), status_label(p.status))
+        }));
         tip.extend(step.map(|a| format!("Now: {}", super::home_nav::one_line(&a))));
         tip.push(if !g.panes.is_empty() { "Click to open its thread in Home · ▸ shows its agents · right-click for more".into() } else { "Click to open its thread in Home · right-click for more".into() });
         let tip = tip.join("\n");
-        let tone = match dot {
-            AgentStatus::NeedsInput => c.warning,
-            AgentStatus::Error => c.danger,
-            AgentStatus::Done => c.success,
-            _ => c.subtle,
-        };
-        let mono = crate::fonts::mono(cx);
+        let tone = tone_color(ring.tone, c);
+        let stage = if agents.len() > 1 { format!("{stage} · {}", agents.len()) } else { stage.to_string() };
         let (task_id, count) = (t.id.clone(), g.panes.len());
         let (drill, menu_task, menu_pane) = (t.id.clone(), t.clone(), target.clone());
         let chevron = (count > 0).then(|| {
-            div().id(SharedString::from(format!("task-chevron-{ws_id}-{}", t.id))).flex().items_center().gap_1().flex_shrink_0().rounded_sm().px_0p5().text_color(c.subtle)
+            div().id(SharedString::from(format!("task-chevron-{ws_id}-{}", t.id))).flex().items_center().flex_shrink_0().rounded_sm().px_0p5().text_color(c.subtle)
                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
                 .tooltip(move |window, cx| Tooltip::new(if open { "Hide its agents" } else { "Show its agents" }).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.update_state(cx, |s| toggle_expanded(s, "expandedTasks", &task_id));
                 }))
-                .child(div().text_size(px(10.5)).font_family(mono.clone()).child(count.to_string()))
                 .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)))
         });
         div().id(SharedString::from(format!("task-{ws_id}-{}", t.id))).relative().flex().items_center().gap(px(9.0)).rounded(px(7.0)).px_1p5().py(px(5.5)).cursor_pointer()
@@ -865,18 +1008,16 @@ impl Root {
                 items.extend(this.task_menu(&menu_task, menu_pane.as_deref(), cx));
                 this.open_menu(e.position, Some(menu_task.title()), items, cx);
             }))
-            .when(open, |d| d.child(tree_trunk(TREE_X_TASK, c)))
-            .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().child(if dot == AgentStatus::Working {
-                crate::ui::code_view::dot_spinner(status_color(dot, &c), 8.0, SharedString::from(format!("task-sp-{ws_id}-{}", t.id))).into_any_element()
-            } else {
-                div().size(px(8.0)).rounded_full().bg(status_color(dot, &c)).into_any_element()
-            }))
-            .child(div().flex_1().min_w_0().flex().flex_col()
+            .when(open, |d| d.child(tree_trunk(TREE_X_TASK, RING / 2.0, c)))
+            .child(task_ring_view(ring, dot == AgentStatus::Working, SharedString::from(format!("task-sp-{ws_id}-{}", t.id)), c))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                 .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
-                    .child(div().flex_1().min_w_0().truncate().when(focused, |d| d.font_weight(FontWeight::MEDIUM)).child(super::title_swap::title("side", &task_swap_key(&t.id), &label)))
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(super::title_swap::title("side", &task_swap_key(&t.id), &label)))
                     .child(div().flex_shrink_0().text_size(px(10.5)).text_color(tone).child(stage))
                     .children(chevron))
-                .when(!goal.is_empty(), |d| d.child(div().truncate().line_height(px(13.0)).text_size(px(11.0)).text_color(c.subtle).child(goal))))
+                .child(div().flex().items_center().gap_1p5().min_w_0().h(px(16.0)).text_size(px(11.0)).text_color(c.subtle)
+                    .when(!agents.is_empty(), |d| d.child(agent_logos(&agents, c)))
+                    .child(div().min_w_0().truncate().line_height(px(13.0)).child(number))))
             .into_any_element()
     }
 
@@ -887,7 +1028,7 @@ impl Root {
             .hover(move |d| d.bg(c.hover).text_color(c.fg))
             .tooltip(move |window, cx| Tooltip::new(if showing { "Hide agents that belong to no task" } else { "Show agents that belong to no task" }).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| toggle_expanded(s, "expandedOther", &flip))))
-            .when(showing, |d| d.child(tree_trunk(TREE_X_OTHER, c)))
+            .when(showing, |d| d.child(tree_trunk(TREE_X_OTHER, 0.0, c)))
             .child(Icon::new(IconName::Users).size(px(12.0)))
             .child(div().flex_1().child(format!("Other agents · {n}")))
             .child(Icon::new(if showing { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)))
@@ -1380,7 +1521,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
-        task_focus_target, task_row_labels, task_row_lit, TaskMode, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
+        task_focus_target, task_row_title, task_ring, RingIcon, RingTone, task_row_lit, TaskMode, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
     };
     use super::super::home::{HomeTask, Stage};
     use serde_json::json;
@@ -1513,13 +1654,37 @@ mod tests {
     }
 
     #[test]
-    fn a_named_task_shows_its_name_over_its_number_and_goal() {
+    fn a_task_row_is_titled_by_its_name_else_its_goal() {
         let mut t = task("t1", 1, Stage::Running, &[]);
-        t.goal = "Demo: summarize the quizzy project and its open issues".into();
-        assert_eq!(task_row_labels(&t), ("Task 1".to_string(), "Demo: summarize the quizzy project and its open issues".to_string()));
-        t.name = "Summarize quizzy project".into();
-        assert_eq!(task_row_labels(&t), ("Summarize quizzy project".to_string(), "Task 1 · Demo: summarize the quizzy project and its open issues".to_string()));
-        assert_ne!(task_swap_key("p1"), "p1");
+        t.goal = "Demo: summarize the quizzy project".into();
+        assert_eq!(task_row_title(&t), "Demo: summarize the quizzy project");
+        t.name = "Summarize quizzy".into();
+        assert_eq!(task_row_title(&t), "Summarize quizzy");
+        (t.name, t.goal) = (String::new(), String::new());
+        assert_eq!(task_row_title(&t), "Task 1");
+    }
+
+    #[test]
+    fn each_stage_has_its_ring_icon_colour_and_progress() {
+        use {RingIcon as I, RingTone as T};
+        for (stage, label, icon, tone, progress) in [
+            (Stage::Planning, "planning", I::Planning, T::Running, 0.12),
+            (Stage::Running, "running", I::Working, T::Running, 0.525),
+            (Stage::Checking, "checking", I::Checking, T::Running, 0.9),
+            (Stage::NeedsYou, "needs you", I::Attention, T::NeedsYou, 0.525),
+            (Stage::Ready, "ready", I::Ready, T::Ready, 1.0),
+            (Stage::Merged, "ready", I::Merged, T::Merged, 1.0),
+            (Stage::Failed, "failed", I::Failed, T::Failed, 1.0),
+            (Stage::Cancelled, "cancelled", I::Cancelled, T::Muted, 1.0),
+            (Stage::Running, "done", I::Ready, T::Ready, 1.0),
+            (Stage::Running, "idle", I::Idle, T::Muted, 0.525),
+        ] {
+            let r = task_ring(stage, label, 1, 2);
+            assert_eq!((r.icon, r.tone), (icon, tone), "{label}");
+            assert!((r.progress - progress).abs() < 1e-6, "{label}: {}", r.progress);
+        }
+        assert_eq!(task_ring(Stage::Merged, "ready", 0, 0).label, "merged");
+        assert!((task_ring(Stage::Running, "running", 0, 0).progress - 0.2).abs() < 1e-6);
     }
 
     #[test]

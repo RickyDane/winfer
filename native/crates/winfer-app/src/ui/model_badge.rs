@@ -76,6 +76,11 @@ fn family(spec: &str, name: &str) -> Family {
 
 /// The 15px disc in the model maker's colour, ringed by `ring` (what the row sits on).
 pub(super) fn disc(c: Colors, family: Family, ring: Hsla) -> Div {
+    sized_disc(c, family, ring, 15.0)
+}
+
+/// [`disc`] at another size: `size` across, inside a 2px ring.
+pub(super) fn sized_disc(c: Colors, family: Family, ring: Hsla, size: f32) -> Div {
     let hex = crate::theme::hex;
     let dark = hex("#151515");
     let (fill, file) = match family {
@@ -90,12 +95,12 @@ pub(super) fn disc(c: Colors, family: Family, ring: Hsla) -> Div {
         Family::Other => (hex("#7ee787"), Some("local")),
     };
     let glyph = if c.light && matches!(family, Family::OpenAi | Family::Grok) { hex("#ffffff") } else { dark };
-    let inner = div().size(px(15.0)).rounded_full().bg(fill).flex().items_center().justify_center();
+    let inner = div().size(px(size)).rounded_full().bg(fill).flex().items_center().justify_center();
     let inner = match file {
-        Some(f) => inner.child(svg().path(SharedString::from(format!("providers/{f}.svg"))).size(px(9.0)).flex_shrink_0().text_color(glyph)),
-        None => inner.text_size(px(9.5)).line_height(px(11.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(glyph).child("M"),
+        Some(f) => inner.child(svg().path(SharedString::from(format!("providers/{f}.svg"))).size(px(size * 0.6)).flex_shrink_0().text_color(glyph)),
+        None => inner.text_size(px(size * 0.63)).line_height(px(size * 0.73)).font_weight(FontWeight::EXTRA_BOLD).text_color(glyph).child("M"),
     };
-    div().size(px(19.0)).rounded_full().bg(ring).flex().items_center().justify_center().child(inner)
+    div().size(px(size + 4.0)).rounded_full().bg(ring).flex().items_center().justify_center().child(inner)
 }
 
 #[cfg(test)]
