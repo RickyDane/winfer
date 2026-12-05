@@ -233,7 +233,7 @@ one's ack.
 | `device.frame` | host | `streamId`, `codec` (`h264`, `jpeg` or `png`), `key` (a keyframe), `data` (base64) |
 | `device.end` | host | `streamId`, `error`: the stream stopped (the device went away, the video ended) |
 
-Ops: `list` (`{android: {adb, devices: [{serial, state, model, emulator}], avds}, ios: {simctl, input, devices: [{udid,
+Ops: `list` (`{android: {adb, devices: [{serial, state, model, emulator, avd}], avds}, ios: {simctl, input, devices: [{udid,
 name, state, runtime, booted}]}}`; `input` is the simulator input tool there, `axe` or `idb`, or null), `host`
 (`{form}`: what computer it is, for its icon: `laptop`, `desktop`, `imac`, `mac-studio`, `mac-mini` or `mac-pro`), `boot {platform,
 device}` (an AVD name, started without a window on a server, or a simulator udid), `shutdown {platform, device}` (an

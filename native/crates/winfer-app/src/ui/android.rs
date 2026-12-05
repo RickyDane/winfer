@@ -172,6 +172,8 @@ struct OpenCombo {
     search: Entity<InputState>,
     /// The row Enter picks, moved by the arrow keys and the pointer.
     cursor: usize,
+    /// "Shut down all" was clicked and waits for a yes.
+    confirm_stop_all: bool,
     scroll: ScrollHandle,
     /// Had the keyboard before, and gets it back.
     before: Option<FocusHandle>,
@@ -628,11 +630,12 @@ impl AndroidPanel {
             let serial = d["serial"].as_str().unwrap_or_default().to_string();
             let model = d["model"].as_str().unwrap_or_default().to_string();
             let detail = if d["emulator"] == true { format!("Emulator · {serial}") } else { serial.clone() };
-            let name = if model.is_empty() { serial.clone() } else { model.clone() };
+            // An emulator goes by its AVD: the images' model names are all alike.
+            let name = [d["avd"].as_str().unwrap_or_default(), &model, &serial].into_iter().find(|n| !n.is_empty()).unwrap_or_default().to_string();
             let stop = (d["emulator"] == true).then(|| ("android", serial.clone()));
             let pick = match machine {
                 None => Pick::Local(serial),
-                Some(m) => Pick::Hosted { machine: Some(m.clone()), platform: "android", id: serial, name: model },
+                Some(m) => Pick::Hosted { machine: Some(m.clone()), platform: "android", id: serial, name: name.clone() },
             };
             out.push(Device { pick, name, detail, stop });
         }
@@ -659,6 +662,14 @@ impl AndroidPanel {
     /// The selected machine's devices that can be shut down and aren't already being.
     fn stoppable(&self) -> Vec<Stop> {
         self.picks().into_iter().filter_map(|d| d.stop).filter(|(_, id)| !self.is_stopping(id)).collect()
+    }
+
+    /// Asks before "Shut down all" (or takes the question back).
+    fn confirm_stop_all(&mut self, ask: bool, cx: &mut Context<Self>) {
+        if let Some(open) = self.combo.as_mut() {
+            open.confirm_stop_all = ask;
+            cx.notify();
+        }
     }
 
     /// Stops mirroring the devices, shuts them down and reads the list again.
@@ -1498,7 +1509,7 @@ impl AndroidPanel {
         });
         let before = self.combo.take().and_then(|o| o.before).or_else(|| window.focused(cx));
         search.read(cx).focus_handle(cx).focus(window, cx);
-        self.combo = Some(OpenCombo { which, search, cursor: 0, scroll: ScrollHandle::new(), before, _events: events });
+        self.combo = Some(OpenCombo { which, search, cursor: 0, confirm_stop_all: false, scroll: ScrollHandle::new(), before, _events: events });
         self.reset_cursor(cx);
     }
 
@@ -1627,11 +1638,33 @@ impl AndroidPanel {
             }))
             .child(search)
             .child(list)
-            .when(which == Combo::Device && self.stoppable().len() > 1, |d| d.child(div().id("device-stop-all").flex().flex_shrink_0().items_center().gap_2().px_3().py_2().border_t_1().border_color(c.edge).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.danger))
-                .on_click(cx.listener(|this, _, _, cx| this.shut_down(this.stoppable(), cx)))
-                .child(Icon::new(IconName::Power).size(px(13.0)))
-                .child("Shut down all")));
+            .children(self.render_stop_all(which, open.confirm_stop_all, c, cx));
         combo.child(deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1().child(panel))).with_priority(10))
+    }
+
+    /// The device picker's footer while several devices can be shut down.
+    fn render_stop_all(&self, which: Combo, confirm: bool, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let count = self.stoppable().len();
+        if which != Combo::Device || count < 2 {
+            return None;
+        }
+        let footer = div().flex().flex_shrink_0().items_center().gap_2().px_3().py_2().border_t_1().border_color(c.edge);
+        if !confirm {
+            return Some(footer.id("device-stop-all").text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.danger))
+                .on_click(cx.listener(|this, _, _, cx| this.confirm_stop_all(true, cx)))
+                .child(Icon::new(IconName::Power).size(px(13.0)))
+                .child("Shut down all")
+                .into_any_element());
+        }
+        let button = move |id: &'static str, label: &'static str| div().id(id).flex_shrink_0().rounded_md().border_1().border_color(c.edge).px_2().py_0p5().cursor_pointer().hover(move |d| d.bg(c.hover)).child(label);
+        Some(footer
+            .child(div().flex_1().min_w_0().text_color(c.fg).child(format!("Shut down {count} devices?")))
+            .child(button("device-stop-all-cancel", "Cancel").text_color(c.muted).on_click(cx.listener(|this, _, _, cx| this.confirm_stop_all(false, cx))))
+            .child(button("device-stop-all-yes", "Shut down").text_color(c.danger).on_click(cx.listener(|this, _, _, cx| {
+                this.confirm_stop_all(false, cx);
+                this.shut_down(this.stoppable(), cx);
+            })))
+            .into_any_element())
     }
 
     fn reconnect(&mut self, cx: &mut Context<Self>) {
@@ -1822,6 +1855,41 @@ mod tests {
             p.status = Some(json!({"devices": []}));
             p.forget_stopped(&None);
             assert!(!p.is_stopping("emulator-5554"));
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn emulators_go_by_their_avd_and_stopping_all_is_asked_first(cx: &mut gpui_kit::TestAppContext) {
+        use super::{AndroidPanel, Combo};
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+        use serde_json::json;
+
+        cx.update(gpui_kit::init);
+        let (panel, vcx) = cx.add_window_view(|_, cx| {
+            let app = cx.new(|_| AppState::new());
+            let mut panel = AndroidPanel::new(app, cx);
+            panel.status = Some(json!({"devices": [
+                {"serial": "emulator-1", "model": "sdk gphone64", "avd": "pixel_todo", "state": "device", "emulator": true},
+                {"serial": "emulator-2", "model": "sdk gphone64", "avd": null, "state": "device", "emulator": true},
+                {"serial": "R58", "model": "Galaxy S25", "state": "device", "emulator": false},
+            ]}));
+            panel
+        });
+        vcx.update(|window, cx| panel.update(cx, |p, cx| {
+            let picks = p.picks();
+            assert_eq!(picks.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["pixel_todo", "sdk gphone64", "Galaxy S25"]);
+            assert_eq!(picks[0].detail, "Emulator · emulator-1");
+
+            // Asking stops nothing, and closing the picker drops the question. Never answered
+            // here: that would run adb.
+            p.toggle_combo(Combo::Device, window, cx);
+            p.confirm_stop_all(true, cx);
+            assert!(p.combo.as_ref().is_some_and(|o| o.confirm_stop_all));
+            assert!(p.stopping.is_empty());
+            p.close_combo(window, cx);
+            p.toggle_combo(Combo::Device, window, cx);
+            assert!(p.combo.as_ref().is_some_and(|o| !o.confirm_stop_all));
         }));
     }
 

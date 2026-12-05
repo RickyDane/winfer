@@ -108,6 +108,8 @@ pub struct Device {
     pub state: String,
     pub model: String,
     pub emulator: bool,
+    /// A running emulator's AVD name.
+    pub avd: Option<String>,
 }
 
 /// Parses `adb devices -l`.
@@ -121,7 +123,7 @@ fn parse_devices(text: &str) -> Vec<Device> {
             let state = parts.next()?.to_string();
             let fields: HashMap<&str, &str> = parts.filter_map(|p| p.split_once(':')).collect();
             let model = fields.get("model").map(|m| m.replace('_', " ")).unwrap_or_else(|| serial.clone());
-            Some(Device { emulator: serial.starts_with("emulator-"), serial, state, model })
+            Some(Device { emulator: serial.starts_with("emulator-"), serial, state, model, avd: None })
         })
         .collect()
 }
@@ -142,11 +144,26 @@ pub async fn android_status() -> Result<AndroidStatus, String> {
             return Ok(AndroidStatus { adb: false, devices: Vec::new(), avds: avds() });
         };
         cmd.args(["devices", "-l"]);
-        let devices = parse_devices(&String::from_utf8_lossy(&run(cmd)?));
+        let mut devices = parse_devices(&String::from_utf8_lossy(&run(cmd)?));
+        for d in devices.iter_mut().filter(|d| d.emulator && d.state == "device") {
+            d.avd = avd_name(&d.serial);
+        }
         Ok(AndroidStatus { adb: true, devices, avds: avds() })
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Asks a running emulator's console which AVD it is.
+fn avd_name(serial: &str) -> Option<String> {
+    let mut cmd = adb(Some(serial)).ok()?;
+    cmd.args(["emu", "avd", "name"]);
+    parse_avd_name(&String::from_utf8_lossy(&run(cmd).ok()?))
+}
+
+/// The console answers with the name, then "OK"; or "KO: …".
+fn parse_avd_name(text: &str) -> Option<String> {
+    text.lines().map(str::trim).next().filter(|l| !l.is_empty() && *l != "OK" && !l.starts_with("KO")).map(String::from)
 }
 
 fn avds() -> Vec<String> {
@@ -450,6 +467,14 @@ mod tests {
     }
 
     #[test]
+    fn reads_an_emulators_avd_name() {
+        assert_eq!(parse_avd_name("pixel_api36\r\nOK\r\n").as_deref(), Some("pixel_api36"));
+        assert_eq!(parse_avd_name("OK\r\n"), None);
+        assert_eq!(parse_avd_name("KO: unknown command\r\n"), None);
+        assert_eq!(parse_avd_name(""), None);
+    }
+
+    #[test]
     fn only_emulators_are_shut_down() {
         assert!(stop_emulator("R58M12ABCDE").is_err());
     }
@@ -459,7 +484,7 @@ mod tests {
         let out = "List of devices attached\nemulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 device:emu64a transport_id:1\nR58M12ABCDE            unauthorized usb:1-1 transport_id:2\n\n";
         let devices = parse_devices(out);
         assert_eq!(devices.len(), 2);
-        assert_eq!(devices[0], Device { serial: "emulator-5554".into(), state: "device".into(), model: "sdk gphone64 arm64".into(), emulator: true });
+        assert_eq!(devices[0], Device { serial: "emulator-5554".into(), state: "device".into(), model: "sdk gphone64 arm64".into(), emulator: true, avd: None });
         assert_eq!((devices[1].state.as_str(), devices[1].emulator), ("unauthorized", false));
         assert!(parse_devices("List of devices attached\n\n").is_empty());
     }
