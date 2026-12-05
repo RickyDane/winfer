@@ -104,6 +104,12 @@ fn pill(text: &str, color: Hsla) -> Div {
     div().flex_shrink_0().px_1p5().h(px(18.0)).flex().items_center().rounded(px(5.0)).bg(Hsla { a: 0.14, ..color }).text_color(color).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).child(text.to_string())
 }
 
+/// Home's monogram in the header, before its name.
+fn home_mark(c: Colors) -> Div {
+    div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).bg(Hsla { a: 0.16, ..c.accent })
+        .text_size(px(8.5)).font_weight(FontWeight::BOLD).text_color(c.accent).child("HM")
+}
+
 impl Root {
     pub(super) fn render_home(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = *c;
@@ -203,7 +209,7 @@ impl Root {
         let step = self.orchestrator_step(cx);
         // The conductor's running subagents and background shells (e.g. a release it watches), as on agent panes.
         let bg_chip = self.render_bg_chip(CONDUCTOR, c, cx);
-        let title = div().flex().items_center().gap_1p5().h(px(26.0)).px_2p5().rounded(px(7.0)).text_size(px(12.0)).bg(c.active).text_color(c.fg).font_weight(FontWeight::MEDIUM).child(Icon::new(IconName::LayoutDashboard).size(px(12.0))).child("Home");
+        let title = div().flex().items_center().gap_2().px_1p5().flex_shrink_0().text_size(px(13.0)).text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child(home_mark(c)).child("Home");
         let header = div()
             .flex()
             .items_center()
@@ -283,29 +289,40 @@ impl Root {
         let new = home_nav::new_replies(&conductor_items, self.home.seen);
         let latest = home_nav::latest_reply(&conductor_items);
         let picked = matches!(who, Who::Pane(_)) && t.mode == TaskMode::Fork;
-        let crumb = |id: &'static str| div().id(id).flex().items_center().gap_1p5().h(px(26.0)).px_2().rounded(px(7.0)).text_size(px(12.5)).min_w_0().cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg));
-        let sep = || Icon::new(IconName::ChevronRight).size(px(11.0)).text_color(c.subtle);
+        // "[HM] Home / Task 1 · Title", then "/ agent" in a fork's agent chat. What's on screen is
+        // semibold, the way back to it muted.
+        let crumb = |id: &'static str| div().id(id).flex().items_center().h(px(24.0)).px_1p5().rounded(px(6.0)).cursor_pointer().hover(move |d| d.bg(c.hover));
+        let sep = || div().flex_shrink_0().px_0p5().text_color(c.subtle).child("/");
         let tip = super::commands::keys_for(&Command::View(ViewTarget::Set(View::Home)), self.state.read(cx)).map_or("Back to Home (Esc, ⌘[)".to_string(), |k| format!("Back to Home (Esc, ⌘[, {k})"));
         let home_crumb = crumb("home-crumb-home")
             .flex_shrink_0()
+            .gap_2()
+            .text_color(c.muted)
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| this.home_back(cx)))
-            .child(Icon::new(IconName::ChevronLeft).size(px(13.0)))
-            .child(Icon::new(IconName::LayoutDashboard).size(px(12.0)))
-            .child("Home")
-            .when(new > 0, |d| d.child(div().px_1p5().rounded(px(5.0)).bg(Hsla { a: 0.16, ..c.accent }).text_color(c.accent).text_size(px(10.5)).child(format!("{new} new"))));
+            .child(home_mark(c))
+            .child("Home");
+        let name = if t.name.trim().is_empty() { home_nav::one_line(&t.goal) } else { t.name.trim().to_string() };
+        let task_text = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .min_w_0()
+            .child(div().flex_shrink_0().text_color(c.muted).child(format!("{} ·", t.title())))
+            .child(div().min_w_0().truncate().text_color(if picked { c.muted } else { c.fg }).when(!picked, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name));
         let task_id = t.id.clone();
-        let task_crumb = crumb("home-crumb-task")
-            .when(!picked, |d| d.text_color(c.fg).font_weight(FontWeight::MEDIUM))
-            .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(None), cx)))
-            .child(div().flex_shrink_0().child(t.title()))
-            .child(div().min_w_0().max_w(px(320.0)).truncate().text_color(if picked { c.subtle } else { c.muted }).font_weight(FontWeight::NORMAL).child(if t.name.trim().is_empty() { home_nav::one_line(&t.goal) } else { t.name.trim().to_string() }));
-        let crumbs = div().flex().items_center().gap_0p5().min_w_0().overflow_hidden().child(home_crumb).child(sep()).child(task_crumb).when(picked, |d| {
+        // Clickable only when an agent's chat is open over the task's.
+        let task_crumb = if picked {
+            crumb("home-crumb-task").min_w_0().on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(None), cx))).child(task_text).into_any_element()
+        } else {
+            task_text.px_1p5().into_any_element()
+        };
+        let crumbs = div().flex().items_center().min_w_0().overflow_hidden().text_size(px(13.0)).child(home_crumb).child(sep()).child(task_crumb).when(picked, |d| {
             let status = match &who {
                 Who::Pane(id) => self.state.read(cx).pane(id).map(|p| p.status).unwrap_or_default(),
                 _ => AgentStatus::Idle,
             };
-            d.child(sep()).child(div().flex().items_center().gap_1p5().px_2().flex_shrink_0().text_size(px(12.5)).text_color(c.fg).font_weight(FontWeight::MEDIUM).child(div().size(px(6.0)).rounded_full().bg(status_color(status, &c))).child(label.clone()))
+            d.child(sep()).child(div().flex().items_center().gap_1p5().px_1p5().flex_shrink_0().text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child(div().size(px(6.0)).rounded_full().bg(status_color(status, &c))).child(label.clone()))
         });
 
         let shown = match &who {
@@ -382,6 +399,7 @@ impl Root {
                     .on_click(cx.listener(|this, _, _, cx| this.home_back(cx)))
                     .child(Icon::new(IconName::LayoutDashboard).size(px(12.0)).text_color(c.subtle))
                     .child(div().flex_shrink_0().text_color(c.fg).font_weight(FontWeight::MEDIUM).child("Home:"))
+                    .when(new > 0, |d| d.child(div().flex_shrink_0().px_1p5().rounded(px(5.0)).bg(Hsla { a: 0.16, ..c.accent }).text_color(c.accent).text_size(px(10.5)).child(format!("{new} new"))))
                     .child(div().flex_1().min_w_0().truncate().child(text))
                     .child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child("Esc to go back"))
                     .into_any_element(),
@@ -911,6 +929,38 @@ impl Root {
         div().w(px(RAIL_WIDTH)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel).child(rail)
     }
 
+    /// A click on an agent that waits for the user (the sidebar's "Needs you", a notification, an
+    /// "Answer" link): with Home open, a task's agent opens in the task's chat; else its pane is
+    /// focused.
+    pub(super) fn open_waiting_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_in_home(pane_id, cx) {
+            self.execute(Command::Focus(PaneRef::Id(pane_id.to_string())), window, cx);
+        }
+    }
+
+    /// Opens the pane's task chat in Home, at its latest (where its question is), if Home is open
+    /// and the pane belongs to a task.
+    pub(super) fn show_in_home(&mut self, pane_id: &str, cx: &mut Context<Self>) -> bool {
+        let s = self.state.read(cx);
+        let remote = s.pane(pane_id).and_then(|p| p.remote.as_ref()).map(|r| (r.peer.as_str(), r.pane.as_str()));
+        let Some(task) = home_nav::waiting_target(s.view() == View::Home, &self.home.tasks, pane_id, remote).map(str::to_string) else { return false };
+        self.update_state(cx, |s| s.overlay = crate::model::Overlay::None);
+        self.home_drill(&task, Some(Some(pane_id.to_string())), cx);
+        if let Some(v) = self.code_views.get(pane_id).cloned() {
+            v.update(cx, |v, cx| v.show_latest(cx));
+        }
+        true
+    }
+
+    /// The agent open in Home's task chat.
+    pub(super) fn home_shown_pane(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let t = self.home.thread.clone().and_then(|t| self.task(&t).cloned())?;
+        match self.home_who(&t, cx) {
+            Who::Pane(id) => Some(id),
+            _ => None,
+        }
+    }
+
     /// Focuses an agent pane in its workspace (leaving Home).
     pub(super) fn home_focus_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.update_state(cx, |s| s.set_view(View::Workspace));
@@ -1031,6 +1081,7 @@ impl Root {
                 super::home::numbered(w).get(i.checked_sub(1)?).cloned()
             });
             match found {
+                Some(id) if self.show_in_home(&id, cx) => {}
                 Some(id) => self.home_focus_pane(&id, window, cx),
                 None => self.toast(format!("No pane {rest} here."), cx),
             }

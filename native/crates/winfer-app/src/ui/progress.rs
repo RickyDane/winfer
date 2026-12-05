@@ -369,6 +369,9 @@ impl Root {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.update_state(cx, |s| s.overlay = Overlay::None);
                         this.focused_view = None;
+                        if status == AgentStatus::NeedsInput && this.show_in_home(&id, cx) {
+                            return;
+                        }
                         this.execute(Command::WorkspaceSwitch(workspace.clone()), window, cx);
                         this.execute(Command::Focus(commands::PaneRef::Id(id.clone())), window, cx);
                     }))

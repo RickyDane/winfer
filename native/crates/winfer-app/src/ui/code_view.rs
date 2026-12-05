@@ -1004,6 +1004,12 @@ impl CodeView {
 
     /// PageUp/PageDown/Home/End scroll the transcript. Home/End only do so while the composer is
     /// empty, so they still move the caret in a draft (on macOS they always scroll, as in Cocoa).
+    /// Back to the end of the chat, where what it asks is.
+    pub(super) fn show_latest(&mut self, cx: &mut Context<Self>) {
+        self.list.scroll_to_end();
+        cx.notify();
+    }
+
     fn scroll_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let state = &self.model.read(cx).state;
         if state.items.is_empty() || state.sheet.is_some() || self.preview.is_some() {

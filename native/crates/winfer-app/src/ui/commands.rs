@@ -1152,8 +1152,17 @@ impl Root {
     /// Focuses the next pane that needs the user (asking first, then unseen results); which one.
     pub(super) fn next_attention(&mut self, cx: &mut Context<Self>) -> Option<Pane> {
         let s = self.state.read(cx);
+        let in_home = s.view() == View::Home;
+        let mut focused = s.focused_pane_id.clone();
+        // With Home open, a task's agent is only in front while its chat is: else it's a candidate.
+        if in_home
+            && focused.as_ref().is_some_and(|f| super::home_nav::waiting_target(true, &self.home.tasks, f, None).is_some())
+            && self.home_shown_pane(cx) != focused
+        {
+            focused = None;
+        }
+        let s = self.state.read(cx);
         let all: Vec<Pane> = s.workspaces.iter().flat_map(|w| w.layout.as_ref().map(leaves).unwrap_or_default().into_iter().filter_map(|id| w.panes.iter().find(|p| p.id == id).cloned())).collect();
-        let focused = s.focused_pane_id.clone();
         let rank = |p: &Pane| if p.status == AgentStatus::NeedsInput { 0 } else if p.unseen { 1 } else { 2 };
         let start = all.iter().position(|p| Some(&p.id) == focused.as_ref()).map_or(-1, |i| i as i64);
         let len = all.len().max(1) as i64;
@@ -1170,6 +1179,7 @@ impl Root {
             s.focus_pane(&next.id);
         });
         self.focused_view = None;
+        self.show_in_home(&next.id, cx);
         Some(next)
     }
 

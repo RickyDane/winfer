@@ -1,7 +1,7 @@
 //! Home's drill-in navigation (which chat a task card opens) and the task / machine references
 //! Home's chats turn into links. Pure, so it's tested without a window.
 
-use super::home::TaskMode;
+use super::home::{HomeTask, TaskMode};
 use crate::code::protocol::Approval;
 use crate::code::state::Item;
 use crate::theme::Colors;
@@ -10,6 +10,19 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::text::{InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
 use gpui_kit::*;
 use std::sync::Arc;
+
+/// Where a click on a waiting agent goes: the task whose chat Home shows it in, or None to focus
+/// its pane. `remote`: for a tile of another machine's pane, (peer, pane there). An open task wins
+/// over a finished one that had the same agent.
+pub fn waiting_target<'a>(home_open: bool, tasks: &'a [HomeTask], pane: &str, remote: Option<(&str, &str)>) -> Option<&'a str> {
+    let has = |t: &&HomeTask| {
+        t.panes.iter().any(|p| p == pane) || (t.mode == TaskMode::Remote && remote.is_some_and(|(peer, there)| t.machine.as_deref() == Some(peer) && t.remote_pane.as_deref() == Some(there)))
+    };
+    if !home_open {
+        return None;
+    }
+    tasks.iter().filter(has).max_by_key(|t| (t.stage.open(), t.updated)).map(|t| t.id.as_str())
+}
 
 /// What a task's chat in Home shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,6 +469,20 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
     use gpui_kit::component::text::TextView;
+
+    #[test]
+    fn a_waiting_agent_opens_its_task_only_while_home_is_open() {
+        use super::super::home::Stage;
+        let task = |id: &str, stage, panes: &[&str]| HomeTask { id: id.into(), stage, panes: panes.iter().map(|p| p.to_string()).collect(), ..Default::default() };
+        let remote = HomeTask { id: "r".into(), mode: TaskMode::Remote, machine: Some("peer".into()), remote_pane: Some("p9".into()), ..Default::default() };
+        let tasks = [task("old", Stage::Merged, &["a"]), task("new", Stage::NeedsYou, &["a", "b"]), remote];
+        assert_eq!(waiting_target(true, &tasks, "b", None), Some("new"));
+        assert_eq!(waiting_target(true, &tasks, "a", None), Some("new"), "the open task wins");
+        assert_eq!(waiting_target(true, &tasks, "tile", Some(("peer", "p9"))), Some("r"));
+        assert_eq!(waiting_target(true, &tasks, "tile", Some(("other", "p9"))), None);
+        assert_eq!(waiting_target(true, &tasks, "loose", None), None, "no task: focus the pane");
+        assert_eq!(waiting_target(false, &tasks, "b", None), None, "outside Home: focus the pane");
+    }
 
     #[test]
     fn a_thread_line_shows_its_ask_then_its_step_then_its_status() {
