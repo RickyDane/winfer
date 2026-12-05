@@ -335,16 +335,25 @@ pub(super) fn tasks_elsewhere<'a>(workspaces: &[Workspace], tasks: &'a [HomeTask
 
 /// A task row's dot (as an agent status, for its color) and label: its most urgent agent, else
 /// its stage.
-/// `asks`: something of it (its orchestrator too) waits for the user.
-pub(super) fn task_row_state(stage: Stage, statuses: &[AgentStatus], asks: bool) -> (AgentStatus, &'static str) {
+/// `asks`: something of it (its orchestrator too) waits for the user. `working`: something of it
+/// (its orchestrator too) works right now; only waiting and a failed agent come before that.
+pub(super) fn task_row_state(stage: Stage, statuses: &[AgentStatus], asks: bool, working: bool) -> (AgentStatus, &'static str) {
     if asks {
         return (AgentStatus::NeedsInput, "needs you");
     }
-    match most_urgent_status(statuses.iter().copied()) {
+    let urgent = most_urgent_status(statuses.iter().copied());
+    match urgent {
         Some(AgentStatus::NeedsInput) => return (AgentStatus::NeedsInput, "needs you"),
         Some(AgentStatus::Error) => return (AgentStatus::Error, "failed"),
-        Some(AgentStatus::Working) => return (AgentStatus::Working, if stage == Stage::Checking { "checking" } else { "running" }),
         _ => {}
+    }
+    if working || urgent == Some(AgentStatus::Working) {
+        let label = match stage {
+            Stage::Checking => "checking",
+            Stage::Planning if statuses.is_empty() => "planning",
+            _ => "running",
+        };
+        return (AgentStatus::Working, label);
     }
     match stage {
         Stage::NeedsYou => (AgentStatus::NeedsInput, "needs you"),
@@ -396,9 +405,9 @@ pub(super) fn task_row_title(t: &HomeTask) -> String {
     if title.is_empty() { t.title() } else { title }
 }
 
-/// The icon inside a task's ring.
+/// A task's status icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RingIcon {
+enum StageIcon {
     Working,
     Attention,
     Ready,
@@ -410,9 +419,9 @@ enum RingIcon {
     Idle,
 }
 
-/// The colour of a task's ring and stage text.
+/// The colour of a task's status icon and stage text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RingTone {
+enum StageTone {
     Running,
     NeedsYou,
     Ready,
@@ -422,106 +431,66 @@ enum RingTone {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TaskRing {
-    icon: RingIcon,
-    tone: RingTone,
+struct TaskMark {
+    icon: StageIcon,
+    tone: StageTone,
     label: &'static str,
-    /// How much of the ring is filled, 0 to 1.
-    progress: f32,
 }
 
-/// The ring of a task whose row state is `label` ([`task_row_state`]), with `done` of its
-/// `total` agents finished.
-fn task_ring(stage: Stage, label: &'static str, done: usize, total: usize) -> TaskRing {
-    let agents = if total == 0 { 0.0 } else { done as f32 / total as f32 };
-    // Never empty or full while still going.
-    let going = 0.2 + 0.65 * agents;
-    let (icon, tone, label, progress) = match label {
-        "needs you" => (RingIcon::Attention, RingTone::NeedsYou, label, going),
-        "failed" => (RingIcon::Failed, RingTone::Failed, label, 1.0),
-        "ready" if stage == Stage::Merged => (RingIcon::Merged, RingTone::Merged, "merged", 1.0),
-        "ready" => (RingIcon::Ready, RingTone::Ready, label, 1.0),
-        "done" => (RingIcon::Ready, RingTone::Ready, label, 1.0),
-        "planning" => (RingIcon::Planning, RingTone::Running, label, 0.12),
-        "checking" => (RingIcon::Checking, RingTone::Running, label, 0.9),
-        "running" => (RingIcon::Working, RingTone::Running, label, going),
-        "cancelled" => (RingIcon::Cancelled, RingTone::Muted, label, 1.0),
-        _ => (RingIcon::Idle, RingTone::Muted, label, going),
+/// The mark of a task whose row state is `label` ([`task_row_state`]).
+fn task_mark(stage: Stage, label: &'static str) -> TaskMark {
+    let (icon, tone, label) = match label {
+        "needs you" => (StageIcon::Attention, StageTone::NeedsYou, label),
+        "failed" => (StageIcon::Failed, StageTone::Failed, label),
+        "ready" if stage == Stage::Merged => (StageIcon::Merged, StageTone::Merged, "merged"),
+        "ready" | "done" => (StageIcon::Ready, StageTone::Ready, label),
+        "planning" => (StageIcon::Planning, StageTone::Running, label),
+        "checking" => (StageIcon::Checking, StageTone::Running, label),
+        "running" => (StageIcon::Working, StageTone::Running, label),
+        "cancelled" => (StageIcon::Cancelled, StageTone::Muted, label),
+        _ => (StageIcon::Idle, StageTone::Muted, label),
     };
-    TaskRing { icon, tone, label, progress }
+    TaskMark { icon, tone, label }
 }
 
-fn tone_color(tone: RingTone, c: Colors) -> Hsla {
+fn tone_color(tone: StageTone, c: Colors) -> Hsla {
     match tone {
-        RingTone::Running => crate::theme::hex(if c.light { "#2f6bd8" } else { "#8fb8ff" }),
-        RingTone::NeedsYou => c.warning,
-        RingTone::Ready => c.success,
-        RingTone::Failed => c.danger,
-        RingTone::Merged => crate::theme::hex(if c.light { "#6d56d6" } else { "#9a8cff" }),
-        RingTone::Muted => c.subtle,
+        StageTone::Running => crate::theme::hex(if c.light { "#2f6bd8" } else { "#8fb8ff" }),
+        StageTone::NeedsYou => c.warning,
+        StageTone::Ready => c.success,
+        StageTone::Failed => c.danger,
+        StageTone::Merged => crate::theme::hex(if c.light { "#6d56d6" } else { "#9a8cff" }),
+        StageTone::Muted => c.subtle,
     }
 }
 
-/// A task's ring, `RING` across, centred in a column as wide as `RING_COLUMN` so task rows line up
-/// with the session rows.
-const RING: f32 = 22.0;
-const RING_COLUMN: f32 = 30.0;
-const RING_STROKE: f32 = 1.75;
+/// A task's status icon, `STAGE_ICON` across, centred in a column `STAGE_COLUMN` wide so task rows
+/// line up with the session rows. The column is `STAGE_HEIGHT` tall.
+const STAGE_ICON: f32 = 12.0;
+const STAGE_HEIGHT: f32 = 22.0;
+const STAGE_COLUMN: f32 = 30.0;
 
-/// An arc of a circle, in turns clockwise from the top.
-fn paint_arc(window: &mut Window, center: Point<Pixels>, radius: f32, start: f32, sweep: f32, color: Hsla) {
-    let steps = ((sweep * 64.0).ceil() as usize).max(2);
-    let mut path = PathBuilder::stroke(px(RING_STROKE));
-    for i in 0..=steps {
-        let angle = (start + sweep * i as f32 / steps as f32 - 0.25) * std::f32::consts::TAU;
-        let p = point(center.x + px(radius * angle.cos()), center.y + px(radius * angle.sin()));
-        if i == 0 { path.move_to(p) } else { path.line_to(p) }
-    }
-    if let Ok(path) = path.build() {
-        window.paint_path(path, color);
-    }
-}
-
-/// The progress ring with the stage's icon inside; `spin`: a short arc circles it.
-fn task_ring_view(ring: TaskRing, spin: bool, id: SharedString, c: Colors) -> Div {
-    let color = tone_color(ring.tone, c);
-    let progress = ring.progress;
-    // `turn`: where the circling arc starts. Under it the progress is dimmed, so it shows.
-    let arcs = move |turn: Option<f32>| {
-        canvas(|_, _, _| {}, move |bounds, _, window, _| {
-            let (center, radius) = (bounds.center(), (RING - RING_STROKE) / 2.0);
-            paint_arc(window, center, radius, 0.0, 1.0, c.border_strong.opacity(0.6));
-            paint_arc(window, center, radius, 0.0, progress, if turn.is_some() { color.opacity(0.45) } else { color });
-            if let Some(t) = turn {
-                paint_arc(window, center, radius, t, 0.14, color);
-            }
-        })
-        .size_full()
+/// The stage's icon; `spin`: a running task's loader turns.
+fn task_mark_view(mark: TaskMark, spin: bool, id: SharedString, c: Colors) -> Div {
+    let color = tone_color(mark.tone, c);
+    let color = if mark.icon == StageIcon::Ready { color.opacity(0.7) } else { color };
+    let name = match mark.icon {
+        StageIcon::Working => IconName::LoaderCircle,
+        StageIcon::Attention => IconName::TriangleAlert,
+        StageIcon::Ready => IconName::Check,
+        StageIcon::Failed => IconName::X,
+        StageIcon::Planning => IconName::ListTodo,
+        StageIcon::Checking => IconName::ListChecks,
+        StageIcon::Merged => IconName::GitMerge,
+        StageIcon::Cancelled => IconName::Minus,
+        StageIcon::Idle => IconName::Ellipsis,
     };
-    let layer = div().absolute().inset_0();
-    let layer = if spin {
-        layer.with_animation(id, Animation::new(Duration::from_millis(1400)).repeat().with_max_fps(30.0), move |d, t| d.child(arcs(Some(t)))).into_any_element()
+    let icon = if spin && mark.icon == StageIcon::Working {
+        super::updates_ui::spinning_icon(name, STAGE_ICON, Some(color), id).into_any_element()
     } else {
-        layer.child(arcs(None)).into_any_element()
+        Icon::new(name).size(px(STAGE_ICON)).text_color(color).into_any_element()
     };
-    let icon = |name: IconName| Icon::new(name).size(px(10.5)).text_color(color).into_any_element();
-    let glyph = match ring.icon {
-        RingIcon::Working => svg().path("providers/winfer.svg").size(px(11.0)).text_color(color).into_any_element(),
-        // The icon set has no bare exclamation mark: a bar over a dot.
-        RingIcon::Attention => div().flex().flex_col().items_center().gap(px(1.5))
-            .child(div().w(px(1.75)).h(px(5.5)).rounded_full().bg(color))
-            .child(div().size(px(1.75)).rounded_full().bg(color))
-            .into_any_element(),
-        RingIcon::Ready => icon(IconName::Check),
-        RingIcon::Failed => icon(IconName::X),
-        RingIcon::Planning => icon(IconName::ListTodo),
-        RingIcon::Checking => icon(IconName::ListChecks),
-        RingIcon::Merged => icon(IconName::GitMerge),
-        RingIcon::Cancelled => icon(IconName::Ban),
-        RingIcon::Idle => icon(IconName::Minus),
-    };
-    let ring = div().relative().size(px(RING)).flex().items_center().justify_center().child(layer).child(glyph);
-    div().w(px(RING_COLUMN)).flex_shrink_0().flex().justify_center().child(ring)
+    div().w(px(STAGE_COLUMN)).h(px(STAGE_HEIGHT)).flex_shrink_0().flex().items_center().justify_center().child(icon)
 }
 
 /// The most agent logos a task row shows before "+N".
@@ -577,8 +546,8 @@ pub(super) fn short_goal(goal: &str) -> String {
 const TREE_INDENT: f32 = 24.0;
 /// The pane column's gap between rows (`gap_0p5`), which the line bridges.
 const TREE_GAP: f32 = 2.0;
-/// Where the line runs: under a task row's ring (row padding 6 + half of it)…
-const TREE_X_TASK: f32 = 6.0 + RING_COLUMN / 2.0;
+/// Where the line runs: under a task row's status icon (row padding 6 + half of it)…
+const TREE_X_TASK: f32 = 6.0 + STAGE_COLUMN / 2.0;
 /// …and under the "Other agents" icon (row padding 8 + half its 12px icon).
 const TREE_X_OTHER: f32 = 8.0 + 6.0;
 
@@ -610,7 +579,7 @@ fn tree_geometry(x: f32) -> (f32, f32) {
     (left, TREE_INDENT + 6.0 - left)
 }
 
-/// The trunk under an open parent row: from `below` its center (clear of a task's ring) down
+/// The trunk under an open parent row: from `below` its center (clear of a task's status icon) down
 /// through the gap to its first child. The parent row must be `relative()`.
 fn tree_trunk(x: f32, below: f32, c: Colors) -> Div {
     div().absolute().left(px(tree_geometry(x).0)).w(px(1.0)).top(relative(0.5)).mt(px(below)).bottom(px(-TREE_GAP)).bg(c.border_strong)
@@ -960,16 +929,22 @@ impl Root {
             .into_any_element()
     }
 
-    /// A task in an expanded workspace: its stage ring, name and stage over its agents' logos and
+    /// A task in an expanded workspace: its stage icon, name and stage over its agents' logos and
     /// number. Calm on purpose: no live step or percent (the tooltip has the step), and it never
     /// moves when its status changes.
     fn render_task_row(&self, ws_id: &str, g: &TaskGroup, open: bool, asks: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let t = g.task;
         let statuses: Vec<AgentStatus> = g.panes.iter().filter(|p| p.provider != "shell").map(|p| p.status).collect();
-        let (dot, stage) = task_row_state(t.stage, &statuses, asks);
-        let ring = task_ring(t.stage, stage, statuses.iter().filter(|s| **s == AgentStatus::Done).count(), statuses.len());
-        let stage = ring.label;
+        let working = self.task_working(t, cx);
+        let (dot, stage) = task_row_state(t.stage, &statuses, asks, working);
+        let mut mark = task_mark(t.stage, stage);
+        // Planning and checking turn the loader too while something really works.
+        let spin = dot == AgentStatus::Working && (working || statuses.contains(&AgentStatus::Working));
+        if spin {
+            mark.icon = StageIcon::Working;
+        }
+        let stage = mark.label;
         let agents: Vec<&Pane> = g.panes.iter().copied().filter(|p| p.provider != "shell").collect();
         // Lit while its main chat shows: its thread in Home, or (elsewhere) its focused pane. An
         // other agent's chat lights only that agent's row.
@@ -1009,7 +984,7 @@ impl Root {
             "Click to open its thread in Home · right-click for more".into()
         });
         let tip = tip.join("\n");
-        let tone = tone_color(ring.tone, c);
+        let tone = tone_color(mark.tone, c);
         let stage = if agents.len() > 1 { format!("{stage} · {}", agents.len()) } else { stage.to_string() };
         let task_id = t.id.clone();
         let (lone_click, lone_menu, orchestrated) = (lone.map(|p| p.id.clone()), lone.cloned(), t.mode != TaskMode::Light);
@@ -1066,8 +1041,8 @@ impl Root {
                 };
                 this.open_menu(e.position, Some(menu_task.title()), items, cx);
             }))
-            .when(open, |d| d.child(tree_trunk(TREE_X_TASK, RING / 2.0, c)))
-            .child(task_ring_view(ring, dot == AgentStatus::Working, SharedString::from(format!("task-sp-{ws_id}-{}", t.id)), c))
+            .when(open, |d| d.child(tree_trunk(TREE_X_TASK, STAGE_HEIGHT / 2.0, c)))
+            .child(task_mark_view(mark, spin, SharedString::from(format!("task-sp-{ws_id}-{}", t.id)), c))
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                 .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(super::title_swap::title("side", &task_swap_key(&t.id), &label)))
@@ -1579,7 +1554,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
-        task_focus_target, lone_thread, task_expandable, task_row_title, task_ring, RingIcon, RingTone, task_row_lit, TaskMode, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
+        task_focus_target, lone_thread, task_expandable, task_row_title, task_mark, StageIcon, StageTone, task_row_lit, TaskMode, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
     };
     use super::super::home::{HomeTask, Stage};
     use serde_json::json;
@@ -1672,18 +1647,34 @@ mod tests {
     #[test]
     fn a_task_row_shows_its_most_urgent_agent_else_its_stage() {
         use AgentStatus::*;
-        assert_eq!(task_row_state(Stage::Running, &[Idle, Working, NeedsInput], false), (NeedsInput, "needs you"));
-        assert_eq!(task_row_state(Stage::Ready, &[Done, Error], false), (Error, "failed"));
-        assert_eq!(task_row_state(Stage::Checking, &[Working], false), (Working, "checking"));
-        assert_eq!(task_row_state(Stage::Running, &[Idle, Working], false), (Working, "running"));
-        assert_eq!(task_row_state(Stage::NeedsYou, &[Idle], false), (NeedsInput, "needs you"));
-        assert_eq!(task_row_state(Stage::Failed, &[], false), (Error, "failed"));
-        assert_eq!(task_row_state(Stage::Ready, &[Done], false), (Done, "ready"));
-        assert_eq!(task_row_state(Stage::Planning, &[], false), (Working, "planning"));
-        assert_eq!(task_row_state(Stage::Running, &[Idle, Done], false), (Done, "done"));
-        assert_eq!(task_row_state(Stage::Running, &[Idle], false), (Idle, "idle"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Working, NeedsInput], false, false), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Ready, &[Done, Error], false, false), (Error, "failed"));
+        assert_eq!(task_row_state(Stage::Checking, &[Working], false, false), (Working, "checking"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Working], false, false), (Working, "running"));
+        assert_eq!(task_row_state(Stage::NeedsYou, &[Idle], false, false), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Failed, &[], false, false), (Error, "failed"));
+        assert_eq!(task_row_state(Stage::Ready, &[Done], false, false), (Done, "ready"));
+        assert_eq!(task_row_state(Stage::Planning, &[], false, false), (Working, "planning"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Done], false, false), (Done, "done"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle], false, false), (Idle, "idle"));
         // Its orchestrator asking counts even when every agent is idle.
-        assert_eq!(task_row_state(Stage::Running, &[Idle], true), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle], true, false), (NeedsInput, "needs you"));
+    }
+
+    #[test]
+    fn a_working_orchestrator_shows_running_unless_something_waits_or_failed() {
+        use AgentStatus::*;
+        // All agents done, whatever the stored stage says.
+        for stage in [Stage::Running, Stage::Ready, Stage::NeedsYou, Stage::Failed] {
+            assert_eq!(task_row_state(stage, &[Done, Done], false, true), (Working, "running"));
+        }
+        assert_eq!(task_row_state(Stage::Planning, &[], false, true), (Working, "planning"));
+        assert_eq!(task_row_state(Stage::Checking, &[Done], false, true), (Working, "checking"));
+        assert_eq!(task_row_state(Stage::Running, &[Done], true, true), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Running, &[NeedsInput], false, true), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Running, &[Error, Working], false, true), (Error, "failed"));
+        // Back once it stops.
+        assert_eq!(task_row_state(Stage::Ready, &[Done], false, false), (Done, "ready"));
     }
 
     #[test]
@@ -1733,26 +1724,24 @@ mod tests {
     }
 
     #[test]
-    fn each_stage_has_its_ring_icon_colour_and_progress() {
-        use {RingIcon as I, RingTone as T};
-        for (stage, label, icon, tone, progress) in [
-            (Stage::Planning, "planning", I::Planning, T::Running, 0.12),
-            (Stage::Running, "running", I::Working, T::Running, 0.525),
-            (Stage::Checking, "checking", I::Checking, T::Running, 0.9),
-            (Stage::NeedsYou, "needs you", I::Attention, T::NeedsYou, 0.525),
-            (Stage::Ready, "ready", I::Ready, T::Ready, 1.0),
-            (Stage::Merged, "ready", I::Merged, T::Merged, 1.0),
-            (Stage::Failed, "failed", I::Failed, T::Failed, 1.0),
-            (Stage::Cancelled, "cancelled", I::Cancelled, T::Muted, 1.0),
-            (Stage::Running, "done", I::Ready, T::Ready, 1.0),
-            (Stage::Running, "idle", I::Idle, T::Muted, 0.525),
+    fn each_stage_has_its_icon_and_colour() {
+        use {StageIcon as I, StageTone as T};
+        for (stage, label, icon, tone) in [
+            (Stage::Planning, "planning", I::Planning, T::Running),
+            (Stage::Running, "running", I::Working, T::Running),
+            (Stage::Checking, "checking", I::Checking, T::Running),
+            (Stage::NeedsYou, "needs you", I::Attention, T::NeedsYou),
+            (Stage::Ready, "ready", I::Ready, T::Ready),
+            (Stage::Merged, "ready", I::Merged, T::Merged),
+            (Stage::Failed, "failed", I::Failed, T::Failed),
+            (Stage::Cancelled, "cancelled", I::Cancelled, T::Muted),
+            (Stage::Running, "done", I::Ready, T::Ready),
+            (Stage::Running, "idle", I::Idle, T::Muted),
         ] {
-            let r = task_ring(stage, label, 1, 2);
-            assert_eq!((r.icon, r.tone), (icon, tone), "{label}");
-            assert!((r.progress - progress).abs() < 1e-6, "{label}: {}", r.progress);
+            let mark = task_mark(stage, label);
+            assert_eq!((mark.icon, mark.tone), (icon, tone), "{label}");
         }
-        assert_eq!(task_ring(Stage::Merged, "ready", 0, 0).label, "merged");
-        assert!((task_ring(Stage::Running, "running", 0, 0).progress - 0.2).abs() < 1e-6);
+        assert_eq!(task_mark(Stage::Merged, "ready").label, "merged");
     }
 
     #[test]
