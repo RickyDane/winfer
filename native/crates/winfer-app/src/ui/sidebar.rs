@@ -335,16 +335,25 @@ pub(super) fn tasks_elsewhere<'a>(workspaces: &[Workspace], tasks: &'a [HomeTask
 
 /// A task row's dot (as an agent status, for its color) and label: its most urgent agent, else
 /// its stage.
-/// `asks`: something of it (its orchestrator too) waits for the user.
-pub(super) fn task_row_state(stage: Stage, statuses: &[AgentStatus], asks: bool) -> (AgentStatus, &'static str) {
+/// `asks`: something of it (its orchestrator too) waits for the user. `working`: something of it
+/// (its orchestrator too) works right now; only waiting and a failed agent come before that.
+pub(super) fn task_row_state(stage: Stage, statuses: &[AgentStatus], asks: bool, working: bool) -> (AgentStatus, &'static str) {
     if asks {
         return (AgentStatus::NeedsInput, "needs you");
     }
-    match most_urgent_status(statuses.iter().copied()) {
+    let urgent = most_urgent_status(statuses.iter().copied());
+    match urgent {
         Some(AgentStatus::NeedsInput) => return (AgentStatus::NeedsInput, "needs you"),
         Some(AgentStatus::Error) => return (AgentStatus::Error, "failed"),
-        Some(AgentStatus::Working) => return (AgentStatus::Working, if stage == Stage::Checking { "checking" } else { "running" }),
         _ => {}
+    }
+    if working || urgent == Some(AgentStatus::Working) {
+        let label = match stage {
+            Stage::Checking => "checking",
+            Stage::Planning if statuses.is_empty() => "planning",
+            _ => "running",
+        };
+        return (AgentStatus::Working, label);
     }
     match stage {
         Stage::NeedsYou => (AgentStatus::NeedsInput, "needs you"),
@@ -927,8 +936,14 @@ impl Root {
         let s = self.state.read(cx);
         let t = g.task;
         let statuses: Vec<AgentStatus> = g.panes.iter().filter(|p| p.provider != "shell").map(|p| p.status).collect();
-        let (dot, stage) = task_row_state(t.stage, &statuses, asks);
-        let mark = task_mark(t.stage, stage);
+        let working = self.task_working(t, cx);
+        let (dot, stage) = task_row_state(t.stage, &statuses, asks, working);
+        let mut mark = task_mark(t.stage, stage);
+        // Planning and checking turn the loader too while something really works.
+        let spin = dot == AgentStatus::Working && (working || statuses.contains(&AgentStatus::Working));
+        if spin {
+            mark.icon = StageIcon::Working;
+        }
         let stage = mark.label;
         let agents: Vec<&Pane> = g.panes.iter().copied().filter(|p| p.provider != "shell").collect();
         // Lit while its main chat shows: its thread in Home, or (elsewhere) its focused pane. An
@@ -1027,7 +1042,7 @@ impl Root {
                 this.open_menu(e.position, Some(menu_task.title()), items, cx);
             }))
             .when(open, |d| d.child(tree_trunk(TREE_X_TASK, STAGE_HEIGHT / 2.0, c)))
-            .child(task_mark_view(mark, dot == AgentStatus::Working, SharedString::from(format!("task-sp-{ws_id}-{}", t.id)), c))
+            .child(task_mark_view(mark, spin, SharedString::from(format!("task-sp-{ws_id}-{}", t.id)), c))
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                 .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(super::title_swap::title("side", &task_swap_key(&t.id), &label)))
@@ -1632,18 +1647,34 @@ mod tests {
     #[test]
     fn a_task_row_shows_its_most_urgent_agent_else_its_stage() {
         use AgentStatus::*;
-        assert_eq!(task_row_state(Stage::Running, &[Idle, Working, NeedsInput], false), (NeedsInput, "needs you"));
-        assert_eq!(task_row_state(Stage::Ready, &[Done, Error], false), (Error, "failed"));
-        assert_eq!(task_row_state(Stage::Checking, &[Working], false), (Working, "checking"));
-        assert_eq!(task_row_state(Stage::Running, &[Idle, Working], false), (Working, "running"));
-        assert_eq!(task_row_state(Stage::NeedsYou, &[Idle], false), (NeedsInput, "needs you"));
-        assert_eq!(task_row_state(Stage::Failed, &[], false), (Error, "failed"));
-        assert_eq!(task_row_state(Stage::Ready, &[Done], false), (Done, "ready"));
-        assert_eq!(task_row_state(Stage::Planning, &[], false), (Working, "planning"));
-        assert_eq!(task_row_state(Stage::Running, &[Idle, Done], false), (Done, "done"));
-        assert_eq!(task_row_state(Stage::Running, &[Idle], false), (Idle, "idle"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Working, NeedsInput], false, false), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Ready, &[Done, Error], false, false), (Error, "failed"));
+        assert_eq!(task_row_state(Stage::Checking, &[Working], false, false), (Working, "checking"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Working], false, false), (Working, "running"));
+        assert_eq!(task_row_state(Stage::NeedsYou, &[Idle], false, false), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Failed, &[], false, false), (Error, "failed"));
+        assert_eq!(task_row_state(Stage::Ready, &[Done], false, false), (Done, "ready"));
+        assert_eq!(task_row_state(Stage::Planning, &[], false, false), (Working, "planning"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle, Done], false, false), (Done, "done"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle], false, false), (Idle, "idle"));
         // Its orchestrator asking counts even when every agent is idle.
-        assert_eq!(task_row_state(Stage::Running, &[Idle], true), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Running, &[Idle], true, false), (NeedsInput, "needs you"));
+    }
+
+    #[test]
+    fn a_working_orchestrator_shows_running_unless_something_waits_or_failed() {
+        use AgentStatus::*;
+        // All agents done, whatever the stored stage says.
+        for stage in [Stage::Running, Stage::Ready, Stage::NeedsYou, Stage::Failed] {
+            assert_eq!(task_row_state(stage, &[Done, Done], false, true), (Working, "running"));
+        }
+        assert_eq!(task_row_state(Stage::Planning, &[], false, true), (Working, "planning"));
+        assert_eq!(task_row_state(Stage::Checking, &[Done], false, true), (Working, "checking"));
+        assert_eq!(task_row_state(Stage::Running, &[Done], true, true), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Running, &[NeedsInput], false, true), (NeedsInput, "needs you"));
+        assert_eq!(task_row_state(Stage::Running, &[Error, Working], false, true), (Error, "failed"));
+        // Back once it stops.
+        assert_eq!(task_row_state(Stage::Ready, &[Done], false, false), (Done, "ready"));
     }
 
     #[test]

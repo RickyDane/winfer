@@ -486,6 +486,8 @@ struct Orch {
     /// Approvals and questions already answered.
     handled: HashSet<String>,
     /// The tool it's running, for the voice HUD and the task card.
+    /// Whether its turn ran when last seen.
+    busy: bool,
     step: Option<String>,
     /// The session its process had last, to notice the user starting a new chat.
     session: Option<String>,
@@ -1035,7 +1037,7 @@ impl Root {
                 CodeEvent::Switched { from, to } => this.on_code_switched(&turn, from, to, cx),
             }),
         ];
-        let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, session: None, local, told: None, _subscriptions: subscriptions };
+        let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, busy: false, session: None, local, told: None, _subscriptions: subscriptions };
         match home_pane(pane_id) {
             Some(HomePane::Task(t)) => {
                 self.home.failed_forks.remove(t);
@@ -1272,6 +1274,11 @@ impl Root {
         let step_changed = o.step != step;
         if step_changed {
             o.step = step;
+        }
+        // A turn starting or ending shows on its task's row, with or without a step.
+        let busy = o.model.read(cx).state.busy;
+        if std::mem::replace(&mut o.busy, busy) != busy {
+            cx.notify();
         }
         if asked && !on_screen {
             let text = if pane_id == CONDUCTOR { "Home's orchestrator has a question for you." } else { "I have a question for you." };
@@ -1573,6 +1580,19 @@ impl Root {
         if !Shown::Stage(t.stage).spins() {
             return Shown::Stage(t.stage);
         }
+        let units = self.task_units(t, cx);
+        let starting = self.home.pending_remote.get(&t.id).is_some_and(|at| at.elapsed() <= Duration::from_secs(120));
+        let poked = self.home.poked.get(&t.id).is_some_and(|at| at.elapsed() < STARTUP_GRACE);
+        shown_stage(t.stage, &units, starting || poked)
+    }
+
+    /// Whether anything of a task works right now (its orchestrator too), whatever its stage says.
+    pub(super) fn task_working(&self, t: &HomeTask, cx: &App) -> bool {
+        self.task_units(t, cx).contains(&Activity::Working)
+    }
+
+    /// What each of a task's agents and its orchestrator are doing now.
+    fn task_units(&self, t: &HomeTask, cx: &App) -> Vec<Activity> {
         let s = self.state.read(cx);
         let mut units: Vec<Activity> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| self.agent_activity(p, cx)).collect();
         match t.mode {
@@ -1594,9 +1614,7 @@ impl Root {
                 }));
             }
         }
-        let starting = self.home.pending_remote.get(&t.id).is_some_and(|at| at.elapsed() <= Duration::from_secs(120));
-        let poked = self.home.poked.get(&t.id).is_some_and(|at| at.elapsed() < STARTUP_GRACE);
-        shown_stage(t.stage, &units, starting || poked)
+        units
     }
 
     /// What the agent in `pane_id` (a pane here, or a Home orchestrator) is doing; None when
