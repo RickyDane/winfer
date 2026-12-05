@@ -2282,7 +2282,7 @@ impl Render for Root {
             .children(toasts)
             .children(drag_shield)
             // Last child: runs after every chat's transcript, hiding pages of chats not drawn.
-            .child(canvas(|_, _, _| super::live_html::sweep(), |_, _, _, _| {}).absolute().size_0())
+            .child(canvas(|_, window, _| super::live_html::sweep(window.window_handle().window_id()), |_, _, _, _| {}).absolute().size_0())
     }
 }
 

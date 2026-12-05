@@ -3959,7 +3959,7 @@ impl Render for CodeView {
                 // After the rows: pages whose rows weren't laid out this frame (scrolled away) are hidden.
                 .child({
                     let pane = cx.entity_id();
-                    canvas(move |_, _, _| super::live_html::end_frame(pane), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+                    canvas(move |_, window, _| super::live_html::end_frame(pane, window.window_handle().window_id()), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
                 })
                 .children(jump))
             .children(status)

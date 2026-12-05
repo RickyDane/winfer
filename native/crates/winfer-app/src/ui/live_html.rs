@@ -79,6 +79,8 @@ struct Pane {
     viewport: Bounds<Pixels>,
     /// Whether the pane's transcript was laid out since the window's last `sweep`.
     rendered: bool,
+    /// The window that last laid the pane out; only that window's sweep touches it.
+    window: Option<WindowId>,
 }
 
 thread_local! {
@@ -143,7 +145,7 @@ pub(super) fn place(pane: EntityId, key: &str, page: &str, bounds: Bounds<Pixels
 }
 
 /// After the transcript is laid out: hides the pages whose rows weren't (scrolled out of the list).
-pub(super) fn end_frame(pane: EntityId) {
+pub(super) fn end_frame(pane: EntityId, window: WindowId) {
     PANES.with(|p| {
         let mut p = p.borrow_mut();
         let Some(pane) = p.get_mut(&pane) else { return };
@@ -157,23 +159,25 @@ pub(super) fn end_frame(pane: EntityId) {
         }
         pane.frame += 1;
         pane.rendered = true;
+        pane.window = Some(window);
     });
 }
 
 /// Panes whose transcript wasn't laid out since the last sweep (another session, workspace or
 /// Home is shown instead); clears the marks for the next frame.
-fn unrendered(panes: &mut HashMap<EntityId, Pane>) -> Vec<EntityId> {
-    let gone = panes.iter().filter(|(_, p)| !p.rendered).map(|(id, _)| *id).collect();
-    panes.values_mut().for_each(|p| p.rendered = false);
+fn unrendered(panes: &mut HashMap<EntityId, Pane>, window: WindowId) -> Vec<EntityId> {
+    let mine = |p: &Pane| p.window.is_none_or(|w| w == window);
+    let gone = panes.iter().filter(|(_, p)| mine(p) && !p.rendered).map(|(id, _)| *id).collect();
+    panes.values_mut().filter(|p| mine(p)).for_each(|p| p.rendered = false);
     gone
 }
 
 /// Called once per window frame after every pane: a native webview isn't part of GPUI's tree, so
 /// a page whose chat isn't drawn anymore would stay on screen over whatever replaced it.
-pub(crate) fn sweep() {
+pub(crate) fn sweep(window: WindowId) {
     PANES.with(|p| {
         let mut p = p.borrow_mut();
-        for id in unrendered(&mut p) {
+        for id in unrendered(&mut p, window) {
             if let Some(pane) = p.get_mut(&id) {
                 pane.pages.values_mut().for_each(|live| apply(live, None));
             }
@@ -244,7 +248,7 @@ fn build(page: &str, list: ListState, window: &mut Window, cx: &mut App) -> Resu
 #[cfg(test)]
 mod tests {
     use super::{Pane, unrendered, wry_placement_changed, wry_rect};
-    use gpui_kit::EntityId;
+    use gpui_kit::{EntityId, WindowId};
     use std::collections::HashMap;
     use gpui_kit::{Bounds, point, px, size};
     use wry::dpi;
@@ -255,11 +259,24 @@ mod tests {
         let mut panes = HashMap::new();
         panes.insert(a, Pane { rendered: true, ..Default::default() });
         panes.insert(b, Pane::default());
-        assert_eq!(unrendered(&mut panes), vec![b]);
+        assert_eq!(unrendered(&mut panes, WindowId::from(1u64)), vec![b]);
         // Marks reset: a pane not laid out in the next frame is reported too.
-        let mut next = unrendered(&mut panes);
+        let mut next = unrendered(&mut panes, WindowId::from(1u64));
         next.sort();
         assert_eq!(next, vec![a, b]);
+    }
+
+    #[test]
+    fn unrendered_leaves_other_windows_panes_alone() {
+        let (a, b) = (EntityId::from(1u64), EntityId::from(2u64));
+        let (main, other) = (WindowId::from(1u64), WindowId::from(2u64));
+        let mut panes = HashMap::new();
+        panes.insert(a, Pane { window: Some(main), ..Default::default() });
+        panes.insert(b, Pane { window: Some(other), rendered: true, ..Default::default() });
+        assert_eq!(unrendered(&mut panes, main), vec![a]);
+        // The main window's sweep didn't consume the other window's mark.
+        assert!(panes[&b].rendered);
+        assert!(unrendered(&mut panes, other).is_empty());
     }
 
     #[test]
