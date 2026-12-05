@@ -916,6 +916,38 @@ impl Root {
         div().w(px(RAIL_WIDTH)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel).child(rail)
     }
 
+    /// A click on an agent that waits for the user (the sidebar's "Needs you", a notification, an
+    /// "Answer" link): with Home open, a task's agent opens in the task's chat; else its pane is
+    /// focused.
+    pub(super) fn open_waiting_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_in_home(pane_id, cx) {
+            self.execute(Command::Focus(PaneRef::Id(pane_id.to_string())), window, cx);
+        }
+    }
+
+    /// Opens the pane's task chat in Home, at its latest (where its question is), if Home is open
+    /// and the pane belongs to a task.
+    pub(super) fn show_in_home(&mut self, pane_id: &str, cx: &mut Context<Self>) -> bool {
+        let s = self.state.read(cx);
+        let remote = s.pane(pane_id).and_then(|p| p.remote.as_ref()).map(|r| (r.peer.as_str(), r.pane.as_str()));
+        let Some(task) = home_nav::waiting_target(s.view() == View::Home, &self.home.tasks, pane_id, remote).map(str::to_string) else { return false };
+        self.update_state(cx, |s| s.overlay = crate::model::Overlay::None);
+        self.home_drill(&task, Some(Some(pane_id.to_string())), cx);
+        if let Some(v) = self.code_views.get(pane_id).cloned() {
+            v.update(cx, |v, cx| v.show_latest(cx));
+        }
+        true
+    }
+
+    /// The agent open in Home's task chat.
+    pub(super) fn home_shown_pane(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let t = self.home.thread.clone().and_then(|t| self.task(&t).cloned())?;
+        match self.home_who(&t, cx) {
+            Who::Pane(id) => Some(id),
+            _ => None,
+        }
+    }
+
     /// Focuses an agent pane in its workspace (leaving Home).
     pub(super) fn home_focus_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.update_state(cx, |s| s.set_view(View::Workspace));
@@ -1036,6 +1068,7 @@ impl Root {
                 super::home::numbered(w).get(i.checked_sub(1)?).cloned()
             });
             match found {
+                Some(id) if self.show_in_home(&id, cx) => {}
                 Some(id) => self.home_focus_pane(&id, window, cx),
                 None => self.toast(format!("No pane {rest} here."), cx),
             }

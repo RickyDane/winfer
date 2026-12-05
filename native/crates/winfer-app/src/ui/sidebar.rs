@@ -966,7 +966,7 @@ impl Root {
                 sec = sec.child(
                     div().id(SharedString::from(format!("need-{}", p.id))).flex().items_center().gap(px(9.0)).rounded_md().px_1p5().py(px(7.0)).cursor_pointer()
                         .hover(move |d| d.bg(Hsla { a: 0.08, ..c.warning }))
-                        .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_waiting_pane(&focus, window, cx)))
                         .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
                         .child(Self::session_tile(p, p.status, c.panel, c))
                         .child(div().flex_1().min_w_0().flex().flex_col()
@@ -1278,7 +1278,7 @@ impl Root {
             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Review, provider: None }, window, cx))));
         top = top.child(rail_button("rail-history".into(), IconName::Clock, "History".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::History, provider: None }, window, cx))));
 
-        let tile_button = |this: &Self, p: &Pane, cx: &mut Context<Self>| {
+        let tile_button = |this: &Self, p: &Pane, needs_you: bool, cx: &mut Context<Self>| {
             let focus = p.id.clone();
             let tip = this.pane_tooltip(p, cx);
             let hover_dir = p.cwd.clone();
@@ -1290,7 +1290,7 @@ impl Root {
                         this.refresh_listing(hover_dir.clone(), cx);
                     }
                 }))
-                .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| if needs_you { this.open_waiting_pane(&focus, window, cx) } else { this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx) }))
                 .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
                 .child(Self::session_tile(p, p.status, c.panel, c))
         };
@@ -1299,7 +1299,7 @@ impl Root {
         if !waiting.is_empty() {
             let mut sec = div().flex().flex_col().items_center().w(px(44.0)).py_1().rounded_lg().bg(Hsla { a: 0.06, ..c.warning }).border_1().border_color(Hsla { a: 0.16, ..c.warning });
             for p in &waiting {
-                sec = sec.child(tile_button(self, p, cx));
+                sec = sec.child(tile_button(self, p, true, cx));
             }
             body = body.child(sec);
         }
@@ -1358,7 +1358,7 @@ impl Root {
                 pill = pill.child(div().w(px(24.0)));
                 for p in ws_agents {
                     let on = focused.as_deref() == Some(&p.id);
-                    pill = pill.child(tile_button(self, p, cx).when(on, |d| d.bg(c.active)));
+                    pill = pill.child(tile_button(self, p, false, cx).when(on, |d| d.bg(c.active)));
                 }
             }
             body = body.child(pill);

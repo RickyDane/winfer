@@ -1062,7 +1062,7 @@ impl Root {
             }
             _ => {
                 self.show_main(window, cx);
-                self.execute(Command::Focus(target), window, cx);
+                self.open_waiting_pane(&id, window, cx);
                 None
             }
         };
