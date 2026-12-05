@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "../protocol";
-import { buildDisplayRows, describeStep, elapsed, groupDurationMs, workGroupSummary } from "./compactTools";
+import { buildDisplayRows, describeStep, workGroupSummary } from "./compactTools";
 
 const user = (id: string): Message => ({ id, role: "user", text: "hi", ts: 1000 });
 const assistant = (id: string): Message => ({ id, role: "assistant", text: "ok", ts: null });
@@ -49,7 +49,7 @@ describe("buildDisplayRows (compact tools)", () => {
       expect(rows[1].key).toBe("wg-t1");
       expect(rows[1].active).toBe(false);
       expect(rows[1].msgs.map((m) => m.id)).toEqual(["t1", "t2"]);
-      expect(workGroupSummary(rows[1].msgs)).toBe("Worked for 3s · 2 tool calls");
+      expect(workGroupSummary(rows[1].msgs)).toBe("2 tool calls");
     }
     if (rows[3].kind === "tools") {
       expect(rows[3].msgs.map((m) => m.id)).toEqual(["t3"]);
@@ -87,7 +87,7 @@ describe("buildDisplayRows (compact tools)", () => {
   });
 });
 
-describe("describeStep & duration formatting", () => {
+describe("describeStep", () => {
   it("matches native-gpui step descriptions", () => {
     expect(describeStep(null)).toBe("Working…");
     expect(describeStep(tool("t1", "Read", "src/ui/code_view.rs"), true)).toBe("Thinking…");
@@ -96,13 +96,5 @@ describe("describeStep & duration formatting", () => {
     expect(describeStep(tool("t3", "WebFetch", "https://docs.rs/gpui"))).toBe("Fetching docs.rs");
     expect(describeStep(tool("t4", "Write", ""))).toBe("Writing file");
     expect(describeStep(tool("t5", "winfer · bg", "start web-os static server"))).toBe("Start web-os static server");
-  });
-
-  it("formats elapsed durations and handles missing timestamps", () => {
-    expect(elapsed(3000)).toBe("3s");
-    expect(elapsed(65_000)).toBe("1m 05s");
-    expect(elapsed(3_660_000)).toBe("1h 01m");
-    expect(groupDurationMs([tool("t1", "Bash", "ls", { ts: null, ended: null })])).toBeNull();
-    expect(workGroupSummary([tool("t1", "Bash", "ls", { ts: null, ended: null }), tool("t2", "Read", "a", { ts: null, ended: null })])).toBe("Worked · 2 tool calls");
   });
 });

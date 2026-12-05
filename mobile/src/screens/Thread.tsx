@@ -346,15 +346,15 @@ function BgSheet({ client, paneId, items, ready, onClose }: { client: DesktopCli
   );
 }
 
-/** Where the turn ended, as the desktop's "Worked for…" divider. */
-function EndMark({ pane }: { pane: Pane }) {
+/** A turn that stopped with an error, and when. */
+function ErrorMark({ pane }: { pane: Pane }) {
   useTick(30_000);
   const when = ago(pane.updatedAt) === "now" ? "just now" : `${ago(pane.updatedAt)} ago`;
   return (
-    <div className="end-mark" data-status={pane.status}>
+    <div className="end-mark">
       <span>
-        <Icon name={pane.status === "done" ? "check" : "alert"} size={11} />
-        {pane.status === "done" ? "Finished" : "Stopped with an error"} · {when}
+        <Icon name="alert" size={11} />
+        Stopped with an error · {when}
       </span>
     </div>
   );
@@ -769,7 +769,7 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
           )}
           {pane && working && !hasLiveGroup && <WorkingRow pane={pane} current={current} thinking={thinking} />}
           {pane && background.length > 0 && <Background items={background} />}
-          {pane && !working && (pane.status === "done" || pane.status === "error") && messages.length > 0 && <EndMark pane={pane} />}
+          {pane && !working && pane.status === "error" && messages.length > 0 && <ErrorMark pane={pane} />}
         </div>
       </div>
 

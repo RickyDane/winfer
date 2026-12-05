@@ -101,14 +101,12 @@ pub enum Item {
     Notice { key: String, text: String, error: bool },
     /// Context handed off from one model/backend to another within the same conversation.
     Handoff { key: String, from_model: String, from_actual: Option<String>, to_model: String },
-    /// Total time the agent worked since the last user message, shown under its last response.
-    Worked { key: String, ms: u64 },
 }
 
 impl Item {
     pub fn key(&self) -> &str {
         match self {
-            Item::User { key, .. } | Item::Text { key, .. } | Item::Reasoning { key, .. } | Item::Tool { key, .. } | Item::Notice { key, .. } | Item::Handoff { key, .. } | Item::Worked { key, .. } => key,
+            Item::User { key, .. } | Item::Text { key, .. } | Item::Reasoning { key, .. } | Item::Tool { key, .. } | Item::Notice { key, .. } | Item::Handoff { key, .. } => key,
         }
     }
 }
@@ -647,27 +645,6 @@ impl CodeState {
                         *streaming = false;
                     }
                 }
-                // Follow-up turns without a new user message (queued steers, background task
-                // wake-ups) add up into one total under the latest response.
-                let last_user = find_last(&self.items, |i| matches!(i, Item::User { .. }));
-                let mut ms = self.turn_started.map_or(0, |s| now_ms().saturating_sub(s));
-                let mut idx = 0;
-                self.items.retain(|i| {
-                    let drop = match i {
-                        Item::Worked { ms: m, .. } if last_user.is_none_or(|l| idx >= l) => {
-                            ms += m;
-                            true
-                        }
-                        _ => false,
-                    };
-                    idx += 1;
-                    !drop
-                });
-                // Dropped rows sit after the user's message, so its index is unchanged.
-                let worked = self.items[last_user.map_or(0, |i| i + 1)..].iter().any(|i| matches!(i, Item::Text { .. } | Item::Tool { .. } | Item::Reasoning { .. }));
-                if worked && ms > 0 {
-                    self.items.push(Item::Worked { key: key(), ms });
-                }
                 self.busy = false;
                 self.approvals.clear();
             }
@@ -1012,33 +989,6 @@ mod tests {
         assert_eq!(s.outbox.last().unwrap().json()["text"], "fix @api\n\n[winfer] @api = workspace api");
         assert_eq!(without_note("fix @api\n\n[winfer] The user mentioned these workspaces (…):\n- @api = x".into()), "fix @api");
         assert_eq!(without_note("plain".into()), "plain");
-    }
-
-    #[test]
-    fn a_turn_adds_up_the_time_worked() {
-        let mut s = CodeState::default();
-        s.submit("hi", &[], None);
-        s.apply(Ev::TurnStart);
-        s.turn_started = Some(now_ms() - 2000);
-        s.apply(ev(json!({ "type": "text", "id": "a", "text": "hello" })));
-        s.apply(Ev::TurnDone);
-        let worked: Vec<_> = s.items.iter().filter(|i| matches!(i, Item::Worked { .. })).collect();
-        assert_eq!(worked.len(), 1);
-        // A follow-up turn merges into the same row.
-        s.apply(Ev::TurnStart);
-        s.apply(ev(json!({ "type": "text", "id": "b", "text": "more" })));
-        s.apply(Ev::TurnDone);
-        assert_eq!(s.items.iter().filter(|i| matches!(i, Item::Worked { .. })).count(), 1);
-        assert!(!s.busy);
-    }
-
-    #[test]
-    fn a_turn_without_output_shows_no_worked_row() {
-        let mut s = CodeState::default();
-        s.submit("hi", &[], None);
-        s.apply(Ev::TurnStart);
-        s.apply(Ev::TurnDone);
-        assert!(!s.items.iter().any(|i| matches!(i, Item::Worked { .. })));
     }
 
     #[test]

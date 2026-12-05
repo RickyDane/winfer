@@ -27,7 +27,7 @@ import { useCodeWeb } from "./styles";
 import { bgNoteTitle, parseBgNote, type BgNote } from "./bgNote";
 import { modelName } from "./names";
 import { elapsed } from "../usage/toolStats";
-import { buildDisplayRows, describeStep, fmtWorkedFor, groupDurationMs, summarizeGroup } from "./workGroup";
+import { buildDisplayRows, describeStep, summarizeGroup } from "./workGroup";
 
 const TOOL_ICONS: Record<string, typeof Bot> = {
   Read: FileText,
@@ -296,8 +296,6 @@ const Reasoning = memo(function Reasoning({ item }: { item: Extract<Item, { kind
   );
 });
 
-const fmtWorked = fmtWorkedFor;
-
 function renderItem(it: Item, dark: boolean) {
   switch (it.kind) {
     case "user":
@@ -308,12 +306,6 @@ function renderItem(it: Item, dark: boolean) {
       return <Reasoning key={it.key} item={it} />;
     case "tool":
       return <ToolCard key={it.key} item={it} />;
-    case "worked":
-      return (
-        <div key={it.key} className="cw-worked cw-enter">
-          <span>{fmtWorked(it.ms)}</span>
-        </div>
-      );
     case "notice":
       return <NoticeRow key={it.key} item={it} />;
   }
@@ -323,24 +315,18 @@ const WorkGroupRow = memo(function WorkGroupRow({
   items,
   start,
   end,
-  workedMs,
   active,
   dark,
 }: {
   items: Item[];
   start: number;
   end: number;
-  workedMs: number | null;
   active: boolean;
   dark: boolean;
 }) {
   const [open, setOpen] = useState(false);
 
   const summary = useMemo(() => summarizeGroup(items, start, end), [items, start, end]);
-  const durationMs = useMemo(
-    () => groupDurationMs(items, start, end, workedMs),
-    [items, start, end, workedMs],
-  );
 
   let headContent: ReactNode;
   if (active) {
@@ -354,10 +340,9 @@ const WorkGroupRow = memo(function WorkGroupRow({
   } else {
     const count = summary.toolCount || summary.stepCount;
     const unit = summary.toolCount ? (count === 1 ? "tool call" : "tool calls") : count === 1 ? "step" : "steps";
-    const label = durationMs != null ? fmtWorkedFor(durationMs) : `Worked · ${count} ${unit}`;
     headContent = (
       <>
-        <span className="cw-work-label">{label}</span>
+        <span className="cw-work-label">{`${count} ${unit}`}</span>
         <ChevronRight size={14} className={clsx("cw-chev", open && "open")} />
       </>
     );
@@ -669,7 +654,6 @@ export const Transcript = memo(function Transcript({ dark }: { dark: boolean }) 
                   items={items}
                   start={row.start}
                   end={row.end}
-                  workedMs={row.workedMs}
                   active={row.active}
                   dark={dark}
                 />

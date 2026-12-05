@@ -1,5 +1,5 @@
 // Compacted tool call grouping and step descriptions — port of native-gpui's
-// `code_view.rs` (`build_display_rows`, `describe_step`, `group_duration_ms`, `elapsed`).
+// `code_view.rs` (`build_display_rows`, `describe_step`).
 import { useSyncExternalStore } from "react";
 import type { Message } from "../protocol";
 
@@ -13,36 +13,6 @@ export type DisplayRow =
   | { kind: "msg"; msg: Message }
   | { kind: "tools"; key: string; msgs: Message[] }
   | { kind: "work-group"; key: string; msgs: Message[]; active: boolean; thinking: boolean };
-
-/** Mirrors `code_view.rs::elapsed`. */
-export function elapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
-  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
-}
-
-/** Mirrors `code_view.rs::group_duration_ms`. Uses `ts`..`ended` when present, else `ts` span. */
-export function groupDurationMs(msgs: Message[]): number | null {
-  let minStart = Number.POSITIVE_INFINITY;
-  let maxEnd = 0;
-  for (const m of msgs) {
-    if (m.ts && m.ts > 0) minStart = Math.min(minStart, m.ts);
-    if (m.ended && m.ended > 0) maxEnd = Math.max(maxEnd, m.ended);
-  }
-  if (minStart < Number.POSITIVE_INFINITY && maxEnd >= minStart) {
-    return Math.max(maxEnd - minStart, 1000);
-  }
-  // Fallback when transcripts only carry start timestamps (e.g. Claude/Codex session files).
-  let maxTs = 0;
-  for (const m of msgs) {
-    if (m.ts && m.ts > 0) maxTs = Math.max(maxTs, m.ts);
-  }
-  if (minStart < Number.POSITIVE_INFINITY && maxTs > minStart) {
-    return Math.max(maxTs - minStart, 1000);
-  }
-  return null;
-}
 
 function truncateChars(s: string, max: number): string {
   const clean = s.trim().replace(/\s+/g, " ");
@@ -228,12 +198,9 @@ export function buildDisplayRows(
   return { rows, hasLiveGroup };
 }
 
-/** Label for a finished compacted work group: `"Worked for 12s · 4 tool calls"` or `"Worked · 4 tool calls"`. */
+/** Label for a finished compacted work group: `"4 tool calls"`. */
 export function workGroupSummary(msgs: Message[]): string {
-  const count = msgs.length;
-  const unit = count === 1 ? "tool call" : "tool calls";
-  const ms = groupDurationMs(msgs);
-  return ms !== null ? `Worked for ${elapsed(Math.max(ms, 1000))} · ${count} ${unit}` : `Worked · ${count} ${unit}`;
+  return `${msgs.length} ${msgs.length === 1 ? "tool call" : "tool calls"}`;
 }
 
 /* ---------- Phone-side preference (defaults to desktop's compactTools setting) ---------- */

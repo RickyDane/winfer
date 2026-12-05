@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Item } from "./store";
-import { buildDisplayRows, describeStep, fmtWorkedFor, groupDurationMs, summarizeGroup } from "./workGroup";
+import { buildDisplayRows, describeStep, summarizeGroup } from "./workGroup";
 
 const user = (key: string): Item => ({ kind: "user", key, text: "hi", at: 1 });
 const text = (key: string, streaming = false): Item => ({ kind: "text", key, text: "hello", streaming });
@@ -24,7 +24,6 @@ const tool = (key: string, ok?: boolean, started = 1000, ended?: number): Item =
   ended,
 });
 const notice = (key: string): Item => ({ kind: "notice", key, text: "note", tone: "info" });
-const worked = (key: string, ms: number): Item => ({ kind: "worked", key, ms });
 
 describe("buildDisplayRows", () => {
   it("shows a Working row right after a user message while busy", () => {
@@ -40,11 +39,11 @@ describe("buildDisplayRows", () => {
     const rows = buildDisplayRows(items, true, true);
     expect(rows).toEqual([
       { kind: "item", index: 0, key: "u1" },
-      { kind: "work", key: "wg-r1", start: 1, end: 4, workedMs: null, active: true },
+      { kind: "work", key: "wg-r1", start: 1, end: 4, active: true },
     ]);
   });
 
-  it("settles the work group and absorbs Worked once final text arrives and turn completes", () => {
+  it("settles the work group once final text arrives and turn completes", () => {
     const items: Item[] = [
       user("u1"),
       reason("r1", false, 1000, 2000),
@@ -52,12 +51,11 @@ describe("buildDisplayRows", () => {
       text("a1"),
       tool("t2", true, 4000, 8000),
       text("a2"),
-      worked("w1", 92_000),
     ];
     const rows = buildDisplayRows(items, false, true);
     expect(rows).toEqual([
       { kind: "item", index: 0, key: "u1" },
-      { kind: "work", key: "wg-r1", start: 1, end: 4, workedMs: 92_000, active: false },
+      { kind: "work", key: "wg-r1", start: 1, end: 4, active: false },
       { kind: "item", index: 5, key: "a2" },
     ]);
   });
@@ -69,12 +67,11 @@ describe("buildDisplayRows", () => {
       tool("t2", true, 2000, 3000),
       notice("n1"),
       text("a2"),
-      worked("w1", 5000),
     ];
     const rows = buildDisplayRows(items, false, true);
     expect(rows).toEqual([
       { kind: "item", index: 0, key: "u1" },
-      { kind: "work", key: "wg-t1", start: 1, end: 2, workedMs: 5000, active: false },
+      { kind: "work", key: "wg-t1", start: 1, end: 2, active: false },
       { kind: "item", index: 3, key: "n1" },
       { kind: "item", index: 4, key: "a2" },
     ]);
@@ -87,24 +84,9 @@ describe("buildDisplayRows", () => {
   });
 });
 
-describe("groupDurationMs & fmtWorkedFor & summarizeGroup", () => {
-  it("formats durations cleanly", () => {
-    expect(fmtWorkedFor(400)).toBe("Worked for 1s");
-    expect(fmtWorkedFor(12_000)).toBe("Worked for 12s");
-    expect(fmtWorkedFor(92_000)).toBe("Worked for 1m 32s");
-    expect(fmtWorkedFor(204_000)).toBe("Worked for 3m 24s");
-    expect(fmtWorkedFor(3_720_000)).toBe("Worked for 1h 02m");
-  });
-
-  it("uses explicit workedMs first, then item timestamps, and returns null for restored items", () => {
-    const live: Item[] = [tool("t1", true, 1000, 2500), tool("t2", false, 2500, 5000)];
-    expect(groupDurationMs(live, 0, 1, 9000)).toBe(9000);
-    expect(groupDurationMs(live, 0, 1, null)).toBe(4000);
-
-    const restored: Item[] = [tool("t1", true, 0, 0)];
-    expect(groupDurationMs(restored, 0, 0, null)).toBeNull();
-
-    const summary = summarizeGroup(live, 0, 1);
+describe("summarizeGroup & describeStep", () => {
+  it("counts tools and failures and keeps the last step", () => {
+    const summary = summarizeGroup([tool("t1", true, 1000, 2500), tool("t2", false, 2500, 5000)], 0, 1);
     expect(summary.toolCount).toBe(2);
     expect(summary.failedCount).toBe(1);
     expect(summary.lastStep?.key).toBe("t2");
