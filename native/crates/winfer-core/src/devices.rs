@@ -206,6 +206,14 @@ pub fn call(client: &str, msg: &Value, out: Out, link: Link) -> Result<Value, St
             }
             .map(|_| Value::Null)
         }
+        "shutdown" => {
+            let device = s(msg, "device");
+            match msg["platform"].as_str() {
+                Some("ios") => ios_sim::shutdown(&device),
+                _ => android::stop_emulator(&device),
+            }
+            .map(|_| Value::Null)
+        }
         "attach" => attach(client, &stream, msg, out, link),
         "detach" => {
             let gone = STREAMS.lock().remove(&key(client, &stream));
