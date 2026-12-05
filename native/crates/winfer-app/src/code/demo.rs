@@ -194,6 +194,18 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             }
             steps.push((400, Ev(json!({ "type": "text", "id": "ha1", "text": "Three tasks are under way:\n\n- **Task 2**: CSV export is the bigger one, so it has its own orchestrator and three agents.\n- Task 1: the login flake is a one-agent fix.\n- Task 3 runs on mac-studio and is ready to merge.\n\nTask 2 needs you: its orchestrator asks what the export should include." }))));
             steps.push((200, Ev(json!({ "type": "turn_done" }))));
+            // App events, two at a time, so they show as rows rather than one folded summary.
+            for (i, (event, reply)) in [
+                ("[winfer] Task 1 (web): **Root cause found**: the login test races the session cookie. A fix is on its branch and CI is running it 20 times.\r", "[silent]"),
+                ("[winfer] Task 3 (mac-studio/core): tokio is at 1.48 and all `deprecations` are fixed. 412 tests pass; ready to merge.\r", "Task 3 is ready to merge."),
+                ("[winfer] Task 2 (web): ## Export decision\n\nShould Export include only the filtered rows, the whole report, or ask every time?\r", "Task 2 needs your decision."),
+                ("[winfer] Task 4 · web/3 (Codex) hit an error: hdiutil says Resource busy; a rerun started.\r", "That's a flaky bundle step; I'm watching the rerun."),
+            ].into_iter().enumerate() {
+                steps.push((300, Type(event)));
+                steps.push((200, Ev(json!({ "type": "turn_start" }))));
+                steps.push((100, Ev(json!({ "type": "text", "id": format!("he{i}"), "text": reply }))));
+                steps.push((100, Ev(json!({ "type": "turn_done" }))));
+            }
         }
         "home-orch" => {
             steps.truncate(2);

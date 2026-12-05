@@ -5,7 +5,7 @@
 use crate::ui::code_view::spinner;
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Shown, Stage, TaskMode, home_settings};
-use super::home_nav::{self, Refs, Who};
+use super::home_nav::{self, Refs, RowStatus, TaskInfo, Who};
 use super::menu::{MenuChoice, MenuItem};
 use super::sidebar::{card_bg, monogram_tile};
 use super::*;
@@ -155,7 +155,20 @@ impl Root {
         if cfg!(debug_assertions) && self.home.tasks.iter().any(|t| t.machine.as_deref() == Some(DEMO_PEER)) {
             machines.push("mac-studio".into());
         }
-        Refs { tasks, machines }
+        let info = self.home.tasks.iter().map(|t| TaskInfo {
+            number: t.number,
+            title: if t.name.is_empty() { t.goal.lines().map(home_nav::one_line).find(|l| !l.is_empty()).unwrap_or_default() } else { t.name.clone() },
+            workspace: t.workspace.clone(),
+            provider: t.agent.clone(),
+            model: t.model.clone(),
+            status: match t.stage {
+                Stage::Planning | Stage::Running | Stage::Checking => RowStatus::Running,
+                Stage::NeedsYou => RowStatus::NeedsYou,
+                Stage::Failed => RowStatus::Failed,
+                Stage::Ready | Stage::Merged | Stage::Cancelled => RowStatus::Ready,
+            },
+        }).collect();
+        Refs { tasks, machines, info }
     }
 
     fn render_home_chat(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {

@@ -127,6 +127,41 @@ pub fn task_waiting(title: &str, askers: &[Asker], needs_you: Option<&str>) -> V
 pub struct Refs {
     pub tasks: Vec<u32>,
     pub machines: Vec<String>,
+    /// What its event rows show about each task.
+    pub info: Vec<TaskInfo>,
+}
+
+/// The status word of an event row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowStatus {
+    Running,
+    Ready,
+    Handled,
+    NeedsYou,
+    Failed,
+}
+
+impl RowStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Ready => "Ready",
+            Self::Handled => "Handled",
+            Self::NeedsYou => "Needs you",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskInfo {
+    pub number: u32,
+    /// Its short name, else its goal.
+    pub title: String,
+    pub workspace: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub status: RowStatus,
 }
 
 impl Refs {
@@ -433,7 +468,7 @@ mod tests {
     }
 
     fn refs() -> Refs {
-        Refs { tasks: vec![1, 2, 12], machines: vec!["mac-studio".into(), "hetzner-01".into(), "mac".into()] }
+        Refs { tasks: vec![1, 2, 12], machines: vec!["mac-studio".into(), "hetzner-01".into(), "mac".into()], ..Default::default() }
     }
 
     #[test]
