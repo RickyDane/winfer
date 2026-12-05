@@ -2527,11 +2527,25 @@ impl BrowserPanel {
             cx.stop_propagation();
             return;
         }
-        if self.context_menu.is_some() && event.keystroke.key == "escape" {
-            self.context_menu = None;
-            cx.notify();
-            cx.stop_propagation();
-            return;
+        if let Some(menu) = &mut self.context_menu {
+            let key = event.keystroke.key.as_str();
+            let mut handled = true;
+            match key {
+                "escape" => self.context_menu = None,
+                "down" => menu.step(1),
+                "up" => menu.step(-1),
+                "enter" | "space" => match menu.active_action() {
+                    Some(action) => self.run_context_action(action, cx),
+                    None => self.context_menu = None,
+                },
+                _ => handled = false,
+            }
+            if handled {
+                self.menu_keys.insert(key.to_string());
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
         }
         let m = event.keystroke.modifiers;
         if self.picking && event.keystroke.key == "escape" {
@@ -2628,7 +2642,7 @@ impl BrowserPanel {
             .unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 if this.active().is_some_and(|(w, t)| *w == workspace && t.id == tab) {
-                    this.context_menu = Some(ContextMenu { workspace, tab, at: position, page: (x, y), info: probe });
+                    this.context_menu = Some(ContextMenu { workspace, tab, at: position, page: (x, y), info: probe, active: None, scroll: ScrollHandle::new() });
                     cx.notify();
                 }
             });
@@ -2761,14 +2775,20 @@ impl BrowserPanel {
         .detach();
     }
 
-    fn render_context_menu(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_context_menu(&self, c: Colors, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
         Some(context_menu::render_context_menu(
             menu,
-            self.panel_bounds,
+            window.viewport_size(),
             c,
             cx,
             |this, action, _, cx| this.run_context_action(action, cx),
+            |this, i, cx| {
+                if let Some(m) = this.context_menu.as_mut().filter(|m| m.active != Some(i)) {
+                    m.active = Some(i);
+                    cx.notify();
+                }
+            },
             |this, cx| {
                 this.swallowed = true;
                 this.context_menu = None;
@@ -3629,7 +3649,7 @@ impl Render for BrowserPanel {
             self.context_menu = None;
         }
         let select_menu = self.render_select_menu(rect, c, cx);
-        let context_menu = self.render_context_menu(c, cx);
+        let context_menu = self.render_context_menu(c, window, cx);
         let dialog = self.render_dialog(c, window, cx);
         let find_bar = self.render_find(c, cx);
         let cursor = self.render_cursor(rect, c);
