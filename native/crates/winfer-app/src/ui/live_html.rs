@@ -77,6 +77,8 @@ struct Pane {
     failed: bool,
     /// The transcript's bounds (last frame's: the list is borrowed while its rows lay out).
     viewport: Bounds<Pixels>,
+    /// Whether the pane's transcript was laid out since the window's last `sweep`.
+    rendered: bool,
 }
 
 thread_local! {
@@ -154,7 +156,34 @@ pub(super) fn end_frame(pane: EntityId) {
             pane.pages.retain(|_, l| l.seen == frame || l.visible);
         }
         pane.frame += 1;
+        pane.rendered = true;
     });
+}
+
+/// Panes whose transcript wasn't laid out since the last sweep (another session, workspace or
+/// Home is shown instead); clears the marks for the next frame.
+fn unrendered(panes: &mut HashMap<EntityId, Pane>) -> Vec<EntityId> {
+    let gone = panes.iter().filter(|(_, p)| !p.rendered).map(|(id, _)| *id).collect();
+    panes.values_mut().for_each(|p| p.rendered = false);
+    gone
+}
+
+/// Called once per window frame after every pane: a native webview isn't part of GPUI's tree, so
+/// a page whose chat isn't drawn anymore would stay on screen over whatever replaced it.
+pub(crate) fn sweep() {
+    PANES.with(|p| {
+        let mut p = p.borrow_mut();
+        for id in unrendered(&mut p) {
+            if let Some(pane) = p.get_mut(&id) {
+                pane.pages.values_mut().for_each(|live| apply(live, None));
+            }
+        }
+    });
+}
+
+/// The chat view is gone: its pages' webviews are dropped (removed from the window).
+pub(crate) fn forget(pane: EntityId) {
+    PANES.with(|p| p.borrow_mut().remove(&pane));
 }
 
 fn apply(live: &mut Live, at: Option<(Bounds<Pixels>, f32)>) {
@@ -214,9 +243,24 @@ fn build(page: &str, list: ListState, window: &mut Window, cx: &mut App) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{wry_placement_changed, wry_rect};
+    use super::{Pane, unrendered, wry_placement_changed, wry_rect};
+    use gpui_kit::EntityId;
+    use std::collections::HashMap;
     use gpui_kit::{Bounds, point, px, size};
     use wry::dpi;
+
+    #[test]
+    fn unrendered_reports_panes_not_laid_out_since_last_sweep() {
+        let (a, b) = (EntityId::from(1u64), EntityId::from(2u64));
+        let mut panes = HashMap::new();
+        panes.insert(a, Pane { rendered: true, ..Default::default() });
+        panes.insert(b, Pane::default());
+        assert_eq!(unrendered(&mut panes), vec![b]);
+        // Marks reset: a pane not laid out in the next frame is reported too.
+        let mut next = unrendered(&mut panes);
+        next.sort();
+        assert_eq!(next, vec![a, b]);
+    }
 
     #[test]
     fn wry_rect_covers_fractional_bounds_and_clamps_minimum_size() {
