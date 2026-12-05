@@ -1,0 +1,134 @@
+//! The badge on a sidebar agent tile: the logo of the model the session runs on right now.
+
+use super::*;
+use crate::code::names::{backend_of, model_name};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Family {
+    Claude,
+    OpenAi,
+    Gemini,
+    MiniMax,
+    Grok,
+    Muse,
+    Cursor,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ModelBadge {
+    pub family: Family,
+    /// The full name, for tooltips ("Claude Sonnet 5.5").
+    pub name: String,
+}
+
+/// The badge for a pane's model. `current`: what its chat reports running; `chosen`: the model it
+/// was set to. None when neither is known, which includes an agent CLI on its own default.
+pub(super) fn model_badge(provider: &str, current: Option<&str>, chosen: Option<&str>) -> Option<ModelBadge> {
+    let model = [current, chosen].into_iter().flatten().map(str::trim).find(|m| !m.is_empty() && *m != "default")?;
+    if provider == "shell" {
+        return None;
+    }
+    // A CLI's own model id ("opus") belongs to that CLI's backend.
+    let spec = match backend_of(model) {
+        Some(_) => model.to_string(),
+        None if provider != "winfer" && backend_of(provider).is_some() => format!("{provider}/{model}"),
+        None => model.to_string(),
+    };
+    // A backend alone names no model.
+    if backend_of(&spec).is_some_and(|(id, _)| id == spec) {
+        return None;
+    }
+    let mut name = model_name(&spec, None).replace("Minimax", "MiniMax");
+    let family = family(&spec, &name);
+    if family == Family::Claude && !name.starts_with("Claude") {
+        name = format!("Claude {name}");
+    }
+    Some(ModelBadge { family, name })
+}
+
+/// Who makes the model: by its name first (Antigravity also serves Claude), else by its backend.
+fn family(spec: &str, name: &str) -> Family {
+    let text = format!("{} {name}", spec.rsplit('/').next().unwrap_or(spec)).to_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).collect();
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    if has(&["claude", "opus", "sonnet", "haiku", "fable", "mythos"]) {
+        Family::Claude
+    } else if has(&["o1", "o3", "o4", "codex"]) || words.iter().any(|w| w.starts_with("gpt")) {
+        Family::OpenAi
+    } else if has(&["gemini"]) {
+        Family::Gemini
+    } else if has(&["minimax"]) {
+        Family::MiniMax
+    } else if has(&["grok"]) {
+        Family::Grok
+    } else {
+        match backend_of(spec).map(|(id, _)| id) {
+            Some("claude") => Family::Claude,
+            Some("codex" | "chatgpt") => Family::OpenAi,
+            Some("agy") => Family::Gemini,
+            Some("muse") => Family::Muse,
+            Some("cursor") => Family::Cursor,
+            _ => Family::Other,
+        }
+    }
+}
+
+/// The 15px disc in the model maker's colour, ringed by `ring` (what the row sits on).
+pub(super) fn disc(c: Colors, family: Family, ring: Hsla) -> Div {
+    let hex = crate::theme::hex;
+    let dark = hex("#151515");
+    let (fill, file) = match family {
+        Family::Claude => (hex("#d97757"), Some("claude")),
+        // Near-white would vanish on a light sidebar: inverted there.
+        Family::OpenAi => (hex(if c.light { "#1f1f1f" } else { "#e6e6e6" }), Some("openai")),
+        Family::Gemini => (hex("#5b8def"), Some("agy")),
+        Family::MiniMax => (hex("#f2545b"), None),
+        Family::Grok => (hex(if c.light { "#1f1f1f" } else { "#e6e6e6" }), Some("grok")),
+        Family::Muse => (hex("#fb7185"), Some("muse")),
+        Family::Cursor => (hex("#a0a0ff"), Some("cursor")),
+        Family::Other => (hex("#7ee787"), Some("local")),
+    };
+    let glyph = if c.light && matches!(family, Family::OpenAi | Family::Grok) { hex("#ffffff") } else { dark };
+    let inner = div().size(px(15.0)).rounded_full().bg(fill).flex().items_center().justify_center();
+    let inner = match file {
+        Some(f) => inner.child(svg().path(SharedString::from(format!("providers/{f}.svg"))).size(px(9.0)).flex_shrink_0().text_color(glyph)),
+        None => inner.text_size(px(9.5)).line_height(px(11.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(glyph).child("M"),
+    };
+    div().size(px(19.0)).rounded_full().bg(ring).flex().items_center().justify_center().child(inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Family, model_badge};
+
+    fn badge(provider: &str, current: Option<&str>, chosen: Option<&str>) -> Option<(Family, String)> {
+        model_badge(provider, current, chosen).map(|b| (b.family, b.name))
+    }
+
+    #[test]
+    fn models_map_to_their_maker_and_full_name() {
+        for (spec, family, name) in [
+            ("claude/sonnet", Family::Claude, "Claude Sonnet 5.5"),
+            ("agy/claude-opus-4-6-thinking", Family::Claude, "Claude Opus 4.6"),
+            ("codex/gpt-6.1-sol-fast", Family::OpenAi, "GPT 6.1 Sol"),
+            ("agy/gemini-4-neon", Family::Gemini, "Gemini 4 Neon"),
+            ("local/MiniMax-M4", Family::MiniMax, "MiniMax M4"),
+            ("local/@openrouter/minimax/minimax-m4", Family::MiniMax, "MiniMax M4"),
+            ("local/qwen3.8-27b", Family::Other, "Qwen3.8 27b"),
+        ] {
+            assert_eq!(badge("winfer", Some(spec), None), Some((family, name.to_string())), "{spec}");
+        }
+    }
+
+    #[test]
+    fn the_current_model_wins_and_unknown_or_default_shows_none() {
+        assert_eq!(badge("winfer", Some("claude/sonnet"), Some("local/minimax-m4")).unwrap().0, Family::Claude);
+        assert_eq!(badge("winfer", Some(""), Some("local/minimax-m4")).unwrap().0, Family::MiniMax);
+        assert_eq!(badge("claude", None, None), None, "the CLI's default");
+        assert_eq!(badge("winfer", None, Some("local")), None);
+        assert_eq!(badge("shell", None, Some("opus")), None);
+        assert_eq!(badge("claude", None, Some("opus")), Some((Family::Claude, "Claude Opus 5.5".into())));
+        assert_eq!(badge("codex", None, Some("gpt-6-luna")).unwrap().0, Family::OpenAi);
+    }
+}

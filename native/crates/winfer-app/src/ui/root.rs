@@ -57,6 +57,8 @@ mod plugins;
 mod menu;
 #[path = "title_swap.rs"]
 mod title_swap;
+#[path = "model_badge.rs"]
+mod model_badge;
 #[path = "sidebar.rs"]
 mod sidebar;
 #[path = "pane_header.rs"]
