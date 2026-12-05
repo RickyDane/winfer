@@ -12,6 +12,7 @@ use base64::Engine as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use openh264::decoder::Decoder;
@@ -134,7 +135,12 @@ struct Device {
     pick: Pick,
     name: String,
     detail: String,
+    /// What shuts it down (an emulator or simulator); a physical device can't be.
+    stop: Option<Stop>,
 }
+
+/// An emulator or simulator to shut down: `devices.rs`'s platform and device.
+type Stop = (&'static str, String);
 
 /// The panel's two pickers.
 #[derive(Clone, Copy, PartialEq)]
@@ -157,6 +163,7 @@ struct Choice {
     name: String,
     detail: String,
     on: bool,
+    stop: Option<Stop>,
 }
 
 /// The picker that is open.
@@ -279,6 +286,9 @@ pub struct AndroidPanel {
     /// `devices.rs` lists by machine (this machine's: only its simulators).
     lists: HashMap<Option<String>, Result<Value, String>>,
     hosted: Option<Hosted>,
+    /// Devices being shut down, by machine and id: not mirrored. True once that succeeded, until
+    /// a list no longer has them (one read before may still do).
+    stopping: HashMap<(Option<String>, String), bool>,
     /// Machines whose device list is being read.
     listing: HashSet<Option<String>>,
     /// What computer each machine is (None: this one), for its icon; no value while asking or
@@ -508,7 +518,7 @@ impl AndroidPanel {
             }
         });
         let machine = state.read(cx).rest.get("deviceMachine").and_then(Value::as_str).map(str::to_string);
-        Self { state, visible: false, status: None, starting: None, error: None, mirror: None, machine, lists: HashMap::new(), hosted: None, listing: HashSet::new(), forms: HashMap::new(), restart: 0, latest: Default::default(), shown: None, area: Bounds::default(), press: None, touching: false, last_move: None, scroll_pending: None, last_scroll: None, phone: false, phone_press: None, focus: cx.focus_handle(), combo: None, dismissed: None, _poll: poll }
+        Self { state, visible: false, status: None, starting: None, error: None, mirror: None, machine, lists: HashMap::new(), hosted: None, stopping: HashMap::new(), listing: HashSet::new(), forms: HashMap::new(), restart: 0, latest: Default::default(), shown: None, area: Bounds::default(), press: None, touching: false, last_move: None, scroll_pending: None, last_scroll: None, phone: false, phone_press: None, focus: cx.focus_handle(), combo: None, dismissed: None, _poll: poll }
     }
 
     /// Reads the device list of `machine` (None: this machine's adb devices and simulators).
@@ -526,6 +536,10 @@ impl AndroidPanel {
                         if let Some(ios) = ios {
                             this.lists.insert(None, Ok(json!({"ios": ios})));
                         }
+                        if let Ok(status) = &status {
+                            this.status = Some(status.clone());
+                        }
+                        this.forget_stopped(&None);
                         this.on_status(status, cx);
                     });
                 }
@@ -534,7 +548,11 @@ impl AndroidPanel {
                     let list = if up { connect_devices::call(Some(&peer), "list", json!({})).await } else { Err(format!("{} is offline.", crate::connect::peer_name(&peer).unwrap_or_else(|| "That machine".into()))) };
                     let _ = this.update(cx, |this, cx| {
                         this.listing.remove(&Some(peer.clone()));
-                        this.lists.insert(Some(peer), list);
+                        let listed = list.is_ok();
+                        this.lists.insert(Some(peer.clone()), list);
+                        if listed {
+                            this.forget_stopped(&Some(peer));
+                        }
                         this.sync_device(cx);
                         cx.notify();
                     });
@@ -596,9 +614,13 @@ impl AndroidPanel {
 
     /// The selected machine's devices that can be mirrored.
     fn picks(&self) -> Vec<Device> {
+        self.picks_of(&self.machine)
+    }
+
+    fn picks_of(&self, machine: &Option<String>) -> Vec<Device> {
         let mut out = Vec::new();
-        let list = self.lists.get(&self.machine).and_then(|l| l.as_ref().ok());
-        let android: Vec<Value> = match &self.machine {
+        let list = self.lists.get(machine).and_then(|l| l.as_ref().ok());
+        let android: Vec<Value> = match machine {
             None => self.ready(),
             Some(_) => list.iter().flat_map(|l| l["android"]["devices"].as_array().into_iter().flatten()).filter(|d| d["state"] == "device").cloned().collect(),
         };
@@ -607,19 +629,70 @@ impl AndroidPanel {
             let model = d["model"].as_str().unwrap_or_default().to_string();
             let detail = if d["emulator"] == true { format!("Emulator · {serial}") } else { serial.clone() };
             let name = if model.is_empty() { serial.clone() } else { model.clone() };
-            let pick = match &self.machine {
+            let stop = (d["emulator"] == true).then(|| ("android", serial.clone()));
+            let pick = match machine {
                 None => Pick::Local(serial),
                 Some(m) => Pick::Hosted { machine: Some(m.clone()), platform: "android", id: serial, name: model },
             };
-            out.push(Device { pick, name, detail });
+            out.push(Device { pick, name, detail, stop });
         }
         for d in list.iter().flat_map(|l| l["ios"]["devices"].as_array().into_iter().flatten()).filter(|d| d["booted"] == true) {
             let name = d["name"].as_str().unwrap_or_default().to_string();
             let detail = format!("Simulator · {}", d["runtime"].as_str().unwrap_or("iOS"));
-            let pick = Pick::Hosted { machine: self.machine.clone(), platform: "ios", id: d["udid"].as_str().unwrap_or_default().to_string(), name: name.clone() };
-            out.push(Device { pick, name, detail });
+            let udid = d["udid"].as_str().unwrap_or_default().to_string();
+            let pick = Pick::Hosted { machine: machine.clone(), platform: "ios", id: udid.clone(), name: name.clone() };
+            out.push(Device { pick, name, detail, stop: Some(("ios", udid)) });
         }
         out
+    }
+
+    fn is_stopping(&self, id: &str) -> bool {
+        self.stopping.contains_key(&(self.machine.clone(), id.to_string()))
+    }
+
+    /// Drops the shut-down devices `machine`'s new list no longer has.
+    fn forget_stopped(&mut self, machine: &Option<String>) {
+        let listed: HashSet<String> = self.picks_of(machine).iter().map(|d| d.pick.id().to_string()).collect();
+        self.stopping.retain(|(m, id), done| m != machine || !*done || listed.contains(id));
+    }
+
+    /// The selected machine's devices that can be shut down and aren't already being.
+    fn stoppable(&self) -> Vec<Stop> {
+        self.picks().into_iter().filter_map(|d| d.stop).filter(|(_, id)| !self.is_stopping(id)).collect()
+    }
+
+    /// Stops mirroring the devices, shuts them down and reads the list again.
+    fn shut_down(&mut self, devices: Vec<Stop>, cx: &mut Context<Self>) {
+        self.error = None;
+        let machine = self.machine.clone();
+        for (_, id) in &devices {
+            self.stopping.insert((machine.clone(), id.clone()), false);
+        }
+        // Moves the mirror off a device before it goes away.
+        self.sync_device(cx);
+        for (platform, id) in devices {
+            let machine = machine.clone();
+            cx.spawn(async move |this, cx| {
+                let result = connect_devices::call(machine.as_deref(), "shutdown", json!({"platform": platform, "device": id})).await;
+                let _ = this.update(cx, |this, cx| {
+                    let key = (machine.clone(), id.clone());
+                    match result {
+                        Ok(_) => {
+                            this.stopping.insert(key, true);
+                        }
+                        Err(e) => {
+                            this.stopping.remove(&key);
+                            this.error = Some(format!("Couldn't shut down {id}: {e}"));
+                            this.sync_device(cx);
+                        }
+                    }
+                    this.refresh(machine, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     /// Shown or hidden with the side panel's Android tab: the mirror only runs while on screen.
@@ -665,7 +738,8 @@ impl AndroidPanel {
 
     /// The device shown: the one picked last on this machine, else the first.
     fn current(&self, cx: &App) -> Option<Device> {
-        let picks = self.picks();
+        let mut picks = self.picks();
+        picks.retain(|d| !self.is_stopping(d.pick.id()));
         let rest = &self.state.read(cx).rest;
         let saved = rest.get("devicePick").filter(|p| p["machine"].as_str() == self.machine.as_deref()).and_then(|p| p["id"].as_str());
         let saved = saved.or(if self.machine.is_none() { rest.get("androidSerial").and_then(Value::as_str) } else { None });
@@ -1231,7 +1305,6 @@ impl AndroidPanel {
         }
         body.child(avds)
             .when(!off.is_empty(), |b| b.child(div().text_color(c.subtle).child("iOS Simulators")).child(div().id("sims").max_h(px(240.0)).overflow_y_scroll().child(sims)))
-            .when_some(self.error.clone(), |d, e| d.child(div().text_color(c.danger).child(e)))
     }
 
     fn render_mirror(&mut self, label: String, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -1383,14 +1456,18 @@ impl AndroidPanel {
                 let form = self.forms.get(&machine).and_then(Option::as_deref);
                 // This machine's name isn't its computer's: only what it said picks its icon.
                 let icon = machine_icon(form, if machine.is_some() { &name } else { "" }, machine.as_ref().is_some_and(|m| servers.contains(m)));
-                Choice { on: self.machine == machine, target: Target::Machine(machine), icon, name, detail: String::new() }
+                Choice { on: self.machine == machine, target: Target::Machine(machine), icon, name, detail: String::new(), stop: None }
             })
             .collect()
     }
 
     fn device_choices(&self, cx: &App) -> Vec<Choice> {
         let current = self.current(cx).map(|d| d.pick);
-        self.picks().into_iter().map(|d| Choice { on: current.as_ref() == Some(&d.pick), target: Target::Device(d.pick), icon: Icon::new(IconName::Smartphone), name: d.name, detail: d.detail }).collect()
+        self.picks().into_iter().map(|d| {
+            let stopping = self.is_stopping(d.pick.id());
+            let detail = if stopping { "Shutting down…".to_string() } else { d.detail };
+            Choice { on: current.as_ref() == Some(&d.pick), target: Target::Device(d.pick), icon: Icon::new(IconName::Smartphone), name: d.name, detail, stop: d.stop.filter(|_| !stopping) }
+        }).collect()
     }
 
     /// A picker's rows that match its search.
@@ -1495,7 +1572,7 @@ impl AndroidPanel {
             list = list.child(div().px_2().py_3().text_center().text_color(c.subtle).child(format!("No {what} matches “{}”", query.trim())));
         }
         for (i, choice) in found.into_iter().enumerate() {
-            let Choice { target, icon, name, detail, on } = choice;
+            let Choice { target, icon, name, detail, on, stop } = choice;
             list = list.child(div().id(("device-combo-option", i)).flex().flex_shrink_0().items_center().gap_2().rounded_md().px_2().py_1p5().cursor_pointer()
                 .when(i == cursor, |d| d.bg(c.hover))
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
@@ -1509,7 +1586,15 @@ impl AndroidPanel {
                 .child(div().flex_1().min_w_0().flex().flex_col()
                     .child(div().truncate().text_color(c.fg).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(name))
                     .when(!detail.is_empty(), |d| d.child(div().truncate().text_size(px(10.0)).text_color(c.subtle).child(detail))))
-                .when(on, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).flex_shrink_0().text_color(c.accent))));
+                .when(on, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).flex_shrink_0().text_color(c.accent)))
+                .when_some(stop, |d, stop| d.child(div().id(("device-stop", i)).flex_shrink_0().rounded_sm().p_1().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.app).text_color(c.danger))
+                    .tooltip(|window, cx| Tooltip::new("Shut down").build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // Not a pick of the row.
+                        cx.stop_propagation();
+                        this.shut_down(vec![stop.clone()], cx);
+                    }))
+                    .child(Icon::new(IconName::Power).size(px(13.0))))));
         }
         let search = div().flex().items_center().gap_2().h(px(34.0)).px_2p5().border_b_1().border_color(c.edge)
             .child(Icon::new(IconName::Search).size(px(13.0)).flex_shrink_0().text_color(c.subtle))
@@ -1541,7 +1626,11 @@ impl AndroidPanel {
                 this.close_combo(window, cx);
             }))
             .child(search)
-            .child(list);
+            .child(list)
+            .when(which == Combo::Device && self.stoppable().len() > 1, |d| d.child(div().id("device-stop-all").flex().flex_shrink_0().items_center().gap_2().px_3().py_2().border_t_1().border_color(c.edge).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.danger))
+                .on_click(cx.listener(|this, _, _, cx| this.shut_down(this.stoppable(), cx)))
+                .child(Icon::new(IconName::Power).size(px(13.0)))
+                .child("Shut down all")));
         combo.child(deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1().child(panel))).with_priority(10))
     }
 
@@ -1586,7 +1675,15 @@ impl Render for AndroidPanel {
             Some(d) => self.render_mirror(d.name, c, window, cx),
             None => self.render_empty(c, cx),
         };
-        div().size_full().flex().flex_col().child(top).child(body)
+        let error = self.error.clone().map(|e| div().flex().flex_shrink_0().items_start().gap_2().px_3().py_1().text_xs().text_color(c.danger)
+            .child(div().flex_1().min_w_0().child(e))
+            .child(div().id("device-error-close").rounded_sm().p_0p5().cursor_pointer().hover(move |d| d.bg(c.hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.error = None;
+                    cx.notify();
+                }))
+                .child(Icon::new(IconName::X).size(px(12.0)))));
+        div().size_full().flex().flex_col().child(top).children(error).child(body)
     }
 }
 
@@ -1694,6 +1791,38 @@ mod tests {
         click(vcx, 95.0);
         assert!(!is_open(vcx));
         assert_eq!(current(vcx).as_deref(), Some("Pixel 9"));
+    }
+
+    #[gpui_kit::test]
+    fn only_emulators_and_simulators_shut_down_and_arent_mirrored_meanwhile(cx: &mut gpui_kit::TestAppContext) {
+        use super::AndroidPanel;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+        use serde_json::json;
+
+        cx.update(gpui_kit::init);
+        let (panel, vcx) = cx.add_window_view(|_, cx| {
+            let app = cx.new(|_| AppState::new());
+            let mut panel = AndroidPanel::new(app, cx);
+            panel.status = Some(json!({"devices": [
+                {"serial": "emulator-5554", "model": "A", "state": "device", "emulator": true},
+                {"serial": "R58", "model": "Phone", "state": "device", "emulator": false},
+            ]}));
+            panel.lists.insert(None, Ok(json!({"ios": {"devices": [{"udid": "S1", "name": "S1", "booted": true}]}})));
+            panel
+        });
+        vcx.update(|_, cx| panel.update(cx, |p, cx| {
+            assert_eq!(p.stoppable(), [("android", "emulator-5554".to_string()), ("ios", "S1".to_string())]);
+            p.stopping.insert((None, "emulator-5554".into()), true);
+            assert_eq!(p.current(cx).map(|d| d.name).as_deref(), Some("Phone"));
+            assert_eq!(p.stoppable().len(), 1);
+            // Still listed: kept. Gone from the list: forgotten, so it can start again.
+            p.forget_stopped(&None);
+            assert!(p.is_stopping("emulator-5554"));
+            p.status = Some(json!({"devices": []}));
+            p.forget_stopped(&None);
+            assert!(!p.is_stopping("emulator-5554"));
+        }));
     }
 
     #[test]

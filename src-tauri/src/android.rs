@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -22,28 +22,59 @@ use crate::env::{login_env, no_window};
 /// The longest side of the mirrored video; keeps the stream light and decoding fast.
 const MAX_SIDE: u32 = 1280;
 
-/// adb from PATH, else the Android SDK's platform-tools (ANDROID_HOME, or the default SDK folder).
-fn sdk_dir() -> Option<PathBuf> {
-    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Some(dir) = login_env().get(var).filter(|d| !d.is_empty()) {
-            return Some(PathBuf::from(dir));
-        }
-    }
-    let home = dirs::home_dir()?;
+/// SDK folders other than ANDROID_HOME and ANDROID_SDK_ROOT: Android Studio's default and
+/// Homebrew's `android-commandlinetools`.
+fn default_sdk_dirs() -> Vec<PathBuf> {
     let default = if cfg!(target_os = "macos") {
-        home.join("Library/Android/sdk")
+        dirs::home_dir().map(|h| h.join("Library/Android/sdk"))
     } else if cfg!(windows) {
-        dirs::data_local_dir()?.join("Android").join("Sdk")
+        dirs::data_local_dir().map(|d| d.join("Android").join("Sdk"))
     } else {
-        home.join("Android/Sdk")
+        dirs::home_dir().map(|h| h.join("Android/Sdk"))
     };
-    default.exists().then_some(default)
+    let mut out: Vec<PathBuf> = default.into_iter().collect();
+    if cfg!(target_os = "macos") {
+        out.extend(["/opt/homebrew/share/android-commandlinetools", "/usr/local/share/android-commandlinetools"].map(PathBuf::from));
+    }
+    out
 }
 
+/// The SDK set with `flutter config --android-sdk`. Asked once: flutter is slow to start.
+fn flutter_sdk() -> Option<PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let flutter = crate::env::launcher("flutter")?;
+        let mut cmd = Command::new(flutter.program);
+        no_window(&mut cmd).args(flutter.args).args(["config", "--machine"]).envs(login_env());
+        parse_flutter_sdk(&String::from_utf8_lossy(&run(cmd).ok()?))
+    })
+    .clone()
+}
+
+/// `flutter config --machine` prints JSON, sometimes after a notice.
+fn parse_flutter_sdk(text: &str) -> Option<PathBuf> {
+    let json = text.get(text.find('{')?..=text.rfind('}')?)?;
+    let config: serde_json::Value = serde_json::from_str(json).ok()?;
+    config["android-sdk"].as_str().filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+
+/// The first SDK that has `sub/exe`: ANDROID_HOME, ANDROID_SDK_ROOT, `defaults`, then Flutter's.
+fn find_in_sdks(sub: &str, exe: &str, var: impl Fn(&str) -> Option<String>, defaults: Vec<PathBuf>, flutter: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    let inside = |dir: PathBuf| Some(dir.join(sub).join(exe)).filter(|p| p.is_file());
+    ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+        .into_iter()
+        .filter_map(|name| var(name).filter(|d| !d.is_empty()).map(PathBuf::from))
+        .chain(defaults)
+        .find_map(inside)
+        .or_else(|| flutter().and_then(inside))
+}
+
+/// `name` from the login shell's PATH, else from an Android SDK. GUI apps don't inherit the
+/// shell's environment, so PATH and the variables come from `env.rs`.
 fn tool(name: &str, sub: &str) -> Option<PathBuf> {
     crate::env::find_command(name).or_else(|| {
         let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-        Some(sdk_dir()?.join(sub).join(exe)).filter(|p| p.exists())
+        find_in_sdks(sub, &exe, crate::env::env_var, default_sdk_dirs(), flutter_sdk)
     })
 }
 
@@ -173,6 +204,30 @@ pub fn start_avd(name: &str, headless: bool) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.spawn().map(|_| ()).map_err(|e| format!("couldn't start the emulator: {e}"))
+}
+
+/// Shuts down a running emulator and waits until adb no longer lists it. Physical devices are
+/// refused. Blocking.
+pub fn stop_emulator(serial: &str) -> Result<(), String> {
+    if !serial.starts_with("emulator-") {
+        return Err("Only emulators can be shut down.".into());
+    }
+    let mut cmd = adb(Some(serial))?;
+    cmd.args(["emu", "kill"]);
+    // The emulator's console answers "KO: …" with a successful exit code.
+    let answer = String::from_utf8_lossy(&run(cmd)?).into_owned();
+    if let Some(refused) = answer.lines().find(|l| l.starts_with("KO")) {
+        return Err(refused.to_string());
+    }
+    for _ in 0..40 {
+        let mut cmd = adb(None)?;
+        cmd.args(["devices", "-l"]);
+        if !parse_devices(&String::from_utf8_lossy(&run(cmd)?)).iter().any(|d| d.serial == serial) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err(format!("{serial} is still running."))
 }
 
 /// Physical screen size, from `wm size` ("Physical size: 1080x2400", maybe an override).
@@ -352,6 +407,52 @@ pub async fn android_input(serial: String, input: Input) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An SDK folder in `root` holding `platform-tools/adb`.
+    fn sdk(root: &std::path::Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("platform-tools")).unwrap();
+        std::fs::write(dir.join("platform-tools/adb"), "").unwrap();
+        dir
+    }
+
+    #[test]
+    fn looks_through_sdks_in_order() {
+        let root = std::env::temp_dir().join(format!("winfer-sdk-test-{}", std::process::id()));
+        let [home, sdk_root, default, brew, flutter] = ["home", "root", "default", "brew", "flutter"].map(|n| sdk(&root, n));
+        let find = |vars: &[(&str, &PathBuf)], defaults: &[&PathBuf], with_flutter: bool| {
+            find_in_sdks(
+                "platform-tools",
+                "adb",
+                |name| vars.iter().find(|(n, _)| *n == name).map(|(_, d)| d.to_string_lossy().into_owned()),
+                defaults.iter().map(|d| (*d).clone()).collect(),
+                || with_flutter.then(|| flutter.clone()),
+            )
+        };
+        let adb = |dir: &PathBuf| Some(dir.join("platform-tools").join("adb"));
+        let vars = [("ANDROID_SDK_ROOT", &sdk_root), ("ANDROID_HOME", &home)];
+        assert_eq!(find(&vars, &[&default, &brew], true), adb(&home));
+        assert_eq!(find(&vars[..1], &[&default, &brew], true), adb(&sdk_root));
+        assert_eq!(find(&[], &[&default, &brew], true), adb(&default));
+        // A folder without the tool is passed over, also one a variable names.
+        let empty = root.join("empty");
+        assert_eq!(find(&[("ANDROID_HOME", &empty)], &[&empty, &brew], true), adb(&brew));
+        assert_eq!(find(&[], &[&empty], true), adb(&flutter));
+        assert_eq!(find(&[], &[&empty], false), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reads_flutters_sdk() {
+        assert_eq!(parse_flutter_sdk("Notice\n{\n  \"android-sdk\": \"/sdk\"\n}\n"), Some(PathBuf::from("/sdk")));
+        assert_eq!(parse_flutter_sdk("{}"), None);
+        assert_eq!(parse_flutter_sdk(""), None);
+    }
+
+    #[test]
+    fn only_emulators_are_shut_down() {
+        assert!(stop_emulator("R58M12ABCDE").is_err());
+    }
 
     #[test]
     fn parses_adb_devices() {
