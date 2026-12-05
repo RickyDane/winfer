@@ -1054,8 +1054,8 @@ impl Root {
                         }
                         items.splice(0..1, first);
                         items.push(MenuItem::Separator);
-                        // The agent's menu already reveals the worktree.
-                        items.extend(this.task_menu(&menu_task, None, cx).into_iter().filter(|i| !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree"))));
+                        // The agent's menu already reveals the worktree, and "Open pane" shows it in its workspace.
+                        items.extend(this.task_menu(&menu_task, None, cx).into_iter().filter(|i| !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree") || label == "Show in its workspace")));
                         items
                     }
                     None => {
