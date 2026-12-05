@@ -1662,6 +1662,7 @@ mod tests {
         assert_eq!(task_row_title(&t), "Summarize quizzy");
         (t.name, t.goal) = (String::new(), String::new());
         assert_eq!(task_row_title(&t), "Task 1");
+        assert_eq!(task_swap_key("t1"), "task:t1", "its rename animation never clashes with a pane's");
     }
 
     #[test]
