@@ -448,14 +448,16 @@ fn tone_color(tone: RingTone, c: Colors) -> Hsla {
     }
 }
 
-/// A task's ring, as big as `RING`.
-const RING: f32 = 30.0;
+/// A task's ring, `RING` across, centred in a column as wide as `RING_COLUMN` so task rows line up
+/// with the session rows.
+const RING: f32 = 22.0;
+const RING_COLUMN: f32 = 30.0;
+const RING_STROKE: f32 = 1.75;
 
 /// An arc of a circle, in turns clockwise from the top.
 fn paint_arc(window: &mut Window, center: Point<Pixels>, radius: f32, start: f32, sweep: f32, color: Hsla) {
-    const STROKE: f32 = 2.5;
     let steps = ((sweep * 64.0).ceil() as usize).max(2);
-    let mut path = PathBuilder::stroke(px(STROKE));
+    let mut path = PathBuilder::stroke(px(RING_STROKE));
     for i in 0..=steps {
         let angle = (start + sweep * i as f32 / steps as f32 - 0.25) * std::f32::consts::TAU;
         let p = point(center.x + px(radius * angle.cos()), center.y + px(radius * angle.sin()));
@@ -473,7 +475,7 @@ fn task_ring_view(ring: TaskRing, spin: bool, id: SharedString, c: Colors) -> Di
     // `turn`: where the circling arc starts. Under it the progress is dimmed, so it shows.
     let arcs = move |turn: Option<f32>| {
         canvas(|_, _, _| {}, move |bounds, _, window, _| {
-            let (center, radius) = (bounds.center(), (RING - 3.5) / 2.0);
+            let (center, radius) = (bounds.center(), (RING - RING_STROKE) / 2.0);
             paint_arc(window, center, radius, 0.0, 1.0, c.border_strong.opacity(0.6));
             paint_arc(window, center, radius, 0.0, progress, if turn.is_some() { color.opacity(0.45) } else { color });
             if let Some(t) = turn {
@@ -488,13 +490,13 @@ fn task_ring_view(ring: TaskRing, spin: bool, id: SharedString, c: Colors) -> Di
     } else {
         layer.child(arcs(None)).into_any_element()
     };
-    let icon = |name: IconName| Icon::new(name).size(px(13.0)).text_color(color).into_any_element();
+    let icon = |name: IconName| Icon::new(name).size(px(10.5)).text_color(color).into_any_element();
     let glyph = match ring.icon {
-        RingIcon::Working => icon(IconName::Sparkle),
+        RingIcon::Working => svg().path("providers/winfer.svg").size(px(11.0)).text_color(color).into_any_element(),
         // The icon set has no bare exclamation mark: a bar over a dot.
-        RingIcon::Attention => div().flex().flex_col().items_center().gap(px(2.0))
-            .child(div().w(px(2.5)).h(px(7.0)).rounded_full().bg(color))
-            .child(div().size(px(2.5)).rounded_full().bg(color))
+        RingIcon::Attention => div().flex().flex_col().items_center().gap(px(1.5))
+            .child(div().w(px(1.75)).h(px(5.5)).rounded_full().bg(color))
+            .child(div().size(px(1.75)).rounded_full().bg(color))
             .into_any_element(),
         RingIcon::Ready => icon(IconName::Check),
         RingIcon::Failed => icon(IconName::X),
@@ -504,7 +506,8 @@ fn task_ring_view(ring: TaskRing, spin: bool, id: SharedString, c: Colors) -> Di
         RingIcon::Cancelled => icon(IconName::Ban),
         RingIcon::Idle => icon(IconName::Minus),
     };
-    div().relative().size(px(RING)).flex_shrink_0().flex().items_center().justify_center().child(layer).child(glyph)
+    let ring = div().relative().size(px(RING)).flex().items_center().justify_center().child(layer).child(glyph);
+    div().w(px(RING_COLUMN)).flex_shrink_0().flex().justify_center().child(ring)
 }
 
 /// The most agent logos a task row shows before "+N".
@@ -561,7 +564,7 @@ const TREE_INDENT: f32 = 24.0;
 /// The pane column's gap between rows (`gap_0p5`), which the line bridges.
 const TREE_GAP: f32 = 2.0;
 /// Where the line runs: under a task row's ring (row padding 6 + half of it)…
-const TREE_X_TASK: f32 = 6.0 + RING / 2.0;
+const TREE_X_TASK: f32 = 6.0 + RING_COLUMN / 2.0;
 /// …and under the "Other agents" icon (row padding 8 + half its 12px icon).
 const TREE_X_OTHER: f32 = 8.0 + 6.0;
 
