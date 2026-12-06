@@ -274,7 +274,7 @@ export type PhoneMsg =
 
 export type BrowserOp = "state" | "tabs" | "install" | "select" | "watch" | "unwatch" | "input" | "newTab" | "closeTab" | "navigate" | "history";
 export type AndroidOp = "state" | "watch" | "unwatch" | "select" | "startAvd" | "startSim" | "touch" | "scroll" | "key" | "text";
-export type FilesOp = "docs" | "list" | "read" | "write" | "comment" | "open" | "close";
+export type FilesOp = "docs" | "list" | "read" | "write" | "comment" | "open" | "close" | "download_stat" | "download_chunk";
 
 /** `panel.get`: a workspace's terminals (its side terminal first, then its terminal panes). */
 export interface PanelInfo {
@@ -347,12 +347,32 @@ export interface FileEntry {
   name: string;
   dir: boolean;
   size: number;
+  /** Last change (ms since the epoch); older desktops leave it out. */
+  modified?: number | null;
 }
 
-export type FileData =
+/** `files.call` `download_stat`: what a download is before its bytes come. */
+export interface DownloadStat {
+  name: string;
+  size: number;
+  mime: string;
+  modified?: number | null;
+}
+
+/** `files.call` `download_chunk` (`offset`, `len` ≤ 256 KB): standard base64 bytes from `offset`. */
+export interface DownloadChunk {
+  data: string;
+  offset: number;
+  size: number;
+  eof: boolean;
+}
+
+/** `readOnly`: a paired machine's file (the phone can't edit those). */
+export type FileData = (
   | { path: string; kind: "text" | "markdown"; text: string; size: number; modified: number }
   | { path: string; kind: "image"; mime: string; data: string; size: number; modified: number }
-  | { path: string; kind: "binary" | "large"; size: number; modified: number };
+  | { path: string; kind: "binary" | "large"; size: number; modified: number }
+) & { readOnly?: boolean };
 
 /** Streamed to the phone (no `id`): terminal output and panel frames. */
 export type StreamMsg =

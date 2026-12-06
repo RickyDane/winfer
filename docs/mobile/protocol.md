@@ -155,10 +155,15 @@ and arrows work), `text {text}`.
 Files ops (only paths in a workspace's folder or its agents' worktrees, or open in the viewer): `docs {workspaceId}` →
 `{root, docs, groups, active}` (every file open in the viewer, as `groups: [{id, name, docs, here}]` by project — this
 workspace's first, then the others and "Other files" — and `docs` all of them in that order), `list {workspaceId, dir?}` → `{root, dir, entries: [{name, dir,
-size}]}`, `read {path}` → `{path, kind: text|markdown|image|binary|large, text? | mime + data (base64)?, size, modified}`
+size, modified?}]}`, `read {path}` → `{path, kind: text|markdown|image|binary|large, text? | mime + data (base64)?, size, modified}`
 (text up to 400 KB, images up to 480 KB), `write {path, text, expected}` → `{modified}` (refused when the file changed
 since `expected`), `comment {path, afterLine, body, expected}` (adds `<!-- @user: body -->` after the line), `open {path}`
-(in the desktop's viewer, without switching its panel), `close {path}`.
+(in the desktop's viewer, without switching its panel), `close {path}`, `download_stat {path}` → `{name, size, mime,
+modified}` (files up to 512 MB), `download_chunk {path, offset, len}` → `{data (base64), offset, size, eof}` (`len` capped
+at 256 KB so a chunk fits a relay frame; the phone saves the reassembled Blob via `<a download>`). Every op sends
+`workspaceId`; for a paired machine's workspace the desktop answers `docs`, `list`, `read` (with `readOnly: true`) and
+downloads over Connect's `file.call` (`list`/`stat`/`read_bytes` with `root`, so that machine rejects `..` and symlink
+escapes too); `write`/`comment` are refused there.
 
 Frames: one watch per phone (watching another replaces it). `panel.frame {feed: browser|android, seq, data (JPEG,
 base64), width, height, workspaceId?, tab?}`: `width`/`height` are the page's viewport in CSS pixels (browser) or the

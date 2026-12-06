@@ -23,7 +23,104 @@ const MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Biggest single range chunk (video streaming).
 const MAX_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
 
+/// Biggest file [`read_range`] serves (downloads stream it in chunks; nothing holds it whole).
+pub const MAX_DOWNLOAD: u64 = 2 * 1024 * 1024 * 1024;
+/// Biggest chunk one [`read_range`] call returns.
+pub const MAX_READ_CHUNK: u64 = MAX_RANGE_CHUNK;
+
 pub const REMOTE_PREFIX: &str = "remote:";
+
+// ---- local file access for navigation and downloads (shared by the desktop viewer and phones) ----
+
+/// What [`stat`] knows about a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileInfo {
+    pub size: u64,
+    /// Last change, in ms since the epoch.
+    pub modified: Option<u64>,
+    pub is_file: bool,
+    pub is_dir: bool,
+}
+
+/// Size, change time and kind of `path` (following symlinks).
+pub fn stat(path: &Path) -> Result<FileInfo, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    Ok(FileInfo { size: meta.len(), modified: modified_ms(&meta), is_file: meta.is_file(), is_dir: meta.is_dir() })
+}
+
+/// Reads at most `len` bytes (capped at [`MAX_READ_CHUNK`]) of file `path` from `offset`; returns
+/// them with the file's total size. Empty at or past the end. Files over [`MAX_DOWNLOAD`] are refused.
+pub fn read_range(path: &Path, offset: u64, len: u64) -> Result<(Vec<u8>, u64), String> {
+    let info = stat(path)?;
+    if !info.is_file {
+        return Err(format!("{} isn't a file", path.display()));
+    }
+    if info.size > MAX_DOWNLOAD {
+        return Err(format!("{} is too big ({} MB; the limit is {} MB)", path.display(), info.size >> 20, MAX_DOWNLOAD >> 20));
+    }
+    read_at(path, offset, len.min(MAX_READ_CHUNK)).map(|(bytes, _, total)| (bytes, total))
+}
+
+/// `path` resolved (symlinks too) if it lies inside `root` (also resolved), else an error: a
+/// symlink pointing out of `root` or `..` segments can't escape it.
+pub fn contained(path: &Path, root: &Path) -> Result<PathBuf, String> {
+    let root = root.canonicalize().map_err(|_| "Outside the workspace".to_string())?;
+    let real = path.canonicalize().map_err(|_| format!("can't open {}", path.display()))?;
+    if real.starts_with(&root) { Ok(real) } else { Err("Outside the workspace".into()) }
+}
+
+/// A file's MIME type from its name (`application/octet-stream` when unknown).
+pub fn mime_for(name: &str) -> &'static str {
+    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "heic" => "image/heic",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "json" => "application/json",
+        "wasm" => "application/wasm",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "js" | "mjs" => "text/javascript",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" | "rs" | "ts" | "tsx" | "py" | "toml" | "yaml" | "yml" | "sh" | "go" | "c" | "h" | "swift" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Up to `want` bytes of `path` from `offset` (clamped to its end): (bytes, start, total size).
+fn read_at(path: &Path, offset: u64, want: u64) -> Result<(Vec<u8>, u64, u64), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    let total = file.metadata().map_err(|e| e.to_string())?.len();
+    let start = offset.min(total);
+    file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(want.min(total - start) as usize);
+    file.take(want).read_to_end(&mut bytes).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    Ok((bytes, start, total))
+}
+
+/// Checks `path` against an optional `root` sent with a request (see [`contained`]).
+fn check_root(path: &Path, root: Option<&str>) -> Result<(), String> {
+    match root {
+        Some(root) => contained(path, &crate::folders::expand(root)).map(|_| ()),
+        None => Ok(()),
+    }
+}
 
 /// Encodes a file on paired machine `peer` as a viewer document key.
 pub fn remote_doc(peer: &str, path: &str) -> String {
@@ -269,8 +366,18 @@ fn git(dir: &Path, args: &[&str]) -> Result<Output, String> {
 pub fn handle(msg: &Value) -> Result<Value, String> {
     let op = msg["op"].as_str().unwrap_or_default();
     match op {
-        "list" => handle_list(msg["path"].as_str().unwrap_or("~")),
-        "stat" => handle_stat(msg["path"].as_str().unwrap_or_default()),
+        "list" => {
+            let path = msg["path"].as_str().unwrap_or("~");
+            check_root(&crate::folders::expand(path), msg["root"].as_str())?;
+            handle_list(path)
+        }
+        "stat" => {
+            let path = msg["path"].as_str().unwrap_or_default();
+            if let Some(root) = msg["root"].as_str() {
+                check_root(&crate::folders::expand(path), Some(root))?;
+            }
+            handle_stat(path)
+        }
         "read_text" => handle_read_text(msg["path"].as_str().unwrap_or_default()),
         "write_text" => handle_write_text(
             msg["path"].as_str().unwrap_or_default(),
@@ -298,7 +405,7 @@ fn handle_list(path: &str) -> Result<Value, String> {
     let dir = crate::folders::expand(path);
     let dir = dir.canonicalize().unwrap_or(dir);
     let read = std::fs::read_dir(&dir).map_err(|e| format!("Can't open {}: {e}", dir.display()))?;
-    let mut entries: Vec<(bool, bool, String, u64, bool)> = read
+    let mut entries: Vec<(bool, bool, String, u64, bool, Option<u64>)> = read
         .filter_map(Result::ok)
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
@@ -310,7 +417,8 @@ fn handle_list(path: &str) -> Result<Value, String> {
             let is_dir = meta.as_ref().map_or_else(|| e.file_type().is_ok_and(|t| t.is_dir()), |m| m.is_dir());
             let size = if is_dir { 0 } else { meta.as_ref().map_or(0, |m| m.len()) };
             let git = is_dir && p.join(".git").exists();
-            Some((is_dir, name.starts_with('.'), name, size, git))
+            let modified = meta.as_ref().and_then(modified_ms);
+            Some((is_dir, name.starts_with('.'), name, size, git, modified))
         })
         .collect();
     // Folders first, then files; non-hidden before hidden; alphabetical.
@@ -327,11 +435,11 @@ fn handle_list(path: &str) -> Result<Value, String> {
         "parent": dir.parent().map(|p| p.to_string_lossy().into_owned()),
         "sep": std::path::MAIN_SEPARATOR_STR,
         "git": dir.join(".git").exists(),
-        "entries": entries.into_iter().map(|(is_dir, _, name, size, git)| {
+        "entries": entries.into_iter().map(|(is_dir, _, name, size, git, modified)| {
             if is_dir {
-                json!({ "name": name, "dir": true, "git": git })
+                json!({ "name": name, "dir": true, "git": git, "modified": modified })
             } else {
-                json!({ "name": name, "dir": false, "size": size })
+                json!({ "name": name, "dir": false, "size": size, "modified": modified })
             }
         }).collect::<Vec<_>>(),
         "truncated": truncated,
@@ -409,11 +517,7 @@ fn handle_read_bytes(path: &str, root: Option<&str>, offset: Option<u64>, len: O
     }
     let p = crate::folders::expand(path);
     if let Some(root) = root {
-        let root_real = crate::folders::expand(root).canonicalize().map_err(|_| "Outside the page's folder".to_string())?;
-        let file_real = p.canonicalize().map_err(|_| format!("can't open {}", p.display()))?;
-        if !file_real.starts_with(&root_real) {
-            return Err("Outside the page's folder".into());
-        }
+        contained(&p, &crate::folders::expand(root)).map_err(|e| if e.starts_with("can't") { e } else { "Outside the page's folder".into() })?;
     }
     let meta = std::fs::metadata(&p).map_err(|e| format!("can't open {}: {e}", p.display()))?;
     if !meta.is_file() {
@@ -423,11 +527,7 @@ fn handle_read_bytes(path: &str, root: Option<&str>, offset: Option<u64>, len: O
     let modified = modified_ms(&meta).unwrap_or(0);
     if let Some(offset) = offset {
         let want = len.unwrap_or(MAX_RANGE_CHUNK).min(MAX_RANGE_CHUNK);
-        let mut file = std::fs::File::open(&p).map_err(|e| format!("can't open {}: {e}", p.display()))?;
-        let start = offset.min(total);
-        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-        let mut bytes = Vec::with_capacity(want.min(total.saturating_sub(start)) as usize);
-        file.take(want).read_to_end(&mut bytes).map_err(|e| format!("can't read {}: {e}", p.display()))?;
+        let (bytes, start, _) = read_at(&p, offset, want)?;
         return Ok(json!({
             "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
             "offset": start,
@@ -705,6 +805,67 @@ mod tests {
         let outside = handle(&json!({ "op": "read_bytes", "path": file.to_string_lossy(), "root": dir.join("sub").to_string_lossy() }));
         assert!(outside.is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_ranges_with_caps_and_stays_contained() {
+        let dir = std::env::temp_dir().join(format!("winfer-read-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ws/sub")).unwrap();
+        let file = dir.join("ws/sub/data.bin");
+        let bytes: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &bytes).unwrap();
+
+        // Chunked reads put the file back together.
+        let mut out = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let (chunk, total) = read_range(&file, offset, 3000).unwrap();
+            assert_eq!(total, 10_000);
+            if chunk.is_empty() {
+                break;
+            }
+            offset += chunk.len() as u64;
+            out.extend(chunk);
+        }
+        assert_eq!(out, bytes);
+        assert!(read_range(&file, 20_000, 10).unwrap().0.is_empty());
+        // A chunk is never bigger than the cap.
+        let big = dir.join("ws/big.bin");
+        std::fs::File::create(&big).unwrap().set_len(MAX_READ_CHUNK + 10).unwrap();
+        assert_eq!(read_range(&big, 0, u64::MAX).unwrap().0.len() as u64, MAX_READ_CHUNK);
+        // Too big for downloads.
+        let huge = dir.join("ws/huge.bin");
+        std::fs::File::create(&huge).unwrap().set_len(MAX_DOWNLOAD + 1).unwrap();
+        assert!(read_range(&huge, 0, 10).unwrap_err().contains("too big"));
+        assert!(read_range(&dir.join("ws"), 0, 10).unwrap_err().contains("isn't a file"));
+
+        let info = stat(&file).unwrap();
+        assert_eq!((info.size, info.is_file, info.is_dir), (10_000, true, false));
+        assert!(info.modified.is_some());
+
+        // Containment: `..` and symlinks out of the root are refused.
+        let root = dir.join("ws");
+        std::fs::write(dir.join("secret.txt"), "nope").unwrap();
+        assert!(contained(&file, &root).is_ok());
+        assert!(contained(&root.join("sub/../../secret.txt"), &root).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("secret.txt"), root.join("escape.txt")).unwrap();
+            std::os::unix::fs::symlink(&dir, root.join("up")).unwrap();
+            assert!(contained(&root.join("escape.txt"), &root).is_err());
+            assert!(contained(&root.join("up/secret.txt"), &root).is_err());
+            let r = handle(&json!({ "op": "read_bytes", "path": root.join("escape.txt").to_string_lossy(), "root": root.to_string_lossy(), "offset": 0, "len": 4 }));
+            assert!(r.is_err());
+            let st = handle(&json!({ "op": "stat", "path": root.join("escape.txt").to_string_lossy(), "root": root.to_string_lossy() }));
+            assert!(st.is_err());
+            let ls = handle(&json!({ "op": "list", "path": root.join("up").to_string_lossy(), "root": root.to_string_lossy() }));
+            assert!(ls.is_err());
+        }
+        assert!(handle(&json!({ "op": "list", "path": root.join("sub").to_string_lossy(), "root": root.to_string_lossy() })).is_ok());
+        assert_eq!(mime_for("Report.PDF"), "application/pdf");
+        assert_eq!(mime_for("noext"), "application/octet-stream");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
