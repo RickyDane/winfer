@@ -95,7 +95,7 @@ other side forgets the pairing).
 
 A peer is a mobile device `connect:<peerId>` to the host's mobile bridge, so every request of
 [docs/mobile/protocol.md](../mobile/protocol.md) works: `panes.get`, `thread.get`, `send`, `approve`, `decline`,
-`interrupt`, `choose`, `config.get`, `models.get`, `pane.set`, `pane.new`, `pane.close`, `usage.get`, with the same
+`interrupt`, `choose`, `config.get`, `models.get`, `pane.set`, `pane.new`, `pane.archive`, `pane.close`, `usage.get`, with the same
 replies. A peer that sent `panes.get` gets the `panes`/`status` pushes the phones get. Panes that are themselves
 other machines' (remote tiles) are left out. `connect.presence {active: true}` tells the other side the user is at this
 machine (sent at most every 20 s while active), so it holds back its notifications for 2 min.
@@ -142,7 +142,7 @@ sealed like all others. Code: `winfer-connect/src/caps.rs`, `winfer-core/src/mem
 `tool.call {id, name, args, caller}` → `tool.result {id, ok, text}`. Hosts (desktops and servers alike) run
 `read_pane`, `send_to_pane`, `spawn_agent` (`args.workspace` = a workspace name, an error if there's none by that name;
 default the first; `model`, `effort`; answers with the new pane's `machine:N`), `list_panes_all` (workspaces and panes
-numbered across all workspaces) and `pane_action {pane, action: approve|decline|interrupt|close}`. `args.pane` is the
+numbered across all workspaces) and `pane_action {pane, action: approve|decline|interrupt|archive|restore|close}`. `args.pane` is the
 host's pane id or a number in the host's own `list_panes_all` order: callers pass the N of `machine:N` through, so
 addresses never depend on a stale mirror. Clients time out after 30 s.
 

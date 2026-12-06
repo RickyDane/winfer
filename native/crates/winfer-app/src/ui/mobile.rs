@@ -673,17 +673,21 @@ impl Root {
             return reply(self.mobile_new_pane(&req, cx));
         }
         // Home's orchestrator isn't a pane of any workspace: it gets one that stands in for it.
-        if req["paneId"] == CONDUCTOR {
+        let pane_id = request_pane_id(&req);
+        if pane_id == Some(CONDUCTOR) {
             if matches!(kind.as_str(), "pane.close") {
                 self.stop_conductor(cx);
                 return reply(json!({ "t": "ack", "ok": true }));
+            }
+            if kind == "pane.archive" {
+                return reply(json!({ "t": "ack", "ok": false, "error": "Home can't be archived." }));
             }
             if let Err(e) = self.conductor(cx) {
                 return reply(json!({ "t": if kind == "thread.get" { "error" } else { "ack" }, "ok": false, "error": e }));
             }
         }
-        let home_pane = (req["paneId"] == CONDUCTOR).then(|| Pane { id: CONDUCTOR.into(), provider: "winfer".into(), title: "Home".into(), ..Default::default() });
-        let pane = home_pane.or_else(|| req["paneId"].as_str().and_then(|id| self.state.read(cx).pane(id).cloned()).filter(|p| p.remote.is_none()));
+        let home_pane = (pane_id == Some(CONDUCTOR)).then(|| Pane { id: CONDUCTOR.into(), provider: "winfer".into(), title: "Home".into(), ..Default::default() });
+        let pane = home_pane.or_else(|| pane_id.and_then(|id| self.state.read(cx).pane(id).cloned()).filter(|p| p.remote.is_none()));
         let Some(pane) = pane else {
             return reply(json!({ "t": if kind == "thread.get" { "error" } else { "ack" }, "ok": false, "error": "That agent is gone." }));
         };
@@ -859,6 +863,12 @@ impl Root {
                 self.execute(Command::Close(target), window, cx);
                 reply(ok);
             }
+            "pane.archive" => {
+                let restore = req["restore"] == true;
+                self.execute(Command::Archive { target, restore }, window, cx);
+                self.mobile_broadcast(&pane.id, true, cx);
+                reply(ok);
+            }
             "bg.stop" => {
                 let id = req["taskId"].as_str().unwrap_or_default();
                 if self.stop_bg_item_by_id(&pane.id, id, cx) {
@@ -1005,6 +1015,10 @@ impl Root {
     }
 }
 
+fn request_pane_id(req: &Value) -> Option<&str> {
+    req["paneId"].as_str().or_else(|| req["pane"].as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::agent_api::{Ask, AskOption, PendingQuestions};
@@ -1083,5 +1097,18 @@ mod tests {
         assert_eq!(winfer.len(), 3);
         assert_eq!(winfer[0]["id"], "claude/opus");
         assert_eq!(model_efforts("codex", None), vec!["default", "low", "medium", "high", "xhigh"]);
+    }
+
+    #[test]
+    fn pane_archive_request_extracts_pane_id_and_signature_tracks_archived() {
+        use super::{Root, request_pane_id};
+
+        assert_eq!(request_pane_id(&serde_json::json!({"t": "pane.archive", "paneId": "p1", "restore": false})), Some("p1"));
+        assert_eq!(request_pane_id(&serde_json::json!({"t": "pane.archive", "pane": "p2", "restore": true})), Some("p2"));
+        assert_eq!(request_pane_id(&serde_json::json!({"t": "pane.archive"})), None);
+
+        let live = serde_json::json!({"id": "p1", "archived": false, "status": "idle", "updatedAt": 1});
+        let archived = serde_json::json!({"id": "p1", "archived": true, "status": "idle", "updatedAt": 2});
+        assert_ne!(Root::signature(&live), Root::signature(&archived));
     }
 }

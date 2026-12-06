@@ -849,6 +849,10 @@ impl Root {
             }
             C::Archive { target, restore } => {
                 let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| self.state.read(cx).pane(&id).cloned()) else { return };
+                if let Some(remote) = pane.remote {
+                    self.remote_archive(&remote.peer, &remote.pane, restore, cx);
+                    return;
+                }
                 if pane.archived != restore {
                     return;
                 }
@@ -868,7 +872,9 @@ impl Root {
             }
             C::ToggleArchiveFocused => {
                 let s = self.state.read(cx);
-                let Some(restore) = s.focused_pane_id.as_deref().and_then(|id| s.pane(id)).map(|p| p.archived) else { return };
+                let Some(restore) = s.focused_pane_id.as_deref().and_then(|id| s.pane(id)).map(|p| {
+                    p.remote.as_ref().and_then(|r| self.remote_pane_archived(r)).unwrap_or(p.archived)
+                }) else { return };
                 self.execute(C::Archive { target: PaneRef::Focused, restore }, window, cx);
             }
             C::InterruptAll => {

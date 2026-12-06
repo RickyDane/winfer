@@ -5,7 +5,7 @@
 use super::commands::{Command, PaneRef};
 use super::menu::MenuItem;
 use super::settings_kit::alpha;
-use super::sidebar::{agent_summary, card_bg, monogram_tile};
+use super::sidebar::{TREE_X_OTHER, agent_summary, card_bg, monogram_tile, tree_child, tree_trunk};
 use super::*;
 use gpui_kit::component::tooltip::Tooltip;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ const NOTIFY_THROTTLE: Duration = Duration::from_secs(5);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const TERM_REQUESTS: [&str; 4] = ["term.attach", "term.in", "term.resize", "term.detach"];
 const TOOL_REQUESTS: [&str; 1] = ["tool.call"];
-const REQUESTS: [&str; 13] = ["panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "usage.get"];
+const REQUESTS: [&str; 14] = ["panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get"];
 
 #[derive(Clone, Debug)]
 pub struct RemotePane {
@@ -264,8 +264,8 @@ pub(super) fn agent_tools() -> Vec<Value> {
             "worktree": {"type": "boolean", "description": "Its own git worktree (default: the workspace's setting); false for commands and chores"},
             "workspace": {"type": "string", "description": "Workspace name on that machine (default: its first)"}
         }, "required": ["machine", "provider"]}}),
-        json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, or close the pane.", "inputSchema": {"type": "object", "properties": {
-            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "close"]}
+        json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, archive or restore it, or close the pane.", "inputSchema": {"type": "object", "properties": {
+            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "archive", "restore", "close"]}
         }, "required": ["pane", "action"]}}),
         json!({"name": "new_remote_workspace", "description": "Open a workspace on a paired machine (server or desktop): an existing folder there (path), or a git repository it clones first (git_url; private ones on a server need its deploy key). Only for project work in a folder that isn't open there yet (or a machine with no workspace); running commands needs no new one. Returns the workspace's name for spawn_remote_agent.", "inputSchema": {"type": "object", "properties": workspace_props(Some(&machine)), "required": ["machine"]}}),
         json!({"name": "remove_remote_workspace", "description": "Remove a workspace from a paired machine: its sessions there close; the folder and worktrees stay.", "inputSchema": {"type": "object", "properties": {"machine": machine, "workspace": {"type": "string", "description": "Workspace name there (list_remote_panes)"}}, "required": ["machine", "workspace"]}}),
@@ -631,7 +631,16 @@ impl Root {
                     loaded: true,
                     server: ServerInfo::parse(&msg["server"]),
                 };
+                let newly_archived: Vec<String> = self.connect.mirrors.get(&peer).map(|prev| {
+                    mirror.panes.iter()
+                        .filter(|p| p.archived && prev.panes.iter().any(|old| old.id == p.id && !old.archived))
+                        .map(|p| p.id.clone())
+                        .collect()
+                }).unwrap_or_default();
                 self.connect.mirrors.insert(peer.clone(), mirror);
+                for pane_id in newly_archived {
+                    self.close_remote_tiles(&peer, &pane_id, cx);
+                }
                 self.open_new_terminals(&peer, window, cx);
                 cx.notify();
             }
@@ -653,15 +662,19 @@ impl Root {
             "status" => {
                 let Some(pane) = RemotePane::parse(&msg["pane"]) else { return };
                 let mirror = self.connect.mirrors.entry(peer.clone()).or_default();
-                let before = mirror.panes.iter().find(|p| p.id == pane.id).map(|p| p.status);
+                let before = mirror.panes.iter().find(|p| p.id == pane.id).map(|p| (p.status, p.archived));
                 match mirror.panes.iter_mut().find(|p| p.id == pane.id) {
                     Some(p) => *p = pane.clone(),
                     None => mirror.panes.push(pane.clone()),
                 }
-                if msg["silent"] != true && before != Some(pane.status) {
+                if msg["silent"] != true && before.map(|(s, _)| s) != Some(pane.status) {
                     self.connect_notify(&peer, &pane, cx);
                 }
-                self.sync_remote_tiles(&peer, &pane, cx);
+                if before.is_some_and(|(_, was)| !was) && pane.archived {
+                    self.close_remote_tiles(&peer, &pane.id, cx);
+                } else {
+                    self.sync_remote_tiles(&peer, &pane, cx);
+                }
                 self.open_new_terminals(&peer, window, cx);
                 cx.notify();
             }
@@ -896,6 +909,37 @@ impl Root {
         let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
         self.connect_request(peer, msg, Some(format!("Couldn't reach {name}")));
         cx.notify();
+    }
+
+    /// Archives or restores a remote pane (`pane.archive`), updating the local mirror optimistically
+    /// and closing any open local tile when archiving.
+    pub(super) fn remote_archive(&mut self, peer: &str, pane: &str, restore: bool, cx: &mut Context<Self>) {
+        let msg = pane_archive_payload(pane, restore);
+        let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+        self.connect_request(peer, msg, Some(format!("Couldn't {} on {name}", if restore { "restore" } else { "archive" })));
+        if let Some(mirror) = self.connect.mirrors.get_mut(peer) {
+            set_mirror_archived(mirror, pane, !restore);
+        }
+        if !restore {
+            self.close_remote_tiles(peer, pane, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes any local remote tiles displaying `(peer, pane)` without closing the pane on its host.
+    fn close_remote_tiles(&mut self, peer: &str, pane: &str, cx: &mut Context<Self>) {
+        let locals: Vec<String> = self.state.read(cx).all_panes()
+            .filter(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane))
+            .map(|p| p.id.clone())
+            .collect();
+        for local in locals {
+            self.close_pane(&local, cx);
+        }
+    }
+
+    /// Whether a remote tile's pane is currently archived in its machine's mirror.
+    pub(super) fn remote_pane_archived(&self, remote: &crate::model::RemoteRef) -> Option<bool> {
+        self.connect.mirrors.get(&remote.peer)?.panes.iter().find(|p| p.id == remote.pane).map(|p| p.archived)
     }
 
     /// Starts a session on a paired machine, in its first (or given) workspace. A plain
@@ -1155,8 +1199,8 @@ impl Root {
                     Ok(r) => r,
                     Err(e) => return Some(ToolOutcome::Done(Err(e))),
                 };
-                if !matches!(a["action"].as_str(), Some("approve" | "decline" | "interrupt" | "close")) {
-                    return Some(ToolOutcome::Done(Err("action is approve, decline, interrupt or close.".into())));
+                if !matches!(a["action"].as_str(), Some("approve" | "decline" | "interrupt" | "archive" | "restore" | "close")) {
+                    return Some(ToolOutcome::Done(Err("action is approve, decline, interrupt, archive, restore or close.".into())));
                 }
                 Some(self.remote_tool(call, &peer, &name, "pane_action", json!({"pane": pane, "action": a["action"]}), &caller, cx))
             }
@@ -1497,14 +1541,20 @@ impl Root {
             };
         }
         if tool == "pane_action" {
-            let kind = match a["action"].as_str().unwrap_or_default() {
-                "approve" => "approve",
-                "decline" => "decline",
-                "interrupt" => "interrupt",
-                "close" => "pane.close",
+            let (kind, restore) = match a["action"].as_str().unwrap_or_default() {
+                "approve" => ("approve", None),
+                "decline" => ("decline", None),
+                "interrupt" => ("interrupt", None),
+                "archive" => ("pane.archive", Some(false)),
+                "restore" => ("pane.archive", Some(true)),
+                "close" => ("pane.close", None),
                 other => return answer(false, format!("Unknown action “{other}”.")),
             };
-            let request = json!({"device": crate::connect::device(peer), "msg": {"t": kind, "paneId": a["pane"], "id": format!("tool-{}", id.as_str().unwrap_or_default())}});
+            let mut msg = json!({"t": kind, "paneId": a["pane"], "id": format!("tool-{}", id.as_str().unwrap_or_default())});
+            if let Some(restore) = restore {
+                msg["restore"] = json!(restore);
+            }
+            let request = json!({"device": crate::connect::device(peer), "msg": msg});
             self.on_mobile_request(&request, window, cx);
             return answer(true, "Done.".into());
         }
@@ -1866,9 +1916,9 @@ impl Root {
                 .child(header.child(top_row).children(summary));
             if !collapsed {
                 let mut rows = div().flex().flex_col().gap_0p5().p_1();
-                if !up && live.is_empty() {
+                if !up && mirror.panes.is_empty() {
                     rows = rows.child(div().px_2().py_1().text_size(px(11.5)).text_color(c.subtle).child(label.clone()));
-                } else if live.is_empty() && mirror.loaded && mirror.workspaces.len() <= 1 {
+                } else if mirror.panes.is_empty() && mirror.loaded && mirror.workspaces.len() <= 1 {
                     rows = rows.child(div().px_2().py_1().text_size(px(11.5)).text_color(c.subtle).child("No sessions"));
                 }
                 // Finished work on that machine waiting to be merged: opens Review at its first.
@@ -1887,6 +1937,7 @@ impl Root {
                 let many_workspaces = mirror.workspaces.len() > 1;
                 for (ws_id, ws_name) in &mirror.workspaces {
                     let panes: Vec<&&RemotePane> = live.iter().filter(|p| &p.workspace_id == ws_id).collect();
+                    let archived: Vec<&RemotePane> = mirror.panes.iter().filter(|p| p.archived && &p.workspace_id == ws_id).collect();
                     // Each workspace folds on its own (click its name).
                     let fold_key = format!("{}/{ws_id}", peer.peer_id);
                     let folded = many_workspaces && !self.connect.expanded.contains(&fold_key);
@@ -1935,6 +1986,34 @@ impl Root {
                         for p in &panes {
                             sessions = sessions.child(self.render_remote_row(&peer.peer_id, p, up, c, cx));
                         }
+                        if !archived.is_empty() {
+                            let archived_key = format!("{}/{ws_id}/archived", peer.peer_id);
+                            let showing = self.connect.expanded.contains(&archived_key);
+                            let tip = if showing { "Hide archived sessions" } else { "Show archived sessions" };
+                            let toggle_archived = archived_key.clone();
+                            sessions = sessions.child(
+                                div().id(SharedString::from(format!("peer-archived-{}-{ws_id}", peer.peer_id)))
+                                    .relative().flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0))
+                                    .text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
+                                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.connect.expanded.remove(&toggle_archived) {
+                                            this.connect.expanded.insert(toggle_archived.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .when(showing, |d| d.child(tree_trunk(TREE_X_OTHER, 0.0, c)))
+                                    .child(Icon::new(IconName::Archive).size(px(12.0)))
+                                    .child(div().flex_1().child(format!("Archived · {}", archived.len())))
+                                    .child(Icon::new(if showing { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0))),
+                            );
+                            if showing {
+                                for (j, p) in archived.iter().enumerate() {
+                                    sessions = sessions.child(tree_child(self.render_remote_row(&peer.peer_id, p, up, c, cx), TREE_X_OTHER, j + 1 == archived.len(), c));
+                                }
+                            }
+                        }
                     }
                     rows = match header {
                         Some(header) => rows.child(div().flex().flex_col().rounded(px(8.0)).border_1()
@@ -1942,7 +2021,7 @@ impl Root {
                             .when(!folded, |d| d.bg(c.panel))
                             .child(header)
                             // Nothing to pad under a closed card, or an empty one of a machine that's offline.
-                            .when(!folded && (up || !panes.is_empty()), |d| d.child(sessions))),
+                            .when(!folded && (up || !panes.is_empty() || !archived.is_empty()), |d| d.child(sessions))),
                         None => rows.child(sessions),
                     };
                 }
@@ -1965,7 +2044,7 @@ impl Root {
         let detail = if pane.status == AgentStatus::NeedsInput { pane.request_text.clone().or(pane.message.clone()) } else { pane.message.clone() }
             .map(|t| t.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string())
             .filter(|t| !t.is_empty());
-        let (menu_peer, menu_pane, menu_status) = (peer.to_string(), pane.id.clone(), pane.status);
+        let (menu_peer, menu_pane, menu_status, menu_archived) = (peer.to_string(), pane.id.clone(), pane.status, pane.archived);
         let (open_peer, open_pane) = (peer.to_string(), pane.id.clone());
         let asking = pane.status == AgentStatus::NeedsInput && pane.request_kind.as_deref() == Some("approval");
         let (approve_peer, approve_pane) = (peer.to_string(), pane.id.clone());
@@ -1985,7 +2064,7 @@ impl Root {
                 }
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                let items = this.remote_pane_menu(&menu_peer, &menu_pane, menu_status);
+                let items = remote_pane_menu(&menu_peer, &menu_pane, menu_status, menu_archived);
                 this.open_menu(e.position, None, items, cx);
             }))
             .child(Self::agent_tile(&pane.id, &pane.provider, pane.status, c))
@@ -2113,19 +2192,39 @@ impl Root {
         }
     }
 
-    fn remote_pane_menu(&self, peer: &str, pane: &str, status: AgentStatus) -> Vec<MenuItem> {
-        let mut items = Vec::new();
-        let action = |label: &str, kind: &'static str| {
-            let (peer, pane) = (peer.to_string(), pane.to_string());
-            MenuItem::run(label, move |this: &mut Root, _window: &mut Window, cx: &mut Context<Root>| this.remote_action(&peer, &pane, kind, None, cx))
-        };
-        if status == AgentStatus::NeedsInput {
-            items.push(action("Approve", "approve"));
-            items.push(action("Decline", "decline"));
-        }
-        items.push(action("Interrupt", "interrupt"));
-        items.push(action("Close on that machine", "pane.close"));
-        items
+}
+
+fn remote_pane_menu(peer: &str, pane: &str, status: AgentStatus, archived: bool) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    let action = |label: &str, kind: &'static str| {
+        let (peer, pane) = (peer.to_string(), pane.to_string());
+        MenuItem::run(label, move |this: &mut Root, _window: &mut Window, cx: &mut Context<Root>| this.remote_action(&peer, &pane, kind, None, cx))
+    };
+    let (arch_peer, arch_pane) = (peer.to_string(), pane.to_string());
+    items.push(MenuItem::run(
+        if archived { "Restore from archive" } else { "Archive" },
+        move |this: &mut Root, _window: &mut Window, cx: &mut Context<Root>| this.remote_archive(&arch_peer, &arch_pane, archived, cx),
+    ));
+    items.push(MenuItem::Separator);
+    if status == AgentStatus::NeedsInput {
+        items.push(action("Approve", "approve"));
+        items.push(action("Decline", "decline"));
+    }
+    items.push(action("Interrupt", "interrupt"));
+    items.push(action("Close on that machine", "pane.close"));
+    items
+}
+
+fn pane_archive_payload(pane: &str, restore: bool) -> Value {
+    json!({"t": "pane.archive", "paneId": pane, "restore": restore})
+}
+
+fn set_mirror_archived(mirror: &mut Mirror, pane: &str, archived: bool) -> bool {
+    if let Some(p) = mirror.panes.iter_mut().find(|p| p.id == pane) {
+        p.archived = archived;
+        true
+    } else {
+        false
     }
 }
 
@@ -2273,6 +2372,50 @@ mod tests {
         assert_eq!(p.provider, "claude");
         assert!(RemotePane::parse(&serde_json::from_str(r#"{"title": "no id"}"#).unwrap()).is_none());
         assert_eq!(parse_status("bogus"), AgentStatus::Idle);
+    }
+
+    #[test]
+    fn remote_archive_menu_payload_and_mirror_update() {
+        use super::{MenuItem, Mirror, REQUESTS, pane_archive_payload, remote_pane_menu, set_mirror_archived};
+
+        assert!(REQUESTS.contains(&"pane.archive"));
+        assert_eq!(pane_archive_payload("p1", false), serde_json::json!({"t": "pane.archive", "paneId": "p1", "restore": false}));
+        assert_eq!(pane_archive_payload("p1", true), serde_json::json!({"t": "pane.archive", "paneId": "p1", "restore": true}));
+
+        let labels = |items: Vec<MenuItem>| -> Vec<&'static str> {
+            items.into_iter().map(|item| match item {
+                MenuItem::Item { label, .. } => Box::leak(label.into_boxed_str()) as &'static str,
+                MenuItem::Choice { label, .. } => Box::leak(label.into_boxed_str()) as &'static str,
+                MenuItem::Separator => "---",
+            }).collect()
+        };
+        assert_eq!(
+            labels(remote_pane_menu("peer-1", "p1", AgentStatus::Idle, false)),
+            vec!["Archive", "---", "Interrupt", "Close on that machine"]
+        );
+        assert_eq!(
+            labels(remote_pane_menu("peer-1", "p1", AgentStatus::NeedsInput, true)),
+            vec!["Restore from archive", "---", "Approve", "Decline", "Interrupt", "Close on that machine"]
+        );
+
+        let pane = RemotePane::parse(&serde_json::json!({
+            "id": "p1", "title": "chat", "workspace": "web", "workspaceId": "w1",
+            "archived": false, "provider": "claude", "status": "idle"
+        })).unwrap();
+        let mut mirror = Mirror {
+            workspaces: vec![("w1".into(), "web".into())],
+            panes: vec![pane],
+            loaded: true,
+            ..Default::default()
+        };
+        assert_eq!(mirror.ordered().len(), 1);
+        assert!(set_mirror_archived(&mut mirror, "p1", true));
+        assert!(mirror.panes[0].archived);
+        assert!(mirror.ordered().is_empty());
+        assert!(set_mirror_archived(&mut mirror, "p1", false));
+        assert!(!mirror.panes[0].archived);
+        assert_eq!(mirror.ordered().len(), 1);
+        assert!(!set_mirror_archived(&mut mirror, "missing", true));
     }
 }
 
