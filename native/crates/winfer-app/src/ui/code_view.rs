@@ -340,7 +340,12 @@ pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool
 /// followed by all of them again when its key is in `expanded`. `ends` holds when turns ended; a
 /// running turn (including what was steered into it) is left as it is.
 pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, ends: &HashMap<String, u64>, expanded: &HashSet<String>) -> Vec<DisplayRow> {
-    let is_user = |r: &DisplayRow| matches!(r, DisplayRow::Item(i) if matches!(items.get(*i), Some(Item::User { .. })));
+    // A turn starts at a user message, or at Home's `Events` row standing in for app messages.
+    let is_user = |r: &DisplayRow| match r {
+        DisplayRow::Item(i) => matches!(items.get(*i), Some(Item::User { .. })),
+        DisplayRow::Events { events, .. } => !events.is_empty(),
+        _ => false,
+    };
     let last_user = items.iter().rposition(|i| matches!(i, Item::User { .. }));
     let mut out = Vec::with_capacity(rows.len());
     let mut rows = rows.into_iter().peekable();
@@ -348,6 +353,10 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
         let user = match &row {
             DisplayRow::Item(i) => match items.get(*i) {
                 Some(Item::User { key, at, .. }) => Some((*i, key, *at)),
+                _ => None,
+            },
+            DisplayRow::Events { events, .. } => match events.last().and_then(|e| items.get(e.0).map(|it| (e.0, it))) {
+                Some((i, Item::User { key, at, .. })) => Some((i, key, *at)),
                 _ => None,
             },
             _ => None,
@@ -373,6 +382,13 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
                 || matches!(item(r), Some(Item::Notice { error: true, .. }))
                 || (answer.is_some_and(|a| j > a) && matches!(item(r), Some(Item::Notice { .. } | Item::Handoff { .. })))
         }).collect();
+        // Charts, pages and images the user asked for stay out of the fold, in place.
+        let visual = |r: &DisplayRow| match r {
+            DisplayRow::Report { .. } => true,
+            DisplayRow::Item(i) => items.get(*i).is_some_and(|it| is_chart(it) || matches!(it, Item::Tool { name, ok, .. } if *ok != Some(false) && crate::code::media::is_media(name))),
+            _ => false,
+        };
+        let stays: Vec<bool> = body.iter().zip(stays).map(|(r, s)| s || visual(r)).collect();
         let (mut folded, mut steps) = (0, 0);
         for (r, _) in body.iter().zip(&stays).filter(|(_, stays)| !**stays) {
             let covered: Vec<usize> = match r {
@@ -381,7 +397,7 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
                 DisplayRow::Report { items, .. } => items.clone(),
                 _ => Vec::new(),
             };
-            folded += covered.len();
+            folded += covered.len().max(matches!(r, DisplayRow::Changes { .. }) as usize);
             steps += covered.iter().filter(|i| matches!(items.get(**i), Some(Item::Tool { .. } | Item::Reasoning { .. }))).count();
         }
         if folded == 0 {
@@ -1382,6 +1398,9 @@ impl CodeView {
         if home {
             rows = super::home_events::fold(items, rows);
             rows = super::home_events::place_changes(items, rows, &self.changes);
+            if compact_tools {
+                rows = collapse_turns(items, rows, busy, turn_ends, &self.flipped);
+            }
         } else {
             rows = collapse_turns(items, rows, busy, turn_ends, &self.flipped);
         }
@@ -4387,6 +4406,25 @@ mod tests {
         let steered = [user("u8"), tool("t1"), text("a1"), user("u9"), tool("t2")];
         assert_eq!(rows(&steered, true, &[]), build_display_rows(&steered, true, true));
         assert_eq!(turn_label(None, 1), "Worked · 1 step");
+
+        // Charts and images stay visible after the row, in order; a turn of only those has no row.
+        let viz = Item::Tool { key: "v1".into(), name: "mcp__winfer__visualize".into(), title: "T".into(), input: serde_json::json!({"blocks": [{"type": "text", "markdown": "x"}]}), output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
+        let img = Item::Tool { key: "i1".into(), name: "mcp__winfer__show_image".into(), title: "p".into(), input: Value::Null, output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
+        let vis = [user("u1"), tool("t1"), viz.clone(), tool("t2"), img.clone(), text("a1")];
+        let out = rows(&vis, false, &[]);
+        assert!(out.iter().any(|r| matches!(r, DisplayRow::Report { .. })) && out.contains(&Row(4)) && out.contains(&Row(5)));
+        assert_eq!(out.iter().filter(|r| matches!(r, DisplayRow::Turn { .. })).count(), 1);
+        assert!(!out.iter().any(|r| matches!(r, DisplayRow::WorkGroup { .. })));
+        assert_eq!(rows(&[user("u1"), viz, img], false, &[]).iter().filter(|r| matches!(r, DisplayRow::Turn { .. })).count(), 0);
+
+        // Home: an app-event turn starts at its `Events` row, which stays; its work folds.
+        let home = [user("u0"), tool("t0"), text("a0"), user("e1"), tool("t1"), text("a1")];
+        let ends: HashMap<String, u64> = [("u0".to_string(), 3000), ("e1".to_string(), 5000)].into();
+        let mut hr = build_display_rows(&home, false, true);
+        hr[3] = DisplayRow::Events { key: "ev-e1".into(), events: vec![(3, false)] };
+        let out = collapse_turns(&home, hr, false, &ends, &HashSet::new());
+        let ev = DisplayRow::Events { key: "ev-e1".into(), events: vec![(3, false)] };
+        assert_eq!(out, vec![Row(0), turn("u0", Some(2000), 1), Row(2), ev, turn("e1", Some(4000), 1), Row(5)]);
     }
 
     #[::core::prelude::v1::test]

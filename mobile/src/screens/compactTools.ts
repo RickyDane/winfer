@@ -243,8 +243,12 @@ export function collapseTurns(rows: DisplayRow[], busy: boolean, expanded: Reado
     body.forEach((r, j) => {
       if (r.kind === "msg" && r.msg.role === "assistant" && !r.msg.report && r.msg.text.trim()) answer = j;
     });
+    // Reports the user asked for stay out of the fold, in place.
     const stays = body.map(
-      (r, j) => j === answer || (answer >= 0 && j > answer && r.kind === "msg" && r.msg.role === "notice"),
+      (r, j) =>
+        j === answer ||
+        (r.kind === "msg" && isReport(r.msg)) ||
+        (answer >= 0 && j > answer && r.kind === "msg" && r.msg.role === "notice"),
     );
     const folded = body.filter((_, j) => !stays[j]).flatMap(rowMsgs);
     if (!folded.length) {
