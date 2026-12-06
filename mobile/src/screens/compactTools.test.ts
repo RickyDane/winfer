@@ -114,6 +114,14 @@ describe("collapseTurns", () => {
     expect(ids(rows(msgs, false, ["turn-u1"]))).toEqual(["u1", "turn-u1", "wg-t1", "a1", "t-t3", "a2"]);
   });
 
+  it("keeps visualize reports out of the fold, in place", () => {
+    const msgs = [done("u1"), tool("t1"), tool("v", "visualize", "T", { report }), tool("t2"), assistant("a1")];
+    const out = rows(msgs);
+    expect(ids(out)).toEqual(["u1", "turn-u1", "v", "a1"]);
+    expect(out[1]).toMatchObject({ steps: 2 });
+    expect(ids(rows([done("u1"), tool("v", "visualize", "T", { report })]))).toEqual(["u1", "v"]);
+  });
+
   it("folds app-event notices before the answer, as in Home", () => {
     const ev: Message = { ...assistant("ev1"), role: "notice", kind: "event", event: "finished" } as Message;
     const msgs = [done("u1"), tool("t1"), ev, assistant("a1")];

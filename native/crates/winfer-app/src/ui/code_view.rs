@@ -382,6 +382,13 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
                 || matches!(item(r), Some(Item::Notice { error: true, .. }))
                 || (answer.is_some_and(|a| j > a) && matches!(item(r), Some(Item::Notice { .. } | Item::Handoff { .. })))
         }).collect();
+        // Charts, pages and images the user asked for stay out of the fold, in place.
+        let visual = |r: &DisplayRow| match r {
+            DisplayRow::Report { .. } => true,
+            DisplayRow::Item(i) => items.get(*i).is_some_and(|it| is_chart(it) || matches!(it, Item::Tool { name, ok, .. } if *ok != Some(false) && crate::code::media::is_media(name))),
+            _ => false,
+        };
+        let stays: Vec<bool> = body.iter().zip(stays).map(|(r, s)| s || visual(r)).collect();
         let (mut folded, mut steps) = (0, 0);
         for (r, _) in body.iter().zip(&stays).filter(|(_, stays)| !**stays) {
             let covered: Vec<usize> = match r {
@@ -4399,6 +4406,16 @@ mod tests {
         let steered = [user("u8"), tool("t1"), text("a1"), user("u9"), tool("t2")];
         assert_eq!(rows(&steered, true, &[]), build_display_rows(&steered, true, true));
         assert_eq!(turn_label(None, 1), "Worked · 1 step");
+
+        // Charts and images stay visible after the row, in order; a turn of only those has no row.
+        let viz = Item::Tool { key: "v1".into(), name: "mcp__winfer__visualize".into(), title: "T".into(), input: serde_json::json!({"blocks": [{"type": "text", "markdown": "x"}]}), output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
+        let img = Item::Tool { key: "i1".into(), name: "mcp__winfer__show_image".into(), title: "p".into(), input: Value::Null, output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
+        let vis = [user("u1"), tool("t1"), viz.clone(), tool("t2"), img.clone(), text("a1")];
+        let out = rows(&vis, false, &[]);
+        assert!(out.iter().any(|r| matches!(r, DisplayRow::Report { .. })) && out.contains(&Row(4)) && out.contains(&Row(5)));
+        assert_eq!(out.iter().filter(|r| matches!(r, DisplayRow::Turn { .. })).count(), 1);
+        assert!(!out.iter().any(|r| matches!(r, DisplayRow::WorkGroup { .. })));
+        assert_eq!(rows(&[user("u1"), viz, img], false, &[]).iter().filter(|r| matches!(r, DisplayRow::Turn { .. })).count(), 0);
 
         // Home: an app-event turn starts at its `Events` row, which stays; its work folds.
         let home = [user("u0"), tool("t0"), text("a0"), user("e1"), tool("t1"), text("a1")];
