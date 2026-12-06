@@ -1,32 +1,130 @@
 // The desktop's Files panel on the phone: the files open in its viewer and the workspace's folders;
 // a file shows rendered (markdown), as numbered lines or as an image, and can be edited, commented
 // on (`<!-- @user: … -->`, as on the desktop) and shown on the desktop.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { DesktopClient } from "../client";
+import { DownloadCancelled, fetchFile, progressOf, saveBlob } from "../download";
 import { go, haptic, panelBack, useClient } from "../hooks";
 import { forMachine } from "../multi";
-import type { FileData, FileEntry, FilesOp } from "../protocol";
+import type { DownloadChunk, DownloadStat, FileData, FileEntry, FilesOp } from "../protocol";
 import { Icon, linkState } from "./common";
+import { SORTS, type SortKey, baseName as base, crumbs, entryMeta, fileIcon, formatSize as size, joinPath, parentOf as parent, relativeTo, samePath, visibleEntries } from "./filesKit";
 import { Markdown } from "./Markdown";
 import { BarButton, Notice, PanelBar, call } from "./panelKit";
 import { Sheet } from "./Pickers";
 import { Segmented } from "./widgets";
 
-type Listing = { root: string; dir: string; entries: FileEntry[] };
+type Listing = { root: string; dir: string; entries: FileEntry[]; remote?: boolean };
 /** The desktop viewer's open files: all of them, grouped by project (this workspace's first). */
 type Docs = { root: string; docs: string[]; active: string | null; groups?: { id: string; name: string; docs: string[]; here: boolean }[] };
 
-const base = (p: string) => p.replace(/\/+$/, "").split("/").pop() || p;
-const parent = (p: string) => p.replace(/\/+$/, "").replace(/\/[^/]*$/, "") || "/";
 /** `path` from the workspace's folder, or as is outside it. */
-export const relative = (path: string, root: string) => (root && path.startsWith(root.replace(/\/+$/, "") + "/") ? path.slice(root.replace(/\/+$/, "").length + 1) : path);
+export const relative = relativeTo;
 
 /** Review comments shown as quotes in rendered markdown (they're HTML comments in the file). */
 export function showComments(text: string): string {
   return text.replace(/<!--\s*@([\w-]+):\s*([\s\S]*?)\s*-->/g, (_, who: string, body: string) => `\n> 💬 **${who}:** ${body.replace(/\n/g, " ")}\n`);
 }
 
-const size = (n: number) => (n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`);
+type Download = { path: string; name: string; received: number; total: number };
+
+/** One download at a time: its progress, cancel and error, shared by the lists and the file view. */
+function useDownload(client: DesktopClient, workspaceId: string) {
+  const [active, setActive] = useState<Download | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const abort = useRef<AbortController | null>(null);
+  useEffect(() => () => abort.current?.abort(), []);
+  useEffect(() => {
+    if (!done) return;
+    const t = setTimeout(() => setDone(null), 2500);
+    return () => clearTimeout(t);
+  }, [done]);
+  const start = async (path: string) => {
+    abort.current?.abort();
+    const ctl = new AbortController();
+    abort.current = ctl;
+    setError(null);
+    setDone(null);
+    setActive({ path, name: base(path), received: 0, total: 0 });
+    const req = <T,>(op: FilesOp, extra: Record<string, unknown> = {}) => call<T>(client, { t: "files.call", op, workspaceId, path, ...extra });
+    try {
+      const { blob, stat } = await fetchFile(
+        { stat: () => req<DownloadStat>("download_stat"), chunk: (offset, len) => req<DownloadChunk>("download_chunk", { offset, len }) },
+        { signal: ctl.signal, onProgress: (received, total) => !ctl.signal.aborted && setActive({ path, name: base(path), received, total }) },
+      );
+      saveBlob(blob, stat.name || base(path));
+      haptic(8);
+      setDone(stat.name || base(path));
+    } catch (e) {
+      if (!(e instanceof DownloadCancelled)) setError(`Couldn't download ${base(path)}: ${(e as Error).message}`);
+    } finally {
+      if (abort.current === ctl) {
+        abort.current = null;
+        setActive(null);
+      }
+    }
+  };
+  const cancel = () => {
+    abort.current?.abort();
+    abort.current = null;
+    setActive(null);
+  };
+  return { active, error, done, start: (p: string) => void start(p), cancel, clear: () => setError(null) };
+}
+type Downloads = ReturnType<typeof useDownload>;
+
+function DownloadBar({ dl }: { dl: Downloads }) {
+  if (dl.active) {
+    const share = progressOf(dl.active.received, dl.active.total);
+    return (
+      <div className="dl-bar" role="status">
+        <Icon name="download" size={15} />
+        <span className="dl-main">
+          <b>{dl.active.name}</b>
+          <span>{dl.active.total ? `${size(dl.active.received)} of ${size(dl.active.total)}` : "Starting…"}</span>
+          <span className="dl-track"><span className="dl-fill" style={{ width: `${Math.round(share * 100)}%` }} /></span>
+        </span>
+        <button className="btn sm ghost" onClick={dl.cancel}>Cancel</button>
+      </div>
+    );
+  }
+  if (dl.error)
+    return (
+      <div className="dl-bar dl-error" role="alert">
+        <Icon name="alert" size={15} />
+        <span className="dl-main"><span>{dl.error}</span></span>
+        <button className="icon-btn" aria-label="Dismiss" onClick={dl.clear}><Icon name="x" size={15} /></button>
+      </div>
+    );
+  if (dl.done) return <p className="panel-toast">Downloaded {dl.done}</p>;
+  return null;
+}
+
+function DownloadButton({ dl, path }: { dl: Downloads; path: string }) {
+  const busy = dl.active?.path === path;
+  return (
+    <button className="icon-btn" aria-label={`Download ${base(path)}`} title="Download" disabled={!!dl.active} data-busy={busy || undefined} onClick={(e) => (e.stopPropagation(), dl.start(path))}>
+      <Icon name="download" size={15} />
+    </button>
+  );
+}
+
+const pref = <T extends string>(key: string, fallback: T, ok: readonly T[]): T => {
+  try {
+    const v = localStorage.getItem(key) as T | null;
+    return v && ok.includes(v) ? v : fallback;
+  } catch {
+    return fallback;
+  }
+};
+const keep = (key: string, value: string) => {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* private mode */
+  }
+};
 
 export function Files({ client, workspaceId, path: opened }: { client: DesktopClient; workspaceId: string; path?: string }) {
   const state = useClient(client);
@@ -38,6 +136,11 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
   const [listing, setListing] = useState<Listing | null>(null);
   const [path, setPath] = useState<string | null>(opened ?? null);
   const [err, setErr] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
+  const [sort, setSort] = useState<SortKey>(() => pref("winfer.files.sort", "name", ["name", "modified", "size"] as const));
+  const [hidden, setHidden] = useState(() => pref("winfer.files.hidden", "0", ["0", "1"] as const) === "1");
+  const dl = useDownload(client, workspaceId);
+  const crumbBar = useRef<HTMLDivElement>(null);
 
   const op = <T,>(o: FilesOp, extra: Record<string, unknown> = {}) => call<T>(client, { t: "files.call", op: o, workspaceId, ...extra });
   const loadDocs = () =>
@@ -50,7 +153,10 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
   const list = (dir?: string) =>
     op<Listing>("list", dir ? { dir } : {})
       .then((l) => {
-        setListing(l);
+        setListing((was) => {
+          if (!was || !samePath(was.dir, l.dir)) setFilter("");
+          return l;
+        });
         setErr(null);
       })
       .catch((e: Error) => setErr(e.message));
@@ -61,12 +167,21 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
     void list(listing?.dir);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [online, workspaceId]);
+  useEffect(() => {
+    const bar = crumbBar.current;
+    if (bar) bar.scrollLeft = bar.scrollWidth;
+  }, [listing?.dir, view]);
 
-  if (path) return <FileView client={client} workspaceId={workspaceId} path={path} root={docs?.root ?? listing?.root ?? ""} onBack={() => (opened ? go(panelBack()) : (setPath(null), void loadDocs()))} />;
+  const shown = useMemo(() => (listing ? visibleEntries(listing.entries, { filter, hidden, sort }) : []), [listing, filter, hidden, sort]);
+  const hiddenCount = useMemo(() => listing?.entries.filter((e) => e.name.startsWith(".")).length ?? 0, [listing]);
+
+  if (path)
+    return <FileView client={client} workspaceId={workspaceId} path={path} root={docs?.root ?? listing?.root ?? ""} dl={dl} onBack={() => (opened ? go(panelBack()) : (setPath(null), void loadDocs()))} />;
 
   const root = listing?.root ?? docs?.root ?? "";
-  const atRoot = !listing || listing.dir.replace(/\/+$/, "") === listing.root.replace(/\/+$/, "");
+  const atRoot = !listing || samePath(listing.dir, listing.root);
   const back = () => listing && void list(parent(listing.dir));
+  const trail = listing ? crumbs(listing.dir, listing.root, ws?.name ?? "") : [];
 
   return (
     <div className="screen panel-screen">
@@ -99,7 +214,7 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
                     <div key={d} className="file-row">
                       <button className="row" onClick={() => setPath(d)}>
                         <span className="row-icon">
-                          <Icon name="file" size={15} />
+                          <Icon name={fileIcon(d)} size={15} />
                         </span>
                         <span className="row-main">
                           <b>{base(d)}</b>
@@ -109,6 +224,7 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
                           </span>
                         </span>
                       </button>
+                      <DownloadButton dl={dl} path={d} />
                       <button className="icon-btn" aria-label="Close" title="Close on the desktop" onClick={() => void op("close", { path: d }).then(loadDocs)}>
                         <Icon name="x" size={15} />
                       </button>
@@ -122,7 +238,52 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
           <Notice icon="folder" title="Loading…" />
         ) : (
           <>
-            <p className="file-crumb">{atRoot ? (ws?.name ?? base(listing.root)) : relative(listing.dir, listing.root)}</p>
+            <div className="file-crumbs" ref={crumbBar} role="navigation" aria-label="Folder path">
+              {trail.map((c, i) => (
+                <span key={c.path} className="file-crumb-item">
+                  {i > 0 && <Icon name="right" size={12} />}
+                  <button className="file-crumb-btn" data-on={i === trail.length - 1 || undefined} disabled={i === trail.length - 1} onClick={() => void list(c.path)}>
+                    {c.label}
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="file-tools">
+              <label className="file-filter">
+                <Icon name="search" size={14} />
+                <input type="search" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter this folder" autoCapitalize="off" autoCorrect="off" spellCheck={false} aria-label="Filter" />
+              </label>
+              <label className="file-sort" title="Sort">
+                <Icon name="sort" size={14} />
+                <select
+                  value={sort}
+                  aria-label="Sort by"
+                  onChange={(e) => {
+                    const v = e.target.value as SortKey;
+                    setSort(v);
+                    keep("winfer.files.sort", v);
+                  }}
+                >
+                  {SORTS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="icon-btn"
+                aria-pressed={hidden}
+                aria-label={hidden ? "Hide hidden files" : "Show hidden files"}
+                title={hidden ? "Hide hidden files" : `Show hidden files${hiddenCount ? ` (${hiddenCount})` : ""}`}
+                onClick={() => {
+                  setHidden(!hidden);
+                  keep("winfer.files.hidden", hidden ? "0" : "1");
+                }}
+              >
+                <Icon name={hidden ? "eye" : "eyeOff"} size={15} />
+              </button>
+            </div>
             <div className="group-card file-list">
               {!atRoot && (
                 <button className="row" onClick={() => void list(parent(listing.dir))}>
@@ -134,31 +295,40 @@ export function Files({ client, workspaceId, path: opened }: { client: DesktopCl
                   </span>
                 </button>
               )}
-              {listing.entries.length === 0 && <p className="file-crumb">Empty folder</p>}
-              {listing.entries.map((e) => {
-                const full = `${listing.dir.replace(/\/+$/, "")}/${e.name}`;
+              {listing.entries.length === 0 ? (
+                <p className="file-crumb">Empty folder</p>
+              ) : shown.length === 0 ? (
+                <p className="file-crumb">{filter ? `Nothing matches “${filter}”` : `Only hidden files (${hiddenCount})`}</p>
+              ) : null}
+              {shown.map((e) => {
+                const full = joinPath(listing.dir, e.name);
+                const meta = entryMeta(e);
                 return (
-                  <button key={e.name} className="row" onClick={() => (e.dir ? void list(full) : setPath(full))}>
-                    <span className="row-icon">
-                      <Icon name={e.dir ? "folder" : "file"} size={15} />
-                    </span>
-                    <span className="row-main">
-                      <b>{e.name}</b>
-                      {!e.dir && <span>{size(e.size)}</span>}
-                    </span>
-                    {e.dir && <Icon name="right" size={16} />}
-                  </button>
+                  <div key={e.name} className="file-row" data-hidden={e.name.startsWith(".") || undefined}>
+                    <button className="row" onClick={() => (e.dir ? void list(full) : setPath(full))}>
+                      <span className="row-icon">
+                        <Icon name={fileIcon(e.name, e.dir)} size={15} />
+                      </span>
+                      <span className="row-main">
+                        <b>{e.name}</b>
+                        {meta && <span>{meta}</span>}
+                      </span>
+                      {e.dir && <Icon name="right" size={16} />}
+                    </button>
+                    {!e.dir && <DownloadButton dl={dl} path={full} />}
+                  </div>
                 );
               })}
             </div>
           </>
         )}
       </div>
+      <DownloadBar dl={dl} />
     </div>
   );
 }
 
-function FileView({ client, workspaceId, path, root, onBack }: { client: DesktopClient; workspaceId: string; path: string; root: string; onBack: () => void }) {
+function FileView({ client, workspaceId, path, root, dl, onBack }: { client: DesktopClient; workspaceId: string; path: string; root: string; dl: Downloads; onBack: () => void }) {
   const [file, setFile] = useState<FileData | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [source, setSource] = useState(false);
@@ -228,8 +398,15 @@ function FileView({ client, workspaceId, path, root, onBack }: { client: Desktop
   const body = () => {
     if (!file) return err ? <Notice icon="alert" title="Can't open it" text={err} /> : <Notice icon="file" title="Loading…" />;
     if (file.kind === "image") return <div className="file-image"><img src={`data:${file.mime};base64,${file.data}`} alt={base(path)} /></div>;
-    if (file.kind === "binary") return <Notice icon="file" title="Not a text file" text={`${size(file.size)} — open it on the desktop.`} />;
-    if (file.kind === "large") return <Notice icon="file" title="Too big for the phone" text={`${size(file.size)} — open it on the desktop.`} />;
+    if (file.kind === "binary" || file.kind === "large")
+      return (
+        <Notice
+          icon={fileIcon(path)}
+          title={file.kind === "binary" ? "Not a text file" : "Too big to show here"}
+          text={`${size(file.size)} — download it to open it on the phone.`}
+          action={dl.active ? undefined : { label: "Download", onClick: () => dl.start(path) }}
+        />
+      );
     if (draft !== null) return <textarea className="file-editor" value={draft} onChange={(e) => setDraft(e.target.value)} autoCapitalize="off" autoCorrect="off" spellCheck={false} />;
     if (markdown && !source)
       return (
@@ -249,7 +426,7 @@ function FileView({ client, workspaceId, path, root, onBack }: { client: Desktop
     );
   };
 
-  const editable = file && (file.kind === "text" || file.kind === "markdown");
+  const editable = file && !file.readOnly && (file.kind === "text" || file.kind === "markdown");
   return (
     <div className="screen panel-screen">
       <PanelBar title={base(path)} subtitle={relative(parent(path), root)} back={draft !== null ? () => setDraft(null) : onBack}>
@@ -259,6 +436,7 @@ function FileView({ client, workspaceId, path, root, onBack }: { client: Desktop
           <>
             {markdown && <BarButton icon={source ? "eye" : "code"} label={source ? "Rendered" : "Source (tap a line to comment)"} onClick={() => setSource((s) => !s)} />}
             {editable && <BarButton icon="pencil" label="Edit" onClick={() => text !== null && setDraft(text)} />}
+            <BarButton icon="download" label="Download" disabled={!!dl.active} onClick={() => dl.start(path)} />
             <BarButton
               icon="open"
               label="Show on the desktop"
@@ -281,6 +459,7 @@ function FileView({ client, workspaceId, path, root, onBack }: { client: Desktop
       )}
       {note && <p className="panel-toast">{note}</p>}
       <div className="scroll file-scroll">{body()}</div>
+      <DownloadBar dl={dl} />
       {line !== null && draft === null && editable && (
         <Sheet title={`Comment after line ${line}`} sub={lines[line - 1]?.trim().slice(0, 80) || undefined} label="Comment" onClose={() => setLine(null)}>
           <div className="sheet-body file-comment">

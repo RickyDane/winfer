@@ -34,6 +34,11 @@ const FRAME_WAIT: Duration = Duration::from_secs(4);
 const MAX_TEXT: u64 = 400 << 10;
 const MAX_IMAGE: u64 = 480 << 10;
 const IMAGES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"];
+/// Biggest file the phone downloads (it holds the whole file in memory to save it).
+const MAX_DOWNLOAD: u64 = 512 << 20;
+/// Biggest download chunk: a relay frame is at most 1 MiB, base64'd twice.
+const DOWNLOAD_CHUNK: u64 = 256 << 10;
+use winfer_core::connect_files;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Feed {
@@ -221,21 +226,12 @@ fn extension(path: &str) -> String {
 }
 
 fn mime(ext: &str) -> &'static str {
-    match ext {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        _ => "application/octet-stream",
-    }
+    connect_files::mime_for(&format!("f.{ext}"))
 }
 
 /// A folder's entries for the phone: folders first, then files, by name (no `.git`).
 fn list_dir(dir: &Path) -> Result<Vec<Value>, String> {
-    let mut entries: Vec<(bool, String, u64)> = std::fs::read_dir(dir)
+    let mut entries: Vec<(bool, String, u64, Option<u64>)> = std::fs::read_dir(dir)
         .map_err(|e| format!("can't open {}: {e}", dir.display()))?
         .filter_map(Result::ok)
         .filter_map(|e| {
@@ -244,11 +240,12 @@ fn list_dir(dir: &Path) -> Result<Vec<Value>, String> {
                 return None;
             }
             let meta = std::fs::metadata(e.path()).ok()?;
-            Some((meta.is_dir(), name, meta.len()))
+            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+            Some((meta.is_dir(), name, if meta.is_dir() { 0 } else { meta.len() }, modified))
         })
         .collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-    Ok(entries.into_iter().take(2000).map(|(dir, name, size)| json!({ "name": name, "dir": dir, "size": size })).collect())
+    Ok(entries.into_iter().take(2000).map(|(dir, name, size, modified)| json!({ "name": name, "dir": dir, "size": size, "modified": modified })).collect())
 }
 
 /// A file as the phone shows it: text (with when it changed), an image, or neither.
@@ -259,23 +256,182 @@ fn read_file(path: &str) -> Result<Value, String> {
         return Err(format!("{path} isn't a file"));
     }
     let modified = files::files_modified(path.to_string()).unwrap_or(0);
-    let ext = extension(path);
-    if IMAGES.contains(&ext.as_str()) {
-        if meta.len() > MAX_IMAGE {
-            return Ok(json!({ "path": path, "kind": "large", "size": meta.len(), "modified": modified }));
-        }
-        let bytes = std::fs::read(p).map_err(|e| format!("can't read {path}: {e}"))?;
-        return Ok(json!({ "path": path, "kind": "image", "mime": mime(&ext), "data": crate::connect_term::b64(&bytes), "size": meta.len(), "modified": modified }));
-    }
-    if meta.len() > MAX_TEXT {
+    if too_big_to_show(path, meta.len()) {
         return Ok(json!({ "path": path, "kind": "large", "size": meta.len(), "modified": modified }));
     }
     let bytes = std::fs::read(p).map_err(|e| format!("can't read {path}: {e}"))?;
+    Ok(shown(path, &bytes, meta.len(), modified))
+}
+
+/// Whether the phone gets only a "large" notice for a file of `size` bytes.
+fn too_big_to_show(path: &str, size: u64) -> bool {
+    size > if IMAGES.contains(&extension(path).as_str()) { MAX_IMAGE } else { MAX_TEXT }
+}
+
+/// A file's `bytes` as the phone shows them: an image, text, markdown or "binary".
+fn shown(path: &str, bytes: &[u8], size: u64, modified: u64) -> Value {
+    let ext = extension(path);
+    if IMAGES.contains(&ext.as_str()) {
+        return json!({ "path": path, "kind": "image", "mime": mime(&ext), "data": crate::connect_term::b64(bytes), "size": size, "modified": modified });
+    }
     if bytes.iter().take(8000).any(|b| *b == 0) {
-        return Ok(json!({ "path": path, "kind": "binary", "size": meta.len(), "modified": modified }));
+        return json!({ "path": path, "kind": "binary", "size": size, "modified": modified });
     }
     let kind = if matches!(ext.as_str(), "md" | "markdown" | "mdx") { "markdown" } else { "text" };
-    Ok(json!({ "path": path, "kind": kind, "text": String::from_utf8_lossy(&bytes), "size": meta.len(), "modified": modified }))
+    json!({ "path": path, "kind": kind, "text": String::from_utf8_lossy(bytes), "size": size, "modified": modified })
+}
+
+fn file_name(path: &str) -> String {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+/// `download_stat` for a local file the phone may read: its name, size and type.
+fn download_stat(path: &str) -> Result<Value, String> {
+    let info = connect_files::stat(Path::new(path))?;
+    download_info(path, info.is_file, info.size, info.modified)
+}
+
+fn download_info(path: &str, is_file: bool, size: u64, modified: Option<u64>) -> Result<Value, String> {
+    if !is_file {
+        return Err(format!("{} isn't a file.", file_name(path)));
+    }
+    if size > MAX_DOWNLOAD {
+        return Err(format!("{} is too big to download to the phone ({} MB; the limit is {} MB).", file_name(path), size >> 20, MAX_DOWNLOAD >> 20));
+    }
+    let name = file_name(path);
+    Ok(json!({ "name": name, "size": size, "mime": connect_files::mime_for(&name), "modified": modified }))
+}
+
+/// `download_chunk` for a local file the phone may read: up to [`DOWNLOAD_CHUNK`] bytes from `offset`.
+fn download_chunk(path: &str, offset: u64, len: u64) -> Result<Value, String> {
+    let (bytes, size) = connect_files::read_range(Path::new(path), offset, len.clamp(1, DOWNLOAD_CHUNK))?;
+    if size > MAX_DOWNLOAD {
+        return Err(format!("{} is too big to download to the phone.", file_name(path)));
+    }
+    let end = offset.min(size) + bytes.len() as u64;
+    Ok(json!({ "data": crate::connect_term::b64(&bytes), "offset": offset.min(size), "size": size, "eof": end >= size }))
+}
+
+/// Whether remote path `path` lies in one of a paired machine's workspace folders `roots`, by
+/// its text (no `..`; that machine also checks the real path against the root it's sent).
+/// Returns the root it's in.
+fn remote_inside<'a>(path: &str, roots: &'a [String]) -> Option<&'a String> {
+    if path.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    roots.iter().find(|r| {
+        let r = r.trim_end_matches(['/', '\\']);
+        !r.is_empty() && (path.trim_end_matches(['/', '\\']) == r || path.strip_prefix(r).is_some_and(|rest| rest.starts_with(['/', '\\'])))
+    })
+}
+
+/// Real paths of paired machines' workspace folders (`~/app` → `/home/me/app`), as their listings show them.
+static REMOTE_ROOTS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+/// The real path of `root` on `peer` (asked once, then remembered).
+async fn remote_real(peer: &str, root: &str) -> String {
+    let key = format!("{peer}\0{root}");
+    if let Some(real) = REMOTE_ROOTS.lock().get(&key) {
+        return real.clone();
+    }
+    match connect_files::call(peer, "stat", json!({ "path": root })).await {
+        Ok(v) if v["isDir"] == true => {
+            let real = v["absPath"].as_str().unwrap_or(root).to_string();
+            REMOTE_ROOTS.lock().insert(key, real.clone());
+            real
+        }
+        _ => root.to_string(),
+    }
+}
+
+/// A paired machine's workspace as the phone reaches it: its machine and folders.
+struct RemoteFiles {
+    peer: String,
+    roots: Vec<String>,
+}
+
+impl RemoteFiles {
+    /// The folders, each also by its real path.
+    async fn all_roots(&self) -> Vec<String> {
+        let mut all = self.roots.clone();
+        for r in &self.roots {
+            let real = remote_real(&self.peer, r).await;
+            if !all.contains(&real) {
+                all.push(real);
+            }
+        }
+        all
+    }
+
+    /// The root `path` is in, or an error.
+    async fn root_of(&self, path: &str) -> Result<String, String> {
+        if path.trim().is_empty() {
+            return Err("path is empty".into());
+        }
+        let all = self.all_roots().await;
+        remote_inside(path, &all).cloned().ok_or_else(|| "That file isn't in a workspace.".to_string())
+    }
+
+    async fn list(&self, dir: Option<String>) -> Result<Value, String> {
+        let root = remote_real(&self.peer, &self.roots[0]).await;
+        let dir = dir.unwrap_or_else(|| root.clone());
+        let inside = self.root_of(&dir).await.map_err(|_| "That folder isn't in a workspace.".to_string())?;
+        let v = connect_files::call(&self.peer, "list", json!({ "path": dir, "root": inside })).await?;
+        let entries: Vec<Value> = v["entries"]
+            .as_array()
+            .map(|a| a.iter().map(|e| json!({ "name": e["name"], "dir": e["dir"], "size": e["size"].as_u64().unwrap_or(0), "modified": e["modified"] })).collect())
+            .unwrap_or_default();
+        let shown = v["absPath"].as_str().map_or(dir, str::to_string);
+        Ok(json!({ "root": root, "dir": shown, "entries": entries, "remote": true }))
+    }
+
+    async fn read(&self, path: &str) -> Result<Value, String> {
+        let root = self.root_of(path).await?;
+        let st = connect_files::call(&self.peer, "stat", json!({ "path": path, "root": root })).await?;
+        if st["isFile"] != true {
+            return Err(format!("{path} isn't a file"));
+        }
+        let (size, modified) = (st["size"].as_u64().unwrap_or(0), st["modified"].as_u64().unwrap_or(0));
+        let mut out = if too_big_to_show(path, size) {
+            json!({ "path": path, "kind": "large", "size": size, "modified": modified })
+        } else {
+            let r = connect_files::call(&self.peer, "read_bytes", json!({ "path": path, "root": root })).await?;
+            let bytes = crate::connect_term::unb64(r["data"].as_str().unwrap_or_default());
+            shown(path, &bytes, size, modified)
+        };
+        out["readOnly"] = json!(true);
+        Ok(out)
+    }
+
+    async fn download_stat(&self, path: &str) -> Result<Value, String> {
+        let root = self.root_of(path).await?;
+        let st = connect_files::call(&self.peer, "stat", json!({ "path": path, "root": root })).await?;
+        download_info(path, st["isFile"] == true, st["size"].as_u64().unwrap_or(0), st["modified"].as_u64())
+    }
+
+    async fn download_chunk(&self, path: &str, offset: u64, len: u64) -> Result<Value, String> {
+        let root = self.root_of(path).await?;
+        let v = connect_files::call(&self.peer, "read_bytes", json!({ "path": path, "root": root, "offset": offset, "len": len.clamp(1, DOWNLOAD_CHUNK) })).await?;
+        let size = v["size"].as_u64().unwrap_or(0);
+        if size > MAX_DOWNLOAD {
+            return Err(format!("{} is too big to download to the phone.", file_name(path)));
+        }
+        let data = v["data"].as_str().unwrap_or_default();
+        let got = (data.len() / 4 * 3) as u64 - data.bytes().rev().take_while(|b| *b == b'=').count() as u64;
+        let start = v["offset"].as_u64().unwrap_or(offset);
+        Ok(json!({ "data": data, "offset": start, "size": size, "eof": start + got >= size }))
+    }
+}
+
+/// Answers once `job` (a paired machine's answer) is in.
+fn later_remote(job: impl std::future::Future<Output = Result<Value, String>> + 'static, reply: impl Fn(Value) + 'static, cx: &mut Context<Root>) {
+    cx.spawn(async move |_, _| {
+        reply(match job.await {
+            Ok(v) => ok(v),
+            Err(e) => no(e),
+        })
+    })
+    .detach();
 }
 
 /// Answers once `job` is done.
@@ -504,20 +660,36 @@ impl Root {
             .collect()
     }
 
+    /// The phone's workspace `workspaceId` when it's a paired machine's: its machine and folders.
+    fn phone_remote(&self, req: &Value, cx: &App) -> Option<RemoteFiles> {
+        let s = self.state.read(cx);
+        let ws = s.workspaces.iter().find(|w| w.id == str_of(req, "workspaceId"))?;
+        let remote = ws.remote.as_ref()?;
+        let mut root = ws.root_dir.clone();
+        if root.is_empty() {
+            root = connect_files::workspaces_of(&remote.peer).into_iter().find(|m| m.id == remote.workspace).map(|m| m.root_dir).unwrap_or_default();
+        }
+        let roots: Vec<String> = std::iter::once(root).chain(ws.panes.iter().filter_map(|p| p.worktree.as_ref().map(|t| t.path.clone()))).filter(|r| !r.is_empty()).collect();
+        (!roots.is_empty()).then(|| RemoteFiles { peer: remote.peer.clone(), roots })
+    }
+
     fn phone_files(&mut self, req: &Value, reply: impl Fn(Value) + 'static, cx: &mut Context<Self>) {
         let op = str_of(req, "op");
+        if let Some(remote) = self.phone_remote(req, cx) {
+            return self.phone_remote_files(remote, &op, req, reply, cx);
+        }
         let (roots, docs) = (self.phone_roots(cx), self.state.read(cx).viewer.docs.clone());
         let path = expand(&str_of(req, "path"));
         let may = |p: &str| allowed(Path::new(p), &roots, &docs);
         match op.as_str() {
             "docs" => {
                 let s = self.state.read(cx);
-                let Some(ws) = s.workspaces.iter().find(|w| w.id == str_of(req, "workspaceId") && w.remote.is_none()) else { return reply(no("That workspace is gone.")) };
+                let Some(ws) = s.workspaces.iter().find(|w| w.id == str_of(req, "workspaceId")) else { return reply(no("That workspace is gone.")) };
                 reply(ok(phone_docs(&s.viewer.docs, s.viewer.active.as_ref(), &s.workspaces, ws)))
             }
             "list" => {
                 let s = self.state.read(cx);
-                let Some(ws) = s.workspaces.iter().find(|w| w.id == str_of(req, "workspaceId") && w.remote.is_none()) else { return reply(no("That workspace is gone.")) };
+                let Some(ws) = s.workspaces.iter().find(|w| w.id == str_of(req, "workspaceId")) else { return reply(no("That workspace is gone.")) };
                 let root = PathBuf::from(expand(&ws.root_dir));
                 let dir = req["dir"].as_str().filter(|d| !d.is_empty()).map_or_else(|| root.clone(), |d| PathBuf::from(expand(d)));
                 if !allowed(&dir, &roots, &[]) {
@@ -530,6 +702,19 @@ impl Root {
                     return reply(no("That file isn't in a workspace."));
                 }
                 later(backend::background(move || read_file(&path)), reply, cx);
+            }
+            "download_stat" => {
+                if !may(&path) {
+                    return reply(no("That file isn't in a workspace."));
+                }
+                later(backend::background(move || download_stat(&path)), reply, cx);
+            }
+            "download_chunk" => {
+                if !may(&path) {
+                    return reply(no("That file isn't in a workspace."));
+                }
+                let (offset, len) = (req["offset"].as_u64().unwrap_or(0), req["len"].as_u64().unwrap_or(DOWNLOAD_CHUNK));
+                later(backend::background(move || download_chunk(&path, offset, len)), reply, cx);
             }
             "write" | "comment" => {
                 if !may(&path) {
@@ -583,11 +768,59 @@ impl Root {
             other => reply(no(format!("Files can't {other} from the phone."))),
         }
     }
+
+    /// `files.call` for a paired machine's workspace: browsing, reading and downloading over Connect.
+    fn phone_remote_files(&mut self, remote: RemoteFiles, op: &str, req: &Value, reply: impl Fn(Value) + 'static, cx: &mut Context<Self>) {
+        let path = str_of(req, "path");
+        match op {
+            "docs" => {
+                let s = self.state.read(cx);
+                let mine = |d: &String| match connect_files::split_doc(d) {
+                    (Some(peer), p) if peer == remote.peer && remote_inside(p, &remote.roots).is_some() => Some(p.to_string()),
+                    _ => None,
+                };
+                let docs: Vec<String> = s.viewer.docs.iter().filter_map(mine).collect();
+                let active = s.viewer.active.as_ref().and_then(mine);
+                let name = s.workspaces.iter().find(|w| w.id == str_of(req, "workspaceId")).map(|w| w.name.clone()).unwrap_or_default();
+                reply(ok(json!({ "root": remote.roots[0], "docs": docs, "groups": [{ "id": str_of(req, "workspaceId"), "name": name, "docs": docs, "here": true }], "active": active, "remote": true })))
+            }
+            "list" => {
+                let dir = req["dir"].as_str().filter(|d| !d.is_empty()).map(str::to_string);
+                later_remote(async move { remote.list(dir).await }, reply, cx)
+            }
+            "read" => later_remote(async move { remote.read(&path).await }, reply, cx),
+            "download_stat" => later_remote(async move { remote.download_stat(&path).await }, reply, cx),
+            "download_chunk" => {
+                let (offset, len) = (req["offset"].as_u64().unwrap_or(0), req["len"].as_u64().unwrap_or(DOWNLOAD_CHUNK));
+                later_remote(async move { remote.download_chunk(&path, offset, len).await }, reply, cx)
+            }
+            "open" => {
+                let key = connect_files::remote_doc(&remote.peer, &path);
+                let viewer = self.viewer.clone();
+                cx.spawn(async move |_, cx| {
+                    reply(match remote.root_of(&path).await {
+                        Ok(_) => {
+                            let _ = viewer.update(cx, |v, cx| v.open(key, None, true, cx));
+                            ok(Value::Null)
+                        }
+                        Err(e) => no(e),
+                    })
+                })
+                .detach();
+            }
+            "close" => {
+                self.viewer.update(cx, |v, cx| v.close(&connect_files::remote_doc(&remote.peer, &path), cx));
+                reply(ok(Value::Null))
+            }
+            "write" | "comment" => reply(no("Files on a paired machine are read-only from the phone.")),
+            other => reply(no(format!("Files can't {other} from the phone."))),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Feed, PHONES, Watch, allowed, frame_done, list_dir, next_quality, read_file};
+    use super::{DOWNLOAD_CHUNK, Feed, PHONES, Watch, allowed, download_chunk, download_stat, frame_done, list_dir, next_quality, read_file, remote_inside};
     use std::time::Instant;
 
     #[test]
@@ -661,5 +894,63 @@ mod tests {
         assert_eq!(png["kind"], "image");
         assert_eq!(png["mime"], "image/png");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn downloads_in_chunks_and_stays_in_workspaces() {
+        let base = std::env::temp_dir().join(format!("winfer-phone-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ws");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let file = root.join("sub/movie.mp4");
+        let bytes: Vec<u8> = (0..(DOWNLOAD_CHUNK as usize * 2 + 777)).map(|i| (i % 249) as u8).collect();
+        std::fs::write(&file, &bytes).unwrap();
+        let path = file.to_str().unwrap();
+
+        let st = download_stat(path).unwrap();
+        assert_eq!(st["name"], "movie.mp4");
+        assert_eq!(st["size"], bytes.len() as u64);
+        assert_eq!(st["mime"], "video/mp4");
+        assert!(download_stat(root.to_str().unwrap()).unwrap_err().contains("isn't a file"));
+
+        // Chunks (capped, even when more is asked) put the file back together.
+        let mut out = Vec::new();
+        loop {
+            let c = download_chunk(path, out.len() as u64, u64::MAX).unwrap();
+            let data = crate::connect_term::unb64(c["data"].as_str().unwrap());
+            assert!(data.len() as u64 <= DOWNLOAD_CHUNK);
+            out.extend(data);
+            if c["eof"] == true {
+                break;
+            }
+        }
+        assert_eq!(out, bytes);
+
+        // Only files in a workspace; a symlink out of it doesn't count.
+        let roots = vec![root.clone()];
+        let secret = base.join("secret.txt");
+        std::fs::write(&secret, "nope").unwrap();
+        assert!(allowed(&file, &roots, &[]));
+        assert!(!allowed(&root.join("sub/../../secret.txt"), &roots, &[]));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, root.join("link.txt")).unwrap();
+            std::os::unix::fs::symlink(&base, root.join("up")).unwrap();
+            assert!(!allowed(&root.join("link.txt"), &roots, &[]));
+            assert!(!allowed(&root.join("up/secret.txt"), &roots, &[]));
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn remote_paths_stay_in_their_workspace() {
+        let roots = vec!["/home/me/app".to_string(), r"C:\code\lib".to_string()];
+        assert_eq!(remote_inside("/home/me/app", &roots), Some(&roots[0]));
+        assert_eq!(remote_inside("/home/me/app/src/main.rs", &roots), Some(&roots[0]));
+        assert_eq!(remote_inside(r"C:\code\lib\a.rs", &roots), Some(&roots[1]));
+        assert_eq!(remote_inside("/home/me/apple/x", &roots), None);
+        assert_eq!(remote_inside("/home/me/app/../.ssh/id_rsa", &roots), None);
+        assert_eq!(remote_inside("/etc/passwd", &roots), None);
+        assert_eq!(remote_inside("", &roots), None);
     }
 }
