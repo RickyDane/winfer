@@ -1,0 +1,46 @@
+<!doctype html><meta charset=utf-8><title>Sidebar task rows</title><style>
+*{box-sizing:border-box}body{margin:0;padding:18px;background:#161616;color:#ddd;font:13px -apple-system,system-ui,sans-serif}
+@keyframes spin{to{transform:rotate(360deg)}}
+.wrap{display:flex;gap:20px;flex-wrap:wrap}.col{width:290px}
+h3{margin:0 0 4px;font-size:14px;color:#fff}h3 em{font-style:normal;font-size:10px;color:#7ee2a8;border:1px solid #7ee2a855;border-radius:6px;padding:1px 5px;margin-left:4px}
+p{margin:0 0 10px;color:#999;font-size:12px;min-height:64px}
+.side{background:#232323;border:1px solid #333;border-radius:10px;padding:8px 6px}
+.ws{display:flex;align-items:center;gap:8px;font-weight:600;padding:4px 6px 8px}.av{width:20px;height:20px;border-radius:5px;background:#3d2a5c;color:#c7a6ff;display:grid;place-items:center;font-size:11px}
+.row{display:flex;align-items:center;gap:10px;padding:7px 8px;border-radius:8px}.row.sel{background:#ffffff0a}
+.txt{flex:1;min-width:0}.t{color:#eee;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}
+.s{color:#888;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.meta{font-size:11px;color:#888;white-space:nowrap;align-self:flex-start;margin-top:2px}
+.run{color:#8fb8ff}.need{color:#ffb340}.ok{color:#7ee2a8}.bad{color:#ff6b6b}.mrg{color:#9a8cff}
+/* A: icon inside progress ring */
+.ring{position:relative;width:30px;height:30px;flex:none;display:grid;place-items:center}
+.ring svg{position:absolute;inset:0}.ring .ic{font-size:13px;line-height:1}
+.ring.spin svg{animation:spin 1.4s linear infinite}
+/* B: tile + corner badge */
+.tile{position:relative;width:30px;height:30px;border-radius:8px;background:#2c3150;border:1px solid #3d4470;display:grid;place-items:center;flex:none;font-size:14px}
+.badge{position:absolute;right:-4px;bottom:-4px;width:15px;height:15px;border-radius:50%;background:#232323;display:grid;place-items:center}
+.badge svg.spin{animation:spin 1.2s linear infinite}
+/* C */
+.pill{font-size:10.5px;font-weight:600;border-radius:10px;padding:1px 7px;align-self:flex-start;margin-top:1px}
+.pr{background:#2c3a52;color:#8fb8ff}.pn{background:#4a3417;color:#ffb340}.po{background:#22392d;color:#7ee2a8}.pb{background:#4a2020;color:#ff8a8a}
+.logos{display:flex;margin-top:3px}.logos span{width:13px;height:13px;border-radius:50%;border:1.5px solid #232323;margin-left:-4px;font-size:7px;display:grid;place-items:center;color:#141414;font-weight:800}.logos span:first-child{margin-left:0}
+.cl{background:#D97757}.op{background:#d8d8d8}.ge{background:#5B8DEF}
+.cap{font-size:10px;color:#666;padding:2px 8px 0}
+</style>
+<div class=wrap id=w></div>
+<script>
+const R=(pct,col,spin,icon,icol)=>`<span class="ring${spin?' spin':''}"><svg viewBox="0 0 30 30"><circle cx=15 cy=15 r=13 fill=none stroke="#ffffff14" stroke-width=2.5 /><circle cx=15 cy=15 r=13 fill=none stroke="${col}" stroke-width=2.5 stroke-linecap=round stroke-dasharray="${pct*81.7} 81.7" transform="rotate(-90 15 15)"/></svg><span class=ic style="color:${icol||col}">${icon}</span></span>`;
+const arc=(col)=>`<svg class=spin width=11 height=11 viewBox="0 0 12 12"><circle cx=6 cy=6 r=4.5 fill=none stroke="${col}" stroke-width=1.8 stroke-linecap=round stroke-dasharray="18 28"/></svg>`;
+const B=(icon,badge)=>`<span class=tile>${icon}<span class=badge>${badge}</span></span>`;
+const tasks=[
+ {t:'Start page overhaul',s:'Task 1 · Overhaul the start page: Warm Bento…',st:'running',cls:'run',col:'#8fb8ff',n:5,pct:.6,ic:'◐',icA:'✦',b:arc('#8fb8ff'),pill:'pr',lg:['cl','cl','cl','cl','cl']},
+ {t:'Compact task reports',s:'Task 2 · Home chat: compact two-line rows…',st:'needs you',cls:'need',col:'#ffb340',n:1,pct:.8,icA:'!',b:'<span style="color:#ffb340;font-size:10px;font-weight:800">!</span>',pill:'pn',lg:['cl']},
+ {t:'Simple Home header',s:'Task 3 · Simplify the Home orchestrator header…',st:'ready',cls:'ok',col:'#7ee2a8',n:1,pct:1,icA:'✓',b:'<span style="color:#7ee2a8;font-size:10px;font-weight:800">✓</span>',pill:'po',lg:['cl']},
+ {t:'Nebula release',s:'Task 4 · x86 bundle: hdiutil Resource busy',st:'failed',cls:'bad',col:'#ff6b6b',n:1,pct:1,icA:'✕',b:'<span style="color:#ff6b6b;font-size:9px;font-weight:800">✕</span>',pill:'pb',lg:['op']},
+];
+const kind=['🎨','💬','🧭','📦'];
+const col=(v,title,desc,rec,fn)=>`<div class=col><h3>${title}${rec?'<em>recommended</em>':''}</h3><p>${desc}</p><div class=side><div class=ws><span class=av>A</span>arickinda-app</div>${tasks.map((x,i)=>fn(x,i)).join('')}</div></div>`;
+w.innerHTML=
+col('A','A · Icon inside the ring',"Keeps the circular progress, but it's a proper 30px ring (same size as the session tiles) with a stage icon inside: ✦ working, ! needs you, ✓ ready, ✕ failed. While running, the ring fills by agents done and a short arc rotates. Count moves to the meta line.",true,(x,i)=>`<div class="row${i==0?' sel':''}">${R(x.pct,x.col,x.st=='running',x.icA)}<div class=txt><div class=t>${x.t}</div><div class=s>${x.s}</div></div><span class="meta ${x.cls}">${x.st}${x.n>1?' · '+x.n:''}</span></div>`)+
+col('B','B · Task icon + status badge',"Matches the session rows below it: a tile with an icon for the kind of work (picked from the goal: design, chat, nav, release…) and the progress/status as a small badge on its corner, like the model badge on sessions.",false,(x,i)=>`<div class="row${i==0?' sel':''}">${B(kind[i],x.b)}<div class=txt><div class=t>${x.t}</div><div class=s>${x.s}</div></div><span class="meta ${x.cls}">${x.st}${x.n>1?' · '+x.n:''}</span></div>`)+
+col('C','C · Ring + stage pill + agents',"Icon-in-ring like A, the stage as a coloured pill, and the subtitle replaced by the agents' model logos, so you see at a glance who works on it. Most information, slightly busier.",false,(x,i)=>`<div class="row${i==0?' sel':''}">${R(x.pct,x.col,x.st=='running',x.icA)}<div class=txt><div class=t>${x.t}</div><div class=logos>${x.lg.map(l=>`<span class=${l}>${l=='cl'?'✳':l=='op'?'◎':'✦'}</span>`).join('')}<span style="width:auto;border:0;background:none;color:#888;font-size:11px;margin-left:6px;font-weight:400">Task ${i+1}</span></div></div><span class="pill ${x.pill}">${x.st}</span></div>`);
+</script>

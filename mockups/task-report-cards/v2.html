@@ -1,0 +1,46 @@
+<!doctype html><meta charset=utf-8><title>Task report · minimal</title><style>
+*{box-sizing:border-box}body{margin:0;padding:22px;background:#161616;color:#e8e8e8;font:13px -apple-system,system-ui,sans-serif}
+h2{font-size:14px;margin:24px 0 4px;color:#fff}h2 em{font-style:normal;font-size:10px;color:#7ee2a8;border:1px solid #7ee2a855;border-radius:6px;padding:1px 6px;margin-left:6px}
+.d{color:#8d8d8d;font-size:12px;margin:0 0 10px;max-width:900px}
+.chat{max-width:1000px;background:#0f0f0f;border-radius:12px;padding:14px 18px}
+.prev{color:#cfcfcf;margin:0 0 10px;line-height:1.5}
+.r{display:flex;align-items:center;gap:12px;padding:9px 8px;border-radius:9px;cursor:pointer}.r:hover{background:#ffffff08}
+.ic{position:relative;width:30px;height:30px;border-radius:50%;background:#262626;display:grid;place-items:center;flex:none;font-size:14px}
+.ic i{position:absolute;right:-1px;bottom:-1px;width:9px;height:9px;border-radius:50%;border:2px solid #0f0f0f}
+.g{background:#3fb56b}.b{background:#5b9dff}.a{background:#ffb340}.x{background:#ff5f56}
+.tx{flex:1;min-width:0}.ti{font-weight:650;font-size:13px}.ti span{font-weight:400;color:#8d8d8d}
+.su{color:#9a9a9a;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.st{color:#9a9a9a;font-size:12.5px;white-space:nowrap}.tm{color:#9a9a9a;font:12.5px -apple-system;font-variant-numeric:tabular-nums;width:40px;text-align:right}.ch{color:#666;width:10px}
+.need .st{color:#ffb340;font-weight:600}.dim{opacity:.55}
+.one{padding:5px 8px}.one .ic{width:20px;height:20px;font-size:10px}.one .ic i{width:7px;height:7px}
+.one .tx{display:flex;gap:8px;align-items:baseline}.one .su{margin:0;flex:1}
+.exp{margin:0 8px 6px 50px;padding:8px 0 2px;border-top:1px solid #ffffff0c;color:#cfcfcf;font-size:12.5px;line-height:1.6}
+.exp div{display:flex;gap:8px}.exp code{font:11px ui-monospace,Menlo;background:#ffffff10;border-radius:4px;padding:0 5px;color:#ddd}
+.btn{border:1px solid #ffb34066;color:#ffb340;border-radius:7px;padding:3px 9px;font-size:11.5px;font-weight:600}
+.cl{color:#D97757}
+</style>
+
+<h2>A · Exactly like your example <em>recommended</em></h2>
+<p class=d>Borderless two-line row: task icon with a status dot, bold title, one truncated summary line, then status, time and a chevron on the right. Click opens the full report in the side panel. "Needs you" is the only thing in colour.</p>
+<div class=chat><p class=prev>The update download already shows a progress bar; it only gets the new style.</p>
+<div class=r><span class=ic><span class=cl>✳</span><i class=b></i></span><div class=tx><div class=ti>Task 1 · Overhaul all pages <span>· arickinda-app</span></div><div class=su>Implementation under way: 4 agents in parallel (garbage + reminders, chat + settings, shopping/to-dos/calendar, onboarding + import)…</div></div><span class=st>Running</span><span class=tm>21:08</span><span class=ch>›</span></div>
+<div class="r dim"><span class=ic><span class=cl>✳</span><i class=g></i></span><div class=tx><div class=ti>Task 1 · Model choice corrected</div><div class=su>Fast = gemini-4-hydrogen (default), Pro = gemini-4-neon; pane 3 tests both live…</div></div><span class=st>Handled</span><span class=tm>21:12</span><span class=ch>›</span></div>
+<div class="r need"><span class=ic><span class=cl>✳</span><i class=a></i></span><div class=tx><div class=ti>Task 1 · Page mockups ready</div><div class=su>Approve the 5 mockup screens, and decide on 4 features the app can't do yet…</div></div><span class=st>Needs you</span><span class=tm>21:30</span><span class=ch>›</span></div>
+<div class=r><span class=ic>🧹<i class=x></i></span><div class=tx><div class=ti>Task 2 · Nebula release</div><div class=su>x86 macOS bundle failed: hdiutil “Resource busy”; rerun started…</div></div><span class=st>Failed</span><span class=tm>21:41</span><span class=ch>›</span></div>
+</div>
+
+<h2>B · One line</h2>
+<p class=d>Even denser: a single line with a small icon, the title and the summary side by side. Good when many reports arrive; the summary gets less room.</p>
+<div class=chat>
+<div class="r one"><span class=ic><span class=cl>✳</span><i class=b></i></span><div class=tx><span class=ti>Task 1</span><span class=su>Implementation under way: 4 agents in parallel, merging into the integration branch as they finish</span></div><span class=st>Running</span><span class=tm>21:08</span><span class=ch>›</span></div>
+<div class="r one dim"><span class=ic><span class=cl>✳</span><i class=g></i></span><div class=tx><span class=ti>Task 1</span><span class=su>Model choice corrected: Fast = gemini-4-hydrogen, Pro = gemini-4-neon</span></div><span class=st>Handled</span><span class=tm>21:12</span><span class=ch>›</span></div>
+<div class="r one need"><span class=ic><span class=cl>✳</span><i class=a></i></span><div class=tx><span class=ti>Task 1</span><span class=su>Approve the 5 page mockups?</span></div><span class=st>Needs you</span><span class=tm>21:30</span><span class=ch>›</span></div>
+</div>
+
+<h2>C · Two lines, expands in place</h2>
+<p class=d>Like A, but clicking expands the report inline (hairline, no card) instead of opening the side panel; a decision gets a small inline button.</p>
+<div class=chat>
+<div class=r><span class=ic><span class=cl>✳</span><i class=b></i></span><div class=tx><div class=ti>Task 1 · Overhaul all pages</div><div class=su>Implementation under way: 4 agents in parallel</div></div><span class=st>Running</span><span class=tm>21:08</span><span class=ch>⌄</span></div>
+<div class=exp><div><code>2</code> Opus · garbage page + bin reminders</div><div><code>3</code> Sonnet · AI chat, Settings, model choice</div><div><code>4</code> Sonnet · Shopping, To-dos, Calendar, nav</div><div><code>5</code> Sonnet · onboarding, join, restore, import</div></div>
+<div class="r need"><span class=ic><span class=cl>✳</span><i class=a></i></span><div class=tx><div class=ti>Task 1 · Page mockups ready</div><div class=su>Approve the 5 mockup screens?</div></div><span class=btn>Review</span><span class=tm>21:30</span><span class=ch>›</span></div>
+</div>

@@ -1,0 +1,78 @@
+<!doctype html><meta charset=utf-8><title>Task report · 3 styles</title><style>
+*{box-sizing:border-box}body{margin:0;padding:22px;background:#1e1e1e;color:#e6e6e6;font:13px -apple-system,system-ui,sans-serif}
+h2{font-size:14px;margin:26px 0 4px;color:#fff}h2 em{font-style:normal;font-size:10px;color:#7ee2a8;border:1px solid #7ee2a855;border-radius:6px;padding:1px 6px;margin-left:6px}
+.d{color:#999;font-size:12px;margin:0 0 12px;max-width:900px}
+.chat{max-width:1000px;background:#252525;border-radius:12px;padding:18px 22px;border:1px solid #2f2f2f}
+.prev{color:#cfcfcf;margin:0 0 14px;line-height:1.5}.user{display:flex;justify-content:flex-end;margin-top:14px}.user span{background:#333;border-radius:14px;padding:8px 12px;font-size:12.5px}
+.mut{color:#8b8b8b}.mono{font:11.5px ui-monospace,Menlo,monospace}
+.pill{display:inline-flex;align-items:center;gap:5px;border-radius:20px;padding:2px 9px;font-size:11px;font-weight:600}
+.run{background:#2c3a52;color:#8fb8ff}.ok{background:#22392d;color:#7ee2a8}.need{background:#4a3417;color:#ffc46b}
+.logo{width:16px;height:16px;border-radius:50%;display:inline-grid;place-items:center;font-size:9px;font-weight:800;color:#141414}
+.cl{background:#D97757}.so{background:#c9c9c9}
+.ag{display:flex;align-items:center;gap:8px;padding:7px 0;border-top:1px solid #ffffff0d}.ag:first-child{border-top:0}
+.pane{font:600 11px ui-monospace,Menlo,monospace;background:#ffffff10;border-radius:5px;padding:2px 6px;color:#cfcfcf}
+.bar{height:4px;border-radius:3px;background:#ffffff12;overflow:hidden;width:70px}.bar i{display:block;height:100%;background:#8fb8ff}
+.btn{border:1px solid #ffffff22;border-radius:7px;padding:4px 10px;font-size:11.5px;color:#ddd;background:#ffffff08}
+.btn.p{background:#e6e6e6;color:#141414;border-color:#e6e6e6;font-weight:600}
+/* A */
+.A{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:10px;background:#ffffff06;border:1px solid #ffffff0f}
+.A .dot{width:8px;height:8px;border-radius:50%;background:#8fb8ff;box-shadow:0 0 0 3px #8fb8ff22}
+.A .t{font-weight:600}.A .s{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#cfcfcf}
+.Aopen{margin-top:6px;padding:10px 14px 12px 30px;border-radius:10px;background:#ffffff04;border:1px solid #ffffff0a}
+/* B */
+.B{border-radius:14px;background:linear-gradient(180deg,#2b2f38,#272a30);border:1px solid #ffffff14;overflow:hidden}
+.B .hd{display:flex;align-items:center;gap:10px;padding:12px 14px 10px}.B .ic{width:30px;height:30px;border-radius:9px;background:#3a4560;display:grid;place-items:center;font-size:15px}
+.B .ti{font-weight:650;font-size:13.5px}.B .su{font-size:11.5px;color:#9aa3b5}
+.B .bd{padding:2px 14px 12px}.B .lead{font-size:13.5px;line-height:1.5;margin:2px 0 10px}
+.B .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.B .cell{background:#ffffff08;border:1px solid #ffffff0d;border-radius:10px;padding:9px 10px}
+.B .cell .n{font-weight:600;margin:6px 0 2px;font-size:12.5px}.B .cell .m{font-size:11px;color:#9aa3b5}
+.B .ft{display:flex;align-items:center;gap:8px;padding:9px 14px;border-top:1px solid #ffffff0d;background:#00000014}
+/* C */
+.C{display:flex;gap:12px}.C .av{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,#7aa2ff,#b08cff);display:grid;place-items:center;font-size:13px;flex:none;margin-top:2px}
+.C .body{flex:1;border-left:2px solid #8fb8ff;padding:0 0 0 14px}
+.C .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}.C .hd b{font-size:13px}
+.C p{margin:0 0 8px;line-height:1.55}
+.C .tbl{width:100%;border-collapse:collapse;font-size:12px;margin:4px 0 10px}.C .tbl td{padding:6px 8px;border-top:1px solid #ffffff0d}.C .tbl tr:first-child td{border-top:0}
+.C .callout{background:#4a341722;border:1px solid #ffc46b44;border-radius:9px;padding:9px 12px;display:flex;gap:10px;align-items:center}
+</style>
+
+<h2>A · Quiet activity row <em>recommended</em></h2>
+<p class=d>Reports become a single, calm line in the conversation: status dot, task, one-sentence summary, time. Click to expand the details inline. Reports that need you stand out with an amber dot and a button; handled ones fade. Keeps the chat readable when many reports arrive.</p>
+<div class=chat>
+<p class=prev>The update download already shows a progress bar; it only gets the new style. I'll report back when everything is ready.</p>
+<div class=A><span class=dot></span><span class=t>Task 1</span><span class="pill run">Running</span><span class=s>Implementation under way: 4 agents in parallel, merging into the integration branch as they finish</span><span class="mut mono">21:08</span><span class=mut>⌄</span></div>
+<div class=Aopen>
+<div class=ag><span class=pane>2</span><span class="logo cl">✳</span><b>Garbage page + bin reminders</b><span class=mut style="margin-left:auto">Opus</span></div>
+<div class=ag><span class=pane>3</span><span class="logo cl">✳</span><b>AI chat, Settings, model choice</b><span class=mut style="margin-left:auto">Sonnet</span></div>
+<div class=ag><span class=pane>4</span><span class="logo cl">✳</span><b>Shopping, To-dos, Calendar, nav</b><span class=mut style="margin-left:auto">Sonnet</span></div>
+<div class=ag><span class=pane>5</span><span class="logo cl">✳</span><b>Onboarding, join, restore, import</b><span class=mut style="margin-left:auto">Sonnet</span></div>
+</div>
+<div class=A style="margin-top:8px;opacity:.55"><span class=dot style="background:#7ee2a8;box-shadow:none"></span><span class=t>Task 1</span><span class=s>Correction sent to pane 3: Fast = gemini-4-hydrogen, Pro = gemini-4-neon</span><span class="mut mono">21:12</span><span class=mut>›</span></div>
+<div class=A style="margin-top:8px;border-color:#ffc46b44;background:#4a341718"><span class=dot style="background:#ffc46b;box-shadow:0 0 0 3px #ffc46b22"></span><span class=t>Task 1</span><span class="pill need">Needs you</span><span class=s>Approve the page mockups (5 screens)?</span><span class="btn p">Review</span></div>
+<div class=user><span>Regarding the model selection: gemini-4-neon (pro) and gemini-4-hydrogen (fast)</span></div>
+</div>
+
+<h2>B · Status card</h2>
+<p class=d>A proper card per report: task title with stage pill and progress, a one-line lead, then the agents as a tile grid (pane, model logo, what it works on, progress). Footer with actions. The richest and most dashboard-like; best for big multi-agent tasks.</p>
+<div class=chat>
+<div class=B><div class=hd><span class=ic>🏠</span><div style="flex:1"><div class=ti>Overhaul all pages in the v2 style <span class="pill run" style="margin-left:6px">Running</span></div><div class=su>Task 1 · arickinda-app · integration branch task/overhaul-start-page…</div></div><span class="mut mono">21:08</span></div>
+<div class=bd><div class=lead>Implementation is under way. Four agents work in parallel; I merge their branches into the integration branch as they finish.</div>
+<div class=grid>
+<div class=cell><span class=pane>2</span> <span class="logo cl">✳</span><div class=n>Garbage + reminders</div><div class=m>Opus · started 21:05</div><div class=bar style="margin-top:7px;width:100%"><i style="width:30%"></i></div></div>
+<div class=cell><span class=pane>3</span> <span class="logo cl">✳</span><div class=n>Chat, Settings, AI</div><div class=m>Sonnet · started 21:05</div><div class=bar style="margin-top:7px;width:100%"><i style="width:45%"></i></div></div>
+<div class=cell><span class=pane>4</span> <span class="logo cl">✳</span><div class=n>Shopping, To-dos, Cal</div><div class=m>Sonnet · started 21:06</div><div class=bar style="margin-top:7px;width:100%"><i style="width:20%"></i></div></div>
+<div class=cell><span class=pane>5</span> <span class="logo cl">✳</span><div class=n>Onboarding, import</div><div class=m>Sonnet · started 21:06</div><div class=bar style="margin-top:7px;width:100%"><i style="width:35%"></i></div></div>
+</div></div>
+<div class=ft><span class=mut style="flex:1;font-size:11.5px">No decision needed · nothing merged to main</span><span class=btn>Open task</span><span class=btn>Message orchestrator</span></div></div>
+</div>
+
+<h2>C · Orchestrator message</h2>
+<p class=d>The report reads like a message from the task's orchestrator: its own avatar, a stage-coloured accent line, prose with clean structured blocks (a compact agents table) and a highlighted callout when a decision is needed. Most conversational; blends with the chat.</p>
+<div class=chat>
+<div class=C><span class=av>⚙</span><div class=body>
+<div class=hd><b>Task 1 orchestrator</b><span class="pill run">Running</span><span class="mut">arickinda-app · 21:08</span></div>
+<p>Implementation is under way. Four agents work in parallel, each on its own branch:</p>
+<table class=tbl><tr><td><span class=pane>2</span></td><td><span class="logo cl">✳</span> Opus</td><td>Garbage page + bin reminders</td></tr><tr><td><span class=pane>3</span></td><td><span class="logo cl">✳</span> Sonnet</td><td>AI chat, Settings, model choice</td></tr><tr><td><span class=pane>4</span></td><td><span class="logo cl">✳</span> Sonnet</td><td>Shopping, To-dos, Calendar, nav</td></tr><tr><td><span class=pane>5</span></td><td><span class="logo cl">✳</span> Sonnet</td><td>Onboarding, join, restore, import</td></tr></table>
+<div class=callout><span>⏳</span><span style="flex:1">Next: I'll report when everything is on the integration branch. Nothing goes to main without you.</span><span class=btn>Open task</span></div>
+</div></div>
+</div>
