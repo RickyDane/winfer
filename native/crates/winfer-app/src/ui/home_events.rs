@@ -2,10 +2,9 @@
 //! user bubbles (clicking one opens it in the file viewer), runs of 3+ folded into one summary row, the app's own prompts as muted dividers, and "[silent]" answers hidden
 //! (their event shows "handled"). Only the rendering changes: the orchestrator got the raw text.
 
-use super::code_view::{DisplayRow, Env, OpenLink, enter, toggle_body, toggle_chevron};
+use super::code_view::{DisplayRow, Env, OpenLink, enter, link_chips, md_style, toggle_body, toggle_chevron};
 use super::root::home_nav::{RowStatus, TaskInfo, one_line};
 use super::root::model_badge;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 use crate::code::home_event::{self, EventKind, HomeEvent};
@@ -13,6 +12,7 @@ use crate::code::state::Item;
 use crate::theme::{Colors, hex};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -369,35 +369,18 @@ fn row_icon(env: &Env, e: &HomeEvent, info: Option<&TaskInfo>) -> AnyElement {
     Icon::new(icon).size(px(14.0)).text_color(env.c.muted).into_any_element()
 }
 
-/// The full report as a markdown document.
-fn report_document(e: &HomeEvent, text: &RowText) -> String {
-    let mut head = text.task.as_ref().map_or_else(|| text.title.clone(), |t| format!("{t} · {}", text.title));
-    head = format!("# {head}\n\n");
-    if let Some(p) = &text.place {
-        head.push_str(&format!("*{p}*\n\n"));
-    }
-    let body = match e.kind {
+/// The full report as markdown, shown inline when a row is expanded.
+fn report_body(e: &HomeEvent) -> String {
+    let note = e.raw.strip_prefix(home_event::PREFIX).unwrap_or(&e.raw).to_string();
+    match e.kind {
         EventKind::BgExit => format!("{}\n\n````text\n{}\n````", e.bg.as_ref().map_or("", |b| b.cmd.as_str()), e.detail),
-        EventKind::Info => e.raw.strip_prefix(home_event::PREFIX).unwrap_or(&e.raw).to_string(),
-        _ if e.detail.trim().is_empty() => e.raw.strip_prefix(home_event::PREFIX).unwrap_or(&e.raw).to_string(),
+        EventKind::Info => note,
+        _ if e.detail.trim().is_empty() => note,
         _ => e.detail.clone(),
-    };
-    head + &body + "\n"
+    }
 }
 
-/// Writes the report where the file viewer can open it, and returns its path.
-fn save_report(e: &HomeEvent, document: &str) -> std::io::Result<String> {
-    let mut hash = DefaultHasher::new();
-    e.raw.hash(&mut hash);
-    let name = e.task.as_deref().unwrap_or("event").to_lowercase().replace(' ', "-");
-    let dir = winfer_core::backend::data_dir().join("home-reports");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{name}-{:08x}.md", hash.finish() as u32));
-    std::fs::write(&path, document)?;
-    Ok(path.to_string_lossy().into_owned())
-}
-
-/// One event as a two-line row; clicking it opens the full report in the file viewer.
+/// One event as a two-line row; clicking it expands the full report inline.
 fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, at: u64) -> AnyElement {
     let c = env.c;
     let info = e.task.as_deref().and_then(|t| t.strip_prefix("Task ")?.trim().parse::<u32>().ok()).and_then(|n| env.refs.as_ref()?.info.iter().find(|i| i.number == n));
@@ -410,8 +393,11 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
         RowStatus::Failed => c.danger,
     };
     let needs = status == RowStatus::NeedsYou;
-    let document = report_document(e, &text);
-    let (view, event) = (env.view.clone(), e.clone());
+    let key = format!("evx-{id}");
+    let open = env.open(&key, false);
+    let toggled = env.toggled.get(&key).copied();
+    let show = open || matches!(toggled, Some((_, false)));
+    let (view, k) = (env.view.clone(), key.clone());
     let icon = div().relative().flex_shrink_0().size(px(30.0)).rounded_full().bg(c.hover).flex().items_center().justify_center()
         .child(row_icon(env, e, info))
         .child(div().absolute().right(px(-1.0)).bottom(px(-1.0)).size(px(9.0)).rounded_full().border_2().border_color(c.panel).bg(dot));
@@ -422,22 +408,20 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
         .children(text.place.as_ref().map(|p| div().flex_shrink_0().max_w(px(220.0)).truncate().font_weight(FontWeight::NORMAL).text_color(c.muted).child(format!("· {p}"))));
     let lines = div().flex_1().min_w_0().flex().flex_col().gap_0p5()
         .child(title)
-        .child(div().w_full().truncate().text_size(px(12.5 * env.scale)).text_color(c.muted).child(text.summary.clone()));
+        .when(!show, |d| d.child(div().w_full().truncate().text_size(px(12.5 * env.scale)).text_color(c.muted).child(text.summary.clone())));
     // Answer: the agent's pane ("api/2" → winfer://pane/api/2).
     let answer = e.place.as_deref().filter(|p| needs && e.kind == EventKind::NeedsInput && p.contains('/') && e.machine().is_none())
         .map(|p| link(env, format!("eva-{id}"), "Answer".into(), format!("winfer://pane/{p}"), false).text_size(px(12.0)));
     let time = div().flex_shrink_0().w(px(40.0)).flex().justify_end().font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)]))).child(hhmm(at));
-    div().id(SharedString::from(format!("evr-{id}"))).w_full().flex().items_center().gap_3().px_2().py(px(8.0)).rounded(px(9.0)).cursor_pointer()
+    let chevron = Icon::new(if show { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.subtle);
+    let head = div().id(SharedString::from(format!("evr-{id}"))).w_full().flex().items_center().gap_3().px_2().py(px(8.0)).rounded(px(9.0)).cursor_pointer()
         .tab_index(0)
         .border_1().border_color(transparent_black())
         .focus_visible(move |d| d.border_color(c.accent))
         .hover(move |d| d.bg(c.hover))
-        .when(status == RowStatus::Handled, |d| d.opacity(0.55))
-        .on_click(move |_, _, cx| match save_report(&event, &document) {
-            Ok(path) => {
-                let _ = view.update(cx, |_, cx| cx.emit(OpenLink(path)));
-            }
-            Err(err) => eprintln!("couldn't save the report: {err}"),
+        .when(status == RowStatus::Handled && !show, |d| d.opacity(0.55))
+        .on_click(move |_, _, cx| {
+            let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
         .child(icon)
         .child(lines)
@@ -445,8 +429,24 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
         .child(div().flex_shrink_0().flex().items_center().gap_3().text_size(px(12.5 * env.scale)).text_color(c.muted)
             .child(div().when(needs, |d| d.text_color(c.warning).font_weight(FontWeight::SEMIBOLD)).child(status.label()))
             .child(time)
-            .child(Icon::new(IconName::ChevronRight).size(px(12.0)).text_color(c.subtle)))
-        .into_any_element()
+            .child(chevron));
+    let wrap = div().w_full().flex().flex_col().child(head);
+    wrap.when(show, |d| {
+        let body = report_body(e);
+        let body = match env.refs.as_deref() {
+            Some(refs) => super::root::home_nav::link_refs(&body, refs),
+            None => body,
+        };
+        let md = TextView::markdown(SharedString::from(format!("evb-{id}")), SharedString::from(body));
+        let md = link_chips(env, &key, md);
+        let view = env.view.clone();
+        let md = md.style(md_style(c)).selectable(true).on_link_click(move |href, _, _, cx| {
+            let href = href.to_string();
+            let _ = view.update(cx, |_, cx| cx.emit(OpenLink(href)));
+        });
+        let body = div().ml(px(26.0)).mr_2().mt_0p5().mb_1().pl_3().pr_2().py_1p5().border_l_2().border_color(c.border).rounded_r(px(6.0)).bg(c.hover).text_size(px(13.0 * env.scale)).line_height(relative(1.55)).text_color(c.fg).child(md);
+        d.child(toggle_body(&key, toggled, body))
+    }).into_any_element()
 }
 
 /// An app prompt ("The user opened Home …"): a muted divider; hovering shows the full text.
@@ -518,7 +518,7 @@ pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's `test` attribute would shadow the std one.
-    use super::{DisplayRow, HomeEvent, Item, Rc, RowStatus, fold, home_event, report_summary, row_status, row_text, summary};
+    use super::{DisplayRow, HomeEvent, Item, Rc, RowStatus, fold, home_event, report_body, report_summary, row_status, row_text, summary};
 
     fn user(k: &str, text: &str) -> Item {
         Item::User { key: k.into(), text: text.into(), at: 1, images: Vec::new() }
@@ -610,5 +610,17 @@ mod tests {
         assert_eq!(row_status(&report, false, false, Some(RowStatus::NeedsYou)), RowStatus::Ready);
         let error = home_event::parse("[winfer] a:1 (c) hit an error.").unwrap();
         assert_eq!(row_status(&error, false, false, None), RowStatus::Failed);
+    }
+
+    #[test]
+    fn report_body_per_kind() {
+        let report = home_event::parse("[winfer] Task 2 (web): Done.\n\n- one\n- two").unwrap();
+        assert!(report_body(&report).contains("- one"));
+        let empty = HomeEvent { detail: "  ".into(), ..report.clone() };
+        assert_eq!(report_body(&empty), empty.raw.strip_prefix(home_event::PREFIX).unwrap_or(&empty.raw));
+        let info = home_event::parse("[winfer] Reminder: stand up").unwrap();
+        assert_eq!(report_body(&info), "Reminder: stand up");
+        let bg = HomeEvent { kind: super::EventKind::BgExit, detail: "line".into(), ..report };
+        assert!(report_body(&bg).ends_with("````text\nline\n````"));
     }
 }
