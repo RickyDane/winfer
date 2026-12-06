@@ -581,8 +581,8 @@ export function Thread({ client, paneId, paneOverride, embedded = false, picker:
   const built = buildDisplayRows(messages, working, thinking, compactTools);
   const { hasLiveGroup } = built;
   const [expandedTurns, setExpandedTurns] = useState<ReadonlySet<string>>(() => new Set());
-  // Home's threads fold their own events; elsewhere finished turns fold up.
-  const displayRows = pane?.home ? built.rows : collapseTurns(built.rows, active, expandedTurns);
+  // Finished turns fold up, in Home's threads too.
+  const displayRows = collapseTurns(built.rows, active, expandedTurns);
   const background = messages.filter((m) => m.background && toolState(m, active) === "running");
   // The foreground call in flight: the newest running one that isn't background work.
   const current = working ? ([...messages].reverse().find((m) => m.role === "tool" && !m.background && m.state === "running") ?? null) : null;

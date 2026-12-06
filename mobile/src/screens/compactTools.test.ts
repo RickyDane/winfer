@@ -114,6 +114,12 @@ describe("collapseTurns", () => {
     expect(ids(rows(msgs, false, ["turn-u1"]))).toEqual(["u1", "turn-u1", "wg-t1", "a1", "t-t3", "a2"]);
   });
 
+  it("folds app-event notices before the answer, as in Home", () => {
+    const ev: Message = { ...assistant("ev1"), role: "notice", kind: "event", event: "finished" } as Message;
+    const msgs = [done("u1"), tool("t1"), ev, assistant("a1")];
+    expect(ids(rows(msgs))).toEqual(["u1", "turn-u1", "a1"]);
+  });
+
   it("keeps the running turn as it is while older ones fold", () => {
     const msgs = [done("u0"), tool("t0"), assistant("a0"), { ...user("u1"), live: true }, tool("t1"), user("u2"), tool("t2")];
     expect(ids(rows(msgs, true))).toEqual(["u0", "turn-u0", "a0", "u1", "t-t1", "u2", "wg-t2"]);
