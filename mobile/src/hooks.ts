@@ -6,6 +6,7 @@ export type Route =
   | { name: "inbox" }
   | { name: "home" }
   | { name: "pane"; id: string }
+  | { name: "task"; id: string; paneId?: string }
   | { name: "new"; workspaceId: string | null }
   | { name: "settings" }
   | { name: "usage" }
@@ -20,6 +21,8 @@ export function parseRoute(hash: string): Route {
   const h = hash.replace(/^#/, "");
   const pane = h.match(/^\/pane\/(.+)$/);
   if (pane) return { name: "pane", id: decodeURIComponent(pane[1]) };
+  const task = h.match(/^\/task\/([^/]+)(?:\/(.+))?$/);
+  if (task) return { name: "task", id: decodeURIComponent(task[1]), paneId: task[2] ? decodeURIComponent(task[2]) : undefined };
   const fresh = h.match(/^\/new(?:\/(.+))?$/);
   if (fresh) return { name: "new", workspaceId: fresh[1] ? decodeURIComponent(fresh[1]) : null };
   if (h === "/home") return { name: "home" };
@@ -40,7 +43,7 @@ export function parseRoute(hash: string): Route {
 
 // One hash listener for the app; screen changes run inside a view transition so the old screen
 // slides out and shared elements (an agent's avatar and title) morph into the next screen.
-const DEPTH: Record<Route["name"], number> = { inbox: 0, home: 0, pair: 0, pane: 1, new: 1, settings: 0, usage: 1, panel: 0, browser: 2, android: 2, terminal: 2, files: 2 };
+const DEPTH: Record<Route["name"], number> = { inbox: 0, home: 0, pair: 0, pane: 1, task: 1, new: 1, settings: 0, usage: 1, panel: 0, browser: 2, android: 2, terminal: 2, files: 2 };
 /** Screens reached from the bottom tab bar: switching between them cross-fades. */
 export const TABS: Route["name"][] = ["home", "inbox", "panel", "settings"];
 let current = location.hash;
@@ -80,6 +83,15 @@ export const firstMessages = new Map<string, string>();
 
 export function go(path: string) {
   location.hash = path;
+}
+
+/** Update the route in place (without adding a history entry or sliding screens). */
+export function replaceRoute(path: string) {
+  const next = path.startsWith("#") ? path : `#${path}`;
+  if (next === current) return;
+  history.replaceState(null, "", location.pathname + location.search + next);
+  current = next;
+  routeListeners.forEach((fn) => fn());
 }
 
 /** The agent opened from Home's task list: its thread's Back leads to the Home tab. */

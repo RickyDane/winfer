@@ -79,18 +79,36 @@ export interface Pane {
 
 export type TaskStage = "planning" | "running" | "checking" | "needs-you" | "ready" | "merged" | "failed" | "cancelled";
 
+export interface TaskOrchestratorState {
+  status: AgentStatus;
+  message: string | null;
+  request: PaneRequest | null;
+  reply: string | null;
+  config?: PaneConfig | null;
+  background?: BgItem[];
+  updatedAt?: number;
+}
+
 export interface HomeTask {
   id: string;
   number: number;
   goal: string;
+  /** Short title smart naming gave it, when set. Older desktops don't send it. */
+  name?: string;
   stage: TaskStage;
   /** As the desktop names it: "api", or "mac-mini/web" on another machine. */
   workspace: string;
+  /** This desktop's workspace id (light and fork tasks). Older desktops don't send it. */
+  workspaceId?: string;
   summary: string;
   /** One agent or a few, its own orchestrator, or running on another machine. */
   mode: "light" | "fork" | "remote";
   /** Its agent panes on the desktop. */
   panes: string[];
+  /** A forked task's orchestrator pane id (e.g. `home-task-<id>`). Older desktops don't send it. */
+  orchestrator?: string | null;
+  /** Live state of a forked task's orchestrator. Older desktops don't send it. */
+  orchestratorState?: TaskOrchestratorState | null;
   /** A remote task's machine (the desktop's name for it) and its orchestrator's pane id there. */
   machine: string | null;
   remotePane: string | null;

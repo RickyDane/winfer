@@ -11,7 +11,9 @@ import { Island } from "./screens/Island";
 import { TabBar } from "./screens/TabBar";
 import { Pair } from "./screens/Pair";
 import { Settings } from "./screens/Settings";
+import { TaskView } from "./screens/TaskView";
 import { Thread } from "./screens/Thread";
+import { findTask, resolveTaskThread } from "./screens/tasks";
 import { Usage } from "./screens/Usage";
 import { Android } from "./screens/Android";
 import { Browser } from "./screens/Browser";
@@ -104,8 +106,16 @@ export function App() {
 
 function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boolean; onChanged: () => void }) {
   const route = useRoute();
-  useClient(client); // a notification's bare pane id resolves once its machine lists it
+  const state = useClient(client); // a notification's bare pane id resolves once its machine lists it
   const paneId = route.name === "pane" ? (client.canonicalId?.(route.id) ?? route.id) : null;
+  const openPaneId =
+    paneId ??
+    (route.name === "task"
+      ? (() => {
+          const found = findTask(state.panes, route.id);
+          return found ? (resolveTaskThread(found.task, found.home, state.panes, route.paneId)?.id ?? null) : null;
+        })()
+      : null);
   const screen =
     route.name === "settings" ? (
       <Settings client={client} mock={mock} onChanged={onChanged} />
@@ -125,6 +135,8 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
       <Files key={route.workspaceId + (route.path ?? "")} client={client} workspaceId={route.workspaceId} path={route.path} />
     ) : route.name === "new" ? (
       <NewSession client={client} workspaceId={route.workspaceId} />
+    ) : route.name === "task" ? (
+      <TaskView key={route.id} client={client} taskId={route.id} pickedPaneId={route.paneId} />
     ) : paneId ? (
       <Thread key={paneId} client={client} paneId={paneId} />
     ) : (
@@ -134,7 +146,7 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
     <>
       {screen}
       {(route.name === "inbox" || route.name === "home" || route.name === "settings" || route.name === "panel") && <TabBar client={client} active={route.name} />}
-      <Island client={client} openPaneId={paneId} />
+      <Island client={client} openPaneId={openPaneId} />
     </>
   );
 }

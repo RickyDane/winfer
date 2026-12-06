@@ -73,4 +73,20 @@ describe("new session model & effort", () => {
     expect(pane?.config?.effort).toBe("max");
     mock.close();
   });
+
+  it("reads and answers a forked task orchestrator via its pane id", async () => {
+    const mock = new MockClient();
+    await mock.request({ t: "panes.get" });
+    const thread = await mock.request({ t: "thread.get", paneId: "home-task-task-5", limit: 50 });
+    expect(thread).toMatchObject({ t: "thread", paneId: "home-task-task-5", source: "winfer" });
+    if (thread.t === "thread") expect(thread.messages.length).toBeGreaterThan(0);
+
+    const chosen = await mock.request({ t: "choose", paneId: "home-task-task-5", option: 1 });
+    expect(chosen).toMatchObject({ t: "ack", ok: true });
+    const home = mock.getState().panes.find((p) => p.home);
+    const t5 = home?.tasks?.find((t) => t.id === "task-5");
+    expect(t5?.orchestratorState?.request).toBeNull();
+    expect(t5?.orchestratorState?.status).toBe("working");
+    mock.close();
+  });
 });

@@ -1134,7 +1134,7 @@ impl Root {
         cx.notify();
     }
 
-    fn stop_fork(&mut self, task_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn stop_fork(&mut self, task_id: &str, cx: &mut Context<Self>) {
         let pane = task_pane(task_id);
         if self.home.forks.remove(task_id).is_some() {
             terminal::close(&pane);
@@ -1144,6 +1144,7 @@ impl Root {
         if self.home.thread.as_deref() == Some(task_id) {
             self.home.thread = None;
         }
+        self.mobile_home_status(cx);
         cx.notify();
     }
 
@@ -1293,7 +1294,7 @@ impl Root {
             }
             self.mobile_home_changed(cx);
         } else {
-            self.mobile_home_asking(pane_id, cx);
+            self.mobile_orch_changed(pane_id, cx);
         }
         if step_changed {
             cx.notify();
