@@ -9,11 +9,13 @@ import { costBreakdown } from "./TaskCostChip";
 import { ChartKindToggle, Segmented, useSaved, type ChartKind } from "./controls";
 import { bucketTokens, fetchUsageHistory, formatCost, formatTokens, modelTotals, RANGES, SERIES, toBars, type Bar, type Range, type UsageBucket } from "./history";
 
-const NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
+const NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", opencode: "OpenCode", pi: "Pi" };
 const COLORS: Record<string, string> = {
   claude: "var(--color-series-claude)",
   codex: "var(--color-series-codex)",
+  agy: "var(--color-series-agy)",
   opencode: "var(--color-series-opencode)",
+  pi: "var(--color-series-pi)",
 };
 
 type Metric = "cost" | "tokens";
@@ -265,7 +267,7 @@ export function UsageHistory({ children }: { children?: React.ReactNode }) {
   return (
     <div className="space-y-4">
       <p className="text-xs text-fg-muted">
-        Tokens your agents used, read from Claude Code, Codex and OpenCode's logs, and what they would cost at standard API prices.
+        Tokens your agents used, read from Claude Code, Codex, Antigravity, OpenCode and Pi's logs, and what they would cost at standard API prices.
         On a subscription plan you don't pay this; it shows what the plan saves. History is kept for 90 days.
       </p>
 

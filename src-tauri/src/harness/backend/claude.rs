@@ -206,8 +206,17 @@ struct Live {
     /// The running process's own totals so far (`modelUsage`, `total_cost_usd`), which unlike
     /// a turn's `usage` count its subagents too.
     process: Totals,
-    /// The cost of the session's earlier processes (before a restart), as each reports only its own.
-    cost_before: f64,
+    /// The session's cost so far, added up per result across processes.
+    cost: f64,
+    /// A `result` was seen since the bridge started (the first one may carry a resumed
+    /// transcript's earlier turns in its running totals).
+    seen_result: bool,
+    /// A new child process was spawned with `--resume`: its `modelUsage`/`total_cost_usd`
+    /// continue from the totals the transcript saved when it has them, else start from zero.
+    /// Only consulted when the result has no `model_usage_since_last_result`.
+    maybe_restarted: bool,
+    /// Whether `message_start` already recorded this turn's last-request context.
+    streamed_context: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -220,24 +229,56 @@ struct Totals {
 
 impl Totals {
     /// Claude Code's running totals in a `result`, if it sent them.
+    /// Zeroed totals (as on crash/startup-error results) say nothing about the process's
+    /// running totals, so they don't count as a report.
     fn of(v: &Value) -> Option<Self> {
         let models = v["modelUsage"].as_object().filter(|m| m.values().any(|u| u["outputTokens"].is_u64()))?;
-        let mut t = Self { cost: v["total_cost_usd"].as_f64().unwrap_or(0.0), ..Default::default() };
+        let mut t = Self::sum(models);
+        t.cost = v["total_cost_usd"].as_f64().unwrap_or(0.0);
+        (t != Self::default()).then_some(t)
+    }
+
+    /// What the process counted since its previous result (`model_usage_since_last_result`,
+    /// Claude Code ≥ 2.1 stream-json): exact per result whatever a resume, kill or `/clear`
+    /// does to the running totals. `{}` means nothing was counted; absent means unknown.
+    fn since_last_result(v: &Value) -> Option<Self> {
+        v["model_usage_since_last_result"].as_object().map(Self::sum)
+    }
+
+    fn sum(models: &serde_json::Map<String, Value>) -> Self {
+        let mut t = Self::default();
         for u in models.values() {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
             t.input += n("inputTokens") + n("cacheReadInputTokens") + n("cacheCreationInputTokens");
             t.cached += n("cacheReadInputTokens");
             t.output += n("outputTokens");
+            t.cost += u["costUSD"].as_f64().unwrap_or(0.0);
         }
-        Some(t)
+        t
+    }
+
+    fn minus(self, o: Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(o.input),
+            cached: self.cached.saturating_sub(o.cached),
+            output: self.output.saturating_sub(o.output),
+            cost: (self.cost - o.cost).max(0.0),
+        }
     }
 }
 
 impl Live {
-    /// A new Claude Code process took over the session: its totals start from zero.
+    /// A new Claude Code process took over the session with `--resume`: its running totals
+    /// continue from the transcript's saved ones when it has them, else start from zero.
+    /// Defer resetting `process` until its first `result` shows which.
+    fn mark_restarted(&mut self) {
+        self.maybe_restarted = true;
+    }
+
+    /// The running process's totals started from zero.
     fn restarted(&mut self) {
-        self.cost_before += self.process.cost;
         self.process = Totals::default();
+        self.maybe_restarted = false;
     }
 }
 
@@ -474,7 +515,7 @@ fn wake_claude(b: &mut Bridge, proc: &mut Option<LineProcess>, opts: &mut Opts, 
     }
     prepare_resume_opts(b, opts);
     let p = spawn_claude(opts, me)?;
-    b.live.restarted();
+    b.live.mark_restarted();
     *proc = Some(p);
     idle.on_wake();
     Ok(())
@@ -838,7 +879,7 @@ fn micro_compact(
     let saved = path.map_or(0, |p| microcompact::trim_file(p, Format::Claude, 1, true).unwrap_or(0));
     prepare_resume_opts(b, opts);
     *proc = Some(spawn_claude(opts, me)?);
-    b.live.restarted();
+    b.live.mark_restarted();
     idle.on_wake();
     if saved > 0 {
         b.live.usage.context = b.live.usage.context.saturating_sub(saved as u64 / 4);
@@ -1236,7 +1277,8 @@ impl Bridge {
             "result" => {
                 let usage = &v["usage"];
                 let n = |k: &str| usage[k].as_u64().unwrap_or(0);
-                let last = usage["iterations"].as_array().and_then(|i| i.last()).unwrap_or(usage);
+                let iterations_last = usage["iterations"].as_array().and_then(|i| i.last());
+                let last = iterations_last.unwrap_or(usage);
                 let ln = |k: &str| last[k].as_u64().unwrap_or(0);
                 let window = v["modelUsage"]
                     .as_object()
@@ -1259,37 +1301,83 @@ impl Bridge {
                     cost: 0.0,
                 };
                 let now = Totals::of(v);
-                if now.is_some_and(|t| t.cost < l.process.cost || t.input < l.process.input) {
-                    // A process winfer didn't restart itself (its totals went back).
-                    l.restarted();
-                }
-                let turn = match now {
-                    Some(t) => Totals {
-                        input: t.input.saturating_sub(l.process.input),
-                        cached: t.cached.saturating_sub(l.process.cached),
-                        output: t.output.saturating_sub(l.process.output),
-                        cost: 0.0,
-                    },
-                    None => main,
+                let since = Totals::since_last_result(v);
+                let first = !std::mem::replace(&mut l.seen_result, true);
+                let turn = if let Some(d) = since {
+                    // Exact: no guessing whether a resumed process restored its totals.
+                    l.maybe_restarted = false;
+                    if first {
+                        // A resumed transcript's earlier turns count towards the session as
+                        // before, but not towards this turn.
+                        let earlier = now.map_or_else(Totals::default, |t| t.minus(d));
+                        l.input += earlier.input;
+                        l.cached += earlier.cached;
+                        l.output += earlier.output;
+                        l.cost += earlier.cost;
+                    }
+                    d
+                } else if let Some(t) = now {
+                    // Older Claude Code: the turn is what the process's running totals grew by.
+                    // A resumed process continues from the totals its transcript saved when it
+                    // has them, else starts from zero; going back means the latter (or `/clear`).
+                    let restarted = std::mem::take(&mut l.maybe_restarted);
+                    let p = l.process;
+                    if t.cost < p.cost
+                        || t.input < p.input
+                        || t.output < p.output
+                        || (restarted && (t.input < p.input + main.input || t.output < p.output + main.output))
+                    {
+                        l.restarted();
+                    }
+                    t.minus(l.process)
+                } else {
+                    // No token totals: the turn's own usage, and what the running cost grew by
+                    // (a zero cost, as on a crash, says nothing).
+                    let mut t = main;
+                    if let Some(c) = v["total_cost_usd"].as_f64().filter(|c| *c > 0.0) {
+                        if c < l.process.cost {
+                            l.restarted();
+                        }
+                        t.cost = c - l.process.cost;
+                        l.process.cost = c;
+                    }
+                    t
                 };
                 let process = now.unwrap_or(l.process);
                 l.input += turn.input;
                 l.cached += turn.cached;
                 l.output += turn.output;
+                l.cost += turn.cost;
+                let context = if iterations_last.is_some() || !l.streamed_context {
+                    ln("input_tokens") + ln("cache_read_input_tokens") + ln("cache_creation_input_tokens") + ln("output_tokens")
+                } else {
+                    l.usage.context
+                };
                 let u = Usage {
-                    context: ln("input_tokens") + ln("cache_read_input_tokens") + ln("cache_creation_input_tokens") + ln("output_tokens"),
+                    context,
                     window,
                     input: l.input,
                     output: l.output,
                     cached: l.cached,
-                    cost: v["total_cost_usd"].as_f64().map(|c| l.cost_before + c),
+                    cost: (v["total_cost_usd"].is_number() || since.is_some()).then_some(l.cost),
                     turn: turn.output,
                     turn_input: turn.input,
                     turn_cached: turn.cached,
                     turn_streamed: l.turn.streamed_total(),
                     turn_active_ms: l.turn.active_ms(),
                 };
-                *l = Live { usage: u.clone(), input: l.input, cached: l.cached, output: l.output, process, cost_before: l.cost_before, ..Default::default() };
+                *l = Live {
+                    usage: u.clone(),
+                    input: l.input,
+                    cached: l.cached,
+                    output: l.output,
+                    process,
+                    cost: l.cost,
+                    seen_result: true,
+                    // A result without running totals (a crash or startup error) doesn't settle it.
+                    maybe_restarted: l.maybe_restarted,
+                    ..Default::default()
+                };
                 self.emit(Ev::Usage(u));
                 if v["is_error"].as_bool() == Some(true) && v["subtype"] != "error_during_execution" {
                     let text = v["result"].as_str().unwrap_or("Claude Code reported an error.");
@@ -1475,7 +1563,10 @@ impl Bridge {
                 l.turn_cached += n("cache_read_input_tokens");
                 l.msg = n("output_tokens");
                 l.turn.exact(l.done + l.msg);
-                l.usage.context = input + l.msg;
+                if input > 0 || l.msg > 0 {
+                    l.usage.context = input + l.msg;
+                    l.streamed_context = true;
+                }
                 self.emit_live();
             }
             "message_delta" => {
@@ -2222,6 +2313,117 @@ mod tests {
         let u = usages(&rx);
         assert_eq!((u.input, u.output, u.turn), (178_350, 376, 2));
         assert!((u.cost.unwrap() - 0.016).abs() < 1e-9, "{:?}", u.cost);
+    }
+
+    #[test]
+    fn resumed_process_with_cumulative_model_usage_does_not_double_count() {
+        let (mut b, rx) = bridge();
+        let result = |usage: Value, models: Value, cost: f64| json!({ "type": "result", "total_cost_usd": cost, "usage": usage, "modelUsage": models });
+        let usages = |rx: &std::sync::mpsc::Receiver<Ev>| rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+
+        // Turn 1: 100k input, 1k output, $0.50.
+        b.on_line(&result(
+            json!({ "input_tokens": 100, "cache_read_input_tokens": 99_900, "output_tokens": 1_000 }),
+            json!({ "m": { "inputTokens": 100, "cacheReadInputTokens": 99_900, "outputTokens": 1_000 } }),
+            0.50,
+        ));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.cached, u.output, u.turn, u.turn_input), (100_000, 99_900, 1_000, 1_000, 100_000));
+        assert!((u.cost.unwrap() - 0.50).abs() < 1e-9);
+
+        // Idle sleep / wake (`--resume`): Claude Code restores cumulative session totals in modelUsage/total_cost_usd.
+        b.live.mark_restarted();
+        b.on_line(&result(
+            json!({ "input_tokens": 50, "cache_read_input_tokens": 49_950, "output_tokens": 500 }),
+            json!({ "m": { "inputTokens": 150, "cacheReadInputTokens": 149_850, "outputTokens": 1_500 } }),
+            0.75,
+        ));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.cached, u.output, u.turn, u.turn_input), (150_000, 149_850, 1_500, 500, 50_000));
+        assert!((u.cost.unwrap() - 0.75).abs() < 1e-9, "must not double-count cost: {:?}", u.cost);
+
+        // Another restart where the new process actually started from zero, even though Turn 3 > Turn 1+2.
+        b.live.mark_restarted();
+        b.on_line(&result(
+            json!({ "input_tokens": 200, "cache_read_input_tokens": 199_800, "output_tokens": 2_000 }),
+            json!({ "m": { "inputTokens": 200, "cacheReadInputTokens": 199_800, "outputTokens": 2_000 } }),
+            1.00,
+        ));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.cached, u.output, u.turn, u.turn_input), (350_000, 349_650, 3_500, 2_000, 200_000));
+        assert!((u.cost.unwrap() - 1.75).abs() < 1e-9, "zeroed restart should bank prior cost: {:?}", u.cost);
+    }
+
+    #[test]
+    fn usage_since_last_result_is_exact_across_resume_kill_and_clear() {
+        let (mut b, rx) = bridge();
+        let m = |input: u64, read: u64, output: u64, cost: f64| json!({ "m": { "inputTokens": input, "cacheReadInputTokens": read, "outputTokens": output, "costUSD": cost } });
+        let result = |total: Value, since: Value, cost: f64| {
+            json!({ "type": "result", "total_cost_usd": cost, "usage": { "output_tokens": 1 }, "modelUsage": total, "model_usage_since_last_result": since })
+        };
+        let usages = |rx: &std::sync::mpsc::Receiver<Ev>| rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        let check = |u: Usage, session: (u64, u64, u64), turn: (u64, u64), cost: f64| {
+            assert_eq!((u.input, u.cached, u.output), session);
+            assert_eq!((u.turn_input, u.turn), turn);
+            assert!((u.cost.unwrap() - cost).abs() < 1e-9, "{:?} != {cost}", u.cost);
+        };
+
+        // winfer (re)started on a resumed session: the running totals carry 40k of earlier turns.
+        b.on_line(&result(m(400, 49_600, 900, 0.40), m(100, 9_900, 100, 0.10), 0.40));
+        check(usages(&rx), (50_000, 49_600, 900), (10_000, 100), 0.40);
+        // Same process, next turn.
+        b.on_line(&result(m(500, 59_500, 1_000, 0.50), m(100, 9_900, 100, 0.10), 0.50));
+        check(usages(&rx), (60_000, 59_500, 1_000), (10_000, 100), 0.50);
+        // Wake with `--resume`, restored from a transcript that missed the last turn (killed
+        // before it saved): totals went back, though less than a fresh start.
+        b.live.mark_restarted();
+        b.on_line(&result(m(450, 59_550, 1_000, 0.47), m(50, 9_950, 100, 0.07), 0.47));
+        check(usages(&rx), (70_000, 69_450, 1_100), (10_000, 100), 0.57);
+        // Wake with nothing restored: the process starts from zero, with a big first turn.
+        b.live.mark_restarted();
+        b.on_line(&result(m(200, 99_800, 2_000, 1.00), m(200, 99_800, 2_000, 1.00), 1.00));
+        check(usages(&rx), (170_000, 169_250, 3_100), (100_000, 2_000), 1.57);
+        // `/clear` resets the running totals mid-process.
+        b.on_line(&result(m(10, 990, 10, 0.01), m(10, 990, 10, 0.01), 0.01));
+        check(usages(&rx), (171_000, 170_240, 3_110), (1_000, 10), 1.58);
+        // An error result that counted nothing.
+        b.on_line(&json!({ "type": "result", "is_error": true, "subtype": "error_during_execution", "total_cost_usd": 0.01, "usage": {}, "modelUsage": {}, "model_usage_since_last_result": {} }));
+        check(usages(&rx), (171_000, 170_240, 3_110), (0, 0), 1.58);
+    }
+
+    #[test]
+    fn a_zeroed_crash_result_does_not_reset_the_running_totals() {
+        let (mut b, rx) = bridge();
+        let result = |input: u64, output: u64, cost: f64| json!({ "type": "result", "total_cost_usd": cost, "usage": { "output_tokens": 1 }, "modelUsage": { "m": { "inputTokens": input, "outputTokens": output } } });
+        let usages = |rx: &std::sync::mpsc::Receiver<Ev>| rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        b.on_line(&result(1_000, 100, 0.10));
+        b.live.mark_restarted();
+        // The new process failed to start and reported zeros: it settles nothing.
+        b.on_line(&json!({ "type": "result", "is_error": true, "subtype": "error_during_execution", "total_cost_usd": 0, "usage": {}, "modelUsage": { "m": { "inputTokens": 0, "outputTokens": 0 } } }));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.output), (1_000, 100));
+        // Its successor restored the transcript's totals and adds one turn.
+        b.on_line(&result(1_500, 150, 0.15));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.output, u.turn_input, u.turn), (1_500, 150, 500, 50));
+        assert!((u.cost.unwrap() - 0.15).abs() < 1e-9, "{:?}", u.cost);
+    }
+
+    #[test]
+    fn result_without_iterations_preserves_last_request_context() {
+        let (mut b, rx) = bridge();
+        let ev = |e: Value| json!({ "type": "stream_event", "event": e });
+        // Two API requests in one turn: 10k prompt then 12k prompt.
+        b.on_line(&ev(json!({ "type": "message_start", "message": { "id": "m1", "usage": { "input_tokens": 100, "cache_read_input_tokens": 9_900, "output_tokens": 10 } } })));
+        b.on_line(&ev(json!({ "type": "message_delta", "usage": { "output_tokens": 200 } })));
+        b.on_line(&ev(json!({ "type": "message_stop" })));
+        b.on_line(&ev(json!({ "type": "message_start", "message": { "id": "m2", "usage": { "input_tokens": 100, "cache_read_input_tokens": 11_900, "output_tokens": 10 } } })));
+        b.on_line(&ev(json!({ "type": "message_delta", "usage": { "output_tokens": 300 } })));
+        b.on_line(&ev(json!({ "type": "message_stop" })));
+        // Result carries summed turn usage (22k input + 500 output) and NO `iterations` array.
+        b.on_line(&json!({ "type": "result", "total_cost_usd": 0.05, "usage": { "input_tokens": 200, "cache_read_input_tokens": 21_800, "output_tokens": 500 } }));
+        let last = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        assert_eq!(last.context, 12_300, "must keep last request's context, not overwrite with summed turn usage");
     }
 
     #[test]

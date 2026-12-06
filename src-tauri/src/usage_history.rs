@@ -85,7 +85,7 @@ impl UsageHistory {
         self.conn.lock().unwrap().execute("VACUUM INTO ?1", [dest.to_string_lossy()]).map(|_| ())
     }
 
-    fn init(conn: Connection) -> rusqlite::Result<Self> {
+    fn init(mut conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS events (
                 id TEXT PRIMARY KEY,
@@ -131,7 +131,62 @@ impl UsageHistory {
             "CREATE INDEX IF NOT EXISTS events_by_cwd ON events (cwd, at);
              CREATE INDEX IF NOT EXISTS events_by_session ON events (session);",
         )?;
+        let codex_v2: Option<String> = conn
+            .query_row("SELECT value FROM kv WHERE key = 'codex_id_v2'", [], |r| r.get(0))
+            .optional()?;
+        // A failed migration rolls back and is tried again next start; the history still opens.
+        if codex_v2.is_none() && let Err(e) = Self::migrate_codex_ids(&mut conn, codex_sessions().as_deref()) {
+            eprintln!("usage history: codex id migration failed: {e}");
+        }
         Ok(Self { conn: Mutex::new(conn), scanned: Mutex::new(None) })
+    }
+
+    /// Codex rows used to be keyed by byte offset (`codex:<file>:<offset>`), so a rollout that
+    /// micro-compaction shrank was read again from the start and its calls stored twice. Keys
+    /// are `codex:<file>:t<total>` now. In one transaction (all or nothing, and marked done so
+    /// it runs once): collapse the old rows that are the same call of the same file, and for
+    /// rollouts still on disk drop their old rows and bookmark, so the next scan rewrites them.
+    fn migrate_codex_ids(conn: &mut Connection, codex_root: Option<&Path>) -> rusqlite::Result<()> {
+        let tracked: Vec<String> = conn
+            .prepare("SELECT path FROM files")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .flatten()
+            .collect();
+        let tx = conn.transaction()?;
+        // The same call read twice has the same file, time, model and tokens; another call of
+        // the same file at the same millisecond with the very same counts isn't plausible.
+        tx.execute(
+            "WITH old AS (
+                 SELECT rowid AS r, substr(id, 7, instr(substr(id, 7), ':') - 1) AS file,
+                        at, model, input, output, cache_read, cache_write, cache_write_1h, COALESCE(session, '') AS session
+                 FROM events
+                 WHERE provider = 'codex' AND id LIKE 'codex:%:%' AND id NOT GLOB 'codex:*:t[0-9]*'
+             )
+             DELETE FROM events WHERE rowid IN (
+                 SELECT r FROM old WHERE r NOT IN (
+                     SELECT MIN(r) FROM old
+                     GROUP BY file, session, at, model, input, output, cache_read, cache_write, cache_write_1h
+                 )
+             )",
+            [],
+        )?;
+        for path in tracked {
+            let p = Path::new(&path);
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            // Only rollouts the next scan will read again (else their rows would be lost).
+            if !name.starts_with("rollout-") || !name.ends_with(".jsonl") || !p.is_file() || !codex_root.is_some_and(|r| p.starts_with(r)) {
+                continue;
+            }
+            let prefix = format!("codex:{name}:");
+            let v2_prefix = format!("codex:{name}:t");
+            tx.execute(
+                "DELETE FROM events WHERE provider = 'codex' AND substr(id, 1, length(?1)) = ?1 AND substr(id, 1, length(?2)) != ?2",
+                params![prefix, v2_prefix],
+            )?;
+            tx.execute("DELETE FROM files WHERE path = ?1", [&path])?;
+        }
+        tx.execute("INSERT OR REPLACE INTO kv (key, value) VALUES ('codex_id_v2', '1')", [])?;
+        tx.commit()
     }
 
     #[cfg(test)]
@@ -192,7 +247,12 @@ impl UsageHistory {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare_cached(
             "SELECT ?1, provider, model, SUM(input), SUM(output), SUM(cache_read), SUM(cache_write), SUM(cost), COUNT(cost),
-                    MIN(at), MAX(at), COUNT(*), SUM(cache_write_1h)
+                    MIN(at), MAX(at), COUNT(*), SUM(cache_write_1h),
+                    SUM(CASE WHEN cost IS NULL THEN input ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN output ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_read ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_write ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_write_1h ELSE 0 END)
              FROM events WHERE (cwd = ?1 OR cwd LIKE ?2 ESCAPE '\\') AND at >= ?3 GROUP BY provider, model",
         )?;
         let rows = stmt.query_map(params![dir, under, since], dir_row)?;
@@ -206,7 +266,12 @@ impl UsageHistory {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare_cached(
             "SELECT ?1, provider, model, SUM(input), SUM(output), SUM(cache_read), SUM(cache_write), SUM(cost), COUNT(cost),
-                    MIN(at), MAX(at), COUNT(*), SUM(cache_write_1h)
+                    MIN(at), MAX(at), COUNT(*), SUM(cache_write_1h),
+                    SUM(CASE WHEN cost IS NULL THEN input ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN output ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_read ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_write ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_write_1h ELSE 0 END)
              FROM events WHERE session = ?1 GROUP BY provider, model",
         )?;
         let rows = stmt.query_map(params![session], dir_row)?;
@@ -224,7 +289,12 @@ impl UsageHistory {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT cwd, provider, model, SUM(input), SUM(output), SUM(cache_read), SUM(cache_write), SUM(cost), COUNT(cost),
-                    MIN(at), MAX(at), COUNT(*), SUM(cache_write_1h)
+                    MIN(at), MAX(at), COUNT(*), SUM(cache_write_1h),
+                    SUM(CASE WHEN cost IS NULL THEN input ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN output ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_read ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_write ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_write_1h ELSE 0 END)
              FROM events WHERE cwd IS NOT NULL AND at >= ?1 GROUP BY cwd, provider, model",
         )?;
         let rows = stmt.query_map(params![since], dir_row)?;
@@ -236,7 +306,12 @@ impl UsageHistory {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT (at / ?2) * ?2 AS hour, provider, model, SUM(input), SUM(output), SUM(cache_read), SUM(cache_write),
-                    SUM(cost), COUNT(cost), SUM(cache_write_1h)
+                    SUM(cost), COUNT(cost), COUNT(*),
+                    SUM(CASE WHEN cost IS NULL THEN input ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN output ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_read ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_write ELSE 0 END),
+                    SUM(CASE WHEN cost IS NULL THEN cache_write_1h ELSE 0 END)
              FROM events WHERE at >= ?1 GROUP BY hour, provider, model ORDER BY hour",
         )?;
         let rows = stmt.query_map(params![since, HOUR_MS], |r| {
@@ -244,15 +319,17 @@ impl UsageHistory {
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                [r.get::<_, i64>(3)? as u64, r.get::<_, i64>(4)? as u64, r.get::<_, i64>(5)? as u64, r.get::<_, i64>(6)? as u64, r.get::<_, i64>(9)? as u64],
+                [r.get::<_, i64>(3)? as u64, r.get::<_, i64>(4)? as u64, r.get::<_, i64>(5)? as u64, r.get::<_, i64>(6)? as u64],
+                [r.get::<_, i64>(10)? as u64, r.get::<_, i64>(11)? as u64, r.get::<_, i64>(12)? as u64, r.get::<_, i64>(13)? as u64, r.get::<_, i64>(14)? as u64],
                 r.get::<_, Option<f64>>(7)?,
                 r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (hour, provider, model, [input, output, cache_read, cache_write, cache_write_1h], reported, reported_rows) = row?;
-            let (cost, priced) = cost_of(prices, &model, reported_rows > 0, reported, [input, output, cache_read, cache_write, cache_write_1h]);
+            let (hour, provider, model, [input, output, cache_read, cache_write], unreported, reported, reported_rows, total_rows) = row?;
+            let (cost, priced) = cost_of(prices, &model, reported_rows, total_rows, reported, unreported);
             out.push(Bucket { hour, provider, model, input, output, cache_read, cache_write, cost, priced });
         }
         Ok(out)
@@ -297,15 +374,16 @@ impl Default for DirUsage {
     }
 }
 
-type DirRow = (String, String, String, [u64; 5], Option<f64>, i64, [i64; 3]);
+type DirRow = (String, String, String, [u64; 5], [u64; 5], Option<f64>, i64, [i64; 3]);
 
-/// dir, provider, model, token sums, reported cost sum and count, first, last, calls.
+/// dir, provider, model, token sums, unreported-cost token sums, reported cost sum and count, first, last, calls.
 fn dir_row(r: &rusqlite::Row) -> rusqlite::Result<DirRow> {
     Ok((
         r.get(0)?,
         r.get(1)?,
         r.get(2)?,
         [r.get::<_, i64>(3)? as u64, r.get::<_, i64>(4)? as u64, r.get::<_, i64>(5)? as u64, r.get::<_, i64>(6)? as u64, r.get::<_, i64>(12)? as u64],
+        [r.get::<_, i64>(13)? as u64, r.get::<_, i64>(14)? as u64, r.get::<_, i64>(15)? as u64, r.get::<_, i64>(16)? as u64, r.get::<_, i64>(17)? as u64],
         r.get(7)?,
         r.get(8)?,
         [r.get(9)?, r.get(10)?, r.get(11)?],
@@ -316,8 +394,8 @@ fn dir_row(r: &rusqlite::Row) -> rusqlite::Result<DirRow> {
 fn fold_dirs(rows: impl Iterator<Item = rusqlite::Result<DirRow>>, prices: &Prices) -> rusqlite::Result<Vec<DirUsage>> {
     let mut by: HashMap<String, DirUsage> = HashMap::new();
     for row in rows {
-        let (dir, provider, model, [input, output, cache_read, cache_write, cache_write_1h], reported, reported_rows, [first, last, calls]) = row?;
-        let (cost, priced) = cost_of(prices, &model, reported_rows > 0, reported, [input, output, cache_read, cache_write, cache_write_1h]);
+        let (dir, provider, model, [input, output, cache_read, cache_write, _], unreported, reported, reported_rows, [first, last, calls]) = row?;
+        let (cost, priced) = cost_of(prices, &model, reported_rows, calls, reported, unreported);
         let d = by.entry(dir.clone()).or_insert_with(|| DirUsage { dir, ..Default::default() });
         d.cost += cost;
         d.priced &= priced;
@@ -384,12 +462,23 @@ fn group_by_checkout(dirs: Vec<DirUsage>, root: impl Fn(&str) -> String) -> Vec<
     out
 }
 
-/// OpenCode reports a cost per call; elsewhere it comes from the price table.
-fn cost_of(prices: &Prices, model: &str, reported: bool, reported_cost: Option<f64>, [input, output, cache_read, cache_write, cache_write_1h]: [u64; 5]) -> (f64, bool) {
-    match (reported, prices.get(model)) {
-        (true, _) => (reported_cost.unwrap_or(0.0), true),
-        (false, Some(p)) => (p.cost(input, output, cache_read, cache_write) + p.hour_cache_premium(cache_write_1h), true),
-        (false, None) => (0.0, false),
+/// OpenCode/Pi report a cost per call; elsewhere (and for any NULL-cost rows in a mixed group)
+/// it comes from the price table.
+fn cost_of(
+    prices: &Prices,
+    model: &str,
+    reported_rows: i64,
+    total_rows: i64,
+    reported_cost: Option<f64>,
+    [input, output, cache_read, cache_write, cache_write_1h]: [u64; 5],
+) -> (f64, bool) {
+    if reported_rows >= total_rows && reported_rows > 0 {
+        return (reported_cost.unwrap_or(0.0), true);
+    }
+    let base = if reported_rows > 0 { reported_cost.unwrap_or(0.0) } else { 0.0 };
+    match prices.get(model) {
+        Some(p) => (base + p.cost(input, output, cache_read, cache_write) + p.hour_cache_premium(cache_write_1h), true),
+        None => (base, false),
     }
 }
 
@@ -560,8 +649,10 @@ fn codex_events(line: &str, path: &Path, at: u64, state: &mut Value) -> Option<E
     // OpenAI counts cached input inside `input_tokens`.
     let cache_read = n(&u["cached_input_tokens"]);
     let cache_write = n(&u["cache_write_input_tokens"]);
+    // Key by the strictly monotonic `total` rather than byte offset `at`: micro-compaction can
+    // trim earlier tool outputs and shrink the rollout, shifting byte offsets on re-scan.
     Some(Event {
-        id: format!("codex:{}:{at}", path.file_name()?.to_string_lossy()),
+        id: format!("codex:{}:t{total}", path.file_name()?.to_string_lossy()),
         at: timestamp(&v)?,
         provider: "codex".into(),
         model: state["model"].as_str().unwrap_or("unknown").into(),
@@ -575,6 +666,7 @@ fn codex_events(line: &str, path: &Path, at: u64, state: &mut Value) -> Option<E
         cwd: state["cwd"].as_str().map(String::from),
         session: state["session"].as_str().map(String::from),
     })
+    .filter(|e| e.input + e.output + e.cache_read + e.cache_write > 0)
 }
 
 // Pi --------------------------------------------------------------------------------------------
@@ -1119,7 +1211,7 @@ mod tests {
         // Recorded from Claude Code (haiku): the main thread caches for an hour, its subagent
         // for 5 minutes. Claude Code reported $0.01486285 for it.
         let prices = Prices { catalog: HashMap::new() };
-        let (cost, _) = cost_of(&prices, "claude-haiku-5-5", false, None, [10, 369, 99_030, 79_200, 50_494]);
+        let (cost, _) = cost_of(&prices, "claude-haiku-5-5", 0, 1, None, [10, 369, 99_030, 79_200, 50_494]);
         assert!((cost - 0.014_862_85).abs() < 1e-9, "{cost}");
         let line = r#"{"type":"assistant","timestamp":"2026-10-24T10:00:00.000Z","sessionId":"s","message":{"id":"m","model":"claude-haiku-5-5","usage":{"input_tokens":2,"output_tokens":3,"cache_creation_input_tokens":614,"cache_creation":{"ephemeral_1h_input_tokens":614,"ephemeral_5m_input_tokens":0}}}}"#;
         let e = claude_events(line, Path::new("s.jsonl"), 0, &mut Value::Null).unwrap();
@@ -1142,6 +1234,188 @@ mod tests {
         for meta in [main, child, old_child, old_main] {
             assert_eq!(session(meta).as_deref(), Some("root"), "{meta}");
         }
+    }
+
+    #[test]
+    fn codex_rescan_after_microcompact_shrink_does_not_duplicate() {
+        let dir = std::env::temp_dir().join(format!("winfer-codex-shrink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rollout-2026-10-26T21-17-42-s1.jsonl");
+        let meta = r#"{"timestamp":"2026-10-26T21:17:42.000Z","type":"session_meta","payload":{"id":"s1","cwd":"/w/codex"}}"#;
+        let ctx = r#"{"timestamp":"2026-10-26T21:17:42.000Z","type":"turn_context","payload":{"model":"gpt-6.1-sol"}}"#;
+        let big_tool = format!(r#"{{"type":"response_item","payload":{{"type":"function_call_output","output":"{}"}}}}"#, "x".repeat(4000));
+        let tc1 = r#"{"timestamp":"2026-10-26T21:18:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1050},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":50}}}}"#;
+        let tc2 = r#"{"timestamp":"2026-10-26T21:19:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":2200},"last_token_usage":{"input_tokens":1100,"cached_input_tokens":900,"output_tokens":50}}}}"#;
+        let tc3 = r#"{"timestamp":"2026-10-26T21:20:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":3500},"last_token_usage":{"input_tokens":1200,"cached_input_tokens":1000,"output_tokens":100}}}}"#;
+
+        std::fs::write(&file, format!("{meta}\n{ctx}\n{big_tool}\n{tc1}\n{tc2}\n")).unwrap();
+        let h = UsageHistory::in_memory();
+        {
+            let mut conn = h.conn.lock().unwrap();
+            scan_file(&mut conn, &file, 0, codex_events).unwrap();
+        }
+        // Micro-compaction trims `big_tool` (file shrinks, shifting byte offsets) and a 3rd turn lands.
+        let small_tool = r#"{"type":"response_item","payload":{"type":"function_call_output","output":"[trimmed]"}}"#;
+        std::fs::write(&file, format!("{meta}\n{ctx}\n{small_tool}\n{tc1}\n{tc2}\n{tc3}\n")).unwrap();
+        {
+            let mut conn = h.conn.lock().unwrap();
+            scan_file(&mut conn, &file, 0, codex_events).unwrap();
+        }
+        let d = h.session_usage("s1", &Prices { catalog: HashMap::new() }).unwrap();
+        assert_eq!(d.calls, 3, "shrunk rollout re-scan must not duplicate earlier turns");
+        assert_eq!((d.models[0].input, d.models[0].cache_read, d.models[0].output), (1200, 2100, 200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_id_v2_migration_deduplicates_offset_shifted_rows() {
+        let dir = std::env::temp_dir().join(format!("winfer-codex-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let live = root.join("rollout-live.jsonl");
+        let outside = dir.join("rollout-outside.jsonl");
+        let tc = r#"{"timestamp":"2026-10-26T21:18:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":550},"last_token_usage":{"input_tokens":1500,"cached_input_tokens":1000,"output_tokens":50}}}}"#;
+        std::fs::write(&live, format!("{tc}\n")).unwrap();
+        std::fs::write(&outside, format!("{tc}\n")).unwrap();
+
+        let h = UsageHistory::in_memory();
+        let mut conn = h.conn.lock().unwrap();
+        let ev = |id: &str, at: i64| Event {
+            id: id.into(),
+            at,
+            provider: "codex".into(),
+            model: "gpt-6.1-sol".into(),
+            input: 500,
+            output: 50,
+            cache_read: 1000,
+            session: Some("s1".into()),
+            ..Default::default()
+        };
+        UsageHistory::insert(
+            &conn,
+            &[
+                // A deleted rollout read twice (offsets shifted): one call, stored twice.
+                ev("codex:rollout-old.jsonl:99562", 1000),
+                ev("codex:rollout-old.jsonl:58299", 1000),
+                ev("codex:rollout-old.jsonl:73211", 2000),
+                // Another rollout's call that happens to look the same: a different call.
+                ev("codex:rollout-other.jsonl:58299", 1000),
+                // Already stable ids: never touched.
+                ev("codex:rollout-new.jsonl:t550", 1000),
+                ev("codex:rollout-new.jsonl:t1100", 1000),
+                // Rollouts still on disk: inside the scanned root, and outside it.
+                ev("codex:rollout-live.jsonl:0", 1000),
+                ev("codex:rollout-live.jsonl:300", 1000),
+                ev("codex:rollout-outside.jsonl:0", 1000),
+                // Other providers: never touched.
+                Event { provider: "claude".into(), ..ev("claude:m1:r1", 1000) },
+                Event { provider: "claude".into(), ..ev("claude:m2:r2", 1000) },
+            ],
+        )
+        .unwrap();
+        for f in [&live, &outside] {
+            conn.execute("INSERT INTO files (path, offset) VALUES (?1, 999)", [f.to_string_lossy()]).unwrap();
+        }
+        conn.execute("DELETE FROM kv WHERE key = 'codex_id_v2'", []).unwrap();
+        UsageHistory::migrate_codex_ids(&mut conn, Some(&root)).unwrap();
+        let ids = |conn: &Connection| -> Vec<String> {
+            conn.prepare("SELECT id FROM events ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect()
+        };
+        let after = ids(&conn);
+        assert_eq!(
+            after,
+            [
+                "claude:m1:r1",
+                "claude:m2:r2",
+                "codex:rollout-new.jsonl:t1100",
+                "codex:rollout-new.jsonl:t550",
+                "codex:rollout-old.jsonl:73211",
+                "codex:rollout-old.jsonl:99562",
+                "codex:rollout-other.jsonl:58299",
+                // Its rows stay: the scan wouldn't read it again.
+                "codex:rollout-outside.jsonl:0",
+            ]
+        );
+        let bookmarks: Vec<String> = conn.prepare("SELECT path FROM files").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(bookmarks, [outside.to_string_lossy().to_string()], "the live rollout is read again from the start");
+        // Marked done; and running it again changes nothing.
+        let done: String = conn.query_row("SELECT value FROM kv WHERE key = 'codex_id_v2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done, "1");
+        UsageHistory::migrate_codex_ids(&mut conn, Some(&root)).unwrap();
+        assert_eq!(ids(&conn), after);
+        // The re-scan writes the live rollout's call once, with a stable id.
+        scan_file(&mut conn, &live, 0, codex_events).unwrap();
+        assert!(ids(&conn).contains(&"codex:rollout-live.jsonl:t550".to_string()));
+        assert_eq!(ids(&conn).iter().filter(|i| i.starts_with("codex:rollout-live.jsonl:")).count(), 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_id_v2_migration_rolls_back_when_it_fails() {
+        let h = UsageHistory::in_memory();
+        let mut conn = h.conn.lock().unwrap();
+        conn.execute("DELETE FROM kv WHERE key = 'codex_id_v2'", []).unwrap();
+        UsageHistory::insert(
+            &conn,
+            &[
+                Event { id: "codex:rollout-a.jsonl:1".into(), at: 1, provider: "codex".into(), model: "m".into(), output: 5, ..Default::default() },
+                Event { id: "codex:rollout-a.jsonl:2".into(), at: 1, provider: "codex".into(), model: "m".into(), output: 5, ..Default::default() },
+            ],
+        )
+        .unwrap();
+        // Make its last step fail (after the dedupe already ran inside the transaction).
+        conn.execute_batch("CREATE TRIGGER no_kv BEFORE INSERT ON kv BEGIN SELECT RAISE(ABORT, 'boom'); END;").unwrap();
+        assert!(UsageHistory::migrate_codex_ids(&mut conn, None).is_err());
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2, "nothing is deleted unless the whole migration commits");
+        conn.execute_batch("DROP TRIGGER no_kv;").unwrap();
+        UsageHistory::migrate_codex_ids(&mut conn, None).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn mixed_reported_and_unreported_cost_rows_price_the_unreported_ones() {
+        let h = UsageHistory::in_memory();
+        let hour = 1_790_000_000_000_i64 / HOUR_MS * HOUR_MS;
+        UsageHistory::insert(
+            &h.conn.lock().unwrap(),
+            &[
+                Event {
+                    id: "opencode:1".into(),
+                    at: hour + 10,
+                    provider: "opencode".into(),
+                    model: "gpt-6.1-sol".into(),
+                    input: 1_000_000,
+                    cost: Some(0.50),
+                    cwd: Some("/w/a".into()),
+                    ..Default::default()
+                },
+                Event {
+                    id: "opencode:2".into(),
+                    at: hour + 20,
+                    provider: "opencode".into(),
+                    model: "gpt-6.1-sol".into(),
+                    input: 1_000_000,
+                    cost: None,
+                    cwd: Some("/w/a".into()),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        let prices = Prices { catalog: HashMap::new() };
+        // Row 1 reported $0.50; Row 2 is 1M uncached input on gpt-6.1-sol ($2.00/M) -> total $2.50.
+        let buckets = h.buckets(0, &prices).unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert!(buckets[0].priced);
+        assert!((buckets[0].cost - 2.50).abs() < 1e-9, "got {}", buckets[0].cost);
+        let dir = h.dir_usage("/w/a", 0, &prices).unwrap();
+        assert!(dir.priced);
+        assert!((dir.cost - 2.50).abs() < 1e-9, "got {}", dir.cost);
     }
 }
 

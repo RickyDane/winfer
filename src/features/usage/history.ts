@@ -28,7 +28,7 @@ export const RANGES: { id: Range; label: string; days: number; stepHours: number
 ];
 
 /** Agents in chart order (fixed, so a filter never repaints a series). */
-export const SERIES = ["claude", "codex", "opencode"] as const;
+export const SERIES = ["claude", "codex", "agy", "opencode", "pi"] as const;
 
 export const fetchUsageHistory = (days: number) => invoke<UsageBucket[]>("usage_history", { days });
 
@@ -54,7 +54,7 @@ function stepStart(at: number, stepHours: number): number {
 function addHours(at: number, hours: number): number {
   const d = new Date(at);
   // Calendar arithmetic, so days stay at midnight across daylight saving changes.
-  if (hours >= 24) d.setDate(d.getDate() + hours / 24);
+  if (Math.abs(hours) >= 24) d.setDate(d.getDate() + hours / 24);
   else d.setHours(d.getHours() + hours);
   return d.getTime();
 }

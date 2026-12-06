@@ -11,8 +11,8 @@ use serde_json::Value;
 use winfer_backend::{tool_stats, usage_history};
 
 /// Agents in chart order.
-pub const SERIES: [&str; 4] = ["claude", "codex", "agy", "opencode"];
-const SERIES_COLORS: [&str; 4] = ["#cf6e4e", "#6d7cff", "#38bdf8", "#25a28f"];
+pub const SERIES: [&str; 5] = ["claude", "codex", "agy", "opencode", "pi"];
+const SERIES_COLORS: [&str; 5] = ["#cf6e4e", "#6d7cff", "#38bdf8", "#25a28f", "#eab308"];
 
 fn series_name(p: &str) -> &str {
     match p {
@@ -20,6 +20,7 @@ fn series_name(p: &str) -> &str {
         "codex" => "Codex",
         "agy" => "Antigravity",
         "opencode" => "OpenCode",
+        "pi" => "Pi",
         other => other,
     }
 }
@@ -418,7 +419,7 @@ impl Root {
                 .child("Show task cost on panes")
                 .child(mini_switch(c, pane_cost)));
         let mut page = div().flex().flex_col().gap_4()
-            .child(Self::usage_intro(c, "spend-info", "From Claude Code, Codex and OpenCode's logs, at API prices.", "On a subscription plan you don't pay this; it shows what the plan saves. History is kept for 90 days.", Some(option.into_any_element())));
+            .child(Self::usage_intro(c, "spend-info", "From Claude Code, Codex, Antigravity, OpenCode and Pi's logs, at API prices.", "On a subscription plan you don't pay this; it shows what the plan saves. History is kept for 90 days.", Some(option.into_any_element())));
         if let Some(e) = &self.usage_page.error {
             page = page.child(super::settings_kit::banner(c.danger, IconName::CircleAlert, e.clone()));
         }
@@ -1332,6 +1333,7 @@ mod tests {
         let models = model_totals(&rows, 0.0);
         assert_eq!((models[0].model.as_str(), models[0].priced), ("b", false));
         assert_eq!(models[1].cost, 1.5);
+        assert_eq!(super::SERIES, ["claude", "codex", "agy", "opencode", "pi"]);
     }
 
     #[test]
