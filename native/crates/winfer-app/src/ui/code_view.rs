@@ -1603,7 +1603,7 @@ fn dock_inset(el: impl IntoElement, tight: bool) -> Div {
     div().w_full().min_w_0().px(edge).child(el)
 }
 
-fn pill(c: Colors, id: impl Into<ElementId>, icon: Option<AnyElement>, label: Option<SharedString>, h: f32) -> Stateful<Div> {
+pub(super) fn pill(c: Colors, id: impl Into<ElementId>, icon: Option<AnyElement>, label: Option<SharedString>, h: f32) -> Stateful<Div> {
     let icon_only = label.is_none();
     let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded_lg().text_size(px(12.0)).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
     d = if icon_only { d.px_1p5() } else { d.gap_1p5().px_2() };
