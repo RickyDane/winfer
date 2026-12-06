@@ -24,6 +24,8 @@ use winfer_backend::files;
 use winfer_core::connect_files;
 
 mod diff;
+mod download;
+mod file_list;
 mod html;
 mod remote_browser;
 mod video;
@@ -577,7 +579,11 @@ pub struct ViewerPanel {
     mermaid_zoom: HashMap<usize, f32>,
     html: html::HtmlView,
     diff: diff::DiffView,
-    remote_browser: Option<remote_browser::RemoteFileBrowser>,
+    remote_browser: Option<remote_browser::FileBrowser>,
+    /// Sort and dotfile choices of the Files browser, kept across openings.
+    browser_opts: file_list::ViewOptions,
+    downloads: Vec<remote_browser::Download>,
+    download_seq: u64,
 }
 
 /// Which page of a PDF shows, how far in, and the rendered result.
@@ -621,7 +627,7 @@ impl ViewerPanel {
             diff.on = true;
             diff.split = mode == "split";
         }
-        Self { state, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, pdf: PdfView::default(), mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None }
+        Self { state, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, pdf: PdfView::default(), mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None, browser_opts: Default::default(), downloads: Vec::new(), download_seq: 0 }
     }
 
     /// Shows `path` (absolute local path or `remote:<peer>:<path>`), opening its tab;
@@ -1687,7 +1693,11 @@ impl ViewerPanel {
                 .when(comments > 0, |d| d.child(button("viewer-send", IconName::Send, self.send_open).on_click(cx.listener(|this, _, _, cx| { this.send_open = !this.send_open; cx.notify(); }))))
                 .child(button("viewer-reload", IconName::RotateCw, false).on_click(cx.listener(|this, _, _, cx| { this.html.loaded = None; this.refresh_diff(); this.load(cx); })))
         };
-        row.child(button("viewer-copy", IconName::Copy, false).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))))
+        let download = remote_peer.map(|p| (p.to_string(), actual_path.to_string()));
+        row.when_some(download, |d, (peer, path)| {
+                d.child(button("viewer-download", IconName::Download, false).tooltip(|window, cx| Tooltip::new("Download to this machine").build(window, cx)).on_click(cx.listener(move |this, _, _, cx| this.download_remote_file(peer.clone(), path.clone(), cx))))
+            })
+            .child(button("viewer-copy", IconName::Copy, false).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))))
             .when(!is_remote, |d| {
                 d.child(button("viewer-reveal", IconName::FolderOpen, false).on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&reveal))))
                     .child(button("viewer-open", IconName::ExternalLink, false).on_click(cx.listener(move |this, _, _, cx| {
@@ -1761,23 +1771,21 @@ impl Render for ViewerPanel {
             );
         }
         tabs = tabs.child(div().flex_1())
-            .when(!machines.is_empty() || browsing, |d| {
-                d.child(
-                    div().id("viewer-remote-pick").rounded_sm().p_1().cursor_pointer()
-                        .text_color(if browsing { c.accent } else { c.subtle })
-                        .when(browsing, |d| d.bg(Hsla { a: 0.15, ..c.accent }))
-                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                        .tooltip(|window, cx| Tooltip::new("Browse remote files").build(window, cx))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.remote_browser.is_some() {
-                                this.close_remote_browser(cx);
-                            } else {
-                                this.browse_remote(None, None, window, cx);
-                            }
-                        }))
-                        .child(Icon::new(IconName::Server).size(px(13.0))),
-                )
-            })
+            .child(
+                div().id("viewer-browse").rounded_sm().p_1().cursor_pointer()
+                    .text_color(if browsing { c.accent } else { c.subtle })
+                    .when(browsing, |d| d.bg(Hsla { a: 0.15, ..c.accent }))
+                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .tooltip(|window, cx| Tooltip::new("Browse files").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.remote_browser.is_some() {
+                            this.close_remote_browser(cx);
+                        } else {
+                            this.browse_files(window, cx);
+                        }
+                    }))
+                    .child(Icon::new(IconName::Folder).size(px(13.0))),
+            )
             .child(
                 div().id("viewer-pick").rounded_sm().p_1().cursor_pointer().hover(move |d| d.bg(c.hover))
                     .tooltip(|window, cx| Tooltip::new("Open local file").build(window, cx))
@@ -1789,7 +1797,8 @@ impl Render for ViewerPanel {
         if browsing {
             self.sync_html(window, cx);
             let browser = self.render_remote_browser(c, window, cx);
-            return div().size_full().flex().flex_col().child(top).child(browser).into_any_element();
+            let downloads = self.render_downloads(c, cx);
+            return div().size_full().flex().flex_col().child(top).child(browser).children(downloads).into_any_element();
         }
 
         let Some(path) = active else {
@@ -1797,6 +1806,12 @@ impl Render for ViewerPanel {
             let mut empty = div().flex_1().flex().flex_col().items_center().justify_center().gap_3().p_6().text_xs().text_color(c.subtle)
                 .child("No file open");
             let mut actions = div().flex().flex_wrap().items_center().justify_center().gap_1p5();
+            actions = actions.child(
+                div().id("viewer-empty-browse").flex().items_center().gap_1p5().rounded_md().border_1().border_color(c.edge).px_2p5().py_1().cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .on_click(cx.listener(|this, _, window, cx| this.browse_files(window, cx)))
+                    .child(Icon::new(IconName::Folder).size(px(12.0)))
+                    .child("Browse files"),
+            );
             actions = actions.child(
                 div().id("viewer-empty-local").flex().items_center().gap_1p5().rounded_md().border_1().border_color(c.edge).px_2p5().py_1().cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
@@ -1812,7 +1827,8 @@ impl Render for ViewerPanel {
                 );
             }
             empty = empty.child(actions);
-            return div().size_full().flex().flex_col().child(top).child(empty).into_any_element();
+            let downloads = self.render_downloads(c, cx);
+            return div().size_full().flex().flex_col().child(top).child(empty).children(downloads).into_any_element();
         };
         let ext = extension(&path);
         let is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx");
@@ -1870,6 +1886,7 @@ impl Render for ViewerPanel {
             Vec::new()
         };
         let count = comments.iter().filter(|n| n.author == "user").count();
+        let downloads = self.render_downloads(c, cx);
         let mut send_list = div().flex().flex_col();
         for (n, id, name) in send_targets {
             send_list = send_list.child(
@@ -1900,6 +1917,7 @@ impl Render for ViewerPanel {
                         ),
                 )
             })
+            .children(downloads)
             .into_any_element()
     }
 }
