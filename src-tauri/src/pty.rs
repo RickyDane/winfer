@@ -160,6 +160,10 @@ pub struct SpawnRequest {
     /// Reasoning effort level to launch with; `None` or `"default"` uses the model's default.
     #[serde(default)]
     effort: Option<String>,
+    /// winfer code's permission mode for a fresh chat (`ask`, `auto-edit`, `plan`, `yolo-plan`,
+    /// `yolo`), passed as `--mode` so it's in effect before the first prompt runs.
+    #[serde(default)]
+    mode: Option<String>,
     /// Skip the agent's permission prompts (its `autoApproveArgs`), from settings.
     #[serde(default)]
     auto_approve: bool,
@@ -268,6 +272,11 @@ const WINDOWS_SHELL_HINT: &str = "The shell is PowerShell, not bash: read files 
 pub const BUILTIN_PROMPT: &str = "winfer can render reports natively in the chat with its `visualize` tool: KPI tiles, bar/line/area/pie charts, tables and progress meters. Use it, instead of a markdown table or a list of numbers, when the point of your answer is a comparison, ranking, trend or proportion across numeric values (usage, cost or token figures, benchmarks, test or build results, file sizes, timelines, before/after numbers), or a few headline figures worth showing as tiles. Call it before you write the final answer, put all blocks in a single call, keep each chart to a few series, and add a sentence on what the data means instead of repeating the numbers. Use a plain markdown table for small or text-heavy tables, and skip the tool for single values, short answers and code. To show an image (a screenshot you took, a rendered diagram, a design), call `show_image` with its path or URL instead of opening it with open_file or describing it; for a custom visual that charts can't express (a diagram, timeline, flow or mockup), write self-contained HTML and call `show_html`.";
 
 /// The user's system prompt (if any) followed by [`BUILTIN_PROMPT`].
+/// A known winfer code permission mode id, for `--mode`.
+fn winfer_mode_arg(mode: Option<&str>) -> Option<&str> {
+    mode.filter(|m| matches!(*m, "ask" | "auto-edit" | "plan" | "yolo-plan" | "yolo"))
+}
+
 fn full_system_prompt(user: Option<String>) -> String {
     match user.filter(|s| !s.trim().is_empty()) {
         Some(user) => format!("{user}\n\n{BUILTIN_PROMPT}"),
@@ -532,6 +541,9 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
             let config_approve = req.auto_approve && provider.id == "opencode" && !opencode_v2;
             if req.serve && provider.id == "winfer" {
                 provider.args.push("--serve".into());
+                if let Some(mode) = winfer_mode_arg(req.mode.as_deref()).filter(|_| !req.resume) {
+                    provider.args.extend(["--mode".into(), mode.to_string()]);
+                }
             }
             if req.auto_approve && !config_approve {
                 let extra = std::mem::take(&mut provider.auto_approve_args);
@@ -951,6 +963,7 @@ mod pipe_tests {
             prompt: None,
             model: Some("claude/sonnet".into()),
             effort: Some("high".into()),
+            mode: None,
             auto_approve: false,
             system_prompt: None,
             plain: true,
@@ -970,6 +983,40 @@ mod pipe_tests {
         assert!(argv.iter().any(|a| a == "resume-test"));
         #[cfg(windows)]
         assert!(cmd.get_env(crate::harness::CODE_ARGS_ENV).is_none());
+    }
+
+    #[test]
+    fn a_fresh_winfer_chat_gets_its_mode_at_launch_not_after_the_prompt() {
+        let req = |mode: Option<&str>, resume: bool| SpawnRequest {
+            pane_id: "serve-mode-test".into(),
+            provider_id: "winfer".into(),
+            cwd: None,
+            workspace_id: None,
+            resume,
+            session: None,
+            prompt: Some("fix it".into()),
+            model: Some("claude/sonnet".into()),
+            effort: None,
+            mode: mode.map(str::to_string),
+            auto_approve: false,
+            system_prompt: None,
+            plain: true,
+            lean: false,
+            hidden_tools: Vec::new(),
+            serve: true,
+            account: None,
+            cols: 80,
+            rows: 24,
+        };
+        let argv = |r: SpawnRequest| build_command(&r, None).unwrap().0.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let plan = argv(req(Some("plan"), false));
+        assert!(plan.windows(2).any(|w| w[0] == "--mode" && w[1] == "plan"));
+        // The mode flag comes before the prompt, which is the last argument.
+        let mode_at = plan.iter().position(|a| a == "--mode").unwrap();
+        assert!(mode_at < plan.iter().position(|a| a == "fix it").unwrap());
+        assert!(!argv(req(None, false)).iter().any(|a| a == "--mode"));
+        assert!(!argv(req(Some("bogus"), false)).iter().any(|a| a == "--mode"));
+        assert!(!argv(req(Some("plan"), true)).iter().any(|a| a == "--mode"), "a resumed chat keeps its own mode");
     }
 
     #[test]
@@ -1031,6 +1078,7 @@ mod tests {
             prompt: None,
             model: None,
             effort: None,
+            mode: None,
             auto_approve: false,
             system_prompt: None,
             plain: false,
@@ -1156,6 +1204,7 @@ mod tests {
             prompt: prompt.map(Into::into),
             model: None,
             effort: None,
+            mode: None,
             auto_approve: false,
             system_prompt: Some("Use your tools.".into()),
             plain: false,
@@ -1264,6 +1313,7 @@ mod tests {
             prompt: None,
             model: None,
             effort: None,
+            mode: None,
             auto_approve: false,
             system_prompt: None,
             plain: false,

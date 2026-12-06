@@ -763,7 +763,7 @@ pub fn spawn(session: Arc<Session>, pane: Pane, settings: SpawnSettings, events:
             "paneId": pane.id, "providerId": pane.provider, "cwd": pane.cwd, "workspaceId": pane.workspace_id,
             "resume": pane.resume, "session": if pane.resume { pane.session_id.clone() } else { None },
             // Pasted images go through the session itself (see CodeModel::new), not the start prompt.
-            "prompt": if pane.attachments.is_empty() { pane.prompt.clone() } else { None }, "model": pane.model, "effort": pane.effort, "autoApprove": settings.auto_approve,
+            "prompt": if pane.attachments.is_empty() { pane.prompt.clone() } else { None }, "model": pane.model, "effort": pane.effort, "mode": pane.mode, "autoApprove": settings.auto_approve,
             "systemPrompt": settings.system_prompt, "plain": pane.plain, "lean": settings.lean,
             "hiddenTools": settings.hidden_tools, "account": pane.account_id, "cols": size.cols, "rows": size.rows,
             "serve": session.is_code(),
