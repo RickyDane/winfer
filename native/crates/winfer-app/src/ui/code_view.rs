@@ -1439,8 +1439,78 @@ impl CodeView {
     }
 }
 
-/// The transcript and composer share one centered column.
+/// The centered column's width, and the sheets' (`code_sheets`).
 pub(super) const COLUMN: f32 = 780.0;
+/// The wide column's width.
+pub(super) const COLUMN_WIDE: f32 = 960.0;
+
+/// How wide the transcript and the composer are, set in Settings → WinferCode (`codeWeb.viewWidth`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ViewWidth {
+    /// The whole pane.
+    #[default]
+    Full,
+    /// One column of `COLUMN` px.
+    Centered,
+    /// One column of `COLUMN_WIDE` px.
+    Wide,
+}
+
+impl ViewWidth {
+    pub(super) const ALL: [ViewWidth; 3] = [ViewWidth::Full, ViewWidth::Centered, ViewWidth::Wide];
+
+    /// An unknown or missing value is full width.
+    pub(super) fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("centered") => Self::Centered,
+            Some("wide") => Self::Wide,
+            _ => Self::Full,
+        }
+    }
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Centered => "centered",
+            Self::Wide => "wide",
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full width",
+            Self::Centered => "Centered",
+            Self::Wide => "Wide",
+        }
+    }
+
+    pub(super) fn sub(self) -> &'static str {
+        match self {
+            Self::Full => "Pane width",
+            Self::Centered => "780px",
+            Self::Wide => "960px",
+        }
+    }
+
+    pub(super) fn max_width(self) -> Option<f32> {
+        match self {
+            Self::Full => None,
+            Self::Centered => Some(COLUMN),
+            Self::Wide => Some(COLUMN_WIDE),
+        }
+    }
+
+    /// The width a row's content really gets: the pane less its padding (never under 240), capped
+    /// at the column. A narrow pane fills itself.
+    pub(super) fn content_width(self, pane: f32, pad: f32) -> f32 {
+        let avail = (pane - pad).max(240.0);
+        self.max_width().map_or(avail, |m| avail.min(m))
+    }
+
+    pub(super) fn from_settings(rest: &serde_json::Map<String, serde_json::Value>) -> Self {
+        Self::parse(rest.get("codeWeb").and_then(|v| v["viewWidth"].as_str()))
+    }
+}
 
 fn mix_color(base: Hsla, over: Hsla, t: f32) -> Hsla {
     let (a, b) = (Rgba::from(base), Rgba::from(over));
@@ -1497,7 +1567,7 @@ pub(super) fn dot_spinner(color: Hsla, size: f32, id: impl Into<ElementId>) -> i
     })
 }
 
-/// A column-width wrapper: content centered, never wider than `COLUMN`.
+/// A padded, centered wrapper (the width cap is applied by the caller's column).
 fn col(el: impl IntoElement) -> Div {
     col_inset(el, false)
 }
@@ -3777,6 +3847,7 @@ impl Render for CodeView {
             self.focus_composer(window, cx);
         }
         let compact_tools = self.compact_tools(cx);
+        let view_width = ViewWidth::from_settings(&self.app.read(cx).rest);
         // Rows index into this list, so the transcript draws from it too, not from the model's.
         let items = Rc::new(if self.prefs(cx).8 { items } else { items.into_iter().filter(|i| !matches!(i, Item::Notice { text, error: false, .. } if crate::code::bg_note::parse(text).is_some())).collect() });
         let home = crate::voice::home_pane(&self.model.read(cx).pane_id).is_some();
@@ -3796,7 +3867,7 @@ impl Render for CodeView {
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
         let pane_id = self.model.read(cx).pane_id.clone();
         let remote = self.app.read(cx).pane(&pane_id).is_some_and(|p| p.remote.is_some());
-        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: (self.pane_size.width / px(1.0) - 32.0).max(240.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()) };
+        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()) };
         self.request_snapshots(&items, env.width, super::media::page_theme(&c, &fonts::sans(cx), &mono), cx);
         let covered = self.has_blocking_modal(cx) || self.popup != 0;
         super::live_html::set_state(cx.entity_id(), covered, self.list.viewport_bounds());
@@ -3805,6 +3876,7 @@ impl Render for CodeView {
             self.welcome(c, cx)
         } else {
             let list_env = env.clone();
+            let max_w = view_width.max_width();
             let hidden = self.hidden;
             let lm = (hidden > 0) as usize;
             let count = rows.len() + lm;
@@ -3842,7 +3914,7 @@ impl Render for CodeView {
                         }
                     }
                 };
-                div().w_full().flex().justify_center().px_4().debug_selector(move || format!("cw-row-{ix}")).child(div().w_full().pt(px(if ix == 0 && lm == 0 { 16.0 } else { 0.0 })).pb(px(if ix + lm + 1 == count { 12.0 } else { 0.0 })).child(inner)).into_any_element()
+                div().w_full().flex().justify_center().px_4().debug_selector(move || format!("cw-row-{ix}")).child(div().w_full().when_some(max_w, |d, m| d.max_w(px(m))).pt(px(if ix == 0 && lm == 0 { 16.0 } else { 0.0 })).pb(px(if ix + lm + 1 == count { 12.0 } else { 0.0 })).child(inner)).into_any_element()
             }).size_full().into_any_element()
         };
         let jump = away.then(|| {
@@ -4071,16 +4143,20 @@ impl Render for CodeView {
                     canvas(move |_, window, _| super::live_html::end_frame(pane, window.window_handle().window_id()), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
                 })
                 .children(jump))
-            .children(status)
-            .children(plan)
-            .children(agent_tree)
-            .children(limit_wait)
-            .children(approval_cards)
-            .when(more_approvals > 0, |d| d.child(col(div().pb_2().px_1().text_size(px(11.0)).text_color(c.subtle).child(format!("{more_approvals} more waiting")))))
-            .children(exited_note)
-            .children(popup)
-            .children(dictating)
-            .child(composer)
+            // The composer and the strips attached to it share the transcript's column.
+            .child(div().w_full().flex_shrink_0().flex().justify_center().child(
+                div().w_full().min_w_0().when_some(view_width.max_width(), |d, m| d.max_w(px(m + 16.0))).flex().flex_col()
+                    .children(status)
+                    .children(plan)
+                    .children(agent_tree)
+                    .children(limit_wait)
+                    .children(approval_cards)
+                    .when(more_approvals > 0, |d| d.child(col(div().pb_2().px_1().text_size(px(11.0)).text_color(c.subtle).child(format!("{more_approvals} more waiting")))))
+                    .children(exited_note)
+                    .children(popup)
+                    .children(dictating)
+                    .child(composer),
+            ))
             .children(sheet_el)
             .children(preview)
     }
@@ -4088,8 +4164,32 @@ impl Render for CodeView {
 
 #[cfg(test)]
 mod tests {
-    use super::{attachment_from_clipboard_image, attachment_from_path, composer_layout, display_user_text, welcome_layout};
+    use super::{attachment_from_clipboard_image, attachment_from_path, composer_layout, display_user_text, welcome_layout, ViewWidth};
     use gpui_kit::{Image, ImageFormat};
+
+    #[::core::prelude::v1::test]
+    fn view_width_parses_defaults_and_caps() {
+        assert_eq!(ViewWidth::parse(None), ViewWidth::Full);
+        assert_eq!(ViewWidth::parse(Some("bogus")), ViewWidth::Full);
+        assert_eq!(ViewWidth::parse(Some("centered")), ViewWidth::Centered);
+        assert_eq!(ViewWidth::parse(Some("wide")), ViewWidth::Wide);
+        for w in ViewWidth::ALL {
+            assert_eq!(ViewWidth::parse(Some(w.key())), w);
+        }
+        assert_eq!(ViewWidth::Full.max_width(), None);
+        assert_eq!(ViewWidth::Centered.max_width(), Some(780.0));
+        assert_eq!(ViewWidth::Wide.max_width(), Some(960.0));
+        // Wide pane: capped to the column; narrow pane: fills itself.
+        assert_eq!(ViewWidth::Full.content_width(1400.0, 32.0), 1368.0);
+        assert_eq!(ViewWidth::Centered.content_width(1400.0, 32.0), 780.0);
+        assert_eq!(ViewWidth::Wide.content_width(1400.0, 32.0), 960.0);
+        assert_eq!(ViewWidth::Wide.content_width(700.0, 32.0), 668.0);
+        assert_eq!(ViewWidth::Centered.content_width(100.0, 32.0), 240.0);
+        let mut rest = serde_json::Map::new();
+        assert_eq!(ViewWidth::from_settings(&rest), ViewWidth::Full);
+        rest.insert("codeWeb".into(), serde_json::json!({ "viewWidth": "wide" }));
+        assert_eq!(ViewWidth::from_settings(&rest), ViewWidth::Wide);
+    }
 
     #[::core::prelude::v1::test]
     fn voice_marker_is_hidden_from_user_bubbles_only() {
