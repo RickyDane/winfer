@@ -216,6 +216,9 @@ pub struct Pane {
     /// Images pasted on the welcome screen; a winfer code pane sends them with `prompt` as its first message.
     #[serde(skip)]
     pub attachments: Vec<crate::code::state::Attachment>,
+    /// The permission mode a winfer code pane starts in (`Mode::id`); None: what it last ran.
+    #[serde(skip)]
+    pub mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -491,6 +494,8 @@ pub struct AddPane {
     pub worktree: Option<bool>,
     pub prompt: Option<String>,
     pub attachments: Vec<crate::code::state::Attachment>,
+    /// The permission mode a winfer code pane starts in (`Mode::id`).
+    pub mode: Option<String>,
     pub race_id: Option<String>,
     pub plain: bool,
     pub custom_title: Option<String>,
@@ -932,6 +937,7 @@ impl AppState {
                 plain: opts.plain,
                 prompt: opts.prompt,
                 attachments: opts.attachments,
+                mode: opts.mode,
                 model,
                 effort: opts.effort,
                 local_only: self.adding_local_only,

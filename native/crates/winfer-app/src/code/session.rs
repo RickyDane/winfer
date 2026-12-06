@@ -168,8 +168,12 @@ impl CodeModel {
             return model;
         }
         let first = (!pane.attachments.is_empty()).then(|| (pane.prompt.clone().unwrap_or_default(), pane.attachments.clone()));
+        let start_mode = pane.mode.as_deref().and_then(crate::code::protocol::Mode::parse);
         terminal::spawn(session, pane, settings, events);
         let mut model = model;
+        if let Some(mode) = start_mode {
+            model.send(Cmd::SetMode(mode), cx);
+        }
         if let Some((text, attachments)) = first {
             // `flush` holds this until the process is up.
             model.attachments = attachments;

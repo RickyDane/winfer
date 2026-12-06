@@ -5,7 +5,10 @@ use super::commands::Command;
 use super::dialogs::ModelInfo as ProviderModelInfo;
 use super::*;
 use crate::code::names::{backend_of, model_name};
+use crate::code::protocol::Mode;
 use crate::model::AddPane;
+use crate::ui::code_view::{pill, tip};
+use super::home::FirstMessage;
 use crate::ui::code_pickers::{effort_glyph, effort_hint, effort_label, effort_levels, mark};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -15,6 +18,7 @@ use winfer_backend::{harness, providers};
 enum WelcomePicker {
     Model,
     Effort,
+    Mode,
 }
 
 #[derive(Clone, Debug)]
@@ -49,7 +53,12 @@ pub(super) struct WelcomeUi {
     pub(super) harness_defaults: Option<(Option<String>, Option<String>)>,
     harness_defaults_at: Option<std::time::SystemTime>,
     /// Images pasted into the task box (with their decoded thumbnails); winfer code sends them with the first message.
-    attachments: Vec<(crate::code::state::Attachment, std::sync::Arc<Image>)>,
+    /// Files and images attached to the task box (images with their decoded thumbnails).
+    attachments: Vec<(crate::code::state::Attachment, Option<std::sync::Arc<Image>>)>,
+    /// Permission mode picked for the new winfer code session (`None` = the saved default).
+    mode: Option<Mode>,
+    /// The mode a new winfer code session starts in when none is picked (harness config).
+    default_mode: Option<Mode>,
 }
 
 pub(super) const HARNESS_BACKENDS: [&str; 7] = ["claude", "codex", "agy", "cursor", "opencode", "pi", "muse"];
@@ -115,6 +124,7 @@ impl Root {
         let at = std::fs::metadata(harness::config::dir().join("config.json")).and_then(|m| m.modified()).ok();
         if self.welcome.harness_defaults.is_none() || at != self.welcome.harness_defaults_at {
             let cfg = harness::config::Config::load();
+            self.welcome.default_mode = serde_json::to_value(cfg.mode).ok().and_then(|v| v.as_str().and_then(Mode::parse));
             self.welcome.harness_defaults = Some(((!cfg.model.is_empty()).then_some(cfg.model), cfg.effort));
             self.welcome.harness_defaults_at = at;
         }
@@ -263,7 +273,7 @@ impl Root {
             let ClipboardEntry::Image(img) = entry else { continue };
             let count = self.welcome.attachments.len();
             let Some(att) = crate::ui::code_view::attachment_from_clipboard_image(img, count) else { continue };
-            let Some(thumb) = crate::ui::code_view::data_image(&format!("data:{};base64,{}", att.mime, att.data)) else { continue };
+            let thumb = crate::ui::code_view::data_image(&format!("data:{};base64,{}", att.mime, att.data));
             self.welcome.attachments.push((att, thumb));
             added = true;
         }
@@ -273,17 +283,28 @@ impl Root {
         added
     }
 
-    /// Attaches image files dropped onto the task box (non-images are ignored).
-    fn drop_welcome_images(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+    /// Attaches files dropped onto the task box or picked with the paperclip (images get a thumbnail).
+    fn attach_welcome_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
         for path in paths {
             let Some(att) = crate::ui::code_view::attachment_from_path(path) else { continue };
-            if !att.mime.starts_with("image/") {
-                continue;
-            }
-            let Some(thumb) = crate::ui::code_view::data_image(&format!("data:{};base64,{}", att.mime, att.data)) else { continue };
+            let thumb = att.mime.starts_with("image/").then(|| crate::ui::code_view::data_image(&format!("data:{};base64,{}", att.mime, att.data))).flatten();
             self.welcome.attachments.push((att, thumb));
         }
         cx.notify();
+    }
+
+    fn pick_welcome_files(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                let _ = this.update(cx, |this, cx| this.attach_welcome_paths(&paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn welcome_mode(&self) -> Mode {
+        self.welcome.mode.or(self.welcome.default_mode).unwrap_or_default()
     }
 
     /// Starts the selected backend on what's typed in the task box with the chosen model and effort.
@@ -297,11 +318,24 @@ impl Root {
             input.update(cx, |i, cx| i.set_value("", window, cx));
         }
         let prompt = (!task.is_empty()).then_some(task);
-        // Only winfer code sessions can take images with their first message.
+        // Only winfer code sessions can take files with their first message and run in a mode.
         let attachments: Vec<_> = std::mem::take(&mut self.welcome.attachments).into_iter().map(|(a, _)| a).filter(|_| provider == "winfer").collect();
+        let mode = (provider == "winfer").then(|| self.welcome_mode().id().to_string());
         let name = self.state.read(cx).provider_name(&provider);
+        // A typed prompt always starts a new light Home task (one agent), never an existing one.
+        if let Some(text) = prompt.clone() {
+            let s = self.state.read(cx);
+            if let Some(ws) = s.active() {
+                let (ws_id, ws_name) = (ws.id.clone(), ws.name.clone());
+                let first = FirstMessage { attachments: attachments.clone(), mode: mode.clone() };
+                match self.start_welcome_light_task(&ws_id, &ws_name, &provider, &text, model.clone(), effort.clone(), first, cx) {
+                    Ok(_) => return,
+                    Err(err) => eprintln!("welcome task not started, opening a plain pane: {err}"),
+                }
+            }
+        }
         self.update_state(cx, |s| {
-            s.add_pane(&provider, AddPane { prompt, attachments, model, effort, ..Default::default() });
+            s.add_pane(&provider, AddPane { prompt, attachments, model, effort, mode, ..Default::default() });
             let ws = s.active_workspace_id.clone();
             s.log_activity(&ws, format!("Opened {name}"), Some(provider.clone()));
         });
@@ -454,8 +488,55 @@ impl Root {
             deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1p5().child(panel))).with_priority(10)
         });
 
-        let picker_row = (show_model_picker || show_effort_picker).then(|| {
+        let is_winfer = selected_provider == "winfer";
+        let mode = self.welcome_mode();
+        let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.muted };
+        let mode_popover = (open == Some(WelcomePicker::Mode) && is_winfer).then(|| {
+            let mut list = div().p_2().flex().flex_col().gap_0p5();
+            for (i, m) in Mode::ALL.into_iter().enumerate() {
+                let on = m == mode;
+                list = list.child(div().id(("wmode-opt", i)).flex().items_center().gap_2p5().px_2p5().py_1p5().rounded_lg().cursor_pointer()
+                    .when(on, |d| d.bg(Hsla { a: 0.12, ..c.accent }))
+                    .when(!on, |d| d.hover(move |d| d.bg(c.hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.welcome.mode = Some(m);
+                        this.welcome.open = None;
+                        cx.notify();
+                    }))
+                    .child(crate::ui::code_pickers::mode_glyph(if on { c.accent } else { c.muted }, m, 18.0))
+                    .child(div().flex_1().flex().flex_col().child(div().text_size(px(13.0)).text_color(c.fg).child(m.label())).child(div().text_size(px(11.5)).text_color(c.subtle).child(m.hint())))
+                    .when(on, |d| d.child(Icon::new(IconName::Check).size(px(14.0)).text_color(c.accent))));
+            }
+            let panel = div().id("welcome-mode-pop").w(px(330.0)).rounded_xl().bg(c.raised).shadow_lg().occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(list);
+            deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1p5().child(panel))).with_priority(10)
+        });
+        let attach_btn = is_winfer.then(|| {
+            div().id("welcome-attach").size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().cursor_pointer().text_color(c.subtle)
+                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                .tooltip(tip("Attach files or images"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| this.pick_welcome_files(cx)))
+                .child(Icon::new(IconName::Paperclip).size(px(15.0)))
+        });
+        let mode_btn = is_winfer.then(|| {
+            div().relative().flex_shrink_0().children(mode_popover).child(
+                pill(c, "welcome-mode-btn", Some(crate::ui::code_pickers::mode_glyph(mode_color, mode, 14.0)), Some(SharedString::from(mode.label())), 26.0)
+                    .text_color(mode_color)
+                    .tooltip(tip(format!("Mode: {}", mode.label())))
+                    .when(open == Some(WelcomePicker::Mode), |d| d.bg(c.hover).text_color(c.fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.welcome.open = if this.welcome.open == Some(WelcomePicker::Mode) { None } else { Some(WelcomePicker::Mode) };
+                        cx.notify();
+                    })),
+            )
+        });
+        let picker_row = (is_winfer || show_model_picker || show_effort_picker).then(|| {
             div().flex().items_center().gap_1p5().px_2p5().pt_1p5().pb(px(1.0))
+                .children(attach_btn)
+                .children(mode_btn)
                 .when(show_model_picker, |d| {
                     d.child(
                         div().relative()
@@ -521,26 +602,34 @@ impl Root {
         let thumbs = (selected_provider == "winfer" && !self.welcome.attachments.is_empty()).then(|| {
             let mut row = div().flex().flex_wrap().gap_2().px_3p5().pt_2p5();
             for (i, (a, image)) in self.welcome.attachments.iter().enumerate() {
-                row = row.child(
-                    div().id(("welcome-att", i)).relative().size(px(48.0)).flex_shrink_0().rounded_md().overflow_hidden().bg(c.hover).border_1().border_color(c.border)
-                        .tooltip({
-                            let name = a.name.clone();
-                            move |window, cx| Tooltip::new(name.clone()).build(window, cx)
-                        })
+                let remove = cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if i < this.welcome.attachments.len() {
+                        this.welcome.attachments.remove(i);
+                    }
+                    cx.notify();
+                });
+                row = row.child(match image {
+                    Some(image) => div().id(("welcome-att", i)).relative().size(px(48.0)).flex_shrink_0().rounded_md().overflow_hidden().bg(c.hover).border_1().border_color(c.border)
+                        .tooltip(tip(a.name.clone()))
                         .child(gpui_kit::img(image.clone()).size(px(48.0)).object_fit(ObjectFit::Cover))
                         .child(
                             div().id(("welcome-att-x", i)).absolute().top(px(2.0)).right(px(2.0)).size(px(16.0)).flex().items_center().justify_center().rounded_full()
                                 .bg(Hsla { a: 0.85, ..c.panel }).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.panel))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if i < this.welcome.attachments.len() {
-                                        this.welcome.attachments.remove(i);
-                                    }
-                                    cx.notify();
-                                }))
+                                .on_click(remove)
                                 .child(Icon::new(IconName::X).size(px(10.0))),
                         ),
-                );
+                    None => div().id(("welcome-att", i)).flex().items_center().gap_1p5().h(px(24.0)).max_w(px(200.0)).min_w_0().overflow_hidden().pl_2().pr_1().rounded_lg().bg(c.hover).border_1().border_color(c.border)
+                        .text_size(px(11.5)).text_color(c.muted)
+                        .tooltip(tip(a.path.clone().unwrap_or_else(|| a.name.clone())))
+                        .child(Icon::new(if a.mime.starts_with("image/") { IconName::Image } else { IconName::FileText }).size(px(12.0)).flex_shrink_0())
+                        .child(div().min_w_0().flex_1().truncate().child(a.name.clone()))
+                        .child(
+                            div().id(("welcome-att-x", i)).size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().cursor_pointer().hover(move |d| d.bg(c.active))
+                                .on_click(remove)
+                                .child(Icon::new(IconName::X).size(px(10.0))),
+                        ),
+                });
             }
             row
         });
@@ -555,7 +644,7 @@ impl Root {
             .when(selected_provider == "winfer", |d| {
                 d.drag_over::<ExternalPaths>(move |d, _, _, _| d.border_color(c.accent))
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        this.drop_welcome_images(paths.paths(), cx);
+                        this.attach_welcome_paths(paths.paths(), cx);
                         cx.stop_propagation();
                     }))
             })

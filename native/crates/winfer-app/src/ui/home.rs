@@ -392,6 +392,26 @@ pub fn free_number(tasks: &[HomeTask]) -> u32 {
     n
 }
 
+/// What a task's first agent gets besides the prompt (the welcome screen's attachments and mode).
+#[derive(Default)]
+pub(super) struct FirstMessage {
+    pub attachments: Vec<crate::code::state::Attachment>,
+    /// A winfer code mode id.
+    pub mode: Option<String>,
+}
+
+/// A short one-line goal from a prompt: its first non-empty line, cut at a word boundary.
+pub(super) fn goal_from_prompt(prompt: &str) -> String {
+    const MAX: usize = 80;
+    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    if line.chars().count() <= MAX {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(MAX).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    format!("{}…", cut.trim_end_matches([',', '.', ';', ':']))
+}
+
 /// Numbers are reused, so a task's id carries more than its number.
 fn new_task_id(number: u32) -> String {
     crate::model::new_id(&format!("t{number}"))
@@ -2529,12 +2549,7 @@ impl Root {
                     if prompt.is_empty() {
                         return Err("A light task needs the agent's prompt.".into());
                     }
-                    task.mode = TaskMode::Light;
-                    task.stage = Stage::Running;
-                    let pane = self.spawn_for_task(&ws_id, provider, &prompt, a["worktree"].as_bool().or(Some(true)), model.as_deref(), effort.as_deref(), text("agent_name"), &task, cx)?;
-                    task.panes.push(pane.clone());
-                    self.add_task(task.clone(), cx);
-                    self.home_owns(CONDUCTOR, &pane, cx);
+                    let pane = self.begin_light_task(&ws_id, &name, &mut task, provider, &prompt, a["worktree"].as_bool().or(Some(true)), text("agent_name"), FirstMessage::default(), cx)?;
                     let s = self.state.read(cx);
                     let at = s.workspaces.iter().find(|w| w.id == ws_id).map_or_else(String::new, |w| address(w, &pane));
                     format!("{} started: {} as {at}. You follow it; keep its stage current with update_task.", task.title(), s.provider_name(provider))
@@ -2574,6 +2589,33 @@ impl Root {
         Ok(reply)
     }
 
+    /// Registers a light task (one agent, in its own worktree unless `worktree` says otherwise) on
+    /// Home and starts that agent in `ws_id`; the pane's id. Home's start_task and the welcome
+    /// screen both start light tasks here.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin_light_task(&mut self, ws_id: &str, ws_name: &str, task: &mut HomeTask, provider: &str, prompt: &str, worktree: Option<bool>, name: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<String, String> {
+        task.workspace = ws_name.to_string();
+        task.workspace_id = Some(ws_id.to_string());
+        task.mode = TaskMode::Light;
+        task.stage = Stage::Running;
+        let (model, effort) = (task.model.clone(), task.effort.clone());
+        let pane = self.spawn_for_task(ws_id, provider, prompt, worktree, model.as_deref(), effort.as_deref(), name, first, task, cx)?;
+        task.panes.push(pane.clone());
+        self.add_task(task.clone(), cx);
+        self.home_owns(CONDUCTOR, &pane, cx);
+        Ok(pane)
+    }
+
+    /// A new light Home task for a prompt typed on the welcome screen: never matches or reuses an
+    /// open task. Returns the task and its pane.
+    pub(super) fn start_welcome_light_task(&mut self, ws_id: &str, ws_name: &str, provider: &str, prompt: &str, model: Option<String>, effort: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
+        let number = free_number(&self.home.tasks);
+        let mut task = HomeTask { id: new_task_id(number), number, goal: goal_from_prompt(prompt), agent: Some(provider.to_string()), model, effort, created: now_secs(), updated: now_secs(), ..Default::default() };
+        let pane = self.begin_light_task(ws_id, ws_name, &mut task, provider, prompt, Some(true), None, first, cx)?;
+        crate::telemetry::home_task_started("light", Some(provider), task.model.as_deref());
+        Ok((task, pane))
+    }
+
     pub(super) fn task_goal(&self, id: &str) -> Option<String> {
         self.task(id).map(|t| t.goal.clone())
     }
@@ -2592,13 +2634,13 @@ impl Root {
 
     /// Starts an agent pane for a task in a workspace here; its id.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn spawn_for_task(&mut self, ws_id: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<&str>, effort: Option<&str>, name: Option<String>, task: &HomeTask, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(super) fn spawn_for_task(&mut self, ws_id: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<&str>, effort: Option<&str>, name: Option<String>, first: FirstMessage, task: &HomeTask, cx: &mut Context<Self>) -> Result<String, String> {
         let s = self.state.read(cx);
         let Some(p) = s.providers.iter().find(|p| p.id == provider && p.installed).cloned() else {
             let available: Vec<&str> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.as_str()).collect();
             return Err(format!("Unknown or uninstalled provider “{provider}”. Available: {}.", available.join(", ")));
         };
-        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal: Some(task.goal.clone()), orchestrator_title: name, ..Default::default() };
+        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal: Some(task.goal.clone()), orchestrator_title: name, attachments: first.attachments, mode: first.mode, ..Default::default() };
         let title = task.title();
         let id = self.state.update(cx, |s, cx| {
             let id = s.add_pane(&p.id, opts);
@@ -2852,6 +2894,24 @@ mod tests {
     }
     fn tool(title: &str, ended: Option<u64>) -> Item {
         Item::Tool { key: String::new(), name: "Bash".into(), title: title.into(), input: json!({}), output: String::new(), ok: None, diff: None, started: 0, ended }
+    }
+    #[test]
+    fn a_welcome_prompt_gets_a_short_one_line_goal() {
+        use super::goal_from_prompt;
+        assert_eq!(goal_from_prompt("  Fix the login redirect\n\nIt loops after logout."), "Fix the login redirect");
+        assert_eq!(goal_from_prompt("\n\nsecond line wins"), "second line wins");
+        let long = "word ".repeat(40);
+        let g = goal_from_prompt(&long);
+        assert!(g.chars().count() <= 81 && g.ends_with("word…"), "{g}");
+    }
+    #[test]
+    fn a_welcome_task_is_new_even_when_an_open_task_has_the_same_goal() {
+        // It takes the next free number and a fresh id; nothing matches the open task on topic.
+        let open = HomeTask { id: new_task_id(1), number: 1, goal: "Fix login redirect".into(), stage: Stage::Running, ..Default::default() };
+        let tasks = [open];
+        let number = free_number(&tasks);
+        assert_eq!(number, 2);
+        assert_ne!(new_task_id(number), tasks[0].id);
     }
     #[test]
     fn keeps_the_chat_to_resume_after_a_restart() {
