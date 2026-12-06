@@ -134,39 +134,47 @@ impl UsageHistory {
         let codex_v2: Option<String> = conn
             .query_row("SELECT value FROM kv WHERE key = 'codex_id_v2'", [], |r| r.get(0))
             .optional()?;
-        if codex_v2.is_none() {
-            Self::migrate_codex_ids(&mut conn)?;
+        // A failed migration rolls back and is tried again next start; the history still opens.
+        if codex_v2.is_none() && let Err(e) = Self::migrate_codex_ids(&mut conn, codex_sessions().as_deref()) {
+            eprintln!("usage history: codex id migration failed: {e}");
         }
         Ok(Self { conn: Mutex::new(conn), scanned: Mutex::new(None) })
     }
 
-    /// Deduplicates historical offset-keyed Codex rows (produced when micro-compaction shrank
-    /// a rollout file) and resets still-present Codex logs so they re-scan with stable IDs.
-    fn migrate_codex_ids(conn: &mut Connection) -> rusqlite::Result<()> {
+    /// Codex rows used to be keyed by byte offset (`codex:<file>:<offset>`), so a rollout that
+    /// micro-compaction shrank was read again from the start and its calls stored twice. Keys
+    /// are `codex:<file>:t<total>` now. In one transaction (all or nothing, and marked done so
+    /// it runs once): collapse the old rows that are the same call of the same file, and for
+    /// rollouts still on disk drop their old rows and bookmark, so the next scan rewrites them.
+    fn migrate_codex_ids(conn: &mut Connection, codex_root: Option<&Path>) -> rusqlite::Result<()> {
         let tracked: Vec<String> = conn
             .prepare("SELECT path FROM files")?
             .query_map([], |r| r.get::<_, String>(0))?
             .flatten()
             .collect();
         let tx = conn.transaction()?;
-        // Remove exact duplicates left by offset shifts while keeping one row per call (including
-        // calls whose rollout logs have already been deleted).
+        // The same call read twice has the same file, time, model and tokens; another call of
+        // the same file at the same millisecond with the very same counts isn't plausible.
         tx.execute(
-            "DELETE FROM events
-             WHERE provider = 'codex'
-               AND rowid NOT IN (
-                   SELECT MIN(rowid) FROM events
-                   WHERE provider = 'codex'
-                   GROUP BY COALESCE(session, ''), at, model, input, output, cache_read, cache_write
-               )",
+            "WITH old AS (
+                 SELECT rowid AS r, substr(id, 7, instr(substr(id, 7), ':') - 1) AS file,
+                        at, model, input, output, cache_read, cache_write, cache_write_1h, COALESCE(session, '') AS session
+                 FROM events
+                 WHERE provider = 'codex' AND id LIKE 'codex:%:%' AND id NOT GLOB 'codex:*:t[0-9]*'
+             )
+             DELETE FROM events WHERE rowid IN (
+                 SELECT r FROM old WHERE r NOT IN (
+                     SELECT MIN(r) FROM old
+                     GROUP BY file, session, at, model, input, output, cache_read, cache_write, cache_write_1h
+                 )
+             )",
             [],
         )?;
-        // For Codex rollouts still on disk, drop old offset-keyed rows and reset their scan
-        // bookmark so the next scan writes stable `t<total>` IDs.
         for path in tracked {
             let p = Path::new(&path);
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-            if !name.starts_with("rollout-") || !name.ends_with(".jsonl") || !p.is_file() {
+            // Only rollouts the next scan will read again (else their rows would be lost).
+            if !name.starts_with("rollout-") || !name.ends_with(".jsonl") || !p.is_file() || !codex_root.is_some_and(|r| p.starts_with(r)) {
                 continue;
             }
             let prefix = format!("codex:{name}:");
@@ -1262,6 +1270,16 @@ mod tests {
 
     #[test]
     fn codex_id_v2_migration_deduplicates_offset_shifted_rows() {
+        let dir = std::env::temp_dir().join(format!("winfer-codex-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let live = root.join("rollout-live.jsonl");
+        let outside = dir.join("rollout-outside.jsonl");
+        let tc = r#"{"timestamp":"2026-10-26T21:18:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":550},"last_token_usage":{"input_tokens":1500,"cached_input_tokens":1000,"output_tokens":50}}}}"#;
+        std::fs::write(&live, format!("{tc}\n")).unwrap();
+        std::fs::write(&outside, format!("{tc}\n")).unwrap();
+
         let h = UsageHistory::in_memory();
         let mut conn = h.conn.lock().unwrap();
         let ev = |id: &str, at: i64| Event {
@@ -1278,15 +1296,85 @@ mod tests {
         UsageHistory::insert(
             &conn,
             &[
+                // A deleted rollout read twice (offsets shifted): one call, stored twice.
                 ev("codex:rollout-old.jsonl:99562", 1000),
                 ev("codex:rollout-old.jsonl:58299", 1000),
                 ev("codex:rollout-old.jsonl:73211", 2000),
+                // Another rollout's call that happens to look the same: a different call.
+                ev("codex:rollout-other.jsonl:58299", 1000),
+                // Already stable ids: never touched.
+                ev("codex:rollout-new.jsonl:t550", 1000),
+                ev("codex:rollout-new.jsonl:t1100", 1000),
+                // Rollouts still on disk: inside the scanned root, and outside it.
+                ev("codex:rollout-live.jsonl:0", 1000),
+                ev("codex:rollout-live.jsonl:300", 1000),
+                ev("codex:rollout-outside.jsonl:0", 1000),
+                // Other providers: never touched.
+                Event { provider: "claude".into(), ..ev("claude:m1:r1", 1000) },
+                Event { provider: "claude".into(), ..ev("claude:m2:r2", 1000) },
             ],
         )
         .unwrap();
-        UsageHistory::migrate_codex_ids(&mut conn).unwrap();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE provider = 'codex'", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 2, "duplicate offset-shifted row must be collapsed while keeping distinct calls");
+        for f in [&live, &outside] {
+            conn.execute("INSERT INTO files (path, offset) VALUES (?1, 999)", [f.to_string_lossy()]).unwrap();
+        }
+        conn.execute("DELETE FROM kv WHERE key = 'codex_id_v2'", []).unwrap();
+        UsageHistory::migrate_codex_ids(&mut conn, Some(&root)).unwrap();
+        let ids = |conn: &Connection| -> Vec<String> {
+            conn.prepare("SELECT id FROM events ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect()
+        };
+        let after = ids(&conn);
+        assert_eq!(
+            after,
+            [
+                "claude:m1:r1",
+                "claude:m2:r2",
+                "codex:rollout-new.jsonl:t1100",
+                "codex:rollout-new.jsonl:t550",
+                "codex:rollout-old.jsonl:73211",
+                "codex:rollout-old.jsonl:99562",
+                "codex:rollout-other.jsonl:58299",
+                // Its rows stay: the scan wouldn't read it again.
+                "codex:rollout-outside.jsonl:0",
+            ]
+        );
+        let bookmarks: Vec<String> = conn.prepare("SELECT path FROM files").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(bookmarks, [outside.to_string_lossy().to_string()], "the live rollout is read again from the start");
+        // Marked done; and running it again changes nothing.
+        let done: String = conn.query_row("SELECT value FROM kv WHERE key = 'codex_id_v2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done, "1");
+        UsageHistory::migrate_codex_ids(&mut conn, Some(&root)).unwrap();
+        assert_eq!(ids(&conn), after);
+        // The re-scan writes the live rollout's call once, with a stable id.
+        scan_file(&mut conn, &live, 0, codex_events).unwrap();
+        assert!(ids(&conn).contains(&"codex:rollout-live.jsonl:t550".to_string()));
+        assert_eq!(ids(&conn).iter().filter(|i| i.starts_with("codex:rollout-live.jsonl:")).count(), 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_id_v2_migration_rolls_back_when_it_fails() {
+        let h = UsageHistory::in_memory();
+        let mut conn = h.conn.lock().unwrap();
+        conn.execute("DELETE FROM kv WHERE key = 'codex_id_v2'", []).unwrap();
+        UsageHistory::insert(
+            &conn,
+            &[
+                Event { id: "codex:rollout-a.jsonl:1".into(), at: 1, provider: "codex".into(), model: "m".into(), output: 5, ..Default::default() },
+                Event { id: "codex:rollout-a.jsonl:2".into(), at: 1, provider: "codex".into(), model: "m".into(), output: 5, ..Default::default() },
+            ],
+        )
+        .unwrap();
+        // Make its last step fail (after the dedupe already ran inside the transaction).
+        conn.execute_batch("CREATE TRIGGER no_kv BEFORE INSERT ON kv BEGIN SELECT RAISE(ABORT, 'boom'); END;").unwrap();
+        assert!(UsageHistory::migrate_codex_ids(&mut conn, None).is_err());
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2, "nothing is deleted unless the whole migration commits");
+        conn.execute_batch("DROP TRIGGER no_kv;").unwrap();
+        UsageHistory::migrate_codex_ids(&mut conn, None).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]
