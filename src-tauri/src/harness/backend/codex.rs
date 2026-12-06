@@ -1415,8 +1415,11 @@ impl Bridge {
                         }
                     }
                 }
+                // After compaction, Codex sends `last: { inputTokens: 0, outputTokens: 0, totalTokens: N }`.
+                let last_io = n("last", "inputTokens") + n("last", "outputTokens");
+                let context = if last_io > 0 { last_io } else { n("last", "totalTokens") };
                 self.usage = Usage {
-                    context: n("last", "inputTokens") + n("last", "outputTokens"),
+                    context,
                     window: u["modelContextWindow"].as_u64().unwrap_or(272_000),
                     input: n("total", "inputTokens"),
                     output: n("total", "outputTokens"),
@@ -2449,6 +2452,21 @@ mod tests {
         assert!(!evs.iter().any(|e| matches!(e, Ev::ToolStart { id, .. } if id == "c")));
         assert!(matches!(evs.iter().find(|e| matches!(e, Ev::Usage(_))), Some(Ev::Usage(u)) if u.input == 100 && u.context == 0));
         assert_eq!(b.turn.as_deref(), Some("t0"));
+    }
+
+    #[test]
+    fn post_compaction_token_usage_preserves_context_from_total_tokens() {
+        let (mut b, rx) = bridge();
+        b.on_notification("thread/tokenUsage/updated", &json!({
+            "threadId": "main",
+            "tokenUsage": {
+                "modelContextWindow": 258_400,
+                "total": { "inputTokens": 5_654_379, "cachedInputTokens": 5_492_992, "outputTokens": 28_841, "totalTokens": 5_683_220 },
+                "last": { "inputTokens": 0, "cachedInputTokens": 0, "outputTokens": 0, "totalTokens": 14_623 }
+            }
+        }));
+        let u = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        assert_eq!((u.context, u.window, u.input, u.cached, u.output), (14_623, 258_400, 5_654_379, 5_492_992, 28_841));
     }
 
     #[test]

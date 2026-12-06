@@ -1706,6 +1706,9 @@ impl SseTranslator for AnthropicTranslator {
                 if let Some(c) = u["cache_read_input_tokens"].as_u64().filter(|n| *n > 0) {
                     self.cache_read_tokens = c;
                 }
+                if let Some(cw) = u["cache_creation_input_tokens"].as_u64().filter(|n| *n > 0) {
+                    self.cache_creation_tokens = cw;
+                }
             }
             "message_stop" => self.finish(out),
             "error" => {
@@ -2472,6 +2475,18 @@ mod tests {
         assert_eq!(completed["response"]["usage"]["input_tokens"], 150);
         assert_eq!(completed["response"]["usage"]["output_tokens"], 42);
         assert_eq!(completed["response"]["usage"]["input_tokens_details"]["cached_tokens"], 50);
+
+        // `cache_creation_input_tokens` arriving in `message_delta` must also be counted in total input.
+        let sse_delta_cache = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":30}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let evs = read_sse_events(SseAdapter::new(Cursor::new(sse_delta_cache), AnthropicTranslator::default()));
+        let done = evs.iter().find(|e| e["type"] == "response.completed").unwrap();
+        assert_eq!(done["response"]["usage"]["input_tokens"], 120);
+        assert_eq!(done["response"]["usage"]["input_tokens_details"]["cached_tokens"], 80);
+        assert_eq!(done["response"]["usage"]["output_tokens"], 20);
     }
 
     #[test]

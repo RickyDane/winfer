@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-const { formatCost, formatTokens, modelTotals, toBars } = await import("./history");
+const { formatCost, formatTokens, modelTotals, SERIES, toBars } = await import("./history");
 
 const HOUR = 3600_000;
 const row = (hour: number, provider: string, model: string, cost: number) => ({
@@ -55,5 +55,18 @@ describe("usage history", () => {
     expect(formatTokens(15_400)).toBe("15K");
     expect(formatCost(0.004)).toBe("<$0.01");
     expect(formatCost(1061.55)).toBe("$1,062");
+  });
+
+  it("keeps daily bars aligned to local midnight across DST and includes all logged providers", () => {
+    // Apr 5 in DST-observing zones spans spring-forward in March; Nov 10 spans fall-back in Oct/Nov.
+    for (const date of [new Date(2026, 3, 5, 14, 0), new Date(2026, 10, 10, 14, 0)]) {
+      const days = toBars([], "30d", date.getTime());
+      expect(days).toHaveLength(30);
+      for (const b of days) {
+        expect(new Date(b.start).getHours()).toBe(0);
+        expect(new Date(b.start).getMinutes()).toBe(0);
+      }
+    }
+    expect(SERIES).toEqual(["claude", "codex", "agy", "opencode", "pi"]);
   });
 });

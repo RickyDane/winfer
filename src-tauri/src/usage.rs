@@ -74,10 +74,18 @@ pub struct Context {
 // Claude Code ------------------------------------------------------------------------------------
 
 /// The status line input's `context_window`.
+/// `total_input_tokens` is cumulative across the session (and excludes cache reads/writes);
+/// prefer `current_usage` (last request's full prompt), else `used_percentage * window`.
 pub fn claude_context(input: &Value) -> Option<Context> {
     let c = &input["context_window"];
     let window = c["context_window_size"].as_u64().filter(|w| *w > 0)?;
-    let tokens = c["total_input_tokens"].as_u64().unwrap_or(0);
+    let current = c["current_usage"].as_object().map(|u| {
+        let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens")
+    });
+    let tokens = current
+        .or_else(|| c["used_percentage"].as_f64().map(|p| (p.clamp(0.0, 100.0) * window as f64 / 100.0).round() as u64))
+        .unwrap_or_else(|| c["total_input_tokens"].as_u64().unwrap_or(0));
     let used_percent = c["used_percentage"].as_f64().unwrap_or(tokens as f64 * 100.0 / window as f64);
     let source = input["transcript_path"].as_str().filter(|p| !p.is_empty()).map(String::from);
     Some(Context { used_percent, tokens, window, at: now_ms(), source })
@@ -1237,6 +1245,16 @@ pub struct Spend {
     pub sessions: u64,
 }
 
+fn opencode_stats_spend(v: &Value) -> Spend {
+    let t = &v["tokens"];
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    Spend {
+        tokens: n(&t["input"]) + n(&t["output"]) + n(&t["reasoning"]) + n(&t["cache"]["read"]) + n(&t["cache"]["write"]),
+        cost: v["cost"].as_f64().unwrap_or(0.0),
+        sessions: n(&v["sessions"]),
+    }
+}
+
 /// Today's tokens and cost from `opencode stats` (OpenCode 2; older versions return None).
 #[tauri::command]
 pub async fn usage_opencode() -> Option<Spend> {
@@ -1253,13 +1271,7 @@ pub async fn usage_opencode() -> Option<Spend> {
         .output()
         .ok()?;
         let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-        let t = &v["tokens"];
-        let n = |v: &Value| v.as_u64().unwrap_or(0);
-        Some(Spend {
-            tokens: n(&t["input"]) + n(&t["output"]) + n(&t["reasoning"]),
-            cost: v["cost"].as_f64().unwrap_or(0.0),
-            sessions: n(&v["sessions"]),
-        })
+        Some(opencode_stats_spend(&v))
     })
     .await
     .ok()
@@ -1674,7 +1686,35 @@ mod tests {
         let input = json!({ "context_window": { "total_input_tokens": 84000, "context_window_size": 200000, "used_percentage": 42 } });
         let c = claude_context(&input).unwrap();
         assert_eq!((c.used_percent, c.tokens, c.window), (42.0, 84000, 200000));
+        // Real statusLine payload: `total_input_tokens` is cumulative uncached input while `current_usage` is the active prompt.
+        let with_current = json!({
+            "context_window": {
+                "total_input_tokens": 184,
+                "context_window_size": 200000,
+                "used_percentage": 65.0,
+                "current_usage": {
+                    "input_tokens": 100,
+                    "cache_creation_input_tokens": 5000,
+                    "cache_read_input_tokens": 124900,
+                    "output_tokens": 400
+                }
+            }
+        });
+        let c = claude_context(&with_current).unwrap();
+        assert_eq!((c.used_percent, c.tokens, c.window), (65.0, 130000, 200000));
+        // Without `current_usage`, derive current tokens from `used_percentage` rather than cumulative `total_input_tokens`.
+        let pct_only = json!({ "context_window": { "total_input_tokens": 500000, "context_window_size": 200000, "used_percentage": 30.0 } });
+        let c = claude_context(&pct_only).unwrap();
+        assert_eq!((c.used_percent, c.tokens, c.window), (30.0, 60000, 200000));
         assert!(claude_context(&json!({})).is_none());
+
+        let spend = opencode_stats_spend(&json!({
+            "sessions": 2,
+            "cost": 1.25,
+            "tokens": { "input": 1000, "output": 500, "reasoning": 200, "cache": { "read": 50000, "write": 3000 } }
+        }));
+        assert_eq!((spend.tokens, spend.sessions), (54700, 2));
+        assert!((spend.cost - 1.25).abs() < 1e-9);
 
         let log = r#"{"timestamp":"2026-10-14T00:10:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":47500},"model_context_window":475000}}}"#;
         let c = codex_context_in(log).unwrap();
