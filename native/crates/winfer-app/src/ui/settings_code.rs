@@ -2,6 +2,7 @@
 //! MCP servers (the "Visual + tabs" design in mockups/winfer-code-settings/d-visual-tabs.html).
 //! The settings themselves load and save in `settings_harness.rs`.
 
+use crate::ui::code_view::ViewWidth;
 use super::settings::{plain_button, row};
 use super::settings_kit::{alpha, badge, checkbox, intro, kbd, mini_switch, panel, radio, section, small_label};
 use super::settings_harness::{BACKENDS, WINFER_PROVIDER, digits, effort_label, hint, parse_efforts, parse_servers};
@@ -231,12 +232,15 @@ struct Preview {
     shell: bool,
     compact_tools: bool,
     compact: bool,
+    width: ViewWidth,
     model: String,
     mode: String,
 }
 
 fn web_preview(c: Colors, mono: SharedString, p: Preview) -> Div {
     let fs = 11.0 * p.scale;
+    // A typical pane is ~1100px wide: the column's share of it.
+    let frac = p.width.max_width().map_or(1.0, |m| m / 1100.0);
     let gap = if p.compact { fs * 0.35 } else { fs * 0.7 };
     let tool = |text: &str, diff: bool, running: bool, more: bool| {
         div().flex().items_center().gap(px(fs * 0.5)).px(px(fs * 0.6)).py(px(fs * 0.32)).rounded(px(fs * 0.5)).bg(c.raised).border_1().border_color(c.edge).overflow_hidden().whitespace_nowrap()
@@ -280,10 +284,10 @@ fn web_preview(c: Colors, mono: SharedString, p: Preview) -> Div {
     // The screen's content is positioned absolutely, so it never makes the preview taller than the
     // option list beside it: what doesn't fit scrolls off the top, like a real transcript.
     div().relative().flex_1().min_h_0().rounded(px(7.0)).bg(c.app).overflow_hidden().child(
-        div().absolute().top_0().left_0().size_full().flex().flex_col()
-            .child(div().flex_1().min_h_0().overflow_hidden().flex().flex_col().justify_end().gap(px(gap)).px(px(fs * 0.9)).pt(px(fs * 0.9)).pb(px(fs * 0.4)).text_size(px(fs)).children(items))
-            .child(div().mx(px(fs * 0.9)).mb(px(fs * 0.5)).px(px(fs * 0.7)).py(px(fs * 0.55)).rounded(px(fs * 0.6)).bg(c.raised).border_1().border_color(c.edge).text_size(px(fs)).text_color(c.subtle).child("Ask WinferCode…"))
-            .child(status),
+        div().absolute().top_0().left_0().size_full().flex().flex_col().items_center()
+            .child(div().w(relative(frac)).flex_1().min_h_0().overflow_hidden().flex().flex_col().justify_end().gap(px(gap)).px(px(fs * 0.9)).pt(px(fs * 0.9)).pb(px(fs * 0.4)).text_size(px(fs)).children(items))
+            .child(div().w(relative(frac)).px(px(fs * 0.9)).mb(px(fs * 0.5)).child(div().px(px(fs * 0.7)).py(px(fs * 0.55)).rounded(px(fs * 0.6)).bg(c.raised).border_1().border_color(c.edge).text_size(px(fs)).text_color(c.subtle).child("Ask WinferCode…")))
+            .child(status.w_full()),
     )
 }
 
@@ -402,6 +406,7 @@ impl Root {
         let st = self.harness_page.settings.clone().unwrap_or(Value::Null);
         let model = st["model"].as_str().filter(|m| !m.is_empty()).map_or("automatic".to_string(), |m| m.rsplit('/').next().unwrap_or(m).to_string());
         let opt = |k: &str| on_of.get(k).copied().unwrap_or(false);
+        let view_width = ViewWidth::from_settings(&self.state.read(cx).rest);
         let preview = Preview {
             scale: scale as f32,
             context: opt("showContext"),
@@ -412,6 +417,7 @@ impl Root {
             shell: opt("expandShell"),
             compact_tools: opt("compactTools"),
             compact: opt("compact"),
+            width: view_width,
             model,
             mode: st["mode"].as_str().unwrap_or("ask").to_string(),
         };
@@ -430,12 +436,23 @@ impl Root {
             .child(div().w(px(40.0)).flex().justify_end().font_family(mono.clone()).text_size(px(12.0)).text_color(c.muted).child(format!("{}%", (scale * 100.0).round())))
             .child(plain_button(c, "text-reset", "Reset").when(scale == 1.0, |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| this.set_rest("codeWeb", "textScale", json!(1.0), cx))))
             .child(div().flex().gap_1().child(kbd(c, &mono, if cfg!(target_os = "macos") { "⌘ +" } else { "Ctrl +" })).child(kbd(c, &mono, if cfg!(target_os = "macos") { "⌘ −" } else { "Ctrl −" })));
+        let seg = div().flex().gap_1().children(ViewWidth::ALL.map(|w| {
+            let on = w == view_width;
+            div().id(SharedString::from(format!("view-width-{}", w.key()))).flex().items_center().gap_1p5().px(px(11.0)).py(px(5.0)).rounded_lg().cursor_pointer().text_size(px(12.0))
+                .when(on, |d| d.bg(alpha(c.accent, 0.16)).text_color(c.fg).border_1().border_color(c.accent))
+                .when(!on, |d| d.text_color(c.muted).border_1().border_color(c.edge).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_rest("codeWeb", "viewWidth", json!(w.key()), cx)))
+                .child(w.label())
+                .child(div().text_size(px(10.5)).text_color(c.subtle).child(w.sub()))
+        }));
+        let width_row = panel(c).child(row(c, "View width", Some("How wide the transcript and composer are. Narrow panes always fill themselves.".into()), seg)).when(!web, |d| d.opacity(0.45));
         let sidebar = self.harness_toggle("planSidebar", st["planSidebar"] == true, c, cx);
         div().flex().flex_col().gap_4()
             .child(intro(c, "How new WinferCode panes look. Open panes keep the style they started with.", None))
             .child(styles)
             .child(section(c, "Native interface", Some(if web { "Preview updates as you change things".into() } else { "Only for panes that use the native interface".into() })))
             .child(options)
+            .child(width_row)
             .child(text_size)
             .child(panel(c).child(row(c, "Plan sidebar", Some("Both styles: the plan sits on the right when the pane is wide enough. /sidebar toggles it in a session.".into()), sidebar)))
     }
