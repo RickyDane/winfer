@@ -945,17 +945,11 @@ impl Root {
         .detach();
     }
 
-    /// The same changes reported again (finished, then ready) move the card down instead.
+    /// The same changes reported again (finished, then ready) move the card down instead; a task
+    /// reporting again right after its own card (no other card, no typed message between) updates it.
     fn add_change_card(&mut self, card: ChangeCard, cx: &mut Context<Self>) {
-        let mut dropped: Vec<ChangeCard> = Vec::new();
-        self.home.changes.retain(|c| {
-            let same = c.task_id == card.task_id && c.summary == card.summary;
-            if same {
-                dropped.push(c.clone());
-            }
-            !same
-        });
-        self.home.changes.push(card);
+        let items: Vec<Item> = self.home.conductor.as_ref().map(|o| o.model.read(cx).state.items.clone()).unwrap_or_default();
+        let mut dropped = merge_change_card(&mut self.home.changes, card, &|old| typed_after_anchor(&items, &old.anchor));
         let over = self.home.changes.len().saturating_sub(MAX_CHANGE_CARDS);
         dropped.extend(self.home.changes.drain(..over));
         for patch in dropped.into_iter().filter_map(|c| c.patch) {
@@ -2839,9 +2833,42 @@ pub(super) fn scope_to_workspace(s: &mut AppState, ws_id: &str) -> UserFocus {
     saved
 }
 
+/// Whether the user typed a message (not an app event) after the message a card is anchored to.
+/// An anchor that isn't found counts as typed: the card then stays and a new one is added.
+fn typed_after_anchor(items: &[Item], anchor: &str) -> bool {
+    let Some(from) = items.iter().rposition(|i| matches!(i, Item::User { text, .. } if text.contains(anchor))) else { return true };
+    items[from + 1..].iter().any(|i| matches!(i, Item::User { text, .. } if !text.starts_with("[winfer]")))
+}
+
+/// Adds `card`; returns the cards dropped (their patch files are to be deleted). Identical
+/// summary: the old card goes and the new one is added last. Otherwise the task's latest card,
+/// if it is the newest card and `typed_after(it)` is false, is updated in place (id kept).
+fn merge_change_card(changes: &mut Vec<ChangeCard>, card: ChangeCard, typed_after: &dyn Fn(&ChangeCard) -> bool) -> Vec<ChangeCard> {
+    let mut dropped = Vec::new();
+    changes.retain(|c| {
+        let same = c.task_id == card.task_id && c.summary == card.summary;
+        if same {
+            dropped.push(c.clone());
+        }
+        !same
+    });
+    match changes.last_mut() {
+        Some(last) if dropped.is_empty() && last.task_id == card.task_id && !typed_after(last) => {
+            let old = std::mem::replace(&mut last.patch, card.patch);
+            last.summary = card.summary;
+            last.anchor = card.anchor;
+            last.title = card.title;
+            last.task = card.task;
+            dropped.extend(old.map(|patch| ChangeCard { patch: Some(patch), ..Default::default() }));
+        }
+        _ => changes.push(card),
+    }
+    dropped
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AppState, saved_session, session_to_keep, set_session, AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, CONDUCTOR_ROLE, END_VOICE_MODE, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
+    use super::{merge_change_card, typed_after_anchor, ChangeCard, AppState, saved_session, session_to_keep, set_session, AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, CONDUCTOR_ROLE, END_VOICE_MODE, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
     use serde_json::json;
 
     fn user(text: &str) -> Item {
@@ -2852,6 +2879,42 @@ mod tests {
     }
     fn tool(title: &str, ended: Option<u64>) -> Item {
         Item::Tool { key: String::new(), name: "Bash".into(), title: title.into(), input: json!({}), output: String::new(), ok: None, diff: None, started: 0, ended }
+    }
+    fn card(id: &str, task: &str, ins: u64, anchor: &str) -> ChangeCard {
+        ChangeCard { id: id.into(), anchor: anchor.into(), task_id: task.into(), summary: winfer_core::change_summary::Summary { insertions: ins, ..Default::default() }, patch: Some(format!("{id}.diff")), ..Default::default() }
+    }
+    #[test]
+    fn same_task_back_to_back_updates_one_card() {
+        let mut v = vec![card("a", "t2", 194, "e1")];
+        let dropped = merge_change_card(&mut v, card("b", "t2", 241, "e2"), &|_| false);
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].id.as_str(), v[0].summary.insertions, v[0].anchor.as_str(), v[0].patch.as_deref()), ("a", 241, "e2", Some("b.diff")));
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].patch.as_deref(), Some("a.diff"));
+    }
+    #[test]
+    fn other_task_or_typed_message_in_between_adds_a_card() {
+        let mut v = vec![card("a", "t2", 1, "e1"), card("c", "t3", 5, "e2")];
+        merge_change_card(&mut v, card("b", "t2", 2, "e3"), &|_| false);
+        assert_eq!(v.len(), 3);
+        let mut v = vec![card("a", "t2", 1, "e1")];
+        merge_change_card(&mut v, card("b", "t2", 2, "e3"), &|_| true);
+        assert_eq!(v.len(), 2);
+    }
+    #[test]
+    fn identical_summary_moves_the_card() {
+        let mut v = vec![card("a", "t2", 1, "e1"), card("c", "t3", 5, "e2")];
+        let dropped = merge_change_card(&mut v, card("b", "t2", 1, "e3"), &|_| false);
+        assert_eq!(v.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c", "b"]);
+        assert_eq!(dropped.len(), 1);
+    }
+    #[test]
+    fn typed_message_detection_ignores_app_events() {
+        let items = [user("[winfer] Task 2 finished."), said("ok"), user("[winfer] Task 2 finished again.")];
+        assert!(!typed_after_anchor(&items, "Task 2 finished."));
+        let items = [user("[winfer] Task 2 finished."), user("more please")];
+        assert!(typed_after_anchor(&items, "Task 2 finished."));
+        assert!(typed_after_anchor(&items, "missing"));
     }
     #[test]
     fn keeps_the_chat_to_resume_after_a_restart() {
