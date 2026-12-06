@@ -41,7 +41,6 @@ pub(super) struct SidebarUi {
     pub renaming: Option<(String, Entity<InputState>)>,
     /// The rename field is drawn in the pane header, not the sidebar row (never both: one input can't be focused twice in a frame).
     pub rename_in_header: bool,
-    show_archived: HashSet<String>,
     listings: HashMap<String, Option<Vec<Value>>>,
     pending: HashSet<String>,
 }
@@ -273,8 +272,9 @@ fn sidebar_group(s: &mut AppState) -> &mut serde_json::Map<String, Value> {
     entry.as_object_mut().expect("object")
 }
 
-/// Expanded task rows ("expandedTasks", by task id) and "Other agents" groups ("expandedOther",
-/// by workspace id), saved like the expanded workspaces.
+/// Expanded task rows ("expandedTasks", by task id), "Other agents" groups ("expandedOther",
+/// by workspace id), and "Archived" groups ("expandedArchived", by workspace id), saved like the
+/// expanded workspaces.
 pub(super) fn expanded_list(s: &AppState, key: &str) -> Vec<String> {
     s.rest.get(SIDEBAR_GROUP).and_then(|g| g.get(key)).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
@@ -323,6 +323,24 @@ pub(super) fn group_panes<'a>(ws: &'a Workspace, tasks: &'a [HomeTask]) -> PaneG
     }
     let other = live.into_iter().filter(|p| !taken.contains(p.id.as_str())).collect();
     PaneGroups { tasks: groups, other }
+}
+
+/// An archived pane in a workspace, with the lowest-numbered task that owns it (if any).
+pub(super) struct ArchivedPane<'a> {
+    pub pane: &'a Pane,
+    pub task_number: Option<u32>,
+}
+
+/// A workspace's archived panes, in workspace order, with their owning task number (if any).
+pub(super) fn archived_panes<'a>(ws: &'a Workspace, tasks: &'a [HomeTask]) -> Vec<ArchivedPane<'a>> {
+    ws.panes
+        .iter()
+        .filter(|p| p.archived)
+        .map(|pane| {
+            let task_number = tasks.iter().filter(|t| t.panes.contains(&pane.id)).map(|t| t.number).min();
+            ArchivedPane { pane, task_number }
+        })
+        .collect()
 }
 
 /// Open tasks no local workspace lists (another machine's, or whose workspace is gone), by number.
@@ -821,7 +839,8 @@ impl Root {
     }
 
     /// `task`: the open task the row sits under (Tasks mode), whose thread a click opens.
-    fn render_pane_row(&self, pane: &Pane, index: usize, sortable: bool, task: Option<&str>, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    /// `task_number`: owning task number shown as muted text for archived panes.
+    fn render_pane_row(&self, pane: &Pane, index: usize, sortable: bool, task: Option<&str>, task_number: Option<u32>, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         // Under a task in Home: lit while its thread shows this agent.
         let focused = match task {
@@ -852,22 +871,32 @@ impl Root {
             _ => percent.map(|n| (format!("{n}%"), c.subtle)),
         };
         let mut detail = div().flex().items_center().gap_1().line_height(px(13.0)).text_size(px(11.0)).text_color(c.subtle).min_w_0();
+        let mut has_detail = false;
+        if let Some(n) = task_number {
+            detail = detail.child(div().flex_shrink_0().child(format!("Task {n}")));
+            has_detail = true;
+        }
         if let Some(b) = &branch {
+            if has_detail {
+                detail = detail.child(div().opacity(0.6).child("·"));
+            }
             detail = detail.child(div().flex().items_center().gap_1().flex_shrink(1.0).min_w_0().font_family(mono.clone()).text_size(px(10.5))
                 .child(Icon::new(IconName::GitBranch).size(px(10.0)))
                 .child(div().truncate().child(b.clone())));
-        }
-        if branch.is_some() && doing.is_some() {
-            detail = detail.child(div().opacity(0.6).child("·"));
+            has_detail = true;
         }
         if let Some(d) = &doing {
+            if has_detail {
+                detail = detail.child(div().opacity(0.6).child("·"));
+            }
             detail = detail.child(div().flex_1().min_w_0().truncate().when(status == AgentStatus::NeedsInput, |x| x.text_color(c.warning)).child(d.clone()));
+            has_detail = true;
         }
         let row = div().id(SharedString::from(format!("row-{}", pane.id))).flex().items_center().gap(px(9.0)).rounded(px(7.0)).px_1p5().py(px(5.5)).cursor_pointer()
             .text_size(px(12.5))
             .when(focused, |d| d.bg(c.active).text_color(c.fg))
             .when(!focused, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-            .when(pane.archived && !focused, |d| d.opacity(0.7))
+            .when(pane.archived && !focused, |d| d.opacity(0.6))
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
@@ -904,7 +933,7 @@ impl Root {
                             None => div().flex_1().min_w_0().truncate().when(emphasized, |d| d.text_color(c.fg).font_weight(FontWeight::MEDIUM)).child(super::title_swap::title("side", &pane.id, &label)).into_any_element(),
                         })
                         .when_some(meta, |d, (text, color)| d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(color).when(percent.is_some() && status == AgentStatus::Working, |d| d.font_family(mono.clone())).child(text))))
-                    .when(branch.is_some() || doing.is_some(), |d| d.child(detail)),
+                    .when(has_detail, |d| d.child(detail)),
             );
         if !sortable {
             return row.into_any_element();
@@ -1054,16 +1083,27 @@ impl Root {
             .into_any_element()
     }
 
-    /// "Other agents · N": the panes of no open task, folded away.
-    fn render_other_row(&self, ws_id: &str, n: usize, showing: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    /// A collapsible group row in an expanded workspace ("Other agents · N", "Archived · N").
+    fn render_collapsible_group_row(
+        &self,
+        id: String,
+        icon: IconName,
+        label: String,
+        tip: &'static str,
+        persist_key: &'static str,
+        ws_id: &str,
+        showing: bool,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let flip = ws_id.to_string();
-        div().id(SharedString::from(format!("other-{ws_id}"))).relative().flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0)).text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
+        div().id(SharedString::from(id)).relative().flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0)).text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
             .hover(move |d| d.bg(c.hover).text_color(c.fg))
-            .tooltip(move |window, cx| Tooltip::new(if showing { "Hide agents that belong to no task" } else { "Show agents that belong to no task" }).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| toggle_expanded(s, "expandedOther", &flip))))
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| toggle_expanded(s, persist_key, &flip))))
             .when(showing, |d| d.child(tree_trunk(TREE_X_OTHER, 0.0, c)))
-            .child(Icon::new(IconName::Users).size(px(12.0)))
-            .child(div().flex_1().child(format!("Other agents · {n}")))
+            .child(Icon::new(icon).size(px(12.0)))
+            .child(div().flex_1().child(label))
             .child(Icon::new(if showing { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)))
             .into_any_element()
     }
@@ -1163,7 +1203,7 @@ impl Root {
         let workspaces = s.workspaces.clone();
         let expanded_ids = s.expanded_workspaces.clone();
         let grouping = SidebarGrouping::read(s);
-        let (expanded_tasks, expanded_other) = (expanded_list(s, "expandedTasks"), expanded_list(s, "expandedOther"));
+        let (expanded_tasks, expanded_other, expanded_archived) = (expanded_list(s, "expandedTasks"), expanded_list(s, "expandedOther"), expanded_list(s, "expandedArchived"));
         let tasks = self.home.tasks.clone();
         let asking = if grouping == SidebarGrouping::Tasks { self.waiting_task_ids(cx) } else { HashSet::new() };
         let card_bg = card_bg(c);
@@ -1241,14 +1281,14 @@ impl Root {
             if expanded {
                 let mut panes = div().flex().flex_col().gap_0p5().p_1();
                 let live: Vec<Pane> = ws.panes.iter().filter(|p| !p.archived).cloned().collect();
-                let archived: Vec<Pane> = ws.panes.iter().filter(|p| p.archived).cloned().collect();
+                let archived = archived_panes(ws, &tasks);
                 // Tasks: even a workspace without one folds its panes under "Other agents" (those
                 // that need you are in the "Needs you" section anyway).
                 let groups = (grouping == SidebarGrouping::Tasks).then(|| group_panes(ws, &tasks));
                 match groups {
                     None => {
                         for (j, p) in live.iter().enumerate() {
-                            panes = panes.child(self.render_pane_row(p, j, true, None, c, cx));
+                            panes = panes.child(self.render_pane_row(p, j, true, None, None, c, cx));
                         }
                     }
                     Some(groups) => {
@@ -1259,41 +1299,29 @@ impl Root {
                             panes = panes.child(self.render_task_row(&ws.id, g, open, asking.contains(&g.task.id), c, cx));
                             if open {
                                 for (k, p) in g.panes.iter().enumerate() {
-                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, Some(&g.task.id), c, cx), TREE_X_TASK, k + 1 == g.panes.len(), c));
+                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, Some(&g.task.id), None, c, cx), TREE_X_TASK, k + 1 == g.panes.len(), c));
                                 }
                             }
                         }
                         if !groups.other.is_empty() {
                             let showing = expanded_other.contains(&ws.id);
-                            panes = panes.child(self.render_other_row(&ws.id, groups.other.len(), showing, c, cx));
+                            let tip = if showing { "Hide agents that belong to no task" } else { "Show agents that belong to no task" };
+                            panes = panes.child(self.render_collapsible_group_row(format!("other-{}", ws.id), IconName::Users, format!("Other agents · {}", groups.other.len()), tip, "expandedOther", &ws.id, showing, c, cx));
                             if showing {
                                 for (k, p) in groups.other.iter().enumerate() {
-                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, None, c, cx), TREE_X_OTHER, k + 1 == groups.other.len(), c));
+                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, None, None, c, cx), TREE_X_OTHER, k + 1 == groups.other.len(), c));
                                 }
                             }
                         }
                     }
                 }
                 if !archived.is_empty() {
-                    let showing = self.sidebar.show_archived.contains(&ws.id);
-                    let flip = ws.id.clone();
-                    panes = panes.child(
-                        div().id(SharedString::from(format!("archived-{}", ws.id))).flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0)).text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
-                            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                            .tooltip(move |window, cx| Tooltip::new(if showing { "Hide archived sessions" } else { "Show archived sessions" }).build(window, cx))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.sidebar.show_archived.remove(&flip) {
-                                    this.sidebar.show_archived.insert(flip.clone());
-                                }
-                                cx.notify();
-                            }))
-                            .child(Icon::new(IconName::Archive).size(px(12.0)))
-                            .child(div().flex_1().child(format!("Archived · {}", archived.len())))
-                            .child(Icon::new(if showing { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0))),
-                    );
+                    let showing = expanded_archived.contains(&ws.id);
+                    let tip = if showing { "Hide archived sessions" } else { "Show archived sessions" };
+                    panes = panes.child(self.render_collapsible_group_row(format!("archived-{}", ws.id), IconName::Archive, format!("Archived · {}", archived.len()), tip, "expandedArchived", &ws.id, showing, c, cx));
                     if showing {
-                        for (j, p) in archived.iter().enumerate() {
-                            panes = panes.child(self.render_pane_row(p, j, false, None, c, cx));
+                        for (j, entry) in archived.iter().enumerate() {
+                            panes = panes.child(tree_child(self.render_pane_row(entry.pane, j, false, None, entry.task_number, c, cx), TREE_X_OTHER, j + 1 == archived.len(), c));
                         }
                     }
                 }
@@ -1553,7 +1581,7 @@ pub(super) fn reveal_path(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        SidebarGrouping, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
+        SidebarGrouping, archived_panes, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
         task_focus_target, lone_thread, task_expandable, task_row_title, task_mark, StageIcon, StageTone, task_row_lit, TaskMode, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
     };
     use super::super::home::{HomeTask, Stage};
@@ -1621,6 +1649,43 @@ mod tests {
         // Merged tasks are closed, so their panes are "other" (shells too).
         let other: Vec<&str> = g.other.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(other, vec!["a", "sh", "d"]);
+    }
+
+    #[test]
+    fn archived_panes_collects_only_archived_panes_with_owning_task_number() {
+        let mut arch_task = pane("arch-task", "claude", AgentStatus::Idle);
+        arch_task.archived = true;
+        let mut arch_two = pane("arch-two", "codex", AgentStatus::Done);
+        arch_two.archived = true;
+        let mut arch_other = pane("arch-other", "claude", AgentStatus::Idle);
+        arch_other.archived = true;
+        let ws = workspace(vec![
+            pane("live-1", "claude", AgentStatus::Working),
+            arch_task,
+            pane("live-2", "shell", AgentStatus::Idle),
+            arch_two,
+            arch_other,
+        ]);
+        let tasks = vec![
+            task("t5", 5, Stage::Running, &["arch-two", "live-1"]),
+            task("t2", 2, Stage::Running, &["arch-task", "arch-two"]),
+        ];
+        let archived = archived_panes(&ws, &tasks);
+        assert_eq!(archived.len(), 3);
+        let summary: Vec<(&str, Option<u32>)> = archived.iter().map(|a| (a.pane.id.as_str(), a.task_number)).collect();
+        assert_eq!(summary, vec![("arch-task", Some(2)), ("arch-two", Some(2)), ("arch-other", None)]);
+    }
+
+    #[test]
+    fn expanded_archived_persists_per_workspace_and_defaults_collapsed() {
+        let mut s = AppState::default();
+        assert!(expanded_list(&s, "expandedArchived").is_empty());
+        toggle_expanded(&mut s, "expandedArchived", "w1");
+        assert_eq!(expanded_list(&s, "expandedArchived"), vec!["w1"]);
+        toggle_expanded(&mut s, "expandedArchived", "w2");
+        assert_eq!(expanded_list(&s, "expandedArchived"), vec!["w1", "w2"]);
+        toggle_expanded(&mut s, "expandedArchived", "w1");
+        assert_eq!(expanded_list(&s, "expandedArchived"), vec!["w2"]);
     }
 
     #[test]
