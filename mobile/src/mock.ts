@@ -24,14 +24,93 @@ const task = (number: number, stage: HomeTask["stage"], goal: string, more: Part
 
 /** In the desktop's order: open ones first (newest first), then the recently done. */
 const TASKS: HomeTask[] = [
-  task(9, "needs-you", "Decide how database migrations roll back", { workspace: "api", panes: ["p-q"], summary: "Waiting for your pick: reversible or forward-only.", updatedAt: now - 3 * min }),
-  task(8, "running", "Build the relay worker with Durable Objects", { workspace: "winfer-mobile-app", panes: ["p-relay"], updatedAt: now - 5 * min }),
-  task(7, "checking", "Refactor auth and cover it with tests", { mode: "fork", panes: ["p-auth", "p-wc"], summary: "Reviewer is running the auth suite.", updatedAt: now - 9 * min }),
-  task(6, "failed", "Draft the release notes on the build server", { mode: "remote", workspace: "mock-server/winfer", machine: "Mock server 1", remotePane: "p-remote", summary: "The changelog script exited with an error.", updatedAt: now - 14 * min }),
-  task(5, "planning", "Plan the offline cache for the phone app, including how stale transcripts are shown and when they're dropped", { mode: "fork", workspace: "winfer-mobile-app", updatedAt: now - 18 * min }),
-  task(4, "ready", "Document phone pairing in the README", { panes: ["p-docs"], summary: "README updated; ready to merge.", updatedAt: now - 25 * min }),
-  task(3, "running", "Run the nightly benchmarks", { mode: "remote", workspace: "mac-mini/bench", machine: "mac-mini", updatedAt: now - 40 * min }),
-  task(2, "merged", "Fix the tab bar on narrow phones", { summary: "Merged into main.", updatedAt: now - 120 * min }),
+  task(9, "needs-you", "Decide how database migrations roll back", {
+    name: "Database migrations",
+    workspace: "api",
+    workspaceId: "w-api",
+    panes: ["p-q"],
+    summary: "Waiting for your pick: reversible or forward-only.",
+    updatedAt: now - 3 * min,
+  }),
+  task(8, "running", "Build the relay worker with Durable Objects", {
+    name: "Relay worker",
+    workspace: "winfer-mobile-app",
+    workspaceId: "w-mobile",
+    panes: ["p-relay"],
+    updatedAt: now - 5 * min,
+  }),
+  task(7, "checking", "Refactor auth and cover it with tests", {
+    name: "Auth refactor",
+    workspace: "winfer",
+    workspaceId: "w-winfer",
+    mode: "fork",
+    panes: ["p-auth", "p-wc"],
+    orchestrator: "home-task-task-7",
+    orchestratorState: {
+      status: "working",
+      message: "Reviewing auth tests",
+      request: null,
+      reply: null,
+      config: { model: "claude/opus", label: "Opus 5.5", effort: "high", efforts: LEVELS, mode: "Yolo", yolo: true, cwd: "/Users/me/code/winfer", branch: "main" },
+      background: [],
+      updatedAt: now - 9 * min,
+    },
+    summary: "Reviewer is running the auth suite.",
+    updatedAt: now - 9 * min,
+  }),
+  task(6, "failed", "Draft the release notes on the build server", {
+    name: "Release notes",
+    mode: "remote",
+    workspace: "mock-server/winfer",
+    machine: "Mock server 1",
+    remotePane: "p-remote",
+    summary: "The changelog script exited with an error.",
+    updatedAt: now - 14 * min,
+  }),
+  task(5, "planning", "Plan the offline cache for the phone app, including how stale transcripts are shown and when they're dropped", {
+    name: "Offline cache plan",
+    mode: "fork",
+    workspace: "winfer-mobile-app",
+    workspaceId: "w-mobile",
+    orchestrator: "home-task-task-5",
+    orchestratorState: {
+      status: "needs-input",
+      message: "How long should offline transcripts stay cached?",
+      request: {
+        kind: "question",
+        text: "How long should offline transcripts stay cached on the phone?",
+        options: [
+          { n: 1, label: "24 hours", detail: "Keep storage minimal, always fresh" },
+          { n: 2, label: "7 days", detail: "Read recent tasks even without signal" },
+          { n: 3, label: "Type something." },
+        ],
+      },
+      reply: null,
+      config: { model: "claude/sonnet", label: "Sonnet 5.5", effort: "medium", efforts: LEVELS, mode: "Yolo", yolo: true },
+      background: [],
+      updatedAt: now - 18 * min,
+    },
+    updatedAt: now - 18 * min,
+  }),
+  task(4, "ready", "Document phone pairing in the README", {
+    name: "Phone pairing docs",
+    workspaceId: "w-winfer",
+    panes: ["p-docs", "p-wc"],
+    summary: "README updated; ready to merge.",
+    updatedAt: now - 25 * min,
+  }),
+  task(3, "running", "Run the nightly benchmarks", {
+    name: "Nightly benchmarks",
+    mode: "remote",
+    workspace: "mac-mini/bench",
+    machine: "mac-mini",
+    updatedAt: now - 40 * min,
+  }),
+  task(2, "merged", "Fix the tab bar on narrow phones", {
+    name: "Fix narrow tab bar",
+    summary: "Merged into main.",
+    updatedAt: now - 120 * min,
+  }),
   task(1, "cancelled", "Try a different icon set", { updatedAt: now - 26 * 60 * min }),
 ];
 
@@ -262,6 +341,21 @@ const THREADS: Record<string, Message[]> = {
     m("1", "user", "Draft the schema for the usage tables.", 5),
     m("2", "assistant", "Draft ready in `db/schema.sql`. Should migrations be reversible, or forward-only?", 3),
   ],
+  "home-task-task-7": [
+    m("1", "user", "Refactor auth and cover it with tests.", 16),
+    m("2", "assistant", "I've split the work across two agents: **claude · auth refactor** is refactoring `src/stores/auth.ts`, and **winfer code · mobile** is standing by to verify the session refresh flow.", 14),
+    { ...m("3", "notice", "claude · auth refactor needs approval to run pnpm test src/features/auth", 1), kind: "event", event: "needs-input", detail: "Allow Bash: pnpm test src/features/auth?" },
+    m("4", "assistant", "The refactor is ready — approve the test run on **claude · auth refactor** (or switch to it above) so I can finish verification.", 0.5),
+  ],
+  "home-task-task-5": [
+    m("1", "user", "Plan the offline cache for the phone app, including how stale transcripts are shown and when they're dropped.", 19),
+    m("2", "assistant", "Before spawning an implementation agent, let's lock in the cache retention window for transcripts saved on the phone.", 18),
+  ],
+  "p-remote": [
+    m("1", "user", "Draft the release notes on the build server.", 16),
+    { ...m("2", "tool", "scripts/changelog.sh --since v0.9.0", 15, "Bash"), state: "failed", ended: now - 14.5 * min },
+    m("3", "assistant", "The changelog script exited with code 1 because tag `v0.9.0` wasn't fetched on the build server. Fetch tags and re-run?", 14),
+  ],
   "p-idle": [],
 };
 
@@ -280,7 +374,7 @@ export class MockClient extends BaseClient {
   constructor(name = "Mock desktop", server = false) {
     super();
     this.name = name;
-    this.panes = (server ? [...PANES.filter((p) => !p.home), REMOTE_PANE] : PANES).map((p) => ({ ...p }));
+    this.panes = (server ? [...PANES.filter((p) => !p.home), REMOTE_PANE] : PANES).map((p) => structuredClone(p));
     setTimeout(() => {
       this.set({ socket: "open", desktopOnline: true });
       this.apply({ t: "welcome", desktop: this.name, version: "mock", vapidPublicKey: "", server });
@@ -294,14 +388,40 @@ export class MockClient extends BaseClient {
   }
 
   private mirror(id?: string): DesktopMsg {
-    return { t: "panes", id, panes: this.panes.map((p) => ({ ...p })), workspaces: WORKSPACES, providers: PROVIDERS, defaultProvider: "claude" };
+    return { t: "panes", id, panes: this.panes.map((p) => structuredClone(p)), workspaces: WORKSPACES, providers: PROVIDERS, defaultProvider: "claude" };
+  }
+
+  private findOrchTask(id: string): { home: Pane; task: HomeTask } | null {
+    for (const p of this.panes) {
+      if (!p.home || !p.tasks) continue;
+      const task = p.tasks.find((t) => t.orchestrator === id);
+      if (task) return { home: p, task };
+    }
+    return null;
   }
 
   private update(id: string, patch: Partial<Pane>) {
     const pane = this.panes.find((p) => p.id === id);
-    if (!pane) return;
-    Object.assign(pane, patch, { updatedAt: Date.now() });
-    this.apply({ t: "status", pane: { ...pane } });
+    if (pane) {
+      Object.assign(pane, patch, { updatedAt: Date.now() });
+      this.apply({ t: "status", pane: structuredClone(pane) });
+      return;
+    }
+    const orch = this.findOrchTask(id);
+    if (!orch) return;
+    const prev = orch.task.orchestratorState ?? { status: "idle" as const, message: null, request: null, reply: null, config: null, background: [] };
+    orch.task.orchestratorState = {
+      ...prev,
+      ...(patch.status !== undefined && { status: patch.status }),
+      ...(patch.message !== undefined && { message: patch.message }),
+      ...(patch.request !== undefined && { request: patch.request }),
+      ...(patch.reply !== undefined && { reply: patch.reply }),
+      ...(patch.config !== undefined && { config: patch.config }),
+      ...(patch.background !== undefined && { background: patch.background }),
+      updatedAt: Date.now(),
+    };
+    orch.task.updatedAt = Date.now();
+    this.apply({ t: "status", pane: structuredClone(orch.home), silent: true });
   }
 
   private push(id: string, msg: Omit<Message, "id" | "ts">) {
@@ -463,7 +583,7 @@ export class MockClient extends BaseClient {
           id,
           paneId: msg.paneId,
           messages: [...(this.threads[msg.paneId] ?? [])],
-          source: msg.paneId === "p-idle" ? "screen" : "claude",
+          source: msg.paneId === "p-idle" ? "screen" : msg.paneId.startsWith("home-task-") ? "winfer" : "claude",
         };
         this.apply(reply);
         return reply;
@@ -485,33 +605,43 @@ export class MockClient extends BaseClient {
       case "interrupt":
         this.update(msg.paneId, { status: "idle", message: "Interrupted", request: null });
         return { t: "ack", id, ok: true };
-      case "bg.stop":
-        this.update(msg.paneId, { background: this.panes.find((p) => p.id === msg.paneId)?.background?.filter((t) => t.id !== msg.taskId) });
+      case "bg.stop": {
+        const pane = this.panes.find((p) => p.id === msg.paneId);
+        const bg = pane?.background ?? this.findOrchTask(msg.paneId)?.task.orchestratorState?.background;
+        this.update(msg.paneId, { background: bg?.filter((t) => t.id !== msg.taskId) });
         return { t: "ack", id, ok: true };
-      case "pane.close":
+      }
+      case "pane.close": {
+        if (this.findOrchTask(msg.paneId)) {
+          this.update(msg.paneId, { status: "idle", message: null, request: null });
+          return { t: "ack", id, ok: true };
+        }
         this.panes = this.panes.filter((p) => p.id !== msg.paneId);
         delete this.threads[msg.paneId];
         this.apply(this.mirror());
         return { t: "ack", id, ok: true };
+      }
       case "choose": {
         const pane = this.panes.find((p) => p.id === msg.paneId);
-        const o = pane?.request?.options?.find((x) => x.n === msg.option);
+        const req = pane?.request ?? this.findOrchTask(msg.paneId)?.task.orchestratorState?.request;
+        const o = req?.options?.find((x) => x.n === msg.option);
         if (!o) return { t: "ack", id, ok: false, error: "That choice is no longer on screen." };
         const answer = msg.text ?? o.label;
         this.push(msg.paneId, { role: "user", text: answer });
         this.update(msg.paneId, { status: "working", message: `Going with ${answer.toLowerCase()}…`, request: null });
-        this.finishLater(msg.paneId, `Done — migrations are now **${answer.toLowerCase()}**.`);
+        this.finishLater(msg.paneId, `Got it — going with **${answer.toLowerCase()}**.`);
         return { t: "ack", id, ok: true };
       }
       case "config.get":
         return { t: "config", id, paneId: msg.paneId, models: MODELS };
       case "pane.set": {
         const pane = this.panes.find((p) => p.id === msg.paneId);
-        const model = MODELS.find((m) => m.id === (msg.model ?? pane?.config?.model));
-        if (!pane?.config || !model) return { t: "ack", id, ok: false, error: "That model isn't available." };
-        const effort = msg.effort ?? (model.efforts.includes(pane.config.effort) ? pane.config.effort : "default");
+        const cfg = pane?.config ?? this.findOrchTask(msg.paneId)?.task.orchestratorState?.config;
+        const model = MODELS.find((m) => m.id === (msg.model ?? cfg?.model));
+        if (!cfg || !model) return { t: "ack", id, ok: false, error: "That model isn't available." };
+        const effort = msg.effort ?? (model.efforts.includes(cfg.effort) ? cfg.effort : "default");
         if (!model.efforts.includes(effort)) return { t: "ack", id, ok: false, error: "That model doesn't take that effort." };
-        this.update(msg.paneId, { config: { ...pane.config, model: model.id, label: model.name, effort, efforts: model.efforts } });
+        this.update(msg.paneId, { config: { ...cfg, model: model.id, label: model.name, effort, efforts: model.efforts } });
         return { t: "ack", id, ok: true };
       }
       case "push.subscribe":

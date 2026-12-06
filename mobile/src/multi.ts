@@ -82,14 +82,16 @@ export class MultiClient implements DesktopClient {
       if (member) return { member, id: id.slice(i + 1) };
     }
     const has = (m: Member) =>
-      kind === "pane" ? m.client.getState().panes.some((p) => p.id === id) : m.client.getState().workspaces.some((w) => w.id === id);
+      kind === "pane"
+        ? m.client.getState().panes.some((p) => p.id === id || p.tasks?.some((t) => t.orchestrator === id))
+        : m.client.getState().workspaces.some((w) => w.id === id);
     return { member: this.ordered.find(has) ?? this.primary, id };
   }
 
   /** A pane id as this client names it: a bare one (from a notification) gets its machine once that machine lists it. */
   canonicalId(id: string): string {
     if (id.includes(SEP) && this.members.some((m) => id.startsWith(m.id + SEP))) return id;
-    const m = this.ordered.find((x) => x.client.getState().panes.some((p) => p.id === id));
+    const m = this.ordered.find((x) => x.client.getState().panes.some((p) => p.id === id || p.tasks?.some((t) => t.orchestrator === id)));
     return m ? m.id + SEP + id : id;
   }
 
@@ -128,7 +130,15 @@ export class MultiClient implements DesktopClient {
                 machine: m.id,
                 machineName: name,
                 // `remotePane` stays bare: it's another machine's pane (see `taskAgents`).
-                ...(p.tasks && { tasks: p.tasks.map((t) => ({ ...t, id: q(t.id), panes: t.panes.map(q) })) }),
+                ...(p.tasks && {
+                  tasks: p.tasks.map((t) => ({
+                    ...t,
+                    id: q(t.id),
+                    ...(t.workspaceId && { workspaceId: q(t.workspaceId) }),
+                    panes: t.panes.map(q),
+                    ...(t.orchestrator && { orchestrator: q(t.orchestrator) }),
+                  })),
+                }),
               })),
         ws: same && was.src.workspaces === s.workspaces ? was.ws : s.workspaces.map((w) => ({ ...w, id: q(w.id), machine: m.id, machineName: name })),
         threads: was?.src.threads === s.threads ? was.threads : Object.fromEntries(Object.entries(s.threads).map(([k, v]) => [q(k), v])),
