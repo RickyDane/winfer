@@ -61,6 +61,8 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 | `models.get` | `provider` (an id from `providers`) | `models` (`provider`, `models: {id, name, detail?, efforts[]}[]`, `defaultModel?`, `defaultEffort?`, `defaultEfforts?`) |
 | `pane.set` | `paneId`, `model?` (a model `id`), `effort?` (one of that model's `efforts`) | `ack` |
 | `pane.new` | `workspaceId`, `provider?` (an id from `providers`; default: the desktop's default agent), `text?` (first message), `model?`, `effort?` | `ack` + `paneId` |
+| `pane.archive` | `paneId`, `restore?` (default `false`: archive; `true`: restore from archive) | `ack` |
+| `pane.close` | `paneId` | `ack` |
 | `push.subscribe` | `subscription` (PushSubscription JSON) | `ack` |
 | `push.unsubscribe` | | `ack` |
 

@@ -611,8 +611,8 @@ impl Host {
                     Err(e) => reply(no(&e)),
                 }
             }
-            "send" | "approve" | "decline" | "interrupt" | "pane.close" => {
-                let pane = msg["paneId"].as_str().and_then(|id| self.state.lock().pane(id).cloned());
+            "send" | "approve" | "decline" | "interrupt" | "pane.close" | "pane.archive" => {
+                let pane = msg["paneId"].as_str().or_else(|| msg["pane"].as_str()).and_then(|id| self.state.lock().pane(id).cloned());
                 let Some(pane) = pane else { return reply(no("That agent is gone.")) };
                 let via = client_name(peer);
                 match kind {
@@ -655,6 +655,15 @@ impl Host {
                             }
                         }
                         self.log(&pane, format!("{} from {via}", if kind == "decline" { "Declined" } else { "Interrupted" }));
+                    }
+                    "pane.archive" => {
+                        let restore = msg["restore"] == true;
+                        let changed = apply_archive(&mut self.state.lock(), &pane.id, restore);
+                        if changed {
+                            self.log(&pane, format!("{} from {via}", if restore { "Restored from archive" } else { "Archived" }));
+                            self.save();
+                            self.push_changes();
+                        }
                     }
                     _ => {
                         terminal::close(&pane.id);
@@ -958,14 +967,20 @@ impl Host {
                 Ok(format!("{me} (online) · workspaces: {spaces}:\n{}", if rows.is_empty() { "(no panes)".into() } else { rows.join("\n") }))
             }
             "pane_action" => {
-                let kind = match a["action"].as_str().unwrap_or_default() {
-                    "approve" => "approve",
-                    "decline" => "decline",
-                    "interrupt" => "interrupt",
-                    "close" => "pane.close",
+                let (kind, restore) = match a["action"].as_str().unwrap_or_default() {
+                    "approve" => ("approve", None),
+                    "decline" => ("decline", None),
+                    "interrupt" => ("interrupt", None),
+                    "archive" => ("pane.archive", Some(false)),
+                    "restore" => ("pane.archive", Some(true)),
+                    "close" => ("pane.close", None),
                     other => return Err(format!("Unknown action “{other}”.")),
                 };
-                self.on_message(peer, &json!({"t": kind, "paneId": a["pane"], "id": "tool-action"}));
+                let mut msg = json!({"t": kind, "paneId": a["pane"], "id": "tool-action"});
+                if let Some(restore) = restore {
+                    msg["restore"] = json!(restore);
+                }
+                self.on_message(peer, &msg);
                 Ok("Done.".into())
             }
             "read_pane" => {
@@ -1425,8 +1440,8 @@ fn server_tools() -> Vec<Value> {
             "worktree": {"type": "boolean", "description": "Its own git worktree (default: the workspace's setting); false for commands and chores"},
             "workspace": {"type": "string", "description": "Workspace name on that machine (default: its first)"}
         }, "required": ["machine", "provider"]}}),
-        json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, or close the pane.", "inputSchema": {"type": "object", "properties": {
-            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "close"]}
+        json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, archive or restore it, or close the pane.", "inputSchema": {"type": "object", "properties": {
+            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "archive", "restore", "close"]}
         }, "required": ["pane", "action"]}}),
         json!({"name": "add_workspace", "description": "Open a workspace on this machine: an existing folder (path), or a git repository it clones first (git_url, optional branch and parent folder). Only for project work in a folder that isn't open yet; running commands needs no new workspace.", "inputSchema": {"type": "object", "properties": workspace_props(None)}}),
         json!({"name": "remove_workspace", "description": "Remove a workspace from this machine: its sessions close; the folder and worktrees stay. Not the one you run in.", "inputSchema": {"type": "object", "properties": {"workspace": {"type": "string", "description": "Workspace name"}}, "required": ["workspace"]}}),
@@ -1471,4 +1486,43 @@ mod tests {
         assert!(!is_task_title("Task list cleanup"));
         assert!(!is_task_title("Claude Code"));
     }
+
+    #[test]
+    fn pane_archive_and_restore_toggle_archived_state_and_mirror_json() {
+        use super::{Host, apply_archive};
+
+        let mut s = AppState::default();
+        let ws = s.workspace_for_folder("/srv/api", "api");
+        let pane_id = s.add_pane("claude", AddPane { workspace_id: Some(ws), worktree: Some(false), ..Default::default() });
+        assert!(!s.pane(&pane_id).unwrap().archived);
+        assert_eq!(Host::pane_json(&s, s.pane(&pane_id).unwrap())["archived"], false);
+
+        // Restoring an active pane is a no-op.
+        assert!(!apply_archive(&mut s, &pane_id, true));
+        // Archiving flips archived to true and updates the mirror JSON.
+        assert!(apply_archive(&mut s, &pane_id, false));
+        assert!(s.pane(&pane_id).unwrap().archived);
+        assert_eq!(Host::pane_json(&s, s.pane(&pane_id).unwrap())["archived"], true);
+        // Archiving again is a no-op.
+        assert!(!apply_archive(&mut s, &pane_id, false));
+
+        // Restoring flips archived back to false and updates the mirror JSON.
+        assert!(apply_archive(&mut s, &pane_id, true));
+        assert!(!s.pane(&pane_id).unwrap().archived);
+        assert_eq!(Host::pane_json(&s, s.pane(&pane_id).unwrap())["archived"], false);
+        assert!(!apply_archive(&mut s, "missing-pane", false));
+    }
+}
+
+fn apply_archive(s: &mut AppState, pane_id: &str, restore: bool) -> bool {
+    let current = s.pane(pane_id).map(|p| p.archived);
+    if current != Some(restore) {
+        return false;
+    }
+    if restore {
+        s.unarchive_pane(pane_id);
+    } else {
+        s.archive_pane(pane_id);
+    }
+    true
 }

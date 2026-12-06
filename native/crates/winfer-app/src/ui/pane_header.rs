@@ -329,7 +329,8 @@ impl Root {
         }
         items.push(MenuItem::command("Open in code editor", Command::EditorOpen { target: Some(target.clone()), editor: None }));
         items.push(MenuItem::commands("Change model…", vec![Command::Focus(target.clone()), Command::Overlay { overlay: Overlay::Model, provider: None }]));
-        if pane.archived {
+        let archived = pane.remote.as_ref().and_then(|r| self.remote_pane_archived(r)).unwrap_or(pane.archived);
+        if archived {
             items.push(MenuItem::command("Restore from archive", Command::Archive { target: target.clone(), restore: true }));
         } else {
             items.push(MenuItem::command("Zoom", Command::Zoom(target.clone())));
@@ -448,7 +449,8 @@ impl Root {
         }));
         let workspace = workspace_name.clone();
         let restore_tip = format!("Put back into {}", workspace.clone().unwrap_or_else(|| "its workspace".into()));
-        let actions: Vec<AnyElement> = if pane.archived {
+        let archived = pane.remote.as_ref().and_then(|r| self.remote_pane_archived(r)).unwrap_or(pane.archived);
+        let actions: Vec<AnyElement> = if archived {
             vec![div().id(SharedString::from(format!("restore-{id}"))).flex().items_center().gap_1().h(px(24.0)).rounded_full().border_1().border_color(c.border).bg(pill_bg).px_2p5().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).cursor_pointer()
                 .hover(move |d| d.bg(c.hover))
                 .tooltip(move |window, cx| Tooltip::new(restore_tip.clone()).build(window, cx))

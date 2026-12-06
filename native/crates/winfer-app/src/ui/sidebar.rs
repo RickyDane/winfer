@@ -567,7 +567,7 @@ const TREE_GAP: f32 = 2.0;
 /// Where the line runs: under a task row's status icon (row padding 6 + half of it)…
 const TREE_X_TASK: f32 = 6.0 + STAGE_COLUMN / 2.0;
 /// …and under the "Other agents" icon (row padding 8 + half its 12px icon).
-const TREE_X_OTHER: f32 = 8.0 + 6.0;
+pub(super) const TREE_X_OTHER: f32 = 8.0 + 6.0;
 
 /// What a click on an agent row does.
 #[derive(Debug, PartialEq, Eq)]
@@ -599,13 +599,13 @@ fn tree_geometry(x: f32) -> (f32, f32) {
 
 /// The trunk under an open parent row: from `below` its center (clear of a task's status icon) down
 /// through the gap to its first child. The parent row must be `relative()`.
-fn tree_trunk(x: f32, below: f32, c: Colors) -> Div {
+pub(super) fn tree_trunk(x: f32, below: f32, c: Colors) -> Div {
     div().absolute().left(px(tree_geometry(x).0)).w(px(1.0)).top(relative(0.5)).mt(px(below)).bottom(px(-TREE_GAP)).bg(c.border_strong)
 }
 
 /// A child row on the tree: the line comes down from above (bridging the gap), and turns into
 /// the row's tile; at the `last` child it stops there in a └, so nothing runs below it.
-fn tree_child(row: AnyElement, x: f32, last: bool, c: Colors) -> Div {
+pub(super) fn tree_child(row: AnyElement, x: f32, last: bool, c: Colors) -> Div {
     let (left, elbow) = tree_geometry(x);
     div().relative().pl(px(TREE_INDENT)).child(row)
         .child(div().absolute().left(px(left)).w(px(1.0)).top(px(-TREE_GAP)).bg(c.border_strong).map(|d| if last { d.bottom(relative(0.5)) } else { d.bottom_0() }))
