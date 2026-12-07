@@ -480,6 +480,12 @@ impl Root {
             .is_some_and(|s| s.caps.iter().any(|c| c == "setup"))
     }
 
+    /// Whether the peer's winferd takes a mode and attachments in `pane.new` / `send`. Desktops
+    /// (no `server` info) always do.
+    pub(super) fn peer_supports_pane_options(&self, peer: &str) -> bool {
+        caps_support_pane_options(self.connect.mirrors.get(peer).and_then(|m| m.server.as_ref()))
+    }
+
     /// Opens a paired machine's session: agent sessions open in Focused Thread view as real
     /// threads (never tiled Workspace view), while shells open as workspace panes.
     pub(super) fn open_remote_pane(&mut self, peer: &str, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1269,7 +1275,7 @@ impl Root {
             .or_else(|| mirror.default_provider.clone())
             .unwrap_or_else(|| "winfer".to_string());
         let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
-        match self.start_direct_remote_task(peer, &machine, &ws_name, &chosen_provider, "", None, None, None, cx) {
+        match self.start_direct_remote_task(peer, &machine, &ws_name, &chosen_provider, "", None, None, None, super::home::FirstMessage::default(), cx) {
             Ok(task) => {
                 self.focused_view = None;
                 if chosen_provider == "winfer" {
@@ -2572,6 +2578,12 @@ enum ChatFor {
     Result(String, String),
 }
 
+/// Whether a paired machine takes a mode and attachments in `pane.new` / `send`: a winferd says
+/// so with the `pane_options` cap; a desktop (no server info) always does.
+pub(super) fn caps_support_pane_options(server: Option<&ServerInfo>) -> bool {
+    server.is_none_or(|sv| sv.caps.iter().any(|c| c == "pane_options"))
+}
+
 /// Whether `read_pane` on `pane` of this machine can return its text: not for a WinferCode chat on
 /// a winferd that doesn't list `transcript` among its caps (desktops answer from the chat itself).
 fn reads_chats(mirror: Option<&Mirror>, pane: &RemotePane) -> bool {
@@ -2846,6 +2858,16 @@ mod tests {
         assert!(reads_chats(Some(&Mirror::default()), &chat));
         let parsed = ServerInfo::parse(&serde_json::json!({"version": "1.2", "caps": ["transcript"]})).unwrap();
         assert_eq!(parsed.caps, ["transcript"]);
+    }
+
+    #[test]
+    fn only_a_server_that_lists_pane_options_takes_a_mode_and_files() {
+        use super::{ServerInfo, caps_support_pane_options};
+        let server = |caps: &[&str]| ServerInfo { version: "1".into(), caps: caps.iter().map(|c| c.to_string()).collect(), ..Default::default() };
+        assert!(!caps_support_pane_options(Some(&server(&["transcript", "setup"]))), "an older winferd ignores them");
+        assert!(caps_support_pane_options(Some(&server(&["transcript", "pane_options"]))));
+        // A desktop reports no server info and takes them.
+        assert!(caps_support_pane_options(None));
     }
 
     #[test]

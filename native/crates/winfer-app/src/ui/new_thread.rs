@@ -100,8 +100,10 @@ pub(super) fn target_mark(choice: &TargetChoice, label: &str, color: Hsla) -> An
 /// Resolves the WinferCode permission mode for a new thread.
 /// `"No project"` chores run directly in `~` without a git worktree, so they never silently
 /// inherit a global `default_mode` (e.g. `Yolo` or `AutoEdit`) and default safely to `Mode::Ask`.
+/// A thread on another machine doesn't take this machine's default either: it starts in what
+/// is shown (the picked mode, else `Ask`).
 pub fn effective_mode(target: &TargetChoice, picked: Option<Mode>, default_mode: Option<Mode>) -> Mode {
-    if matches!(target, TargetChoice::NoProject) {
+    if matches!(target, TargetChoice::NoProject | TargetChoice::Remote(_)) {
         picked.unwrap_or(Mode::Ask)
     } else {
         picked.or(default_mode).unwrap_or_default()
@@ -331,7 +333,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if let TargetChoice::Remote(remote) = target_choice {
-            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, "", use_worktree, None, None, cx) {
+            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, "", use_worktree, None, None, FirstMessage::default(), cx) {
                 Ok(task) => {
                     self.sidebar.new_thread = None;
                     self.focused_view = None;
@@ -985,6 +987,10 @@ mod tests {
         assert_eq!(effective_mode(&TargetChoice::NoProject, None, Some(Mode::AutoEdit)), Mode::Ask);
         // Normal project workspaces keep inheriting the saved default mode.
         assert_eq!(effective_mode(&TargetChoice::Workspace("w1".into()), None, Some(Mode::Yolo)), Mode::Yolo);
+        // Another machine's thread never inherits this machine's default; a pick goes through.
+        let far = RemoteTarget { peer: "p".into(), machine: "mac".into(), workspace_id: "w".into(), workspace_name: "core".into() };
+        assert_eq!(effective_mode(&TargetChoice::Remote(far.clone()), None, Some(Mode::Yolo)), Mode::Ask);
+        assert_eq!(effective_mode(&TargetChoice::Remote(far), Some(Mode::Plan), Some(Mode::Yolo)), Mode::Plan);
     }
 
     #[test]

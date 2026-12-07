@@ -9,13 +9,21 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering;
 use tauri::Manager;
 use winfer_backend::{mcp, providers, pty, store};
-use winfer_core::code::protocol::Cmd;
+use winfer_core::code::protocol::{Cmd, Mode};
+use winfer_core::code::state::{Attachment, attachments_from_json, pack_attachments};
 use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, clean_agent_title, is_task_title};
 use winfer_core::terminal::{self, CodeHooks, Event, SESSIONS, SpawnSettings};
 use winfer_core::{backend, connect, connect_term, status};
 use winfer_core::question::{self, Asked, PICKER_UNSUPPORTED, Picker};
 
 const MAX_REPLY: usize = 4000;
+
+/// A chat pane's queued first message (text and/or attachments), sent once its process is up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FirstChatMessage {
+    text: String,
+    attachments: Vec<Attachment>,
+}
 
 pub struct Host {
     state: Mutex<AppState>,
@@ -26,7 +34,7 @@ pub struct Host {
     shape: Mutex<String>,
     last_saved: Mutex<String>,
     /// A chat pane's first message, sent once its process is up.
-    first_messages: Mutex<HashMap<String, String>>,
+    first_messages: Mutex<HashMap<String, FirstChatMessage>>,
     ticks: std::sync::atomic::AtomicU64,
 }
 
@@ -47,7 +55,8 @@ enum PaneAsk {
 /// The abilities winferd tells its clients about in the mirror's `server.caps`.
 /// `transcript`: `read_pane` returns a WinferCode pane's chat.
 /// `setup`: reports per-pane worktree/agent setup steps and accepts `pane.setup.cancel` / `pane.setup.retry`.
-pub const SERVER_CAPS: [&str; 2] = ["transcript", "setup"];
+/// `pane_options`: `pane.new` accepts `mode` and `attachments`, `pane.set`/`send` accept `mode` and `attachments`, and `models.get` reports `defaultMode`.
+pub const SERVER_CAPS: [&str; 3] = ["transcript", "setup", "pane_options"];
 
 impl PaneAsk {
     fn describe(&self) -> String {
@@ -154,8 +163,8 @@ impl Host {
             }
             Event::FirstOutput(id) => {
                 self.state.lock().starting.remove(&id);
-                if let Some(text) = self.first_messages.lock().remove(&id) {
-                    send_chat_text(&id, &text);
+                if let Some(first) = self.first_messages.lock().remove(&id) {
+                    send_chat_message(&id, &first.text, &first.attachments);
                 }
             }
             Event::StartingProcess(id) => {
@@ -657,18 +666,32 @@ impl Host {
                 let Some(pane) = msg["paneId"].as_str().and_then(|id| self.state.lock().pane(id).cloned()) else { return reply(no("That agent is gone.")) };
                 let title = msg.get("title").and_then(Value::as_str);
                 let (model, effort) = (msg["model"].as_str().filter(|m| !m.is_empty()), msg["effort"].as_str().filter(|e| !e.is_empty()));
+                let mode = match msg["mode"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+                    Some(raw) => match Mode::parse(raw) {
+                        Some(m) => Some(m),
+                        None => return reply(no("Unknown mode.")),
+                    },
+                    None => None,
+                };
                 if let Some(title) = title {
                     self.state.lock().rename_pane(&pane.id, title);
                     self.log(&pane, format!("Renamed from {}", client_name(peer)));
                     self.save();
                     self.push_changes();
-                    if model.is_none() && effort.is_none() {
+                    if model.is_none() && effort.is_none() && mode.is_none() {
                         return reply(ok());
                     }
                 }
-                match crate::chats::set(&pane.id, model, effort) {
+                match crate::chats::set(&pane.id, model, effort, mode) {
                     Ok(()) => {
-                        let what: Vec<String> = [model.map(|m| winfer_core::code::names::model_name(m, None)), effort.map(|e| format!("{e} effort"))].into_iter().flatten().collect();
+                        let what: Vec<String> = [
+                            model.map(|m| winfer_core::code::names::model_name(m, None)),
+                            effort.map(|e| format!("{e} effort")),
+                            mode.map(|m| format!("{} mode", m.label())),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
                         self.log(&pane, format!("Set {} from {}", what.join(" · "), client_name(peer)));
                         reply(ok());
                     }
@@ -700,19 +723,34 @@ impl Host {
                             Ok(text) => text,
                             Err(e) => return reply(no(&e)),
                         };
+                        let attachments = if pane.provider == "winfer" { attachments_from_json(&msg["attachments"]) } else { Vec::new() };
+                        let mode = (pane.provider == "winfer")
+                            .then(|| msg["mode"].as_str().map(str::trim).and_then(Mode::parse))
+                            .flatten();
                         let text = text.as_str();
-                        if text.is_empty() {
+                        if text.is_empty() && attachments.is_empty() {
                             return reply(no("Nothing to send."));
                         }
+                        if let Some(m) = mode {
+                            let running_code = SESSIONS.get(&pane.id).is_some_and(|s| s.spawned.load(Ordering::Relaxed) && !s.exited.load(Ordering::Relaxed) && s.is_code());
+                            if running_code {
+                                write_chat(&pane.id, &Cmd::SetMode(m));
+                            } else if let Some(p) = self.state.lock().pane_mut(&pane.id) {
+                                p.mode = Some(m.id().to_string());
+                            }
+                        }
                         // A chat's question takes the text as its answer.
-                        if crate::chats::asks_question(&pane.id) {
+                        if !text.is_empty() && attachments.is_empty() && crate::chats::asks_question(&pane.id) {
                             if let Err(e) = crate::chats::answer(&pane.id, 0, text) {
                                 return reply(no(&e));
                             }
+                        } else if pane.provider == "winfer" && !attachments.is_empty() {
+                            self.type_into_chat(&pane, text, attachments);
                         } else {
                             self.type_into(&pane, text);
                         }
-                        self.log(&pane, format!("Answered from {via}: {}", cut(text, 80)));
+                        let summary = if text.is_empty() { "attachment" } else { text };
+                        self.log(&pane, format!("Answered from {via}: {}", cut(summary, 80)));
                     }
                     "approve" if crate::chats::decide(&pane.id, true) => self.log(&pane, format!("Approved from {via}")),
                     "decline" if crate::chats::decide(&pane.id, false) => self.log(&pane, format!("Declined from {via}")),
@@ -854,7 +892,7 @@ impl Host {
             // Not started since the daemon started (or ended): start it, and the text goes in once
             // it's up (a chat takes it as its first message; a terminal agent once it has drawn).
             if pane.provider == "winfer" {
-                self.first_messages.lock().insert(pane.id.clone(), text.to_string());
+                self.first_messages.lock().insert(pane.id.clone(), FirstChatMessage { text: text.to_string(), attachments: Vec::new() });
                 self.start_pane(&pane.id);
             } else {
                 self.start_pane(&pane.id);
@@ -891,6 +929,20 @@ impl Host {
         status::submitted(&mut *self.state.lock(), &pane.id, text);
     }
 
+    fn type_into_chat(&self, pane: &Pane, text: &str, attachments: Vec<Attachment>) {
+        let running = SESSIONS.get(&pane.id).is_some_and(|s| s.spawned.load(Ordering::Relaxed) && !s.exited.load(Ordering::Relaxed));
+        if !running {
+            self.first_messages.lock().insert(pane.id.clone(), FirstChatMessage { text: text.to_string(), attachments });
+            self.start_pane(&pane.id);
+        } else if SESSIONS.get(&pane.id).is_some_and(|s| s.is_code()) {
+            send_chat_message(&pane.id, text, &attachments);
+        } else {
+            return;
+        }
+        let summary = if text.trim().is_empty() { "Sent attachment" } else { text };
+        status::submitted(&mut *self.state.lock(), &pane.id, summary);
+    }
+
     fn new_pane(&self, req: &Value, peer: &str) -> Value {
         let (id, name, ws) = {
             let mut s = self.state.lock();
@@ -905,29 +957,12 @@ impl Host {
             let Some(name) = s.providers.iter().find(|p| p.id == wanted && p.installed).map(|p| p.name.clone()) else {
                 return json!({"t": "ack", "ok": false, "error": format!("{wanted} isn't installed on this server.")});
             };
-            let prompt = req["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
-            let model = req["model"].as_str().filter(|m| !m.is_empty()).map(str::to_string);
-            let effort = req["effort"].as_str().filter(|e| !e.is_empty() && *e != "default").map(str::to_string);
-            let worktree = req["worktree"].as_bool();
-            // A desktop's Home started a task orchestrator here: named "Task N · goal" (how Home
-            // finds it again, and how it's known as one after a restart).
-            let custom_title = req["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|t| t.chars().take(120).collect::<String>());
-            let custom_title = match (req["role"].as_str(), custom_title) {
-                (Some("task"), Some(t)) if is_task_title(&t) => Some(t),
-                (Some("task"), Some(t)) => Some(format!("Task · {t}")),
-                (_, t) => t,
-            };
-            let parent_pane = req["parent"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            if wanted == "winfer"
-                && let Some(p) = &prompt
-            {
-                // A chat takes its first message as a command once it's up.
-                let id = s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), model, effort, worktree, custom_title, parent_pane, ..Default::default() });
-                self.first_messages.lock().insert(id.clone(), p.clone());
-                (id, name, ws)
-            } else {
-                (s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), prompt, model, effort, worktree, custom_title, parent_pane, ..Default::default() }), name, ws)
+            let (add, first) = parse_new_pane_add(req, ws.clone(), &wanted);
+            let id = s.add_pane(&wanted, add);
+            if let Some(first) = first {
+                self.first_messages.lock().insert(id.clone(), first);
             }
+            (id, name, ws)
         };
         let via = client_name(peer);
         self.state.lock().log_activity(&ws, format!("Started {name} from {via}"), None);
@@ -1350,7 +1385,7 @@ impl Host {
                 let text = |k: &str| a[k].as_str().map(str::trim).filter(|v| !v.is_empty());
                 match id {
                     Some(id) if id == me => Err("That's you: switch your agents, not yourself.".into()),
-                    Some(id) => crate::chats::set(&id, text("model"), text("effort")).map(|()| "Switches from its next turn; WinferCode hands its conversation over.".to_string()),
+                    Some(id) => crate::chats::set(&id, text("model"), text("effort"), None).map(|()| "Switches from its next turn; WinferCode hands its conversation over.".to_string()),
                     None => Err("No such pane. list_panes shows them.".into()),
                 }
             }
@@ -1415,6 +1450,56 @@ fn broadcast(msg: Value) {
 /// "your phone", or the paired machine's name.
 fn client_name(client: &str) -> String {
     if client.starts_with("phone:") { "your phone".into() } else { connect::peer_name(client).unwrap_or_else(|| "another machine".into()) }
+}
+
+/// Parses a `pane.new` request into `AddPane` plus an optional queued first chat message
+/// (for WinferCode panes, which take their first message over the JSON command stream once up).
+fn parse_new_pane_add(req: &Value, ws: String, wanted: &str) -> (AddPane, Option<FirstChatMessage>) {
+    let prompt = req["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let model = req["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+    let effort = req["effort"].as_str().map(str::trim).filter(|e| !e.is_empty() && *e != "default").map(str::to_string);
+    let mode = (wanted == "winfer")
+        .then(|| req["mode"].as_str().map(str::trim).and_then(Mode::parse).map(|m| m.id().to_string()))
+        .flatten();
+    let attachments = if wanted == "winfer" { attachments_from_json(&req["attachments"]) } else { Vec::new() };
+    let worktree = req["worktree"].as_bool();
+    // A desktop's Home started a task orchestrator here: named "Task N · goal" (how Home
+    // finds it again, and how it's known as one after a restart).
+    let custom_title = req["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|t| t.chars().take(120).collect::<String>());
+    let custom_title = match (req["role"].as_str(), custom_title) {
+        (Some("task"), Some(t)) if is_task_title(&t) => Some(t),
+        (Some("task"), Some(t)) => Some(format!("Task · {t}")),
+        (_, t) => t,
+    };
+    let parent_pane = req["parent"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if wanted == "winfer" && (prompt.is_some() || !attachments.is_empty()) {
+        // A chat takes its first message as a command once it's up.
+        let add = AddPane { workspace_id: Some(ws), model, effort, mode, worktree, custom_title, parent_pane, ..Default::default() };
+        let first = FirstChatMessage { text: prompt.unwrap_or_default(), attachments };
+        (add, Some(first))
+    } else {
+        (AddPane { workspace_id: Some(ws), prompt, model, effort, mode, worktree, custom_title, parent_pane, ..Default::default() }, None)
+    }
+}
+
+/// Builds a `Cmd::Send` for a chat message with attachments.
+fn chat_send_cmd(text: &str, attachments: &[Attachment]) -> Cmd {
+    let (images, files) = pack_attachments(attachments);
+    Cmd::Send { text: text.trim().to_string(), images, files, skill: None, steer: false }
+}
+
+/// Sends a message (with optional attachments) to a WinferCode chat pane.
+fn send_chat_message(pane_id: &str, text: &str, attachments: &[Attachment]) {
+    if attachments.is_empty() {
+        send_chat_text(pane_id, text);
+        return;
+    }
+    let cmd = chat_send_cmd(text, attachments);
+    let echo = connect_term::chat_echo(&cmd.line());
+    if !echo.is_empty() {
+        crate::chats::tap(pane_id, echo.as_bytes());
+    }
+    write_chat(pane_id, &cmd);
 }
 
 /// A message to a chat. One line goes in as typed text, which the chat shows as your message to
@@ -1554,7 +1639,10 @@ fn server_tools() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddPane, AppState, is_task_title, spawn_workspace};
+    use super::{AddPane, AppState, FirstChatMessage, chat_send_cmd, is_task_title, parse_new_pane_add, spawn_workspace};
+    use serde_json::json;
+    use winfer_core::code::protocol::Cmd;
+    use winfer_core::code::state::Attachment;
 
     #[test]
     fn a_remote_spawn_uses_a_workspace_there_without_making_one() {
@@ -1568,6 +1656,50 @@ mod tests {
         let pane = s.add_pane("claude", AddPane { workspace_id: Some(web), worktree: Some(false), ..Default::default() });
         assert!(!s.pane(&pane).unwrap().wants_worktree);
         assert_eq!(s.workspaces.len(), 2);
+    }
+
+    #[test]
+    fn a_chat_pane_takes_mode_effort_model_and_files_with_its_first_message() {
+        let req = json!({
+            "t": "pane.new", "provider": "winfer", "text": " look at this ", "model": "claude/opus", "effort": "high", "mode": "plan",
+            "attachments": [{"name": "a.png", "mime": "image/png", "data": "QUJD"}, {"name": "n.txt", "mime": "text/plain", "path": "/srv/up/n.txt"}, {"name": "empty"}],
+        });
+        let (add, first) = parse_new_pane_add(&req, "ws".into(), "winfer");
+        assert_eq!((add.model.as_deref(), add.effort.as_deref(), add.mode.as_deref()), (Some("claude/opus"), Some("high"), Some("plan")));
+        assert!(add.prompt.is_none(), "a chat takes its text as a command once it's up");
+        let first = first.expect("queued first message");
+        assert_eq!(first.text, "look at this");
+        assert_eq!(first.attachments.len(), 2, "an entry without data or path is dropped");
+        assert_eq!(first.attachments[1].path.as_deref(), Some("/srv/up/n.txt"));
+    }
+
+    #[test]
+    fn files_alone_start_a_chat_and_other_agents_ignore_mode_and_files() {
+        let files = json!({"provider": "winfer", "attachments": [{"name": "a.png", "mime": "image/png", "data": "QUJD"}]});
+        let (_, first) = parse_new_pane_add(&files, "ws".into(), "winfer");
+        assert_eq!(first, Some(FirstChatMessage { text: String::new(), attachments: vec![Attachment { name: "a.png".into(), mime: "image/png".into(), data: "QUJD".into(), path: None }] }));
+
+        let req = json!({"provider": "claude", "text": "hi", "mode": "yolo", "attachments": [{"name": "a", "data": "QQ=="}]});
+        let (add, first) = parse_new_pane_add(&req, "ws".into(), "claude");
+        assert!(first.is_none());
+        assert_eq!((add.prompt.as_deref(), add.mode), (Some("hi"), None));
+        assert!(add.attachments.is_empty());
+
+        // An unknown mode is ignored; "default" effort is no effort.
+        let (add, _) = parse_new_pane_add(&json!({"text": "x", "mode": "nope", "effort": "default"}), "ws".into(), "winfer");
+        assert_eq!((add.mode, add.effort), (None, None));
+    }
+
+    #[test]
+    fn a_chat_message_with_files_goes_as_a_send_command() {
+        let atts = vec![
+            Attachment { name: "a.png".into(), mime: "image/png".into(), data: "QUJD".into(), path: None },
+            Attachment { name: "n.txt".into(), mime: "text/plain".into(), data: String::new(), path: Some("/srv/up/n.txt".into()) },
+        ];
+        let Cmd::Send { text, images, files, .. } = chat_send_cmd(" hi ", &atts) else { panic!("not a send") };
+        assert_eq!(text, "hi");
+        assert_eq!(images.len(), 1);
+        assert_eq!((files.len(), files[0].path.as_deref(), files[0].data.as_deref()), (1, Some("/srv/up/n.txt"), None));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use winfer_core::code::mobile;
-use winfer_core::code::protocol::{Cmd, Decision, LineBuffer, parse_line};
+use winfer_core::code::protocol::{Cmd, Decision, LineBuffer, Mode, parse_line};
 use winfer_core::code::state::CodeState;
 use winfer_core::question::Asked;
 use winfer_core::request::AgentRequest;
@@ -187,8 +187,8 @@ pub fn config(pane: &str) -> Option<(Value, Vec<Value>)> {
     Some((mobile::chat_config(state), mobile::chat_models(state)))
 }
 
-/// Switches the chat's model and/or effort; checks them against what it offers.
-pub fn set(pane: &str, model: Option<&str>, effort: Option<&str>) -> Result<(), String> {
+/// Switches the chat's model, effort, and/or mode; checks them against what it offers.
+pub fn set(pane: &str, model: Option<&str>, effort: Option<&str>, mode: Option<Mode>) -> Result<(), String> {
     use winfer_core::code::names::{effort_levels, match_model};
     {
         let chats = CHATS.lock();
@@ -209,6 +209,9 @@ pub fn set(pane: &str, model: Option<&str>, effort: Option<&str>) -> Result<(), 
     if let Some(level) = effort {
         crate::host::write_chat(pane, &Cmd::SetEffort((level != "default").then(|| level.to_string())));
     }
+    if let Some(mode) = mode {
+        crate::host::write_chat(pane, &Cmd::SetMode(mode));
+    }
     Ok(())
 }
 
@@ -228,11 +231,13 @@ pub fn models(provider: &str) -> Value {
             .collect()
     };
     let defaults = (provider == "winfer").then(winfer_backend::harness::config::Config::load);
+    let default_mode = defaults.as_ref().and_then(|c| serde_json::to_value(c.mode).ok()).and_then(|v| v.as_str().map(str::to_string));
     serde_json::json!({
         "t": "models", "provider": provider, "models": list,
         "defaultModel": defaults.as_ref().map(|c| c.model.clone()).filter(|m| !m.is_empty()),
         "defaultEffort": defaults.as_ref().and_then(|c| c.effort.clone()),
         "defaultEfforts": if provider == "winfer" { effort_levels(None) } else { Vec::new() },
+        "defaultMode": default_mode,
     })
 }
 

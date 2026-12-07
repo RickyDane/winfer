@@ -1016,128 +1016,49 @@ impl CodeView {
     }
 
     pub(super) fn model_popover(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let (models, current, fav) = {
+        let (models, current, effort, model_label, ultra_backend, ultra_on) = {
             let st = &self.model.read(cx).state;
-            (st.models.clone(), st.model.clone(), self.favorites(cx))
+            let effort = if st.effort.is_empty() { "default".to_string() } else { st.effort.clone() };
+            let model_label = if st.model.is_empty() { String::new() } else { model_name(&st.model, st.actual_model.as_deref()) };
+            let ultra_backend = supports_ultracode(&st.model).then(|| backend_of(&st.model).map(|b| b.0)).flatten();
+            (st.models.clone(), st.model.clone(), effort, model_label, ultra_backend, st.ultracode)
         };
-        let query = self.picker.search.as_ref().map(|i| i.read(cx).value().trim().to_lowercase()).unwrap_or_default();
-        let listed: Vec<&ModelInfo> = models.iter().filter(|m| !is_fast(&m.spec)).collect();
-        let backends: Vec<(&str, &str)> = BACKENDS.into_iter().filter(|(id, _)| listed.iter().any(|m| backend_of(&m.spec).map(|b| b.0) == Some(*id))).collect();
-        let tab = self.picker.tab.clone().unwrap_or_else(|| backend_of(&current).map(|b| b.0.to_string()).or_else(|| backends.first().map(|b| b.0.to_string())).unwrap_or_else(|| FAVORITES.to_string()));
-        let mut rows: Vec<&ModelInfo> = listed.iter().copied().filter(|m| {
-            if !query.is_empty() {
-                m.label.to_lowercase().contains(&query) || m.spec.to_lowercase().contains(&query)
-            } else if tab == FAVORITES {
-                fav.contains(&m.spec)
-            } else {
-                backend_of(&m.spec).map(|b| b.0) == Some(tab.as_str())
-            }
-        }).collect();
-        let total = rows.len();
-        let capped = !self.picker.show_all && query.is_empty() && total > SHOWN;
-        if capped {
-            rows.truncate(SHOWN);
-        }
-        self.picker.rows = rows.iter().map(|m| m.spec.clone()).collect();
-        let selected_row = self.picker.selected.map(|i| i.min(rows.len().saturating_sub(1)));
-
-        let mut rail = div().w(px(54.0)).flex_shrink_0().flex().flex_col().items_center().gap_1p5().py_2p5();
-        let mut tabs: Vec<String> = vec![FAVORITES.to_string()];
-        tabs.extend(backends.iter().map(|(id, _)| id.to_string()));
-        for (i, id) in tabs.into_iter().enumerate() {
-            let on = tab == id && query.is_empty();
-            let pick = id.clone();
-            rail = rail.child(div().id(("pk-tab", i)).relative().size(px(34.0)).flex().items_center().justify_center().rounded_lg().cursor_pointer()
-                .when(on, |d| d.bg(c.hover)).hover(move |d| d.bg(c.hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.picker.tab = Some(pick.clone());
-                    this.picker.selected = None;
-                    this.picker.show_all = false;
-                    cx.notify();
-                }))
-                .when(on, |d| d.child(div().absolute().right(px(-10.0)).top(px(8.0)).w(px(2.0)).h(px(18.0)).rounded_full().bg(c.accent)))
-                .child(if id == FAVORITES { star_icon(if on { c.warning } else { alpha(c.warning, 0.65) }, 17.0) } else { mark(c, &id, 18.0, if on { 1.0 } else { 0.6 }) }));
-        }
-
-        let mut list = div().id("pk-list").flex_1().min_h_0().overflow_y_scroll().p_2().flex().flex_col().gap_0p5();
-        if rows.is_empty() {
-            let text = if !query.is_empty() { "No model matches" } else if tab == FAVORITES { "Star a model to keep it here" } else { "No models listed yet. They appear once the session has started." };
-            list = list.child(div().px_3().py_4().text_size(px(12.0)).text_color(c.subtle).child(text));
-        }
-        for (i, info) in rows.iter().enumerate() {
-            let spec = info.spec.clone();
-            let name = if info.label.is_empty() { model_name(&spec, None) } else { info.label.clone() };
-            let on = base_spec(&current) == spec || match_model(&models, &current).is_some_and(|m| m.spec == spec);
-            let twin = fast_spec(&spec, &models);
-            let on_fast = twin.as_deref() == Some(current.as_str());
-            let active = on || on_fast;
-            let is_fav = fav.contains(&spec);
-            let backend = backend_of(&spec).map_or("", |b| b.0);
-            let tier = model_tier(&spec, &info.detail);
-            let group = SharedString::from(format!("pk-row-{i}"));
-            let (pick, star, zap) = (spec.clone(), spec.clone(), twin.clone().map(|t| if on_fast { spec.clone() } else { t }));
-            list = list.child(div().id(("pk-row", i)).group(group.clone()).h(px(36.0)).flex().items_center().gap_2p5().px_2p5().rounded_lg().cursor_pointer().text_size(px(13.0)).text_color(c.fg)
-                .when(active, |d| d.bg(alpha(c.accent, 0.12)))
-                .when(!active && selected_row == Some(i), |d| d.bg(c.hover))
-                .hover(move |d| if active { d.bg(alpha(c.accent, 0.16)) } else { d.bg(c.hover) })
-                .on_click(cx.listener(move |this, _, window, cx| this.pick_model(&pick, window, cx)))
-                .child(mark(c, backend, 16.0, 1.0))
-                .child(div().min_w_0().truncate().child(name))
-                .when(active, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent)))
-                .when(matches!(tier, ModelTier::Fast), |d| d.child(div().text_size(px(10.0)).px_1p5().rounded_full().bg(alpha(c.warning, 0.14)).text_color(c.warning).child("light")))
-                .child(div().flex_1())
-                .when_some(zap, |d, z| d.child(div().id(("pk-fast", i)).size(px(24.0)).flex().items_center().justify_center().rounded_md().hover(move |d| d.bg(c.active))
-                    .tooltip(super::code_view::tip("Fast mode"))
-                    .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); this.pick_model(&z, window, cx); }))
-                    .child(Icon::new(IconName::Zap).size(px(13.0)).text_color(if on_fast { c.warning } else { c.subtle }))))
-                .child(div().id(("pk-star", i)).size(px(24.0)).flex().items_center().justify_center().rounded_md().hover(move |d| d.bg(c.active))
-                    .when(!is_fav, |d| d.opacity(0.0).group_hover(group.clone(), |d| d.opacity(1.0)))
-                    .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.toggle_favorite(&star, cx); }))
-                    .child(star_icon(if is_fav { c.warning } else { c.subtle }, 13.0)))
-                .when(i < 9, |d| d.child(div().min_w(px(30.0)).h(px(20.0)).flex().items_center().justify_center().rounded_md().bg(c.hover).text_size(px(11.0)).text_color(c.subtle).child(format!("⌘{}", i + 1)))));
-        }
-        if total > SHOWN && query.is_empty() {
-            let all = self.picker.show_all;
-            list = list.child(div().id("pk-more").px_2p5().py_1p5().cursor_pointer().text_size(px(12.0)).text_color(c.subtle).hover(move |d| d.text_color(c.fg))
-                .on_click(cx.listener(|this, _, _, cx| { this.picker.show_all = !this.picker.show_all; cx.notify(); }))
-                .child(if all { "Show less".to_string() } else { format!("Show {} more", total - SHOWN) }));
-        }
-
-        let search = div().flex().items_center().gap_2().h(px(44.0)).px_3()
-            .child(Icon::new(IconName::Search).size(px(15.0)).text_color(c.subtle))
-            .child(div().flex_1().when_some(self.picker.search.clone(), |d, input| d.child(Input::new(&input).appearance(false))));
-
-        let st = &self.model.read(cx).state;
-        let offered = match_model(&models, &st.model).and_then(|i| i.efforts.clone());
-        let levels = effort_levels(offered);
-        let effort = if st.effort.is_empty() { "default".to_string() } else { st.effort.clone() };
-        let model_label = if st.model.is_empty() { String::new() } else { model_name(&st.model, st.actual_model.as_deref()) };
-        let ultra_backend = supports_ultracode(&st.model).then(|| backend_of(&st.model).map(|b| b.0)).flatten();
-        let ultra_on = st.ultracode;
-        let view = cx.entity();
-        let ultra_section = ultra_backend.map(|b| {
-            div()
-                .p_2()
-                .border_t_1()
-                .border_color(c.edge)
-                .child(self.ultracode_toggle(c, b, ultra_on, true, "model", cx))
-        });
-        let reasoning = div().w(px(196.0)).flex_shrink_0().flex().flex_col()
-            .child(div().flex().items_center().justify_between().h(px(44.0)).px_3().text_size(px(12.0)).text_color(c.subtle).child("Reasoning").child(div().truncate().child(model_label)))
-            .child(div().id("pk-effort").flex_1().min_h_0().overflow_y_scroll().p_2().child(EffortPicker::new(c, levels, effort, move |level, _, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    this.send(Cmd::SetEffort(if level == "default" { None } else { Some(level) }), cx);
-                    this.set_sheet(None, cx);
-                });
-            })))
-            .children(ultra_section);
-
-        let panel = div().w(px(580.0)).h(px(372.0)).flex()
-            .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_selection(false, cx)))
-            .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_selection(true, cx)))
-            .child(rail)
-            .child(div().flex_1().min_w_0().flex().flex_col().child(search).child(list))
-            .child(reasoning);
+        let ultra = ultra_backend.map(|b| self.ultracode_toggle(c, b, ultra_on, true, "model", cx));
+        let panel = ModelPanel {
+            models: &models,
+            current: &current,
+            favorites: &self.favorites(cx),
+            query: self.picker.search.as_ref().map(|i| i.read(cx).value().trim().to_lowercase()).unwrap_or_default(),
+            tab: self.picker.tab.clone(),
+            show_all: self.picker.show_all,
+            selected: self.picker.selected,
+            effort,
+            model_label,
+            search: self.picker.search.clone(),
+            shortcuts: true,
+            ultra,
+        };
+        let actions = ModelPanelActions {
+            pick: |this: &mut CodeView, spec, window, cx| this.pick_model(spec, window, cx),
+            favorite: |this: &mut CodeView, spec, cx| this.toggle_favorite(spec, cx),
+            tab: |this: &mut CodeView, tab, cx| {
+                this.picker.tab = Some(tab);
+                this.picker.selected = None;
+                this.picker.show_all = false;
+                cx.notify();
+            },
+            more: |this: &mut CodeView, cx| {
+                this.picker.show_all = !this.picker.show_all;
+                cx.notify();
+            },
+            effort: |this: &mut CodeView, level, cx| {
+                this.send(Cmd::SetEffort(if level == "default" { None } else { Some(level) }), cx);
+                this.set_sheet(None, cx);
+            },
+            step: |this: &mut CodeView, down, cx| this.move_selection(down, cx),
+        };
+        let (panel, rows) = model_panel(c, panel, actions, cx);
+        self.picker.rows = rows;
         self.popover(Sheet::Model, c, panel, cx)
     }
 
@@ -1230,5 +1151,202 @@ impl CodeView {
         }
         let panel = div().w(px(330.0)).flex().flex_col().child(list).child(div().px_3().pb_2().text_size(px(11.0)).text_color(c.subtle).child("⇧⇥ cycles the mode"));
         self.popover(Sheet::Mode, c, panel, cx)
+    }
+}
+
+/// What the multi-pane model picker shows: the rail (favourites and backends), the searchable
+/// list, and the Reasoning column. Shared by WinferCode's chat and the Welcome composer.
+pub(super) struct ModelPanel<'a> {
+    pub models: &'a [ModelInfo],
+    /// The model in use (or picked), as a spec or model name.
+    pub current: &'a str,
+    pub favorites: &'a [String],
+    /// The search text, trimmed and lowercased.
+    pub query: String,
+    /// The rail's selection (`None`: the current model's backend).
+    pub tab: Option<String>,
+    pub show_all: bool,
+    /// The keyboard-focused row.
+    pub selected: Option<usize>,
+    pub effort: String,
+    /// Shown above the effort list.
+    pub model_label: String,
+    pub search: Option<Entity<InputState>>,
+    /// Whether ⌘1–9 pick the first rows (the owner handles those keys).
+    pub shortcuts: bool,
+    /// The Ultracode card for the Reasoning column, when the model has one and a session exists.
+    pub ultra: Option<AnyElement>,
+}
+
+/// How a view reacts to the model picker. Plain `fn`s, so each view brings its own state.
+pub(super) struct ModelPanelActions<T> {
+    pub pick: fn(&mut T, &str, &mut Window, &mut Context<T>),
+    pub favorite: fn(&mut T, &str, &mut Context<T>),
+    pub tab: fn(&mut T, String, &mut Context<T>),
+    pub more: fn(&mut T, &mut Context<T>),
+    pub effort: fn(&mut T, String, &mut Context<T>),
+    /// Arrow keys: `true` moves down.
+    pub step: fn(&mut T, bool, &mut Context<T>),
+}
+
+/// The rows (specs, in order) the picker lists for this state, and how many matched before the
+/// list was capped.
+pub(super) fn model_panel_rows<'a>(models: &'a [ModelInfo], favorites: &[String], query: &str, tab: &str, show_all: bool) -> (Vec<&'a ModelInfo>, usize) {
+    let mut rows: Vec<&ModelInfo> = models
+        .iter()
+        .filter(|m| !is_fast(&m.spec))
+        .filter(|m| {
+            if !query.is_empty() {
+                m.label.to_lowercase().contains(query) || m.spec.to_lowercase().contains(query)
+            } else if tab == FAVORITES {
+                favorites.contains(&m.spec)
+            } else {
+                backend_of(&m.spec).map(|b| b.0) == Some(tab)
+            }
+        })
+        .collect();
+    let total = rows.len();
+    if !show_all && query.is_empty() && total > SHOWN {
+        rows.truncate(SHOWN);
+    }
+    (rows, total)
+}
+
+/// The rail's tab a picker opens on: the current model's backend, else the first backend with
+/// models, else favourites.
+pub(super) fn model_panel_tab(models: &[ModelInfo], current: &str, tab: Option<&str>) -> String {
+    tab.map(str::to_string).unwrap_or_else(|| {
+        backend_of(current)
+            .map(|b| b.0.to_string())
+            .or_else(|| BACKENDS.into_iter().find(|(id, _)| models.iter().any(|m| !is_fast(&m.spec) && backend_of(&m.spec).map(|b| b.0) == Some(*id))).map(|b| b.0.to_string()))
+            .unwrap_or_else(|| FAVORITES.to_string())
+    })
+}
+
+/// Builds the picker panel, and the specs on screen in order (for ⌘1–9 and the arrow keys).
+pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPanelActions<T>, cx: &mut Context<T>) -> (Div, Vec<String>) {
+    let ModelPanel { models, current, favorites: fav, query, tab, show_all, selected, effort, model_label, search, shortcuts, ultra } = p;
+    let listed: Vec<&ModelInfo> = models.iter().filter(|m| !is_fast(&m.spec)).collect();
+    let backends: Vec<(&str, &str)> = BACKENDS.into_iter().filter(|(id, _)| listed.iter().any(|m| backend_of(&m.spec).map(|b| b.0) == Some(*id))).collect();
+    let tab = model_panel_tab(models, current, tab.as_deref());
+    let (rows, total) = model_panel_rows(models, fav, &query, &tab, show_all);
+    let capped = total > rows.len();
+    let specs: Vec<String> = rows.iter().map(|m| m.spec.clone()).collect();
+    let selected_row = selected.map(|i| i.min(rows.len().saturating_sub(1)));
+
+    let mut rail = div().w(px(54.0)).flex_shrink_0().flex().flex_col().items_center().gap_1p5().py_2p5();
+    let mut tabs: Vec<String> = vec![FAVORITES.to_string()];
+    tabs.extend(backends.iter().map(|(id, _)| id.to_string()));
+    for (i, id) in tabs.into_iter().enumerate() {
+        let on = tab == id && query.is_empty();
+        let pick = id.clone();
+        rail = rail.child(div().id(("pk-tab", i)).relative().size(px(34.0)).flex().items_center().justify_center().rounded_lg().cursor_pointer()
+            .when(on, |d| d.bg(c.hover)).hover(move |d| d.bg(c.hover))
+            .on_click(cx.listener(move |this, _, _, cx| (a.tab)(this, pick.clone(), cx)))
+            .when(on, |d| d.child(div().absolute().right(px(-10.0)).top(px(8.0)).w(px(2.0)).h(px(18.0)).rounded_full().bg(c.accent)))
+            .child(if id == FAVORITES { star_icon(if on { c.warning } else { alpha(c.warning, 0.65) }, 17.0) } else { mark(c, &id, 18.0, if on { 1.0 } else { 0.6 }) }));
+    }
+
+    let mut list = div().id("pk-list").flex_1().min_h_0().overflow_y_scroll().p_2().flex().flex_col().gap_0p5();
+    if rows.is_empty() {
+        let text = if !query.is_empty() { "No model matches" } else if tab == FAVORITES { "Star a model to keep it here" } else { "No models listed yet. They appear once the session has started." };
+        list = list.child(div().px_3().py_4().text_size(px(12.0)).text_color(c.subtle).child(text));
+    }
+    for (i, info) in rows.iter().enumerate() {
+        let spec = info.spec.clone();
+        let name = if info.label.is_empty() { model_name(&spec, None) } else { info.label.clone() };
+        let on = base_spec(current) == spec || match_model(models, current).is_some_and(|m| m.spec == spec);
+        let twin = fast_spec(&spec, models);
+        let on_fast = twin.as_deref() == Some(current);
+        let active = on || on_fast;
+        let is_fav = fav.contains(&spec);
+        let backend = backend_of(&spec).map_or("", |b| b.0);
+        let tier = model_tier(&spec, &info.detail);
+        let group = SharedString::from(format!("pk-row-{i}"));
+        let (pick, star, zap) = (spec.clone(), spec.clone(), twin.clone().map(|t| if on_fast { spec.clone() } else { t }));
+        list = list.child(div().id(("pk-row", i)).group(group.clone()).h(px(36.0)).flex().items_center().gap_2p5().px_2p5().rounded_lg().cursor_pointer().text_size(px(13.0)).text_color(c.fg)
+            .when(active, |d| d.bg(alpha(c.accent, 0.12)))
+            .when(!active && selected_row == Some(i), |d| d.bg(c.hover))
+            .hover(move |d| if active { d.bg(alpha(c.accent, 0.16)) } else { d.bg(c.hover) })
+            .on_click(cx.listener(move |this, _, window, cx| (a.pick)(this, &pick, window, cx)))
+            .child(mark(c, backend, 16.0, 1.0))
+            .child(div().min_w_0().truncate().child(name))
+            .when(active, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent)))
+            .when(matches!(tier, ModelTier::Fast), |d| d.child(div().text_size(px(10.0)).px_1p5().rounded_full().bg(alpha(c.warning, 0.14)).text_color(c.warning).child("light")))
+            .child(div().flex_1())
+            .when_some(zap, |d, z| d.child(div().id(("pk-fast", i)).size(px(24.0)).flex().items_center().justify_center().rounded_md().hover(move |d| d.bg(c.active))
+                .tooltip(super::code_view::tip("Fast mode"))
+                .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); (a.pick)(this, &z, window, cx); }))
+                .child(Icon::new(IconName::Zap).size(px(13.0)).text_color(if on_fast { c.warning } else { c.subtle }))))
+            .child(div().id(("pk-star", i)).size(px(24.0)).flex().items_center().justify_center().rounded_md().hover(move |d| d.bg(c.active))
+                .when(!is_fav, |d| d.opacity(0.0).group_hover(group.clone(), |d| d.opacity(1.0)))
+                .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); (a.favorite)(this, &star, cx); }))
+                .child(star_icon(if is_fav { c.warning } else { c.subtle }, 13.0)))
+            .when(shortcuts && i < 9, |d| d.child(div().min_w(px(30.0)).h(px(20.0)).flex().items_center().justify_center().rounded_md().bg(c.hover).text_size(px(11.0)).text_color(c.subtle).child(format!("⌘{}", i + 1)))));
+    }
+    if total > SHOWN && query.is_empty() {
+        list = list.child(div().id("pk-more").px_2p5().py_1p5().cursor_pointer().text_size(px(12.0)).text_color(c.subtle).hover(move |d| d.text_color(c.fg))
+            .on_click(cx.listener(move |this, _, _, cx| (a.more)(this, cx)))
+            .child(if show_all && !capped { "Show less".to_string() } else { format!("Show {} more", total - SHOWN) }));
+    }
+
+    let search_bar = div().flex().items_center().gap_2().h(px(44.0)).px_3()
+        .child(Icon::new(IconName::Search).size(px(15.0)).text_color(c.subtle))
+        .child(div().flex_1().when_some(search, |d, input| d.child(Input::new(&input).appearance(false))));
+
+    let offered = match_model(models, current).and_then(|i| i.efforts.clone());
+    let levels = effort_levels(offered);
+    let view = cx.entity();
+    let ultra_section = ultra.map(|card| div().p_2().border_t_1().border_color(c.edge).child(card));
+    let reasoning = div().w(px(196.0)).flex_shrink_0().flex().flex_col()
+        .child(div().flex().items_center().justify_between().h(px(44.0)).px_3().text_size(px(12.0)).text_color(c.subtle).child("Reasoning").child(div().truncate().child(model_label)))
+        .child(div().id("pk-effort").flex_1().min_h_0().overflow_y_scroll().p_2().child(EffortPicker::new(c, levels, effort, move |level, _, cx| {
+            let _ = view.update(cx, |this, cx| (a.effort)(this, level, cx));
+        })))
+        .children(ultra_section);
+
+    let panel = div().w(px(580.0)).h(px(372.0)).flex()
+        .on_action(cx.listener(move |this, _: &MoveUp, _, cx| (a.step)(this, false, cx)))
+        .on_action(cx.listener(move |this, _: &MoveDown, _, cx| (a.step)(this, true, cx)))
+        .child(rail)
+        .child(div().flex_1().min_w_0().flex().flex_col().child(search_bar).child(list))
+        .child(reasoning);
+    (panel, specs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FAVORITES, SHOWN, model_panel_rows, model_panel_tab};
+    use crate::code::protocol::ModelInfo;
+
+    fn info(spec: &str) -> ModelInfo {
+        ModelInfo { spec: spec.into(), label: spec.rsplit('/').next().unwrap_or(spec).into(), detail: String::new(), efforts: None }
+    }
+
+    #[test]
+    fn the_picker_lists_a_backends_models_capped_until_all_are_asked_for() {
+        let models: Vec<ModelInfo> = (0..SHOWN + 3).map(|i| info(&format!("claude/m{i}"))).chain([info("codex/gpt")]).collect();
+        let (rows, total) = model_panel_rows(&models, &[], "", "claude", false);
+        assert_eq!((rows.len(), total), (SHOWN, SHOWN + 3));
+        let (rows, total) = model_panel_rows(&models, &[], "", "claude", true);
+        assert_eq!((rows.len(), total), (SHOWN + 3, SHOWN + 3));
+    }
+
+    #[test]
+    fn a_search_spans_every_backend_and_favourites_list_the_starred() {
+        let models = vec![info("claude/opus"), info("codex/gpt-opus-like"), info("codex/other")];
+        let (rows, _) = model_panel_rows(&models, &[], "opus", "claude", false);
+        assert_eq!(rows.iter().map(|m| m.spec.as_str()).collect::<Vec<_>>(), ["claude/opus", "codex/gpt-opus-like"]);
+        let (rows, _) = model_panel_rows(&models, &["codex/other".to_string()], "", FAVORITES, false);
+        assert_eq!(rows.iter().map(|m| m.spec.as_str()).collect::<Vec<_>>(), ["codex/other"]);
+    }
+
+    #[test]
+    fn the_picker_opens_on_the_current_models_backend() {
+        let models = vec![info("claude/opus"), info("codex/gpt")];
+        assert_eq!(model_panel_tab(&models, "codex/gpt", None), "codex");
+        assert_eq!(model_panel_tab(&models, "", None), "claude", "no model: the first backend with models");
+        assert_eq!(model_panel_tab(&models, "codex/gpt", Some("claude")), "claude", "a rail pick wins");
+        assert_eq!(model_panel_tab(&[], "", None), FAVORITES);
     }
 }
