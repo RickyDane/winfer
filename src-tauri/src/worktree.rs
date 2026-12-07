@@ -44,6 +44,8 @@ pub struct WorktreeDiff {
     pub untracked: Vec<String>,
     /// Lines in the untracked text files (new files the diff doesn't show).
     pub untracked_lines: u64,
+    /// Lines of each untracked file, in `untracked`'s order.
+    pub untracked_line_counts: Vec<u64>,
     /// Commits on the worktree branch that aren't on the base.
     pub ahead: u32,
     /// Uncommitted changes (tracked or untracked) in the worktree.
@@ -614,18 +616,20 @@ pub fn diff(info: &WorktreeInfo) -> Result<WorktreeDiff, String> {
     let merge_base = git(path, &["merge-base", &info.base, "HEAD"])?;
     // Diffing against the merge base with no second commit compares to the working tree,
     // so committed and uncommitted changes show together.
-    let diff = git(path, &["diff", "--no-color", &merge_base])?;
+    // Fixed prefixes and rename detection whatever the user's git config says.
+    let diff = git(path, &["-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "-M", "--src-prefix=a/", "--dst-prefix=b/", &merge_base])?;
     let diff_bytes = diff.len() as u64;
     let (diff, diff_truncated) = cap_diff(diff, MAX_DIFF_BYTES);
     if diff_truncated {
         crate::diagnostics::warn("payload", &format!("worktree diff capped: {diff_bytes} bytes, sending first {MAX_DIFF_BYTES}"));
         crate::diagnostics::breadcrumb(format!("worktree diff capped {diff_bytes}B"));
     }
-    let untracked = git(path, &["ls-files", "--others", "--exclude-standard"])?
+    let untracked = git(path, &["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard"])?
         .lines()
         .map(String::from)
         .collect::<Vec<_>>();
-    let untracked_lines = untracked.iter().map(|f| text_lines(&path.join(f))).sum();
+    let untracked_line_counts: Vec<u64> = untracked.iter().map(|f| text_lines(&path.join(f))).collect();
+    let untracked_lines = untracked_line_counts.iter().sum();
     let ahead = git(
         path,
         &["rev-list", "--count", &format!("{}..HEAD", info.base)],
@@ -639,6 +643,7 @@ pub fn diff(info: &WorktreeInfo) -> Result<WorktreeDiff, String> {
         diff_truncated,
         untracked,
         untracked_lines,
+        untracked_line_counts,
         ahead,
         dirty,
     })

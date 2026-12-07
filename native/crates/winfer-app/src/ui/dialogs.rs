@@ -2,12 +2,14 @@
 //! (port of `NewPaneDialog.tsx`, `ModelPicker.tsx` and `DiffView.tsx`).
 
 use super::commands::{Command, PaneRef};
+use crate::ui::diff_view::{DiffView, DiffViewEvent};
 use super::*;
 use crate::model::{Overlay, WorktreeInfo};
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use serde::Deserialize;
 use std::sync::Arc;
 use winfer_backend::{providers, worktree};
+use winfer_core::diff::Diff;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,14 +56,17 @@ pub struct ModelDialog {
     pane: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum LineKind {
-    File,
-    Added,
-    Removed,
-    Hunk,
-    Note,
-    Context,
+/// A `worktree_diff` reply, parsed.
+struct Loaded {
+    diff: Arc<Diff>,
+    ahead: u64,
+    dirty: bool,
+}
+
+impl Loaded {
+    fn from_value(v: &Value) -> Self {
+        Self { diff: Arc::new(Diff::from_value(v)), ahead: v["ahead"].as_u64().unwrap_or(0), dirty: v["dirty"] == true }
+    }
 }
 
 pub struct DiffDialog {
@@ -69,7 +74,9 @@ pub struct DiffDialog {
     /// A paired server's review (`peer`, its review id): its changes come over Connect.
     remote: Option<(String, String)>,
     info: WorktreeInfo,
-    lines: Option<Arc<Vec<(LineKind, SharedString)>>>,
+    /// The loaded changes' files; `None` until they are. The changes themselves are `view`'s.
+    files: Option<usize>,
+    view: Entity<DiffView>,
     ahead: u64,
     dirty: bool,
     error: Option<String>,
@@ -96,34 +103,6 @@ fn same_path(a: &str, b: &str) -> bool {
     a.trim_end_matches(['/', '\\']) == b.trim_end_matches(['/', '\\'])
 }
 
-/// Flattens a unified diff into display lines, dropping git's header lines.
-fn diff_lines(diff: &str, untracked: &[String], truncated_mb: Option<u64>) -> Vec<(LineKind, SharedString)> {
-    let mut out: Vec<(LineKind, SharedString)> = Vec::new();
-    if let Some(mb) = truncated_mb {
-        out.push((LineKind::Note, format!("This diff is {mb} MB — showing only its first part. Very large diffs are not sent in full.").into()));
-    }
-    if !untracked.is_empty() {
-        out.push((LineKind::File, "New files (untracked)".into()));
-        out.extend(untracked.iter().map(|f| (LineKind::Added, format!("+ {f}").into())));
-    }
-    const HEADERS: [&str; 8] = ["index ", "--- ", "+++ ", "new file mode", "deleted file mode", "similarity index", "rename from", "rename to"];
-    for line in diff.split('\n') {
-        if let Some(rest) = line.strip_prefix("diff --git a/") {
-            let name = rest.split(" b/").next().unwrap_or(rest);
-            out.push((LineKind::File, name.to_string().into()));
-        } else if !out.is_empty() && !HEADERS.iter().any(|h| line.starts_with(h)) {
-            let kind = match line.chars().next() {
-                Some('+') => LineKind::Added,
-                Some('-') => LineKind::Removed,
-                Some('@') if line.starts_with("@@") => LineKind::Hunk,
-                _ => LineKind::Context,
-            };
-            out.push((kind, if line.is_empty() { " ".into() } else { line.to_string().into() }));
-        }
-    }
-    out
-}
-
 impl Root {
     /// Opens and closes dialogs to match the state.
     pub(super) fn sync_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -144,7 +123,18 @@ impl Root {
             self.focused_view = None;
         }
         match diff {
-            Some(id) if self.diff_dialog.as_ref().is_none_or(|d| d.pane != id) => self.open_diff(id, cx),
+            Some(id) if self.diff_dialog.as_ref().is_none_or(|d| d.pane != id) => {
+                self.open_diff(id, cx);
+                if let Some(d) = self.diff_dialog.as_ref() {
+                    d.view.focus_handle(cx).focus(window, cx);
+                }
+            }
+            // A confirmation over the dialog closed: its keys work again.
+            Some(_) if self.focus.is_focused(window) && self.questions.is_empty() => {
+                if let Some(d) = self.diff_dialog.as_ref() {
+                    d.view.focus_handle(cx).focus(window, cx);
+                }
+            }
             None if self.diff_dialog.is_some() => {
                 self.diff_dialog = None;
                 self.focused_view = None;
@@ -529,34 +519,59 @@ impl Root {
                 return self.update_state(cx, |s| s.diff_pane_id = None);
             };
             let info = WorktreeInfo { path: r.dir.clone(), branch: r.branch.clone().unwrap_or_default(), base: r.base.clone().unwrap_or_default(), ..Default::default() };
-            self.diff_dialog = Some(DiffDialog { pane, remote: r.remote.clone(), info, lines: None, ahead: 0, dirty: false, error: None, loading: false });
+            let remote = r.remote.clone();
+            let view = self.new_diff_view(cx);
+            self.diff_dialog = Some(DiffDialog { pane, remote, info, files: None, view, ahead: 0, dirty: false, error: None, loading: false });
             return self.reload_diff(cx);
         }
         let Some(info) = self.state.read(cx).pane(&pane).and_then(|p| p.worktree.clone()) else {
             return self.update_state(cx, |s| s.diff_pane_id = None);
         };
-        self.diff_dialog = Some(DiffDialog { pane, remote: None, info, lines: None, ahead: 0, dirty: false, error: None, loading: false });
+        let view = self.new_diff_view(cx);
+        self.diff_dialog = Some(DiffDialog { pane, remote: None, info, files: None, view, ahead: 0, dirty: false, error: None, loading: false });
         self.reload_diff(cx);
+    }
+
+    fn new_diff_view(&mut self, cx: &mut Context<Self>) -> Entity<DiffView> {
+        let tree = self.state.read(cx).diff_tree;
+        let view = cx.new(|cx| DiffView::new(tree, cx));
+        cx.subscribe(&view, |this, _, event: &DiffViewEvent, cx| {
+            let DiffViewEvent::Tree(tree) = *event;
+            this.update_state(cx, |s| s.diff_tree = tree);
+        })
+        .detach();
+        view
     }
 
     /// A server's `review.diff` (or its failure), for the dialog showing that review.
     pub(super) fn on_remote_diff(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
         let Some(d) = self.diff_dialog.as_mut().filter(|d| d.remote.as_ref().is_some_and(|(p, r)| p == peer && msg["reviewId"].as_str().is_none_or(|id| id == r))) else { return };
-        d.loading = false;
-        if msg["t"] == "review.diff" {
-            d.lines = Some(Arc::new(Self::parse_diff(msg)));
-            d.ahead = msg["ahead"].as_u64().unwrap_or(0);
-            d.dirty = msg["dirty"] == true;
-        } else {
+        if msg["t"] != "review.diff" {
+            d.loading = false;
             d.error = Some(msg["error"].as_str().unwrap_or("Couldn't load the changes.").to_string());
+            return cx.notify();
         }
-        cx.notify();
+        let (pane, msg) = (d.pane.clone(), msg.clone());
+        cx.spawn(async move |this, cx| {
+            let loaded = cx.background_spawn(async move { Loaded::from_value(&msg) }).await;
+            let _ = this.update(cx, |this, cx| this.show_diff(&pane, Ok(loaded), cx));
+        })
+        .detach();
     }
 
-    fn parse_diff(v: &Value) -> Vec<(LineKind, SharedString)> {
-        let untracked: Vec<String> = serde_json::from_value(v["untracked"].clone()).unwrap_or_default();
-        let truncated = (v["diffTruncated"] == true).then(|| (v["diffBytes"].as_f64().unwrap_or(0.0) / 1048576.0).round() as u64);
-        diff_lines(v["diff"].as_str().unwrap_or_default(), &untracked, truncated)
+    /// Hands loaded changes to the dialog, if it still shows `pane`.
+    fn show_diff(&mut self, pane: &str, loaded: Result<Loaded, String>, cx: &mut Context<Self>) {
+        let Some(d) = self.diff_dialog.as_mut().filter(|d| d.pane == pane) else { return };
+        d.loading = false;
+        match loaded {
+            Ok(loaded) => {
+                d.files = Some(loaded.diff.files.len());
+                (d.ahead, d.dirty) = (loaded.ahead, loaded.dirty);
+                d.view.update(cx, |v, cx| v.set_diff(loaded.diff, cx));
+            }
+            Err(err) => d.error = Some(err),
+        }
+        cx.notify();
     }
 
     fn reload_diff(&mut self, cx: &mut Context<Self>) {
@@ -568,30 +583,17 @@ impl Root {
             self.connect.diff_request = Some(id);
             return cx.notify();
         }
-        let info = dialog.info.clone();
+        let (pane, info) = (dialog.pane.clone(), dialog.info.clone());
         cx.spawn(async move |this, cx| {
+            // Git and parsing both off the UI thread.
             let loaded = tauri::async_runtime::spawn(async move {
                 let diff = worktree::worktree_diff(commands::worktree_info(&info)?).await?;
-                serde_json::to_value(diff).map_err(|e| e.to_string())
+                serde_json::to_value(diff).map(|v| Loaded::from_value(&v)).map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r);
-            let parsed = loaded.map(|v| (Self::parse_diff(&v), v["ahead"].as_u64().unwrap_or(0), v["dirty"] == true));
-            let _ = this.update(cx, |this, cx| {
-                if let Some(d) = this.diff_dialog.as_mut() {
-                    d.loading = false;
-                    match parsed {
-                        Ok((lines, ahead, dirty)) => {
-                            d.lines = Some(Arc::new(lines));
-                            d.ahead = ahead;
-                            d.dirty = dirty;
-                        }
-                        Err(err) => d.error = Some(err),
-                    }
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.show_diff(&pane, loaded, cx));
         })
         .detach();
     }
@@ -604,42 +606,24 @@ impl Root {
         let info = dialog.info.clone();
         let remote = dialog.remote.is_some();
         let button = move |id: &'static str, icon: IconName| div().id(id).rounded_sm().p_1p5().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).child(Icon::new(icon).size(px(14.0)));
-        let summary = dialog.lines.as_ref().map(|_| {
+        let view = dialog.view.clone();
+        view.update(cx, |v, _| (v.colors, v.mono) = (c, mono.clone()));
+        let summary = dialog.files.map(|_| {
             let commits = if dialog.ahead == 1 { "commit" } else { "commits" };
             format!("{} {commits} ahead{}", dialog.ahead, if dialog.dirty { " · uncommitted changes" } else { "" })
         });
-        let body: AnyElement = match (&dialog.lines, &dialog.error) {
+        let body: AnyElement = match (dialog.files, &dialog.error) {
             (_, Some(err)) => div().p_4().text_color(c.danger).child(err.clone()).into_any_element(),
             (None, _) => div().p_4().text_color(c.subtle).child("Loading changes…").into_any_element(),
-            (Some(lines), _) if lines.is_empty() => div().p_4().text_color(c.subtle).child("No changes yet.").into_any_element(),
-            (Some(lines), _) => {
-                let lines = lines.clone();
-                uniform_list("diff-lines", lines.len(), move |range, _, _| {
-                    range
-                        .map(|i| {
-                            let (kind, text) = lines[i].clone();
-                            let row = div().w_full().px_4().h(px(19.0)).whitespace_nowrap();
-                            match kind {
-                                LineKind::File => row.bg(c.raised).text_color(c.fg).child(text),
-                                LineKind::Added => row.bg(Hsla { a: 0.1, ..c.success }).text_color(c.success).child(text),
-                                LineKind::Removed => row.bg(Hsla { a: 0.1, ..c.danger }).text_color(c.danger).child(text),
-                                LineKind::Hunk => row.text_color(c.accent).child(text),
-                                LineKind::Note => row.text_color(c.warning).child(text),
-                                LineKind::Context => row.text_color(c.muted).child(text),
-                            }
-                        })
-                        .collect()
-                })
-                .size_full()
-                .into_any_element()
-            }
+            (Some(0), _) => div().p_4().text_color(c.subtle).child("No changes yet.").into_any_element(),
+            _ => view.clone().into_any_element(),
         };
         let (merge_target, discard_target) = (pane.clone(), pane);
         Some(
-            div().id("diff-backdrop").absolute().size_full().flex().items_center().justify_center().p_10().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
+            div().id("diff-backdrop").absolute().size_full().flex().items_center().justify_center().p_6().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.diff_pane_id = None)))
                 .child(
-                    div().id("diff").w_full().max_w(px(1024.0)).h_full().flex().flex_col().overflow_hidden().rounded_xl().border_1().border_color(c.edge).bg(c.panel)
+                    div().id("diff").w_full().max_w(px(1600.0)).h_full().flex().flex_col().overflow_hidden().rounded_xl().border_1().border_color(c.edge).bg(c.panel)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div().flex().items_center().gap_3().px_4().py_3()
@@ -650,6 +634,7 @@ impl Root {
                                         .child(div().text_size(px(11.0)).text_color(c.subtle).truncate().child(info.path.clone())),
                                 )
                                 .when_some(summary, |d, t| d.child(div().text_xs().text_color(c.muted).child(t)))
+                                .child(button("diff-files-toggle", IconName::PanelLeft).on_click(cx.listener(move |_, _, window, cx| view.update(cx, |v, cx| v.toggle_list(window, cx)))))
                                 .child(button("diff-refresh", IconName::RefreshCw).on_click(cx.listener(|this, _, _, cx| this.reload_diff(cx))))
                                 .when(!remote, |d| d.child(
                                     div().id("diff-merge").flex().items_center().gap_1p5().rounded_md().bg(c.accent).text_color(c.on_accent).px_2p5().py_1().text_xs().cursor_pointer()
@@ -672,17 +657,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{LineKind, diff_lines, folder_name, same_path};
-
-    #[test]
-    fn diffs_are_split_into_files() {
-        let diff = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n ctx";
-        let lines = diff_lines(diff, &[], None);
-        assert_eq!(lines.len(), 5);
-        assert!(lines[0].0 == LineKind::File && lines[0].1 == "src/a.rs");
-        assert!(lines[1].0 == LineKind::Hunk);
-        assert!(lines[2].0 == LineKind::Removed && lines[3].0 == LineKind::Added && lines[4].0 == LineKind::Context);
-    }
+    use super::{folder_name, same_path};
 
     #[test]
     fn paths() {

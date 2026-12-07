@@ -10,6 +10,7 @@ pub mod connect_devices;
 pub mod connect_files;
 pub mod connect_term;
 pub mod devices;
+pub mod diff;
 pub mod ios_sim;
 pub mod jarvis_policy;
 pub mod folders;

@@ -511,6 +511,8 @@ pub struct AppState {
     pub shortcuts: HashMap<String, String>,
     pub browser_width: f64,
     pub sidebar_width: f64,
+    /// The diff view lists changed files as a folder tree.
+    pub diff_tree: bool,
     pub side_panel: Option<SidePanel>,
     pub viewer: ViewerDocs,
     pub theme: String,
@@ -636,6 +638,7 @@ impl AppState {
             settings_page: "general".into(),
             browser_width: DEFAULT_BROWSER_WIDTH,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            diff_tree: false,
             side_panel: Some(SidePanel::Browser),
             theme: "dark".into(),
             theme_mode: "manual".into(),
@@ -726,6 +729,7 @@ impl AppState {
         self.active_workspace_id = active.map_or_else(String::new, |i| workspaces[i].id.clone());
         self.focused_pane_id = active.and_then(|i| first_pane(Some(&workspaces[i])));
         self.sidebar_open = bool_of("sidebarOpen", true);
+        self.diff_tree = bool_of("diffTree", false);
         self.expanded_workspaces = match ui.get("expandedWorkspaces") {
             Some(_) => list_of("expandedWorkspaces").into_iter().filter(|id| workspaces.iter().any(|w| &w.id == id && !w.is_no_project())).collect(),
             None => vec![self.active_workspace_id.clone()],
@@ -812,7 +816,7 @@ impl AppState {
             "agentModels": self.agent_models, "paneNotes": self.pane_notes.iter().filter(|(id, _)| open.contains(&id.as_str())).collect::<HashMap<_, _>>(), "autoApprove": self.auto_approve,
             "systemPrompt": self.system_prompt, "enabledTools": self.enabled_tools,
             "defaultProvider": self.default_provider, "editor": self.editor, "shortcuts": self.shortcuts,
-            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width,
+            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "diffTree": self.diff_tree,
             "sidePanel": self.side_panel().name(), "viewer": self.viewer, "theme": self.theme, "themeMode": self.theme_mode, "themePicks": self.theme_picks, "view": self.view().name(),
             "terminalFontSize": self.terminal_font_size, "overviewLayout": self.overview.layout,
             "showPaneCost": self.show_pane_cost,
