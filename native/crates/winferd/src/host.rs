@@ -304,6 +304,7 @@ impl Host {
             "config": crate::chats::config(&pane.id).map(|(c, _)| c),
             // Its own worktree's branch (none: it works in the project folder).
             "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
+            "head": pane.worktree.is_none().then(|| winfer_core::folders::head_branch(&pane.cwd)).flatten(),
         })
     }
 

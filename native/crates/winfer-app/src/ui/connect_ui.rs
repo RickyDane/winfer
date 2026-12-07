@@ -41,6 +41,8 @@ pub struct RemotePane {
     pub branch: Option<String>,
     /// Local-only there: its content stays from cloud agents here too.
     pub local_only: bool,
+    /// The branch checked out in its folder there, when it works without a worktree.
+    pub head: Option<String>,
 }
 
 impl Mirror {
@@ -67,6 +69,7 @@ impl RemotePane {
             reply: v["reply"].as_str().map(str::to_string),
             branch: v["branch"].as_str().map(str::to_string),
             local_only: v["localOnly"] == true,
+            head: v["head"].as_str().map(str::to_string),
         })
     }
 }

@@ -802,7 +802,7 @@ impl Root {
                     .panes
                     .iter()
                     .find(|p| t.orchestrated_by(p))
-                    .and_then(|p| p.branch.clone())
+                    .and_then(|p| p.branch.clone().or_else(|| p.head.clone()))
             });
             runtime.insert(
                 t.id.clone(),

@@ -433,6 +433,9 @@ impl Root {
             "provider": if pane.provider == "shell" { None } else { Some(pane.provider.clone()) },
             "status": status, "message": message, "updatedAt": updated, "request": request, "reply": reply, "config": config,
             "background": background,
+            // Its worktree's branch, else the one checked out in the folder it works in.
+            "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
+            "head": pane.worktree.is_none().then(|| self.sidebar.heads.get(&pane.cwd).cloned().flatten()).flatten(),
         })
     }
 

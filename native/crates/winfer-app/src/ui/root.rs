@@ -589,6 +589,7 @@ impl Root {
                     this.deliver_bg_notes(cx);
                     this.tick_home(cx);
                     this.tick_thread_diffs(cx);
+                    this.tick_heads(cx);
                     this.tick_memory(cx);
                     this.tick_observe(cx);
                     this.mark_local_chats(cx);

@@ -57,6 +57,26 @@ pub(super) struct SidebarUi {
     pub new_thread: Option<super::new_thread::NewThreadUi>,
     listings: HashMap<String, Option<Vec<Value>>>,
     pending: HashSet<String>,
+    /// The branch checked out in each local folder an agent works in without its own worktree.
+    pub heads: HashMap<String, Option<String>>,
+    heads_age: u32,
+    reading_heads: bool,
+}
+
+/// Seconds between looks at those folders for a branch switch.
+const HEADS_EVERY: u32 = 3;
+
+/// The folders thread rows may name a branch for: local workspaces and where their agents work.
+fn head_dirs(s: &AppState) -> HashSet<String> {
+    s.workspaces
+        .iter()
+        .filter(|w| w.remote.is_none())
+        .flat_map(|w| {
+            let root = w.is_user_workspace().then(|| w.root_dir.clone());
+            root.into_iter().chain(w.panes.iter().filter(|p| p.remote.is_none() && p.worktree.is_none() && !p.archived).map(|p| p.cwd.clone()))
+        })
+        .filter(|d| !d.is_empty())
+        .collect()
 }
 
 /// The last word's first letter: "orbit-web" and "orbit-api" get W and A, not two O's.
@@ -212,13 +232,6 @@ fn matching_checkout<'a>(dir: &str, list: &'a [Value]) -> Option<&'a Value> {
             !p.is_empty() && (path == p || path.starts_with(&format!("{p}/")))
         })
         .max_by_key(|wt| wt["info"]["path"].as_str().map_or(0, str::len))
-}
-
-/// Cached git branch for `dir` from `self.sidebar.listings` (pure memory read, never runs git).
-pub(super) fn checkout_branch(dir: &str, listing: Option<&Option<Vec<Value>>>) -> Option<String> {
-    let list = listing?.as_ref()?;
-    let wt = matching_checkout(dir, list)?;
-    format_branch(wt["info"]["branch"].as_str())
 }
 
 /// Branch and checkout lines for a tooltip. Matches the directory, never a saved branch.
@@ -617,6 +630,34 @@ fn thread_status_pill(item: &ThreadItem, c: Colors) -> Div {
 }
 
 impl Root {
+    /// Once a second: reads the folders' branches off the UI thread, at once for a new folder.
+    pub(super) fn tick_heads(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar.reading_heads {
+            return;
+        }
+        self.sidebar.heads_age += 1;
+        let dirs = head_dirs(self.state.read(cx));
+        if self.sidebar.heads_age < HEADS_EVERY && dirs.iter().all(|d| self.sidebar.heads.contains_key(d)) {
+            return;
+        }
+        self.sidebar.heads_age = 0;
+        self.sidebar.reading_heads = true;
+        cx.spawn(async move |this, cx| {
+            let read = async move { dirs.into_iter().map(|d| { let b = winfer_core::folders::head_branch(&d); (d, b) }).collect::<HashMap<_, _>>() };
+            let found = cx.background_executor().spawn(read).await;
+            let _ = this.update(cx, |this, cx| {
+                this.sidebar.reading_heads = false;
+                if this.sidebar.heads != found {
+                    this.sidebar.heads = found;
+                    // Paired machines show it too.
+                    this.sync_mobile(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn refresh_listing(&mut self, dir: String, cx: &mut Context<Self>) {
         if !self.sidebar.pending.insert(dir.clone()) {
             return;
@@ -1143,11 +1184,12 @@ impl Root {
                 .mirrors
                 .get(&rem.peer)
                 .and_then(|m| m.panes.iter().find(|p| p.id == rem.pane))
-                .and_then(|p| p.branch.clone())
+                .and_then(|p| p.branch.clone().or_else(|| p.head.clone()))
+        } else if item.remote_machine.is_some() {
+            // Its folder is on that machine, not the one here.
+            None
         } else {
-            hover_dir
-                .as_deref()
-                .and_then(|dir| checkout_branch(dir, self.sidebar.listings.get(dir)))
+            hover_dir.as_deref().and_then(|dir| self.sidebar.heads.get(dir).cloned().flatten())
         };
         let foot_left = thread_subtitle_branch(item.branch.as_deref(), fallback_branch.as_deref()).unwrap_or_default();
 
@@ -1382,20 +1424,6 @@ impl Root {
     pub(super) fn render_sidebar(&mut self, threads: &threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = *c;
         let search_input = self.ensure_sidebar_search(window, cx);
-        // Kick off one background git checkout probe per uncached local workspace so thread rows
-        // can show the workspace's current branch (e.g. `main`) without running git in render.
-        let uncached_dirs: Vec<String> = self
-            .state
-            .read(cx)
-            .workspaces
-            .iter()
-            .filter(|w| w.is_user_workspace() && !w.root_dir.is_empty())
-            .map(|w| w.root_dir.clone())
-            .filter(|dir| !self.sidebar.listings.contains_key(dir) && !self.sidebar.pending.contains(dir))
-            .collect();
-        for dir in uncached_dirs {
-            self.refresh_listing(dir, cx);
-        }
         let query = search_input.read(cx).value().to_string();
         let searching = !query.trim().is_empty();
         let needs_you = threads.needs_you_count();
@@ -2504,26 +2532,23 @@ mod tests {
 
     #[test]
     fn thread_subtitle_shows_worktree_branch_else_cached_workspace_branch_never_subthread_count() {
-        use super::{checkout_branch, thread_subtitle_branch};
-        let listing = Some(vec![
-            json!({ "info": { "path": "/repo", "branch": "main", "base": "main" }, "isMain": true, "dirty": false }),
-            json!({ "info": { "path": "/repo/.wt/auth", "branch": "winfer/auth-fix", "base": "main" }, "isMain": false, "dirty": true }),
-        ]);
-
+        use super::{head_dirs, thread_subtitle_branch};
+        use crate::model::{AddPane, AppState};
         // Worktree branch wins over workspace checkout branch and strips `winfer/`.
         assert_eq!(thread_subtitle_branch(Some("winfer/feat-login"), Some("main")).as_deref(), Some("feat-login"));
         assert_eq!(thread_subtitle_branch(Some("feat/shifts"), Some("main")).as_deref(), Some("feat/shifts"));
+        assert_eq!(thread_subtitle_branch(None, Some("main")).as_deref(), Some("main"));
 
-        // No worktree branch -> falls back to cached git repo branch (e.g. `main`).
-        let repo_branch = checkout_branch("/repo", Some(&listing));
-        assert_eq!(repo_branch.as_deref(), Some("main"));
-        assert_eq!(thread_subtitle_branch(None, repo_branch.as_deref()).as_deref(), Some("main"));
-        assert_eq!(checkout_branch("/repo/.wt/auth/src", Some(&listing)).as_deref(), Some("auth-fix"));
-
-        // Non-git directory (`~` / empty listing) or uncached -> None (cleanly omitted).
-        assert_eq!(checkout_branch("/Users/me", Some(&Some(vec![]))), None);
-        assert_eq!(checkout_branch("/Users/me", Some(&None)), None);
-        assert_eq!(checkout_branch("/Users/me", None), None);
+        // Every folder an agent works in without a worktree is read, not only workspace roots,
+        // and without visiting its workspace first.
+        let mut state = AppState::new();
+        let ws = state.workspace_for_folder("/r/app", "app");
+        state.workspace_for_folder("/r/other", "other");
+        state.add_pane("winfer", AddPane { workspace_id: Some(ws), cwd: Some("/r/app/web".into()), ..Default::default() });
+        let dirs = head_dirs(&state);
+        for dir in ["/r/app", "/r/app/web", "/r/other"] {
+            assert!(dirs.contains(dir), "{dir} in {dirs:?}");
+        }
         assert_eq!(thread_subtitle_branch(None, None), None);
         assert_eq!(thread_subtitle_branch(Some("  "), Some("")), None);
     }
