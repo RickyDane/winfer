@@ -256,6 +256,10 @@ struct Bridge {
     /// Background Bash calls' own descriptions by tool id, to name their tasks with instead of
     /// the command Claude Code reports.
     shell_names: HashMap<String, String>,
+    /// The call that started each subagent → the subagent's task id.
+    agent_calls: HashMap<String, String>,
+    /// Calls a subagent made → that subagent, so one it starts knows its parent.
+    sub_calls: HashMap<String, String>,
     /// Pending permission requests: request id → (input, suggested rules).
     pending: HashMap<String, (Value, Value)>,
     /// Ids and kinds ("text", "thinking", "tool_use") of the streamed message's blocks, by index.
@@ -457,8 +461,26 @@ fn prepare_resume_opts(b: &Bridge, opts: &mut Opts) {
     opts.ultracode = b.ultracode;
 }
 
+const FORWARD_SUBAGENT_TEXT: &str = "--forward-subagent-text";
+
+/// Whether this Claude Code can send its subagents' text along (asked once: an older one would
+/// refuse to start with a flag it doesn't know).
+fn forwards_subagent_text() -> bool {
+    static ABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ABLE.get_or_init(|| {
+        let Some(claude) = crate::env::launcher("claude") else { return false };
+        let mut cmd = std::process::Command::new(claude.program);
+        cmd.args(claude.args).arg("--help").envs(crate::env::login_env()).stdin(std::process::Stdio::null());
+        crate::env::no_window(&mut cmd).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(FORWARD_SUBAGENT_TEXT))
+    })
+}
+
 fn spawn_claude(opts: &Opts, me: &Sender<In>) -> Result<LineProcess, String> {
-    let mut proc = LineProcess::spawn("claude", &args(opts), &super::env_pairs(&env(opts)), &opts.cwd, me.clone())?;
+    let mut args = args(opts);
+    if forwards_subagent_text() {
+        args.push(FORWARD_SUBAGENT_TEXT.into());
+    }
+    let mut proc = LineProcess::spawn("claude", &args, &super::env_pairs(&env(opts)), &opts.cwd, me.clone())?;
     let _ = proc.write(&json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }));
     if opts.ultracode {
         let _ = proc.write(&json!({ "type": "control_request", "request_id": "init-ultracode", "request": { "subtype": "apply_flag_settings", "settings": ultracode_settings(true) } }));
@@ -496,6 +518,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         events,
         calls: HashMap::new(),
         shell_names: HashMap::new(),
+        agent_calls: HashMap::new(),
+        sub_calls: HashMap::new(),
         pending: HashMap::new(),
         blocks: HashMap::new(),
         streamed_tools: HashMap::new(),
@@ -876,6 +900,44 @@ impl Bridge {
         self.emit(Ev::Usage(u));
     }
 
+    /// A message of the subagent started by the call `parent`: what it said, the tools it called
+    /// and what they returned. Its prompt comes with its task instead.
+    fn subagent_line(&mut self, parent: &str, v: &Value) {
+        let Some(task) = v["agent_id"].as_str().map(str::to_string).or_else(|| self.agent_calls.get(parent).cloned()) else { return };
+        let message = &v["message"];
+        let message_id = message["id"].as_str().or_else(|| v["uuid"].as_str()).unwrap_or("").to_string();
+        let mut events = Vec::new();
+        for (i, block) in message["content"].as_array().into_iter().flatten().enumerate() {
+            let id = format!("{message_id}-{i}");
+            match (v["type"].as_str(), block["type"].as_str()) {
+                (Some("assistant"), Some("text")) => events.push(Ev::Text { id, text: block["text"].as_str().unwrap_or("").to_string() }),
+                (Some("assistant"), Some("thinking")) => {
+                    let text = block["thinking"].as_str().unwrap_or("").to_string();
+                    if !text.is_empty() {
+                        events.push(Ev::ReasoningDelta { id: id.clone(), text });
+                        events.push(Ev::ReasoningEnd { id });
+                    }
+                }
+                (Some("assistant"), Some("tool_use")) => {
+                    let call = block["id"].as_str().unwrap_or("").to_string();
+                    let name = block["name"].as_str().unwrap_or("tool");
+                    self.sub_calls.insert(call.clone(), task.clone());
+                    events.push(Ev::ToolStart { id: call, name: name.into(), title: title(name, &block["input"]), input: block["input"].clone() });
+                }
+                (Some("user"), Some("tool_result")) => events.push(Ev::ToolEnd {
+                    id: block["tool_use_id"].as_str().unwrap_or("").to_string(),
+                    ok: !block["is_error"].as_bool().unwrap_or(false),
+                    output: content_text(&block["content"]),
+                    diff: None,
+                }),
+                _ => {}
+            }
+        }
+        for ev in events {
+            self.emit(Ev::Sub { task: task.clone(), ev: Box::new(ev) });
+        }
+    }
+
     fn emit(&self, ev: Ev) {
         let _ = self.events.send(ev);
     }
@@ -883,6 +945,14 @@ impl Bridge {
     fn task(&mut self, mut t: TaskEv) {
         if let Some(name) = t.tool_id.as_ref().filter(|_| t.agent.is_none()).and_then(|id| self.shell_names.get(id)) {
             t.title = Some(name.clone());
+        }
+        if let Some(call) = &t.tool_id {
+            // Messages name the call that started their subagent; a nested one's call was made
+            // by the subagent that is its parent.
+            if t.agent.is_some() {
+                self.agent_calls.insert(call.clone(), t.id.clone());
+            }
+            t.parent = t.parent.take().or_else(|| self.sub_calls.get(call).cloned());
         }
         match t.status.as_deref() {
             Some("running") => {
@@ -1084,8 +1154,9 @@ impl Bridge {
     }
 
     fn on_line(&mut self, v: &Value) {
-        // Subagent traffic shows up as progress on the Task call that started it.
+        // Subagent traffic is its own transcript, and progress on the Task call that started it.
         if let Some(parent) = v["parent_tool_use_id"].as_str() {
+            self.subagent_line(parent, v);
             if v["type"] == "assistant" {
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_use" {
@@ -1410,6 +1481,7 @@ impl Bridge {
                     self.pending.insert(id.clone(), (input.clone(), req["permission_suggestions"].clone()));
                     let plan_file = if name == "ExitPlanMode" { self.handed_plan(&input) } else { None };
                     self.emit(Ev::Approval(Approval {
+                        task: req["agent_id"].as_str().map(str::to_string),
                         id,
                         tool: display_name(name),
                         title: title(name, &input),
@@ -1632,7 +1704,10 @@ fn task_event(v: &Value) -> Option<TaskEv> {
         ..Default::default()
     };
     match v["subtype"].as_str() {
-        Some("task_started") => t.status = Some("running".into()),
+        Some("task_started") => {
+            t.status = Some("running".into());
+            t.prompt = s(&v["prompt"]).filter(|_| t.agent.is_some());
+        }
         Some("task_progress") => {
             t.tools = v["usage"]["tool_uses"].as_u64();
             t.last = s(&v["last_tool_name"]);
@@ -1882,6 +1957,8 @@ mod tests {
             events: tx,
             calls: HashMap::new(),
             shell_names: HashMap::new(),
+            agent_calls: HashMap::new(),
+            sub_calls: HashMap::new(),
             pending: HashMap::new(),
             blocks: HashMap::new(),
             streamed_tools: HashMap::new(),
@@ -2028,6 +2105,29 @@ mod tests {
         for flag in ["--tools", "--system-prompt", "--setting-sources", "--strict-mcp-config", "--disable-slash-commands", "--add-dir"] {
             assert!(!cfg.iter().any(|a| a == flag), "{flag}");
         }
+    }
+
+    #[test]
+    fn a_subagents_messages_become_its_own_transcript_with_nesting_and_asks() {
+        let (mut b, rx) = bridge();
+        b.on_line(&json!({ "type": "system", "subtype": "task_started", "task_id": "a1", "tool_use_id": "toolu_outer", "description": "Touch a file", "subagent_type": "general-purpose", "prompt": "Make it" }));
+        let line = |kind: &str, content: Value| json!({ "type": kind, "parent_tool_use_id": "toolu_outer", "agent_id": "a1", "uuid": "u", "message": { "id": "m1", "content": content } });
+        b.on_line(&line("assistant", json!([{ "type": "text", "text": "On it." }])));
+        b.on_line(&line("assistant", json!([{ "type": "tool_use", "id": "toolu_inner", "name": "Agent", "input": { "description": "Deeper" } }])));
+        b.on_line(&line("user", json!([{ "type": "tool_result", "tool_use_id": "toolu_inner", "content": "ok" }])));
+        b.on_line(&json!({ "type": "system", "subtype": "task_started", "task_id": "a2", "tool_use_id": "toolu_inner", "description": "Deeper", "subagent_type": "Explore" }));
+        b.on_line(&json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "touch x" }, "agent_id": "a1" } }));
+        let events: Vec<Ev> = rx.try_iter().collect();
+        let subs: Vec<&Ev> = events.iter().filter_map(|e| if let Ev::Sub { task, ev } = e { (task == "a1").then_some(&**ev) } else { None }).collect();
+        assert!(matches!(subs[0], Ev::Text { text, .. } if text == "On it."));
+        assert!(matches!(subs[1], Ev::ToolStart { id, name, .. } if id == "toolu_inner" && name == "Agent"));
+        assert!(matches!(subs[2], Ev::ToolEnd { ok: true, output, .. } if output == "ok"));
+        // None of it lands in the main transcript.
+        assert!(!events.iter().any(|e| matches!(e, Ev::Text { .. } | Ev::ToolStart { .. })));
+        let started = |id: &str| events.iter().find_map(|e| match e { Ev::Task(t) if t.id == id => Some(t.clone()), _ => None }).unwrap();
+        assert_eq!((started("a1").prompt.as_deref(), started("a1").parent), (Some("Make it"), None));
+        assert_eq!(started("a2").parent.as_deref(), Some("a1"));
+        assert!(events.iter().any(|e| matches!(e, Ev::Approval(a) if a.task.as_deref() == Some("a1"))));
     }
 
     #[test]

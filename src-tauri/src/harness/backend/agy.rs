@@ -1235,6 +1235,7 @@ impl Bridge {
                 output_file,
                 exit_code: None,
                 model: model.clone(),
+                ..Default::default()
             }));
         }
     }
@@ -1751,6 +1752,7 @@ impl Bridge {
                                 output_file,
                                 exit_code: None,
                                 model,
+                                ..Default::default()
                             }));
                             spawned = true;
                         }

@@ -759,6 +759,8 @@ impl App {
                 self.scroll = 0;
             }
             Ev::Task(t) => self.on_task(t),
+            // Subagents show as tasks here; their transcripts are for the app.
+            Ev::Sub { .. } => {}
             Ev::Skills(s) => self.skills = s,
             Ev::Todos(t) => {
                 let done = !t.is_empty() && t.iter().all(Todo::settled);

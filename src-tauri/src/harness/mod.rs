@@ -8,6 +8,7 @@ pub mod bg;
 mod bg_bench;
 pub mod checkpoint;
 pub mod claude_skills;
+pub mod subagents;
 pub mod config;
 pub mod diff;
 pub mod event;
@@ -432,13 +433,14 @@ pub(crate) fn event_json(ev: &Ev) -> serde_json::Value {
         Ev::ToolOutput { id, chunk } => json!({ "type": "tool_output", "id": id, "chunk": chunk }),
         Ev::ToolEnd { id, ok, output, diff } => json!({ "type": "tool_end", "id": id, "ok": ok, "output": output, "diff": diff }),
         Ev::Approval(a) => json!({
-            "type": "approval", "id": a.id, "tool": a.tool, "title": a.title, "detail": a.detail, "diff": a.diff, "plan_file": a.plan_file, "input": a.input,
+            "type": "approval", "id": a.id, "tool": a.tool, "title": a.title, "detail": a.detail, "diff": a.diff, "plan_file": a.plan_file, "input": a.input, "task": a.task,
             "questions": a.questions.iter().map(|q| json!({
                 "header": q.header, "question": q.question, "multi": q.multi,
                 "options": q.options.iter().map(|(label, description)| json!({ "label": label, "description": description })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         }),
-        Ev::Task(t) => json!({ "type": "task", "id": t.id, "tool_id": t.tool_id, "title": t.title, "description": t.description, "agent": t.agent, "tools": t.tools, "last": t.last, "status": t.status, "output_file": t.output_file, "exit_code": t.exit_code, "model": t.model }),
+        Ev::Task(t) => json!({ "type": "task", "id": t.id, "tool_id": t.tool_id, "title": t.title, "description": t.description, "agent": t.agent, "tools": t.tools, "last": t.last, "status": t.status, "output_file": t.output_file, "exit_code": t.exit_code, "model": t.model, "parent": t.parent, "prompt": t.prompt }),
+        Ev::Sub { task, ev } => json!({ "type": "sub", "task": task, "event": event_json(ev) }),
         Ev::Todos(t) => json!({ "type": "todos", "todos": t }),
         Ev::Skills(s) => json!({ "type": "skills", "skills": s.iter().map(|k| &k.name).collect::<Vec<_>>() }),
         Ev::Usage(u) => json!({ "type": "usage", "context": u.context, "window": u.window, "input": u.input, "cached": u.cached, "output": u.output, "cost": u.cost, "turn": u.turn, "turn_input": u.turn_input, "turn_cached": u.turn_cached, "turn_streamed": u.turn_streamed, "turn_active_ms": u.turn_active_ms }),

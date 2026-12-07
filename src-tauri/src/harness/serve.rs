@@ -61,6 +61,8 @@ struct Serve {
     pending: Vec<String>,
     /// Background tasks' output files, for `task_log`.
     task_files: HashMap<String, String>,
+    /// What the subagents said and did, for `sub_log`.
+    sub_logs: super::subagents::Logs,
     usage_sent: Option<std::time::Instant>,
     /// Latest plan/todos from the backend, included in cross-backend context handoffs.
     todos: Vec<Todo>,
@@ -255,8 +257,12 @@ impl Serve {
         self.todos.clear();
         self.tool_notes.clear();
         self.origin_session = None;
+        self.sub_logs.clear();
+        let mut subagents = saved.subagents.clone();
+        super::subagents::settle(&mut subagents, session::now());
         out(&json!({
             "type": "restore",
+            "subagents": subagents,
             "transcript": saved.transcript.iter().map(|e| json!({
                 "role": e.role,
                 "text": e.text,
@@ -332,6 +338,7 @@ impl Serve {
         // within this launch's flag; a turn's narrowing aside).
         let effort = self.saved.effort.take();
         let mode = Some(self.narrowed_from.unwrap_or(self.mode));
+        self.sub_logs.clear();
         self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), effort, mode, ..Default::default() };
         self.assistant.clear();
         self.tools.clear();
@@ -373,8 +380,22 @@ impl Serve {
                 }
             }
             Ev::Task(t) => {
+                let turn = self.saved.transcript.iter().filter(|e| e.role == "user").count() as u32;
+                let changed = super::subagents::on_task(&mut self.saved.subagents, &t, turn, session::now());
+                if let Some(prompt) = t.prompt.as_deref().filter(|_| super::subagents::is_subagent(&t)) {
+                    self.sub_logs.prompt(&self.saved.id, &t.id, prompt);
+                }
+                if changed {
+                    self.sub_logs.flush(&self.saved.id);
+                    self.save();
+                }
                 if let Some(f) = t.output_file {
                     self.task_files.insert(t.id, f);
+                }
+            }
+            Ev::Sub { task, ev } => {
+                if self.sub_logs.apply(&self.saved.id, &task, &ev) {
+                    self.sub_logs.flush(&self.saved.id);
                 }
             }
             Ev::TextDelta { id, text } => match self.assistant.get(&id) {
@@ -445,6 +466,8 @@ impl Serve {
             Ev::Undone(Ok(_)) => {
                 if let Some(i) = self.saved.transcript.iter().rposition(|e| e.role == "user") {
                     self.saved.transcript.truncate(i);
+                    let turns = self.saved.transcript.iter().filter(|e| e.role == "user").count() as u32;
+                    super::subagents::keep_turns(&self.saved.id, &mut self.saved.subagents, turns);
                     self.assistant.retain(|_, v| *v < i);
                     self.tools.retain(|_, v| *v < i);
                     self.tool_notes.retain(|k, _| *k < i);
@@ -741,6 +764,11 @@ impl Serve {
             "diff" => self.diff(),
             // The tail of a background task's output, like the TUI's task view (the web UI asks
             // a few times a second while it's open and the task runs).
+            "sub_log" => {
+                let id = s("id");
+                let entries: Vec<_> = self.sub_logs.entries(&self.saved.id, &id).iter().map(|e| json!({ "role": e.role, "text": e.text, "state": e.state })).collect();
+                out(&json!({ "type": "sub_log", "id": id, "entries": entries }));
+            }
             "task_log" => {
                 let id = s("id");
                 let text = self
@@ -914,6 +942,7 @@ pub fn run(launch: Launch) -> i32 {
         busy: false,
         pending: Vec::new(),
         task_files: HashMap::new(),
+        sub_logs: Default::default(),
         usage_sent: None,
         compacting: false,
         todos: Vec::new(),
@@ -1032,6 +1061,7 @@ mod tests {
             busy: false,
             pending: Vec::new(),
             task_files: HashMap::new(),
+            sub_logs: Default::default(),
             usage_sent: None,
             compacting: false,
             todos: Vec::new(),

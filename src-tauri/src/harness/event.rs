@@ -26,6 +26,9 @@ pub enum Ev {
     /// `diff` is a unified diff for file edits.
     ToolEnd { id: String, ok: bool, output: String, diff: Option<String> },
     Approval(Approval),
+    /// Something a subagent said or did (text, a tool call and its result), by its task's id.
+    /// Its permission requests are plain [`Ev::Approval`]s naming it.
+    Sub { task: String, ev: Box<Ev> },
     /// Progress of a task the backend runs on its own (Claude Code's subagents, which keep
     /// running in the background after their tool call returns).
     Task(TaskEv),
@@ -74,6 +77,10 @@ pub struct TaskEv {
     pub exit_code: Option<i32>,
     /// The model a subagent runs on, when the backend knows it.
     pub model: Option<String>,
+    /// The subagent that started this one.
+    pub parent: Option<String>,
+    /// What a subagent was asked to do, sent as it starts.
+    pub prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,6 +98,8 @@ pub struct Approval {
     pub plan_file: Option<String>,
     /// The call's arguments (an MCP tool's own arguments), for apps that decide by them.
     pub input: Option<Value>,
+    /// The subagent asking (its task's id); None for the main agent.
+    pub task: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

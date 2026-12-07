@@ -1194,9 +1194,10 @@ impl Bridge {
             return self.answer(&key, None);
         }
         let title = questions[0].question.clone();
-        let detail = if p["threadId"].as_str().is_some_and(|t| self.children.contains_key(t)) { "Asked by a subagent.".into() } else { String::new() };
+        let task = p["threadId"].as_str().filter(|t| self.children.contains_key(*t)).map(str::to_string);
+        let detail = if task.is_some() { "Asked by a subagent.".into() } else { String::new() };
         self.asks.insert(key.clone(), ask);
-        self.emit(Ev::Approval(Approval { id: key, tool: "Question".into(), title, detail, questions, ..Default::default() }));
+        self.emit(Ev::Approval(Approval { id: key, tool: "Question".into(), title, detail, questions, task, ..Default::default() }));
     }
 
     fn on_request(&mut self, method: &str, id: Value, p: &Value) {
@@ -1253,7 +1254,8 @@ impl Bridge {
                     let _ = self.write(&json!({ "id": id, "result": { "decision": decision } }));
                     return;
                 }
-                if p["threadId"].as_str().is_some_and(|t| self.children.contains_key(t)) && a.detail.is_empty() {
+                a.task = p["threadId"].as_str().filter(|t| self.children.contains_key(*t)).map(str::to_string);
+                if a.task.is_some() && a.detail.is_empty() {
                     a.detail = "Asked by a subagent.".into();
                 }
                 self.approvals.insert(key, (id, kind));
@@ -1478,8 +1480,39 @@ impl Bridge {
         self.emit(Ev::Task(t));
     }
 
+    /// What a subagent's notification adds to its transcript.
+    fn child_events(&mut self, method: &str, p: &Value) -> Vec<Ev> {
+        let item = &p["item"];
+        let id = s(item, "id");
+        match method {
+            "item/agentMessage/delta" => vec![Ev::TextDelta { id: s(p, "itemId"), text: s(p, "delta") }],
+            "item/commandExecution/outputDelta" => vec![Ev::ToolOutput { id: s(p, "itemId"), chunk: s(p, "delta") }],
+            "item/started" if item["type"] != "subAgentActivity" => match self.tool_card(item) {
+                Some((name, title)) if name != "Todos" => vec![Ev::ToolStart { id, name, title, input: Value::Null }],
+                _ => Vec::new(),
+            },
+            "item/completed" => {
+                let failed = item["status"] == "failed" || item["exitCode"].as_i64().is_some_and(|c| c != 0) || !item["error"].is_null() || item["success"].as_bool() == Some(false);
+                match item["type"].as_str().unwrap_or("") {
+                    "agentMessage" => vec![Ev::Text { id, text: s(item, "text") }],
+                    "commandExecution" => vec![Ev::ToolEnd { id, ok: !failed, output: s(item, "aggregatedOutput"), diff: None }],
+                    "fileChange" => {
+                        let diff = Some(changes_diff(item)).filter(|d| !d.is_empty());
+                        vec![Ev::ToolEnd { id, ok: !failed, output: String::new(), diff }]
+                    }
+                    "dynamicToolCall" | "mcpToolCall" | "webSearch" | "imageView" | "collabAgentToolCall" => vec![Ev::ToolEnd { id, ok: !failed, output: String::new(), diff: None }],
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// An event of a subagent's thread: progress on its task.
     fn on_child(&mut self, thread: &str, method: &str, p: &Value) {
+        for ev in self.child_events(method, p) {
+            self.emit(Ev::Sub { task: thread.to_string(), ev: Box::new(ev) });
+        }
         let task = |status: Option<&str>| TaskEv { id: thread.to_string(), agent: Some("codex".into()), status: status.map(str::to_string), ..Default::default() };
         match method {
             "turn/started" => {
@@ -1499,7 +1532,12 @@ impl Bridge {
                 let item = &p["item"];
                 // A subagent's own subagents.
                 if item["type"] == "subAgentActivity" {
-                    return self.sub_agent_activity(item, false);
+                    self.sub_agent_activity(item, false);
+                    let child = s(item, "agentThreadId");
+                    if !child.is_empty() && child != thread {
+                        self.task(TaskEv { id: child, parent: Some(thread.to_string()), ..Default::default() });
+                    }
+                    return;
                 }
                 let Some((name, _)) = self.tool_card(item) else { return };
                 let child = self.children.entry(thread.to_string()).or_default();
@@ -2443,6 +2481,9 @@ mod tests {
         // Nothing of the child's leaks into the main transcript or ends the main turn.
         assert!(!evs.iter().any(|e| matches!(e, Ev::TextDelta { .. } | Ev::TurnDone)));
         assert!(!evs.iter().any(|e| matches!(e, Ev::ToolStart { id, .. } if id == "c")));
+        // It goes into the child's own.
+        assert!(evs.iter().any(|e| matches!(e, Ev::Sub { task, ev } if task == "kid" && matches!(&**ev, Ev::TextDelta { text, .. } if text == "child text"))));
+        assert!(evs.iter().any(|e| matches!(e, Ev::Sub { task, ev } if task == "kid" && matches!(&**ev, Ev::ToolStart { id, name, .. } if id == "c" && name == "Bash"))));
         assert!(matches!(evs.iter().find(|e| matches!(e, Ev::Usage(_))), Some(Ev::Usage(u)) if u.input == 100 && u.context == 0));
         assert_eq!(b.turn.as_deref(), Some("t0"));
     }
