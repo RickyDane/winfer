@@ -208,6 +208,7 @@ fn kind_style(c: Colors, e: &HomeEvent) -> (IconName, Hsla) {
         EventKind::BgExit => (IconName::SquareTerminal, if e.bg.as_ref().is_some_and(|b| b.failed()) { c.danger } else { c.accent }),
         EventKind::Opened => (IconName::LayoutDashboard, c.subtle),
         EventKind::Mention => (IconName::Users, c.subtle),
+        EventKind::ModelMention => (IconName::Cpu, c.subtle),
         EventKind::Info => (IconName::Info, c.subtle),
     }
 }

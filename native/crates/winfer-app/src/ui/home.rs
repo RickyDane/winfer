@@ -17,7 +17,7 @@ use super::voice_tools;
 use super::*;
 use crate::code::protocol::{Cmd, Decision};
 use crate::code::session::{CodeEvent, CodeModel};
-use crate::code::mentions::{Mention, slug};
+use crate::code::mentions::{Mention, MentionKind, TaskRunner, model_mentions, slug};
 use crate::code::state::{CodeState, Item};
 use crate::model::{Pane, Workspace};
 use crate::listen::Authority;
@@ -1884,6 +1884,8 @@ impl Root {
             let open = self.home.tasks.iter().filter(|t| t.stage.open() && t.workspace_id.as_deref() == Some(w.id.as_str())).map(HomeTask::title).collect::<Vec<_>>();
             let tasks = if open.is_empty() { String::new() } else { format!("; open: {}", open.join(", ")) };
             out.push(Mention {
+                kind: MentionKind::Workspace,
+                alt: Vec::new(),
                 token: slug(&w.name),
                 detail: format!("this machine · {count}"),
                 note: format!("workspace \"{}\" on this machine, folder {} ({count}{tasks}). Pass workspace: \"{}\"; its panes are \"{}/N\".", w.name, w.root_dir, w.name, w.name),
@@ -1897,6 +1899,8 @@ impl Root {
                     let count = agents(&mut m.panes.iter().filter(|x| x.workspace_id == *id && !x.archived && x.provider != "shell").map(|x| x.status));
                     let root = m.workspace_roots.get(id).map(|r| format!(", folder {r}")).unwrap_or_default();
                     out.push(Mention {
+                        kind: MentionKind::Workspace,
+                        alt: Vec::new(),
                         token: format!("{}/{}", slug(&p.name), slug(name)),
                         detail: format!("{} ({up}) · {count}", p.name),
                         note: format!("workspace \"{name}\" on the paired machine \"{}\" ({up}{root}; {count}). Pass workspace: \"{}/{name}\"; coding work there is a remote task (start_task forks it there).", p.name, p.name),
@@ -1910,10 +1914,17 @@ impl Root {
         out
     }
 
-    /// Keeps the conductor's chat offering the current workspaces after `@`.
+    /// Keeps the conductor's chat offering the current workspaces and models after `@`.
     fn sync_home_mentions(&mut self, cx: &mut Context<Self>) {
         let Some(model) = self.home.conductor.as_ref().map(|o| o.model.clone()) else { return };
-        let mentions = self.workspace_mentions(cx);
+        let mut mentions = self.workspace_mentions(cx);
+        let models = self.known_models(CONDUCTOR, cx);
+        let s = self.state.read(cx);
+        let setting = home_settings(s).task_agent;
+        let agent = setting.as_deref().map(|id| (id, s.provider_name(id), s.providers.iter().any(|p| p.id == id && (id == "winfer" || p.model_arg.is_some()))));
+        let runner = TaskRunner { agent: agent.as_ref().map(|(id, name, takes)| (*id, name.as_str(), *takes)), winfer: s.providers.iter().any(|p| p.id == "winfer" && p.installed) };
+        let offered = model_mentions(&models, &mentions, runner);
+        mentions.extend(offered);
         if model.read(cx).mentions != mentions {
             model.update(cx, |m, cx| {
                 m.mentions = mentions;

@@ -7,7 +7,7 @@ list_models shows the exact specs available, their effort levels and each provid
 Use only specs it lists; never invent one.
 
 ## The user decides first
-- A model or provider the user names ("use Opus", "let Gemini do it") wins. So does a model set in
+- A model or provider the user names ("use Opus", "let Gemini do it", an @model mention) wins. So does a model set in
   Settings → Home for task orchestrators (that's the orchestrators, not the agents).
 - When the task agent setting isn't WinferCode (e.g. Claude Code or Codex CLI), an agent can only
   use its own provider's models; switching providers means a new agent.

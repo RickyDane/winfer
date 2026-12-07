@@ -975,7 +975,7 @@ impl CodeView {
         Some((at, query))
     }
 
-    /// What `@` offers: the workspaces (Home's chat), else the project's files. `(token, detail)`.
+    /// What `@` offers: the workspaces and models (Home's chat), else the project's files. `(token, detail)`.
     fn mention_matches(&self, text: &str, cx: &App) -> Vec<(String, String)> {
         let Some((at, query)) = Self::mention_at(text) else { return Vec::new() };
         if self.popup_closed_at == Some(at) {
@@ -984,10 +984,7 @@ impl CodeView {
         let q = query.to_lowercase();
         let m = self.model.read(cx);
         if !m.mentions.is_empty() {
-            // Starts-with first, then the rest that contain it (e.g. "web" finds "mac-mini/web").
-            let (mut first, rest): (Vec<_>, Vec<_>) = m.mentions.iter().filter(|x| x.token.contains(&q)).partition(|x| x.token.starts_with(&q));
-            first.extend(rest);
-            return first.into_iter().map(|x| (x.token.clone(), x.detail.clone())).collect();
+            return crate::code::mentions::matching(&m.mentions, &q).into_iter().map(|x| (x.token.clone(), x.detail.clone())).collect();
         }
         m.state.files.as_ref().map_or(Vec::new(), |f| f.iter().filter(|p| p.to_lowercase().contains(&q)).take(200).map(|p| (p.clone(), String::new())).collect())
     }

@@ -149,7 +149,7 @@ pub fn sources_of_message(text: &str) -> Vec<Source> {
                 EventKind::Error | EventKind::Quota => Some(Source::AgentFailed),
                 EventKind::Report => Some(Source::TaskReport),
                 EventKind::BgExit => Some(Source::Watcher),
-                EventKind::Opened | EventKind::Mention | EventKind::Info => None,
+                EventKind::Opened | EventKind::Mention | EventKind::ModelMention | EventKind::Info => None,
             }
         })
         .collect()
