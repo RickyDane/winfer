@@ -549,9 +549,10 @@ impl Root {
         let view = s.view();
         let ids: Vec<String> = if view == View::Archive {
             s.all_panes().filter(|p| p.archived).map(|p| p.id.clone()).collect()
+        } else if view == View::Overview {
+            s.overview.layout.as_ref().map(leaves).unwrap_or_default()
         } else {
-            let tree = if view == View::Overview { s.overview.layout.as_ref() } else { s.active().and_then(|w| w.layout.as_ref()) };
-            tree.map(leaves).unwrap_or_default()
+            s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default()
         };
         match target {
             PaneRef::Focused => s.focused_pane_id.clone().filter(|id| ids.contains(id)),
@@ -807,6 +808,21 @@ impl Root {
             }
             C::Focus(target) => {
                 let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| self.state.read(cx).pane(&id).cloned()) else { return };
+                if pane.headless && !pane.archived {
+                    if self.show_in_home(&pane.id, cx) {
+                        self.update_state(cx, |s| {
+                            if let Some(p) = s.pane_mut(&pane.id) {
+                                p.unseen = false;
+                            }
+                        });
+                        self.focused_view = None;
+                        return;
+                    }
+                    // Unowned headless pane: pop it back out so it is never unreachable.
+                    self.update_state(cx, |s| {
+                        s.pop_out(&pane.id);
+                    });
+                }
                 self.update_state(cx, |s| {
                     if pane.workspace_id != s.active_workspace_id {
                         s.set_active_workspace(&pane.workspace_id);
@@ -842,7 +858,22 @@ impl Root {
                 }
             }
             C::Zoom(target) => {
-                let Some(id) = self.resolve_pane(&target, cx).filter(|id| self.state.read(cx).pane(id).is_some_and(|p| !p.archived)) else { return };
+                let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| self.state.read(cx).pane(&id).cloned()).filter(|p| !p.archived) else { return };
+                let id = pane.id.clone();
+                if pane.headless {
+                    if self.show_in_home(&id, cx) {
+                        self.update_state(cx, |s| {
+                            if let Some(p) = s.pane_mut(&id) {
+                                p.unseen = false;
+                            }
+                        });
+                        self.focused_view = None;
+                        return;
+                    }
+                    self.update_state(cx, |s| {
+                        s.pop_out(&id);
+                    });
+                }
                 self.update_state(cx, |s| s.focus_pane(&id));
                 self.focused_view = None;
                 self.update_layout(cx, |_, zoomed, _| *zoomed = if zoomed.as_ref() == Some(&id) { None } else { Some(id.clone()) });
@@ -1160,15 +1191,12 @@ impl Root {
         let s = self.state.read(cx);
         let in_home = s.view() == View::Home;
         let mut focused = s.focused_pane_id.clone();
-        // With Home open, a task's agent is only in front while its chat is: else it's a candidate.
-        if in_home
-            && focused.as_ref().is_some_and(|f| super::home_nav::waiting_target(true, &self.home.tasks, f, None).is_some())
-            && self.home_shown_pane(cx) != focused
-        {
-            focused = None;
+        // With Home open, the active pane is whichever agent chat Home currently shows (if any).
+        if in_home {
+            focused = self.home_shown_pane(cx);
         }
         let s = self.state.read(cx);
-        let all: Vec<Pane> = s.workspaces.iter().flat_map(|w| w.layout.as_ref().map(leaves).unwrap_or_default().into_iter().filter_map(|id| w.panes.iter().find(|p| p.id == id).cloned())).collect();
+        let all: Vec<Pane> = s.workspaces.iter().flat_map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).cloned()).collect();
         let rank = |p: &Pane| if p.status == AgentStatus::NeedsInput { 0 } else if p.unseen { 1 } else { 2 };
         let start = all.iter().position(|p| Some(&p.id) == focused.as_ref()).map_or(-1, |i| i as i64);
         let len = all.len().max(1) as i64;
@@ -1178,6 +1206,20 @@ impl Root {
         };
         let next = all.iter().enumerate().filter(|(_, p)| rank(p) < 2 && Some(&p.id) != focused.as_ref()).min_by_key(|(i, p)| (rank(p), distance(*i))).map(|(_, p)| p.clone());
         let next = next?;
+        if next.headless {
+            if self.show_in_home(&next.id, cx) {
+                self.update_state(cx, |s| {
+                    if let Some(p) = s.pane_mut(&next.id) {
+                        p.unseen = false;
+                    }
+                });
+                self.focused_view = None;
+                return Some(next);
+            }
+            self.update_state(cx, |s| {
+                s.pop_out(&next.id);
+            });
+        }
         self.update_state(cx, |s| {
             if next.workspace_id != s.active_workspace_id {
                 s.set_active_workspace(&next.workspace_id);

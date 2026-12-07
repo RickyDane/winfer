@@ -706,9 +706,17 @@ impl Root {
         let mut items = vec![MenuItem::command("Focus", Command::Focus(target.clone()))];
         if pane.archived {
             items.push(MenuItem::command("Restore from archive", Command::Archive { target: target.clone(), restore: true }));
+        } else if pane.headless {
+            let pop = pane.id.clone();
+            items.push(MenuItem::run("Pop out into pane", move |this, window, cx| this.pop_out_pane(&pop, window, cx)));
+            items.push(MenuItem::command("Archive", Command::Archive { target: target.clone(), restore: false }));
         } else {
             items.push(MenuItem::command("Zoom", Command::Zoom(target.clone())).hint(keys(Command::Zoom(PaneRef::Focused))));
             items.push(MenuItem::commands("Show in overview", vec![Command::Focus(target.clone()), Command::View(ViewTarget::Set(View::Overview))]));
+            if self.can_fold_back(pane) {
+                let fold = pane.id.clone();
+                items.push(MenuItem::run("Fold back into thread", move |this, _, cx| this.fold_back_pane(&fold, cx)));
+            }
             items.push(MenuItem::command("Archive", Command::Archive { target: target.clone(), restore: false }));
         }
         let rename = pane.id.clone();
@@ -916,10 +924,16 @@ impl Root {
                 // Under a task: its thread first, and "Focus" says where it goes.
                 if let Some(t) = menu_task.clone() {
                     let (id, pane) = (menu_pane.id.clone(), menu_pane.id.clone());
-                    items.splice(0..1, [
-                        MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&t, Some(Some(id.clone())), cx)),
-                        MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&pane, window, cx)),
-                    ]);
+                    if menu_pane.headless && !menu_pane.archived {
+                        items.splice(0..1, [
+                            MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&t, Some(Some(id.clone())), cx)),
+                        ]);
+                    } else {
+                        items.splice(0..1, [
+                            MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&t, Some(Some(id.clone())), cx)),
+                            MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&pane, window, cx)),
+                        ]);
+                    }
                 }
                 let title = menu_pane.worktree.as_ref().map_or(menu_pane.cwd.clone(), |t| t.branch.clone());
                 this.open_menu(e.position, Some(title), items, cx);
@@ -1050,8 +1064,10 @@ impl Root {
                         let (thread, agent, open_pane) = (id.clone(), pane.id.clone(), pane.id.clone());
                         let mut first = vec![
                             MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&thread, Some(Some(agent.clone())), cx)),
-                            MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&open_pane, window, cx)),
                         ];
+                        if !pane.headless || pane.archived {
+                            first.push(MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&open_pane, window, cx)));
+                        }
                         // A fork's or remote task's main chat is not its agent's.
                         if orchestrated {
                             first.push(MenuItem::run("Open orchestrator chat", move |this, _, cx| this.home_drill(&id, Some(None), cx)));

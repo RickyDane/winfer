@@ -180,7 +180,7 @@ impl Root {
         let s = self.state.read(cx);
         voice_tools::Context {
             providers: s.providers.iter().filter(|p| p.installed).map(|p| (p.id.clone(), p.name.clone())).collect(),
-            panes: s.active().and_then(|w| w.layout.as_ref()).map(leaves).unwrap_or_default(),
+            panes: s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default(),
             workspaces: s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect(),
             remote_workspaces: s.workspaces.iter().filter(|w| w.remote.is_some()).map(|w| w.id.clone()).collect(),
             archived: s.active().map(|w| w.panes.iter().filter(|p| p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default(),

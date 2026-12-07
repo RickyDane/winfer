@@ -1880,7 +1880,7 @@ impl Render for ViewerPanel {
         let send_targets: Vec<(usize, String, String)> = if self.send_open {
             let s = self.state.read(cx);
             s.active().map(|w| {
-                w.layout.as_ref().map(crate::model::layout::leaves).unwrap_or_default().iter().enumerate().filter_map(|(i, id)| w.panes.iter().find(|p| p.id == *id).map(|p| (i + 1, p.id.clone(), s.provider_name(&p.provider)))).collect()
+                w.ordered_panes().into_iter().filter(|p| !p.archived).enumerate().map(|(i, p)| (i + 1, p.id.clone(), s.provider_name(&p.provider))).collect()
             }).unwrap_or_default()
         } else {
             Vec::new()

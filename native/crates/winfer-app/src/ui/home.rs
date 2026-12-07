@@ -678,11 +678,9 @@ pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
     tools
 }
 
-/// Pane ids in the order agents number them: tiled, then archived.
+/// Pane ids in the order agents number them: tiled, then headless, then archived.
 pub(super) fn numbered(ws: &Workspace) -> Vec<String> {
-    let mut ids = ws.layout.as_ref().map(leaves).unwrap_or_default();
-    ids.extend(ws.panes.iter().filter(|p| p.archived).map(|p| p.id.clone()));
-    ids
+    ws.ordered_pane_ids()
 }
 
 /// Lowercase words (3+ letters/digits) of a text, minus filler words, sorted and unique.
@@ -767,7 +765,50 @@ pub(super) fn home_settings(s: &AppState) -> HomeSettings {
     }
 }
 
+/// Headless panes that do not belong to any open task (and are not under a live remote task
+/// orchestrator pane in their workspace): must be popped back out so they never become unreachable.
+pub(super) fn orphan_headless_panes(workspaces: &[Workspace], tasks: &[HomeTask]) -> Vec<String> {
+    let mut out = Vec::new();
+    for ws in workspaces {
+        let has_remote_task_orch = ws.panes.iter().any(|o| {
+            !o.archived
+                && !o.headless
+                && o.provider != "shell"
+                && (o.custom_title.as_deref().is_some_and(crate::model::is_task_title)
+                    || o.orchestrator_title.as_deref().is_some_and(crate::model::is_task_title))
+        });
+        for p in &ws.panes {
+            if !p.headless || p.archived || p.remote.is_some() {
+                continue;
+            }
+            if super::home_nav::owning_open_task(tasks, &p.id, None).is_some() {
+                continue;
+            }
+            if has_remote_task_orch {
+                continue;
+            }
+            out.push(p.id.clone());
+        }
+    }
+    out
+}
+
 impl Root {
+    /// Pops out any headless pane whose owning task is gone or closed so it never becomes unreachable.
+    pub(super) fn reconcile_orphan_headless(&mut self, cx: &mut Context<Self>) {
+        if !self.home.loaded {
+            return;
+        }
+        let orphans = orphan_headless_panes(&self.state.read(cx).workspaces, &self.home.tasks);
+        if orphans.is_empty() {
+            return;
+        }
+        self.update_state(cx, |s| {
+            for id in &orphans {
+                s.pop_out(id);
+            }
+        });
+    }
     // ---- tasks: load, save ----
 
     /// Reads the tasks from the saved state, once it's loaded.
@@ -790,6 +831,7 @@ impl Root {
             self.home.left_at = None;
         }
         self.settle_home_tasks(cx);
+        self.reconcile_orphan_headless(cx);
     }
 
     // ---- tasks: finishing ----
@@ -834,6 +876,7 @@ impl Root {
         }
         if changed || !gone.is_empty() {
             self.save_home(cx);
+            self.reconcile_orphan_headless(cx);
             cx.notify();
         }
     }
@@ -2395,6 +2438,7 @@ impl Root {
         self.settle_home_tasks(cx);
         // Merged or cancelled: its idle agents close and their landed worktrees go.
         self.cleanup_worktrees(cx);
+        self.reconcile_orphan_headless(cx);
     }
 
     /// Closes a task from its menu (cancelled). `keep_agents`: its agents stay as agents of no
@@ -2416,6 +2460,7 @@ impl Root {
                 }
             }
             self.save_home(cx);
+            self.reconcile_orphan_headless(cx);
         } else {
             let local: Vec<String> = {
                 let s = self.state.read(cx);
@@ -2624,6 +2669,7 @@ impl Root {
     fn drop_task(&mut self, id: &str, cx: &mut Context<Self>) {
         self.home.tasks.retain(|t| t.id != id);
         self.save_home(cx);
+        self.reconcile_orphan_headless(cx);
     }
 
     /// Starts an agent pane for a task in a workspace here; its id.
@@ -2634,7 +2680,8 @@ impl Root {
             let available: Vec<&str> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.as_str()).collect();
             return Err(format!("Unknown or uninstalled provider “{provider}”. Available: {}.", available.join(", ")));
         };
-        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal: Some(task.goal.clone()), orchestrator_title: name, attachments: first.attachments, mode: first.mode, ..Default::default() };
+        let headless = p.id != "shell" && !s.open_sub_threads_as_panes();
+        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal: Some(task.goal.clone()), orchestrator_title: name, attachments: first.attachments, mode: first.mode, headless, ..Default::default() };
         let title = task.title();
         let id = self.state.update(cx, |s, cx| {
             let id = s.add_pane(&p.id, opts);
@@ -2643,7 +2690,7 @@ impl Root {
             id
         });
         let s = self.state.read(cx);
-        if ws_id != s.active_workspace_id || s.view() != View::Workspace {
+        if headless || ws_id != s.active_workspace_id || s.view() != View::Workspace {
             self.start_detached(&id, cx);
         }
         Ok(id)

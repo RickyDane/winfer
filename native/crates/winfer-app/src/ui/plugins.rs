@@ -858,7 +858,7 @@ impl Root {
         let s = self.state.read(cx);
         let Some(ws) = s.workspaces.iter().find(|w| w.panes.iter().any(|p| p.id == pane_id)) else { return Value::Null };
         let pane = ws.panes.iter().find(|p| p.id == pane_id).unwrap();
-        let position = ws.layout.as_ref().map(leaves).unwrap_or_default().iter().position(|id| id == pane_id).map_or(0, |i| i + 1);
+        let position = ws.ordered_pane_ids().iter().position(|id| id == pane_id).map_or(0, |i| i + 1);
         let at = if position > 0 { format!("pane {position}") } else { "a pane".into() };
         json!({
             "paneId": pane_id, "workspaceId": ws.id, "workspaceName": ws.name,
@@ -882,7 +882,7 @@ impl Root {
         }).collect();
         let mut positions = serde_json::Map::new();
         for w in &s.workspaces {
-            for (i, id) in w.layout.as_ref().map(leaves).unwrap_or_default().iter().enumerate() {
+            for (i, id) in w.ordered_pane_ids().iter().enumerate() {
                 positions.insert(id.clone(), json!(i + 1));
             }
         }

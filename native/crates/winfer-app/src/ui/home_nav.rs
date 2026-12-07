@@ -24,6 +24,17 @@ pub fn waiting_target<'a>(home_open: bool, tasks: &'a [HomeTask], pane: &str, re
     tasks.iter().filter(has).max_by_key(|t| (t.stage.open(), t.updated)).map(|t| t.id.as_str())
 }
 
+/// The open task that owns `pane` (newest first if more than one). Closed tasks are excluded so a
+/// headless pane whose task finished or was removed is never trapped in a dead thread.
+pub fn owning_open_task<'a>(tasks: &'a [HomeTask], pane: &str, remote: Option<(&str, &str)>) -> Option<&'a str> {
+    let has = |t: &&HomeTask| {
+        t.stage.open()
+            && (t.panes.iter().any(|p| p == pane)
+                || (t.mode == TaskMode::Remote && remote.is_some_and(|(peer, there)| t.machine.as_deref() == Some(peer) && t.remote_pane.as_deref() == Some(there))))
+    };
+    tasks.iter().filter(has).max_by_key(|t| t.updated).map(|t| t.id.as_str())
+}
+
 /// What a task's chat in Home shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Who {

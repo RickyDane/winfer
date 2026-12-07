@@ -85,6 +85,13 @@ pub const RESETS: &[Reset] = &[
         changed: |s| super::sidebar::SidebarGrouping::read(s) != super::sidebar::SidebarGrouping::Tasks,
         reset: |s| super::sidebar::SidebarGrouping::Tasks.write(s),
     },
+    Reset {
+        id: "sidebar.subThreadsAsPanes",
+        page: "theme",
+        label: "Open sub-threads as panes",
+        changed: |s| s.open_sub_threads_as_panes(),
+        reset: |s| s.set_open_sub_threads_as_panes(false),
+    },
     Reset { id: "usage.cost", page: "usage", label: "Show task cost on panes", changed: |s| s.show_pane_cost, reset: |s| s.show_pane_cost = false },
     Reset { id: "plugins.icons", page: "plugins", label: "Hide names on plugin tabs", changed: |s| s.page_tab_icons_only, reset: |s| s.page_tab_icons_only = false },
     Reset { id: "browser.maxFps", page: "browser", label: "Frame rate", changed: |s| s.browser_settings().max_fps != 0, reset: |s| rest_set(s, BROWSER_SETTINGS_GROUP, "maxFps", json!(0)) },

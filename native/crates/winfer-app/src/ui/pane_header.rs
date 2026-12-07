@@ -340,6 +340,10 @@ impl Root {
                 let at = window.mouse_position();
                 this.toggle_pane_note(&note, at, window, cx)
             }));
+            if self.can_fold_back(pane) {
+                let fold = pane.id.clone();
+                items.push(MenuItem::run("Fold back into thread", move |this, _, cx| this.fold_back_pane(&fold, cx)));
+            }
             items.push(MenuItem::command("Archive", Command::Archive { target: target.clone(), restore: false }));
         }
         items.push(MenuItem::command("Close", Command::Close(target)));

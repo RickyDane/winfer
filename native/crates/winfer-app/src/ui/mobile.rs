@@ -98,14 +98,10 @@ fn send(device: Option<String>, msg: Value) {
     });
 }
 
-/// A workspace's panes as the desktop shows them: tiles in layout order, then the rest.
+/// A workspace's panes in stable order: tiles in layout order, then headless sub-threads, then archived.
 /// Other machines' panes shown here (Winfer Connect tiles) aren't this desktop's to offer.
 pub(super) fn ordered(ws: &Workspace) -> Vec<&Pane> {
-    let tiled = ws.layout.as_ref().map(leaves).unwrap_or_default();
-    let mut panes: Vec<&Pane> = tiled.iter().filter_map(|id| ws.panes.iter().find(|p| p.id == *id)).collect();
-    panes.extend(ws.panes.iter().filter(|p| !tiled.contains(&p.id)));
-    panes.retain(|p| p.remote.is_none());
-    panes
+    ws.ordered_panes().into_iter().filter(|p| p.remote.is_none()).collect()
 }
 
 /// A Home task as the phones get it. `panes`: its agents still here; `machine`: the paired machine's

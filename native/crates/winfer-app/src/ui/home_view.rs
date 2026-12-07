@@ -18,13 +18,13 @@ const RAIL_WIDTH: f32 = 320.0;
 
 /// One of a task's threads, as its picker lists it; `pick` is what `home_drill` shows (None: its
 /// orchestrator).
-struct Thread {
-    pick: Option<String>,
-    name: String,
-    status: AgentStatus,
-    sub: String,
-    asks: bool,
-    on: bool,
+pub(super) struct Thread {
+    pub(super) pick: Option<String>,
+    pub(super) name: String,
+    pub(super) status: AgentStatus,
+    pub(super) sub: String,
+    pub(super) asks: bool,
+    pub(super) on: bool,
 }
 
 /// A task's thread picker, open.
@@ -74,7 +74,7 @@ fn section(c: Colors, title: &str, count: Option<usize>) -> Div {
 }
 
 /// Something waiting for the user in a task: (task id, the agent pane to open, what it asks).
-type Waiting = (String, Option<String>, String);
+pub(super) type Waiting = (String, Option<String>, String);
 
 /// An agent's status dot.
 fn status_color(status: AgentStatus, c: &Colors) -> Hsla {
@@ -88,7 +88,7 @@ fn status_color(status: AgentStatus, c: &Colors) -> Hsla {
 }
 
 /// A paired machine's name, by its peer id.
-fn machine_name(peer: &str) -> Option<String> {
+pub(super) fn machine_name(peer: &str) -> Option<String> {
     crate::connect::peer_name(peer).or_else(|| (cfg!(debug_assertions) && peer == DEMO_PEER).then(|| "mac-studio".to_string()))
 }
 
@@ -412,7 +412,7 @@ impl Root {
 
     /// A task's threads: a fork's orchestrator, then its agents here, each with its status and
     /// what it asks or does. `who`: the one shown (marked `on`).
-    fn task_threads(&self, t: &HomeTask, who: Option<&Who>, cx: &App) -> Vec<Thread> {
+    pub(super) fn task_threads(&self, t: &HomeTask, who: Option<&Who>, cx: &App) -> Vec<Thread> {
         let s = self.state.read(cx);
         let ask = |m: Option<&Entity<crate::code::session::CodeModel>>| m.and_then(|m| m.read(cx).state.approvals.first().map(home_nav::ask_text));
         let mut threads = Vec::new();
@@ -652,7 +652,15 @@ impl Root {
         let pane = shown.and_then(|p| s.pane(p));
         if let Some(p) = pane {
             let id = p.id.clone();
-            items.push(MenuItem::run(format!("Open {}'s pane", s.pane_label(p)), move |this, window, cx| this.home_focus_pane(&id, window, cx)));
+            if p.headless && !p.archived {
+                items.push(MenuItem::run("Pop out into pane", move |this, window, cx| this.pop_out_pane(&id, window, cx)));
+            } else {
+                items.push(MenuItem::run(format!("Open {}'s pane", s.pane_label(p)), move |this, window, cx| this.home_focus_pane(&id, window, cx)));
+                if self.can_fold_back(p) {
+                    let fold = p.id.clone();
+                    items.push(MenuItem::run("Fold back into thread", move |this, _, cx| this.fold_back_pane(&fold, cx)));
+                }
+            }
         }
         let worktree = pane.and_then(|p| p.worktree.as_ref().map(|w| w.path.clone())).or_else(|| t.worktrees.iter().find(|w| std::path::Path::new(w).exists()).cloned());
         if let Some(p) = pane.filter(|p| p.worktree.is_some()) {
@@ -684,15 +692,25 @@ impl Root {
                     self.home_focus_pane(&id, window, cx);
                 }
             }
-            _ => match t.panes.iter().find(|p| self.state.read(cx).pane(p).is_some()).cloned() {
-                Some(p) => self.home_focus_pane(&p, window, cx),
-                None => {
-                    if let Some(ws) = t.workspace_id.clone() {
-                        self.update_state(cx, |s| s.set_view(View::Workspace));
-                        self.execute(Command::WorkspaceSwitch(ws), window, cx);
-                    }
+            _ => {
+                let live: Vec<String> = {
+                    let s = self.state.read(cx);
+                    t.panes.iter().filter(|p| s.pane(p).is_some_and(|pane| !pane.archived)).cloned().collect()
+                };
+                if !live.is_empty() {
+                    self.update_state(cx, |s| {
+                        for p in &live {
+                            s.pop_out(p);
+                        }
+                    });
+                    self.home_focus_pane(&live[0], window, cx);
+                } else if let Some(p) = t.panes.iter().find(|p| self.state.read(cx).pane(p).is_some()).cloned() {
+                    self.home_focus_pane(&p, window, cx);
+                } else if let Some(ws) = t.workspace_id.clone() {
+                    self.update_state(cx, |s| s.set_view(View::Workspace));
+                    self.execute(Command::WorkspaceSwitch(ws), window, cx);
                 }
-            },
+            }
         }
     }
 
@@ -816,6 +834,7 @@ impl Root {
                 if done {
                     this.home.tasks.retain(|x| x.id != id);
                     this.save_home(cx);
+                    this.reconcile_orphan_headless(cx);
                 } else {
                     this.home.closing_card = Some(id.clone());
                 }
@@ -839,7 +858,7 @@ impl Root {
 
     /// What waits for the user in each task: approvals and questions of its agents and
     /// orchestrator, agents needing input, or the task's own "needs you".
-    fn home_waiting(&self, cx: &App) -> Vec<Waiting> {
+    pub(super) fn home_waiting(&self, cx: &App) -> Vec<Waiting> {
         let s = self.state.read(cx);
         let first = |m: Option<&Entity<crate::code::session::CodeModel>>| m.and_then(|m| m.read(cx).state.approvals.first().cloned());
         let mut out = Vec::new();
@@ -938,12 +957,19 @@ impl Root {
         }
     }
 
-    /// Opens the pane's task chat in Home, at its latest (where its question is), if Home is open
-    /// and the pane belongs to a task.
+    /// Opens the pane's task chat in Home, at its latest (where its question is), when the pane is
+    /// a headless sub-thread of an open task, or when Home is already open and the pane belongs to a task.
     pub(super) fn show_in_home(&mut self, pane_id: &str, cx: &mut Context<Self>) -> bool {
         let s = self.state.read(cx);
-        let remote = s.pane(pane_id).and_then(|p| p.remote.as_ref()).map(|r| (r.peer.as_str(), r.pane.as_str()));
-        let Some(task) = home_nav::waiting_target(s.view() == View::Home, &self.home.tasks, pane_id, remote).map(str::to_string) else { return false };
+        let pane = s.pane(pane_id);
+        let headless = pane.is_some_and(|p| p.headless && !p.archived);
+        let remote = pane.and_then(|p| p.remote.as_ref()).map(|r| (r.peer.as_str(), r.pane.as_str()));
+        let task = if headless {
+            home_nav::owning_open_task(&self.home.tasks, pane_id, remote).map(str::to_string)
+        } else {
+            home_nav::waiting_target(s.view() == View::Home, &self.home.tasks, pane_id, remote).map(str::to_string)
+        };
+        let Some(task) = task else { return false };
         self.update_state(cx, |s| s.overlay = crate::model::Overlay::None);
         self.home_drill(&task, Some(Some(pane_id.to_string())), cx);
         if let Some(v) = self.code_views.get(pane_id).cloned() {
@@ -961,9 +987,43 @@ impl Root {
         }
     }
 
-    /// Focuses an agent pane in its workspace (leaving Home).
+    /// Whether a tiled pane belongs to an open task and can be folded back into a headless sub-thread.
+    pub(super) fn can_fold_back(&self, pane: &Pane) -> bool {
+        !pane.headless
+            && !pane.archived
+            && pane.remote.is_none()
+            && pane.provider != "shell"
+            && home_nav::owning_open_task(&self.home.tasks, &pane.id, None).is_some()
+    }
+
+    /// Promotes a headless sub-thread into a normal tiled pane and focuses it in its workspace.
+    pub(super) fn pop_out_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_state(cx, |s| {
+            s.pop_out(pane_id);
+        });
+        self.home_focus_pane(pane_id, window, cx);
+    }
+
+    /// Folds a popped-out task agent back into a headless sub-thread while keeping it running.
+    pub(super) fn fold_back_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let can = self.state.read(cx).pane(pane_id).is_some_and(|p| self.can_fold_back(p));
+        if !can {
+            return;
+        }
+        self.update_state(cx, |s| {
+            s.fold_back(pane_id);
+        });
+    }
+
+    /// Focuses an agent pane in its workspace (leaving Home). If the pane is headless, it is
+    /// popped out into a tile first so the workspace actually shows it.
     pub(super) fn home_focus_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.update_state(cx, |s| s.set_view(View::Workspace));
+        self.update_state(cx, |s| {
+            if s.pane(pane_id).is_some_and(|p| p.headless && !p.archived) {
+                s.pop_out(pane_id);
+            }
+            s.set_view(View::Workspace);
+        });
         self.execute(Command::Focus(PaneRef::Id(pane_id.to_string())), window, cx);
     }
 

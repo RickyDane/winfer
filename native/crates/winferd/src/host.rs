@@ -10,8 +10,7 @@ use std::sync::atomic::Ordering;
 use tauri::Manager;
 use winfer_backend::{mcp, providers, pty, store};
 use winfer_core::code::protocol::Cmd;
-use winfer_core::layout::leaves;
-use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, clean_agent_title};
+use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, clean_agent_title, is_task_title};
 use winfer_core::terminal::{self, CodeHooks, Event, SESSIONS, SpawnSettings};
 use winfer_core::{backend, connect, connect_term, status};
 use winfer_core::question::{self, Asked, PICKER_UNSUPPORTED, Picker};
@@ -37,11 +36,6 @@ static HOST: OnceLock<Arc<Host>> = OnceLock::new();
 const TASK_ROLE: &str = include_str!("../../winfer-app/assets/task-role.txt");
 /// How it picks and switches its agents' models (the desktop's orchestrators get the same).
 const ROUTING: &str = include_str!("../../winfer-app/assets/model-routing.md");
-
-/// "Task 3 · goal": a pane Home started as a task orchestrator.
-fn is_task_title(title: &str) -> bool {
-    title.strip_prefix("Task ").is_some_and(|rest| rest.contains(" · ") || rest.starts_with("· "))
-}
 
 /// What a pane's agent asks, when it waits on a question (not on a permission).
 enum PaneAsk {
@@ -1384,13 +1378,9 @@ fn spawn_workspace(s: &AppState, name: Option<&str>) -> Result<String, String> {
     })
 }
 
-/// Tiled panes in layout order, then the rest; never other machines' (remote tiles).
+/// Tiled panes in layout order, then headless sub-threads, then archived; never other machines' (remote tiles).
 fn ordered(ws: &Workspace) -> Vec<&Pane> {
-    let tiled = ws.layout.as_ref().map(leaves).unwrap_or_default();
-    let mut panes: Vec<&Pane> = tiled.iter().filter_map(|id| ws.panes.iter().find(|p| p.id == *id)).collect();
-    panes.extend(ws.panes.iter().filter(|p| !tiled.contains(&p.id)));
-    panes.retain(|p| p.remote.is_none());
-    panes
+    ws.ordered_panes().into_iter().filter(|p| p.remote.is_none()).collect()
 }
 
 fn status_name(status: AgentStatus) -> &'static str {

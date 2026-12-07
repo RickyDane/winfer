@@ -137,6 +137,10 @@ mod home_follow;
 pub(super) mod home_nav;
 #[path = "home_view.rs"]
 mod home_view;
+// Phase 1 threads-first model & API consumed by Phase 2 (sidebar) and Phase 3 (focused thread & overview).
+#[allow(dead_code)]
+#[path = "threads.rs"]
+pub mod threads;
 #[path = "desktop/mod.rs"]
 mod desktop_ui;
 #[path = "jarvis_ui.rs"]
@@ -1074,6 +1078,11 @@ impl Root {
     fn close_pane(&mut self, id: &str, cx: &mut Context<Self>) {
         // Home notes its worktree while the pane is still there.
         self.settle_home_tasks(cx);
+        let was_remote_task_orch = self.state.read(cx).pane(id).is_some_and(|p| {
+            p.provider != "shell"
+                && (p.custom_title.as_deref().is_some_and(crate::model::is_task_title)
+                    || p.orchestrator_title.as_deref().is_some_and(crate::model::is_task_title))
+        });
         terminal::close(id);
         self.terminals.remove(id);
         self.forget_code(id);
@@ -1084,6 +1093,9 @@ impl Root {
             cx.notify();
         });
         self.settle_home_tasks(cx);
+        if was_remote_task_orch {
+            self.reconcile_orphan_headless(cx);
+        }
     }
 
     fn open_link(&mut self, pane_id: String, link: terminal::Link, editor: bool, window: &mut Window, cx: &mut Context<Self>) {

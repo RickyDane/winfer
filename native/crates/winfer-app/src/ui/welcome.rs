@@ -329,7 +329,12 @@ impl Root {
                 let (ws_id, ws_name) = (ws.id.clone(), ws.name.clone());
                 let first = FirstMessage { attachments: attachments.clone(), mode: mode.clone() };
                 match self.start_welcome_light_task(&ws_id, &ws_name, &provider, &text, model.clone(), effort.clone(), first, cx) {
-                    Ok(_) => return,
+                    Ok((task, pane)) => {
+                        if self.state.read(cx).pane(&pane).is_some_and(|p| p.headless) {
+                            self.home_drill(&task.id, Some(Some(pane)), cx);
+                        }
+                        return;
+                    }
                     Err(err) => eprintln!("welcome task not started, opening a plain pane: {err}"),
                 }
             }

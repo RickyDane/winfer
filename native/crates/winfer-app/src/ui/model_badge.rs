@@ -4,7 +4,7 @@ use super::*;
 use crate::code::names::{backend_of, model_name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Family {
+pub enum Family {
     Claude,
     OpenAi,
     Gemini,
@@ -16,7 +16,7 @@ pub(super) enum Family {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ModelBadge {
+pub struct ModelBadge {
     pub family: Family,
     /// The full name, for tooltips ("Claude Sonnet 5.5").
     pub name: String,
@@ -24,7 +24,7 @@ pub(super) struct ModelBadge {
 
 /// The badge for a pane's model. `current`: what its chat reports running; `chosen`: the model it
 /// was set to. None when neither is known, which includes an agent CLI on its own default.
-pub(super) fn model_badge(provider: &str, current: Option<&str>, chosen: Option<&str>) -> Option<ModelBadge> {
+pub fn model_badge(provider: &str, current: Option<&str>, chosen: Option<&str>) -> Option<ModelBadge> {
     let model = [current, chosen].into_iter().flatten().map(str::trim).find(|m| !m.is_empty() && *m != "default")?;
     if provider == "shell" {
         return None;

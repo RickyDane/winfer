@@ -101,10 +101,8 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     add("Change model…", overlay(Overlay::Model));
     add("Close all panes", C::CloseAll);
     if let Some(w) = active {
-        for (i, id) in w.layout.as_ref().map(leaves).unwrap_or_default().iter().enumerate() {
-            if let Some(pane) = w.panes.iter().find(|p| p.id == *id) {
-                add(&format!("Focus Pane {}: {}", i + 1, s.provider_name(&pane.provider)), C::Focus(PaneRef::Id(id.clone())));
-            }
+        for (i, pane) in w.ordered_panes().into_iter().filter(|p| !p.archived).enumerate() {
+            add(&format!("Focus Pane {}: {}", i + 1, s.provider_name(&pane.provider)), C::Focus(PaneRef::Id(pane.id.clone())));
         }
     }
     add("Next agent needing attention", C::NextAttention);
