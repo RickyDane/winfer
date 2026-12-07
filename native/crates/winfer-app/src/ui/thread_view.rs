@@ -120,7 +120,7 @@ pub fn sub_threads_state_line(working: usize, asks: usize, failed: usize, done: 
     ("idle".to_string(), SubStateTone::Idle)
 }
 
-pub(super) fn sub_state_color(tone: SubStateTone, c: Colors) -> Hsla {
+pub(in crate::ui) fn sub_state_color(tone: SubStateTone, c: Colors) -> Hsla {
     match tone {
         SubStateTone::Asking => c.warning,
         SubStateTone::Working => c.accent,
@@ -410,7 +410,7 @@ pub(super) fn sub_dot_color(status: AgentStatus, asks: bool, c: Colors) -> Hsla 
 
 /// Renders up to 3 overlapping calm dark circular provider discs (`size` px) plus a matching
 /// dark `"+N"` overflow disc when there are more than 3 sub-threads.
-pub(super) fn render_model_stack(families: &[Option<Family>], size: f32, ring: Hsla, c: Colors) -> Div {
+pub(in crate::ui) fn render_model_stack(families: &[Option<Family>], size: f32, ring: Hsla, c: Colors) -> Div {
     let mut stack = div().flex().items_center().flex_shrink_0();
     let (shown, extra) = model_stack_overflow(families.len());
     let overlap = -(size * 0.28).round();
@@ -435,6 +435,83 @@ pub(super) fn render_model_stack(families: &[Option<Family>], size: f32, ring: H
     stack
 }
 
+/// Borderless collapsed header shared by the sub-threads card and the subagents card: provider
+/// discs, two lines (title, colored state), then muted elapsed time and a chevron.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn card_head(id: SharedString, c: Colors, scale: f32, discs: Div, title: String, state: String, state_color: Hsla, elapsed: &str, open: bool, extra: Option<AnyElement>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_2()
+        .py_1p5()
+        .rounded_lg()
+        .cursor_pointer()
+        .hover(move |d| d.bg(c.hover))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .min_w_0()
+                .child(discs)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .min_w_0()
+                        .child(div().truncate().text_size(px(13.0 * scale)).line_height(px(17.0 * scale)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title))
+                        .child(div().truncate().text_size(px(11.5 * scale)).line_height(px(15.0 * scale)).font_weight(FontWeight::MEDIUM).text_color(state_color).child(state)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .children(extra)
+                .when(!elapsed.is_empty(), |d| d.child(div().text_size(px(11.0 * scale)).text_color(c.subtle).child(elapsed.to_string())))
+                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.0)).text_color(c.subtle)),
+        )
+}
+
+/// The calm state line of the subagents card, with its tone: running (accent) first, else
+/// failed (danger), else waiting/stopped (muted), else all done (green). Every state present is
+/// named, in the order running · waiting · done · stopped · failed.
+pub fn agent_state_line(running: usize, waiting: usize, done: usize, stopped: usize, failed: usize, swarm: bool) -> (String, SubStateTone) {
+    let mut parts = Vec::new();
+    if running > 0 {
+        parts.push(format!("{running} {}", if swarm { "working" } else { "running" }));
+    }
+    if waiting > 0 {
+        parts.push(format!("{waiting} waiting"));
+    }
+    if done > 0 {
+        parts.push(format!("{done} done"));
+    }
+    if stopped > 0 {
+        parts.push(format!("{stopped} stopped"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    let tone = if running > 0 {
+        SubStateTone::Working
+    } else if failed > 0 {
+        SubStateTone::Failed
+    } else if waiting > 0 || stopped > 0 {
+        SubStateTone::Idle
+    } else {
+        SubStateTone::Done
+    };
+    (parts.join(" · "), tone)
+}
+
 /// Renders the calm "T3 Code" style inline collapsible sub-threads header + indented list
 /// aligned to the chat column inside a `CodeView` conversation row.
 pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThreadsCard) -> AnyElement {
@@ -453,65 +530,11 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
     let (state_text, state_tone) = sub_threads_state_line(working_count, asks_count, failed_count, done_count, count);
     let state_color = sub_state_color(state_tone, c);
 
-    // Borderless on transparent, subtle rounded hover fill, aligned to chat column width.
-    let head = div()
-        .id(SharedString::from(format!("{key}-head")))
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .px_2()
-        .py_1p5()
-        .rounded_lg()
-        .cursor_pointer()
-        .hover(move |d| d.bg(c.hover))
+    let head = card_head(SharedString::from(format!("{key}-head")), c, env.scale, render_model_stack(&families, 22.0, c.panel, c), count_label, state_text, state_color, &card.elapsed, open, None)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&toggle_key, open, cx));
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2p5()
-                .min_w_0()
-                .child(render_model_stack(&families, 22.0, c.panel, c))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(13.0 * env.scale))
-                                .line_height(px(17.0 * env.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c.fg)
-                                .child(count_label),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.5 * env.scale))
-                                .line_height(px(15.0 * env.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(state_color)
-                                .child(state_text),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .flex_shrink_0()
-                .when(!card.elapsed.is_empty(), |d| d.child(div().text_size(px(11.0 * env.scale)).text_color(c.subtle).child(card.elapsed.clone())))
-                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.0)).text_color(c.subtle)),
-        );
+        });
 
     let mut wrap = div()
         .w_full()
@@ -1431,6 +1454,16 @@ mod tests {
             waiting_status_line(&[r_work.clone(), r_done.clone()], true).as_deref(),
             Some("Coordinating 2 sub-threads · 1 working")
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn agent_state_line_names_every_state_and_picks_the_tone() {
+        use super::{SubStateTone::*, agent_state_line};
+        assert_eq!(agent_state_line(3, 0, 1, 0, 0, false), ("3 running · 1 done".to_string(), Working));
+        assert_eq!(agent_state_line(2, 0, 0, 0, 0, true), ("2 working".to_string(), Working));
+        assert_eq!(agent_state_line(0, 0, 2, 0, 1, false), ("2 done · 1 failed".to_string(), Failed));
+        assert_eq!(agent_state_line(0, 2, 0, 1, 0, true), ("2 waiting · 1 stopped".to_string(), Idle));
+        assert_eq!(agent_state_line(0, 0, 4, 0, 0, false), ("4 done".to_string(), Done));
     }
 
     #[::core::prelude::v1::test]

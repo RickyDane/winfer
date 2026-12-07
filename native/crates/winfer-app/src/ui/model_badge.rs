@@ -126,7 +126,7 @@ pub(super) fn sized_disc(c: Colors, family: Family, ring: Hsla, size: f32) -> Di
 
 /// Calm theme-derived circular provider disc (dark raised fill + subtle border + thin cutout ring
 /// in `ring`) with the provider mark inside — avoids loud solid bright circles in dark & light themes.
-pub(super) fn calm_disc(c: Colors, family: Family, ring: Hsla, size: f32) -> Div {
+pub(in crate::ui) fn calm_disc(c: Colors, family: Family, ring: Hsla, size: f32) -> Div {
     let hex = crate::theme::hex;
     let mono = if c.light { hex("#1f1f1f") } else { hex("#e6e6e6") };
     let (glyph_color, file) = match family {

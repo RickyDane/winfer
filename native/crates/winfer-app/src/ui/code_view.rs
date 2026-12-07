@@ -3145,10 +3145,13 @@ impl CodeView {
         Some(dock_inset(div().mb_2().rounded_xl().bg(c.raised).overflow_hidden().child(row), false).into_any_element())
     }
 
-    /// The live subagent / swarm tree above the composer: the main agent (or swarm coordinator)
-    /// and the subagents/workers it started, each with its status, type/name, model, tool count
-    /// and time. A row opens its live output; its chevron shows what it did last.
+    /// The live subagents (or swarm workers) above the composer, in the sub-threads row's calm
+    /// style: a borderless header (provider discs, "N subagents", the colored state, time), and
+    /// when open a clean row per agent: status dot, name and description, tool count and time, stop
+    /// while it runs, a chevron into its output. The step it is on shows under its name.
     fn render_agent_tree(&self, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::ui::root::model_badge::{Family, model_badge};
+        use crate::ui::root::thread_view::{agent_state_line, card_head, render_model_stack, sub_state_color};
         let st = &self.model.read(cx).state;
         let now = now_ms();
         let agents = st.tree_agents(now);
@@ -3157,23 +3160,25 @@ impl CodeView {
             return None;
         }
         let is_swarm = board.is_some();
+        let scale = if self.pane_size.width / px(1.0) < 440.0 { 0.92 } else { 1.0 };
         let running = agents.iter().filter(|t| t.running()).count();
         let waiting = agents.iter().filter(|t| t.waiting()).count();
         let failed = agents.iter().filter(|t| t.ev.status.as_deref() == Some("failed")).count();
         let stopped = agents.iter().filter(|t| t.ev.status.as_deref() == Some("stopped")).count();
         let finished = agents.len().saturating_sub(running + waiting + failed + stopped);
         let open = !self.flipped.contains("agent-tree");
-        let mut counts = Vec::new();
-        if running > 0 { counts.push(format!("{running} {}", if is_swarm { "working" } else { "running" })); }
-        if waiting > 0 { counts.push(format!("{waiting} waiting")); }
-        if finished > 0 { counts.push(format!("{finished} done")); }
-        if stopped > 0 { counts.push(format!("{stopped} stopped")); }
-        if failed > 0 { counts.push(format!("{failed} failed")); }
-        let heading = match board.and_then(|b| b.ev.title.as_deref()).filter(|t| !t.is_empty() && *t != "Swarm") {
+        let (state_text, tone) = agent_state_line(running, waiting, finished, stopped, failed, is_swarm);
+        let n = agents.len();
+        let title = match board.and_then(|b| b.ev.title.as_deref()).filter(|t| !t.is_empty() && *t != "Swarm") {
             Some(title) => format!("Swarm · {title}"),
-            None if is_swarm => "Swarm".to_string(),
-            None => "Subagents".to_string(),
+            None if is_swarm => format!("{n} worker{}", if n == 1 { "" } else { "s" }),
+            None => format!("{n} subagent{}", if n == 1 { "" } else { "s" }),
         };
+        // An agent without its own model runs on the main one.
+        let family_of = |model: Option<&str>| model_badge("winfer", model.or(Some(st.model.as_str())), None).map(|b| b.family);
+        let families: Vec<Option<Family>> = agents.iter().map(|t| family_of(t.ev.model.as_deref())).collect();
+        let first = agents.iter().map(|t| t.started_at).min().unwrap_or(now);
+        let end = if agents.iter().any(|t| t.active()) { now } else { agents.iter().filter_map(|t| t.ended_at).max().unwrap_or(now) };
         let board_btn = board.map(|b| {
             let bid = b.ev.id.clone();
             let posts = b.ev.tools.unwrap_or(0);
@@ -3203,21 +3208,16 @@ impl CodeView {
                 }))
                 .child(Icon::new(IconName::MessageSquareText).size(px(11.0)).text_color(c.accent))
                 .child(label)
+                .into_any_element()
         });
-        let head = div().id("cw-agents-head").flex().items_center().gap_2().h(px(34.0)).px_3().cursor_pointer().text_size(px(12.0)).text_color(c.muted)
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle("agent-tree", open, cx)))
-            .child(Icon::new(if is_swarm { IconName::Network } else { IconName::Workflow }).size(px(13.0)).text_color(c.accent))
-            .child(div().max_w(px(220.0)).truncate().text_color(c.fg).child(heading))
-            .child(div().flex_1().min_w_0().truncate().text_color(c.subtle).child(counts.join(" · ")))
-            .children(board_btn)
-            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronUp }).size(px(12.0)).text_color(c.subtle));
+        let head = card_head("cw-agents-head".into(), c, scale, render_model_stack(&families, 22.0, c.raised, c), title, state_text, sub_state_color(tone, c), &elapsed(end.saturating_sub(first)), open, board_btn)
+            .debug_selector(|| "cw-agents-head".to_string())
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle("agent-tree", open, cx)));
+        let mut wrap = div().mb_2().w_full().flex().flex_col().gap_0p5().child(head);
         if !open {
-            return Some(dock_inset(div().mb_2().rounded_xl().bg(c.raised).overflow_hidden().child(head), false).into_any_element());
+            return Some(dock_inset(wrap, false).into_any_element());
         }
-        let branch = |last: bool| div().w(px(14.0)).flex_shrink_0().font_family(mono.clone()).text_color(alpha(c.subtle, 0.7)).child(if last { "└" } else { "├" });
-        let rail = |last: bool| div().w(px(14.0)).flex_shrink_0().font_family(mono.clone()).text_color(alpha(c.subtle, 0.7)).child(if last { " " } else { "│" });
-        let main_model = model_name(&st.model, None);
-        let mut list = div().flex().flex_col().px_3().pb_2p5().text_size(px(12.0));
+        let mut list = div().w_full().pl(px(30.0)).pr_1().flex().flex_col();
         if let Some(b) = board {
             if let Some(last_post) = b.ev.last.clone().filter(|s| !s.is_empty()) {
                 let bid = b.ev.id.clone();
@@ -3231,7 +3231,6 @@ impl CodeView {
                         .mb_1()
                         .px_2()
                         .rounded_md()
-                        .bg(alpha(c.hover, 0.75))
                         .cursor_pointer()
                         .hover(move |d| d.bg(c.hover))
                         .tooltip(tip("Open live swarm message board"))
@@ -3244,77 +3243,68 @@ impl CodeView {
                 );
             }
         }
-        list = list.child(div().flex().items_center().gap_1p5().h(px(22.0))
-            .child(Icon::new(IconName::Bot).size(px(13.0)).text_color(c.accent))
-            .child(div().text_color(c.fg).child(if is_swarm { "Coordinator" } else { "Main agent" }))
-            .child(div().text_color(c.subtle).child(main_model)));
-        let n = agents.len();
         for (i, t) in agents.iter().enumerate() {
-            let last = i + 1 == n;
             let id = t.ev.id.clone();
-            let key = format!("agt-{id}");
-            let expanded = self.flipped.contains(&key);
             let live = t.running();
-            let waiting = t.waiting();
-            // Only a task that really runs spins; waiting workers show a calm clock; any other status is finished.
-            let glyph: AnyElement = match t.ev.status.as_deref() {
-                _ if live => spinner(c.accent, 13.0, SharedString::from(format!("agt-sp-{id}"))).into_any_element(),
-                Some("waiting") => Icon::new(IconName::Clock).size(px(13.0)).text_color(c.subtle).into_any_element(),
-                Some("failed") => Icon::new(IconName::CircleX).size(px(13.0)).text_color(c.danger).into_any_element(),
-                Some("stopped") => Icon::new(IconName::CircleSlash).size(px(13.0)).text_color(c.subtle).into_any_element(),
-                _ => Icon::new(IconName::CircleCheck).size(px(13.0)).text_color(c.success).into_any_element(),
+            // Only a task that really runs spins in its disc's place; the dot says the rest.
+            let dot = match t.ev.status.as_deref() {
+                _ if live => c.accent,
+                Some("waiting") => c.warning,
+                Some("failed") => c.danger,
+                Some("stopped") => c.subtle,
+                _ => c.success,
             };
             let kind = t.ev.agent.clone().unwrap_or_default();
-            let title = t.ev.description.clone().or(t.ev.title.clone()).unwrap_or_else(|| kind.clone());
+            let description = t.ev.description.clone().or(t.ev.title.clone()).filter(|d| *d != kind).unwrap_or_default();
             let mut meta = Vec::new();
-            if waiting { meta.push("waiting".to_string()); }
-            if let Some(m) = &t.ev.model { meta.push(model_name(m, None)); }
+            if t.waiting() { meta.push("waiting".to_string()); }
             if let Some(n) = t.ev.tools { meta.push(format!("{n} tool{}", if n == 1 { "" } else { "s" })); }
             meta.push(elapsed(t.elapsed_ms(now)));
-            let has_lines = !t.recent_lines.is_empty();
-            let (id_log, id_stop, key_toggle) = (id.clone(), id.clone(), key.clone());
-            let row = div().id(SharedString::from(format!("agt-row-{id}"))).flex().items_center().gap_1p5().h(px(24.0)).rounded_md().cursor_pointer().hover(move |d| d.bg(c.hover))
-                .tooltip(tip("Open its output"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let id = id_log.clone();
-                    this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
-                }))
-                .child(branch(last))
-                .child(glyph)
-                .child(div().flex_shrink_0().text_color(if live { c.fg } else { c.muted }).child(kind))
-                .child(div().flex_1().min_w_0().truncate().text_color(c.subtle).child(title))
-                .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(meta.join(" · ")))
-                .when(live && !is_swarm, |d| d.child(div().id(SharedString::from(format!("agt-stop-{id}"))).flex_shrink_0().p_0p5().rounded_md().hover(move |d| d.bg(alpha(c.danger, 0.14)))
+            // The step it is on (or the last it took), also nested tool calls.
+            let step = t.recent_lines.last().cloned();
+            let (id_log, id_stop) = (id.clone(), id.clone());
+            let family = family_of(t.ev.model.as_deref());
+            let stop = (live && !is_swarm).then(|| {
+                div().id(SharedString::from(format!("agt-stop-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-stop-{id}") }).flex_shrink_0().p_0p5().rounded_md().opacity(0.6).hover(move |d| d.opacity(1.0).bg(alpha(c.danger, 0.14)))
                     .tooltip(tip("Stop this subagent"))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.send(Cmd::StopTask(id_stop.clone()), cx); }))
-                    .child(Icon::new(IconName::CircleStop).size(px(12.0)).text_color(c.danger))))
-                .when(has_lines, |d| d.child(div().id(SharedString::from(format!("agt-more-{id}"))).flex_shrink_0().p_0p5().rounded_md().hover(move |d| d.bg(c.hover))
-                    .tooltip(tip(if expanded { "Hide its recent steps" } else { "Show its recent steps" }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.toggle(&key_toggle, expanded, cx); }))
-                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.subtle))));
-            list = list.child(row);
-            // Collapsed, a running subagent (or waiting swarm worker) shows the step it's on; expanded, its last few.
-            let lines: Vec<String> = if expanded {
-                t.recent_lines.clone()
-            } else if live || (is_swarm && waiting) {
-                t.recent_lines.last().cloned().into_iter().collect()
-            } else {
-                Vec::new()
-            };
-            let k = lines.len();
-            for (j, line) in lines.into_iter().enumerate() {
-                let current = live && j + 1 == k;
-                list = list.child(div().flex().items_center().gap_1p5().h(px(20.0)).text_size(px(11.0))
-                    .child(rail(last))
-                    .child(div().w(px(13.0)).flex_shrink_0().text_color(alpha(c.subtle, 0.7)).child("·"))
-                    .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_color(if current { c.muted } else { c.subtle }).child(line)));
-            }
+                    .child(Icon::new(IconName::CircleStop).size(px(12.0)).text_color(c.danger))
+            });
+            list = list.child(
+                div().id(SharedString::from(format!("agt-row-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-row-{id}") }).w_full().flex().items_center().justify_between().gap_2().px_2().py_1p5().rounded_md()
+                    .when(i + 1 < n, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
+                    .cursor_pointer().hover(move |d| d.bg(c.hover))
+                    .tooltip(tip("Open its output"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = id_log.clone();
+                        this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
+                    }))
+                    .child(
+                        div().flex_1().min_w_0().flex().items_center().gap_2()
+                            .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(dot))
+                            .child(crate::ui::root::model_badge::calm_disc(c, family.unwrap_or(Family::Other), c.raised, 16.0))
+                            .child(
+                                div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
+                                    .child(
+                                        div().flex().items_center().gap_1p5().min_w_0()
+                                            .child(div().flex_shrink_0().max_w(relative(0.5)).truncate().text_size(px(12.5 * scale)).font_weight(FontWeight::MEDIUM).text_color(if live { c.fg } else { c.muted }).child(kind))
+                                            .child(div().flex_1().min_w_0().truncate().text_size(px(11.5 * scale)).text_color(c.subtle).child(description)),
+                                    )
+                                    .children(step.map(|line| div().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.0 * scale)).text_color(if live { c.muted } else { c.subtle }).child(line))),
+                            ),
+                    )
+                    .child(
+                        div().flex().items_center().gap_1p5().flex_shrink_0()
+                            .child(div().font_family(mono.clone()).text_size(px(10.5 * scale)).text_color(c.subtle).child(meta.join(" · ")))
+                            .children(stop)
+                            .child(Icon::new(IconName::ChevronRight).size(px(13.0)).text_color(c.subtle)),
+                    ),
+            );
         }
         let cap = (self.pane_size.height / px(1.0) * 0.35).clamp(96.0, 280.0);
-        let body = div().id("cw-agents-body").max_h(px(cap)).overflow_y_scroll().child(list);
-        Some(dock_inset(rise(div().mb_2().rounded_xl().bg(c.raised).overflow_hidden().child(head).child(body), "cw-agents", 0, 6.0), false).into_any_element())
+        wrap = wrap.child(div().id("cw-agents-body").max_h(px(cap)).overflow_y_scroll().child(list));
+        Some(dock_inset(rise(wrap, "cw-agents", 0, 6.0), false).into_any_element())
     }
 
     fn render_approval(&mut self, a: &Approval, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> AnyElement {
@@ -5138,6 +5128,67 @@ mod tests {
         let none = s.ensure_no_project_workspace();
         let chore = s.add_pane("winfer", AddPane { workspace_id: Some(none), ..Default::default() });
         assert_eq!(ask(&s, &chore), ("What should we build?".to_string(), None));
+    }
+
+    #[gpui_kit::test]
+    fn the_subagents_card_is_calm_rows_that_keep_stop_and_their_open_state(cx: &mut gpui_kit::TestAppContext) {
+        use super::{CodeView, now_ms};
+        use crate::code::protocol::TaskEv;
+        use crate::code::session::CodeModel;
+        use crate::code::state::{CodeTask, Item};
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                m.state.items.push(Item::Text { key: "t".into(), text: "Go".into(), streaming: false });
+                let agent = |id: &str, status: &str| CodeTask {
+                    ev: TaskEv { id: id.into(), agent: Some("general-purpose".into()), description: Some("Map the repo".into()), status: Some(status.into()), tools: Some(3), ..Default::default() },
+                    started_at: now_ms(),
+                    ended_at: (status != "running").then(now_ms),
+                    recent_lines: vec!["Write a.rs".into()],
+                };
+                // Finished ones show while the turn that started them runs.
+                m.state.busy = true;
+                m.state.turn_started = Some(now_ms().saturating_sub(1000));
+                m.state.tasks = vec![agent("a1", "running"), agent("a2", "done"), agent("a3", "failed")];
+                m
+            });
+            CodeView::new(model, app, window, cx)
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(vcx);
+        draw(vcx);
+        assert!(vcx.debug_bounds("cw-agents-head").is_some(), "header");
+        for id in ["agt-row-a1", "agt-row-a2", "agt-row-a3"] {
+            assert!(vcx.debug_bounds(id).is_some(), "{id}");
+        }
+        assert!(vcx.debug_bounds("agt-stop-a1").is_some(), "stop for the running one, without hovering");
+        assert!(vcx.debug_bounds("agt-stop-a2").is_none() && vcx.debug_bounds("agt-stop-a3").is_none(), "only a running one stops");
+
+        // Collapsed it stays collapsed while the agents stream on.
+        view.update(vcx, |v, cx| v.toggle("agent-tree", true, cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("agt-row-a1").is_none() && vcx.debug_bounds("cw-agents-head").is_some());
+        view.update(vcx, |v, cx| {
+            v.model.update(cx, |m, cx| {
+                m.state.tasks[0].recent_lines.push("Bash ls".into());
+                cx.notify();
+            })
+        });
+        draw(vcx);
+        assert!(vcx.debug_bounds("agt-row-a1").is_none(), "still collapsed after an update");
+        view.update(vcx, |v, cx| v.toggle("agent-tree", false, cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("agt-row-a1").is_some());
     }
 
     #[gpui_kit::test]
