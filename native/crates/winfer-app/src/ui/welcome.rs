@@ -410,7 +410,7 @@ impl Root {
 
     /// The welcome screen after a thread closed: for its workspace if that is still open, else the
     /// last used one, else no project.
-    fn show_welcome_after(&mut self, closed_ws: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn show_welcome_after(&mut self, closed_ws: Option<String>, cx: &mut Context<Self>) {
         let (ws, no_project) = welcome_workspace_after(self.state.read(cx), closed_ws);
         self.update_state(cx, |s| {
             if let Some(id) = &ws {

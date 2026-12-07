@@ -35,6 +35,8 @@ mod schedule;
 mod overlays;
 #[path = "welcome.rs"]
 mod welcome;
+#[path = "workspace_tab.rs"]
+mod workspace_tab;
 #[path = "dialogs.rs"]
 mod dialogs;
 #[path = "settings.rs"]
@@ -1532,6 +1534,52 @@ impl Root {
         )
     }
 
+    /// The workspace tab: its main part toggles the pane view, the chevron picks a workspace.
+    fn render_workspace_tab(&self, name: SharedString, active: bool, no_workspace: bool, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let keys = commands::keys_for(&Command::WorkspaceTab, self.state.read(cx));
+        let main_tip = match (active, self.welcome_showing(cx)) {
+            (true, false) => "Show the welcome screen",
+            (true, true) => "Welcome screen",
+            _ => "Show the panes of this workspace",
+        };
+        let main_tip = keys.map_or(main_tip.to_string(), |k| format!("{main_tip} ({k})"));
+        let part = move |d: Stateful<Div>| d.flex().items_center().py_1().cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
+        div()
+            .id("workspace-tab")
+            .flex()
+            .items_center()
+            .min_w_0()
+            .rounded_md()
+            .text_xs()
+            .text_color(if active { c.fg } else { c.muted })
+            .when(active, |d| d.bg(c.active))
+            .child(
+                part(div().id("tab-workspace"))
+                    .gap_1p5()
+                    .min_w_0()
+                    .pl_2p5()
+                    .pr_1p5()
+                    .rounded_l_md()
+                    .tooltip(crate::ui::code_view::tip(main_tip))
+                    .on_click(cx.listener(|this, _, _, cx| this.workspace_tab(cx)))
+                    .child(Icon::new(IconName::LayoutGrid).size(px(12.0)).flex_shrink_0())
+                    .child(div().min_w_0().max_w(px(220.0)).truncate().child(name)),
+            )
+            .child(
+                part(div().id("tab-workspace-menu"))
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded_r_md()
+                    .when(no_workspace, |d| d.opacity(0.5))
+                    .tooltip(crate::ui::code_view::tip("Switch workspace"))
+                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                        let at = e.position();
+                        this.open_workspace_tab_menu(point(at.x - px(12.0), at.y + px(18.0)), cx);
+                    }))
+                    .child(Icon::new(IconName::ChevronDown).size(px(11.0))),
+            )
+    }
+
     fn render_title_bar(&self, live_count: usize, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Room for macOS's traffic lights; elsewhere the window controls sit at the right edge.
         let mac = cfg!(target_os = "macos");
@@ -1541,7 +1589,8 @@ impl Root {
         let drag = || div().flex_1().h_full().when(cfg!(target_os = "windows"), |d| d.window_control_area(WindowControlArea::Drag));
         let s = self.state.read(cx);
         // With no workspace open the tab is just the welcome screen.
-        let name: SharedString = s.active().map_or("Workspace".to_string(), |w| w.name.clone()).into();
+        let name: SharedString = workspace_tab::tab_label(s).into();
+        let no_workspace = workspace_tab::workspace_tab_entries(s).is_empty();
         let view = s.view();
         let live_on = self.voice_on();
         let all: Vec<&Pane> = s.all_panes().collect();
@@ -1549,6 +1598,7 @@ impl Root {
         let archived = all.iter().filter(|p| p.archived).count();
         let waiting = all.iter().any(|p| !p.archived && p.status == AgentStatus::NeedsInput);
         let c = *c;
+        let workspace_tab = self.render_workspace_tab(name, workspace_tab::tab_active(&view, self.welcome.forced), no_workspace, c, cx);
         let tab = move |id: &'static str, icon: IconName, label: SharedString, active: bool| {
             div()
                 .id(id)
@@ -1588,8 +1638,8 @@ impl Root {
                     .child(drag()),
             )
             .child(
-                div().flex().items_center().gap_0p5().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_0p5()
-                    .child(tab("tab-workspace", IconName::LayoutGrid, name, view == View::Workspace).on_click(set(View::Workspace)))
+                div().flex().items_center().min_w_0().gap_0p5().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_0p5()
+                    .child(workspace_tab)
                     .child(
                         tab("tab-overview", IconName::Layers, "Overview".into(), view == View::Overview)
                             .child(div().text_size(px(10.0)).text_color(c.subtle).child(sessions.to_string()))

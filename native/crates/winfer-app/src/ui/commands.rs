@@ -70,6 +70,10 @@ pub enum Command {
     NewThread { workspace_id: Option<String> },
     /// Opens the sidebar's project filter (Lifecycle mode).
     FilterThreads,
+    /// The title bar's workspace tab: the pane view, or the welcome screen when that shows.
+    WorkspaceTab,
+    /// The popover of the workspace tab.
+    WorkspaceTabMenu,
     ToggleWorktrees,
     BrowserOpen { url: String, mode: crate::ui::browser::OpenMode },
     BrowserNewTab,
@@ -180,6 +184,7 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     add("Mod+N", None, "New thread".into(), "Workspaces", false, None, fixed(C::NewThread { workspace_id: None }));
     add("Mod+Shift+M", Some("Ctrl+Shift+Alt+M"), "Home: orchestrator for every workspace".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Home))));
     add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all workspaces".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
+    add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Workspace panes or welcome screen".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
     add("Mod+Shift+Y", Some("Ctrl+Shift+Alt+Y"), "Archived sessions".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Archive))));
     add("Mod+Shift+A", Some("Ctrl+Shift+Alt+A"), "Archive or restore pane".into(), "Panes", false, None, fixed(C::ToggleArchiveFocused));
     let overlay = |overlay| C::Overlay { overlay, provider: None };
@@ -1119,6 +1124,11 @@ impl Root {
                     self.browser.update(cx, |b, cx| b.focus_address(window, cx));
                 }
             }
+            C::WorkspaceTab => self.workspace_tab(cx),
+            C::WorkspaceTabMenu => {
+                let width = window.viewport_size().width;
+                self.open_workspace_tab_menu(point(width / 2.0 - px(60.0), px(40.0)), cx);
+            }
             C::FilterThreads => {
                 if crate::model::ThreadGrouping::read(self.state.read(cx)) != crate::model::ThreadGrouping::Lifecycle {
                     self.toast("The project filter belongs to the Lifecycle view of the sidebar", cx);
@@ -1207,7 +1217,12 @@ impl Root {
                 if next == View::Overview && cur != View::Overview {
                     self.thread_ui.prev_non_overview = Some(cur);
                 }
-                self.update_state(cx, |s| s.set_view(next));
+                if next == View::Workspace {
+                    // From the welcome screen asked for over panes too.
+                    self.open_workspace_panes(cx);
+                } else {
+                    self.update_state(cx, |s| s.set_view(next));
+                }
             }
             C::RaceResults(race) => self.open_race_results(race, cx),
             C::HandOff { pane, to } => self.continue_in(&pane, &to, cx),
