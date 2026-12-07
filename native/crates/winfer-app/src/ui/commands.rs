@@ -1239,8 +1239,12 @@ impl Root {
             });
         }
         self.update_state(cx, |s| {
-            if next.workspace_id != s.active_workspace_id {
+            let is_no_project = next.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID;
+            if !is_no_project && next.workspace_id != s.active_workspace_id {
                 s.set_active_workspace(&next.workspace_id);
+            }
+            if is_no_project {
+                s.set_view(View::Overview);
             }
             s.focus_pane(&next.id);
         });

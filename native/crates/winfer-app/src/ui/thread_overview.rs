@@ -96,13 +96,22 @@ pub fn overview_tile_ids(state: &AppState, tasks: &[HomeTask], threads: &ThreadL
 }
 
 /// Sums cached diff stats across unique worktree paths so shared worktrees aren't double-counted.
+#[cfg(test)]
 pub fn aggregate_diff_stats<'a>(paths: impl IntoIterator<Item = &'a str>, cache: &HashMap<String, DiffStats>) -> Option<DiffStats> {
+    aggregate_diff_stats_with(paths, |p| cache.get(p))
+}
+
+/// Zero-copy variant of [`aggregate_diff_stats`] taking a lookup closure.
+pub(super) fn aggregate_diff_stats_with<'a, 'b>(
+    paths: impl IntoIterator<Item = &'a str>,
+    lookup: impl Fn(&str) -> Option<&'b DiffStats>,
+) -> Option<DiffStats> {
     let mut seen = HashSet::new();
     let mut total = DiffStats::default();
     let mut any = false;
     for path in paths {
         if seen.insert(path)
-            && let Some(st) = cache.get(path)
+            && let Some(st) = lookup(path)
         {
             total.files.extend(st.files.iter().cloned());
             total.adds += st.adds;
@@ -150,8 +159,8 @@ pub(super) struct ThreadUi {
     pub tile_expanded: HashMap<String, bool>,
     /// Per-thread in-tile drilled sub-thread pane id in Overview (`task_id -> pane_id`).
     pub tile_drill: HashMap<String, String>,
-    /// Quick message input per Overview thread tile (`task_id -> (input, subscription)`).
-    tile_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
+    /// Quick message input per Overview thread tile (`task_id -> (input, subscription, last_placeholder)`).
+    tile_inputs: HashMap<String, (Entity<InputState>, Subscription, String)>,
     /// Terminal sub-thread pane id waiting to receive keyboard focus on drill-in.
     pub pending_terminal_focus: Option<String>,
     /// Last non-overview view (`Home` or `Workspace`) so `ViewTarget::Toggle` returns cleanly.
@@ -159,20 +168,18 @@ pub(super) struct ThreadUi {
 }
 
 impl Root {
-    /// Total live tile count shown in the `Overview · N` switch and title bar.
-    pub(super) fn overview_tile_count(&self, cx: &App) -> usize {
-        let threads = self.threads(cx);
-        overview_tile_ids(self.state.read(cx), &self.home.tasks, &threads).len()
+    /// Total live tile count from an already-computed `ThreadList`.
+    pub(super) fn overview_tile_count_from(&self, threads: &ThreadList, cx: &App) -> usize {
+        overview_tile_ids(self.state.read(cx), &self.home.tasks, threads).len()
     }
 
     /// Reconciles `AppState::overview.layout` against the live thread-first tile set.
     /// Safe to call during render (only mutates state when the tile set actually changed).
-    pub(super) fn sync_thread_overview(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_thread_overview(&mut self, threads: &ThreadList, cx: &mut Context<Self>) {
         if !self.home.loaded {
             return;
         }
-        let threads = self.threads(cx);
-        let ids = overview_tile_ids(self.state.read(cx), &self.home.tasks, &threads);
+        let ids = overview_tile_ids(self.state.read(cx), &self.home.tasks, threads);
         let current = self.state.read(cx).overview.layout.as_ref().map(leaves).unwrap_or_default();
         let needs_sync = ids.len() != current.len()
             || !ids.iter().all(|id| current.contains(id))
@@ -194,7 +201,7 @@ impl Root {
         self.thread_ui.diff_stats.get(&path).map(|(st, _)| st.clone())
     }
 
-    /// Cached aggregated diff stats across all distinct worktrees of `task` (pure memory read).
+    /// Cached aggregated diff stats across all distinct worktrees of `task` (pure memory read, no map clone).
     pub(super) fn cached_thread_diff(&self, task: &HomeTask, cx: &App) -> Option<DiffStats> {
         let s = self.state.read(cx);
         let mut paths: Vec<String> = task
@@ -205,8 +212,7 @@ impl Root {
         if paths.is_empty() {
             paths.extend(task.worktrees.iter().cloned());
         }
-        let map: HashMap<String, DiffStats> = self.thread_ui.diff_stats.iter().map(|(k, (v, _))| (k.clone(), v.clone())).collect();
-        aggregate_diff_stats(paths.iter().map(String::as_str), &map)
+        aggregate_diff_stats_with(paths.iter().map(String::as_str), |p| self.thread_ui.diff_stats.get(p).map(|(st, _)| st))
     }
 
     /// Background tick: refreshes cached worktree diff stats without blocking the render path.
@@ -273,15 +279,19 @@ impl Root {
         }
     }
 
-    /// Ensures a quick message input exists for an Overview thread tile and updates its placeholder.
+    /// Ensures a quick message input exists for an Overview thread tile and updates its placeholder
+    /// only when it actually changed (avoiding redundant per-frame `InputState` notifications).
     fn tile_input(&mut self, task_id: &str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
-        if let Some((input, _)) = self.thread_ui.tile_inputs.get(task_id) {
+        if let Some((input, _, last_ph)) = self.thread_ui.tile_inputs.get_mut(task_id) {
             let input = input.clone();
-            input.update(cx, |s, cx| s.set_placeholder(placeholder.to_string(), window, cx));
+            if last_ph != placeholder {
+                *last_ph = placeholder.to_string();
+                input.update(cx, |s, cx| s.set_placeholder(placeholder.to_string(), window, cx));
+            }
             return input;
         }
         let ph = placeholder.to_string();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph.clone()));
         let tid = task_id.to_string();
         let sub = cx.subscribe_in(&input, window, move |this, state, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -292,7 +302,7 @@ impl Root {
                 }
             }
         });
-        self.thread_ui.tile_inputs.insert(task_id.to_string(), (input.clone(), sub));
+        self.thread_ui.tile_inputs.insert(task_id.to_string(), (input.clone(), sub, ph));
         input
     }
 
@@ -339,9 +349,8 @@ impl Root {
     }
 
     /// Stage header rendered above the Overview tile grid (matches Home header's `Chat | Overview` switch).
-    pub(super) fn render_overview_header(&self, c: &Colors, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_overview_header(&self, live_count: usize, c: &Colors, cx: &mut Context<Self>) -> Div {
         let c = *c;
-        let live_count = self.overview_tile_count(cx);
         let title = div()
             .flex()
             .items_center()
@@ -403,10 +412,12 @@ impl Root {
     }
 
     /// Renders a single Overview tile for a thread (`"thread:<task_id>"`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_thread_tile(
         &mut self,
         tile_id: &str,
         task_id: &str,
+        threads: &ThreadList,
         index: usize,
         zoomed: bool,
         bounds: Bounds<Pixels>,
@@ -416,7 +427,6 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let task = self.task(task_id)?.clone();
-        let threads = self.threads(cx);
         let item = threads.find(&ThreadId::Task(task_id.to_string()))?.clone();
         let c = *c;
         let mono = crate::fonts::mono(cx);
@@ -1013,10 +1023,11 @@ impl Root {
     ) -> Div {
         let mut row = div().flex().items_center().gap_1().flex_shrink_0();
         match action {
-            SubThreadActionKind::QuickAnswer { options } => {
+            SubThreadActionKind::QuickAnswer { ask_key, options } => {
                 let take = if compact { 1 } else { 2 };
                 for (oi, opt) in options.iter().take(take).enumerate() {
                     let pid = pane_id.to_string();
+                    let expected_key = ask_key.clone();
                     let ans = opt.clone();
                     let primary = oi == 0;
                     row = row.child(
@@ -1039,14 +1050,15 @@ impl Root {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.answer_sub_thread(&pid, &ans, window, cx);
+                                this.answer_sub_thread(&pid, &expected_key, &ans, window, cx);
                             }))
                             .child(compact_option_label(opt)),
                     );
                 }
             }
-            SubThreadActionKind::Approve => {
+            SubThreadActionKind::Approve { approval_id } => {
                 let pid = pane_id.to_string();
+                let expected_id = approval_id.clone();
                 row = row.child(
                     div()
                         .id(SharedString::from(format!("ov-appr-{pane_id}")))
@@ -1064,7 +1076,7 @@ impl Root {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.approve_sub_thread(&pid, window, cx);
+                            this.approve_sub_thread(&pid, &expected_id, window, cx);
                         }))
                         .child("Approve"),
                 );

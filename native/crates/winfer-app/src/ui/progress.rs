@@ -113,8 +113,9 @@ impl Root {
             }
             self.name_session(id, task, title, cx);
         }
-        // Grouped by task, Home's open tasks get a short name for their sidebar row.
-        if by_task {
+        // Threads-first sidebar always lists Home's open tasks, so give each a short name regardless
+        // of any legacy `ui.sidebar.grouping = "agents"` value left over from before upgrade.
+        {
             let due: Vec<(String, String)> = self.home.tasks.iter().filter(|t| t.stage.open() && t.name.is_empty() && !self.progress_ui.named_tasks.contains(&t.id)).map(|t| (t.id.clone(), t.goal.clone())).collect();
             for (id, goal) in due {
                 self.progress_ui.named_tasks.insert(id.clone());

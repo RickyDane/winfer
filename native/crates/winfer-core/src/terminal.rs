@@ -692,8 +692,11 @@ pub struct SpawnSettings {
 
 impl SpawnSettings {
     pub fn of(state: &crate::model::AppState, pane: &Pane) -> Self {
+        // Standalone "No project" chores run directly in `~` without worktree isolation:
+        // never inherit global `auto_approve` flags (`--dangerously-skip-permissions`, `--yolo`).
+        let no_project = pane.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID;
         Self {
-            auto_approve: state.auto_approve.contains(&pane.provider),
+            auto_approve: !no_project && state.auto_approve.contains(&pane.provider),
             system_prompt: state.system_prompt_of(),
             // Codex CLI panes follow Settings → WinferCode → Lean setup → Codex.
             lean: pane.provider == "codex" && winfer_backend::harness::config::Config::load().lean_codex,
@@ -915,5 +918,22 @@ mod tests {
         session.write_remote("{\"type\":\"answer\",\"id\":\"q1\",\"answers\":[\"Yes\"]}\n", "peer-a");
         let text = String::from_utf8(seen.lock().clone()).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(text.trim()).unwrap(), json!({"type": "answered", "id": "q1"}));
+    }
+
+    #[test]
+    fn no_project_panes_never_inherit_global_auto_approve() {
+        let mut s = crate::model::AppState::new();
+        s.hydrate(json!({ "workspaces": [], "ui": null }));
+        s.auto_approve = vec!["claude".into(), "winfer".into(), "codex".into()];
+        let ws_id = s.workspaces[0].id.clone();
+        let np_id = s.ensure_no_project_workspace();
+
+        let proj_pane = s.add_pane("claude", crate::model::AddPane { workspace_id: Some(ws_id), ..Default::default() });
+        let chore_pane = s.add_pane("claude", crate::model::AddPane { workspace_id: Some(np_id.clone()), headless: true, worktree: Some(false), ..Default::default() });
+        let winfer_chore = s.add_pane("winfer", crate::model::AddPane { workspace_id: Some(np_id), headless: true, worktree: Some(false), ..Default::default() });
+
+        assert!(SpawnSettings::of(&s, s.pane(&proj_pane).unwrap()).auto_approve);
+        assert!(!SpawnSettings::of(&s, s.pane(&chore_pane).unwrap()).auto_approve);
+        assert!(!SpawnSettings::of(&s, s.pane(&winfer_chore).unwrap()).auto_approve);
     }
 }

@@ -11,7 +11,7 @@ use super::model_badge::{self, Family};
 use super::sidebar::monogram_tile;
 use super::threads::{SubThread, ThreadItem, sub_thread_summary};
 use super::*;
-use crate::code::protocol::Approval;
+use crate::code::protocol::{Approval, Cmd, Decision};
 use crate::model::{AgentStatus, View};
 use crate::ui::code_view::{Env, spinner};
 use gpui_kit::component::tooltip::Tooltip;
@@ -23,18 +23,19 @@ use winfer_core::question::Asked;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubThreadEvent {
     Drill { task_id: String, pane_id: String },
-    Approve { pane_id: String },
-    Answer { pane_id: String, answer: String },
+    Approve { pane_id: String, approval_id: String },
+    Answer { pane_id: String, ask_key: String, answer: String },
 }
 
 /// Inline action offered on a sub-thread row when it is waiting for the user.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SubThreadActionKind {
-    /// Single-select question with short option buttons answered in place.
-    QuickAnswer { options: Vec<String> },
-    /// Non-destructive permission request approved in place on explicit click.
-    Approve,
-    /// Destructive request, multi-question, multi-select, or free-text prompt: drill in for normal confirmation.
+    /// Single-select question with short option buttons answered in place (bound to `ask_key`).
+    QuickAnswer { ask_key: String, options: Vec<String> },
+    /// Non-destructive structured permission request approved in place (bound to `approval_id`).
+    Approve { approval_id: String },
+    /// Destructive request, terminal prompt without structured approval, multi-question, multi-select,
+    /// or free-text prompt: drill in for normal confirmation.
     ReviewInSubThread { label: &'static str },
 }
 
@@ -139,12 +140,34 @@ pub fn visible_sub_threads<'a>(mode: TaskMode, sub_threads: &'a [SubThread], mai
     }
 }
 
-/// Whether a permission approval is destructive/disruptive and must keep its normal full confirmation.
+/// Extracts the bare tool name from MCP display/qualified names
+/// (e.g. `"winfer · merge_worktree"`, `"mcp__winfer__merge_worktree"`, `"winfer/merge_worktree"`).
+fn normalized_tool_name(tool: &str) -> String {
+    let lower = tool.trim().to_lowercase();
+    let tail = lower
+        .rsplit(" · ")
+        .next()
+        .unwrap_or(&lower)
+        .rsplit('/')
+        .next()
+        .unwrap_or(&lower)
+        .rsplit("__")
+        .next()
+        .unwrap_or(&lower)
+        .trim();
+    tail.to_string()
+}
+
+/// Whether a permission approval is destructive/disruptive/opaque and must keep its normal full confirmation.
 pub fn is_destructive_approval(approval: &Approval) -> bool {
     if !approval.questions.is_empty() {
         return false;
     }
-    let tool = approval.tool.to_lowercase();
+    if approval.plan_file.is_some() {
+        return true;
+    }
+    let tool_raw = approval.tool.trim().to_lowercase();
+    let tool = normalized_tool_name(&approval.tool);
     const DESTRUCTIVE_TOOLS: &[&str] = &[
         "merge_worktree",
         "discard_worktree",
@@ -152,20 +175,64 @@ pub fn is_destructive_approval(approval: &Approval) -> bool {
         "close_all_panes",
         "interrupt_all",
         "update_app",
+        "update_server",
         "delete_file",
         "remove_file",
         "rm",
+        "remove_workspace",
+        "remove_remote_workspace",
+        "review_action",
+        "remote_pane_action",
+        "exitplanmode",
+        "exit_plan_mode",
+        "permissions",
+        "confirm",
     ];
-    if DESTRUCTIVE_TOOLS.iter().any(|t| tool == *t || tool.ends_with(&format!("_{t}")) || tool.ends_with(&format!("/{t}"))) {
+    if DESTRUCTIVE_TOOLS.iter().any(|t| {
+        tool == *t
+            || tool_raw == *t
+            || tool.ends_with(&format!("_{t}"))
+            || tool_raw.ends_with(&format!("_{t}"))
+            || tool_raw.ends_with(&format!("/{t}"))
+            || tool_raw.ends_with(&format!(" {t}"))
+    }) {
         return true;
     }
-    let is_shell_tool = ["bash", "shell", "command", "exec", "terminal", "run_command"]
-        .iter()
-        .any(|k| tool.contains(k));
+
+    // Collect any explicit command strings from structured tool input (e.g. Bash/bg/run_with_secrets).
+    let mut input_cmds: Vec<&str> = Vec::new();
+    if let Some(obj) = approval.input.as_ref().and_then(serde_json::Value::as_object) {
+        for key in ["command", "cmd", "script", "text"] {
+            if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                input_cmds.push(s);
+            }
+        }
+    }
+
+    let is_shell_tool = matches!(tool.as_str(), "sh" | "zsh" | "bg" | "run_with_secrets" | "send_to_pane")
+        || ["bash", "shell", "command", "exec", "terminal", "run_command", "powershell", "pwsh"]
+            .iter()
+            .any(|k| tool.contains(k) || tool_raw.contains(k));
+
     if is_shell_tool {
-        for text in [&approval.title, &approval.detail] {
+        let mut inspected = false;
+        for text in input_cmds.iter().copied().chain([approval.title.as_str(), approval.detail.as_str()]) {
             let trimmed = text.trim();
-            if !trimmed.is_empty() && classify_shell(trimmed).0.rank() >= ActionClass::Disruptive.rank() {
+            if !trimmed.is_empty() {
+                inspected = true;
+                if classify_shell(trimmed).0.rank() >= ActionClass::Disruptive.rank() {
+                    return true;
+                }
+            }
+        }
+        // Fail closed if a shell-executing approval carries no inspectable command text.
+        if !inspected {
+            return true;
+        }
+    } else {
+        // Even for non-shell-named tools, classify any embedded command/cmd/script payload.
+        for text in input_cmds {
+            if classify_shell(text).0.rank() >= ActionClass::Disruptive.rank() {
                 return true;
             }
         }
@@ -173,41 +240,57 @@ pub fn is_destructive_approval(approval: &Approval) -> bool {
     false
 }
 
+/// Stable fingerprint for a live `PaneAsk` so clicking an inline QuickAnswer button can verify
+/// the question hasn't changed or resolved between render and click.
+pub(super) fn pane_ask_key(ask: &super::answer::PaneAsk) -> String {
+    match &ask.via {
+        Via::Chat(aid, prior) => format!("chat:{aid}:{}", prior.len()),
+        Via::Tool(call) => format!("tool:{call}:{}", ask.asked.len()),
+        Via::Picker(picker) => {
+            let opts: Vec<&str> = picker.asked.options.iter().map(|(l, _)| l.as_str()).collect();
+            format!("picker:{}:{}", picker.asked.question, opts.join("|"))
+        }
+        Via::Unsupported => "unsupported".to_string(),
+    }
+}
+
 /// Decides what inline action (if any) a sub-thread row offers when waiting for the user.
-/// Never auto-approves; destructive requests always route to drill-in confirmation.
+/// Never auto-approves; destructive requests, opaque terminal prompts, and unidentifiable
+/// approvals always route to drill-in confirmation.
 pub fn inline_ask_plan(
     approval: Option<&Approval>,
-    asked: Option<&[Asked]>,
+    asked: Option<(&str, &[Asked])>,
     unsupported_picker: bool,
     pane_needs_input: bool,
 ) -> Option<SubThreadActionKind> {
     if unsupported_picker {
         return Some(SubThreadActionKind::ReviewInSubThread { label: "Answer" });
     }
-    if let Some(questions) = asked
+    if let Some((ask_key, questions)) = asked
         && !questions.is_empty()
     {
-        if questions.len() == 1 && !questions[0].multi && !questions[0].options.is_empty() {
+        if !ask_key.is_empty() && questions.len() == 1 && !questions[0].multi && !questions[0].options.is_empty() {
             let options = questions[0].options.iter().take(2).map(|(label, _)| label.clone()).collect();
-            return Some(SubThreadActionKind::QuickAnswer { options });
+            return Some(SubThreadActionKind::QuickAnswer { ask_key: ask_key.to_string(), options });
         }
         return Some(SubThreadActionKind::ReviewInSubThread { label: "Answer" });
     }
     if let Some(a) = approval {
         if !a.questions.is_empty() {
-            if a.questions.len() == 1 && !a.questions[0].multi && !a.questions[0].options.is_empty() {
+            if !a.id.is_empty() && a.questions.len() == 1 && !a.questions[0].multi && !a.questions[0].options.is_empty() {
                 let options = a.questions[0].options.iter().take(2).map(|o| o.label.clone()).collect();
-                return Some(SubThreadActionKind::QuickAnswer { options });
+                return Some(SubThreadActionKind::QuickAnswer { ask_key: format!("chat:{}:0", a.id), options });
             }
             return Some(SubThreadActionKind::ReviewInSubThread { label: "Answer" });
         }
-        if is_destructive_approval(a) {
+        if a.id.is_empty() || is_destructive_approval(a) {
             return Some(SubThreadActionKind::ReviewInSubThread { label: "Review" });
         }
-        return Some(SubThreadActionKind::Approve);
+        return Some(SubThreadActionKind::Approve { approval_id: a.id.clone() });
     }
     if pane_needs_input {
-        return Some(SubThreadActionKind::Approve);
+        // Unstructured terminal/CLI prompt: we cannot inspect whether it is destructive, so drill in.
+        return Some(SubThreadActionKind::ReviewInSubThread { label: "Review" });
     }
     None
 }
@@ -385,10 +468,11 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
 
             if let Some(act) = &row.action {
                 match act {
-                    SubThreadActionKind::QuickAnswer { options } => {
+                    SubThreadActionKind::QuickAnswer { ask_key, options } => {
                         for (oi, opt) in options.iter().enumerate() {
                             let v = env.view.clone();
                             let pane = row.pane_id.clone();
+                            let expected_key = ask_key.clone();
                             let ans = opt.clone();
                             let primary = oi == 0;
                             actions = actions.child(
@@ -412,16 +496,21 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         let _ = v.update(cx, |_, cx| {
-                                            cx.emit(SubThreadEvent::Answer { pane_id: pane.clone(), answer: ans.clone() });
+                                            cx.emit(SubThreadEvent::Answer {
+                                                pane_id: pane.clone(),
+                                                ask_key: expected_key.clone(),
+                                                answer: ans.clone(),
+                                            });
                                         });
                                     })
                                     .child(compact_option_label(opt)),
                             );
                         }
                     }
-                    SubThreadActionKind::Approve => {
+                    SubThreadActionKind::Approve { approval_id } => {
                         let v = env.view.clone();
                         let pane = row.pane_id.clone();
+                        let expected_id = approval_id.clone();
                         actions = actions.child(
                             div()
                                 .id(SharedString::from(format!("{key}-appr-{i}")))
@@ -441,7 +530,10 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     let _ = v.update(cx, |_, cx| {
-                                        cx.emit(SubThreadEvent::Approve { pane_id: pane.clone() });
+                                        cx.emit(SubThreadEvent::Approve {
+                                            pane_id: pane.clone(),
+                                            approval_id: expected_id.clone(),
+                                        });
                                     });
                                 })
                                 .child("Approve"),
@@ -613,9 +705,13 @@ impl Root {
             .and_then(|m| m.read(cx).state.approvals.first().cloned());
         let ask = self.pane_asks(pane_id, cx);
         let unsupported = ask.as_ref().is_some_and(|a| matches!(a.via, Via::Unsupported));
-        let asked_slice = ask.as_ref().map(|a| a.asked.as_slice());
+        let ask_key = ask.as_ref().map(pane_ask_key);
+        let asked_pair = ask
+            .as_ref()
+            .zip(ask_key.as_deref())
+            .map(|(a, key)| (key, a.asked.as_slice()));
         let needs_input = self.state.read(cx).pane(pane_id).is_some_and(|p| p.status == AgentStatus::NeedsInput);
-        inline_ask_plan(approval.as_ref(), asked_slice, unsupported, needs_input)
+        inline_ask_plan(approval.as_ref(), asked_pair, unsupported, needs_input)
     }
 
     /// Builds the `SubThreadsCard` for a task's Main chat (returns `None` when it has 0 visible sub-threads).
@@ -671,11 +767,11 @@ impl Root {
             SubThreadEvent::Drill { task_id, pane_id } => {
                 self.drill_into_sub_thread(&task_id, &pane_id, cx);
             }
-            SubThreadEvent::Approve { pane_id } => {
-                self.approve_sub_thread(&pane_id, window, cx);
+            SubThreadEvent::Approve { pane_id, approval_id } => {
+                self.approve_sub_thread(&pane_id, &approval_id, window, cx);
             }
-            SubThreadEvent::Answer { pane_id, answer } => {
-                self.answer_sub_thread(&pane_id, &answer, window, cx);
+            SubThreadEvent::Answer { pane_id, ask_key, answer } => {
+                self.answer_sub_thread(&pane_id, &ask_key, &answer, window, cx);
             }
         }
     }
@@ -692,22 +788,52 @@ impl Root {
         }
     }
 
-    /// Approves a sub-thread's non-destructive permission request through the standard `Command::Approve` path.
-    pub(super) fn approve_sub_thread(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Double-check destructive guard right at execution time too.
-        if let Some(a) = self.code_models.get(pane_id).and_then(|m| m.read(cx).state.approvals.first().cloned())
-            && is_destructive_approval(&a)
-        {
+    /// Approves the exact non-destructive structured approval (`approval_id`) on `pane_id`.
+    /// Verifies at execution time that the pending approval still matches `approval_id`, is not a
+    /// question, and is not destructive; never falls through to blind PTY approval.
+    pub(super) fn approve_sub_thread(&mut self, pane_id: &str, approval_id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.code_models.get(pane_id).cloned() else {
+            self.toast("That request is no longer active.", cx);
+            return;
+        };
+        let Some(current) = model.read(cx).state.approvals.first().cloned() else {
+            self.toast("That request was already resolved.", cx);
+            return;
+        };
+        if current.id != approval_id || !current.questions.is_empty() {
+            self.toast("That request changed — open the sub-thread to review.", cx);
+            cx.notify();
+            return;
+        }
+        if is_destructive_approval(&current) {
             if let Some(tid) = self.home.tasks.iter().find(|t| t.panes.iter().any(|p| p == pane_id)).map(|t| t.id.clone()) {
                 self.drill_into_sub_thread(&tid, pane_id, cx);
             }
             return;
         }
-        self.execute(Command::Approve(PaneRef::Id(pane_id.to_string())), window, cx);
+        model.update(cx, |m, cx| m.send(Cmd::Approve { id: current.id.clone(), decision: Decision::Allow }, cx));
+        if let Some(pane) = self.state.read(cx).pane(pane_id).cloned() {
+            let label = self.pane_label(pane_id, cx);
+            let what = if current.title.is_empty() { current.tool.clone() } else { current.title.clone() };
+            let line = if what.is_empty() {
+                format!("Approved {label}'s request")
+            } else {
+                format!("Approved {label}: {what}")
+            };
+            self.update_state(cx, |s| s.log_activity(&pane.workspace_id, line, Some(pane.provider.clone())));
+        }
+        cx.notify();
     }
 
-    /// Answers a sub-thread's single-choice question directly on behalf of the user.
-    pub(super) fn answer_sub_thread(&mut self, pane_id: &str, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Answers a sub-thread's single-choice question directly on behalf of the user after verifying
+    /// the live question still matches `ask_key` (never submits a stale click to a different prompt).
+    pub(super) fn answer_sub_thread(&mut self, pane_id: &str, ask_key: &str, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let current_key = self.pane_asks(pane_id, cx).map(|a| pane_ask_key(&a));
+        if current_key.as_deref() != Some(ask_key) {
+            self.toast("That question already changed — open the sub-thread to review.", cx);
+            cx.notify();
+            return;
+        }
         let payload = serde_json::json!([answer]);
         if let Err(e) = self.answer_pane_by_user(pane_id, &payload, window, cx) {
             self.toast(e, cx);
@@ -1142,10 +1268,13 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn inline_ask_routing_preserves_destructive_confirmations_and_quick_answers() {
-        // Non-destructive read/test tool approval -> inline Approve.
+        // Non-destructive read/test tool approval -> inline Approve bound to exact approval id.
         let safe_shell = approval("bash", "cargo test -p winfer-core", vec![]);
         assert!(!is_destructive_approval(&safe_shell));
-        assert_eq!(inline_ask_plan(Some(&safe_shell), None, false, false), Some(SubThreadActionKind::Approve));
+        assert_eq!(
+            inline_ask_plan(Some(&safe_shell), None, false, false),
+            Some(SubThreadActionKind::Approve { approval_id: "a1".into() })
+        );
 
         // Destructive shell command -> MUST keep full confirmation (ReviewInSubThread, never inline Approve).
         let rm_rf = approval("bash", "rm -rf ./target", vec![]);
@@ -1158,15 +1287,54 @@ mod tests {
         let force_push = approval("bash", "git push --force origin main", vec![]);
         assert!(is_destructive_approval(&force_push));
 
-        // Destructive winfer tool -> ReviewInSubThread.
-        let merge = approval("merge_worktree", "Merge feat/x", vec![]);
-        assert!(is_destructive_approval(&merge));
+        // Destructive command hidden in `approval.input["command"]` behind a benign title MUST be caught!
+        let mut hidden_rm = approval("Bash", "Clean build artifacts", vec![]);
+        hidden_rm.input = Some(serde_json::json!({ "command": "rm -rf /tmp/prod", "description": "Clean build artifacts" }));
+        assert!(is_destructive_approval(&hidden_rm));
         assert_eq!(
-            inline_ask_plan(Some(&merge), None, false, false),
+            inline_ask_plan(Some(&hidden_rm), None, false, false),
             Some(SubThreadActionKind::ReviewInSubThread { label: "Review" })
         );
 
-        // Single-select question with options -> QuickAnswer with up to 2 options.
+        // Background shell (`winfer · bg`) with destructive command in `input["cmd"]` MUST be caught!
+        let mut bg_rm = approval("winfer · bg", "Start cleanup", vec![]);
+        bg_rm.input = Some(serde_json::json!({ "action": "start", "cmd": "git push --force origin main" }));
+        assert!(is_destructive_approval(&bg_rm));
+
+        // Empty/uninspectable shell command fails closed.
+        let empty_bash = approval("Bash", "", vec![]);
+        assert!(is_destructive_approval(&empty_bash));
+
+        // Destructive winfer tools (raw or MCP display-formatted `"winfer · …"`) -> ReviewInSubThread.
+        for tool in ["merge_worktree", "winfer · merge_worktree", "mcp__winfer__discard_worktree", "winfer · close_pane", "Permissions", "Confirm"] {
+            let a = approval(tool, "Proceed", vec![]);
+            assert!(is_destructive_approval(&a), "expected destructive/review-only for {tool}");
+            assert_eq!(
+                inline_ask_plan(Some(&a), None, false, false),
+                Some(SubThreadActionKind::ReviewInSubThread { label: "Review" })
+            );
+        }
+
+        // Plan hand-over requires review, never blind one-click approve.
+        let mut plan = approval("ExitPlanMode", "Ready to implement", vec![]);
+        plan.plan_file = Some("/tmp/plan.md".into());
+        assert!(is_destructive_approval(&plan));
+
+        // Unstructured terminal `NeedsInput` (no Approval, no Asked) MUST drill in, NEVER blind Approve!
+        assert_eq!(
+            inline_ask_plan(None, None, false, true),
+            Some(SubThreadActionKind::ReviewInSubThread { label: "Review" })
+        );
+
+        // Approval without an id cannot be bound safely -> ReviewInSubThread.
+        let mut no_id = approval("Read", "src/main.rs", vec![]);
+        no_id.id.clear();
+        assert_eq!(
+            inline_ask_plan(Some(&no_id), None, false, true),
+            Some(SubThreadActionKind::ReviewInSubThread { label: "Review" })
+        );
+
+        // Single-select question with options -> QuickAnswer bound to ask_key with up to 2 options.
         let asked = vec![Asked {
             header: "Models".into(),
             question: "Include local?".into(),
@@ -1178,14 +1346,17 @@ mod tests {
             multi: false,
         }];
         assert_eq!(
-            inline_ask_plan(None, Some(&asked), false, true),
-            Some(SubThreadActionKind::QuickAnswer { options: vec!["Signed-in only".into(), "Include local".into()] })
+            inline_ask_plan(None, Some(("chat:q1:0", &asked)), false, true),
+            Some(SubThreadActionKind::QuickAnswer {
+                ask_key: "chat:q1:0".into(),
+                options: vec!["Signed-in only".into(), "Include local".into()],
+            })
         );
 
         // Multi-select question -> drill in to answer.
         let multi = vec![Asked { header: "H".into(), question: "Pick".into(), options: vec![("A".into(), "".into())], multi: true }];
         assert_eq!(
-            inline_ask_plan(None, Some(&multi), false, true),
+            inline_ask_plan(None, Some(("chat:q2:0", &multi)), false, true),
             Some(SubThreadActionKind::ReviewInSubThread { label: "Answer" })
         );
 

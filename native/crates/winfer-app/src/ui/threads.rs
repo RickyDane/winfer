@@ -246,8 +246,13 @@ impl ThreadList {
                 if let Some(ws) = workspace.filter(|w| !w.is_empty()) {
                     let matches_ws = if ws == crate::model::NO_PROJECT_WORKSPACE_ID {
                         t.is_no_project()
+                    } else if let Some(remote_spec) = ws.strip_prefix("remote:") {
+                        t.remote_machine
+                            .as_deref()
+                            .is_some_and(|m| format!("{m}/{}", t.workspace).eq_ignore_ascii_case(remote_spec))
                     } else {
-                        t.workspace_id.as_deref() == Some(ws) || t.workspace.eq_ignore_ascii_case(ws)
+                        t.workspace_id.as_deref() == Some(ws)
+                            || (t.remote_machine.is_none() && t.workspace.eq_ignore_ascii_case(ws))
                     };
                     if !matches_ws {
                         return false;
@@ -581,16 +586,18 @@ pub fn build_threads(
         ));
     }
 
-    // Stable ordering: live before settled; within live, Ready/Working sorted by updated desc
-    // (standalone panes keep their workspace order after timestamped tasks); settled newest first.
+    // Stable ordering: live before settled; within Working, threads needing the user come first;
+    // then newest updated first (standalone panes keep their workspace order after timestamped tasks).
     items.sort_by(|a, b| {
         let rank = |bkt: LifecycleBucket| match bkt {
             LifecycleBucket::Ready => 0,
             LifecycleBucket::Working => 1,
             LifecycleBucket::Settled => 2,
         };
+        let urgent = |t: &ThreadItem| u8::from(!t.status.needs_you());
         rank(a.bucket)
             .cmp(&rank(b.bucket))
+            .then_with(|| urgent(a).cmp(&urgent(b)))
             .then_with(|| b.updated.cmp(&a.updated))
     });
 
@@ -634,11 +641,16 @@ pub fn workspace_chips(state: &AppState, threads: &ThreadList) -> Vec<WorkspaceC
             has_no_project = true;
             continue;
         }
-        let key = item.workspace_id.clone().unwrap_or_else(|| item.workspace.clone());
+        let (key, label) = if let Some(machine) = item.remote_machine.as_deref() {
+            let full = format!("{machine}/{}", item.workspace);
+            (format!("remote:{full}"), full)
+        } else {
+            (item.workspace_id.clone().unwrap_or_else(|| item.workspace.clone()), item.workspace.clone())
+        };
         if !key.is_empty() && seen.insert(key.clone()) {
             chips.push(WorkspaceChip {
                 key: Some(key),
-                label: item.workspace.clone(),
+                label,
                 local_workspace_id: None,
                 is_no_project: false,
             });
@@ -1109,10 +1121,10 @@ mod tests {
         // Badge count: only t-chore needs you (t-done is settled).
         assert_eq!(list.needs_you_count(), 1);
 
-        // Chips order: All, local user workspaces (winfer, MARGO), remote workspace (atlas), No project last.
+        // Chips order: All, local user workspaces (winfer, MARGO), remote workspace (win-pc/atlas), No project last.
         let chips = workspace_chips(&s, &list);
         let labels: Vec<&str> = chips.iter().map(|c| c.label.as_str()).collect();
-        assert_eq!(labels, vec!["All", "winfer", "MARGO", "atlas", "No project"]);
+        assert_eq!(labels, vec!["All", "winfer", "MARGO", "win-pc/atlas", "No project"]);
         assert!(chips.last().unwrap().is_no_project);
 
         // Lifecycle sections: All vs No project chip vs search.
@@ -1141,5 +1153,35 @@ mod tests {
         assert_eq!(search_ws.len(), 1);
         assert!(search_ws[0].is_no_project);
         assert!(search_settled.is_empty());
+    }
+
+    #[test]
+    fn needs_you_sorts_first_in_working_and_remote_chip_never_collides_with_local_workspace() {
+        let (mut s, ws1, _ws2) = make_state();
+        let waiting_pane = s.add_pane("claude", AddPane { workspace_id: Some(ws1.clone()), ..Default::default() });
+        s.pane_mut(&waiting_pane).unwrap().status = AgentStatus::NeedsInput;
+
+        let working_task = task("t-work", 1, Some(&ws1), "winfer", TaskMode::Fork, Stage::Running, vec![], 9999);
+        let mut remote_same_name = task("t-rem-winfer", 2, None, "mac-studio/winfer", TaskMode::Remote, Stage::Running, vec![], 5000);
+        remote_same_name.machine = Some("peer-1".into());
+        let mut rt = HashMap::new();
+        rt.insert("t-work".into(), TaskRuntime { working: true, ..Default::default() });
+        rt.insert("t-rem-winfer".into(), TaskRuntime { working: true, remote_machine: Some("mac-studio".into()), ..Default::default() });
+
+        let list = build_threads(&s, &[working_task, remote_same_name], &rt, 10000);
+        let working = lifecycle_sections(&list, "", None).working;
+        // Standalone pane needing input (updated=0) still sorts ahead of newer working tasks!
+        assert_eq!(working[0].id, ThreadId::Pane(waiting_pane));
+        assert!(working[0].status.needs_you());
+
+        // Remote chip for `mac-studio/winfer` stays distinct from local `winfer` chip.
+        let chips = workspace_chips(&s, &list);
+        let rem_chip = chips.iter().find(|c| c.label == "mac-studio/winfer").expect("distinct remote chip");
+        let rem_only = lifecycle_sections(&list, "", rem_chip.key.as_deref()).working;
+        assert_eq!(rem_only.len(), 1);
+        assert_eq!(rem_only[0].id, ThreadId::Task("t-rem-winfer".into()));
+
+        let local_only = lifecycle_sections(&list, "", Some(&ws1)).working;
+        assert!(local_only.iter().all(|t| t.remote_machine.is_none()));
     }
 }

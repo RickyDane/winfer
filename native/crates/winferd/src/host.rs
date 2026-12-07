@@ -1057,7 +1057,7 @@ impl Host {
                         format!("{} · {kind} · {}", p.name, p.link.via.map_or("offline".to_string(), |v| format!("online ({v})")))
                     })
                     .collect();
-                let here = self.with_state(|s| s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", "));
+                let here = self.with_state(|s| s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", "));
                 let me = format!("You're on {} (server, this machine; workspaces: {here}). Its files and commands are yours directly; the machines below only through these tools:", connect.status().name);
                 Ok(if rows.is_empty() { format!("{me}\nNo paired machines.") } else { format!("{me}\n{}", rows.join("\n")) })
             }
@@ -1368,13 +1368,17 @@ pub(crate) fn write_chat(pane_id: &str, cmd: &Cmd) {
 /// The workspace another machine's spawn_agent starts in (its id): the one named, else the
 /// first. Never a new one.
 fn spawn_workspace(s: &AppState, name: Option<&str>) -> Result<String, String> {
+    let mut user = s.workspaces.iter().filter(|w| w.is_user_workspace());
     let found = match name.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => s.workspaces.iter().find(|w| w.name.eq_ignore_ascii_case(n)),
-        None => s.workspaces.first(),
+        Some(n) => user.find(|w| w.name.eq_ignore_ascii_case(n)),
+        None => user.next(),
     };
-    found.map(|w| w.id.clone()).ok_or_else(|| match name {
-        _ if s.workspaces.is_empty() => "No workspace is open on this server: open one with new_remote_workspace.".to_string(),
-        n => format!("No workspace “{}” here. Workspaces: {}.", n.unwrap_or_default(), s.workspaces.iter().map(|w| w.name.clone()).collect::<Vec<_>>().join(", ")),
+    found.map(|w| w.id.clone()).ok_or_else(|| {
+        let names: Vec<&str> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.as_str()).collect();
+        match name {
+            _ if names.is_empty() => "No workspace is open on this server: open one with new_remote_workspace.".to_string(),
+            n => format!("No workspace “{}” here. Workspaces: {}.", n.unwrap_or_default(), names.join(", ")),
+        }
     })
 }
 
@@ -1501,6 +1505,19 @@ mod tests {
         assert!(!s.pane(&pane_id).unwrap().archived);
         assert_eq!(Host::pane_json(&s, s.pane(&pane_id).unwrap())["archived"], false);
         assert!(!apply_archive(&mut s, "missing-pane", false));
+    }
+
+    #[test]
+    fn spawn_workspace_ignores_hidden_no_project_workspace() {
+        let mut s = AppState::default();
+        s.ensure_no_project_workspace();
+        assert!(spawn_workspace(&s, None).is_err());
+        assert!(spawn_workspace(&s, Some(winfer_core::model::NO_PROJECT_LABEL)).is_err());
+
+        let api = s.workspace_for_folder("/srv/api", "api");
+        assert_eq!(spawn_workspace(&s, None).as_deref(), Ok(api.as_str()));
+        assert_eq!(spawn_workspace(&s, Some("api")).as_deref(), Ok(api.as_str()));
+        assert!(spawn_workspace(&s, Some(winfer_core::model::NO_PROJECT_LABEL)).is_err());
     }
 }
 

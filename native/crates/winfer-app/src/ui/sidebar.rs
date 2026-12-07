@@ -1080,6 +1080,22 @@ impl Root {
 
         let click_kind = item.kind.clone();
         let middle_kind = item.kind.clone();
+        let middle_title = item.title.clone();
+        let row_middle = move |this: &mut Self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>| match &middle_kind {
+            ThreadKind::Pane { pane_id, .. } => {
+                cx.stop_propagation();
+                this.execute(Command::Close(PaneRef::Id(pane_id.clone())), window, cx);
+            }
+            ThreadKind::Task { task_id, stage, .. } if stage.open() => {
+                cx.stop_propagation();
+                let tid = task_id.clone();
+                let detail = format!("Close thread “{middle_title}” and stop its running agents? Worktrees stay on disk.");
+                this.confirm("Close thread", detail, "Close thread", window, cx, move |this, cx| {
+                    this.close_task_with(&tid, false, cx);
+                });
+            }
+            _ => {}
+        };
         let menu_item = item.clone();
         let settled_dim = item.bucket == LifecycleBucket::Settled && !active;
 
@@ -1116,20 +1132,7 @@ impl Root {
                     }
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(move |this, _, window, cx| match &middle_kind {
-                    ThreadKind::Pane { pane_id, .. } => {
-                        cx.stop_propagation();
-                        this.execute(Command::Close(PaneRef::Id(pane_id.clone())), window, cx);
-                    }
-                    ThreadKind::Task { task_id, mode, stage, .. } if *mode == TaskMode::Light && stage.open() => {
-                        cx.stop_propagation();
-                        this.close_task_with(task_id, false, cx);
-                    }
-                    _ => {}
-                }),
-            )
+            .on_mouse_up(MouseButton::Middle, cx.listener(row_middle))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -1178,7 +1181,7 @@ impl Root {
     }
 
     /// Calm muted row for an archived pane under the collapsible Archived section.
-    fn render_archived_row(&self, ws: &Workspace, entry: &ArchivedPane, show_workspace: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_archived_row(&self, ws_name: &str, is_no_project: bool, entry: &ArchivedPane, show_workspace: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let pane = entry.pane;
         let active = s.view() == View::Archive && s.focused_pane_id.as_deref() == Some(pane.id.as_str());
@@ -1191,8 +1194,8 @@ impl Root {
         let menu_pane = pane.clone();
 
         let mut meta = Vec::new();
-        if show_workspace && !ws.is_no_project() {
-            meta.push(ws.name.clone());
+        if show_workspace && !is_no_project {
+            meta.push(ws_name.to_string());
         }
         if let Some(n) = entry.task_number {
             meta.push(format!("Task {n}"));
@@ -1286,16 +1289,15 @@ impl Root {
 
     fn open_reviews(&self, cx: &App) -> usize {
         let s = self.state.read(cx);
-        let everywhere = s.view() == View::Overview;
+        let everywhere = matches!(s.view(), View::Overview | View::Home);
         self.review.reviews.iter().filter(|r| r.status == ReviewStatus::Open && (everywhere || r.remote.is_some() || r.workspace_id == s.active_workspace_id)).count()
     }
 
-    pub(super) fn render_sidebar(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_sidebar(&mut self, threads: &threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = *c;
         let search_input = self.ensure_sidebar_search(window, cx);
         let query = search_input.read(cx).value().to_string();
         let searching = !query.trim().is_empty();
-        let threads = self.threads(cx);
         let needs_you = threads.needs_you_count();
         let review_count = self.open_reviews(cx);
 
@@ -1342,6 +1344,7 @@ impl Root {
             .when(needs_you > 0, |d| {
                 d.child(
                     div()
+                        .id("nav-home-needs-you")
                         .px(px(7.0))
                         .py(px(2.0))
                         .rounded_full()
@@ -1349,6 +1352,14 @@ impl Root {
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c.warning)
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(Hsla { a: 0.28, ..c.warning }))
+                        .tooltip(|window, cx| Tooltip::new("Jump to next thread needing your input").build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.execute(Command::NextAttention, window, cx);
+                        }))
                         .child(format!("{needs_you} needs you")),
                 )
             });
@@ -1421,7 +1432,7 @@ impl Root {
             );
 
         // Lifecycle mode only: workspace filter chips (`All`, per workspace, `No project`).
-        let chips_data = (grouping == ThreadGrouping::Lifecycle).then(|| threads::workspace_chips(s, &threads));
+        let chips_data = (grouping == ThreadGrouping::Lifecycle).then(|| threads::workspace_chips(s, threads));
         let active_filter: Option<String> = match (&chips_data, &self.sidebar.filter_workspace) {
             (Some(chips), Some(selected)) if chips.iter().any(|ch| ch.key.as_deref() == Some(selected.as_str())) => Some(selected.clone()),
             _ => None,
@@ -1445,6 +1456,11 @@ impl Root {
                     continue;
                 }
                 let dbl_ws = local_ws.as_ref().map(|w| w.id.clone());
+                let chip_tip = local_ws.as_ref().map(|ws| {
+                    let agents: Vec<AgentStatus> = ws.panes.iter().filter(|p| !p.archived && p.provider != "shell").map(|p| p.status).collect();
+                    workspace_tooltip(ws, self.sidebar.listings.get(&ws.root_dir), false, &agents, "Click to filter · double-click to open · right-click for actions")
+                });
+                let chip_hover_dir = local_ws.as_ref().map(|w| w.root_dir.clone());
                 let menu_ws = local_ws;
                 row = row.child(
                     div()
@@ -1460,6 +1476,14 @@ impl Root {
                         .font_weight(FontWeight::MEDIUM)
                         .when(selected, |d| d.bg(c.active).text_color(c.fg).border_color(c.border_strong))
                         .when(!selected, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                        .when_some(chip_tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+                        .when_some(chip_hover_dir, |d, dir| {
+                            d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.refresh_listing(dir.clone(), cx);
+                                }
+                            }))
+                        })
                         .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                             if e.click_count() >= 2
                                 && let Some(wid) = &dbl_ws
@@ -1502,7 +1526,7 @@ impl Root {
 
         match grouping {
             ThreadGrouping::Lifecycle => {
-                let sections = threads::lifecycle_sections(&threads, &query, active_filter.as_deref());
+                let sections = threads::lifecycle_sections(threads, &query, active_filter.as_deref());
                 let ready_open = searching || section_open(s, "ready", true);
                 let working_open = searching || section_open(s, "working", true);
 
@@ -1555,7 +1579,7 @@ impl Root {
                 }
             }
             ThreadGrouping::Workspace => {
-                let (ws_sections, settled) = threads::workspace_sections(self.state.read(cx), &threads, &query);
+                let (ws_sections, settled) = threads::workspace_sections(self.state.read(cx), threads, &query);
                 let user_ws_positions: Vec<String> = self.state.read(cx).workspaces.iter().map(|w| w.id.clone()).collect();
                 let mut any_live_section = false;
                 for (idx, sec) in ws_sections.iter().enumerate() {
@@ -1725,19 +1749,19 @@ impl Root {
 
         // Archived panes (quiet collapsible section, reachable in both grouping modes).
         let archived_filter = (grouping == ThreadGrouping::Lifecycle).then_some(active_filter.as_deref()).flatten();
-        let (archived, archived_open): (Vec<(Workspace, Pane, Option<u32>)>, bool) = {
+        let (archived, archived_open): (Vec<(String, bool, Pane, Option<u32>)>, bool) = {
             let s = self.state.read(cx);
             let list = filter_archived_panes(s, &self.home.tasks, &query, archived_filter)
                 .into_iter()
-                .map(|(ws, entry)| (ws.clone(), entry.pane.clone(), entry.task_number))
+                .map(|(ws, entry)| (ws.name.clone(), ws.is_no_project(), entry.pane.clone(), entry.task_number))
                 .collect();
             (list, searching || section_open(s, "archived", false))
         };
         if !archived.is_empty() {
             body = body.child(self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, c, cx));
             if archived_open {
-                for (ws, pane, task_number) in &archived {
-                    body = body.child(self.render_archived_row(ws, &ArchivedPane { pane, task_number: *task_number }, true, c, cx));
+                for (ws_name, is_no_project, pane, task_number) in &archived {
+                    body = body.child(self.render_archived_row(ws_name, *is_no_project, &ArchivedPane { pane, task_number: *task_number }, true, c, cx));
                 }
             }
         }
@@ -1928,7 +1952,7 @@ impl Root {
                         this.refresh_listing(hover_dir.clone(), cx);
                     }
                 }))
-                .on_click(cx.listener(move |this, _, window, cx| if needs_you { this.open_waiting_pane(&focus, window, cx) } else { this.home_focus_pane(&focus, window, cx) }))
+                .on_click(cx.listener(move |this, _, window, cx| if needs_you { this.open_waiting_pane(&focus, window, cx) } else { this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx) }))
                 .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
                 .child(Self::session_tile(p, p.status, c.panel, c))
         };

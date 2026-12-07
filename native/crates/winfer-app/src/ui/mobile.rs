@@ -646,7 +646,11 @@ impl Root {
         let show_bg_notes = s.rest.get("codeWeb").and_then(|v| v["showBgNotes"].as_bool()).unwrap_or(true);
         let layout = json!([
             s.active_workspace_id,
-            s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| json!([w.id, w.name, ordered(w).iter().map(|p| p.id.clone()).collect::<Vec<_>>()])).collect::<Vec<_>>(),
+            s.workspaces
+                .iter()
+                .filter(|w| w.is_user_workspace() || (w.is_no_project() && !w.panes.is_empty()))
+                .map(|w| json!([w.id, w.name, ordered(w).iter().map(|p| p.id.clone()).collect::<Vec<_>>()]))
+                .collect::<Vec<_>>(),
             s.providers.iter().filter(|p| p.installed).map(|p| p.id.clone()).collect::<Vec<_>>(),
             s.default_provider,
             s.theme,

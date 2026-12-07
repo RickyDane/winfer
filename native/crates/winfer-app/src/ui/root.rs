@@ -1513,7 +1513,7 @@ impl Root {
         )
     }
 
-    fn render_title_bar(&self, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, live_count: usize, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Room for macOS's traffic lights; elsewhere the window controls sit at the right edge.
         let mac = cfg!(target_os = "macos");
         let controls = self.render_window_controls(c, window);
@@ -1525,7 +1525,7 @@ impl Root {
         let view = s.view();
         let live_on = self.voice_on();
         let all: Vec<&Pane> = s.all_panes().collect();
-        let sessions = if self.home.loaded { self.overview_tile_count(cx) } else { all.iter().filter(|p| !p.archived).count() };
+        let sessions = if self.home.loaded { live_count } else { all.iter().filter(|p| !p.archived).count() };
         let archived = all.iter().filter(|p| p.archived).count();
         let waiting = all.iter().any(|p| !p.archived && p.status == AgentStatus::NeedsInput);
         let c = *c;
@@ -1693,7 +1693,7 @@ impl Root {
             .child(div().absolute().top_0().left_0().size_full().rounded_2xl().when(focused, |d| d.border_1().border_color(Hsla { a: 0.75, ..c.accent })).when(!focused, |d| d.border_1().border_color(c.edge)))
     }
 
-    fn render_tiles(&mut self, tree: Option<LayoutNode>, zoomed: Option<String>, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_tiles(&mut self, tree: Option<LayoutNode>, zoomed: Option<String>, threads: &threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let bounds = self.tile_bounds;
         let origin = bounds.origin;
         let mut area = div().relative().size_full();
@@ -1713,7 +1713,7 @@ impl Root {
         for rect in rects {
             let index = order.iter().position(|id| *id == rect.id).unwrap_or(0) + 1;
             if let Some(task_id) = thread_overview::parse_thread_tile_id(&rect.id) {
-                if let Some(element) = self.render_thread_tile(&rect.id, task_id, index, zoomed.as_ref() == Some(&rect.id), rect.bounds, origin, c, window, cx) {
+                if let Some(element) = self.render_thread_tile(&rect.id, task_id, threads, index, zoomed.as_ref() == Some(&rect.id), rect.bounds, origin, c, window, cx) {
                     area = area.child(element);
                 }
                 continue;
@@ -2092,10 +2092,12 @@ impl Render for Root {
         self.sync_branch_dialog(window, cx);
         self.sync_mobile(cx);
         self.sync_focus(window, cx);
+        self.load_home(cx);
+        let threads = self.threads(cx);
         if self.state.read(cx).view() == View::Overview {
-            self.load_home(cx);
-            self.sync_thread_overview(cx);
+            self.sync_thread_overview(&threads, cx);
         }
+        let live_count = self.overview_tile_count_from(&threads, cx);
         let (theme_id, view, sidebar_open, side_open, side_width, tree, zoomed) = {
             let s = self.state.read(cx);
             let (tree, zoomed) = match s.view() {
@@ -2105,7 +2107,7 @@ impl Render for Root {
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)
         };
         let c = theme::colors(&theme_id);
-        let overview_header = (view == View::Overview).then(|| self.render_overview_header(&c, cx));
+        let overview_header = (view == View::Overview).then(|| self.render_overview_header(live_count, &c, cx));
         // Home's opening brief: when the user comes to Home after a while away.
         let home_on = view == View::Home;
         if home_on != self.home.shown {
@@ -2117,10 +2119,10 @@ impl Render for Root {
             }
         }
         let tiles = match view {
-            View::Home => self.render_home(&c, window, cx),
+            View::Home => self.render_home(&threads, live_count, &c, window, cx),
             View::Archive => self.render_archive(&c, window, cx),
             View::Page(key) => self.render_plugin_page(&key, &c, cx),
-            _ => self.render_tiles(tree, zoomed, &c, window, cx),
+            _ => self.render_tiles(tree, zoomed, &threads, &c, window, cx),
         };
         let indicator = self.drop_indicator(&c, cx);
         let device_on = side_open && self.state.read(cx).side_panel() == SidePanel::Device;
@@ -2182,7 +2184,7 @@ impl Render for Root {
         let measure = cx.entity();
         // Full sidebar with its resize handle, or the collapsed icon rail.
         let sidebar = if sidebar_open {
-            div().flex().h_full().child(self.render_sidebar(&c, window, cx)).child(
+            div().flex().h_full().child(self.render_sidebar(&threads, &c, window, cx)).child(
                 div().id("sidebar-resize").w(px(8.0)).flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         gpui_kit::base::GlobalState::suppress_text_selection(cx);
@@ -2233,7 +2235,7 @@ impl Render for Root {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidePanel, window, cx| this.execute(Command::ToggleBrowser, window, cx)))
-            .child(self.render_title_bar(&c, window, cx))
+            .child(self.render_title_bar(live_count, &c, window, cx))
             .child(
                 div()
                     .track_focus(&self.workspace_focus)

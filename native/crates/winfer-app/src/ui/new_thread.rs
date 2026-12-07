@@ -89,6 +89,17 @@ pub fn default_target(state: &AppState, preferred: Option<&str>, remotes: &[Remo
     TargetChoice::NoProject
 }
 
+/// Resolves the WinferCode permission mode for a new thread.
+/// `"No project"` chores run directly in `~` without a git worktree, so they never silently
+/// inherit a global `default_mode` (e.g. `Yolo` or `AutoEdit`) and default safely to `Mode::Ask`.
+pub fn effective_mode(target: &TargetChoice, picked: Option<Mode>, default_mode: Option<Mode>) -> Mode {
+    if matches!(target, TargetChoice::NoProject) {
+        picked.unwrap_or(Mode::Ask)
+    } else {
+        picked.or(default_mode).unwrap_or_default()
+    }
+}
+
 /// Resolves a [`TargetChoice`] into concrete workspace parameters for `begin_light_task`.
 /// `"No project"` ensures the hidden no-project workspace exists (running in `~`, no worktree)
 /// without altering the user's active workspace or cluttering the workspace list.
@@ -231,7 +242,7 @@ impl Root {
         let provider = self.new_thread_provider(cx);
         let model = nt.model.clone();
         let effort = nt.effort.clone().filter(|e| !e.is_empty() && e != "default");
-        let mode = (provider == "winfer").then(|| nt.mode.or(self.welcome.default_mode).unwrap_or_default().id().to_string());
+        let mode = (provider == "winfer").then(|| effective_mode(&target_choice, nt.mode, self.welcome.default_mode).id().to_string());
 
         let first = FirstMessage { attachments: Vec::new(), mode };
         if let TargetChoice::Remote(remote) = target_choice {
@@ -343,7 +354,7 @@ impl Root {
         let show_model_picker = provider_supports_model || !models.is_empty();
         let show_effort_picker = !efforts.is_empty();
         let is_winfer = selected_provider == "winfer";
-        let mode = picked_mode.or(self.welcome.default_mode).unwrap_or_default();
+        let mode = effective_mode(&target, picked_mode, self.welcome.default_mode);
         let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.muted };
 
         let selected_ws_info = match &target {
@@ -542,6 +553,7 @@ impl Root {
                     if let Some(nt) = this.sidebar.new_thread.as_mut() {
                         nt.target = TargetChoice::NoProject;
                         nt.use_worktree = None;
+                        nt.mode = None;
                     }
                     cx.notify();
                 }))
@@ -663,7 +675,8 @@ impl Root {
         let footer_hint = match (&selected_ws_info, &selected_remote) {
             (Some((_, name, _)), _) => format!("Starts a thread in {name}"),
             (_, Some(remote)) => format!("Starts a remote thread on {}/{}", remote.machine, remote.workspace_name),
-            (None, None) => "Runs in ~ without a worktree".to_string(),
+            (None, None) if !is_winfer || mode == Mode::Ask => "Runs in ~ without a worktree · asks before edits & commands".to_string(),
+            (None, None) => format!("Runs in ~ without a worktree · {} mode", mode.label()),
         };
         let show_local_agent_controls = selected_remote.is_none();
 
@@ -846,5 +859,21 @@ mod tests {
 
         let t2 = resolve_target(&mut s, &TargetChoice::Workspace(ws1), Some(false));
         assert_eq!(t2.worktree, Some(false));
+    }
+
+    #[test]
+    fn no_project_defaults_to_ask_mode_instead_of_inheriting_yolo() {
+        use super::effective_mode;
+        use crate::code::protocol::Mode;
+
+        // Global Yolo / AutoEdit default must NOT leak into standalone `~` chores.
+        assert_eq!(effective_mode(&TargetChoice::NoProject, None, Some(Mode::Yolo)), Mode::Ask);
+        assert_eq!(effective_mode(&TargetChoice::NoProject, None, Some(Mode::YoloPlan)), Mode::Ask);
+        assert_eq!(effective_mode(&TargetChoice::NoProject, None, Some(Mode::AutoEdit)), Mode::Ask);
+        // Explicit user pick on the No-project modal still works.
+        assert_eq!(effective_mode(&TargetChoice::NoProject, Some(Mode::Plan), Some(Mode::Yolo)), Mode::Plan);
+        // Normal project workspaces keep inheriting the saved default mode.
+        assert_eq!(effective_mode(&TargetChoice::Workspace("w1".into()), None, Some(Mode::Yolo)), Mode::Yolo);
+        assert_eq!(effective_mode(&TargetChoice::Workspace("w1".into()), Some(Mode::Ask), Some(Mode::Yolo)), Mode::Ask);
     }
 }

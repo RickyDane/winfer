@@ -912,6 +912,10 @@ impl Root {
     }
 
     pub(super) fn save_home(&mut self, cx: &mut Context<Self>) {
+        // Never overwrite persisted tasks on disk before `load_home` has hydrated `self.home.tasks`.
+        if !self.home.loaded {
+            return;
+        }
         let tasks = serde_json::to_value(&self.home.tasks).unwrap_or_default();
         self.update_state(cx, |s| {
             let entry = s.rest.entry("home".to_string()).or_insert_with(|| json!({}));
@@ -2654,6 +2658,7 @@ impl Root {
     /// never matches or reuses an open task. Returns the task and its pane.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_direct_light_task(&mut self, ws_id: &str, ws_name: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<String>, effort: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
+        self.load_home(cx);
         let number = free_number(&self.home.tasks);
         let mut task = HomeTask { id: new_task_id(number), number, goal: goal_from_prompt(prompt), agent: Some(provider.to_string()), model, effort, created: now_secs(), updated: now_secs(), ..Default::default() };
         let pane = self.begin_light_task(ws_id, ws_name, &mut task, provider, prompt, worktree, None, first, cx)?;
@@ -2664,6 +2669,7 @@ impl Root {
     /// A new remote Home task started directly from the New Thread dialog on a paired machine.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_direct_remote_task(&mut self, peer: &str, machine: &str, workspace: &str, provider: &str, prompt: &str, model: Option<String>, effort: Option<String>, cx: &mut Context<Self>) -> Result<HomeTask, String> {
+        self.load_home(cx);
         if !crate::connect::get().is_some_and(|c| c.is_up(peer)) {
             return Err(format!("{machine} is offline."));
         }
@@ -2706,6 +2712,7 @@ impl Root {
     }
 
     fn add_task(&mut self, task: HomeTask, cx: &mut Context<Self>) {
+        self.load_home(cx);
         self.home.poked.insert(task.id.clone(), Instant::now());
         self.home.tasks.push(task);
         self.save_home(cx);

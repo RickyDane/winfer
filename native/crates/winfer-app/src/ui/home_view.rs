@@ -111,10 +111,10 @@ pub(super) fn home_mark(c: Colors) -> Div {
 }
 
 impl Root {
-    pub(super) fn render_home(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_home(&mut self, threads: &super::threads::ThreadList, live_count: usize, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = *c;
         self.load_home(cx);
-        let chat = self.render_home_chat(c, window, cx);
+        let chat = self.render_home_chat(threads, live_count, c, window, cx);
         // The sidebar lists the tasks when it groups by them; the panel only when it doesn't (or is closed).
         let rail = (!self.sidebar_lists_tasks(cx)).then(|| self.render_home_rail(c, cx));
         div().size_full().flex().gap_2().child(chat).children(rail)
@@ -181,7 +181,7 @@ impl Root {
         Refs { tasks, machines, info }
     }
 
-    fn render_home_chat(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_home_chat(&mut self, threads: &super::threads::ThreadList, live_count: usize, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(t) = self.home.thread.clone()
             && self.task(&t).is_none()
         {
@@ -203,7 +203,7 @@ impl Root {
             && let Some(t) = self.task(&task_id).cloned()
         {
             let waiting: Vec<_> = waiting.into_iter().filter(|w| w.0 != task_id).collect();
-            return panel(div()).children(self.render_task_chat(&t, &waiting, c, window, cx));
+            return panel(div()).children(self.render_task_chat(&t, threads, &waiting, c, window, cx));
         }
 
         let body: AnyElement = match started.and_then(|_| self.home_view_for(CONDUCTOR, window, cx).ok_or_else(|| "Couldn't open the chat.".to_string())) {
@@ -213,7 +213,6 @@ impl Root {
         let step = self.orchestrator_step(cx);
         // The conductor's running subagents and background shells (e.g. a release it watches), as on agent panes.
         let bg_chip = self.render_bg_chip(CONDUCTOR, c, cx);
-        let live_count = self.overview_tile_count(cx);
         let title = div().flex().items_center().gap_2().px_1p5().flex_shrink_0().text_size(px(13.0)).text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child(home_mark(c)).child("Home");
         let header = div()
             .flex()
@@ -303,7 +302,7 @@ impl Root {
 
     /// A task's chat inside Home: breadcrumb, inline sub-threads card in Main chat, drill-in banner,
     /// and the chat/terminal body.
-    fn render_task_chat(&mut self, t: &HomeTask, waiting: &[Waiting], c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_task_chat(&mut self, t: &HomeTask, threads: &super::threads::ThreadList, waiting: &[Waiting], c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let who = self.home_who(t, cx);
         let label = self.agent_label(t, &who, cx);
         let drilled_pane = self.is_drilled_sub_thread(t, &who, cx);
@@ -324,8 +323,8 @@ impl Root {
                 Who::Pane(id) => self.code_models.get(id).is_some_and(|m| m.read(cx).state.busy),
                 _ => false,
             };
-            let list = self.threads(cx);
-            list.find(&super::threads::ThreadId::Task(t.id.clone()))
+            threads
+                .find(&super::threads::ThreadId::Task(t.id.clone()))
                 .and_then(|item| self.build_sub_threads_card(t, item, main_pane_id, main_busy, cx))
         } else {
             None
@@ -644,7 +643,17 @@ impl Root {
         }
         let all = t.clone();
         let n = t.panes.iter().filter(|p| s.pane(p).is_some()).count();
-        items.push(MenuItem::run(if n > 1 { format!("Show all {n} panes") } else { "Show in its workspace".to_string() }, move |this, window, cx| this.home_show_panes(&all, window, cx)));
+        let is_no_project = t.workspace_id.as_deref() == Some(crate::model::NO_PROJECT_WORKSPACE_ID);
+        if n > 0 || !is_no_project {
+            let label = if n > 1 {
+                format!("Show all {n} panes")
+            } else if is_no_project {
+                "Show in Overview".to_string()
+            } else {
+                "Show in its workspace".to_string()
+            };
+            items.push(MenuItem::run(label, move |this, window, cx| this.home_show_panes(&all, window, cx)));
+        }
         if t.stage.open() {
             let id = t.id.clone();
             items.push(MenuItem::Separator);
@@ -680,8 +689,12 @@ impl Root {
                 } else if let Some(p) = t.panes.iter().find(|p| self.state.read(cx).pane(p).is_some()).cloned() {
                     self.home_focus_pane(&p, window, cx);
                 } else if let Some(ws) = t.workspace_id.clone() {
-                    self.update_state(cx, |s| s.set_view(View::Workspace));
-                    self.execute(Command::WorkspaceSwitch(ws), window, cx);
+                    if ws == crate::model::NO_PROJECT_WORKSPACE_ID {
+                        self.update_state(cx, |s| s.set_view(View::Overview));
+                    } else {
+                        self.update_state(cx, |s| s.set_view(View::Workspace));
+                        self.execute(Command::WorkspaceSwitch(ws), window, cx);
+                    }
                 }
             }
         }
