@@ -9,6 +9,7 @@ use crate::code::protocol::Mode;
 use crate::model::AddPane;
 use crate::ui::code_view::{pill, tip};
 use super::home::FirstMessage;
+use super::new_thread::{other_harnesses_label, split_harnesses};
 use crate::ui::code_pickers::{effort_glyph, effort_hint, effort_label, effort_levels, mark};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -55,6 +56,9 @@ pub(super) struct WelcomeUi {
     /// Images pasted into the task box (with their decoded thumbnails); winfer code sends them with the first message.
     /// Files and images attached to the task box (images with their decoded thumbnails).
     attachments: Vec<(crate::code::state::Attachment, Option<std::sync::Arc<Image>>)>,
+    /// Whether the user opened or closed "Other harnesses" (`None` = open only when one of
+    /// them is selected).
+    show_others: Option<bool>,
     /// Permission mode picked for the new winfer code session (`None` = the saved default).
     mode: Option<Mode>,
     /// The mode a new winfer code session starts in when none is picked (harness config).
@@ -67,6 +71,11 @@ pub(super) const HARNESS_BACKENDS: [&str; 7] = ["claude", "codex", "agy", "curso
 /// (what `AppState::add_pane` passes as `--model`), else for winfer code its own config default.
 pub(super) fn default_model(provider: &str, agent_models: &std::collections::HashMap<String, String>, harness_model: Option<&str>) -> Option<String> {
     agent_models.get(provider).cloned().or_else(|| (provider == "winfer").then(|| harness_model.map(str::to_string)).flatten())
+}
+
+/// Whether the other harnesses are listed. Without WinferCode they're all there is.
+fn others_open(toggled: Option<bool>, selected: &str, has_winfer: bool) -> bool {
+    !has_winfer || toggled.unwrap_or(selected != "winfer")
 }
 
 pub(super) fn backend_default_efforts(provider: &str) -> Option<Vec<String>> {
@@ -362,7 +371,7 @@ impl Root {
         } else {
             None
         };
-        let agents: Vec<(String, String)> = s.providers.iter().filter(|p| p.id != "shell" && p.installed).map(|p| (p.id.clone(), p.name.clone())).collect();
+        let (winfer, other_agents) = split_harnesses(s);
         let missing = s.providers.iter().filter(|p| p.id != "shell" && !p.installed).count();
 
         let effective_model = self.welcome.model.as_deref().or(saved_agent_model.as_deref());
@@ -666,14 +675,10 @@ impl Root {
                     .child(start_btn),
             );
 
-        let mut picks = div().flex().items_stretch().justify_center().gap_2p5().w_full().pt_2();
-        let mut others = div().flex().flex_wrap().items_stretch().justify_center().gap_2();
-        let has_others = agents.iter().any(|(id, _)| id != "winfer");
-        for (id, name) in agents {
+        let harness_btn = |id: String, name: String, big: bool, cx: &mut Context<Self>| {
             let on = id == selected_provider;
-            let big = id == "winfer";
             let pick = id.clone();
-            let btn = div().id(SharedString::from(format!("welcome-{id}"))).flex().items_center().justify_center().gap_2().h(px(36.0)).rounded_lg().font_weight(FontWeight::MEDIUM)
+            div().id(SharedString::from(format!("welcome-{id}"))).flex().items_center().justify_center().gap_2().h(px(36.0)).rounded_lg().font_weight(FontWeight::MEDIUM)
                 .when(big, |d| d.min_w(px(136.0)).px_4().pt(px(2.0)).text_size(px(13.5)))
                 .when(!big, |d| d.min_w(px(80.0)).px_3().text_size(px(13.0)))
                 .border_1()
@@ -694,43 +699,46 @@ impl Root {
                     }
                 }))
                 .child(mark(c, &id, if big { 18.0 } else { 15.0 }, 1.0))
-                .child(if big { "WinferCode".to_string() } else { name });
-            if big {
-                // Paint the badge as a sibling after `btn` so `btn`'s border doesn't draw over it.
-                let wrapped = div()
-                    .relative()
-                    .child(btn)
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(-9.0))
-                            .left_0()
-                            .right_0()
-                            .flex()
-                            .justify_center()
-                            .child(crate::ui::code_pickers::recommended_badge(c, true)),
-                    );
-                picks = picks.child(wrapped);
-                if has_others {
-                    picks = picks.child(
-                        // A full-height line with "or" sitting on top of it (panel-coloured
-                        // backing), so the line shows above and below the text.
-                        div().relative().h(px(36.0)).w(px(24.0)).flex().items_center().justify_center().text_size(px(12.0)).text_color(c.subtle)
-                            .child(div().absolute().top_0().bottom_0().left(px(11.5)).w(px(1.0)).bg(c.edge))
-                            .child(div().relative().bg(c.panel).py(px(1.0)).child("or")),
-                    );
-                }
-            } else {
-                others = others.child(btn);
+                .child(if big { "WinferCode".to_string() } else { name })
+        };
+
+        let has_winfer = winfer.is_some();
+        let expanded = others_open(self.welcome.show_others, &selected_provider, has_winfer);
+        let picks = winfer.map(|(id, name)| {
+            let btn = harness_btn(id, name, true, cx);
+            // Paint the badge as a sibling after `btn` so `btn`'s border doesn't draw over it.
+            let wrapped = div()
+                .relative()
+                .child(btn)
+                .child(div().absolute().top(px(-9.0)).left_0().right_0().flex().justify_center().child(crate::ui::code_pickers::recommended_badge(c, true)));
+            let toggle = (!other_agents.is_empty() || missing > 0).then(|| {
+                let picked = (selected_provider != "winfer").then_some(selected_name.as_str());
+                let marked = picked.is_some() && !expanded;
+                div().id("welcome-other-harnesses").flex().items_center().gap_1().h(px(36.0)).px_3().rounded_lg().border_1().cursor_pointer().text_size(px(12.5))
+                    .when(marked, |d| d.bg(Hsla { a: 0.14, ..c.accent }).border_color(Hsla { a: 0.4, ..c.accent }).text_color(c.fg))
+                    .when(!marked, |d| d.border_color(gpui_kit::transparent_black()).text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.welcome.show_others = Some(!expanded);
+                        cx.notify();
+                    }))
+                    .child(other_harnesses_label(expanded, picked))
+                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.0)))
+            });
+            div().flex().items_center().justify_center().gap_2p5().w_full().pt_2().child(wrapped).children(toggle)
+        });
+        let others = expanded.then(|| {
+            let mut row = div().flex().flex_wrap().items_stretch().justify_center().gap_2().w_full();
+            for (id, name) in other_agents {
+                row = row.child(harness_btn(id, name, false, cx));
             }
-        }
-        picks = picks.child(others);
-        let more = (missing > 0).then(|| div().id("welcome-more-agents").flex().items_center().text_size(px(12.0)).text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.fg))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.execute(Command::Settings(Some("agents".into())), window, cx);
-                this.scroll_settings_to_install(cx);
-            }))
-            .child(format!("+ {missing} more agents you can install")));
+            let more = (missing > 0).then(|| div().id("welcome-more-agents").flex().items_center().text_size(px(12.0)).text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.fg))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.execute(Command::Settings(Some("agents".into())), window, cx);
+                    this.scroll_settings_to_install(cx);
+                }))
+                .child(format!("+ {missing} more agents you can install")));
+            div().flex().flex_col().items_center().gap_2().w_full().child(row).children(more)
+        });
 
         div().size_full().flex().items_center().justify_center().rounded_lg().bg(c.panel)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -744,8 +752,25 @@ impl Root {
                         .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("What should agents do in {workspace}?")))
                         .child(div().text_size(px(13.0)).text_color(c.muted).child("One line starts an agent in its own worktree. Or pick an agent below.")))
                     .child(task)
-                    .child(picks)
-                    .children(more),
+                    .child(div().flex().flex_col().items_center().gap_3().w_full().children(picks).children(others)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{other_harnesses_label, others_open};
+
+    #[test]
+    fn other_harnesses_stay_folded_unless_one_is_picked_or_winfer_is_missing() {
+        assert!(!others_open(None, "winfer", true));
+        assert!(others_open(None, "codex", true), "a picked one is shown");
+        assert!(others_open(Some(true), "winfer", true));
+        assert!(!others_open(Some(false), "codex", true));
+        assert!(others_open(Some(false), "codex", false), "they're all there is");
+        // Folded away, the toggle names the pick.
+        assert_eq!(other_harnesses_label(false, Some("Codex")), "Other harnesses · Codex");
+        assert_eq!(other_harnesses_label(true, Some("Codex")), "Other harnesses");
+        assert_eq!(other_harnesses_label(false, None), "Other harnesses");
     }
 }

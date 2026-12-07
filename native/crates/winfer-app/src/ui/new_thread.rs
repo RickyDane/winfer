@@ -159,6 +159,15 @@ pub fn split_harnesses(state: &AppState) -> (Option<(String, String)>, Vec<(Stri
     (winfer, others)
 }
 
+/// The toggle's label: a collapsed list names the harness picked in it, so nothing is started on a
+/// hidden choice.
+pub(super) fn other_harnesses_label(expanded: bool, picked: Option<&str>) -> String {
+    match picked.filter(|_| !expanded) {
+        Some(name) => format!("Other harnesses · {name}"),
+        None => "Other harnesses".to_string(),
+    }
+}
+
 /// Normalizes a folder path for workspace deduplication (`~` expansion, canonicalization when the
 /// path exists, and stripping trailing path separators).
 fn normalized_folder(path: &str) -> String {
@@ -591,13 +600,7 @@ impl Root {
         }
         if !other_harnesses.is_empty() {
             let other_selected = !is_winfer && !show_other_harnesses;
-            let toggle_label = if show_other_harnesses {
-                "Other harnesses".to_string()
-            } else if other_selected {
-                format!("Other harnesses · {selected_provider_name}")
-            } else {
-                "Other harnesses".to_string()
-            };
+            let toggle_label = other_harnesses_label(show_other_harnesses, (!is_winfer).then_some(selected_provider_name.as_str()));
             primary_row = primary_row.child(
                 div()
                     .id("nt-other-harnesses")
