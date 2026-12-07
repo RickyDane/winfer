@@ -2928,23 +2928,23 @@ fn render_space_sky(c: Colors, now: u64) -> AnyElement {
 }
 
 impl CodeView {
-    /// An empty chat: nothing, except that it's starting or why it stopped. Home's also offers
-    /// what to ask it.
+    /// An empty chat: nothing, except that it's starting (why it stopped shows above the
+    /// composer). Home's also offers what to ask it.
     fn welcome(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let lay = welcome_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
         let m = self.model.read(cx);
         let home = crate::voice::home_pane(&m.pane_id) == Some(crate::voice::HomePane::Conductor);
         let st = &m.state;
         let ready = st.session.is_some() && st.exited.is_none();
-        let note = st.exited.clone().or_else(|| st.session.is_none().then(|| "Starting…".to_string()));
+        let starting = (st.session.is_none() && st.exited.is_none()).then(|| "Starting…".to_string());
         let note_line = |text: String| div().w_full().min_w_0().text_center().truncate().text_size(px(if lay.compact { 11.5 } else { 12.5 })).child(text);
         if !home {
-            return div().size_full().overflow_hidden().flex().items_center().justify_center().px_4().text_color(c.subtle).children(note.map(note_line)).into_any_element();
+            return div().size_full().overflow_hidden().flex().items_end().justify_center().px_4().pb_3().text_color(c.subtle).children(starting.map(note_line)).into_any_element();
         }
         let spec = &st.model;
         let name = if spec.is_empty() { "…".to_string() } else { model_name(spec, st.actual_model.as_deref()) };
         let backend = backend_of(spec).map_or("", |b| b.1);
-        let status = note.unwrap_or_else(|| {
+        let status = st.exited.clone().or(starting).unwrap_or_else(|| {
             if lay.compact || backend.is_empty() {
                 format!("{name} · {}", st.mode.label())
             } else {
@@ -3914,6 +3914,8 @@ impl Render for CodeView {
         let covered = self.has_blocking_modal(cx) || self.popup != 0;
         super::live_html::set_state(cx.entity_id(), covered, self.list.viewport_bounds());
         let rows = self.rows.clone();
+        // A fresh chat has its composer in the middle (Home's keeps its intro above a docked one).
+        let fresh = items.is_empty() && rows.is_empty() && crate::voice::home_pane(&pane_id) != Some(crate::voice::HomePane::Conductor);
         let transcript: AnyElement = if items.is_empty() && rows.is_empty() {
             self.welcome(c, cx)
         } else {
@@ -4200,6 +4202,8 @@ impl Render for CodeView {
                     .children(dictating)
                     .child(composer),
             ))
+            // Fixed below, so what opens above the composer doesn't move it.
+            .when(fresh, |d| d.child(div().h(relative(0.4)).min_h_0()))
             .children(sheet_el)
             .children(preview)
     }
@@ -5022,6 +5026,45 @@ mod tests {
         vcx.simulate_event(ScrollEvent { position: pos, delta: ScrollDelta::Pixels(point(px(0.0), px(60.0))), ..Default::default() });
         draw(vcx);
         assert!(list_y(vcx) > top_before, "transcript should scroll up past the group's start: {top_before:?} -> {:?}", list_y(vcx));
+    }
+
+    #[gpui_kit::test]
+    fn a_fresh_chat_has_its_composer_in_the_middle_until_something_is_said(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::code::state::Item;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| CodeModel::for_test(app.clone()));
+            CodeView::new(model, app, window, cx)
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(vcx);
+        draw(vcx);
+        let height = vcx.update(|window, _| window.viewport_size().height);
+        let fresh = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
+        let middle = fresh.top() + fresh.size.height / 2.0;
+        assert!(middle > height * 0.3 && middle < height * 0.65, "centered: {fresh:?} in {height:?}");
+
+        view.update(vcx, |v, cx| {
+            v.model.update(cx, |m, cx| {
+                m.state.items.push(Item::Text { key: "t".into(), text: "Hello".into(), streaming: false });
+                cx.notify();
+            })
+        });
+        draw(vcx);
+        draw(vcx);
+        let docked = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
+        assert!(docked.bottom() > height - gpui_kit::px(40.0), "docked: {docked:?} in {height:?}");
     }
 
     #[gpui_kit::test]
