@@ -1580,6 +1580,12 @@ impl ViewWidth {
         }
     }
 
+    /// The widest the composer (and the heading over it) gets: an empty chat has its own fixed
+    /// width, whatever the setting; once something is said it follows the setting.
+    pub(super) fn composer_max_width(self, fresh: bool) -> Option<f32> {
+        if fresh { Some(FRESH_COLUMN) } else { self.max_width() }
+    }
+
     /// The width a row's content really gets: the pane less its padding (never under 240), capped
     /// at the column. A narrow pane fills itself.
     pub(super) fn content_width(self, pane: f32, pad: f32) -> f32 {
@@ -1591,6 +1597,9 @@ impl ViewWidth {
         Self::parse(rest.get("codeWeb").and_then(|v| v["viewWidth"].as_str()))
     }
 }
+
+/// The width of the composer on an empty chat (the composer card, not counting its margin).
+pub(super) const FRESH_COLUMN: f32 = 740.0;
 
 fn mix_color(base: Hsla, over: Hsla, t: f32) -> Hsla {
     let (a, b) = (Rgba::from(base), Rgba::from(over));
@@ -4229,10 +4238,10 @@ impl Render for CodeView {
                     canvas(move |_, window, _| super::live_html::end_frame(pane, window.window_handle().window_id()), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
                 })
                 .children(jump))
-            .children(fresh.then(|| self.fresh_heading(c, cx)))
+            .children(fresh.then(|| div().w_full().min_h_0().flex().justify_center().child(self.fresh_heading(c, cx).max_w(px(FRESH_COLUMN + 16.0)))))
             // The composer and the strips attached to it share the transcript's column.
             .child(div().w_full().flex_shrink_0().flex().justify_center().child(
-                div().w_full().min_w_0().when_some(view_width.max_width(), |d, m| d.max_w(px(m + 16.0))).flex().flex_col()
+                div().w_full().min_w_0().when_some(view_width.composer_max_width(fresh), |d, m| d.max_w(px(m + 16.0))).flex().flex_col()
                     .children(status)
                     .children(plan)
                     .children(agent_tree)
@@ -4278,6 +4287,11 @@ mod tests {
         assert_eq!(ViewWidth::Centered.content_width(1400.0, 32.0), 780.0);
         assert_eq!(ViewWidth::Wide.content_width(1400.0, 32.0), 960.0);
         assert_eq!(ViewWidth::Wide.content_width(700.0, 32.0), 668.0);
+        // An empty chat's composer ignores the setting; a started one follows it.
+        for w in ViewWidth::ALL {
+            assert_eq!(w.composer_max_width(true), Some(740.0));
+            assert_eq!(w.composer_max_width(false), w.max_width());
+        }
         assert_eq!(ViewWidth::Centered.content_width(100.0, 32.0), 240.0);
         let mut rest = serde_json::Map::new();
         assert_eq!(ViewWidth::from_settings(&rest), ViewWidth::Full);
@@ -5152,6 +5166,10 @@ mod tests {
         let fresh = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
         let middle = fresh.top() + fresh.size.height / 2.0;
         assert!(middle > height * 0.3 && middle < height * 0.65, "centered: {fresh:?} in {height:?}");
+        let wide = vcx.update(|window, _| window.viewport_size().width);
+        assert!(wide > gpui_kit::px(900.0), "a window wider than the cap: {wide:?}");
+        assert!(fresh.size.width <= gpui_kit::px(740.0 + 1.0) && fresh.size.width >= gpui_kit::px(700.0), "fixed width: {fresh:?}");
+        assert!((fresh.center().x - wide / 2.0).abs() < gpui_kit::px(2.0), "centered: {fresh:?}");
         let heading = vcx.debug_bounds("cw-fresh-heading").expect("heading rendered");
         assert!(heading.size.height > gpui_kit::px(0.0) && heading.bottom() <= fresh.top(), "above the composer: {heading:?} / {fresh:?}");
 
