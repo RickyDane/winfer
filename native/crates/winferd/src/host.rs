@@ -982,10 +982,14 @@ impl Host {
                 let id = a["pane"].as_str().unwrap_or_default();
                 self.state.lock().pane(id).ok_or("No such pane on this machine.")?;
                 let lines = a["lines"].as_f64().unwrap_or(80.0).clamp(1.0, 400.0) as usize;
-                let session = SESSIONS.get(id).ok_or("That pane hasn't started yet.")?;
-                let text = session.read_text(lines);
                 let pane = self.state.lock().pane(id).cloned();
                 let asks = pane.and_then(|p| pane_asks(&p)).map_or_else(String::new, |q| format!("\n\n{}", q.describe()));
+                // A WinferCode pane is a chat, not a terminal screen: its transcript.
+                if let Some(text) = crate::chats::transcript(id, lines) {
+                    return Ok(text + &asks);
+                }
+                let session = SESSIONS.get(id).ok_or("That pane hasn't started yet.")?;
+                let text = session.read_text(lines);
                 Ok(if text.is_empty() { "(no output yet)".to_string() } else { text } + &asks)
             }
             "answer_agent" => {
