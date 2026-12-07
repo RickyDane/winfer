@@ -466,7 +466,7 @@ pub(super) struct SubCrumb {
 pub(super) fn crumb_link(id: impl Into<ElementId>, label: String, c: Colors, go: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
     let id = id.into();
     div().id(id).min_w_0().truncate().px_1().rounded_md().cursor_pointer().text_color(c.muted)
-        .hover(move |d| d.bg(c.hover).text_color(c.fg).underline())
+        .hover(move |d| d.text_color(c.fg))
         .tooltip(tip("Back to Main (⌘[ or Esc)"))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
@@ -1289,7 +1289,7 @@ impl CodeView {
         div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().h(px(34.0)).border_b_1().border_color(c.border).text_size(px(12.0))
             .child(
                 div().id("cw-sub-back").debug_selector(|| "cw-sub-back".to_string()).flex_shrink_0().max_w(relative(0.35)).flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().cursor_pointer().text_color(c.muted)
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .hover(move |d| d.text_color(c.fg))
                     .tooltip(tip("Back (⌘[ or Esc)"))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| target.update(cx, |v, cx| v.sub_back(window, cx)))

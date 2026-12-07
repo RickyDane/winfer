@@ -1187,7 +1187,7 @@ impl Root {
                 .min_w_0()
                 .gap_1p5()
                 .text_color(c.muted)
-                .hover(move |d| d.bg(c.hover).text_color(c.fg).underline())
+                .hover(move |d| d.text_color(c.fg))
                 .tooltip(|window, cx| Tooltip::new("Back to Main (Esc, ⌘[)").build(window, cx))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(v) = &view {
