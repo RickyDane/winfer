@@ -5,15 +5,15 @@
 
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, TaskMode};
-use super::home_view::{DEMO_PEER, machine_chip, machine_name};
+use super::home_view::{DEMO_PEER, machine_name};
 use super::model_badge::Family;
+use super::pane_header::ThreadHeaderData;
 use super::review::DiffStats;
-use super::sidebar::monogram_tile;
 use super::thread_view::{
     SubThreadActionKind, compact_option_label, render_model_stack, sub_dot_color, sub_state_color,
     sub_threads_state_line, visible_sub_threads,
 };
-use super::threads::{LifecycleBucket, SubThread, ThreadId, ThreadList};
+use super::threads::{LifecycleBucket, SubThread, ThreadId, ThreadList, ThreadStatus};
 use super::*;
 use crate::code::protocol::Cmd;
 use crate::model::{AgentStatus, AppState, THREAD_TILE_PREFIX, View, WorktreeInfo, is_thread_tile_id};
@@ -41,6 +41,44 @@ pub fn is_thread_tile(tile_id: &str) -> bool {
     is_thread_tile_id(tile_id)
 }
 
+/// Whether every existing pane of a Light task is currently archived (so the thread rests in
+/// Archive and returns to Overview as soon as any pane is restored).
+fn light_task_all_panes_archived(state: &AppState, task: &HomeTask) -> bool {
+    if task.mode != TaskMode::Light || task.panes.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    for pid in &task.panes {
+        if let Some(p) = state.pane(pid) {
+            found = true;
+            if !p.archived {
+                return false;
+            }
+        }
+    }
+    found
+}
+
+/// Computes the effective header status for an Overview thread tile:
+/// - When drilled into a sub-thread: that sub-thread pane's own status.
+/// - When on Main: preserves thread-level `NeedsYou` / `Failed` / `Working` (including asking sub-threads).
+pub fn thread_header_status(
+    thread_status: ThreadStatus,
+    drilled: bool,
+    active_pane_status: Option<AgentStatus>,
+) -> AgentStatus {
+    if drilled {
+        return active_pane_status.unwrap_or(AgentStatus::Idle);
+    }
+    match thread_status {
+        ThreadStatus::NeedsYou => AgentStatus::NeedsInput,
+        ThreadStatus::Failed => AgentStatus::Error,
+        ThreadStatus::Working => AgentStatus::Working,
+        ThreadStatus::Ready => active_pane_status.unwrap_or(AgentStatus::Done),
+        ThreadStatus::Idle => active_pane_status.unwrap_or(AgentStatus::Idle),
+    }
+}
+
 /// Computes the authoritative ordered set of Overview tile ids:
 /// - Every active (non-settled) thread from `threads` -> ONE `"thread:<task_id>"` tile (never N sub-agent panes).
 /// - Every standalone manual shell or direct agent pane -> `<pane_id>`.
@@ -52,6 +90,9 @@ pub fn overview_tile_ids(state: &AppState, tasks: &[HomeTask], threads: &ThreadL
     for item in threads.live() {
         match &item.id {
             ThreadId::Task(tid) => {
+                if tasks.iter().find(|t| t.id == *tid).is_some_and(|t| light_task_all_panes_archived(state, t)) {
+                    continue;
+                }
                 let id = thread_tile_id(tid);
                 if seen.insert(id.clone()) {
                     out.push(id);
@@ -396,7 +437,7 @@ impl Root {
             TaskMode::Fork => None,
             TaskMode::Light => {
                 let s = self.state.read(cx);
-                task.panes.iter().find(|p| s.pane(p).is_some()).cloned()
+                task.panes.iter().find(|p| s.pane(p).is_some_and(|pane| !pane.archived)).cloned()
             }
             TaskMode::Remote => {
                 let (peer, remote_pane) = {
@@ -425,7 +466,7 @@ impl Root {
         let s = self.state.read(cx);
         match task.mode {
             TaskMode::Fork => None,
-            TaskMode::Light => task.panes.iter().find(|p| s.pane(p).is_some()).cloned(),
+            TaskMode::Light => task.panes.iter().find(|p| s.pane(p).is_some_and(|pane| !pane.archived)).cloned(),
             TaskMode::Remote => {
                 let peer = task.machine.as_deref()?;
                 let rp = task.remote_pane.as_deref().or_else(|| {
@@ -446,6 +487,39 @@ impl Root {
         let pid = self.thread_ui.tile_drill.get(&task.id)?;
         let s = self.state.read(cx);
         (task.panes.iter().any(|p| p == pid) && s.pane(pid).is_some_and(|p| !p.archived)).then(|| pid.clone())
+    }
+
+    /// Returns the real `AppState` pane id currently driving an Overview thread tile (the drilled
+    /// sub-thread pane if drilled in, else the thread's main pane if backed by a pane).
+    pub(super) fn overview_active_pane_id(&self, task_id: &str, cx: &App) -> Option<String> {
+        let task = self.task(task_id)?;
+        self.overview_drilled_pane_id(task, cx)
+            .or_else(|| self.overview_main_pane_id_readonly(task, cx))
+    }
+
+    /// Handles `Command::Close` (e.g. `Mod+W`) when a thread tile is focused in Overview:
+    /// closes only the drilled-in sub-thread when drilled, or opens the close-thread confirmation
+    /// dialog when on Main (never silently cancelling the task or killing hidden sub-threads).
+    pub(super) fn request_close_thread_tile(&mut self, task_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task) = self.task(task_id).cloned() else { return };
+        if let Some(pid) = self.overview_drilled_pane_id(&task, cx) {
+            self.close_pane(&pid, cx);
+            self.exit_overview_sub_thread(task_id, cx);
+            return;
+        }
+        if !task.stage.open() {
+            return;
+        }
+        let main_id = self.overview_main_pane_id_readonly(&task, cx);
+        let sub_count = {
+            let s = self.state.read(cx);
+            task.panes
+                .iter()
+                .filter(|pid| main_id.as_deref() != Some(pid.as_str()) && s.pane(pid).is_some_and(|p| !p.archived))
+                .count()
+        };
+        let title = task.title();
+        self.confirm_close_thread(task_id, &title, sub_count, window, cx);
     }
 
     /// Returns the `CodeModel` currently displayed inside an Overview thread tile (drilled sub-thread
@@ -736,7 +810,7 @@ impl Root {
         task_id: &str,
         threads: &ThreadList,
         pane_tile_ids: &HashSet<String>,
-        index: usize,
+        _index: usize,
         zoomed: bool,
         bounds: Bounds<Pixels>,
         origin: Point<Pixels>,
@@ -774,116 +848,74 @@ impl Root {
             self.home.pending_remote.contains_key(task_id),
         );
 
-        let diff_stat = self.cached_thread_diff(&task, cx).filter(|d| d.adds > 0 || d.dels > 0);
-        let badge: AnyElement = if item.is_no_project() {
-            div()
-                .size(px(16.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.0))
-                .bg(c.hover)
-                .child(Icon::new(IconName::Sparkles).size(px(10.0)).text_color(c.subtle))
-                .into_any_element()
-        } else {
-            monogram_tile(&item.workspace).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5)).into_any_element()
+        let active_pane_id = match &surface {
+            OverviewTileSurface::SubThread(pid) | OverviewTileSurface::MainPane(pid) => Some(pid.clone()),
+            _ => None,
         };
+        let active_pane = active_pane_id
+            .as_deref()
+            .and_then(|pid| self.state.read(cx).pane(pid).cloned());
+        let drilled = drilled_sub.is_some();
 
-        let drag_id = tile_id.to_string();
-        let focus_tid = task_id.to_string();
-        let zoom_tid = tile_id.to_string();
+        let diff_pane_id = if drilled {
+            active_pane
+                .as_ref()
+                .filter(|p| p.remote.is_none() && p.worktree.is_some())
+                .map(|p| p.id.clone())
+        } else {
+            active_pane
+                .as_ref()
+                .filter(|p| p.remote.is_none() && p.worktree.is_some())
+                .map(|p| p.id.clone())
+                .or_else(|| {
+                    let s = self.state.read(cx);
+                    task.panes.iter().find_map(|pid| {
+                        let p = s.pane(pid)?;
+                        (!p.archived && p.remote.is_none() && p.worktree.is_some()).then(|| p.id.clone())
+                    })
+                })
+        };
+        let diff_stats = if let Some(sub) = &drilled_sub {
+            self.cached_pane_diff(&sub.pane_id, cx).filter(|d| d.adds > 0 || d.dels > 0)
+        } else {
+            self.cached_thread_diff(&task, cx).filter(|d| d.adds > 0 || d.dels > 0)
+        };
+        let bg_pane_id = match &surface {
+            OverviewTileSurface::ForkOrchestrator => Some(task_pane(task_id)),
+            OverviewTileSurface::SubThread(pid) | OverviewTileSurface::MainPane(pid) => Some(pid.clone()),
+            _ => None,
+        };
+        let header_provider = active_pane
+            .as_ref()
+            .map(|p| p.provider.as_str())
+            .or(task.agent.as_deref().filter(|a| !a.is_empty()))
+            .unwrap_or("winfer");
+        let header_status = thread_header_status(item.status, drilled, active_pane.as_ref().map(|p| p.status));
+
         let click_tile_id = tile_id.to_string();
         let body_tile_id = tile_id.to_string();
 
-        // ---- Header ----
-        let header = div()
-            .id(SharedString::from(format!("ov-tile-hdr-{task_id}")))
-            .h(px(36.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_2p5()
-            .bg(c.raised)
-            .border_b_1()
-            .border_color(c.edge)
-            .cursor(if dragged { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                this.update_state(cx, |s| s.focus_pane(&drag_id));
-                this.drag = Some(Drag::Pane { id: drag_id.clone(), start: e.position, at: e.position, active: false });
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w_0()
-                    .child(badge)
-                    .child(div().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(item.title.clone()))
-                    .children(item.remote_machine.as_deref().map(|m| machine_chip(m, c))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .flex_shrink_0()
-                    .when_some(diff_stat, |d, stats| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .font_family(mono.clone())
-                                .text_size(px(10.5))
-                                .child(div().text_color(c.success).child(format!("+{}", stats.adds)))
-                                .child(div().text_color(c.danger).child(format!("-{}", stats.dels))),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("ov-tile-zoom-{task_id}")))
-                            .size(px(22.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_md()
-                            .text_color(c.subtle)
-                            .cursor_pointer()
-                            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                            .tooltip(move |window, cx| Tooltip::new(if zoomed { "Restore tile" } else { "Zoom tile (⌘↩)" }).build(window, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.execute(Command::Zoom(PaneRef::Id(zoom_tid.clone())), window, cx);
-                            }))
-                            .child(Icon::new(if zoomed { IconName::Minimize2 } else { IconName::Maximize2 }).size(px(11.5))),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("ov-tile-focus-{task_id}")))
-                            .h(px(22.0))
-                            .px_1p5()
-                            .flex()
-                            .items_center()
-                            .rounded_md()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.muted)
-                            .cursor_pointer()
-                            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                            .tooltip(move |window, cx| Tooltip::new(format!("Focus thread (tile {index})")).build(window, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.focus_thread_from_overview(&focus_tid, cx);
-                            }))
-                            .child("Focus ↗"),
-                    ),
-            );
+        // ---- Real Single Spatial Island pane header (reused from pane_header.rs) ----
+        let header = self.render_thread_header(
+            ThreadHeaderData {
+                tile_id,
+                task: &task,
+                item: &item,
+                active_pane: active_pane.as_ref(),
+                drilled,
+                sub_count: subs.len(),
+                provider: header_provider,
+                status: header_status,
+                diff_pane_id,
+                diff_stats,
+                bg_pane_id,
+                remote_machine: item.remote_machine.as_deref(),
+            },
+            bounds.size.width / px(1.0),
+            zoomed,
+            &c,
+            cx,
+        );
 
         // ---- Optional top strips (drill breadcrumb, Ready/Merge bar, collapsible sub-threads strip) ----
         let drill_bar = drilled_sub.as_ref().map(|sub| self.render_tile_drill_bar(task_id, sub, c, cx));
@@ -969,13 +1001,16 @@ impl Root {
         div()
             .h(px(30.0))
             .flex_shrink_0()
+            .mx_2()
+            .mt_1p5()
             .px_2p5()
+            .rounded_lg()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
-            .border_b_1()
-            .border_color(c.edge)
+            .border_1()
+            .border_color(Hsla { a: 0.35, ..c.success })
             .bg(Hsla { a: 0.08, ..c.success })
             .child(
                 div()
@@ -1211,13 +1246,16 @@ impl Root {
         div()
             .h(px(30.0))
             .flex_shrink_0()
+            .mx_2()
+            .mt_1p5()
             .px_2()
+            .rounded_lg()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
             .bg(Hsla { a: 0.75, ..c.raised })
-            .border_b_1()
+            .border_1()
             .border_color(c.edge)
             .child(
                 div()
@@ -1825,5 +1863,47 @@ mod tests {
         // Cmd+[ always steps back regardless of chat busy/typing state.
         assert_eq!(resolve_overview_back(true, false, false), OverviewBackAction::ToTileMain);
         assert_eq!(resolve_overview_back(false, false, false), OverviewBackAction::ExitOverview);
+    }
+
+    #[::core::prelude::v1::test]
+    fn thread_header_status_preserves_needs_you_on_main_and_tracks_sub_when_drilled() {
+        // On Main, NeedsYou elevates even if active pane is idle (e.g., asking sub-thread).
+        assert_eq!(thread_header_status(ThreadStatus::NeedsYou, false, Some(AgentStatus::Idle)), AgentStatus::NeedsInput);
+        assert_eq!(thread_header_status(ThreadStatus::Failed, false, Some(AgentStatus::Idle)), AgentStatus::Error);
+        assert_eq!(thread_header_status(ThreadStatus::Working, false, Some(AgentStatus::Idle)), AgentStatus::Working);
+        assert_eq!(thread_header_status(ThreadStatus::Ready, false, Some(AgentStatus::Done)), AgentStatus::Done);
+        assert_eq!(thread_header_status(ThreadStatus::Idle, false, None), AgentStatus::Idle);
+
+        // When drilled into a sub-thread, header status reflects that sub-thread pane directly.
+        assert_eq!(thread_header_status(ThreadStatus::NeedsYou, true, Some(AgentStatus::Working)), AgentStatus::Working);
+        assert_eq!(thread_header_status(ThreadStatus::Working, true, Some(AgentStatus::NeedsInput)), AgentStatus::NeedsInput);
+    }
+
+    #[::core::prelude::v1::test]
+    fn archived_light_thread_leaves_overview_until_restored() {
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        let ws = s.active_workspace_id.clone();
+        let p_main = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), headless: true, ..Default::default() });
+        let p_sub = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), headless: true, ..Default::default() });
+        let tasks = vec![task("t1", 1, Some(&ws), TaskMode::Light, Stage::Running, vec![p_main.clone(), p_sub.clone()])];
+
+        let threads = build_threads(&s, &tasks, &HashMap::new(), 1_000);
+        assert_eq!(overview_tile_ids(&s, &tasks, &threads), vec!["thread:t1"]);
+
+        // Archiving only the sub-thread keeps the thread live in Overview.
+        s.archive_pane(&p_sub);
+        let threads = build_threads(&s, &tasks, &HashMap::new(), 1_000);
+        assert_eq!(overview_tile_ids(&s, &tasks, &threads), vec!["thread:t1"]);
+
+        // Archiving all panes of the Light thread moves it out of Overview without cancelling it.
+        s.archive_pane(&p_main);
+        let threads = build_threads(&s, &tasks, &HashMap::new(), 1_000);
+        assert!(overview_tile_ids(&s, &tasks, &threads).is_empty());
+
+        // Restoring the main pane brings the thread straight back into Overview.
+        s.unarchive_pane(&p_main);
+        let threads = build_threads(&s, &tasks, &HashMap::new(), 1_000);
+        assert_eq!(overview_tile_ids(&s, &tasks, &threads), vec!["thread:t1"]);
     }
 }

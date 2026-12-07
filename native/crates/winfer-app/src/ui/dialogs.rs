@@ -421,7 +421,11 @@ impl Root {
     }
 
     fn open_model_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.state.read(cx).focused_pane_id.clone();
+        let focused = self.state.read(cx).focused_pane_id.clone();
+        let pane = match focused.as_deref().and_then(super::thread_overview::parse_thread_tile_id) {
+            Some(task_id) => self.overview_active_pane_id(task_id, cx),
+            None => focused,
+        };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search models, or type a model name"));
         cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
             InputEvent::Change => cx.notify(),

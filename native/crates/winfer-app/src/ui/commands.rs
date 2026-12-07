@@ -310,7 +310,7 @@ pub fn keys_for(cmd: &Command, state: &AppState) -> Option<String> {
 }
 
 /// Forces the split directly containing `id` into `dir`.
-fn force_split_dir(node: &LayoutNode, id: &str, dir: SplitDir) -> LayoutNode {
+pub(super) fn force_split_dir(node: &LayoutNode, id: &str, dir: SplitDir) -> LayoutNode {
     match node {
         LayoutNode::Leaf { .. } => node.clone(),
         LayoutNode::Split { dir: d, sizes, children } => {
@@ -805,7 +805,11 @@ impl Root {
             }
             C::Close(target) => {
                 if let Some(id) = self.resolve_pane(&target, cx) {
-                    self.close_pane(&id, cx);
+                    if let Some(task_id) = super::thread_overview::parse_thread_tile_id(&id).map(str::to_string) {
+                        self.request_close_thread_tile(&task_id, window, cx);
+                    } else {
+                        self.close_pane(&id, cx);
+                    }
                 }
             }
             C::Focus(target) => {

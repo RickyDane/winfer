@@ -683,6 +683,51 @@ impl Root {
         cx.notify();
     }
 
+    /// Starts inline header rename for a thread tile (`"thread:<task_id>"`), updating `task.name`
+    /// (and optionally its local main pane's `custom_title`) on Enter or blur.
+    pub(super) fn start_rename_task(
+        &mut self,
+        task_id: &str,
+        main_pane_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.task(task_id).map(super::home::HomeTask::title).unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name this thread").default_value(current));
+        let key = super::thread_overview::thread_tile_id(task_id);
+        let tid = task_id.to_string();
+        let key_check = key.clone();
+        cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, _, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                if !this.sidebar.renaming_workspace && this.sidebar.renaming.as_ref().is_some_and(|(k, _)| *k == key_check) {
+                    let name = input.read(cx).value().trim().to_string();
+                    this.sidebar.renaming = None;
+                    this.focused_view = None;
+                    if let Some(t) = this.task_mut(&tid) {
+                        t.name = name.clone();
+                        this.save_home(cx);
+                    }
+                    if let Some(pid) = main_pane_id.as_deref() {
+                        let pid = pid.to_string();
+                        this.update_state(cx, |s| s.rename_pane(&pid, &name));
+                    } else {
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
+        })
+        .detach();
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        self.sidebar.renaming = Some((key, input));
+        self.sidebar.renaming_workspace = false;
+        self.sidebar.rename_in_header = true;
+        cx.notify();
+    }
+
     pub(super) fn start_rename_workspace(&mut self, ws_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.state.read(cx).workspaces.iter().find(|w| w.id == ws_id).map(|w| w.name.clone()).unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Workspace name").default_value(current));

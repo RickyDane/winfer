@@ -940,7 +940,7 @@ impl Root {
         self.home.tasks.iter().find(|t| t.id == id)
     }
 
-    fn task_mut(&mut self, id: &str) -> Option<&mut HomeTask> {
+    pub(super) fn task_mut(&mut self, id: &str) -> Option<&mut HomeTask> {
         self.home.tasks.iter_mut().find(|t| t.id == id)
     }
 
