@@ -21,6 +21,16 @@ pub(super) struct Follows {
     /// News for the threads' chats that wait for them to be free, by chat: one per sub-agent,
     /// the latest.
     held: HashMap<String, Vec<Told>>,
+    /// The final replies being read off finished chats (`thread.get`), by (peer, pane).
+    fetching: HashMap<(String, String), Fetch>,
+}
+
+/// A final reply read off a chat for the news of its end.
+#[derive(Debug, PartialEq)]
+enum Fetch {
+    Waiting,
+    /// The reply (None: it said nothing), or why it couldn't be read.
+    Done(Result<Option<String>, String>),
 }
 
 struct Followed {
@@ -39,6 +49,8 @@ pub(super) struct Told {
     pub what: &'static str,
     /// The line to tell.
     pub text: String,
+    /// A chat that finished without a reply in the mirror: its final text is read off its thread.
+    pub bare: bool,
 }
 
 /// A pane a thread started on another machine, now in the mirror.
@@ -129,6 +141,8 @@ impl Follows {
 
     /// News for `parent`'s chat, once it's free; replaces the sub-agent's older news.
     pub fn hold(&mut self, parent: &str, news: Told) {
+        // A read for older news of it is no use now.
+        self.fetching.remove(&(news.peer.clone(), news.pane.clone()));
         let queue = self.held.entry(parent.to_string()).or_default();
         queue.retain(|t| !(t.peer == news.peer && t.pane == news.pane));
         queue.push(news);
@@ -142,6 +156,50 @@ impl Follows {
     /// Takes the news waiting for `parent`'s chat.
     pub fn release(&mut self, parent: &str) -> Vec<Told> {
         self.held.remove(parent).unwrap_or_default()
+    }
+
+    /// The finished chats of `parent`'s news whose final reply isn't being read yet and whose
+    /// machine answers (`up`): marked as being read; the caller asks for them.
+    pub fn needing_text(&mut self, parent: &str, up: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for n in self.held.get(parent).into_iter().flatten().filter(|n| n.bare && up(&n.peer)) {
+            let key = (n.peer.clone(), n.pane.clone());
+            if !self.fetching.contains_key(&key) {
+                self.fetching.insert(key.clone(), Fetch::Waiting);
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    /// A final reply was read (or couldn't be).
+    pub fn fetched(&mut self, peer: &str, pane: &str, result: Result<Option<String>, String>) {
+        if let Some(f) = self.fetching.get_mut(&(peer.to_string(), pane.to_string())).filter(|f| **f == Fetch::Waiting) {
+            *f = Fetch::Done(result);
+        }
+    }
+
+    /// Takes the news of `parent`'s chat that can be told now, with the final replies read for
+    /// it; news still waiting for its reply (or for its machine) stays.
+    pub fn release_ready(&mut self, parent: &str) -> Vec<Told> {
+        let held = self.held.remove(parent).unwrap_or_default();
+        let (ready, wait): (Vec<Told>, Vec<Told>) = held.into_iter().partition(|n| !n.bare || matches!(self.fetching.get(&(n.peer.clone(), n.pane.clone())), Some(Fetch::Done(_))));
+        if !wait.is_empty() {
+            self.held.insert(parent.to_string(), wait);
+        }
+        ready
+            .into_iter()
+            .map(|mut n| {
+                if n.bare && let Some(Fetch::Done(result)) = self.fetching.remove(&(n.peer.clone(), n.pane.clone())) {
+                    match result {
+                        Ok(Some(reply)) => n.text = format!("{}\nIts final reply:\n{reply}", n.text),
+                        Ok(None) => {}
+                        Err(why) => n.text = format!("{}\n(Its final reply couldn't be read: {}.)", n.text, why.trim_end_matches('.')),
+                    }
+                }
+                n
+            })
+            .collect()
     }
 
     pub fn follows(&self, peer: &str, pane: &str) -> bool {
@@ -188,7 +246,8 @@ impl Follows {
                 _ => pane.message.as_ref(),
             };
             let text = pane_event(None, &place, agent, pane.branch.as_deref(), what, message.map(String::as_str));
-            told.push(Told { parent: parent.clone(), peer: peer.clone(), pane: id.clone(), what, text });
+            let bare = what == "finished" && message.is_none() && pane.provider == "winfer";
+            told.push(Told { parent: parent.clone(), peer: peer.clone(), pane: id.clone(), what, text, bare });
             true
         });
         Tick { told, started }
@@ -278,14 +337,23 @@ impl Root {
             if !free {
                 continue;
             }
-            let news = self.home.follows.release(&parent);
+            // A finished chat's final text is read off its thread first (older winferds don't put
+            // it in the mirror); news of a machine that's away waits for it.
+            let up = |peer: &str| crate::connect::get().is_some_and(|c| c.is_up(peer));
+            for (peer, pane) in self.home.follows.needing_text(&parent, up) {
+                self.read_final_reply(&peer, &pane, cx);
+            }
+            let news = self.home.follows.release_ready(&parent);
+            if news.is_empty() {
+                continue;
+            }
             let text = news.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n");
             if orchestrator.is_some() {
                 self.queue_for(&parent, text, cx);
             } else if self.send_text(&parent, &text, true, cx).is_err() {
                 // It didn't take it: tried again next tick.
                 for n in news {
-                    self.home.follows.hold(&parent, n);
+                    self.home.follows.hold(&parent, Told { bare: false, ..n });
                 }
                 continue;
             }
@@ -460,7 +528,7 @@ mod tests {
     #[test]
     fn held_news_keeps_the_latest_per_sub_agent() {
         let mut f = Follows::default();
-        let news = |pane: &str, what: &'static str, text: &str| Told { parent: Some("chat-1".into()), peer: "peer".into(), pane: pane.into(), what, text: text.into() };
+        let news = |pane: &str, what: &'static str, text: &str| Told { parent: Some("chat-1".into()), peer: "peer".into(), pane: pane.into(), what, text: text.into(), bare: false };
         f.hold("chat-1", news("p1", "needs input", "asks"));
         f.hold("chat-1", news("p2", "finished", "two"));
         f.hold("chat-1", news("p1", "finished", "one"));
@@ -468,5 +536,73 @@ mod tests {
         let got: Vec<String> = f.release("chat-1").into_iter().map(|t| t.text).collect();
         assert_eq!(got, ["two", "one"]);
         assert!(f.waiting().is_empty());
+    }
+
+    fn bare(pane: &str) -> Told {
+        Told { parent: Some("chat-1".into()), peer: "peer".into(), pane: pane.into(), what: "finished", text: "[winfer] mac:1 (WinferCode) finished.".into(), bare: true }
+    }
+
+    #[test]
+    fn a_finished_chat_without_a_reply_in_the_mirror_is_marked_to_be_read() {
+        let mut f = Follows::default();
+        f.resume("peer", "p1", "chat-1", AgentStatus::Working, None);
+        f.resume("peer", "p2", "chat-1", AgentStatus::Working, None);
+        f.resume("peer", "p3", "chat-1", AgentStatus::Working, None);
+        let mut with_reply = pane("p2", "winfer", AgentStatus::Done);
+        with_reply.reply = Some("Done it".into());
+        let m = mirrors(vec![pane("p1", "winfer", AgentStatus::Done), with_reply, pane("p3", "claude", AgentStatus::Done)]);
+        let news = told(&mut f, &m);
+        let marks: Vec<(&str, bool)> = news.iter().map(|n| (n.pane.as_str(), n.bare)).collect();
+        assert_eq!(marks.iter().find(|m| m.0 == "p1"), Some(&("p1", true)));
+        assert_eq!(marks.iter().find(|m| m.0 == "p2"), Some(&("p2", false)));
+        assert_eq!(marks.iter().find(|m| m.0 == "p3"), Some(&("p3", false)));
+    }
+
+    #[test]
+    fn the_final_reply_read_off_the_thread_is_told_with_the_news() {
+        let mut f = Follows::default();
+        f.hold("chat-1", bare("p1"));
+        // Asked once, only of a machine that answers.
+        assert!(f.needing_text("chat-1", |_| false).is_empty());
+        assert!(f.release_ready("chat-1").is_empty(), "waits for its machine");
+        assert_eq!(f.needing_text("chat-1", |_| true), [("peer".to_string(), "p1".to_string())]);
+        assert!(f.needing_text("chat-1", |_| true).is_empty());
+        assert!(f.release_ready("chat-1").is_empty(), "waits for the read");
+        f.fetched("peer", "p1", Ok(Some("All green".into())));
+        let got = f.release_ready("chat-1");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, "[winfer] mac:1 (WinferCode) finished.\nIts final reply:\nAll green");
+        assert!(f.waiting().is_empty());
+    }
+
+    #[test]
+    fn a_failed_read_is_told_with_its_reason_and_a_silent_chat_adds_nothing() {
+        let mut f = Follows::default();
+        f.hold("chat-1", bare("p1"));
+        f.hold("chat-1", bare("p2"));
+        f.needing_text("chat-1", |_| true);
+        f.fetched("peer", "p1", Err("That agent is gone.".into()));
+        f.fetched("peer", "p2", Ok(None));
+        let mut got = f.release_ready("chat-1");
+        got.sort_by(|a, b| a.pane.cmp(&b.pane));
+        assert!(got[0].text.ends_with("(Its final reply couldn't be read: That agent is gone.)"), "{}", got[0].text);
+        assert_eq!(got[1].text, "[winfer] mac:1 (WinferCode) finished.");
+    }
+
+    #[test]
+    fn ready_news_isnt_held_back_by_news_still_being_read_and_newer_news_drops_a_stale_read() {
+        let mut f = Follows::default();
+        f.hold("chat-1", bare("p1"));
+        f.hold("chat-1", Told { bare: false, what: "needs input", text: "asks".into(), ..bare("p2") });
+        f.needing_text("chat-1", |_| true);
+        let got = f.release_ready("chat-1");
+        assert_eq!(got.iter().map(|n| n.pane.as_str()).collect::<Vec<_>>(), ["p2"]);
+        assert_eq!(f.waiting(), ["chat-1"]);
+        // It worked again and asks: the read of the older news is dropped, a late answer ignored.
+        f.hold("chat-1", Told { bare: false, what: "needs input", text: "asks".into(), ..bare("p1") });
+        f.fetched("peer", "p1", Ok(Some("late".into())));
+        let got = f.release_ready("chat-1");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].text, "asks");
     }
 }

@@ -38,6 +38,7 @@ pub mod worktree_cleanup;
 
 pub mod code {
     pub mod bg_note;
+    pub mod chat_text;
     pub mod home_event;
     pub mod mobile;
     pub mod names;

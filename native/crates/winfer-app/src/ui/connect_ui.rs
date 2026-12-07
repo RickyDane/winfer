@@ -214,6 +214,8 @@ pub(super) struct ConnectClient {
     tool_calls: HashMap<String, String>,
     /// Agents' calls waiting on a request's reply (ack, usage): request id → (MCP call, what, machine).
     tool_waits: HashMap<String, (String, &'static str, String)>,
+    /// `thread.get` requests waiting for their chat, by request id.
+    chat_reads: HashMap<String, ChatRead>,
     /// Sign-ins pushed and not yet answered: request id → (account here, its label, its fingerprint, batch).
     pushes: HashMap<String, (String, String, String, String)>,
     /// Sign-ins sent to a machine together, until the last one is answered.
@@ -518,6 +520,9 @@ impl Root {
         let kind = msg["t"].as_str().unwrap_or_default();
         if matches!(kind, "ack" | "error" | "usage") {
             self.tool_reply(msg);
+        }
+        if matches!(kind, "thread" | "ack" | "error") {
+            self.chat_read_reply(msg);
         }
         if TOOL_REQUESTS.contains(&kind) {
             return self.on_tool_call(&peer, msg, window, cx);
@@ -1247,12 +1252,14 @@ impl Root {
                     args["pane"] = json!(target.id);
                     self.home.follows.sending(call, &peer, &target);
                 }
-                // An older winferd shows a WinferCode chat as a blank terminal: say so, don't mislead.
+                // An older winferd shows a WinferCode chat as a blank terminal: the chat is read off
+                // its thread (`thread.get`) instead.
                 if tool == "read_pane"
                     && let Some(target) = number.parse::<usize>().ok().and_then(|n| self.remote_order(&peer).into_iter().nth(n.checked_sub(1)?))
                     && !reads_chats(self.connect.mirrors.get(&peer), &target)
                 {
-                    return Some(ToolOutcome::Done(Ok(format!("{name} runs an older winferd that can't read a WinferCode chat's text. Update it (its menu in the sidebar's machine filter), or send_to_pane and wait for its report."))));
+                    let lines = a["lines"].as_f64().unwrap_or(80.0).clamp(1.0, 400.0) as usize;
+                    return Some(self.read_chat_thread(ChatFor::Call(call.to_string()), &peer, &name, &target.id, lines, cx));
                 }
                 Some(self.remote_tool(call, &peer, &name, tool, args, &caller, cx))
             }
@@ -1450,6 +1457,53 @@ impl Root {
         })
         .detach();
         ToolOutcome::Later
+    }
+
+    /// Reads a chat off `peer`'s thread (`thread.get`), for an older winferd that can't give
+    /// its transcript; the answer comes back to `chat_read_reply` (or times out).
+    fn read_chat_thread(&mut self, what: ChatFor, peer: &str, name: &str, pane: &str, lines: usize, cx: &mut Context<Self>) -> ToolOutcome {
+        let limit = lines.clamp(20, 200);
+        let id = self.connect_request(peer, json!({"t": "thread.get", "paneId": pane, "limit": limit}), None);
+        self.connect.chat_reads.insert(id.clone(), ChatRead { what, machine: name.to_string(), lines });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOOL_TIMEOUT).await;
+            let _ = this.update(cx, |this, _| this.chat_read_done(&id, Err("it didn't answer in time".into())));
+        })
+        .detach();
+        ToolOutcome::Later
+    }
+
+    /// The final reply of a finished sub-agent's chat, read for its parent's news.
+    pub(super) fn read_final_reply(&mut self, peer: &str, pane: &str, cx: &mut Context<Self>) {
+        let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+        self.read_chat_thread(ChatFor::Result(peer.to_string(), pane.to_string()), peer, &name, pane, 50, cx);
+    }
+
+    /// A `thread` (or its failure) for a read of ours.
+    fn chat_read_reply(&mut self, msg: &Value) {
+        let Some(id) = msg["id"].as_str() else { return };
+        if !self.connect.chat_reads.contains_key(id) {
+            return;
+        }
+        let result = if msg["t"] == "thread" {
+            Ok(msg["messages"].as_array().cloned().unwrap_or_default())
+        } else if msg["ok"] == false || msg["t"] == "error" {
+            Err(msg["error"].as_str().unwrap_or("it refused").to_string())
+        } else {
+            return;
+        };
+        self.chat_read_done(id, result);
+    }
+
+    fn chat_read_done(&mut self, id: &str, result: Result<Vec<Value>, String>) {
+        let Some(read) = self.connect.chat_reads.remove(id) else { return };
+        match read.what {
+            ChatFor::Call(call) => match result {
+                Ok(rows) => super::agent_api::respond(&call, true, winfer_core::code::chat_text::transcript(&rows, read.lines)),
+                Err(why) => super::agent_api::respond(&call, false, format!("{} runs an older winferd that can't give a WinferCode chat's text, and its thread couldn't be read either: {}. Update it from the machine's menu, or send_to_pane and wait for its report.", read.machine, why.trim_end_matches('.'))),
+            },
+            ChatFor::Result(peer, pane) => self.home.follows.fetched(&peer, &pane, result.map(|rows| winfer_core::code::chat_text::final_reply(&rows))),
+        }
     }
 
     /// A reply to a request an agent's tool call waits on.
@@ -2116,6 +2170,22 @@ fn plan_remote_threads(stubs: &[(String, String, bool)], panes: &[RemotePane], u
     }
     plan.create = panes.iter().filter(|p| !p.archived && !dismissed.contains(&p.id) && !stubs.iter().any(|(_, r, _)| *r == p.id)).map(|p| p.id.clone()).collect();
     plan
+}
+
+/// A `thread.get` sent for a chat's text: for an agent's `read_pane` call, or the final reply
+/// of a finished sub-agent.
+struct ChatRead {
+    what: ChatFor,
+    machine: String,
+    /// The lines `read_pane` asked for.
+    lines: usize,
+}
+
+enum ChatFor {
+    /// The MCP call to answer.
+    Call(String),
+    /// A finished sub-agent's (peer, pane) final reply.
+    Result(String, String),
 }
 
 /// Whether `read_pane` on `pane` of this machine can return its text: not for a WinferCode chat on
