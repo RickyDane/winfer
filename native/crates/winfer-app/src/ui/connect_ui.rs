@@ -2352,7 +2352,7 @@ mod tests {
         let mut pane = state.pane(&id).unwrap().clone();
         pane.id = local.to_string();
         pane.remote = Some(crate::model::RemoteRef { peer: "peer".into(), pane: "p1".into(), machine: "server".into() });
-        let settings = terminal::SpawnSettings { auto_approve: false, system_prompt: String::new(), lean: false, hidden_tools: Vec::new() };
+        let settings = terminal::SpawnSettings { auto_approve: false, system_prompt: String::new(), hidden_tools: Vec::new() };
         terminal::spawn(session.clone(), pane, settings, events);
 
         cx.update(|cx| show_exit(&session, None, 0, false, cx));

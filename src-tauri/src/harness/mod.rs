@@ -97,14 +97,7 @@ pub struct Settings {
     compact_at: u8,
     allowed_commands: Vec<String>,
     mcp_servers: serde_json::Map<String, serde_json::Value>,
-    lean_bridges: bool,
-    lean_all_skills: bool,
-    lean_skills: Vec<String>,
     plan_sidebar: bool,
-    #[serde(default = "yes")]
-    lean_codex: bool,
-    #[serde(default)]
-    lean_codex_prompt: bool,
     #[serde(default = "yes")]
     auto_resume: bool,
     #[serde(default)]
@@ -130,12 +123,7 @@ pub fn harness_settings() -> Settings {
         compact_at: c.compact_at,
         allowed_commands: c.allowed_commands,
         mcp_servers: c.mcp_servers,
-        lean_bridges: c.lean_bridges,
-        lean_all_skills: c.lean_all_skills,
-        lean_skills: c.lean_skills,
         plan_sidebar: c.plan_sidebar,
-        lean_codex: c.lean_codex,
-        lean_codex_prompt: c.lean_codex_prompt,
         auto_resume: c.auto_resume,
         subagents: c.subagents,
         local_apis: Some(c.local_apis),
@@ -143,11 +131,6 @@ pub fn harness_settings() -> Settings {
     }
 }
 
-/// The skills Claude Code can load from the user's setup, to pick from for lean mode.
-#[tauri::command]
-pub fn harness_claude_skills() -> Vec<claude_skills::ClaudeSkill> {
-    claude_skills::pickable()
-}
 
 #[tauri::command]
 pub fn harness_set_settings(settings: Settings) -> Result<(), String> {
@@ -162,12 +145,7 @@ pub fn harness_set_settings(settings: Settings) -> Result<(), String> {
         c.compact_at = settings.compact_at;
         c.allowed_commands = settings.allowed_commands.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         c.mcp_servers = settings.mcp_servers;
-        c.lean_bridges = settings.lean_bridges;
-        c.lean_all_skills = settings.lean_all_skills;
-        c.lean_skills = settings.lean_skills;
         c.plan_sidebar = settings.plan_sidebar;
-        c.lean_codex = settings.lean_codex;
-        c.lean_codex_prompt = settings.lean_codex_prompt;
         c.auto_resume = settings.auto_resume;
         c.subagents = settings.subagents.into_iter().filter(|(_, s)| !s.model.trim().is_empty()).collect();
         match settings.local_apis {
@@ -226,9 +204,6 @@ pub async fn harness_models() -> Vec<HarnessModel> {
     .unwrap_or_default()
 }
 
-/// `--full-prompt` for this process (the TUI reads lean mode from the saved config otherwise).
-pub static LEAN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 const HELP: &str = "winfer code — a coding agent for ChatGPT, Claude, Codex, Muse and local models
 
 Usage: winfer code [options] [prompt]
@@ -248,7 +223,6 @@ Options:
       --append-system-prompt <text>
       --list-models            Print available models (id<TAB>label)
       --no-mouse               Don't capture the mouse (keeps terminal text selection)
-      --full-prompt            Claude Code with its full default prompt and tools
   -h, --help";
 
 pub fn run(args: &[String]) {
@@ -258,7 +232,6 @@ pub fn run(args: &[String]) {
     let mut json = false;
     let mut serve = false;
     let mut mouse = true;
-    let mut full_prompt = false;
     let mut words = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -274,10 +247,8 @@ pub fn run(args: &[String]) {
             "--effort" => launch.effort = it.next().cloned(),
             "--append-system-prompt" | "--system" => launch.system = it.next().cloned(),
             "--no-mouse" => mouse = false,
-            "--full-prompt" => {
-                full_prompt = true;
-                LEAN_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            // Old scripts may still pass it; the full setup is the only one now.
+            "--full-prompt" => {}
             "--list-models" => {
                 for m in backend::all_models() {
                     println!("{}\t{}", m.spec, m.label);
@@ -304,7 +275,7 @@ pub fn run(args: &[String]) {
         std::process::exit(code);
     }
     if print {
-        let code = headless(launch, json, full_prompt);
+        let code = headless(launch, json);
         bg::stop_all();
         std::process::exit(code);
     }
@@ -317,7 +288,7 @@ pub fn run(args: &[String]) {
 }
 
 /// `--print`: one turn without the UI. Tool approvals are declined unless the mode allows them.
-fn headless(launch: tui::app::Launch, json: bool, full_prompt: bool) -> i32 {
+fn headless(launch: tui::app::Launch, json: bool) -> i32 {
     let mut prompt = launch.prompt.unwrap_or_default();
     if prompt.is_empty() || prompt == "-" {
         let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt);
@@ -347,8 +318,6 @@ fn headless(launch: tui::app::Launch, json: bool, full_prompt: bool) -> i32 {
             allowed_commands: cfg.allowed_commands.clone(),
             trim_at: cfg.trim_at,
             compact_at: cfg.compact_at,
-            lean: cfg.lean_bridges && !full_prompt,
-            skills: cfg.lean_skills(),
             bg_owner: String::new(),
             sub_model: cfg.subagent_for(kind.id()).0,
             sub_effort: cfg.subagent_for(kind.id()).1,

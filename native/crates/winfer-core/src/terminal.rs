@@ -686,7 +686,6 @@ pub fn on_exit(pane_id: &str, code: u32, pid: Option<u32>) -> bool {
 pub struct SpawnSettings {
     pub auto_approve: bool,
     pub system_prompt: String,
-    pub lean: bool,
     pub hidden_tools: Vec<String>,
 }
 
@@ -698,8 +697,6 @@ impl SpawnSettings {
         Self {
             auto_approve: !no_project && state.auto_approve.contains(&pane.provider),
             system_prompt: state.system_prompt_of(),
-            // Codex CLI panes follow Settings → WinferCode → Lean setup → Codex.
-            lean: pane.provider == "codex" && winfer_backend::harness::config::Config::load().lean_codex,
             hidden_tools: state.hidden_tools(),
         }
     }
@@ -767,7 +764,7 @@ pub fn spawn(session: Arc<Session>, pane: Pane, settings: SpawnSettings, events:
             "resume": pane.resume, "session": if pane.resume { pane.session_id.clone() } else { None },
             // Pasted images go through the session itself (see CodeModel::new), not the start prompt.
             "prompt": if pane.attachments.is_empty() { pane.prompt.clone() } else { None }, "model": pane.model, "effort": pane.effort, "mode": pane.mode, "autoApprove": settings.auto_approve,
-            "systemPrompt": settings.system_prompt, "plain": pane.plain, "lean": settings.lean,
+            "systemPrompt": settings.system_prompt, "plain": pane.plain,
             "hiddenTools": settings.hidden_tools, "account": pane.account_id, "cols": size.cols, "rows": size.rows,
             "serve": session.is_code(),
         });

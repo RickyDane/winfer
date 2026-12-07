@@ -254,7 +254,7 @@ fn record_session(v: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn args(model: &str, effort: Option<&str>, mode: Mode, session: &str, prompt_file: &std::path::Path, images: &[std::path::PathBuf], lean: bool, trim_at: u8, compact_at: u8) -> Vec<String> {
+fn args(model: &str, effort: Option<&str>, mode: Mode, session: &str, prompt_file: &std::path::Path, images: &[std::path::PathBuf], trim_at: u8, compact_at: u8) -> Vec<String> {
     let mut args: Vec<String> = ["exec", "--json", "--trust-workspace"].iter().map(|s| s.to_string()).collect();
     args.extend(["--session-id".into(), session.to_string()]);
     if !model.is_empty() {
@@ -262,10 +262,6 @@ fn args(model: &str, effort: Option<&str>, mode: Mode, session: &str, prompt_fil
     }
     if let Some(effort) = effort.filter(|e| !e.is_empty()) {
         args.extend(["--reasoning-effort".into(), effort.to_string()]);
-    }
-    if lean {
-        // The trims Muse has: no other tools' personal context, no web, no reminders.
-        args.extend(["--no-foreign-personal-context".into(), "--disable-web-tools".into(), "--disable-reminders".into()]);
     }
     if trim_at > 0 {
         args.extend(["--context-compaction-soft-threshold".into(), format!("{}", f32::from(trim_at) / 100.0)]);
@@ -402,8 +398,7 @@ struct Bridge {
     ended: HashMap<String, bool>,
     /// Calls shown as tasks (subagents, workflows, monitors): call id → agent label.
     task_calls: HashMap<String, Option<String>>,
-    /// Winfer's lean setting, and the compaction thresholds (percent; 0 = off).
-    lean: bool,
+    /// The compaction thresholds (percent; 0 = off).
     trim_at: u8,
     compact_at: u8,
     explained_subagent: bool,
@@ -443,7 +438,6 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         results: HashMap::new(),
         ended: HashMap::new(),
         task_calls: HashMap::new(),
-        lean: opts.lean,
         trim_at: opts.trim_at,
         compact_at: opts.compact_at,
         explained_subagent: false,
@@ -459,11 +453,6 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         b.emit(Ev::Notice("Muse only loads MCP servers from its own config, so winfer's MCP tools aren't attached.".into()));
     }
     b.explain_mode();
-    if b.lean {
-        b.emit(Ev::Notice(
-            "Lean mode for Muse is partial: personal rules/skills from other tools, web tools and reminders are off. Muse has no short-prompt or trimmed-tool mode.".into(),
-        ));
-    }
     // Muse's own skill catalog, for the composer's `/` picker.
     let events = b.events.clone();
     std::thread::spawn(move || {
@@ -592,7 +581,7 @@ impl Bridge {
         let prompt_file = dir.join(format!("prompt-{}-{}.txt", std::process::id(), self.run));
         let text = self.prompt(&msg);
         let args = match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&prompt_file, &text)) {
-            Ok(()) => args(&self.model, self.effort.as_deref(), self.mode, &session, &prompt_file, &msg.images, self.lean, self.trim_at, self.compact_at),
+            Ok(()) => args(&self.model, self.effort.as_deref(), self.mode, &session, &prompt_file, &msg.images, self.trim_at, self.compact_at),
             Err(_) => {
                 let mut a: Vec<String> = ["exec", "--json", "--trust-workspace"].iter().map(|s| s.to_string()).collect();
                 a.extend(["--session-id".into(), session.clone()]);
@@ -944,18 +933,17 @@ mod tests {
 
     #[test]
     fn args_carry_model_effort_and_mode() {
-        let a = args("muse-spark-1.3", Some("high"), Mode::Yolo, "s", std::path::Path::new("/tmp/p.txt"), &[], false, 0, 0);
+        let a = args("muse-spark-1.3", Some("high"), Mode::Yolo, "s", std::path::Path::new("/tmp/p.txt"), &[], 0, 0);
         assert!(a.windows(2).any(|w| w == ["--model", "muse-spark-1.3"]));
         assert!(a.windows(2).any(|w| w == ["--reasoning-effort", "high"]));
         assert!(a.contains(&"--yolo".to_string()));
-        let plan = args("", None, Mode::Plan, "s", std::path::Path::new("/tmp/p.txt"), &[], false, 0, 0);
+        let plan = args("", None, Mode::Plan, "s", std::path::Path::new("/tmp/p.txt"), &[], 0, 0);
         assert!(plan.contains(&"--disable-write".to_string()));
         assert!(!plan.contains(&"--model".to_string()));
-        // Lean's partial trims and the compaction thresholds reach the run.
-        let lean = args("", None, Mode::Yolo, "s", std::path::Path::new("/tmp/p.txt"), &[], true, 75, 90);
-        assert!(lean.contains(&"--no-foreign-personal-context".to_string()));
-        assert!(lean.windows(2).any(|w| w == ["--context-compaction-soft-threshold", "0.75"]));
-        assert!(lean.windows(2).any(|w| w == ["--context-compaction-hard-threshold", "0.9"]));
+        // The compaction thresholds reach the run.
+        let thresholds = args("", None, Mode::Yolo, "s", std::path::Path::new("/tmp/p.txt"), &[], 75, 90);
+        assert!(thresholds.windows(2).any(|w| w == ["--context-compaction-soft-threshold", "0.75"]));
+        assert!(thresholds.windows(2).any(|w| w == ["--context-compaction-hard-threshold", "0.9"]));
     }
 
     #[test]
@@ -985,7 +973,6 @@ mod tests {
             results: HashMap::new(),
             ended: HashMap::new(),
             task_calls: HashMap::new(),
-            lean: false,
             trim_at: 0,
             compact_at: 0,
             explained_subagent: false,

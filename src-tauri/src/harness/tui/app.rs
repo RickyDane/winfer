@@ -472,8 +472,6 @@ impl App {
             allowed_commands: self.config.allowed_commands.clone(),
             trim_at: self.config.trim_at,
             compact_at: self.config.compact_at,
-            lean: self.config.lean_bridges && !crate::harness::LEAN_OFF.load(std::sync::atomic::Ordering::Relaxed),
-            skills: self.config.lean_skills(),
             bg_owner: String::new(),
             sub_model: self.config.subagent_for(self.kind.id()).0,
             sub_effort: self.config.subagent_for(self.kind.id()).1,

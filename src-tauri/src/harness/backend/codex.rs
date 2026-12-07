@@ -252,19 +252,12 @@ struct Child {
     cached: u64,
 }
 
-/// `codex app-server` with winfer's MCP servers, the lean setup and the subagents' model.
+/// `codex app-server` with winfer's MCP servers and the subagents' model.
 fn server_args(opts: &Opts) -> Vec<String> {
     let mut args = vec!["app-server".to_string()];
     // Newer models default to no reasoning summary, so the thinking row would stay empty.
     args.extend(["-c".to_string(), "model_reasoning_summary=\"auto\"".to_string()]);
     args.extend(mcp_args(&opts.mcp));
-    // Lean Codex (Settings → winfer code → Lean setup): on by default for winfer code; Codex CLI
-    // panes have their own switch.
-    let config = crate::harness::config::Config::load();
-    if config.lean_codex {
-        args.extend(crate::pty::codex_output_cap());
-        args.extend(crate::pty::lean_codex_args(config.lean_codex_prompt));
-    }
     args.extend(subagent_args(opts));
     if opts.ultracode {
         args.extend(["--enable".to_string(), "multi_agent_v2".to_string()]);
@@ -2498,8 +2491,6 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 0,
             compact_at: 0,
-            lean: false,
-            skills: crate::harness::claude_skills::LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
@@ -2528,8 +2519,6 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 0,
             compact_at: 0,
-            lean: false,
-            skills: crate::harness::claude_skills::LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
@@ -2939,8 +2928,6 @@ mod sleep_tests {
             allowed_commands: Vec::new(),
             trim_at: 0,
             compact_at: 0,
-            lean: false,
-            skills: crate::harness::claude_skills::LeanSkills::All,
             bg_owner: "codex-sleep-test".into(),
             sub_model: None,
             sub_effort: None,

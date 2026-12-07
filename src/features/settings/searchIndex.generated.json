@@ -191,51 +191,6 @@
  },
  {
   "page": "winfer-code",
-  "label": "Lean setup",
-  "words": "Starts agents with fewer tools and skills, so every request is smaller. Applies to sessions started (or restarted) after the change."
- },
- {
-  "page": "winfer-code",
-  "label": "Claude Code",
-  "words": "When winfer code runs a Claude model: a short system prompt and only the tools coding needs (Bash, Read, Edit, Write, Grep, Glob, the plan tools, Agent, plus Skill when it has skills; no user MCP servers). In the bench: 71% fewer input tokens, 79% fewer at full price, same pass rate. Project CLAUDE.md and project skills still load."
- },
- {
-  "page": "winfer-code",
-  "label": "Lean Claude Code",
-  "words": ""
- },
- {
-  "page": "winfer-code",
-  "label": "Codex",
-  "words": "When winfer code runs a Codex model: no ChatGPT apps, plugins and their skills, bundled skills, image generation, computer use, Codex's own browser or goals, no permission, apps and collaboration-mode instructions, only the skills picked below, and each tool result capped at 4k tokens. winfer's tools stay. In the bench: 37% fewer input tokens, same pass rate."
- },
- {
-  "page": "winfer-code",
-  "label": "Lean Codex",
-  "words": ""
- },
- {
-  "page": "winfer-code",
-  "label": "Short Codex prompt",
-  "words": "Also swaps Codex's built-in system prompt (about 5k tokens) for a short one. In the bench: 52% fewer input tokens instead of 37%, same pass rate on 12 tasks, but Codex loses its own guidance tools."
- },
- {
-  "page": "winfer-code",
-  "label": "Codex CLI panes too",
-  "words": "Gives Codex CLI panes (not just winfer code) the same lean setup and output cap, with Codex's built-in prompt. Off by default: Codex runs as you configured it. A setup other sessions don't share may miss Codex's prompt cache, so it can cost more."
- },
- {
-  "page": "winfer-code",
-  "label": "Lean Codex CLI panes",
-  "words": ""
- },
- {
-  "page": "winfer-code",
-  "label": "Skills",
-  "words": "Loads all your skills (Claude Code also gets your user settings, hooks and plugins). Each skill's description goes into every request. Loads only the skills you pick below (Claude Code without your user settings, hooks or plugins). Picking none turns skills off. Claude Code's built-in skills and project skills still come along."
- },
- {
-  "page": "winfer-code",
   "label": "Context compaction",
   "words": "When a conversation fills the model's context window, these keep it going and save tokens."
  },

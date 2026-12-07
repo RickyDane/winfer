@@ -4,12 +4,11 @@
 
 use crate::ui::code_view::ViewWidth;
 use super::settings::{plain_button, row};
-use super::settings_kit::{alpha, badge, checkbox, intro, kbd, mini_switch, panel, radio, section, small_label};
+use super::settings_kit::{alpha, badge, intro, kbd, mini_switch, panel, radio, section, small_label};
 use super::settings_harness::{BACKENDS, WINFER_PROVIDER, digits, effort_label, hint, parse_efforts, parse_servers};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
-use gpui_kit::component::tooltip::Tooltip;
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -42,8 +41,7 @@ pub(super) fn tab_for_label(label: &str) -> CodeTab {
         "Model" | "Reasoning effort" | "Main model" | "Subagents" => CodeTab::Models,
         l if l.starts_with("Subagent model") => CodeTab::Models,
         "Permission mode" | "Auto-approve in panes" | "Always-allowed commands" | "Resume after usage limits" => CodeTab::Permissions,
-        "Lean setup" | "Claude Code" | "Codex" | "Lean Claude Code" | "Lean Codex" | "Lean Codex CLI panes" | "Short Codex prompt" | "Codex CLI panes too" | "Skills" | "Skills in lean sessions" | "Micro-compact at" | "Full compact at" | "Context compaction" => CodeTab::Efficiency,
-        l if l.starts_with("Selected skills") => CodeTab::Efficiency,
+        "Micro-compact at" | "Full compact at" | "Context compaction" => CodeTab::Efficiency,
         "Custom APIs" | "Custom & local APIs" | "Use custom / local API" | "Endpoint URL" | "API format"
         | "OpenRouter provider routing" | "Only providers" | "Allow fallbacks" | "Provider order" | "Ignore providers" | "Sort by" | "Quantizations" | "Data collection" | "Require parameters" | "Zero Data Retention (ZDR)"
         | "Local models" | "Use local models" | "Host / Port" | "API path" | "API key" | "Context window" | "Thinking levels" | "Send level to chat template" | "Web search" | "Connection" => CodeTab::Local,
@@ -63,25 +61,11 @@ pub(super) fn tab_named(name: &str) -> CodeTab {
     TABS.iter().find(|(_, label, _)| label.to_lowercase().replace(' ', "").starts_with(&lower)).map_or(CodeTab::Interface, |t| t.0)
 }
 
-/// Which skills the picker lists.
-#[derive(Clone, PartialEq, Default)]
-enum SkillFilter {
-    #[default]
-    All,
-    Picked,
-    Source(String),
-}
-
 /// The page's own state: its tab and what its controls are doing.
 #[derive(Default)]
 pub(super) struct CodeUi {
     pub(super) tab: CodeTab,
     text_size: Option<Entity<SliderState>>,
-    skill_query: Option<Entity<InputState>>,
-    skills_open: bool,
-    skill_filter: SkillFilter,
-    skill_hl: usize,
-    skill_scroll: ScrollHandle,
     pub(super) local_scroll: ScrollHandle,
     local_query: Option<Entity<InputState>>,
     logos: super::model_logos::ModelLogos,
@@ -127,9 +111,6 @@ const MODES: [(&str, &str, &str, &str, [Cap; 3]); 5] = [
 
 const EFFORTS: [(&str, &str); 7] = [("", "Default"), ("minimal", "Min"), ("low", "Low"), ("medium", "Med"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max")];
 
-/// The chips the skill field shows while the list is closed.
-const MAX_SKILL_CHIPS: usize = 6;
-
 /// How risky a permission mode is, as a color.
 fn mode_color(c: Colors, mode: &str, auto_approve: bool) -> Hsla {
     match mode {
@@ -155,70 +136,6 @@ fn context_of(detail: &str) -> Option<String> {
 
 fn backend_label(id: &str) -> &str {
     BACKENDS.iter().find(|(b, _)| *b == id).map_or(id, |(_, l)| *l)
-}
-
-/// A rough count of the tokens a skill's name and description add to every request.
-pub(super) fn skill_tokens(name: &str, description: &str) -> u64 {
-    ((name.len() + description.len()) as f64 / 4.0).ceil() as u64 + 12
-}
-
-#[derive(Clone)]
-struct SkillItem {
-    id: String,
-    name: String,
-    description: String,
-    source: String,
-    tokens: u64,
-}
-
-fn skill_items(list: &[Value]) -> Vec<SkillItem> {
-    let mut items: Vec<SkillItem> = list
-        .iter()
-        .map(|s| {
-            let (name, description) = (s["name"].as_str().unwrap_or_default().to_string(), s["description"].as_str().unwrap_or_default().to_string());
-            SkillItem { id: s["id"].as_str().unwrap_or_default().to_string(), tokens: skill_tokens(&name, &description), source: s["source"].as_str().unwrap_or("user").to_string(), name, description }
-        })
-        .collect();
-    items.sort_by_key(|s| (source_rank(&s.source), s.source.clone()));
-    items
-}
-
-/// Your own skills first, then plugins, then other agents' folders.
-fn source_rank(source: &str) -> u8 {
-    match source {
-        "user" => 0,
-        "codex" | "agents" => 2,
-        _ => 1,
-    }
-}
-
-/// A source's group heading and where its skills live.
-fn source_label(source: &str) -> (String, &'static str) {
-    match source {
-        "user" => ("Your skills".into(), "~/.claude/skills"),
-        "codex" => ("Codex".into(), "~/.codex/skills"),
-        "agents" => ("Agents".into(), "~/.agents/skills"),
-        other => (other.to_string(), "plugin"),
-    }
-}
-
-fn skill_matches(s: &SkillItem, query: &str) -> bool {
-    query.is_empty() || [&s.name, &s.description, &s.source].iter().any(|t| t.to_lowercase().contains(query))
-}
-
-/// The skills the picker lists for a filter and search, in list order.
-fn visible_skills(items: &[SkillItem], picked: &[String], filter: &SkillFilter, query: &str) -> Vec<SkillItem> {
-    let q = query.trim().to_lowercase();
-    items
-        .iter()
-        .filter(|s| match filter {
-            SkillFilter::All => true,
-            SkillFilter::Picked => picked.contains(&s.id),
-            SkillFilter::Source(src) => &s.source == src,
-        })
-        .filter(|s| skill_matches(s, &q))
-        .cloned()
-        .collect()
 }
 
 /// The web interface as it will look: updates with every display option and the text size.
@@ -327,7 +244,6 @@ impl Root {
 
     pub(super) fn open_code_tab(&mut self, tab: CodeTab, cx: &mut Context<Self>) {
         self.harness_page.ui.tab = tab;
-        self.harness_page.ui.skills_open = false;
         self.scroll_settings_top();
         cx.notify();
     }
@@ -338,7 +254,7 @@ impl Root {
             CodeTab::Interface => self.code_interface(c, window, cx),
             CodeTab::Models => self.code_models(c, cx),
             CodeTab::Permissions => self.code_permissions(c, cx),
-            CodeTab::Efficiency => self.code_efficiency(c, window, cx),
+            CodeTab::Efficiency => self.code_efficiency(c, cx),
             CodeTab::Local => self.code_local(c, window, cx),
             CodeTab::Mcp => self.code_mcp(c, window, cx),
         };
@@ -674,376 +590,11 @@ impl Root {
 
     /* Efficiency */
 
-    fn code_efficiency(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn code_efficiency(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let st = self.harness_page.settings.clone().unwrap_or(Value::Null);
-        let (bridges, lean_codex) = (st["leanBridges"] == true, st["leanCodex"] == true);
-        let lean_card = |title: &'static str, toggle: AnyElement, on: bool, saving: &str, lean: f32, line: &str, extra: Vec<Div>| {
-            let tip = hint(title).unwrap_or_default();
-            panel(c).flex_1().min_w_0().gap_2p5().p(px(14.0)).rounded(px(12.0))
-                .child(div().flex().items_center().gap_2()
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
-                    .child(div().id(SharedString::from(format!("lean-tip-{title}"))).child(Icon::new(IconName::Info).size(px(13.0)).text_color(c.subtle))
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-                    .child(div().flex_1())
-                    .child(toggle))
-                .child(div().flex().items_end().gap_1().when(!on, |d| d.opacity(0.3))
-                    .child(div().text_size(px(28.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.success).child(saving.to_string()))
-                    .child(div().pb(px(4.0)).text_size(px(11.5)).text_color(c.subtle).child("input tokens · same pass rate")))
-                .child(div().flex().flex_col().gap_1().when(!on, |d| d.opacity(0.3))
-                    .child(div().h(px(6.0)).w_full().rounded_full().bg(c.active))
-                    .child(div().flex().items_center().gap_2().child(div().h(px(6.0)).w(relative(lean)).rounded_full().bg(c.success)).child(div().text_size(px(10.5)).text_color(c.subtle).child("lean"))))
-                .child(div().text_size(px(12.0)).text_color(c.subtle).child(line.to_string()))
-                .children(extra)
-        };
-        let t_claude = self.harness_toggle("leanBridges", bridges, c, cx);
-        // Lean Codex includes the short system prompt and Codex CLI panes (they follow it).
-        let t_codex = self.toggle("harness-leanCodex", lean_codex, c, cx, move |this, cx| {
-            if let Some(st) = this.harness_page.settings.as_mut() {
-                st["leanCodexPrompt"] = json!(!lean_codex);
-            }
-            this.save_harness("leanCodex", json!(!lean_codex), cx);
-        });
-        let leans = div().flex().gap_3()
-            .child(lean_card("Claude Code", t_claude, bridges, "−71%", 0.29, "Short prompt, coding tools only. Project CLAUDE.md and skills still load.", Vec::new()))
-            .child(lean_card("Codex", t_codex, lean_codex, "−52%", 0.48, "Short system prompt; no apps, plugins or bundled skills; tool results capped at 4k tokens. Codex CLI panes too.", Vec::new()));
-        let mut page = div().flex().flex_col().gap_4()
-            .child(section(c, "Lean setup", Some("Fewer tools and skills per request · new sessions".into())))
-            .child(leans);
-        if bridges || lean_codex {
-            page = page.child(self.skills_card(c, &st, window, cx));
-        }
-        page.child(section(c, "Context compaction", Some("Drag the markers · /compaction".into()))).child(self.compaction_card(c, &st, cx))
-    }
-
-    /// Which skills lean sessions load: all of them, or the picked ones in a compact picker that
-    /// stays one field however many skills there are.
-    fn skills_card(&mut self, c: Colors, st: &Value, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let all = st["leanAllSkills"] == true;
-        let items = skill_items(self.harness_page.skills.as_deref().unwrap_or_default());
-        let all_tokens: u64 = items.iter().map(|s| s.tokens).sum();
-        let mode_seg = self.seg_control("skills-mode", vec![(false, "Selected"), (true, "All")], all, c, cx, |this, v, cx| this.save_harness("leanAllSkills", json!(v), cx));
-        let note = if self.harness_page.skills.is_none() {
-            "Loading your skills…".to_string()
-        } else if items.is_empty() {
-            "No skills found in ~/.claude/skills, your Claude Code plugins, ~/.codex/skills or ~/.agents/skills.".to_string()
-        } else if all {
-            format!("All {} load; their descriptions add ~{} tokens to every request.", items.len(), all_tokens)
-        } else {
-            "Only the ones you pick load. Built-in and project skills always come along.".into()
-        };
-        let head = div().flex().items_center().gap_6().child(small_label(c, "Skills in lean sessions", note)).child(mode_seg);
-        let mut card = panel(c).px_4().py_3();
-        card = card.child(head);
-        if !all && !items.is_empty() {
-            card = card.child(self.skill_picker(c, st, items, all_tokens, window, cx));
-        }
-        card
-    }
-
-    fn picked_skills(&self) -> Vec<String> {
-        self.harness_page.settings.as_ref().and_then(|s| s["leanSkills"].as_array()).map_or(Vec::new(), |a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-    }
-
-    fn toggle_skill(&mut self, id: &str, cx: &mut Context<Self>) {
-        let mut picked = self.picked_skills();
-        match picked.iter().position(|p| p == id) {
-            Some(i) => { picked.remove(i); }
-            None => picked.push(id.to_string()),
-        }
-        self.save_harness("leanSkills", json!(picked), cx);
-    }
-
-    fn skill_query_text(&self, cx: &App) -> String {
-        self.harness_page.ui.skill_query.as_ref().map_or(String::new(), |q| q.read(cx).value().to_string())
-    }
-
-    fn visible_now(&self, cx: &App) -> Vec<SkillItem> {
-        let items = skill_items(self.harness_page.skills.as_deref().unwrap_or_default());
-        visible_skills(&items, &self.picked_skills(), &self.harness_page.ui.skill_filter, &self.skill_query_text(cx))
-    }
-
-    /// Closes the skill list if it's open (Esc); true if it was.
-    pub(super) fn close_skill_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let open = self.harness_page.ui.skills_open;
-        if open {
-            self.set_skills_open(false, window, cx);
-        }
-        open
-    }
-
-    fn set_skills_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let ui = &mut self.harness_page.ui;
-        ui.skills_open = open;
-        ui.skill_hl = 0;
-        if !open {
-            ui.skill_filter = SkillFilter::All;
-            if let Some(q) = ui.skill_query.clone() {
-                q.update(cx, |s, cx| s.set_value("", window, cx));
-            }
-        }
-        cx.notify();
-    }
-
-    fn skill_picker(&mut self, c: Colors, _st: &Value, items: Vec<SkillItem>, all_tokens: u64, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let query = match self.harness_page.ui.skill_query.clone() {
-            Some(q) => q,
-            None => {
-                let q = cx.new(|cx| InputState::new(window, cx).placeholder("Add a skill…"));
-                cx.subscribe_in(&q, window, |this, _, e: &InputEvent, window, cx| match e {
-                    InputEvent::Focus => {
-                        if !this.harness_page.ui.skills_open {
-                            this.set_skills_open(true, window, cx);
-                        }
-                    }
-                    InputEvent::Change => {
-                        this.harness_page.ui.skills_open = true;
-                        this.harness_page.ui.skill_hl = 0;
-                        cx.notify();
-                    }
-                    // Enter is handled with the arrow keys, below: after an arrow key the field doesn't report it.
-                    InputEvent::PressEnter { .. } | InputEvent::Blur => {}
-                })
-                .detach();
-                self.harness_page.ui.skill_query = Some(q.clone());
-                q
-            }
-        };
-        let mono = crate::fonts::mono(cx);
-        let picked = self.picked_skills();
-        let q_text = query.read(cx).value().to_string();
-        let ui = &self.harness_page.ui;
-        let (open, filter, hl) = (ui.skills_open, ui.skill_filter.clone(), ui.skill_hl);
-        let by_id: HashMap<&str, &SkillItem> = items.iter().map(|s| (s.id.as_str(), s)).collect();
-        let picked_items: Vec<&SkillItem> = picked.iter().filter_map(|id| by_id.get(id.as_str()).copied()).collect();
-        let picked_tokens: u64 = picked_items.iter().map(|s| s.tokens).sum();
-
-        // The field: picked skills as chips, then the search.
-        let shown = if open { picked_items.len() } else { picked_items.len().min(MAX_SKILL_CHIPS) };
-        let mut field = div().id("skill-field").flex().flex_wrap().items_center().gap(px(5.0)).min_h(px(34.0)).p(px(4.0)).pl(px(5.0)).rounded(px(8.0)).bg(c.raised).border_1()
-            .border_color(if open { alpha(c.accent, 0.55) } else { c.edge }).cursor_text()
-            .on_click(cx.listener(|this, _, window, cx| {
-                if let Some(q) = this.harness_page.ui.skill_query.clone() {
-                    q.update(cx, |s, cx| s.focus(window, cx));
-                }
-                if !this.harness_page.ui.skills_open {
-                    this.set_skills_open(true, window, cx);
-                }
-            }));
-        for s in picked_items.iter().take(shown) {
-            let id = s.id.clone();
-            field = field.child(
-                div().h(px(24.0)).flex().items_center().gap(px(1.0)).pl_2().pr(px(2.0)).rounded(px(6.0)).bg(alpha(c.accent, 0.16)).text_size(px(11.5)).text_color(c.fg).whitespace_nowrap()
-                    .when(s.source != "user", |d| d.child(div().text_color(c.subtle).child(format!("{}:", s.source))))
-                    .child(s.name.clone())
-                    .child(div().id(SharedString::from(format!("skill-x-{id}"))).ml_0p5().size(px(18.0)).flex().items_center().justify_center().rounded(px(4.0)).text_color(c.subtle).cursor_pointer()
-                        .hover(move |d| d.bg(c.active).text_color(c.fg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_skill(&id, cx);
-                        }))
-                        .child(Icon::new(IconName::X).size(px(11.0)))),
-            );
-        }
-        if picked_items.len() > shown {
-            field = field.child(div().id("skill-more").h(px(24.0)).flex().items_center().px_2().rounded(px(6.0)).bg(c.hover).text_size(px(11.5)).text_color(c.muted).cursor_pointer()
-                .hover(move |d| d.text_color(c.fg))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.set_skills_open(true, window, cx);
-                    this.harness_page.ui.skill_filter = SkillFilter::Picked;
-                }))
-                .child(format!("+{} more", picked_items.len() - shown)));
-        }
-        let placeholder_note = picked_items.is_empty() && q_text.is_empty() && !open;
-        field = field
-            .child(div().flex_1().min_w(px(120.0)).child(Input::new(&query).appearance(false).text_size(px(12.0))))
-            .when(placeholder_note, |d| d.child(div().text_size(px(11.5)).text_color(c.subtle).child("No skills picked")))
-            .child(div().id("skill-caret").size(px(24.0)).flex().items_center().justify_center().rounded(px(6.0)).text_color(c.subtle).cursor_pointer()
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.set_skills_open(!open, window, cx);
-                }))
-                .child(Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(14.0))));
-
-        let mut picker = div().id("skill-picker").mt_2p5().flex().flex_col()
-            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                if this.harness_page.ui.skills_open {
-                    this.set_skills_open(false, window, cx);
-                }
-            }))
-            // ↑ ↓ move through the list, ↵ picks, Esc closes it, ⌫ in an empty search drops the last skill.
-            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                let key = e.keystroke.key.as_str();
-                match key {
-                    "enter" if this.harness_page.ui.skills_open => {
-                        let visible = this.visible_now(cx);
-                        if let Some(s) = visible.get(this.harness_page.ui.skill_hl) {
-                            let id = s.id.clone();
-                            this.toggle_skill(&id, cx);
-                        }
-                        cx.stop_propagation();
-                    }
-                    "down" | "up" if this.harness_page.ui.skills_open => {
-                        let n = this.visible_now(cx).len().max(1);
-                        let hl = this.harness_page.ui.skill_hl;
-                        this.harness_page.ui.skill_hl = if key == "down" { (hl + 1) % n } else { (hl + n - 1) % n };
-                        this.scroll_skill_into_view(cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    "escape" if this.harness_page.ui.skills_open => {
-                        this.set_skills_open(false, window, cx);
-                        cx.stop_propagation();
-                    }
-                    "backspace" if this.skill_query_text(cx).is_empty() => {
-                        if let Some(last) = this.picked_skills().last().cloned() {
-                            this.toggle_skill(&last, cx);
-                            cx.stop_propagation();
-                        }
-                    }
-                    _ => {}
-                }
-            }))
-            .child(field);
-
-        if open {
-            let visible = visible_skills(&items, &picked, &filter, &q_text);
-            let mut sources: Vec<String> = Vec::new();
-            for s in &items {
-                if !sources.contains(&s.source) {
-                    sources.push(s.source.clone());
-                }
-            }
-            let mut groups = div().id("skill-groups").flex().gap(px(3.0)).p(px(6.0)).border_b_1().border_color(c.border).overflow_x_scroll();
-            let filters: Vec<(SkillFilter, String, usize)> = [(SkillFilter::All, "All".to_string(), items.len()), (SkillFilter::Picked, "Picked".to_string(), picked_items.len())]
-                .into_iter()
-                .chain(sources.iter().map(|src| (SkillFilter::Source(src.clone()), source_label(src).0, items.iter().filter(|s| &s.source == src).count())))
-                .collect();
-            for (i, (f, label, n)) in filters.into_iter().enumerate() {
-                let on = f == filter;
-                groups = groups.child(
-                    div().id(("skill-filter", i)).flex_shrink_0().h(px(22.0)).flex().items_center().gap_1().px_2().rounded(px(6.0)).text_size(px(11.0)).cursor_pointer().whitespace_nowrap()
-                        .when(on, |d| d.bg(c.active).text_color(c.fg))
-                        .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.harness_page.ui.skill_filter = f.clone();
-                            this.harness_page.ui.skill_hl = 0;
-                            if let Some(q) = this.harness_page.ui.skill_query.clone() {
-                                q.update(cx, |s, cx| s.focus(window, cx));
-                            }
-                            cx.notify();
-                        }))
-                        .child(label)
-                        .child(div().font_family(mono.clone()).text_size(px(10.0)).text_color(c.subtle).child(n.to_string())),
-                );
-            }
-            let q_lower = q_text.trim().to_lowercase();
-            let mut list = div().id("skill-list").max_h(px(224.0)).overflow_y_scroll().track_scroll(&self.harness_page.ui.skill_scroll).flex().flex_col().pb_1()
-                .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation());
-            if visible.is_empty() {
-                list = list.child(div().p_4().flex().justify_center().text_size(px(12.0)).text_color(c.subtle).child(if items.is_empty() { "No skills found.".to_string() } else { format!("No skill matches “{}”.", q_text.trim()) }));
-            }
-            for src in &sources {
-                let rows: Vec<&SkillItem> = visible.iter().filter(|s| &s.source == src).collect();
-                if rows.is_empty() {
-                    continue;
-                }
-                let ids: Vec<String> = rows.iter().map(|s| s.id.clone()).collect();
-                let all_on = ids.iter().all(|id| picked.contains(id));
-                let (label, path) = source_label(src);
-                list = list.child(
-                    div().flex().items_center().gap_2().px(px(10.0)).pt(px(7.0)).pb(px(3.0)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
-                        .child(label.to_uppercase())
-                        .child(div().font_family(mono.clone()).font_weight(FontWeight::NORMAL).text_size(px(10.0)).child(path))
-                        .child(div().flex_1())
-                        .child(div().id(SharedString::from(format!("skill-all-{src}"))).text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.accent).cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next = this.picked_skills();
-                                if all_on {
-                                    next.retain(|p| !ids.contains(p));
-                                } else {
-                                    for id in &ids {
-                                        if !next.contains(id) {
-                                            next.push(id.clone());
-                                        }
-                                    }
-                                }
-                                this.save_harness("leanSkills", json!(next), cx);
-                            }))
-                            .child(if all_on { "Unpick all" } else { "Pick all" })),
-                );
-                for s in rows {
-                    let on = picked.contains(&s.id);
-                    let is_hl = visible.iter().position(|v| v.id == s.id) == Some(hl);
-                    let id = s.id.clone();
-                    // The part of the name the search matched, in the accent color.
-                    let name: Div = match (!q_lower.is_empty()).then(|| s.name.to_lowercase().find(&q_lower)).flatten() {
-                        Some(at) if s.name.is_char_boundary(at) && s.name.is_char_boundary(at + q_lower.len()) => div().flex()
-                            .child(s.name[..at].to_string())
-                            .child(div().text_color(c.accent).font_weight(FontWeight::SEMIBOLD).child(s.name[at..at + q_lower.len()].to_string()))
-                            .child(s.name[at + q_lower.len()..].to_string()),
-                        _ => div().child(s.name.clone()),
-                    };
-                    let desc = s.description.clone();
-                    list = list.child(
-                        div().id(SharedString::from(format!("skill-row-{id}"))).h(px(28.0)).flex_shrink_0().flex().items_center().gap_2p5().px(px(10.0)).text_size(px(12.0)).text_color(c.fg).cursor_pointer()
-                            .when(is_hl, |d| d.bg(c.hover))
-                            .hover(move |d| d.bg(c.hover))
-                            .tooltip(move |window, cx| Tooltip::new(desc.clone()).build(window, cx))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_skill(&id, cx)))
-                            .child(checkbox(c, on))
-                            .child(div().w(px(136.0)).flex_shrink_0().overflow_hidden().whitespace_nowrap().child(name))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c.subtle).child(s.description.clone()))
-                            .child(div().w(px(44.0)).flex_shrink_0().flex().justify_end().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(s.tokens.to_string())),
-                    );
-                }
-            }
-            let keys = div().flex().gap(px(14.0)).px(px(10.0)).py(px(6.0)).border_t_1().border_color(c.border).text_size(px(11.0)).text_color(c.subtle)
-                .children([("↑ ↓", "move"), ("↵", "pick"), ("⌫", "remove last"), ("esc", "close")].map(|(k, what)| div().flex().items_center().gap_1().child(kbd(c, &mono, k)).child(what)));
-            picker = picker.child(div().mt_1p5().flex().flex_col().rounded(px(8.0)).bg(c.app).border_1().border_color(c.edge).overflow_hidden().child(groups).child(list).child(keys));
-        }
-
-        // How much the picked skills cost, against loading them all.
-        let share = if all_tokens == 0 { 0.0 } else { picked_tokens as f32 / all_tokens as f32 };
-        let foot = div().flex().items_center().gap_2p5().mt_2().text_size(px(11.5)).text_color(c.subtle)
-            .child(format!("{} of {} picked", picked_items.len(), items.len()))
-            .child(div().w(px(160.0)).h(px(5.0)).rounded_full().bg(c.active).overflow_hidden().child(div().h_full().w(relative(share)).rounded_full().bg(c.success)))
-            .child(div().font_family(mono.clone()).child(format!("~{picked_tokens} of ~{all_tokens} tokens per request")))
-            .child(div().flex_1())
-            .when(!picked_items.is_empty(), |d| d.child(div().id("skills-clear").px_1p5().py_0p5().rounded(px(5.0)).text_color(c.muted).cursor_pointer()
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .on_click(cx.listener(|this, _, _, cx| this.save_harness("leanSkills", json!([]), cx)))
-                .child("Clear")));
-        picker.child(foot)
-    }
-
-    /// Scrolls the skill list so the highlighted row is in view.
-    fn scroll_skill_into_view(&mut self, cx: &App) {
-        let visible = self.visible_now(cx);
-        let Some(target) = visible.get(self.harness_page.ui.skill_hl) else { return };
-        // The list's children: one heading per source, then its rows.
-        let mut ix = 0;
-        let mut last_source: Option<&str> = None;
-        let mut sources: Vec<&str> = Vec::new();
-        for s in &visible {
-            if !sources.contains(&s.source.as_str()) {
-                sources.push(&s.source);
-            }
-        }
-        for src in sources {
-            for s in visible.iter().filter(|s| s.source == src) {
-                if last_source != Some(src) {
-                    ix += 1;
-                    last_source = Some(src);
-                }
-                if s.id == target.id {
-                    self.harness_page.ui.skill_scroll.scroll_to_item(ix);
-                    return;
-                }
-                ix += 1;
-            }
-        }
+        div().flex().flex_col().gap_4()
+            .child(section(c, "Context compaction", Some("Drag the markers · /compaction".into())))
+            .child(self.compaction_card(c, &st, cx))
     }
 
     /// The context window as a bar, with the two compaction levels as markers to drag.
@@ -1653,12 +1204,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{CodeTab, SkillFilter, SkillItem, backend_of, skill_items, skill_tokens, tab_for_label, visible_skills};
-    use serde_json::json;
-
-    fn item(id: &str, source: &str, description: &str) -> SkillItem {
-        SkillItem { id: id.into(), name: id.rsplit(':').next().unwrap().into(), description: description.into(), source: source.into(), tokens: 10 }
-    }
+    use super::{CodeTab, backend_of, tab_for_label};
 
     #[test]
     fn search_hits_open_the_right_tab() {
@@ -1667,7 +1213,6 @@ mod tests {
         assert_eq!(tab_for_label("Always-allowed commands"), CodeTab::Permissions);
         assert_eq!(tab_for_label("Resume after usage limits"), CodeTab::Permissions);
         assert_eq!(tab_for_label("Full compact at"), CodeTab::Efficiency);
-        assert_eq!(tab_for_label("Lean Codex CLI panes"), CodeTab::Efficiency);
         assert_eq!(tab_for_label("Thinking budget · Low"), CodeTab::Local);
         assert_eq!(tab_for_label("Host / Port"), CodeTab::Local);
         assert_eq!(tab_for_label("Custom APIs"), CodeTab::Local);
@@ -1675,24 +1220,6 @@ mod tests {
         assert_eq!(tab_for_label("Endpoint URL"), CodeTab::Local);
         assert_eq!(tab_for_label("API format"), CodeTab::Local);
         assert_eq!(tab_for_label("MCP servers"), CodeTab::Mcp);
-    }
-
-    #[test]
-    fn skill_filters_and_search() {
-        let items = vec![item("dataviz", "user", "Charts"), item("superpowers:review", "superpowers", "Code review"), item("sql-review", "user", "Reviews SQL")];
-        let picked = vec!["dataviz".to_string()];
-        let ids = |v: Vec<SkillItem>| v.into_iter().map(|s| s.id).collect::<Vec<_>>();
-        assert_eq!(ids(visible_skills(&items, &picked, &SkillFilter::All, "")).len(), 3);
-        assert_eq!(ids(visible_skills(&items, &picked, &SkillFilter::Picked, "")), ["dataviz"]);
-        assert_eq!(ids(visible_skills(&items, &picked, &SkillFilter::Source("superpowers".into()), "")), ["superpowers:review"]);
-        assert_eq!(ids(visible_skills(&items, &picked, &SkillFilter::All, " REV")), ["superpowers:review", "sql-review"]);
-        assert!(skill_tokens("pdf", "Read, fill, merge and create PDFs") > 12);
-    }
-
-    #[test]
-    fn skills_list_mine_first() {
-        let list = vec![json!({ "id": "codex:a", "name": "a", "source": "codex" }), json!({ "id": "p:b", "name": "b", "source": "p" }), json!({ "id": "c", "name": "c", "source": "user" })];
-        assert_eq!(skill_items(&list).iter().map(|s| s.source.as_str()).collect::<Vec<_>>(), ["user", "p", "codex"]);
     }
 
     #[test]

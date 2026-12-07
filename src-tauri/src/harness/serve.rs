@@ -112,8 +112,6 @@ impl Serve {
             allowed_commands: cfg.allowed_commands.clone(),
             trim_at: cfg.trim_at,
             compact_at: cfg.compact_at,
-            lean: cfg.lean_bridges && !super::LEAN_OFF.load(std::sync::atomic::Ordering::Relaxed),
-            skills: cfg.lean_skills(),
             bg_owner: String::new(),
             sub_model: cfg.subagent_for(self.kind.id()).0,
             sub_effort: cfg.subagent_for(self.kind.id()).1,

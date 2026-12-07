@@ -854,8 +854,6 @@ mod tests {
             allowed_commands: vec!["ls".into()],
             trim_at: 0,
             compact_at: 0,
-            lean: false,
-            skills: crate::harness::claude_skills::LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,

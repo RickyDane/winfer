@@ -57,7 +57,6 @@ fn now_ms() -> f64 {
 pub(super) struct HarnessPage {
     pub(super) settings: Option<Value>,
     pub(super) models: Option<Vec<Value>>,
-    pub(super) skills: Option<Vec<Value>>,
     /// Adds an always-allowed command (Enter or leaving the field).
     pub(super) commands: Option<Entity<InputState>>,
     pub(super) mcp: Option<Entity<TextareaState>>,
@@ -170,14 +169,11 @@ impl Root {
         self.harness_page.commands = Some(commands);
         self.harness_page.mcp = Some(mcp);
         self.harness_page.settings = Some(settings);
-        self.harness_page.skills = None;
         cx.spawn(async move |this, cx| {
-            let skills = backend::background(|| serde_json::to_value(harness::harness_claude_skills()).unwrap_or_default()).await.unwrap_or_default();
             let auto = backend::background(|| harness::backend::default_kind().id().to_string()).await.ok();
             let models = tauri::async_runtime::spawn(harness::harness_models()).await.ok().and_then(|m| serde_json::to_value(m).ok()).unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 this.harness_page.auto_backend = auto;
-                this.harness_page.skills = Some(skills.as_array().cloned().unwrap_or_default());
                 this.harness_page.models = Some(models.as_array().cloned().unwrap_or_default());
                 cx.notify();
             });

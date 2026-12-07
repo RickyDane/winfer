@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use super::claude_skills::{self, LeanSkills};
+use super::claude_skills;
 use super::event::{Cmd, Ev, Events, Mode, ModelInfo, Skill, UserMsg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,12 +144,6 @@ pub struct Opts {
     /// Context fill (%) that triggers trimming / full compaction; 0 = off.
     pub trim_at: u8,
     pub compact_at: u8,
-    /// Start Claude Code lean: a short system prompt and only the tools a coding task needs,
-    /// instead of its full default setup (see [`LEAN_PROMPT`]). Codex goes lean with its own
-    /// setting (`Config::lean_codex`, see codex.rs).
-    pub lean: bool,
-    /// The skills Claude Code loads in lean mode.
-    pub skills: crate::harness::claude_skills::LeanSkills,
     /// Who the CLI's `bg` tasks belong to (set by [`start`]); the backend tells `bg` its mode.
     pub bg_owner: String,
     /// The model subagents run on (None: the main one) and their effort.
@@ -437,20 +431,6 @@ pub fn resume_account(provider: &str, current: Option<&str>) -> Option<String> {
     crate::accounts::pick(provider, &[current.as_str()])
 }
 
-/// The system prompt for Claude Code in lean mode: the essentials of its long default (which runs
-/// to thousands of tokens per request). It's the same text every time, so the prompt cache keeps
-/// it warm across sessions; where the agent is comes after it.
-pub const LEAN_PROMPT: &str = "You are a coding agent working in the user's repository from their terminal. Work autonomously: explore with search and reads, read a file before editing it, make focused changes that match the surrounding code, and verify with the project's tests or a quick run. Put independent tool calls in one response. Don't stop to ask unless you're blocked or the request is ambiguous. Reply tersely in Markdown and reference code as path:line.";
-
-/// [`LEAN_PROMPT`] for a project indexed with codegraph (its MCP server attached, see
-/// `mcp::codegraph_server`): explore through the graph instead of "search and reads", which
-/// otherwise contradicts codegraph's own instructions and has the agent do both.
-pub const LEAN_CODEGRAPH_PROMPT: &str = "You are a coding agent working in the user's repository from their terminal. Work autonomously. To find or understand code, call codegraph_explore first, naming the 2–4 symbols or files at the heart of the question (for a flow, its two ends and the hop you're unsure of), not every hop: too many names thin out what it returns. Treat the source it returns as already read and don't re-check it with grep. Use grep and reads only for what it didn't cover: hops dispatched by a string (command ids, events, IPC channels), configs, docs, and exact lists of every use of a name. Read a file before editing it, make focused changes that match the surrounding code, and verify with the project's tests or a quick run. Put independent tool calls in one response. Don't stop to ask unless you're blocked or the request is ambiguous. Reply tersely in Markdown and reference code as path:line.";
-
-/// Lean Codex's short system prompt (Settings → winfer code → Short Codex prompt), in place of
-/// Codex's built-in one; its tools describe themselves.
-pub const CODEX_LEAN_PROMPT: &str = "You are a coding agent working in the user's repository from their terminal. Work autonomously: explore with search and reads, read a file before editing it, make focused changes that match the surrounding code, and verify with the project's tests or a quick run. Edit files with apply_patch. Put independent tool calls in one response. Don't stop to ask unless you're blocked or the request is ambiguous. Reply tersely in Markdown and reference code as path:line.";
-
 /// Added to the system prompt when subagents run on a model of their own: the main model
 /// orchestrates and checks their work.
 pub const ORCHESTRATE_PROMPT: &str = "Subagents run on a smaller, faster model than yours. Delegate codebase exploration, web lookups and small, well-specified fixes to them (give each the full context it needs); keep the hard reasoning and the decisions yourself. Treat a subagent's report as unverified: before relying on it or calling the work done, read the files it changed and rerun the relevant checks.";
@@ -460,27 +440,6 @@ pub const ORCHESTRATE_PROMPT: &str = "Subagents run on a smaller, faster model t
 pub fn extra_system(opts: &Opts) -> Option<String> {
     let parts: Vec<&str> = opts.system.as_deref().into_iter().chain(opts.sub_model.as_ref().map(|_| ORCHESTRATE_PROMPT)).collect();
     (!parts.is_empty()).then(|| parts.join("\n\n"))
-}
-
-/// Where the agent is (Claude Code drops it with its default prompt); goes after [`LEAN_PROMPT`]
-/// so the cached prefix stays the same.
-pub fn environment(cwd: &std::path::Path) -> String {
-    let branch = crate::env::no_window(
-        std::process::Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(cwd),
-    )
-    .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| format!(" · git branch {}", String::from_utf8_lossy(&o.stdout).trim()))
-        .unwrap_or_default();
-    format!(
-        "Environment: cwd {} · {} · {}{branch}",
-        cwd.display(),
-        std::env::consts::OS,
-        chatgpt::today(),
-    )
 }
 
 /// What a backend thread receives: the TUI's commands and its own process's output.
@@ -512,7 +471,7 @@ impl Handle {
 /// Skills `/name` can run, read from disk so they're offered from the moment a session
 /// opens — not only once the backend's own session init reports them. The backend still
 /// sends its authoritative list when it starts, which replaces this one.
-fn preloaded_skills(kind: Kind, home: &std::path::Path, cwd: &std::path::Path, lean: &LeanSkills) -> Vec<Skill> {
+fn preloaded_skills(kind: Kind, home: &std::path::Path, cwd: &std::path::Path) -> Vec<Skill> {
     let mut out: Vec<Skill> = Vec::new();
     let mut push = |name: String, description: String| {
         if !name.is_empty() && !out.iter().any(|s: &Skill| s.name == name) {
@@ -528,11 +487,7 @@ fn preloaded_skills(kind: Kind, home: &std::path::Path, cwd: &std::path::Path, l
         }
         Kind::Claude => {
             let available = claude_skills::available_in(home);
-            let picked = match lean {
-                LeanSkills::All => available,
-                LeanSkills::Only(ids) => available.into_iter().filter(|s| ids.contains(&s.id)).collect(),
-            };
-            for s in picked {
+            for s in available {
                 push(s.name, s.description);
             }
             for s in claude_skills::in_dir(&cwd.join(".claude/skills"), "project") {
@@ -582,7 +537,7 @@ pub fn start(kind: Kind, mut opts: Opts, events: Events) -> Handle {
     std::thread::spawn(move || {
         // Offer the disk's skills at once; the backend's own list follows on session init.
         if let Some(home) = dirs::home_dir() {
-            let preloaded = preloaded_skills(kind, &home, &opts.cwd, &opts.skills);
+            let preloaded = preloaded_skills(kind, &home, &opts.cwd);
             if !preloaded.is_empty() {
                 let _ = events.send(super::event::Ev::Skills(preloaded));
             }
@@ -1093,7 +1048,7 @@ mod limit_wait_tests {
 
 #[cfg(test)]
 mod preload_tests {
-    use super::{preloaded_skills, Kind, LeanSkills};
+    use super::{preloaded_skills, Kind};
     use std::path::Path;
 
     fn skill(dir: &Path, desc: &str) {
@@ -1112,13 +1067,11 @@ mod preload_tests {
         let names = |v: Vec<super::Skill>| v.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
         // Claude sees its user + project skills, Codex its own; winfer's own loop (ChatGPT,
         // local/OpenAI-compatible models) and Muse all of them, so `/name` is a skill call there too.
-        assert_eq!(names(preloaded_skills(Kind::Claude, &home, &cwd, &LeanSkills::All)), ["graphify", "projskill"]);
-        assert_eq!(names(preloaded_skills(Kind::Codex, &home, &cwd, &LeanSkills::All)), ["wrangler"]);
+        assert_eq!(names(preloaded_skills(Kind::Claude, &home, &cwd)), ["graphify", "projskill"]);
+        assert_eq!(names(preloaded_skills(Kind::Codex, &home, &cwd)), ["wrangler"]);
         for kind in [Kind::ChatGpt, Kind::Local, Kind::Muse] {
-            assert_eq!(names(preloaded_skills(kind, &home, &cwd, &LeanSkills::All)), ["graphify", "wrangler", "projskill"], "{kind:?}");
+            assert_eq!(names(preloaded_skills(kind, &home, &cwd)), ["graphify", "wrangler", "projskill"], "{kind:?}");
         }
-        // Lean mode keeps only the picked Claude skills (project skills still load).
-        assert_eq!(names(preloaded_skills(Kind::Claude, &home, &cwd, &LeanSkills::Only(vec![]))), ["projskill"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1896,10 +1896,6 @@ impl Root {
             cx.notify();
             return true;
         }
-        // The skill list in Settings → WinferCode closes before Settings does.
-        if self.state.read(cx).settings_open && self.close_skill_list(window, cx) {
-            return true;
-        }
         if self.usage_info_open {
             self.usage_info_open = false;
             cx.notify();

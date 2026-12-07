@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::microcompact::{self, Format};
 use super::screenshots;
 use super::{In, LineProcess, Opts};
-use crate::harness::claude_skills::{self, LeanSkills};
+use crate::harness::claude_skills;
 use crate::harness::diff;
 use crate::harness::event::{Approval, Cmd, Decision, Ev, Events, Mode, ModelInfo, Question, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
 
@@ -83,15 +83,6 @@ fn mode_of(mode: &str) -> Option<Mode> {
     })
 }
 
-/// Claude Code's tools in lean mode; `Skill` comes on top when it has skills to load.
-/// TodoWrite is the plan tool of older Claude Code versions; newer ones plan with the Task* tools.
-/// AskUserQuestion's questions come to the TUI as an approval with `questions`.
-/// No ToolSearch: MCP tools come with their full definitions up front, as an MCP server's
-/// tools/list gives them, instead of only their names to be looked up first (see `run`'s
-/// ENABLE_TOOL_SEARCH, which covers the non-lean mode too).
-/// ExitPlanMode is how plan mode hands its plan over for approval; without it the agent can't leave plan mode.
-/// WebSearch and WebFetch let the agent look things up online without driving the browser panel.
-const LEAN_TOOLS: &str = "Bash,Read,Edit,Write,Grep,Glob,TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet,Agent,AskUserQuestion,ExitPlanMode,WebSearch,WebFetch";
 
 pub fn args(opts: &Opts) -> Vec<String> {
     let mut args: Vec<String> = [
@@ -122,40 +113,6 @@ pub fn args(opts: &Opts) -> Vec<String> {
     }
     if let Some(session) = &opts.resume {
         args.extend(["--resume".into(), session.clone()]);
-    }
-    if opts.lean {
-        // Only the tools a coding task needs, no user MCP servers or user-level settings (hooks,
-        // plugins) unless all skills are wanted, and a short system prompt: about 5k tokens per
-        // request instead of 26k. winfer's own MCP servers still come in through --mcp-config;
-        // project CLAUDE.md and project skills still load.
-        let picked = match &opts.skills {
-            LeanSkills::All => None,
-            LeanSkills::Only(ids) if ids.is_empty() => Some(None),
-            LeanSkills::Only(ids) => Some(claude_skills::prepare(ids)),
-        };
-        let skills = !matches!(picked, Some(None));
-        let mut tools = LEAN_TOOLS.to_string();
-        if skills {
-            tools.push_str(",Skill");
-        }
-        if opts.ultracode {
-            // Ultracode drives Claude Code's dynamic Workflow tool (and TaskStop to manage runs).
-            tools.push_str(",Workflow,TaskStop");
-        }
-        args.extend([
-            "--tools".into(),
-            tools,
-            "--strict-mcp-config".into(),
-            "--setting-sources".into(),
-            if picked.is_none() { "user,project,local" } else { "project,local" }.into(),
-        ]);
-        match picked {
-            Some(None) => args.push("--disable-slash-commands".into()),
-            Some(Some(dir)) => args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]),
-            None => {}
-        }
-        let prompt = if opts.mcp.contains_key("codegraph") { super::LEAN_CODEGRAPH_PROMPT } else { super::LEAN_PROMPT };
-        args.extend(["--system-prompt".into(), format!("{prompt}\n\n{}", super::environment(&opts.cwd))]);
     }
     if let Some(system) = super::extra_system(opts) {
         args.extend(["--append-system-prompt".into(), system]);
@@ -670,7 +627,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     Cmd::SetEffort(e) => opts.effort = e.clone(),
                     Cmd::SetUltracode(on) if *on != opts.ultracode => {
                         opts.ultracode = *on;
-                        // Lean `--tools` and `CLAUDE_CODE_WORKFLOWS` are read at startup, so
+                        // `CLAUDE_CODE_WORKFLOWS` is read at startup, so
                         // toggling Ultracode respawns once idle (just like subagent model / Codex).
                         respawn = true;
                     }
@@ -1966,8 +1923,6 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 60,
             compact_at: 85,
-            lean: false,
-            skills: LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
@@ -2021,21 +1976,14 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 60,
             compact_at: 85,
-            lean: true,
-            skills: LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
             account: None,
         };
-        let has = |args: &[String], flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
         assert!(!env(&opts).iter().any(|(k, _)| k == "CLAUDE_CODE_WORKFLOWS"));
-        assert!(has(&args(&opts), "--tools", &format!("{LEAN_TOOLS},Skill")));
         opts.ultracode = true;
         assert!(env(&opts).contains(&("CLAUDE_CODE_WORKFLOWS".into(), "1".into())));
-        assert!(has(&args(&opts), "--tools", &format!("{LEAN_TOOLS},Skill,Workflow,TaskStop")));
-        opts.skills = LeanSkills::Only(Vec::new());
-        assert!(has(&args(&opts), "--tools", &format!("{LEAN_TOOLS},Workflow,TaskStop")));
     }
 
     #[test]
@@ -2053,8 +2001,8 @@ mod tests {
     }
 
     #[test]
-    fn lean_mode_trims_the_setup() {
-        let opts = |lean, skills| Opts {
+    fn the_session_runs_claude_codes_own_setup_with_winfers_mcp_server() {
+        let mut opts = Opts {
             cwd: std::env::temp_dir(),
             model: String::new(),
             effort: None,
@@ -2066,35 +2014,20 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 60,
             compact_at: 85,
-            lean,
-            skills,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
             account: None,
         };
-        let has = |args: &[String], flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
-        let lean = args(&opts(true, LeanSkills::Only(Vec::new())));
-        assert!(has(&lean, "--tools", LEAN_TOOLS) && has(&lean, "--setting-sources", "project,local"));
-        assert!(lean.iter().any(|a| a == "--strict-mcp-config") && lean.iter().any(|a| a == "--system-prompt"));
-        assert!(lean.iter().any(|a| a == "--disable-slash-commands"));
-        // All skills: the user's settings load, and the Skill tool comes with them.
-        let all = args(&opts(true, LeanSkills::All));
-        assert!(has(&all, "--tools", &format!("{LEAN_TOOLS},Skill")) && has(&all, "--setting-sources", "user,project,local"));
-        assert!(!all.iter().any(|a| a == "--disable-slash-commands" || a == "--add-dir"));
-        let full = args(&opts(false, LeanSkills::All));
-        assert!(!full.iter().any(|a| a == "--tools" || a == "--system-prompt"));
         // winfer's MCP server (computer_screenshot's pictures come through it) reaches Claude Code.
-        let mut with_winfer = opts(true, LeanSkills::All);
-        with_winfer.mcp.insert("winfer".into(), json!({ "command": "/app/winfer", "args": ["mcp-stdio"] }));
-        let cfg = args(&with_winfer);
+        opts.mcp.insert("winfer".into(), json!({ "command": "/app/winfer", "args": ["mcp-stdio"] }));
+        let cfg = args(&opts);
         let at = cfg.iter().position(|a| a == "--mcp-config").unwrap();
         assert_eq!(serde_json::from_str::<Value>(&cfg[at + 1]).unwrap()["mcpServers"]["winfer"]["args"], json!(["mcp-stdio"]));
-        // With codegraph attached, the prompt explores through it rather than "search and reads".
-        assert!(lean.iter().any(|a| a.starts_with(super::super::LEAN_PROMPT)));
-        let mut cg = opts(true, LeanSkills::Only(Vec::new()));
-        cg.mcp.insert("codegraph".into(), json!({ "command": "codegraph" }));
-        assert!(args(&cg).iter().any(|a| a.starts_with(super::super::LEAN_CODEGRAPH_PROMPT)));
+        // Nothing trims its tools, prompt, settings or MCP servers.
+        for flag in ["--tools", "--system-prompt", "--setting-sources", "--strict-mcp-config", "--disable-slash-commands", "--add-dir"] {
+            assert!(!cfg.iter().any(|a| a == flag), "{flag}");
+        }
     }
 
     #[test]
@@ -2117,9 +2050,6 @@ mod tests {
 
     #[test]
     fn follows_claude_codes_own_mode_changes() {
-        assert!(LEAN_TOOLS.split(',').any(|t| t == "ExitPlanMode"));
-        assert!(!LEAN_TOOLS.split(',').any(|t| t == "ToolSearch"));
-        assert!(["WebSearch", "WebFetch"].iter().all(|w| LEAN_TOOLS.split(',').any(|t| t == *w)));
         let (mut b, rx) = bridge();
         b.mode = Mode::Plan;
         b.on_line(&json!({ "type": "system", "subtype": "status", "status": null, "permissionMode": "default" }));
@@ -2645,8 +2575,6 @@ mod sleep_tests {
             allowed_commands: Vec::new(),
             trim_at: 60,
             compact_at: 85,
-            lean: false,
-            skills: LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
