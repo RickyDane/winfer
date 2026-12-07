@@ -6,7 +6,7 @@ use super::commands::{Command, PaneRef};
 use super::dialogs::ModelInfo as ProviderModelInfo;
 use super::home::HomeTask;
 use super::welcome::{HARNESS_BACKENDS, backend_default_efforts};
-use crate::code::protocol::{Cmd, Decision};
+use crate::code::protocol::{Cmd, Decision, Mode};
 use crate::code::session::CodeModel;
 use std::collections::HashSet;
 use super::*;
@@ -847,6 +847,7 @@ impl Root {
                     return reply(json!({ "t": "ack", "ok": false, "error": "Only WinferCode agents have a model to change." }));
                 };
                 let (wanted_model, wanted_effort) = (req["model"].as_str().filter(|m| !m.is_empty()), req["effort"].as_str().filter(|e| !e.is_empty()));
+                let wanted_mode = req["mode"].as_str().map(str::trim).and_then(Mode::parse);
                 let st = { let s = &model.read(cx).state; (s.model.clone(), s.models.clone()) };
                 let spec = wanted_model.map_or(st.0.clone(), str::to_string);
                 if wanted_model.is_some() && !st.1.iter().any(|m| m.spec == spec) {
@@ -865,8 +866,11 @@ impl Root {
                     if let Some(level) = wanted_effort {
                         m.send(Cmd::SetEffort((level != "default").then(|| level.to_string())), cx);
                     }
+                    if let Some(mode) = wanted_mode {
+                        m.send(Cmd::SetMode(mode), cx);
+                    }
                 });
-                log(self, format!("Set {} from your phone", [wanted_model.map(|m| model_name(m, None)), wanted_effort.map(|e| format!("{e} effort"))].into_iter().flatten().collect::<Vec<_>>().join(" · ")), cx);
+                log(self, format!("Set {} from your phone", [wanted_model.map(|m| model_name(m, None)), wanted_effort.map(|e| format!("{e} effort")), wanted_mode.map(|m| format!("{} mode", m.label()))].into_iter().flatten().collect::<Vec<_>>().join(" · ")), cx);
                 self.mobile_broadcast(&pane.id, true, cx);
                 reply(ok);
             }
@@ -889,16 +893,24 @@ impl Root {
                     Ok(text) => text,
                     Err(e) => return reply(json!({ "t": "ack", "ok": false, "error": e })),
                 };
-                if text.is_empty() {
+                let attachments = if pane.provider == "winfer" { crate::code::state::attachments_from_json(&req["attachments"]) } else { Vec::new() };
+                if text.is_empty() && attachments.is_empty() {
                     return reply(json!({ "t": "ack", "ok": false, "error": "Nothing to send." }));
                 }
+                if let (Some(mode), Some(model)) = (req["mode"].as_str().map(str::trim).and_then(Mode::parse), self.chat(&pane.id)) {
+                    model.update(cx, |m, cx| m.send(Cmd::SetMode(mode), cx));
+                }
                 let asked_here = self.chat(&asker).is_some_and(|m| m.read(cx).state.approvals.first().is_some_and(|a| !a.questions.is_empty()));
-                if asked_here {
+                if asked_here && attachments.is_empty() {
                     self.chat_answer(&asker, text.clone(), cx);
-                } else if self.front_question(&asker) {
+                } else if attachments.is_empty() && self.front_question(&asker) {
                     self.answer_question(text.clone(), window, cx);
                 } else if let Some(model) = self.chat(&pane.id) {
-                    model.update(cx, |m, cx| m.submit(&text, None, cx));
+                    if attachments.is_empty() {
+                        model.update(cx, |m, cx| m.submit(&text, None, cx));
+                    } else {
+                        model.update(cx, |m, cx| m.submit_with_attachments(&text, attachments, cx));
+                    }
                 } else {
                     self.execute(Command::SendText { target, text: text.clone(), submit: true }, window, cx);
                 }
@@ -1119,9 +1131,13 @@ impl Root {
         let prompt = req["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
         let model = req["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
         let effort = req["effort"].as_str().map(str::trim).filter(|e| !e.is_empty() && *e != "default").map(str::to_string);
+        // Only WinferCode chats take a permission mode and files with their first message.
+        let chat = wanted == "winfer";
+        let mode = chat.then(|| req["mode"].as_str().map(str::trim).and_then(crate::code::protocol::Mode::parse).map(|m| m.id().to_string())).flatten();
+        let attachments = if chat { crate::code::state::attachments_from_json(&req["attachments"]) } else { Vec::new() };
         let what = prompt.as_ref().map_or(String::new(), |p| format!(": {}", p.chars().take(80).collect::<String>()));
         let id = self.state.update(cx, |s, cx| {
-            let id = s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), prompt, model, effort, ..Default::default() });
+            let id = s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), prompt, attachments, model, effort, mode, ..Default::default() });
             s.log_activity(&ws, format!("Started {name} from your phone{what}"), Some(wanted.clone()));
             cx.notify();
             id

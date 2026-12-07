@@ -10,7 +10,7 @@ use crate::model::{AddPane, AppState};
 use crate::ui::code_view::{pill, tip};
 use super::home::FirstMessage;
 use super::new_thread::{TargetChoice, RemoteTarget, default_target, effective_mode, find_or_create_workspace_for_folder, other_harnesses_label, resolve_target, split_harnesses, target_label, target_mark};
-use crate::ui::code_pickers::{effort_glyph, effort_hint, effort_label, effort_levels, mark};
+use crate::ui::code_pickers::{ModelPanel, ModelPanelActions, effort_glyph, effort_hint, effort_label, effort_levels, mark, model_panel};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use winfer_backend::{harness, providers};
@@ -74,6 +74,8 @@ pub(super) struct WelcomeUi {
     target_focus: Option<FocusHandle>,
     /// The mode a new winfer code session starts in when none is picked (harness config).
     pub(super) default_mode: Option<Mode>,
+    /// The WinferCode model picker's rail tab, keyboard row and listed rows while it is open.
+    picker: crate::ui::code_pickers::PickerState,
 }
 
 pub(super) const HARNESS_BACKENDS: [&str; 7] = ["claude", "codex", "agy", "cursor", "opencode", "pi", "muse"];
@@ -102,6 +104,12 @@ fn welcome_target_of(state: &AppState, picked: Option<&(String, TargetChoice)>, 
         },
         _ => default_target(state, Some(shown), remotes),
     }
+}
+
+/// The effort a newly picked model keeps: the current one when the model offers it (`None`
+/// offers everything), else none.
+fn kept_effort(current: Option<String>, offered: Option<&[String]>) -> Option<String> {
+    current.filter(|e| offered.is_none_or(|v| v.iter().any(|x| x == e)))
 }
 
 /// The permission mode a session started from here really gets.
@@ -236,11 +244,21 @@ impl Root {
         if let Some(s) = &self.welcome.search {
             return s.clone();
         }
-        let s = cx.new(|cx| InputState::new(window, cx).placeholder("Filter models…"));
-        cx.subscribe_in(&s, window, |_, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
+        let s = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
+        cx.subscribe_in(&s, window, |this, input, event: &InputEvent, _, cx| match event {
+            InputEvent::Change => {
+                // WinferCode's picker highlights the first match while searching.
+                let has_query = !input.read(cx).value().trim().is_empty();
+                this.welcome.picker.selected = has_query.then_some(0);
                 cx.notify();
             }
+            InputEvent::PressEnter { .. } => {
+                let at = this.welcome.picker.selected.unwrap_or(0);
+                if let Some(spec) = this.welcome.picker.rows.get(at).cloned() {
+                    this.pick_welcome_model(&spec, cx);
+                }
+            }
+            _ => {}
         })
         .detach();
         self.welcome.search = Some(s.clone());
@@ -287,6 +305,56 @@ impl Root {
             })
             .detach();
         }
+    }
+
+    /// Picks a WinferCode model from the picker; drops the effort when the model doesn't offer it.
+    fn pick_welcome_model(&mut self, spec: &str, cx: &mut Context<Self>) {
+        let offered = self.welcome.harness_models.as_deref().and_then(|l| l.iter().find(|m| m.spec == spec)).and_then(|m| m.efforts.clone());
+        self.welcome.effort = kept_effort(self.welcome.effort.take(), offered.as_deref());
+        self.welcome.model = Some(spec.to_string());
+        self.welcome.picker.selected = None;
+        self.welcome.open = None;
+        cx.notify();
+    }
+
+    /// The favourite models, shared with WinferCode's own picker.
+    fn welcome_favorites(&self, cx: &App) -> Vec<String> {
+        self.state.read(cx).rest.get("codeWeb").and_then(|v| v["favModels"].as_array()).map_or(Vec::new(), |a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+    }
+
+    fn toggle_welcome_favorite(&mut self, spec: &str, cx: &mut Context<Self>) {
+        let mut favs = self.welcome_favorites(cx);
+        match favs.iter().position(|f| f == spec) {
+            Some(at) => {
+                favs.remove(at);
+            }
+            None => favs.push(spec.to_string()),
+        }
+        self.update_state(cx, |s| {
+            let entry = s.rest.entry("codeWeb".to_string()).or_insert_with(|| serde_json::json!({}));
+            if !entry.is_object() {
+                *entry = serde_json::json!({});
+            }
+            entry["favModels"] = serde_json::json!(favs);
+        });
+        cx.notify();
+    }
+
+    /// Arrow keys in the WinferCode picker's list.
+    fn step_welcome_picker(&mut self, down: bool, cx: &mut Context<Self>) {
+        let rows = &self.welcome.picker.rows;
+        let last = rows.len().saturating_sub(1);
+        let current = self.welcome.model.as_deref().or(self.welcome.harness_defaults.as_ref().and_then(|(m, _)| m.as_deref()));
+        let at = self.welcome.picker.selected.or_else(|| current.and_then(|c| rows.iter().position(|r| r == c))).unwrap_or(0);
+        let next = if self.welcome.picker.selected.is_none() && !rows.is_empty() && current.is_none() {
+            0
+        } else if down {
+            (at + 1).min(last)
+        } else {
+            at.saturating_sub(1)
+        };
+        self.welcome.picker.selected = Some(next);
+        cx.notify();
     }
 
     pub(super) fn welcome_provider(&self, cx: &App) -> String {
@@ -446,7 +514,7 @@ impl Root {
 
     /// Attaches clipboard images to the task box. Returns `true` if any were attached (so the text isn't pasted too).
     pub(super) fn paste_welcome_images(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.welcome_provider(cx) != "winfer" || matches!(self.welcome_target(cx), TargetChoice::Remote(_)) {
+        if self.welcome_provider(cx) != "winfer" {
             return false;
         }
         let Some(item) = cx.read_from_clipboard() else { return false };
@@ -582,13 +650,10 @@ impl Root {
         // The workspace the screen shows (a mirrored one too), as opposed to another target.
         let shown = self.state.read(cx).active().filter(|w| target == TargetChoice::Workspace(w.id.clone())).map(|w| (w.id.clone(), w.name.clone()));
         if let TargetChoice::Remote(remote) = &target {
-            if !self.welcome.attachments.is_empty() {
-                self.toast("Remove the attachments first: a thread on another machine can't take them.", cx);
-                return;
-            }
             let model = self.welcome.model.clone();
             let effort = self.welcome.effort.clone().filter(|e| !e.is_empty() && e != "default");
-            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, &task, Some(true), model, effort, cx) {
+            let first = FirstMessage { attachments: self.welcome.attachments.iter().map(|(a, _)| a.clone()).collect(), mode: Some(self.welcome_mode(cx).id().to_string()) };
+            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, &task, Some(true), model, effort, first, cx) {
                 Ok(started) => {
                     self.clear_welcome_draft(window, cx);
                     self.focused_view = None;
@@ -688,13 +753,61 @@ impl Root {
             .unwrap_or("default")
             .to_string();
 
-        // A thread on another machine takes no model, effort, mode or files from here.
-        let show_model_picker = !remote && (provider_supports_model || !models.is_empty());
-        let show_effort_picker = !remote && !efforts.is_empty();
+        // A thread on another machine takes the same options as one here.
+        let show_model_picker = provider_supports_model || !models.is_empty();
+        let show_effort_picker = !efforts.is_empty();
+        let effective_owned = effective_model.unwrap_or_default().to_string();
         let open = self.welcome.open;
 
         // Model popover dropdown
         let model_popover = (open == Some(WelcomePicker::Model)).then(|| {
+            // WinferCode gets the picker its chat has: rail, search, favourites, reasoning.
+            if selected_provider == "winfer" {
+                let search = self.welcome_search(window, cx);
+                let catalog = self.welcome.harness_models.clone().unwrap_or_default();
+                let favorites = self.welcome_favorites(cx);
+                let picker = &self.welcome.picker;
+                let panel = ModelPanel {
+                    models: &catalog,
+                    current: &effective_owned,
+                    favorites: &favorites,
+                    query: search.read(cx).value().trim().to_lowercase(),
+                    tab: picker.tab.clone(),
+                    show_all: picker.show_all,
+                    selected: picker.selected,
+                    effort: active_effort.clone(),
+                    model_label: if effective_owned.is_empty() { String::new() } else { model_name(&effective_owned, None) },
+                    search: Some(search),
+                    shortcuts: false,
+                    // Ultracode is a setting of a running session: the chat offers it once there is one.
+                    ultra: None,
+                };
+                let actions = ModelPanelActions::<Root> {
+                    pick: |this, spec, _, cx| this.pick_welcome_model(spec, cx),
+                    favorite: |this, spec, cx| this.toggle_welcome_favorite(spec, cx),
+                    tab: |this, tab, cx| {
+                        this.welcome.picker.tab = Some(tab);
+                        this.welcome.picker.selected = None;
+                        this.welcome.picker.show_all = false;
+                        cx.notify();
+                    },
+                    more: |this, cx| {
+                        this.welcome.picker.show_all = !this.welcome.picker.show_all;
+                        cx.notify();
+                    },
+                    effort: |this, level, cx| {
+                        this.welcome.effort = (level != "default").then_some(level);
+                        this.welcome.open = None;
+                        cx.notify();
+                    },
+                    step: |this, down, cx| this.step_welcome_picker(down, cx),
+                };
+                let (panel, rows) = model_panel(c, panel, actions, cx);
+                self.welcome.picker.rows = rows;
+                let panel = panel.id("welcome-model-pop").occlude().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg().overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                return deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1p5().child(panel))).with_priority(10);
+            }
             let show_search = models.len() > 8;
             let search = show_search.then(|| self.welcome_search(window, cx));
             let query = search.as_ref().map(|s| s.read(cx).value().trim().to_lowercase()).unwrap_or_default();
@@ -795,7 +908,7 @@ impl Root {
             deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1p5().child(panel))).with_priority(10)
         });
 
-        let is_winfer = selected_provider == "winfer" && !remote;
+        let is_winfer = selected_provider == "winfer";
         let mode = self.welcome_mode(cx);
         let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.muted };
         let mode_popover = (open == Some(WelcomePicker::Mode) && is_winfer).then(|| {
@@ -898,9 +1011,12 @@ impl Root {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.welcome.open = if this.welcome.open == Some(WelcomePicker::Model) { None } else { Some(WelcomePicker::Model) };
                                         if this.welcome.open == Some(WelcomePicker::Model) {
-                                            if let Some(s) = &this.welcome.search {
-                                                s.update(cx, |st, cx| st.set_value("", window, cx));
-                                            }
+                                            this.welcome.picker.tab = None;
+                                            this.welcome.picker.selected = None;
+                                            this.welcome.picker.show_all = false;
+                                            let search = this.welcome_search(window, cx);
+                                            search.update(cx, |st, cx| st.set_value("", window, cx));
+                                            search.read(cx).focus_handle(cx).focus(window, cx);
                                         }
                                         cx.notify();
                                     }))
@@ -989,7 +1105,7 @@ impl Root {
             .on_click(cx.listener(|this, _, window, cx| this.start_welcome_task(window, cx)));
 
         let task = div().id("welcome-task").w_full().flex().flex_col().rounded_xl().bg(c.raised).shadow(card_shadow.clone()).border_1().border_color(c.edge)
-            .when(selected_provider == "winfer" && !remote, |d| {
+            .when(selected_provider == "winfer", |d| {
                 d.drag_over::<ExternalPaths>(move |d, _, _, _| d.border_color(c.accent))
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                         this.attach_welcome_paths(paths.paths(), cx);
@@ -1095,7 +1211,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, MenuKey, Mode, RemoteTarget, TargetChoice, add_folder_keeping_view, menu_key, other_harnesses_label, others_open, welcome_heading, welcome_mode_for, welcome_target_of};
+    use super::{AppState, MenuKey, Mode, RemoteTarget, TargetChoice, add_folder_keeping_view, kept_effort, menu_key, other_harnesses_label, others_open, welcome_heading, welcome_mode_for, welcome_target_of};
     use crate::model::{NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID};
 
     fn two_workspaces() -> (AppState, String, String) {
@@ -1104,6 +1220,24 @@ mod tests {
         let b = s.create_workspace("web", "/tmp/winfer-welcome-web");
         s.active_workspace_id = a.clone();
         (s, a, b)
+    }
+
+    #[test]
+    fn a_new_model_keeps_the_effort_it_offers_and_drops_the_rest() {
+        let efforts = |l: &[&str]| l.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        assert_eq!(kept_effort(Some("high".into()), Some(&efforts(&["low", "high"]))), Some("high".into()));
+        assert_eq!(kept_effort(Some("max".into()), Some(&efforts(&["low", "high"]))), None);
+        assert_eq!(kept_effort(Some("max".into()), Some(&[])), None, "a model without efforts keeps none");
+        assert_eq!(kept_effort(Some("max".into()), None), Some("max".into()), "unlisted: the backend decides");
+        assert_eq!(kept_effort(None, Some(&efforts(&["low"]))), None);
+    }
+
+    #[test]
+    fn a_remote_welcome_thread_starts_in_the_picked_mode_else_ask() {
+        let far = RemoteTarget { peer: "p".into(), machine: "mac".into(), workspace_id: "w".into(), workspace_name: "core".into() };
+        let target = TargetChoice::Remote(far);
+        assert_eq!(welcome_mode_for(&target, None, Some(Mode::Yolo)), Mode::Ask, "this machine's default stays here");
+        assert_eq!(welcome_mode_for(&target, Some((Mode::Plan, false)), Some(Mode::Yolo)), Mode::Plan);
     }
 
     #[test]

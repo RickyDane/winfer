@@ -372,6 +372,12 @@ impl CodeModel {
         cx.notify();
     }
 
+    /// Sends a message with attachments that came from elsewhere (a paired machine), leaving the
+    /// composer's own attachments alone. Files are paths on this machine or inline data.
+    pub fn submit_with_attachments(&mut self, text: &str, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        self.submit_with(text, None, attachments, cx);
+    }
+
     fn submit_with(&mut self, text: &str, skill: Option<&str>, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
         let items = self.state.items.len();
         let mut note = super::mentions::note_for(text, &self.mentions);

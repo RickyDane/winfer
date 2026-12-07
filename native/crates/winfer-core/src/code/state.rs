@@ -27,6 +27,72 @@ pub struct Attachment {
     pub path: Option<String>,
 }
 
+/// Splits attachments into inline base64 images and file entries for `Cmd::Send`.
+pub fn pack_attachments(attachments: &[Attachment]) -> (Vec<ImageData>, Vec<FileData>) {
+    let is_image = |a: &&Attachment| a.path.is_none() && a.mime.starts_with("image/");
+    let images = attachments
+        .iter()
+        .filter(is_image)
+        .map(|a| ImageData { mime: a.mime.clone(), data: a.data.clone() })
+        .collect();
+    let files = attachments
+        .iter()
+        .filter(|a| !is_image(a))
+        .map(|a| FileData { name: a.name.clone(), data: a.path.is_none().then(|| a.data.clone()), path: a.path.clone() })
+        .collect();
+    (images, files)
+}
+
+/// Serializes attachments for Connect requests (`pane.new`, `send`).
+pub fn attachments_to_json(attachments: &[Attachment]) -> Value {
+    Value::Array(
+        attachments
+            .iter()
+            .map(|a| {
+                let mut obj = serde_json::json!({
+                    "name": a.name,
+                    "mime": a.mime,
+                });
+                if let Some(path) = a.path.as_deref().filter(|p| !p.is_empty()) {
+                    obj["path"] = Value::String(path.to_string());
+                } else if !a.data.is_empty() {
+                    obj["data"] = Value::String(a.data.clone());
+                }
+                obj
+            })
+            .collect(),
+    )
+}
+
+/// Parses attachments sent over Connect (`pane.new`, `send`), ignoring malformed entries.
+pub fn attachments_from_json(value: &Value) -> Vec<Attachment> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let path = item["path"].as_str().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+            let data = item["data"].as_str().unwrap_or_default().to_string();
+            if path.is_none() && data.is_empty() {
+                return None;
+            }
+            let mime = item["mime"].as_str().unwrap_or_default().to_string();
+            let name = item["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    path.as_deref()
+                        .and_then(|p| std::path::Path::new(p).file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "attachment".to_string());
+            Some(Attachment { data: if path.is_some() { String::new() } else { data }, mime, name, path })
+        })
+        .collect()
+}
+
 /// How long the subagent tree stays after the last subagent finished.
 pub const TREE_LINGER_MS: u64 = 5000;
 
@@ -641,9 +707,7 @@ impl CodeState {
         if t.is_empty() && attachments.is_empty() && skill.is_none() {
             return;
         }
-        let is_image = |a: &&Attachment| a.path.is_none() && a.mime.starts_with("image/");
-        let images: Vec<ImageData> = attachments.iter().filter(is_image).map(|a| ImageData { mime: a.mime.clone(), data: a.data.clone() }).collect();
-        let files: Vec<FileData> = attachments.iter().filter(|a| !is_image(a)).map(|a| FileData { name: a.name.clone(), data: a.path.is_none().then(|| a.data.clone()), path: a.path.clone() }).collect();
+        let (images, files) = pack_attachments(attachments);
         let shown = shown_text(t, skill, files.iter().map(|f| f.name.as_str()));
         let urls: Vec<String> = images.iter().map(|i| format!("data:{};base64,{}", i.mime, i.data)).collect();
         self.push_user(shown, urls);
@@ -1105,6 +1169,32 @@ pub fn plan_summary(todos: &[Todo]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attachments_round_trip_over_connect_and_split_into_images_and_files() {
+        let atts = vec![
+            Attachment { name: "a.png".into(), mime: "image/png".into(), data: "QUJD".into(), path: None },
+            Attachment { name: "n.txt".into(), mime: "text/plain".into(), data: String::new(), path: Some("/up/n.txt".into()) },
+            Attachment { name: "d.bin".into(), mime: "application/octet-stream".into(), data: "REVG".into(), path: None },
+        ];
+        let json = attachments_to_json(&atts);
+        assert_eq!(json[1].get("data"), None, "a file on disk goes by path only");
+        assert_eq!(attachments_from_json(&json), atts);
+        let (images, files) = pack_attachments(&atts);
+        assert_eq!(images.len(), 1);
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["n.txt", "d.bin"]);
+        assert_eq!(files[1].data.as_deref(), Some("REVG"));
+        assert_eq!(files[0].path.as_deref(), Some("/up/n.txt"));
+    }
+
+    #[test]
+    fn malformed_connect_attachments_are_skipped_and_names_filled_in() {
+        let parsed = attachments_from_json(&serde_json::json!([{"mime": "image/png"}, {"path": "/up/report.pdf"}, {"data": "QQ==", "name": "  "}, 7]));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "report.pdf");
+        assert_eq!(parsed[1].name, "attachment");
+        assert!(attachments_from_json(&serde_json::json!("nope")).is_empty());
+    }
+
     use super::*;
     use serde_json::{Value, json};
 
