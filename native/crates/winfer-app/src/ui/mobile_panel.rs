@@ -653,7 +653,7 @@ impl Root {
         let s = self.state.read(cx);
         s.workspaces
             .iter()
-            .filter(|w| w.remote.is_none())
+            .filter(|w| w.is_user_workspace())
             .flat_map(|w| std::iter::once(w.root_dir.clone()).chain(w.panes.iter().filter_map(|p| p.worktree.as_ref().map(|t| t.path.clone()))))
             .filter(|r| !r.is_empty())
             .map(|r| PathBuf::from(expand(&r)))

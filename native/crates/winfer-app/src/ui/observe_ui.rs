@@ -411,7 +411,7 @@ impl Root {
     fn learn(&mut self, seen: Seen, span: u64, cx: &mut Context<Self>) {
         let secrets = self.observe_secrets();
         let now = now_ms();
-        let workspaces: Vec<(String, String)> = self.state.read(cx).workspaces.iter().filter(|w| w.remote.is_none()).map(|w| (w.name.clone(), w.root_dir.clone())).collect();
+        let workspaces: Vec<(String, String)> = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| (w.name.clone(), w.root_dir.clone())).collect();
         let title = seen.title.as_deref().and_then(|t| kept_text(t, &secrets));
         let project = extract::project_of(seen.bundle_id.as_deref(), title.as_deref(), seen.document.as_deref(), &workspaces).and_then(|p| kept_text(&p, &secrets));
         let app = kept_text(&seen.app, &secrets).unwrap_or_default();

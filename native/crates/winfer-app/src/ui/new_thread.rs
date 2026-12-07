@@ -15,8 +15,17 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTarget {
+    pub peer: String,
+    pub machine: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetChoice {
     Workspace(String),
+    Remote(RemoteTarget),
     NoProject,
 }
 
@@ -50,13 +59,25 @@ pub(super) struct NewThreadUi {
 }
 
 /// Picks the initial target workspace when opening the New Thread modal.
-pub fn default_target(state: &AppState, preferred: Option<&str>) -> TargetChoice {
+pub fn default_target(state: &AppState, preferred: Option<&str>, remotes: &[RemoteTarget]) -> TargetChoice {
     if let Some(pref) = preferred.filter(|p| !p.is_empty()) {
         if pref == NO_PROJECT_WORKSPACE_ID {
             return TargetChoice::NoProject;
         }
         if state.workspaces.iter().any(|w| w.id == pref && w.is_user_workspace()) {
             return TargetChoice::Workspace(pref.to_string());
+        }
+        if let Some(ws) = state.workspaces.iter().find(|w| w.id == pref)
+            && let Some(rem) = ws.remote.as_ref()
+            && let Some(found) = remotes.iter().find(|r| r.peer == rem.peer && r.workspace_id == rem.workspace)
+        {
+            return TargetChoice::Remote(found.clone());
+        }
+        if let Some(found) = remotes
+            .iter()
+            .find(|r| r.workspace_id == pref || format!("{}/{}", r.machine, r.workspace_name) == pref)
+        {
+            return TargetChoice::Remote(found.clone());
         }
     }
     if let Some(active) = state.active().filter(|w| w.is_user_workspace()) {
@@ -92,11 +113,38 @@ pub fn resolve_target(state: &mut AppState, choice: &TargetChoice, use_worktree:
 }
 
 impl Root {
+    fn online_remote_targets(&self) -> Vec<RemoteTarget> {
+        let Some(connect) = crate::connect::get() else { return Vec::new() };
+        let mut out = Vec::new();
+        for peer in connect.status().peers {
+            if peer.link.via.is_none() {
+                continue;
+            }
+            let Some(mirror) = self.connect.mirrors.get(&peer.peer_id) else { continue };
+            if !mirror.loaded {
+                continue;
+            }
+            for (ws_id, ws_name) in &mirror.workspaces {
+                if ws_id == NO_PROJECT_WORKSPACE_ID {
+                    continue;
+                }
+                out.push(RemoteTarget {
+                    peer: peer.peer_id.clone(),
+                    machine: peer.name.clone(),
+                    workspace_id: ws_id.clone(),
+                    workspace_name: ws_name.clone(),
+                });
+            }
+        }
+        out
+    }
+
     /// Opens the direct New Thread modal (pre-selecting `workspace_id`, the active filter chip, or
     /// the active workspace).
     pub(super) fn open_new_thread(&mut self, workspace_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let preferred = workspace_id.or_else(|| self.sidebar.filter_workspace.clone());
-        let target = default_target(self.state.read(cx), preferred.as_deref());
+        let remotes = self.online_remote_targets();
+        let target = default_target(self.state.read(cx), preferred.as_deref(), &remotes);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("What should this thread work on? — Enter to start"));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { .. } => this.submit_new_thread(window, cx),
@@ -185,13 +233,31 @@ impl Root {
         let effort = nt.effort.clone().filter(|e| !e.is_empty() && e != "default");
         let mode = (provider == "winfer").then(|| nt.mode.or(self.welcome.default_mode).unwrap_or_default().id().to_string());
 
+        let first = FirstMessage { attachments: Vec::new(), mode };
+        if let TargetChoice::Remote(remote) = target_choice {
+            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, "winfer", &goal, None, None, cx) {
+                Ok(task) => {
+                    self.sidebar.new_thread = None;
+                    self.focused_view = None;
+                    self.home_drill(&task.id, Some(None), cx);
+                    let _ = window;
+                }
+                Err(err) => {
+                    if let Some(nt) = self.sidebar.new_thread.as_mut() {
+                        nt.error = Some(err);
+                    }
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         let mut resolved: Option<ResolvedTarget> = None;
         self.update_state(cx, |s| {
             resolved = Some(resolve_target(s, &target_choice, use_worktree));
         });
         let Some(target) = resolved else { return };
 
-        let first = FirstMessage { attachments: Vec::new(), mode };
         match self.start_direct_light_task(&target.ws_id, &target.ws_name, &provider, &goal, target.worktree, model, effort, first, cx) {
             Ok((task, pane)) => {
                 self.sidebar.new_thread = None;
@@ -282,8 +348,13 @@ impl Root {
 
         let selected_ws_info = match &target {
             TargetChoice::Workspace(id) => workspaces.iter().find(|(wid, _, _)| wid == id).cloned(),
-            TargetChoice::NoProject => None,
+            TargetChoice::Remote(_) | TargetChoice::NoProject => None,
         };
+        let selected_remote = match &target {
+            TargetChoice::Remote(r) => Some(r.clone()),
+            _ => None,
+        };
+        let remote_targets = self.online_remote_targets();
         let effective_worktree = selected_ws_info.as_ref().map(|(_, _, def)| use_worktree.unwrap_or(*def)).unwrap_or(false);
 
         // Model popover
@@ -440,6 +511,27 @@ impl Root {
                     .child(name.clone()),
             );
         }
+        for (i, remote) in remote_targets.iter().enumerate() {
+            let on = matches!(&target, TargetChoice::Remote(cur) if cur.peer == remote.peer && cur.workspace_id == remote.workspace_id);
+            let pick = remote.clone();
+            let remote_tip = format!("Remote workspace on {}", remote.machine);
+            ws_row = ws_row.child(
+                div().id(("nt-ws-remote", i)).flex().items_center().gap_1p5().h(px(28.0)).px_2p5().rounded_lg().border_1().cursor_pointer().text_size(px(12.0))
+                    .when(on, |d| d.bg(c.active).border_color(c.border_strong).text_color(c.fg).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                    .tooltip(move |window, cx| Tooltip::new(remote_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                            nt.target = TargetChoice::Remote(pick.clone());
+                            nt.use_worktree = None;
+                            nt.open = None;
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::new(IconName::Server).size(px(12.0)).text_color(if on { c.accent } else { c.subtle }))
+                    .child(format!("{}/{}", remote.machine, remote.workspace_name)),
+            );
+        }
         let no_proj_on = target == TargetChoice::NoProject;
         ws_row = ws_row.child(
             div().id("nt-ws-none").flex().items_center().gap_1p5().h(px(28.0)).px_2p5().rounded_lg().border_1().cursor_pointer().text_size(px(12.0))
@@ -568,10 +660,12 @@ impl Root {
             );
         }
 
-        let footer_hint = match &selected_ws_info {
-            Some((_, name, _)) => format!("Starts a thread in {name}"),
-            None => "Runs in ~ without a worktree".to_string(),
+        let footer_hint = match (&selected_ws_info, &selected_remote) {
+            (Some((_, name, _)), _) => format!("Starts a thread in {name}"),
+            (_, Some(remote)) => format!("Starts a remote thread on {}/{}", remote.machine, remote.workspace_name),
+            (None, None) => "Runs in ~ without a worktree".to_string(),
         };
+        let show_local_agent_controls = selected_remote.is_none();
 
         Some(
             div().id("new-thread-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.45)).occlude()
@@ -616,11 +710,13 @@ impl Root {
                         .when_some(error, |d, err| {
                             d.child(div().text_size(px(11.5)).text_color(c.danger).child(err))
                         })
-                        .child(
-                            div().flex().flex_col().gap_2()
-                                .child(agent_row)
-                                .child(controls),
-                        )
+                        .when(show_local_agent_controls, |d| {
+                            d.child(
+                                div().flex().flex_col().gap_2()
+                                    .child(agent_row)
+                                    .child(controls),
+                            )
+                        })
                         .child(
                             div().flex().items_center().justify_between().pt_2().border_t_1().border_color(c.edge)
                                 .child(div().text_size(px(11.5)).text_color(c.subtle).child(footer_hint))
@@ -653,8 +749,8 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{TargetChoice, default_target, resolve_target};
-    use crate::model::{AddPane, AppState, NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID};
+    use super::{RemoteTarget, TargetChoice, default_target, resolve_target};
+    use crate::model::{AddPane, AppState, NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID, RemoteWorkspace};
 
     #[test]
     fn no_project_chore_uses_home_dir_without_worktree_and_persists_without_cluttering_workspaces() {
@@ -710,10 +806,29 @@ mod tests {
         let ws2 = s.create_workspace("MARGO", "/tmp/margo");
         s.set_active_workspace(&ws1);
 
-        assert_eq!(default_target(&s, None), TargetChoice::Workspace(ws1.clone()));
-        assert_eq!(default_target(&s, Some(&ws2)), TargetChoice::Workspace(ws2.clone()));
-        assert_eq!(default_target(&s, Some(NO_PROJECT_WORKSPACE_ID)), TargetChoice::NoProject);
-        assert_eq!(default_target(&s, Some("deleted-ws")), TargetChoice::Workspace(ws1));
+        assert_eq!(default_target(&s, None, &[]), TargetChoice::Workspace(ws1.clone()));
+        assert_eq!(default_target(&s, Some(&ws2), &[]), TargetChoice::Workspace(ws2.clone()));
+        assert_eq!(default_target(&s, Some(NO_PROJECT_WORKSPACE_ID), &[]), TargetChoice::NoProject);
+        assert_eq!(default_target(&s, Some("deleted-ws"), &[]), TargetChoice::Workspace(ws1.clone()));
+
+        let remote = RemoteTarget {
+            peer: "peer-1".into(),
+            machine: "mac-studio".into(),
+            workspace_id: "rws-1".into(),
+            workspace_name: "api".into(),
+        };
+        assert_eq!(default_target(&s, Some("mac-studio/api"), std::slice::from_ref(&remote)), TargetChoice::Remote(remote.clone()));
+        assert_eq!(default_target(&s, Some("rws-1"), std::slice::from_ref(&remote)), TargetChoice::Remote(remote.clone()));
+
+        let proxy = crate::model::Workspace {
+            id: "proxy-1".into(),
+            name: "api · mac-studio".into(),
+            remote: Some(RemoteWorkspace { peer: "peer-1".into(), workspace: "rws-1".into() }),
+            ..Default::default()
+        };
+        s.workspaces.push(proxy);
+        assert_eq!(default_target(&s, Some("proxy-1"), std::slice::from_ref(&remote)), TargetChoice::Remote(remote));
+        assert_eq!(default_target(&s, None, &[]), TargetChoice::Workspace(ws1));
     }
 
     #[test]

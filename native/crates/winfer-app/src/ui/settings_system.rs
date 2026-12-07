@@ -133,7 +133,7 @@ impl Root {
         let (passphrase, confirm) = (ui.passphrase.clone(), ui.confirm.clone());
         let result = ui.export_result.clone();
         let mono = crate::fonts::mono(cx);
-        let workspaces = self.state.read(cx).workspaces.len();
+        let workspaces = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).count();
 
         let included = |icon: IconName, title: &str, sub: String| {
             panel(c).flex_1().min_w_0().gap_1p5().px_3().py_2p5()

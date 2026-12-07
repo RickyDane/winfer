@@ -2988,7 +2988,7 @@ impl BrowserPanel {
     /// overview of every browser. Starts none.
     pub fn phone_tabs(&self, except: Option<&str>, cx: &App) -> Vec<Value> {
         self.state.read(cx).workspaces.iter()
-            .filter(|w| w.remote.is_none() && Some(w.id.as_str()) != except && self.tabs.get(&w.id).is_some_and(|t| !t.is_empty()))
+            .filter(|w| w.is_user_workspace() && Some(w.id.as_str()) != except && self.tabs.get(&w.id).is_some_and(|t| !t.is_empty()))
             .map(|w| json!({ "workspaceId": w.id, "name": w.name, "tabs": self.phone_tab_list(&w.id), "active": self.active_tab.get(&w.id) }))
             .collect()
     }
@@ -3586,7 +3586,7 @@ impl Render for BrowserPanel {
         let (input_view, input_focus) = (cx.entity(), self.focus.clone());
         let (theme_id, view, active_workspace, workspaces) = {
             let s = self.state.read(cx);
-            let ws_list: Vec<(String, String)> = s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect();
+            let ws_list: Vec<(String, String)> = s.workspaces.iter().filter(|w| !w.is_no_project()).map(|w| (w.id.clone(), w.name.clone())).collect();
             (s.theme.clone(), s.view(), s.active().map(|w| w.id.clone()), ws_list)
         };
         let show_all = view != View::Workspace;

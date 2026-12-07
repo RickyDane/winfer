@@ -181,7 +181,7 @@ impl Root {
         voice_tools::Context {
             providers: s.providers.iter().filter(|p| p.installed).map(|p| (p.id.clone(), p.name.clone())).collect(),
             panes: s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default(),
-            workspaces: s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect(),
+            workspaces: s.workspaces.iter().filter(|w| !w.is_no_project()).map(|w| (w.id.clone(), w.name.clone())).collect(),
             remote_workspaces: s.workspaces.iter().filter(|w| w.remote.is_some()).map(|w| w.id.clone()).collect(),
             archived: s.active().map(|w| w.panes.iter().filter(|p| p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default(),
             themes: theme::THEMES.iter().map(|t| t.id.clone()).collect(),
@@ -196,7 +196,7 @@ impl Root {
 
     /// The words the recognizers are told to expect.
     pub(super) fn speech_terms(&self, cx: &App) -> Vec<String> {
-        let names: Vec<String> = self.state.read(cx).workspaces.iter().map(|w| w.name.clone()).collect();
+        let names: Vec<String> = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect();
         ears::context_terms(&self.wake_phrase(cx), &names)
     }
 

@@ -310,7 +310,7 @@ impl Host {
     fn mirror(&self) -> Value {
         let s = self.state.lock();
         let panes: Vec<Value> = s.workspaces.iter().flat_map(ordered).map(|p| Self::pane_json(&s, p)).collect();
-        let workspaces: Vec<Value> = s.workspaces.iter().map(|w| json!({ "id": w.id, "name": w.name, "rootDir": winfer_core::folders::expand(&w.root_dir).to_string_lossy(), "active": w.id == s.active_workspace_id })).collect();
+        let workspaces: Vec<Value> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| json!({ "id": w.id, "name": w.name, "rootDir": winfer_core::folders::expand(&w.root_dir).to_string_lossy(), "active": w.id == s.active_workspace_id })).collect();
         let providers: Vec<Value> = s.providers.iter().filter(|p| p.installed && p.id != "shell").map(|p| json!({ "id": p.id, "name": p.name })).collect();
         let server = json!({
             "version": crate::update::VERSION, "latest": crate::update::latest_known(), "update": crate::update::available(),
@@ -708,7 +708,7 @@ impl Host {
     fn workspace_remove(&self, key: &str, by: &str) -> Result<String, String> {
         let me = connect::get().map(|c| c.status().name).unwrap_or_else(|| "this server".into());
         let Some((id, name, panes)) = self.with_state(|s| s.workspace_named(key).map(|w| (w.id.clone(), w.name.clone(), w.panes.iter().map(|p| p.id.clone()).collect::<Vec<_>>()))) else {
-            let names = self.with_state(|s| s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", "));
+            let names = self.with_state(|s| s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", "));
             return Err(format!("No workspace “{key}” on {me}. There: {names}."));
         };
         for pane in &panes {

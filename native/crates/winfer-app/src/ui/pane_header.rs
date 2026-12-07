@@ -362,7 +362,7 @@ impl Root {
         let s = self.state.read(cx);
         let label = s.pane_label(pane);
         let name = s.provider_name(&pane.provider);
-        let workspace_name = (s.view() == View::Overview).then(|| s.workspaces.iter().find(|w| w.id == pane.workspace_id).map(|w| w.name.clone())).flatten();
+        let workspace_name = (s.view() == View::Overview).then(|| s.workspaces.iter().find(|w| w.id == pane.workspace_id && !w.is_no_project()).map(|w| w.name.clone())).flatten();
         let keys = |cmd: Command| commands::keys_for(&cmd, s).map_or(String::new(), |k| format!(" ({k})"));
         let (zoom_keys, split_keys, close_keys) = (keys(Command::Zoom(PaneRef::Focused)), keys(Command::Split { dir: crate::model::layout::SplitDir::Row }), keys(Command::Close(PaneRef::Focused)));
         let focused = s.focused_pane_id.as_deref() == Some(&pane.id);

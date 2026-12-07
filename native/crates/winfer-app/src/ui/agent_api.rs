@@ -454,7 +454,11 @@ impl Root {
         match crate::voice::home_pane(pane_id) {
             Some(HomePane::Conductor) => {
                 let named = a["workspace"].as_str().and_then(|w| s.workspace_named(w));
-                let ws = named.or_else(|| s.active()).or_else(|| s.workspaces.first()).cloned().ok_or("There's no workspace open.")?;
+                let ws = named
+                    .or_else(|| s.active().filter(|w| w.is_user_workspace()))
+                    .or_else(|| s.workspaces.iter().find(|w| w.is_user_workspace()))
+                    .cloned()
+                    .ok_or("There's no workspace open.")?;
                 let me = stand_in(&ws, super::home::home_dir());
                 Ok((ws, me))
             }
@@ -536,8 +540,9 @@ impl Root {
                     return Ok(list(w));
                 }
                 if a["all"] == true || home {
-                    let all: Vec<String> = s.workspaces.iter().filter(|w| w.remote.is_none()).map(list).collect();
-                    return Ok(format!("{}\n\nAddress a pane as \"workspace/N\" (e.g. read_pane \"{}/1\").", all.join("\n\n"), s.workspaces.first().map_or("api", |w| w.name.as_str())));
+                    let all: Vec<String> = s.workspaces.iter().filter(|w| w.is_user_workspace() || (w.is_no_project() && !w.panes.is_empty())).map(list).collect();
+                    let sample = s.workspaces.iter().find(|w| w.is_user_workspace()).map_or("api", |w| w.name.as_str());
+                    return Ok(format!("{}\n\nAddress a pane as \"workspace/N\" (e.g. read_pane \"{sample}/1\").", all.join("\n\n")));
                 }
                 Ok(list(ws))
             }

@@ -1653,7 +1653,8 @@ impl Root {
         .capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
             if e.button == MouseButton::Left {
                 let s = this.state.read(cx);
-                if s.focused_pane_id.as_deref() != Some(body_pane_id.as_str()) || s.active_workspace_id != body_ws_id {
+                let switch_ws = body_ws_id != crate::model::NO_PROJECT_WORKSPACE_ID && s.active_workspace_id != body_ws_id;
+                if s.focused_pane_id.as_deref() != Some(body_pane_id.as_str()) || switch_ws {
                     this.update_state(cx, |s| s.focus_pane(&body_pane_id));
                 }
             }
@@ -1662,7 +1663,8 @@ impl Root {
             .absolute()
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                 let s = this.state.read(cx);
-                if s.focused_pane_id.as_deref() != Some(pane_id.as_str()) || s.active_workspace_id != pane_ws_id {
+                let switch_ws = pane_ws_id != crate::model::NO_PROJECT_WORKSPACE_ID && s.active_workspace_id != pane_ws_id;
+                if s.focused_pane_id.as_deref() != Some(pane_id.as_str()) || switch_ws {
                     this.update_state(cx, |s| s.focus_pane(&pane_id));
                 }
             }))

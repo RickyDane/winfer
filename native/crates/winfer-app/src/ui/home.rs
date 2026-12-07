@@ -486,7 +486,7 @@ pub(super) struct Home {
     /// When the conductor last changed (ms), for the phones' list.
     pub touched_ms: u64,
     /// A task whose orchestrator was asked to start on a paired machine, waiting to see it there.
-    pending_remote: HashMap<String, Instant>,
+    pub(super) pending_remote: HashMap<String, Instant>,
     /// Tool calls sent to paired machines for remote tasks: request id → task id.
     remote_calls: HashMap<String, String>,
     /// Panes on paired machines the conductor started or messaged.
@@ -2659,6 +2659,42 @@ impl Root {
         let pane = self.begin_light_task(ws_id, ws_name, &mut task, provider, prompt, worktree, None, first, cx)?;
         crate::telemetry::home_task_started("light", Some(provider), task.model.as_deref());
         Ok((task, pane))
+    }
+
+    /// A new remote Home task started directly from the New Thread dialog on a paired machine.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_direct_remote_task(&mut self, peer: &str, machine: &str, workspace: &str, provider: &str, prompt: &str, model: Option<String>, effort: Option<String>, cx: &mut Context<Self>) -> Result<HomeTask, String> {
+        if !crate::connect::get().is_some_and(|c| c.is_up(peer)) {
+            return Err(format!("{machine} is offline."));
+        }
+        let number = free_number(&self.home.tasks);
+        let goal = goal_from_prompt(prompt);
+        let mut task = HomeTask {
+            id: new_task_id(number),
+            number,
+            goal: goal.clone(),
+            workspace: format!("{machine}/{workspace}"),
+            machine: Some(peer.to_string()),
+            mode: TaskMode::Remote,
+            stage: Stage::Running,
+            agent: Some(provider.to_string()),
+            model,
+            effort,
+            created: now_secs(),
+            updated: now_secs(),
+            ..Default::default()
+        };
+        let prefix = format!("{} ·", task.title());
+        task.earlier_panes = self.connect.mirrors.get(peer).map(|m| m.panes.iter().filter(|p| p.title.starts_with(&prefix)).map(|p| p.id.clone()).collect()).unwrap_or_default();
+        let orch_model = home_settings(self.state.read(cx)).task_model;
+        let args = json!({ "provider": "winfer", "prompt": fork_brief(&task, prompt), "worktree": false, "workspace": workspace, "role": "task", "title": format!("{} · {goal}", task.title()), "model": orch_model });
+        let me = crate::connect::get().map(|c| c.status().name).unwrap_or_default();
+        let call = self.connect_request(peer, json!({"t": "tool.call", "name": "spawn_agent", "args": args, "caller": format!("Home on {me}")}), None);
+        self.home.remote_calls.insert(call, task.id.clone());
+        self.home.pending_remote.insert(task.id.clone(), Instant::now());
+        self.add_task(task.clone(), cx);
+        crate::telemetry::home_task_started("remote", Some("winfer"), orch_model.as_deref());
+        Ok(task)
     }
 
     pub(super) fn start_welcome_light_task(&mut self, ws_id: &str, ws_name: &str, provider: &str, prompt: &str, model: Option<String>, effort: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {

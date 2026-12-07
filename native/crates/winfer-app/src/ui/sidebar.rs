@@ -242,23 +242,6 @@ fn reveal_label() -> &'static str {
 // ---------------------------------------------------------------------------------------------
 // Threads-first sidebar grouping & persistence helpers.
 
-/// Compatibility shim kept for `home_view::Root::sidebar_lists_tasks` (in the threads-first
-/// sidebar, both Lifecycle and Workspace modes always list tasks).
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SidebarGrouping {
-    #[default]
-    Tasks,
-    Agents,
-}
-
-#[allow(dead_code)]
-impl SidebarGrouping {
-    pub fn read(_s: &AppState) -> Self {
-        Self::Tasks
-    }
-}
-
 fn sidebar_group(s: &mut AppState) -> &mut serde_json::Map<String, Value> {
     let entry = s.rest.entry(SIDEBAR_GROUP.to_string()).or_insert_with(|| Value::Object(Default::default()));
     if !entry.is_object() {
@@ -1208,7 +1191,7 @@ impl Root {
         let menu_pane = pane.clone();
 
         let mut meta = Vec::new();
-        if show_workspace {
+        if show_workspace && !ws.is_no_project() {
             meta.push(ws.name.clone());
         }
         if let Some(n) = entry.task_number {
@@ -1349,8 +1332,7 @@ impl Root {
             .when(!home_on, |d| d.bg(card_bg(c)).border_color(c.edge).hover(move |d| d.bg(c.hover)))
             .tooltip(move |window, cx| Tooltip::new(home_tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| {
-                this.home_back(cx);
-                this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
+                this.open_home_chat(window, cx);
             }))
             .child(
                 div().flex().items_center().gap_2()
@@ -1433,12 +1415,7 @@ impl Root {
                     .when(!overview_on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                     .tooltip(move |window, cx| Tooltip::new(overview_tip.clone()).build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.state.read(cx).view() == View::Overview {
-                            this.home_back(cx);
-                            this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
-                        } else {
-                            this.execute(Command::View(ViewTarget::Set(View::Overview)), window, cx);
-                        }
+                        this.execute(Command::View(ViewTarget::Toggle), window, cx);
                     }))
                     .child(Icon::new(IconName::LayoutGrid).size(px(13.5))),
             );
@@ -1929,12 +1906,7 @@ impl Root {
                 rail_button("rail-overview".into(), IconName::LayoutGrid, "Overview".into())
                     .when(overview_on, |d| d.bg(c.active).text_color(c.accent))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.state.read(cx).view() == View::Overview {
-                            this.home_back(cx);
-                            this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
-                        } else {
-                            this.execute(Command::View(ViewTarget::Set(View::Overview)), window, cx);
-                        }
+                        this.execute(Command::View(ViewTarget::Toggle), window, cx);
                     })),
             )
             .child(rail_button("rail-search".into(), IconName::Search, "Search or jump to…".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Palette(None), window, cx))))

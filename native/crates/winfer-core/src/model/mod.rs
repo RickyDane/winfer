@@ -706,12 +706,23 @@ impl AppState {
             }
         }
 
-        if workspaces.iter().all(|w| w.is_no_project()) {
+        let remote_ws: HashMap<String, RemoteWorkspace> = ui.get("remoteWorkspaces").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        for w in &mut workspaces {
+            if let Some(r) = remote_ws.get(&w.id) {
+                w.remote = Some(r.clone());
+            }
+            if w.is_no_project() {
+                w.name = NO_PROJECT_LABEL.to_string();
+                w.use_worktrees = false;
+                w.remote = None;
+            }
+        }
+        if workspaces.iter().all(|w| !w.is_user_workspace()) {
             workspaces.insert(0, new_workspace("home", "~"));
         }
         let active = str_of("activeWorkspaceId")
             .and_then(|id| workspaces.iter().position(|w| w.id == id && !w.is_no_project()))
-            .or_else(|| workspaces.iter().position(|w| !w.is_no_project()))
+            .or_else(|| workspaces.iter().position(|w| w.is_user_workspace()))
             .unwrap_or(0);
         self.active_workspace_id = workspaces[active].id.clone();
         self.focused_pane_id = first_pane(Some(&workspaces[active]));
@@ -767,12 +778,6 @@ impl AppState {
         let mut models: HashMap<String, String> = ui.get("paneModels").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         for p in workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()) {
             p.current_model = models.remove(&p.id).or(p.current_model.take());
-        }
-        let remote: HashMap<String, RemoteWorkspace> = ui.get("remoteWorkspaces").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-        for w in &mut workspaces {
-            if let Some(r) = remote.get(&w.id) {
-                w.remote = Some(r.clone());
-            }
         }
         let popped_out: Vec<String> = ui.get("poppedOutPanes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         self.popped_out_panes = popped_out
@@ -954,6 +959,9 @@ impl AppState {
     }
 
     pub fn set_active_workspace(&mut self, id: &str) {
+        if id == NO_PROJECT_WORKSPACE_ID {
+            return;
+        }
         self.active_workspace_id = id.to_string();
         self.focused_pane_id = first_pane(self.active());
         if !self.expanded_workspaces.iter().any(|w| w == id) {
@@ -1085,6 +1093,7 @@ impl AppState {
             }
         }
         if let Some(ws_id) = self.workspaces.iter().find(|w| w.panes.iter().any(|p| p.id == id)).map(|w| w.id.clone())
+            && ws_id != NO_PROJECT_WORKSPACE_ID
             && self.active_workspace_id != ws_id
         {
             self.active_workspace_id = ws_id.clone();
@@ -1775,6 +1784,61 @@ mod tests {
         s.remove_workspace(&main_id);
         assert_ne!(s.active_workspace_id, NO_PROJECT_WORKSPACE_ID);
         assert!(s.active().unwrap().is_user_workspace());
+    }
+
+    #[test]
+    fn no_project_workspace_never_becomes_active_or_expanded_after_restart() {
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({
+            "workspaces": [{
+                "id": NO_PROJECT_WORKSPACE_ID,
+                "name": "tampered",
+                "rootDir": "~",
+                "presetIndex": 0,
+                "useWorktrees": true,
+                "panes": [
+                    { "id": "chore-1", "provider": "winfer", "title": "chore", "cwd": "~", "headless": true }
+                ],
+                "layout": null
+            }],
+            "remoteWorkspaces": [{
+                "id": "rws-1",
+                "name": "api · mac-studio",
+                "rootDir": "",
+                "presetIndex": 0,
+                "useWorktrees": true,
+                "panes": [],
+                "layout": null,
+                "remote": { "peer": "p1", "workspace": "w1", "machine": "mac-studio" }
+            }],
+            "ui": {
+                "activeWorkspaceId": NO_PROJECT_WORKSPACE_ID,
+                "expandedWorkspaces": [NO_PROJECT_WORKSPACE_ID]
+            }
+        }));
+
+        // A real local user workspace must be created and made active (not no-project or remote).
+        assert_ne!(s.active_workspace_id, NO_PROJECT_WORKSPACE_ID);
+        assert_ne!(s.active_workspace_id, "rws-1");
+        assert!(s.active().unwrap().is_user_workspace());
+        assert!(!s.expanded_workspaces.contains(&NO_PROJECT_WORKSPACE_ID.to_string()));
+
+        // No-project metadata is normalized and its pane survives.
+        let np = s.workspaces.iter().find(|w| w.is_no_project()).unwrap();
+        assert_eq!(np.name, NO_PROJECT_LABEL);
+        assert!(!np.use_worktrees);
+        assert!(np.remote.is_none());
+        assert!(s.pane("chore-1").is_some_and(|p| p.headless));
+
+        // Focusing a pane inside no-project or calling set_active_workspace must never activate or expand no-project.
+        let real_active = s.active_workspace_id.clone();
+        s.set_active_workspace(NO_PROJECT_WORKSPACE_ID);
+        assert_eq!(s.active_workspace_id, real_active);
+        assert!(!s.expanded_workspaces.contains(&NO_PROJECT_WORKSPACE_ID.to_string()));
+        s.focus_pane("chore-1");
+        assert_eq!(s.active_workspace_id, real_active);
+        assert_eq!(s.focused_pane_id.as_deref(), Some("chore-1"));
+        assert!(!s.expanded_workspaces.contains(&NO_PROJECT_WORKSPACE_ID.to_string()));
     }
 
     #[test]

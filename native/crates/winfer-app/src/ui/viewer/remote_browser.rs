@@ -115,7 +115,7 @@ impl ViewerPanel {
         let mut roots: Vec<(bool, String, String)> = s
             .workspaces
             .iter()
-            .filter(|w| w.remote.is_none() && !w.root_dir.is_empty())
+            .filter(|w| w.is_user_workspace() && !w.root_dir.is_empty())
             .map(|w| (Some(&w.id) != active.as_ref(), w.name.clone(), w.root_dir.clone()))
             .collect();
         roots.sort_by_key(|r| r.0);

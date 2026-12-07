@@ -19,23 +19,6 @@ use crate::voice::task_pane;
 use gpui_kit::App;
 use std::collections::{HashMap, HashSet};
 
-#[allow(unused_imports)]
-pub use crate::model::ThreadGrouping;
-#[allow(unused_imports)]
-pub use super::model_badge::Family;
-
-/// Read the `"Open sub-threads as panes"` setting (`ui.sidebar.subThreadsAsPanes`, default `false`).
-#[allow(dead_code)]
-pub fn open_sub_threads_as_panes(s: &AppState) -> bool {
-    s.open_sub_threads_as_panes()
-}
-
-/// Write the `"Open sub-threads as panes"` setting.
-#[allow(dead_code)]
-pub fn set_open_sub_threads_as_panes(s: &mut AppState, on: bool) {
-    s.set_open_sub_threads_as_panes(on);
-}
-
 /// Stable identity of a thread in the sidebar and overview.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ThreadId {
@@ -49,14 +32,6 @@ impl ThreadId {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Task(id) | Self::Pane(id) => id,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn task_id(&self) -> Option<&str> {
-        match self {
-            Self::Task(id) => Some(id),
-            Self::Pane(_) => None,
         }
     }
 
@@ -79,7 +54,10 @@ pub enum ThreadStatus {
 }
 
 impl ThreadStatus {
-    #[allow(dead_code)]
+    pub fn needs_you(self) -> bool {
+        self == Self::NeedsYou
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::NeedsYou => "Needs you",
@@ -88,10 +66,6 @@ impl ThreadStatus {
             Self::Failed => "Failed",
             Self::Idle => "Idle",
         }
-    }
-
-    pub fn needs_you(self) -> bool {
-        self == Self::NeedsYou
     }
 }
 
@@ -104,17 +78,6 @@ pub enum LifecycleBucket {
     Working,
     /// Closed task (`Stage::Merged` or `Stage::Cancelled`).
     Settled,
-}
-
-impl LifecycleBucket {
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Ready => "Ready",
-            Self::Working => "Working",
-            Self::Settled => "Settled",
-        }
-    }
 }
 
 /// One model entry for rendering overlapping model discs on a thread row or sub-thread card.
@@ -269,58 +232,8 @@ impl ThreadList {
     }
 
     /// All live (non-settled) threads.
-    #[allow(dead_code)]
     pub fn live(&self) -> Vec<&ThreadItem> {
         self.items.iter().filter(|t| t.is_live()).collect()
-    }
-
-    /// Threads belonging to a specific lifecycle bucket.
-    #[allow(dead_code)]
-    pub fn by_bucket(&self, bucket: LifecycleBucket) -> Vec<&ThreadItem> {
-        self.items.iter().filter(|t| t.bucket == bucket).collect()
-    }
-
-    /// Live threads grouped by workspace: `(workspace_id, workspace_name, threads)`.
-    #[allow(dead_code)]
-    pub fn by_workspace(&self) -> Vec<(Option<String>, String, Vec<&ThreadItem>)> {
-        let mut groups: Vec<(Option<String>, String, Vec<&ThreadItem>)> = Vec::new();
-        for item in self.items.iter().filter(|t| t.is_live()) {
-            let pos = groups.iter().position(|(wid, name, _)| {
-                if item.workspace_id.is_some() {
-                    wid == &item.workspace_id
-                } else {
-                    wid.is_none() && name == &item.workspace
-                }
-            });
-            match pos {
-                Some(i) => groups[i].2.push(item),
-                None => groups.push((item.workspace_id.clone(), item.workspace.clone(), vec![item])),
-            }
-        }
-        groups
-    }
-
-    /// Distinct workspaces across live threads for filter chips: `(key, display_name)`.
-    /// `key` is `workspace_id` when local, else `workspace` name. `"No project"` always comes last.
-    #[allow(dead_code)]
-    pub fn workspaces(&self) -> Vec<(String, String)> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        let mut has_no_project = false;
-        for item in self.items.iter().filter(|t| t.is_live()) {
-            if item.is_no_project() {
-                has_no_project = true;
-                continue;
-            }
-            let key = item.workspace_id.clone().unwrap_or_else(|| item.workspace.clone());
-            if seen.insert(key.clone()) {
-                out.push((key, item.workspace.clone()));
-            }
-        }
-        if has_no_project {
-            out.push((crate::model::NO_PROJECT_WORKSPACE_ID.to_string(), crate::model::NO_PROJECT_LABEL.to_string()));
-        }
-        out
     }
 
     /// Filters threads by a search query (title, workspace, branch, remote machine) and an
@@ -353,14 +266,13 @@ impl ThreadList {
             .collect()
     }
 
-    #[allow(dead_code)]
     pub fn find(&self, id: &ThreadId) -> Option<&ThreadItem> {
         self.items.iter().find(|t| &t.id == id)
     }
 
     /// Finds the thread (task or standalone pane) that owns `pane_id`, preferring a live (open)
     /// thread over a settled one and newest `updated` on ties.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn find_for_pane(&self, pane_id: &str) -> Option<&ThreadItem> {
         let matches = |t: &&ThreadItem| {
             t.id.pane_id() == Some(pane_id) || t.sub_threads.iter().any(|s| s.pane_id == pane_id)
@@ -896,6 +808,7 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::model_badge::Family;
     use crate::model::{AddPane, Workspace, WorktreeInfo};
 
     fn make_state() -> (AppState, String, String) {
@@ -1008,7 +921,7 @@ mod tests {
         assert_eq!(dr.models[0].badge.as_ref().unwrap().family, Family::Claude);
 
         // Settled bucket has merged + cancelled
-        let settled = list.by_bucket(LifecycleBucket::Settled);
+        let settled = lifecycle_sections(&list, "", None).settled;
         assert_eq!(settled.len(), 2);
         assert_eq!(settled[0].id, ThreadId::Task("t3".into()));
         assert_eq!(settled[0].status_label, "merged");
@@ -1020,7 +933,7 @@ mod tests {
         assert_eq!(list.find_for_pane(&shell).map(|t| &t.id), Some(&ThreadId::Pane(shell)));
 
         // Workspace grouping and filtering
-        assert_eq!(list.by_workspace().len(), 2);
+        assert_eq!(workspace_sections(&s, &list, "").0.len(), 2);
         assert_eq!(list.filter("shifts", None).len(), 1);
         assert_eq!(list.filter("", Some(&ws2)).len(), 1);
     }
@@ -1124,11 +1037,11 @@ mod tests {
         let mut st = AppState::new();
         let reset = super::super::settings_resets::find("sidebar.subThreadsAsPanes").unwrap();
         assert!(!(reset.changed)(&st));
-        set_open_sub_threads_as_panes(&mut st, true);
-        assert!(open_sub_threads_as_panes(&st));
+        st.set_open_sub_threads_as_panes(true);
+        assert!(st.open_sub_threads_as_panes());
         assert!((reset.changed)(&st));
         (reset.reset)(&mut st);
-        assert!(!open_sub_threads_as_panes(&st));
+        assert!(!st.open_sub_threads_as_panes());
         assert!(!(reset.changed)(&st));
     }
 

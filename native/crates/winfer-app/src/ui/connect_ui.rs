@@ -1073,7 +1073,7 @@ impl Root {
         let me = crate::connect::get().map(|c| c.status().name).unwrap_or_else(|| "this machine".into());
         let s = self.state.read(cx);
         let Some((id, name, n)) = s.workspace_named(key).map(|w| (w.id.clone(), w.name.clone(), w.panes.iter().filter(|p| !p.archived).count())) else {
-            let names = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
+            let names = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
             return Err(format!("No workspace “{key}” on {me}. There: {names}."));
         };
         self.close_all_of(&id, cx);
@@ -1112,7 +1112,7 @@ impl Root {
             "list_machines" => {
                 let connect = crate::connect::get()?;
                 let status = connect.status();
-                let here = self.state.read(cx).workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
+                let here = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
                 let mut rows = vec![format!("You're on {} (desktop, this machine; workspaces: {here}). Its files and commands are yours directly; the machines below only through these tools:", status.name)];
                 rows.extend(status.peers.iter().map(|p| {
                     let kind = if p.kind == Kind::Server { "server" } else { "desktop" };
@@ -1517,7 +1517,7 @@ impl Root {
         if tool == "list_panes_all" {
             let s = self.state.read(cx);
             let me = crate::connect::get().map(|c| c.status().name).unwrap_or_default();
-            let spaces = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
+            let spaces = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
             let rows: Vec<String> = s.workspaces.iter().flat_map(|w| super::mobile::ordered(w).into_iter().filter(|p| !p.archived).map(move |p| (w, p))).enumerate()
                 .map(|(i, (w, p))| format!("{me}:{} · {} · {} · workspace {} · {}", i + 1, p.provider, super::agent_api::status_name(p.status), w.name, s.cloud_label(p)))
                 .collect();
@@ -2250,7 +2250,7 @@ fn push_summary(b: &PushBatch) -> String {
 /// The workspace another machine's spawn_agent starts in: the one named, else this machine's
 /// first. Never a new one.
 fn spawn_workspace<'a>(s: &'a AppState, name: Option<&str>) -> Option<&'a crate::model::Workspace> {
-    let mut here = s.workspaces.iter().filter(|w| w.remote.is_none());
+    let mut here = s.workspaces.iter().filter(|w| w.is_user_workspace());
     match name.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => here.find(|w| w.name.eq_ignore_ascii_case(n)),
         None => here.next(),
@@ -2259,7 +2259,7 @@ fn spawn_workspace<'a>(s: &'a AppState, name: Option<&str>) -> Option<&'a crate:
 
 /// Why `spawn_workspace` found none.
 fn no_spawn_workspace(s: &AppState, name: Option<&str>) -> String {
-    let names = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ");
+    let names = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ");
     match name {
         _ if names.is_empty() => "No workspace is open on this machine: open one with new_remote_workspace.".to_string(),
         Some(n) => format!("No workspace “{n}” here. Workspaces: {names}."),

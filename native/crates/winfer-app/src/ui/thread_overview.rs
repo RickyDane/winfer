@@ -455,7 +455,20 @@ impl Root {
             .cloned();
 
         let diff_stat = self.cached_thread_diff(&task, cx).filter(|d| d.adds > 0 || d.dels > 0);
-        let badge = monogram_tile(&item.workspace).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5));
+        let badge: AnyElement = if item.is_no_project() {
+            div()
+                .size(px(16.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .bg(c.hover)
+                .child(Icon::new(IconName::Sparkles).size(px(10.0)).text_color(c.subtle))
+                .into_any_element()
+        } else {
+            monogram_tile(&item.workspace).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5)).into_any_element()
+        };
 
         let drag_id = tile_id.to_string();
         let focus_tid = task_id.to_string();
@@ -1149,6 +1162,27 @@ mod tests {
         let threads3 = build_threads(&s, &tasks, &HashMap::new(), 2000);
         let ids3 = overview_tile_ids(&s, &tasks, &threads3);
         assert_eq!(ids3, vec![thread_tile_id("t1"), shell, direct]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn no_project_thread_appears_as_thread_tile_only_not_raw_pane() {
+        let (mut s, _ws) = make_state();
+        let np_ws = s.ensure_no_project_workspace();
+        let chore_pane = s.add_pane("winfer", AddPane {
+            workspace_id: Some(np_ws.clone()),
+            headless: true,
+            worktree: Some(false),
+            ..Default::default()
+        });
+        let mut chore = task("t-chore", 3, Some(&np_ws), TaskMode::Light, Stage::Running, vec![chore_pane.clone()]);
+        chore.workspace = crate::model::NO_PROJECT_LABEL.into();
+        let tasks = vec![chore];
+
+        let threads = build_threads(&s, &tasks, &HashMap::new(), 2000);
+        let ids = overview_tile_ids(&s, &tasks, &threads);
+        assert_eq!(ids, vec![thread_tile_id("t-chore")]);
+        assert!(threads.items[0].is_no_project());
+        assert!(!s.workspaces.iter().filter(|w| w.is_user_workspace()).any(|w| w.id == np_ws));
     }
 
     #[::core::prelude::v1::test]

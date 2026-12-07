@@ -606,6 +606,10 @@ impl Root {
             }
             Who::Remote(..) | Who::Nothing => {
                 let why = match t.mode {
+                    TaskMode::Remote if self.home.pending_remote.contains_key(&t.id) => {
+                        let machine = t.machine.as_deref().and_then(machine_name).unwrap_or_else(|| "the remote machine".into());
+                        format!("Starting {}'s orchestrator on {machine}…", t.title())
+                    }
                     TaskMode::Remote => format!("{}'s orchestrator isn't reachable: its machine is offline or the pane closed there.", t.title()),
                     _ => format!("No agent of {} is open anymore.", t.title()),
                 };
@@ -829,11 +833,17 @@ impl Root {
             .into_any_element()
     }
 
-    /// The sidebar shows the tasks (grouped by them, and open): Home's task panel and waiting
-    /// banner step aside then.
+    /// The threads-first sidebar always lists tasks when open (both Lifecycle and Workspace modes):
+    /// Home's legacy task panel and waiting banner step aside then.
     pub(super) fn sidebar_lists_tasks(&self, cx: &App) -> bool {
-        let s = self.state.read(cx);
-        s.sidebar_open && super::sidebar::SidebarGrouping::read(s) == super::sidebar::SidebarGrouping::Tasks
+        self.state.read(cx).sidebar_open
+    }
+
+    /// Switches to Home's main orchestrator chat (clearing any open focused thread).
+    /// Shared by the sidebar Home row, collapsed icon rail Home button, and Home `Chat | Overview` switch.
+    pub(super) fn open_home_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.home_back(cx);
+        self.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
     }
 
     /// The tasks something waits in for the user (an agent's or orchestrator's request, or "needs you").
@@ -1006,10 +1016,11 @@ impl Root {
     /// popped out into a tile first so the workspace actually shows it.
     pub(super) fn home_focus_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.update_state(cx, |s| {
+            let is_no_project = s.pane(pane_id).is_some_and(|p| p.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID);
             if s.pane(pane_id).is_some_and(|p| p.headless && !p.archived) {
                 s.pop_out(pane_id);
             }
-            s.set_view(View::Workspace);
+            s.set_view(if is_no_project { View::Overview } else { View::Workspace });
         });
         self.execute(Command::Focus(PaneRef::Id(pane_id.to_string())), window, cx);
     }
@@ -1175,7 +1186,7 @@ impl Root {
             .cursor_pointer()
             .rounded(px(8.0))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_home_chat(window, cx)))
             .when(on, |d| d.bg(c.active).text_color(c.fg))
             .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)));
         let dot = (busy || waiting > 0).then(|| div().size(px(6.0)).rounded_full().bg(if waiting > 0 { c.warning } else { c.success }));

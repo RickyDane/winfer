@@ -92,7 +92,9 @@ pub enum BackAction {
 /// Breadcrumb segments for the focused thread header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadBreadcrumb {
+    /// Empty for `"No project"` chores so the hidden workspace never appears as a project path.
     pub workspace: String,
+    pub is_no_project: bool,
     pub thread_title: String,
     pub sub_thread: Option<(String, AgentStatus)>,
 }
@@ -110,10 +112,13 @@ pub fn resolve_back_step(in_thread: bool, drilled_in_sub: bool, is_esc: bool, ch
 }
 
 /// Builds the focused thread breadcrumb data (`workspace / Thread title [/ Sub-thread name]`).
+/// `"No project"` chores omit the workspace prefix and set `is_no_project = true`.
 pub fn thread_breadcrumb(workspace: &str, thread_title: &str, drilled_sub: Option<(&str, AgentStatus)>) -> ThreadBreadcrumb {
     let ws = workspace.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(workspace);
+    let is_no_project = ws.is_empty() || ws == crate::model::NO_PROJECT_LABEL || ws == crate::model::NO_PROJECT_WORKSPACE_ID;
     ThreadBreadcrumb {
-        workspace: ws.to_string(),
+        workspace: if is_no_project { String::new() } else { ws.to_string() },
+        is_no_project,
         thread_title: thread_title.to_string(),
         sub_thread: drilled_sub.map(|(n, s)| (n.to_string(), s)),
     }
@@ -582,8 +587,7 @@ impl Root {
                 .child(label)
         };
         let chat_btn = seg_btn("home-mode-chat", "Chat".to_string(), !is_ov).on_click(cx.listener(|this, _, window, cx| {
-            this.home.thread = None;
-            this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
+            this.open_home_chat(window, cx);
         }));
         let ov_btn = seg_btn("home-mode-overview", ov_label, is_ov).on_click(cx.listener(|this, _, window, cx| {
             this.execute(Command::View(ViewTarget::Set(View::Overview)), window, cx);
@@ -722,11 +726,16 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Div {
         let name = if t.name.trim().is_empty() { home_nav::one_line(&t.goal) } else { t.name.trim().to_string() };
-        let ws_name = t
-            .workspace_id
-            .as_deref()
-            .and_then(|wid| self.state.read(cx).workspaces.iter().find(|w| w.id == wid).map(|w| w.name.clone()))
-            .unwrap_or_else(|| t.workspace.clone());
+        let is_no_project_task = t.workspace_id.as_deref() == Some(crate::model::NO_PROJECT_WORKSPACE_ID)
+            || (t.workspace_id.is_none() && t.workspace == crate::model::NO_PROJECT_LABEL);
+        let ws_name = if is_no_project_task {
+            String::new()
+        } else {
+            t.workspace_id
+                .as_deref()
+                .and_then(|wid| self.state.read(cx).workspaces.iter().find(|w| w.id == wid && !w.is_no_project()).map(|w| w.name.clone()))
+                .unwrap_or_else(|| t.workspace.clone())
+        };
         let crumb_data = thread_breadcrumb(&ws_name, &name, drilled_sub);
         let picked = crumb_data.sub_thread.is_some();
 
@@ -743,7 +752,21 @@ impl Root {
         };
         let sep = || div().flex_shrink_0().px_0p5().text_color(c.subtle).child("/");
 
-        let badge = monogram_tile(&crumb_data.workspace).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5));
+        let badge: AnyElement = if crumb_data.is_no_project {
+            div()
+                .size(px(16.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .bg(c.hover)
+                .child(Icon::new(IconName::Sparkles).size(px(10.0)).text_color(c.subtle))
+                .into_any_element()
+        } else {
+            monogram_tile(&crumb_data.workspace).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5)).into_any_element()
+        };
+        let has_ws = !crumb_data.workspace.is_empty();
         let task_id_for_crumb = t.id.clone();
         let ws_and_title = if picked {
             crumb_btn("thread-crumb-main")
@@ -753,8 +776,7 @@ impl Root {
                 .tooltip(|window, cx| Tooltip::new("Back to Main (Esc, ⌘[)").build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id_for_crumb, Some(None), cx)))
                 .child(badge)
-                .child(div().flex_shrink_0().child(crumb_data.workspace.clone()))
-                .child(sep())
+                .when(has_ws, |d| d.child(div().flex_shrink_0().child(crumb_data.workspace.clone())).child(sep()))
                 .child(div().min_w_0().truncate().child(crumb_data.thread_title.clone()))
                 .into_any_element()
         } else {
@@ -765,8 +787,7 @@ impl Root {
                 .min_w_0()
                 .px_1p5()
                 .child(badge)
-                .child(div().flex_shrink_0().text_color(c.muted).child(crumb_data.workspace.clone()))
-                .child(sep())
+                .when(has_ws, |d| d.child(div().flex_shrink_0().text_color(c.muted).child(crumb_data.workspace.clone())).child(sep()))
                 .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(crumb_data.thread_title.clone()))
                 .into_any_element()
         };
@@ -1081,8 +1102,19 @@ mod tests {
         // Breadcrumb formatting strips machine prefix when showing workspace basename.
         let bc = thread_breadcrumb("mac-studio/MARGO", "Integrate Lighthouse", Some(("Roster parser", AgentStatus::Working)));
         assert_eq!(bc.workspace, "MARGO");
+        assert!(!bc.is_no_project);
         assert_eq!(bc.thread_title, "Integrate Lighthouse");
         assert_eq!(bc.sub_thread, Some(("Roster parser".into(), AgentStatus::Working)));
+
+        // "No project" chores omit the fake workspace prefix and set `is_no_project`.
+        let np1 = thread_breadcrumb("", "Clean up ~/Downloads", None);
+        assert!(np1.is_no_project);
+        assert_eq!(np1.workspace, "");
+        assert_eq!(np1.thread_title, "Clean up ~/Downloads");
+        let np2 = thread_breadcrumb(crate::model::NO_PROJECT_LABEL, "Organize notes", Some(("Sub", AgentStatus::Working)));
+        assert!(np2.is_no_project);
+        assert_eq!(np2.workspace, "");
+        assert_eq!(np2.sub_thread, Some(("Sub".into(), AgentStatus::Working)));
     }
 
     #[::core::prelude::v1::test]

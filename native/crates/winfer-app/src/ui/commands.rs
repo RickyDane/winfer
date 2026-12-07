@@ -832,11 +832,14 @@ impl Root {
                     });
                 }
                 self.update_state(cx, |s| {
-                    if pane.workspace_id != s.active_workspace_id {
+                    let is_no_project = pane.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID;
+                    if !is_no_project && pane.workspace_id != s.active_workspace_id {
                         s.set_active_workspace(&pane.workspace_id);
                     }
                     if pane.archived {
                         s.set_view(View::Archive);
+                    } else if is_no_project {
+                        s.set_view(View::Overview);
                     } else if s.view() == View::Archive {
                         s.set_view(View::Workspace);
                     }
@@ -1178,7 +1181,7 @@ impl Root {
                 let cur = self.state.read(cx).view();
                 let next = match target {
                     ViewTarget::Set(v) => v,
-                    ViewTarget::Toggle if cur == View::Overview => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Workspace),
+                    ViewTarget::Toggle if cur == View::Overview => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Home),
                     ViewTarget::Toggle => View::Overview,
                 };
                 if next == View::Overview && cur != View::Overview {
@@ -1408,6 +1411,9 @@ mod tests {
             assert_eq!(event_chord(&stroke).as_deref(), Some(chord.as_str()), "{}", b.title);
             assert!(seen.insert(chord.clone()), "{chord} is bound twice ({})", b.title);
         }
+        // Verify New thread (Mod+N) and Overview toggle (Mod+Shift+O) are both bound without clashes.
+        assert!(BINDINGS.iter().any(|b| b.id == "new-thread" && b.keys == "Mod+N"));
+        assert!(BINDINGS.iter().any(|b| b.id == "overview-of-all-workspaces" && b.keys == "Mod+Shift+O"));
     }
 
     #[test]
