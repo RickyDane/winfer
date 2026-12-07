@@ -1927,7 +1927,7 @@ impl Root {
             text
         };
         let mut out: Vec<Mention> = Vec::new();
-        for w in s.workspaces.iter().filter(|w| w.remote.is_none()) {
+        for w in s.workspaces.iter().filter(|w| w.is_user_workspace()) {
             let count = agents(&mut w.panes.iter().filter(|p| !p.archived && p.provider != "shell").map(|p| p.status));
             let open = self.home.tasks.iter().filter(|t| t.stage.open() && t.workspace_id.as_deref() == Some(w.id.as_str())).map(HomeTask::title).collect::<Vec<_>>();
             let tasks = if open.is_empty() { String::new() } else { format!("; open: {}", open.join(", ")) };
@@ -2248,7 +2248,7 @@ impl Root {
         };
         let me = crate::connect::get().map(|c| c.status().name).filter(|n| !n.is_empty()).unwrap_or_else(|| "this machine".into());
         let mut out = vec![format!("{me} (this machine):")];
-        for w in s.workspaces.iter().filter(|w| w.remote.is_none()) {
+        for w in s.workspaces.iter().filter(|w| w.is_user_workspace()) {
             let active = if w.id == s.active_workspace_id { " · the user is in it" } else { "" };
             out.push(format!("- {} · {} · {}{active}", w.name, w.root_dir, count(&mut w.panes.iter().filter(|p| !p.archived).map(|p| p.status))));
         }
@@ -2650,14 +2650,19 @@ impl Root {
         Ok(pane)
     }
 
-    /// A new light Home task for a prompt typed on the welcome screen: never matches or reuses an
-    /// open task. Returns the task and its pane.
-    pub(super) fn start_welcome_light_task(&mut self, ws_id: &str, ws_name: &str, provider: &str, prompt: &str, model: Option<String>, effort: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
+    /// A new light Home task for a prompt typed on the welcome screen or the New Thread dialog:
+    /// never matches or reuses an open task. Returns the task and its pane.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_direct_light_task(&mut self, ws_id: &str, ws_name: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<String>, effort: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
         let number = free_number(&self.home.tasks);
         let mut task = HomeTask { id: new_task_id(number), number, goal: goal_from_prompt(prompt), agent: Some(provider.to_string()), model, effort, created: now_secs(), updated: now_secs(), ..Default::default() };
-        let pane = self.begin_light_task(ws_id, ws_name, &mut task, provider, prompt, Some(true), None, first, cx)?;
+        let pane = self.begin_light_task(ws_id, ws_name, &mut task, provider, prompt, worktree, None, first, cx)?;
         crate::telemetry::home_task_started("light", Some(provider), task.model.as_deref());
         Ok((task, pane))
+    }
+
+    pub(super) fn start_welcome_light_task(&mut self, ws_id: &str, ws_name: &str, provider: &str, prompt: &str, model: Option<String>, effort: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
+        self.start_direct_light_task(ws_id, ws_name, provider, prompt, Some(true), model, effort, first, cx)
     }
 
     pub(super) fn task_goal(&self, id: &str) -> Option<String> {
@@ -2795,7 +2800,7 @@ impl Root {
         }
         // An @mention token: "my-app", "mac-mini/web".
         let wanted = target.to_lowercase();
-        if let Some(w) = s.workspaces.iter().filter(|w| w.remote.is_none()).find(|w| slug(&w.name) == wanted) {
+        if let Some(w) = s.workspaces.iter().filter(|w| w.is_user_workspace()).find(|w| slug(&w.name) == wanted) {
             return Ok(Place::Local(w.id.clone(), w.name.clone()));
         }
         if let Some((m, n)) = wanted.split_once('/')

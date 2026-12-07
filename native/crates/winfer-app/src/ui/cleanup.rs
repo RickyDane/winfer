@@ -63,7 +63,7 @@ impl Root {
             return;
         }
         let Ok(dir) = backend::app().path().app_data_dir().map(|d| d.join("worktrees")) else { return };
-        let seeds: Vec<PathBuf> = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| resolve_cwd(Some(&w.root_dir))).collect();
+        let seeds: Vec<PathBuf> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| resolve_cwd(Some(&w.root_dir))).collect();
         let c = &mut self.worktrees.cleanup;
         if c.running {
             c.again = true;
@@ -170,7 +170,7 @@ impl Root {
         if !auto_clean(s) {
             return None;
         }
-        let mut in_use: Vec<PathBuf> = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| resolve_cwd(Some(&w.root_dir))).collect();
+        let mut in_use: Vec<PathBuf> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| resolve_cwd(Some(&w.root_dir))).collect();
         let mut pending = false;
         for pane in s.workspaces.iter().flat_map(|w| &w.panes).filter(|p| p.remote.is_none()) {
             in_use.push(resolve_cwd(Some(&pane.cwd)));
@@ -200,7 +200,7 @@ impl Root {
             let workspaces = self.state.read(cx).workspaces.clone();
             for done in &report.cleaned {
                 let repo = std::fs::canonicalize(&done.repo).ok();
-                if let Some(ws) = workspaces.iter().find(|w| w.remote.is_none() && std::fs::canonicalize(resolve_cwd(Some(&w.root_dir))).ok() == repo) {
+                if let Some(ws) = workspaces.iter().find(|w| w.is_user_workspace() && std::fs::canonicalize(resolve_cwd(Some(&w.root_dir))).ok() == repo) {
                     self.update_state(cx, |s| s.log_activity(&ws.id, format!("Cleaned up {}: {}", done.branch, done.why), None));
                 }
             }

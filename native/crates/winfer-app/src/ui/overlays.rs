@@ -122,6 +122,7 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
         add(&format!("Restore from archive: {}", s.pane_label(p)), C::Archive { target: PaneRef::Id(p.id.clone()), restore: true });
     }
     add("Archived sessions", C::View(ViewTarget::Set(View::Archive)));
+    add("New thread…", C::NewThread { workspace_id: None });
     add("Home: orchestrator for every workspace", C::View(ViewTarget::Set(View::Home)));
     add("Overview of all workspaces", C::View(ViewTarget::Set(View::Overview)));
     add("Back to the workspace view", C::View(ViewTarget::Set(View::Workspace)));
@@ -139,7 +140,7 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     for preset in PRESETS {
         add(&format!("Layout: {}", preset_name(preset)), C::LayoutPreset(Some(preset)));
     }
-    for w in &s.workspaces {
+    for w in s.workspaces.iter().filter(|w| w.is_user_workspace()) {
         add(&format!("Workspace: {}", w.name), C::WorkspaceSwitch(w.id.clone()));
     }
     add("New workspace…", C::WorkspaceCreate);

@@ -22,15 +22,15 @@ enum WelcomePicker {
 }
 
 #[derive(Clone, Debug)]
-struct WelcomeModel {
+pub(super) struct WelcomeModel {
     /// Value passed to `pane.model` (`"agy/gemini-4-neon"` for winfer, `"gemini-4-neon"` for agy).
-    id: String,
+    pub(super) id: String,
     /// Display label.
-    label: String,
+    pub(super) label: String,
     /// Optional backend key for icon display (used for `winfer` code which spans multiple backends).
-    backend: Option<String>,
+    pub(super) backend: Option<String>,
     /// Supported reasoning efforts for this model (`Some([])` = none, `None` = backend default).
-    efforts: Option<Vec<String>>,
+    pub(super) efforts: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -58,7 +58,7 @@ pub(super) struct WelcomeUi {
     /// Permission mode picked for the new winfer code session (`None` = the saved default).
     mode: Option<Mode>,
     /// The mode a new winfer code session starts in when none is picked (harness config).
-    default_mode: Option<Mode>,
+    pub(super) default_mode: Option<Mode>,
 }
 
 pub(super) const HARNESS_BACKENDS: [&str; 7] = ["claude", "codex", "agy", "cursor", "opencode", "pi", "muse"];
@@ -120,7 +120,7 @@ impl Root {
         s
     }
 
-    fn ensure_welcome_models(&mut self, provider: &str, cx: &mut Context<Self>) {
+    pub(super) fn ensure_welcome_models(&mut self, provider: &str, cx: &mut Context<Self>) {
         let at = std::fs::metadata(harness::config::dir().join("config.json")).and_then(|m| m.modified()).ok();
         if self.welcome.harness_defaults.is_none() || at != self.welcome.harness_defaults_at {
             let cfg = harness::config::Config::load();
@@ -162,7 +162,7 @@ impl Root {
         }
     }
 
-    fn welcome_provider(&self, cx: &App) -> String {
+    pub(super) fn welcome_provider(&self, cx: &App) -> String {
         let s = self.state.read(cx);
         if let Some(p) = &self.welcome.provider {
             if s.providers.iter().any(|x| x.id == *p && x.installed) {
@@ -175,7 +175,7 @@ impl Root {
         s.default_provider_id()
     }
 
-    fn welcome_models_for(&self, provider: &str) -> (Vec<WelcomeModel>, bool) {
+    pub(super) fn welcome_models_for(&self, provider: &str) -> (Vec<WelcomeModel>, bool) {
         if provider == "winfer" {
             let loading = self.welcome.harness_models.is_none();
             let list = self
@@ -217,7 +217,7 @@ impl Root {
         (list, loading)
     }
 
-    fn welcome_efforts_for(&self, provider: &str, models: &[WelcomeModel], selected_model: Option<&str>) -> Vec<String> {
+    pub(super) fn welcome_efforts_for(&self, provider: &str, models: &[WelcomeModel], selected_model: Option<&str>) -> Vec<String> {
         let lookup = selected_model.or_else(|| {
             if provider == "winfer" {
                 self.welcome.harness_defaults.as_ref().and_then(|(m, _)| m.as_deref())

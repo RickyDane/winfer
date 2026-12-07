@@ -81,9 +81,9 @@ pub const RESETS: &[Reset] = &[
     Reset {
         id: "sidebar.grouping",
         page: "theme",
-        label: "Sidebar grouping",
-        changed: |s| super::sidebar::SidebarGrouping::read(s) != super::sidebar::SidebarGrouping::Tasks,
-        reset: |s| super::sidebar::SidebarGrouping::Tasks.write(s),
+        label: "Group threads by",
+        changed: |s| crate::model::ThreadGrouping::read(s) != crate::model::ThreadGrouping::Lifecycle,
+        reset: |s| crate::model::ThreadGrouping::Lifecycle.write(s),
     },
     Reset {
         id: "sidebar.subThreadsAsPanes",
@@ -200,5 +200,20 @@ mod tests {
         assert_eq!(reset_page(&mut s, "browser"), 5);
         assert!(changed_on(&s, "browser").is_empty());
         assert_eq!(s.browser_settings(), crate::model::BrowserSettings::default());
+    }
+
+    #[test]
+    fn sidebar_grouping_reset_uses_lifecycle_and_handles_legacy_values() {
+        let mut s = AppState::new();
+        let reset = find("sidebar.grouping").unwrap();
+        assert!(!(reset.changed)(&s));
+        // Legacy "agents" and "tasks" values map cleanly to Lifecycle default.
+        rest_set(&mut s, crate::model::SIDEBAR_GROUP, "grouping", json!("agents"));
+        assert!(!(reset.changed)(&s));
+        crate::model::ThreadGrouping::Workspace.write(&mut s);
+        assert!((reset.changed)(&s));
+        (reset.reset)(&mut s);
+        assert_eq!(crate::model::ThreadGrouping::read(&s), crate::model::ThreadGrouping::Lifecycle);
+        assert!(!(reset.changed)(&s));
     }
 }

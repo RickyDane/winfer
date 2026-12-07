@@ -714,14 +714,14 @@ impl Root {
         let hint = if system { "Follows your system's light/dark setting, with the theme picked for each below.".to_string() } else { "Also the sun/moon button in the sidebar.".to_string() };
         let dark_grid = grid_for("dark", &dark_pick, cx);
         let light_grid = grid_for("light", &light_pick, cx);
-        // How an expanded workspace in the sidebar lists its panes.
-        let grouping = super::sidebar::SidebarGrouping::read(self.state.read(cx));
-        let group_by = |g: super::sidebar::SidebarGrouping| move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.update_state(cx, |s| g.write(s));
+        // How the threads-first sidebar groups threads.
+        let grouping = crate::model::ThreadGrouping::read(self.state.read(cx));
+        let group_by = |g: crate::model::ThreadGrouping| move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.update_state(cx, |s| g.write(s));
         let grouping_picker = div().flex().gap_0p5().p(px(2.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(c.app)
-            .child(mode_button("sidebar-group-tasks", IconName::ListTodo, "Tasks", grouping == super::sidebar::SidebarGrouping::Tasks).on_click(cx.listener(group_by(super::sidebar::SidebarGrouping::Tasks))))
-            .child(mode_button("sidebar-group-agents", IconName::Users, "Agents", grouping == super::sidebar::SidebarGrouping::Agents).on_click(cx.listener(group_by(super::sidebar::SidebarGrouping::Agents))));
+            .child(mode_button("sidebar-group-lifecycle", IconName::ListTodo, "Lifecycle", grouping == crate::model::ThreadGrouping::Lifecycle).on_click(cx.listener(group_by(crate::model::ThreadGrouping::Lifecycle))))
+            .child(mode_button("sidebar-group-workspace", IconName::FolderOpen, "Workspace", grouping == crate::model::ThreadGrouping::Workspace).on_click(cx.listener(group_by(crate::model::ThreadGrouping::Workspace))));
         let grouping_mark = self.reset_mark("sidebar.grouping", c, cx);
-        let grouping_hint = "Tasks: one row per Home task, its agents folded under it, the rest under “Other agents”. Home's task panel hides then. Agents: every agent on its own row. Also the button next to “Workspaces”.".to_string();
+        let grouping_hint = "Lifecycle: Ready, Working and Settled sections with workspace filter chips. Workspace: threads grouped under each workspace, with Settled at the bottom.".to_string();
         let open_as_panes = self.state.read(cx).open_sub_threads_as_panes();
         let subthreads_mark = self.reset_mark("sidebar.subThreadsAsPanes", c, cx);
         let subthreads_hint = "Off: task agents start as headless sub-threads inside their task instead of tiling into the workspace. On: open every task sub-thread as a workspace pane.".to_string();
@@ -735,7 +735,7 @@ impl Root {
             .child(card(c, "Mode", None).child(row_marked(c, "Light or dark", mark, Some(hint), mode)))
             .child(
                 card(c, "Sidebar", None)
-                    .child(row_marked(c, "Group workspaces by", grouping_mark, Some(grouping_hint), grouping_picker))
+                    .child(row_marked(c, "Group threads by", grouping_mark, Some(grouping_hint), grouping_picker))
                     .child(row_marked(c, "Open sub-threads as panes", subthreads_mark, Some(subthreads_hint), subthreads_toggle)),
             )
             // Only the themes of the selected mode; System shows both, one for each.

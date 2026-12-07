@@ -25,11 +25,13 @@ pub use crate::model::ThreadGrouping;
 pub use super::model_badge::Family;
 
 /// Read the `"Open sub-threads as panes"` setting (`ui.sidebar.subThreadsAsPanes`, default `false`).
+#[allow(dead_code)]
 pub fn open_sub_threads_as_panes(s: &AppState) -> bool {
     s.open_sub_threads_as_panes()
 }
 
 /// Write the `"Open sub-threads as panes"` setting.
+#[allow(dead_code)]
 pub fn set_open_sub_threads_as_panes(s: &mut AppState, on: bool) {
     s.set_open_sub_threads_as_panes(on);
 }
@@ -50,6 +52,7 @@ impl ThreadId {
         }
     }
 
+    #[allow(dead_code)]
     pub fn task_id(&self) -> Option<&str> {
         match self {
             Self::Task(id) => Some(id),
@@ -76,6 +79,7 @@ pub enum ThreadStatus {
 }
 
 impl ThreadStatus {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::NeedsYou => "Needs you",
@@ -103,6 +107,7 @@ pub enum LifecycleBucket {
 }
 
 impl LifecycleBucket {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Ready => "Ready",
@@ -217,6 +222,13 @@ impl ThreadItem {
     pub fn is_shell(&self) -> bool {
         matches!(self.kind, ThreadKind::Pane { is_shell: true, .. })
     }
+
+    pub fn is_no_project(&self) -> bool {
+        self.workspace_id.as_deref() == Some(crate::model::NO_PROJECT_WORKSPACE_ID)
+            || (self.workspace_id.is_none()
+                && self.remote_machine.is_none()
+                && self.workspace == crate::model::NO_PROJECT_LABEL)
+    }
 }
 
 /// Live runtime info for a task (orchestrator + per-pane asks/steps), decoupled from GPUI so
@@ -257,16 +269,19 @@ impl ThreadList {
     }
 
     /// All live (non-settled) threads.
+    #[allow(dead_code)]
     pub fn live(&self) -> Vec<&ThreadItem> {
         self.items.iter().filter(|t| t.is_live()).collect()
     }
 
     /// Threads belonging to a specific lifecycle bucket.
+    #[allow(dead_code)]
     pub fn by_bucket(&self, bucket: LifecycleBucket) -> Vec<&ThreadItem> {
         self.items.iter().filter(|t| t.bucket == bucket).collect()
     }
 
     /// Live threads grouped by workspace: `(workspace_id, workspace_name, threads)`.
+    #[allow(dead_code)]
     pub fn by_workspace(&self) -> Vec<(Option<String>, String, Vec<&ThreadItem>)> {
         let mut groups: Vec<(Option<String>, String, Vec<&ThreadItem>)> = Vec::new();
         for item in self.items.iter().filter(|t| t.is_live()) {
@@ -286,15 +301,24 @@ impl ThreadList {
     }
 
     /// Distinct workspaces across live threads for filter chips: `(key, display_name)`.
-    /// `key` is `workspace_id` when local, else `workspace` name.
+    /// `key` is `workspace_id` when local, else `workspace` name. `"No project"` always comes last.
+    #[allow(dead_code)]
     pub fn workspaces(&self) -> Vec<(String, String)> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        let mut has_no_project = false;
         for item in self.items.iter().filter(|t| t.is_live()) {
+            if item.is_no_project() {
+                has_no_project = true;
+                continue;
+            }
             let key = item.workspace_id.clone().unwrap_or_else(|| item.workspace.clone());
             if seen.insert(key.clone()) {
                 out.push((key, item.workspace.clone()));
             }
+        }
+        if has_no_project {
+            out.push((crate::model::NO_PROJECT_WORKSPACE_ID.to_string(), crate::model::NO_PROJECT_LABEL.to_string()));
         }
         out
     }
@@ -307,7 +331,11 @@ impl ThreadList {
             .iter()
             .filter(|t| {
                 if let Some(ws) = workspace.filter(|w| !w.is_empty()) {
-                    let matches_ws = t.workspace_id.as_deref() == Some(ws) || t.workspace.eq_ignore_ascii_case(ws);
+                    let matches_ws = if ws == crate::model::NO_PROJECT_WORKSPACE_ID {
+                        t.is_no_project()
+                    } else {
+                        t.workspace_id.as_deref() == Some(ws) || t.workspace.eq_ignore_ascii_case(ws)
+                    };
                     if !matches_ws {
                         return false;
                     }
@@ -325,12 +353,14 @@ impl ThreadList {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn find(&self, id: &ThreadId) -> Option<&ThreadItem> {
         self.items.iter().find(|t| &t.id == id)
     }
 
     /// Finds the thread (task or standalone pane) that owns `pane_id`, preferring a live (open)
     /// thread over a settled one and newest `updated` on ties.
+    #[allow(dead_code)]
     pub fn find_for_pane(&self, pane_id: &str) -> Option<&ThreadItem> {
         let matches = |t: &&ThreadItem| {
             t.id.pane_id() == Some(pane_id) || t.sub_threads.iter().any(|s| s.pane_id == pane_id)
@@ -655,11 +685,181 @@ pub fn build_threads(
     ThreadList { items }
 }
 
+/// One filter chip shown in Lifecycle sidebar mode (`All`, each workspace, `No project`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceChip {
+    /// Filter key passed to [`ThreadList::filter`] (`None` for `All`).
+    pub key: Option<String>,
+    pub label: String,
+    /// Local user workspace id when this chip corresponds to a real local workspace.
+    pub local_workspace_id: Option<String>,
+    pub is_no_project: bool,
+}
+
+/// Builds the ordered Lifecycle workspace filter chips: `All`, every local user workspace, any
+/// remote/unanchored workspace present in threads, and `No project` (when any chore exists).
+pub fn workspace_chips(state: &AppState, threads: &ThreadList) -> Vec<WorkspaceChip> {
+    let mut chips = vec![WorkspaceChip {
+        key: None,
+        label: "All".to_string(),
+        local_workspace_id: None,
+        is_no_project: false,
+    }];
+    let mut seen: HashSet<String> = HashSet::new();
+    for ws in state.workspaces.iter().filter(|w| w.is_user_workspace()) {
+        if seen.insert(ws.id.clone()) {
+            chips.push(WorkspaceChip {
+                key: Some(ws.id.clone()),
+                label: ws.name.clone(),
+                local_workspace_id: Some(ws.id.clone()),
+                is_no_project: false,
+            });
+        }
+    }
+    let mut has_no_project = false;
+    for item in &threads.items {
+        if item.is_no_project() {
+            has_no_project = true;
+            continue;
+        }
+        let key = item.workspace_id.clone().unwrap_or_else(|| item.workspace.clone());
+        if !key.is_empty() && seen.insert(key.clone()) {
+            chips.push(WorkspaceChip {
+                key: Some(key),
+                label: item.workspace.clone(),
+                local_workspace_id: None,
+                is_no_project: false,
+            });
+        }
+    }
+    if has_no_project {
+        chips.push(WorkspaceChip {
+            key: Some(crate::model::NO_PROJECT_WORKSPACE_ID.to_string()),
+            label: crate::model::NO_PROJECT_LABEL.to_string(),
+            local_workspace_id: None,
+            is_no_project: true,
+        });
+    }
+    chips
+}
+
+/// Filtered threads partitioned into Lifecycle sections (`Ready`, `Working`, `Settled`).
+#[derive(Clone, Debug, Default)]
+pub struct LifecycleSections<'a> {
+    pub ready: Vec<&'a ThreadItem>,
+    pub working: Vec<&'a ThreadItem>,
+    pub settled: Vec<&'a ThreadItem>,
+}
+
+/// Filters `threads` by `query` and `workspace` chip key and splits them into Lifecycle sections.
+pub fn lifecycle_sections<'a>(threads: &'a ThreadList, query: &str, workspace: Option<&str>) -> LifecycleSections<'a> {
+    let mut out = LifecycleSections::default();
+    for item in threads.filter(query, workspace) {
+        match item.bucket {
+            LifecycleBucket::Ready => out.ready.push(item),
+            LifecycleBucket::Working => out.working.push(item),
+            LifecycleBucket::Settled => out.settled.push(item),
+        }
+    }
+    out
+}
+
+/// One workspace group shown in By Workspace sidebar mode.
+#[derive(Clone, Debug)]
+pub struct WorkspaceSection<'a> {
+    /// Stable collapse-persistence key (e.g. `"ws:<id>"`, `"ws:no-project"`).
+    pub key: String,
+    /// Local user workspace id when this section is a real local workspace.
+    pub workspace_id: Option<String>,
+    pub name: String,
+    pub remote_machine: Option<String>,
+    pub is_no_project: bool,
+    pub threads: Vec<&'a ThreadItem>,
+}
+
+/// Filters `threads` by `query` and groups live threads by workspace, plus settled threads at the
+/// bottom. When `query` is empty, all local user workspaces are included (even if empty) so their
+/// menus and actions stay reachable; when searching, empty workspaces are hidden.
+pub fn workspace_sections<'a>(state: &AppState, threads: &'a ThreadList, query: &str) -> (Vec<WorkspaceSection<'a>>, Vec<&'a ThreadItem>) {
+    let filtered = threads.filter(query, None);
+    let searching = !query.trim().is_empty();
+    let mut settled = Vec::new();
+    let mut live = Vec::new();
+    for item in filtered {
+        if item.is_live() {
+            live.push(item);
+        } else {
+            settled.push(item);
+        }
+    }
+
+    let mut sections: Vec<WorkspaceSection<'a>> = Vec::new();
+    let mut claimed: HashSet<&ThreadId> = HashSet::new();
+
+    for ws in state.workspaces.iter().filter(|w| w.is_user_workspace()) {
+        let items: Vec<&ThreadItem> = live
+            .iter()
+            .copied()
+            .filter(|t| t.workspace_id.as_deref() == Some(ws.id.as_str()))
+            .collect();
+        for t in &items {
+            claimed.insert(&t.id);
+        }
+        if !searching || !items.is_empty() {
+            sections.push(WorkspaceSection {
+                key: format!("ws:{}", ws.id),
+                workspace_id: Some(ws.id.clone()),
+                name: ws.name.clone(),
+                remote_machine: None,
+                is_no_project: false,
+                threads: items,
+            });
+        }
+    }
+
+    let mut no_project: Vec<&ThreadItem> = Vec::new();
+    for item in live {
+        if claimed.contains(&item.id) {
+            continue;
+        }
+        if item.is_no_project() {
+            no_project.push(item);
+            continue;
+        }
+        let key = format!("ws:ext:{}", item.workspace_id.as_deref().unwrap_or(&item.workspace));
+        if let Some(sec) = sections.iter_mut().find(|s| s.key == key) {
+            sec.threads.push(item);
+        } else {
+            sections.push(WorkspaceSection {
+                key,
+                workspace_id: None,
+                name: item.workspace.clone(),
+                remote_machine: item.remote_machine.clone(),
+                is_no_project: false,
+                threads: vec![item],
+            });
+        }
+    }
+
+    if !no_project.is_empty() {
+        sections.push(WorkspaceSection {
+            key: format!("ws:{}", crate::model::NO_PROJECT_WORKSPACE_ID),
+            workspace_id: None,
+            name: crate::model::NO_PROJECT_LABEL.to_string(),
+            remote_machine: None,
+            is_no_project: true,
+            threads: no_project,
+        });
+    }
+
+    (sections, settled)
+}
+
 impl Root {
-    /// Builds the live [`ThreadList`] from current app state, reusing `home_waiting`,
+    /// Builds the live [`ThreadList`] from current app state, reusing `waiting_task_ids`,
     /// `task_threads`, and `task_working`.
     pub fn threads(&self, cx: &App) -> ThreadList {
-        let waiting: HashSet<String> = self.home_waiting(cx).into_iter().map(|(tid, _, _)| tid).collect();
+        let waiting = self.waiting_task_ids(cx);
         let mut runtime = HashMap::with_capacity(self.home.tasks.len());
         for t in &self.home.tasks {
             let pane_threads: HashMap<String, PaneThreadInfo> = self
@@ -965,5 +1165,68 @@ mod tests {
         let full = build_threads(&s, &tasks, &HashMap::new(), 700);
         assert_eq!(full.find_for_pane(&p_old_settled).map(|t| &t.id), Some(&ThreadId::Task("t-old-settled".into())));
         assert!(super::super::home::orphan_headless_panes(&s.workspaces, &tasks).is_empty());
+    }
+
+    #[test]
+    fn workspace_chips_lifecycle_sections_and_workspace_sections_handle_chores_and_search() {
+        let (mut s, ws1, _ws2) = make_state();
+        let chore_ws = s.ensure_no_project_workspace();
+
+        let p_ready = s.add_pane("winfer", AddPane { workspace_id: Some(ws1.clone()), headless: true, ..Default::default() });
+        s.pane_mut(&p_ready).unwrap().status = AgentStatus::Done;
+        let p_chore = s.add_pane("winfer", AddPane { workspace_id: Some(chore_ws.clone()), headless: true, worktree: Some(false), ..Default::default() });
+        s.pane_mut(&p_chore).unwrap().status = AgentStatus::NeedsInput;
+
+        let mut t_chore = task("t-chore", 3, Some(&chore_ws), crate::model::NO_PROJECT_LABEL, TaskMode::Light, Stage::Running, vec![p_chore], 2500);
+        t_chore.name = "Organize desktop screenshots".into();
+        let mut t_ready = task("t-ready", 1, Some(&ws1), "winfer", TaskMode::Light, Stage::Ready, vec![p_ready], 2000);
+        t_ready.name = "Refactor sidebar".into();
+        let mut t_settled = task("t-done", 2, Some(&ws1), "winfer", TaskMode::Light, Stage::Merged, vec![], 1000);
+        t_settled.name = "Old merged chore".into();
+        let mut t_remote = task("t-rem", 4, None, "win-pc/atlas", TaskMode::Remote, Stage::Running, vec![], 2200);
+        t_remote.machine = Some("peer-1".into());
+        t_remote.name = "Remote build".into();
+
+        let mut rt = HashMap::new();
+        rt.insert("t-rem".into(), TaskRuntime { working: true, remote_machine: Some("win-pc".into()), ..Default::default() });
+
+        let tasks = vec![t_ready, t_settled, t_chore, t_remote];
+        let list = build_threads(&s, &tasks, &rt, 2600);
+
+        // Badge count: only t-chore needs you (t-done is settled).
+        assert_eq!(list.needs_you_count(), 1);
+
+        // Chips order: All, local user workspaces (winfer, MARGO), remote workspace (atlas), No project last.
+        let chips = workspace_chips(&s, &list);
+        let labels: Vec<&str> = chips.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["All", "winfer", "MARGO", "atlas", "No project"]);
+        assert!(chips.last().unwrap().is_no_project);
+
+        // Lifecycle sections: All vs No project chip vs search.
+        let all_sec = lifecycle_sections(&list, "", None);
+        assert_eq!(all_sec.ready.len(), 1);
+        assert_eq!(all_sec.working.len(), 2);
+        assert_eq!(all_sec.settled.len(), 1);
+
+        let chore_sec = lifecycle_sections(&list, "", Some(crate::model::NO_PROJECT_WORKSPACE_ID));
+        assert!(chore_sec.ready.is_empty());
+        assert_eq!(chore_sec.working.len(), 1);
+        assert_eq!(chore_sec.working[0].id, ThreadId::Task("t-chore".into()));
+
+        let search_sec = lifecycle_sections(&list, "win-pc", None);
+        assert_eq!(search_sec.working.len(), 1);
+        assert_eq!(search_sec.working[0].id, ThreadId::Task("t-rem".into()));
+
+        // Workspace sections: when not searching, includes empty MARGO + remote atlas + No project; settled separated.
+        let (ws_secs, settled) = workspace_sections(&s, &list, "");
+        let sec_names: Vec<&str> = ws_secs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(sec_names, vec!["winfer", "MARGO", "atlas", "No project"]);
+        assert_eq!(settled.len(), 1);
+
+        // When searching, empty workspaces are hidden.
+        let (search_ws, search_settled) = workspace_sections(&s, &list, "screenshots");
+        assert_eq!(search_ws.len(), 1);
+        assert!(search_ws[0].is_no_project);
+        assert!(search_settled.is_empty());
     }
 }

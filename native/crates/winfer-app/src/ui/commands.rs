@@ -67,6 +67,7 @@ pub enum Command {
     WorkspaceSwitch(String),
     WorkspaceCreate,
     WorkspaceRemove(String),
+    NewThread { workspace_id: Option<String> },
     ToggleWorktrees,
     BrowserOpen { url: String, mode: crate::ui::browser::OpenMode },
     BrowserNewTab,
@@ -174,6 +175,7 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     add("Mod+Ctrl+Left", None, "Make pane narrower".into(), "Layout", true, None, fixed(resize(SplitDir::Row, -RESIZE_STEP)));
     add("Mod+Ctrl+Down", None, "Make pane taller".into(), "Layout", true, None, fixed(resize(SplitDir::Col, RESIZE_STEP)));
     add("Mod+Ctrl+Up", None, "Make pane shorter".into(), "Layout", true, None, fixed(resize(SplitDir::Col, -RESIZE_STEP)));
+    add("Mod+N", None, "New thread".into(), "Workspaces", false, None, fixed(C::NewThread { workspace_id: None }));
     add("Mod+Shift+M", Some("Ctrl+Shift+Alt+M"), "Home: orchestrator for every workspace".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Home))));
     add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all workspaces".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
     add("Mod+Shift+Y", Some("Ctrl+Shift+Alt+Y"), "Archived sessions".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Archive))));
@@ -1001,7 +1003,7 @@ impl Root {
                 }
             }),
             C::WorkspaceSwitchIndex(n) => {
-                let id = self.state.read(cx).workspaces.iter().filter(|w| w.remote.is_none()).nth(n.wrapping_sub(1)).map(|w| w.id.clone());
+                let id = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).nth(n.wrapping_sub(1)).map(|w| w.id.clone());
                 if let Some(id) = id {
                     self.execute(C::WorkspaceSwitch(id), window, cx);
                 }
@@ -1028,6 +1030,7 @@ impl Root {
                 })
                 .detach();
             }
+            C::NewThread { workspace_id } => self.open_new_thread(workspace_id, window, cx),
             C::WorkspaceRemove(id) => {
                 let s = self.state.read(cx);
                 let Some(ws) = s.workspaces.iter().find(|w| w.id == id) else { return };
