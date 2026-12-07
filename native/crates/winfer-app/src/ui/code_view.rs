@@ -153,6 +153,8 @@ pub struct CodeView {
     sub_threads: Option<Rc<super::root::thread_view::SubThreadsCard>>,
     /// The subagent whose read-only chat is shown instead of the conversation.
     sub: Option<String>,
+    /// The host's header shows the subagent breadcrumb, so this view needn't.
+    pub(super) host_header: bool,
     /// Where the conversation was left for it (None: at the end), with the rows it showed.
     main_place: Option<(Option<ListOffset>, usize, usize)>,
     scroll_restore: Option<ListOffset>,
@@ -443,6 +445,76 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
         out.extend(body.into_iter().zip(stays).filter(|(_, stays)| open || *stays).map(|(r, _)| r));
     }
     out
+}
+
+/// A subagent chat's place and state, for the header above it.
+pub(super) struct SubCrumb {
+    /// The subagent that started this one, if one did: its id and name.
+    pub parent: Option<(String, String)>,
+    pub name: String,
+    /// The kind of agent, where the name doesn't already say it.
+    pub role: String,
+    state: &'static str,
+    color: Hsla,
+    time: String,
+    /// Set while it runs: what Stop stops.
+    stop: Option<String>,
+}
+
+/// A breadcrumb segment that goes somewhere.
+pub(super) fn crumb_link(id: impl Into<ElementId>, label: String, c: Colors, go: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
+    let id = id.into();
+    div().id(id).min_w_0().truncate().px_1().rounded_md().cursor_pointer().text_color(c.muted)
+        .hover(move |d| d.bg(c.hover).text_color(c.fg).underline())
+        .tooltip(tip("Back to Main (⌘[ or Esc)"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            go(window, cx);
+        })
+        .child(label)
+}
+
+/// The breadcrumb's last part: ` / name role`. It keeps its room (`room` px at most); the
+/// segments before it give way.
+pub(super) fn crumb_end(name: String, role: String, room: f32, c: Colors) -> Div {
+    div().flex_shrink_0().flex().items_center().gap_1p5()
+        .child(div().text_color(c.subtle).child("/"))
+        .child(div().max_w(px(room)).truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(name))
+        .when(!role.is_empty(), |d| d.child(div().max_w(px(room * 0.5)).truncate().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(role)))
+}
+
+/// The open subagent's segments after the thread's: `[/ parent] / name role`.
+pub(super) fn sub_segments(view: &Entity<CodeView>, crumb: &SubCrumb, room: f32, c: Colors) -> Div {
+    let target = view.clone();
+    div().flex().items_center().gap_1p5().min_w_0().debug_selector(|| "sub-crumb".to_string())
+        .when_some(crumb.parent.clone(), |d, (id, name)| {
+            d.child(div().flex_shrink_0().text_color(c.subtle).child("/"))
+                .child(crumb_link("sub-crumb-parent", name, c, move |window, cx| target.update(cx, |v, cx| v.open_sub(Some(id.clone()), window, cx))))
+        })
+        .child(crumb_end(crumb.name.clone(), crumb.role.clone(), room, c))
+}
+
+/// The open subagent's state, time and Stop.
+pub(super) fn sub_status(view: &Entity<CodeView>, crumb: &SubCrumb, c: Colors) -> Div {
+    let target = view.clone();
+    div().flex_shrink_0().flex().items_center().gap_2().text_size(px(11.5))
+        .child(div().text_color(crumb.color).child(crumb.state))
+        .when(!crumb.time.is_empty(), |d| d.child(div().text_color(c.subtle).child(crumb.time.clone())))
+        .when_some(crumb.stop.clone(), |d, id| {
+            d.child(
+                div().id("cw-sub-stop").debug_selector(|| "cw-sub-stop".to_string()).flex_shrink_0().flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().border_1().border_color(alpha(c.danger, 0.4)).cursor_pointer().text_color(c.danger)
+                    .hover(move |d| d.bg(alpha(c.danger, 0.14)))
+                    .tooltip(tip("Stop this sub-agent"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        target.update(cx, |v, cx| v.send(Cmd::StopTask(id.clone()), cx));
+                    })
+                    .child(Icon::new(IconName::CircleStop).size(px(12.0)))
+                    .child("Stop"),
+            )
+        })
 }
 
 fn turn_label(ms: Option<u64>, steps: usize) -> String {
@@ -843,7 +915,7 @@ impl CodeView {
         let sky = cx.new(|cx| SpaceSkyView::new(model.clone(), app.clone(), cx));
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
+        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -1189,49 +1261,45 @@ impl CodeView {
         true
     }
 
-    fn render_sub_header(&self, id: &str, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    /// What a header says about the subagent chat open here.
+    pub(super) fn sub_crumb(&self, c: Colors, cx: &App) -> Option<SubCrumb> {
+        let id = self.sub.clone()?;
         let st = &self.model.read(cx).state;
         let task = st.tasks.iter().find(|t| t.ev.id == id);
         let kind = task.and_then(|t| t.ev.agent.clone()).unwrap_or_default();
         let name = task.and_then(|t| t.ev.description.clone().or_else(|| t.ev.title.clone())).filter(|n| !n.is_empty()).unwrap_or_else(|| kind.clone());
         let running = task.is_some_and(|t| t.active());
         let (state, color) = match task.and_then(|t| t.ev.status.as_deref()) {
-            _ if st.sub_approval(id).is_some() => ("asks", c.warning),
+            _ if st.sub_approval(&id).is_some() => ("asks", c.warning),
             _ if running => ("running", c.accent),
             Some("failed") => ("failed", c.danger),
             Some("stopped") => ("stopped", c.subtle),
             _ => ("done", c.success),
         };
         let time = task.map(|t| t.elapsed_ms(now_ms())).filter(|ms| running || *ms >= 1000).map(elapsed).unwrap_or_default();
-        let back = self.sub_parent(cx).map(|(_, name)| name).unwrap_or_else(|| "Main".to_string());
-        let stop_id = id.to_string();
+        let role = if name == kind { String::new() } else { kind };
+        Some(SubCrumb { parent: self.sub_parent(cx), role, name, state, color, time, stop: running.then_some(id) })
+    }
+
+    /// The header for a chat whose host has none to show the breadcrumb in.
+    fn render_sub_header(view: &Entity<CodeView>, crumb: SubCrumb, c: Colors) -> AnyElement {
+        let back = crumb.parent.as_ref().map_or_else(|| "Main".to_string(), |(_, name)| name.clone());
+        let target = view.clone();
         div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().h(px(34.0)).border_b_1().border_color(c.border).text_size(px(12.0))
             .child(
                 div().id("cw-sub-back").debug_selector(|| "cw-sub-back".to_string()).flex_shrink_0().max_w(relative(0.35)).flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().cursor_pointer().text_color(c.muted)
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .tooltip(tip("Back (⌘[ or Esc)"))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, window, cx| this.sub_back(window, cx)))
+                    .on_click(move |_, window, cx| target.update(cx, |v, cx| v.sub_back(window, cx)))
                     .child(Icon::new(IconName::ArrowLeft).size(px(13.0)))
                     .child(div().min_w_0().truncate().child(back)),
             )
             .child(div().text_color(c.subtle).child("/"))
-            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone()))
-            .when(name != kind, |d| d.child(div().flex_shrink_0().text_color(c.subtle).child(kind)))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(crumb.name.clone()))
+            .child(div().flex_shrink_0().text_color(c.subtle).child(crumb.role.clone()))
             .child(div().flex_1())
-            .child(div().flex_shrink_0().text_color(color).child(state))
-            .child(div().flex_shrink_0().text_color(c.subtle).child(time))
-            .when(running, |d| {
-                d.child(
-                    div().id("cw-sub-stop").debug_selector(|| "cw-sub-stop".to_string()).flex_shrink_0().flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().border_1().border_color(alpha(c.danger, 0.4)).cursor_pointer().text_color(c.danger)
-                        .hover(move |d| d.bg(alpha(c.danger, 0.14)))
-                        .tooltip(tip("Stop this sub-agent"))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| this.send(Cmd::StopTask(stop_id.clone()), cx)))
-                        .child(Icon::new(IconName::CircleStop).size(px(12.0)))
-                        .child("Stop"),
-                )
-            })
+            .child(sub_status(view, &crumb, c))
             .into_any_element()
     }
 
@@ -4204,7 +4272,8 @@ impl Render for CodeView {
         let dictating = self.render_dictation(c, cx);
         let composer = shown_sub.is_none().then(|| self.render_composer(c, cx));
         // A subagent's chat is read only: what it asks stays answerable, nothing else sits below.
-        let sub_header = shown_sub.as_deref().map(|id| self.render_sub_header(id, c, cx));
+        let this = cx.entity();
+        let sub_header = self.sub_crumb(c, cx).filter(|_| !self.host_header).map(|crumb| Self::render_sub_header(&this, crumb, c));
         let in_main = shown_sub.is_none();
         let preview = self.preview.clone().map(|image| {
             div()
@@ -5389,9 +5458,19 @@ mod tests {
         let nested = view.update(vcx, |v, _| v.rows.iter().any(|r| matches!(r, super::DisplayRow::SubThreads { card, .. } if card.rows.len() == 1)));
         assert!(nested, "the ones it started are listed inside it");
 
+        // In a host with a breadcrumb the chat has no header of its own, and says what to show.
+        view.update(vcx, |v, cx| { v.host_header = true; cx.notify(); });
+        draw(vcx);
+        assert!(vcx.debug_bounds("cw-sub-back").is_none() && vcx.debug_bounds("cw-sub-stop").is_none());
+        let crumb = view.update(vcx, |v, cx| v.sub_crumb(crate::theme::colors("dark"), cx).map(|s| (s.parent, s.name.is_empty())));
+        assert_eq!(crumb, Some((None, false)));
+        view.update(vcx, |v, cx| { v.host_header = false; cx.notify(); });
+
         view.update_in(vcx, |v, window, cx| v.open_sub(Some("a2".into()), window, cx));
         draw(vcx);
         assert!(vcx.debug_bounds("cw-sub-stop").is_none(), "a finished one has nothing to stop");
+        let parent = view.update(vcx, |v, cx| v.sub_crumb(crate::theme::colors("dark"), cx).and_then(|s| s.parent));
+        assert_eq!(parent.map(|p| p.0), Some("a1".to_string()), "a nested one's breadcrumb names its parent");
         vcx.simulate_keystrokes("escape");
         assert_eq!(view.update(vcx, |v, _| v.sub.clone()), Some("a1".to_string()), "back to its parent first");
         vcx.simulate_keystrokes("escape");

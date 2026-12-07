@@ -806,6 +806,17 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let c = *c;
+        // A subagent's chat open in this header's view, or a thread's drilled sub-thread, turns
+        // the title into a breadcrumb.
+        let sub_view = match &subject {
+            HeaderSubject::Pane(pane) => self.code_views.get(&pane.id).cloned(),
+            HeaderSubject::Thread(t) => self.overview_tile_active_code_view(&t.task.id, cx),
+        };
+        if let Some(v) = &sub_view {
+            v.update(cx, |v, _| v.host_header = true);
+        }
+        let sub_crumb = sub_view.as_ref().and_then(|v| v.read(cx).sub_crumb(c, cx).map(|s| (v.clone(), s)));
+        let root = cx.entity();
         // Collapse by tile width: <340 secondary actions go to the "…" menu, <230 the title and the
         // rest of the actions too, <150 nothing more: avatar, "…" and close stay.
         let (compact, narrow) = (width < 340.0, width < 230.0);
@@ -973,6 +984,40 @@ impl Root {
             .map(|(_, i)| i.clone());
         let is_renaming = renaming.is_some();
 
+        let drilled_task = thread_ctx.as_ref().filter(|x| x.3).map(|x| x.0.clone());
+        let crumbs = (sub_crumb.is_some() || drilled_task.is_some()).then(|| {
+            let main = thread_ctx.as_ref().map_or_else(|| label.clone(), |x| x.1.clone());
+            let room = (width * 0.3).clamp(60.0, 260.0);
+            let (view, back_task) = (sub_view.clone(), drilled_task.clone());
+            let to_main = move |window: &mut Window, cx: &mut App| {
+                if let Some(v) = &view {
+                    v.update(cx, |v, cx| v.open_sub(None, window, cx));
+                }
+                if let Some(task) = &back_task {
+                    root.update(cx, |this, cx| this.exit_overview_sub_thread(task, cx));
+                }
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(13.0))
+                .child(crate::ui::code_view::crumb_link(SharedString::from(format!("crumb-main-{id}")), main, c, to_main))
+                // The drilled sub-thread: the end, or a link while one of its subagents is open.
+                .when(drilled_task.is_some(), |d| match &sub_crumb {
+                    Some((v, _)) => {
+                        let v = v.clone();
+                        d.child(div().text_color(c.subtle).child("/")).child(crate::ui::code_view::crumb_link(SharedString::from(format!("crumb-sub-{id}")), label.clone(), c, move |window, cx| v.update(cx, |v, cx| v.open_sub(None, window, cx))))
+                    }
+                    None => d.child(crate::ui::code_view::crumb_end(label.clone(), String::new(), room, c)),
+                })
+                .children(sub_crumb.as_ref().map(|(v, s)| crate::ui::code_view::sub_segments(v, s, room, c)))
+                .when(!compact, |d| d.child(div().flex_1()).children(sub_crumb.as_ref().map(|(v, s)| crate::ui::code_view::sub_status(v, s, c))))
+                .into_any_element()
+        });
         let title = match renaming {
             Some(input) => div()
                 .flex_1()
@@ -980,6 +1025,7 @@ impl Root {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(Input::new(&input))
                 .into_any_element(),
+            None if crumbs.is_some() => crumbs.unwrap_or_else(|| div().into_any_element()),
             None => {
                 let is_thread = thread_ctx.is_some();
                 let title_tip = if is_thread {

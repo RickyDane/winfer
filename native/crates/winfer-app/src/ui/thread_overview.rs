@@ -549,7 +549,7 @@ impl Root {
 
     /// Returns the live `CodeView` currently shown inside an Overview thread tile (preferring the
     /// secondary dual-mounted view when the pane is also popped out as its own Overview tile).
-    fn overview_tile_active_code_view(&self, task_id: &str, cx: &App) -> Option<Entity<CodeView>> {
+    pub(super) fn overview_tile_active_code_view(&self, task_id: &str, cx: &App) -> Option<Entity<CodeView>> {
         let task = self.task(task_id)?;
         let drilled = self.overview_drilled_pane_id(task, cx);
         let main = self.overview_main_pane_id_readonly(task, cx);
@@ -851,8 +851,7 @@ impl Root {
             cx,
         );
 
-        // ---- Optional top strips (drill breadcrumb, collapsible sub-threads strip) ----
-        let drill_bar = drilled_sub.as_ref().map(|sub| self.render_tile_drill_bar(task_id, sub, c, cx));
+        // ---- Optional top strip (collapsible sub-threads) ----
         let sub_strip = (drilled_sub.is_none() && !subs.is_empty())
             .then(|| self.render_tile_sub_threads_strip(&task, &subs, &item.subagents, &item.summary.elapsed, c, mono.clone(), cx));
 
@@ -873,7 +872,6 @@ impl Root {
                     this.update_state(cx, |s| s.focus_pane(&body_tile_id));
                 }
             }))
-            .children(drill_bar)
             .children(sub_strip)
             .child(live_body);
 
@@ -1142,70 +1140,6 @@ impl Root {
             .border_b_1()
             .border_color(Hsla { a: 0.4, ..c.edge })
             .child(col)
-    }
-
-    /// Compact `"← Back to Main"` breadcrumb bar shown at the top of a tile when drilled into a sub-thread.
-    fn render_tile_drill_bar(&self, task_id: &str, sub: &SubThread, c: Colors, cx: &mut Context<Self>) -> Div {
-        let model_name = sub
-            .model
-            .badge
-            .as_ref()
-            .map(|b| b.name.clone())
-            .unwrap_or_else(|| self.state.read(cx).provider_name(&sub.provider));
-        let asks = sub.asks || sub.status == AgentStatus::NeedsInput;
-        let dot = sub_dot_color(sub.status, asks, c);
-        let back_tid = task_id.to_string();
-
-        div()
-            .h(px(30.0))
-            .flex_shrink_0()
-            .mx_2()
-            .mt_1p5()
-            .px_2()
-            .rounded_lg()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .bg(Hsla { a: 0.75, ..c.raised })
-            .border_1()
-            .border_color(c.edge)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("ov-tile-back-{task_id}")))
-                            .h(px(21.0))
-                            .px_1p5()
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(c.edge)
-                            .bg(c.app)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c.muted)
-                            .cursor_pointer()
-                            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                            .tooltip(|window, cx| Tooltip::new("Back to Main (⌘[ or Esc)").build(window, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.exit_overview_sub_thread(&back_tid, cx);
-                            }))
-                            .child("← Back to Main"),
-                    )
-                    .child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child("/"))
-                    .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(dot))
-                    .child(div().min_w_0().truncate().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(sub.name.clone())),
-            )
-            .child(div().flex_shrink_0().text_size(px(10.5)).text_color(c.subtle).child(model_name))
     }
 
     /// Renders the live chat (`CodeView`) or terminal (`TerminalView`) body for an Overview thread tile.

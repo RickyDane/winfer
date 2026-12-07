@@ -1,5 +1,5 @@
 //! Focused thread view: inline collapsible sub-threads card inside the Main conversation,
-//! breadcrumb navigation ("workspace / Thread title / Sub-thread name" + "← Back to Main"),
+//! breadcrumb navigation ("workspace / Thread title / Sub-thread name", the title going back to Main),
 //! and inline quick-answer / Approve routing.
 
 use super::answer::Via;
@@ -1086,7 +1086,7 @@ impl Root {
     }
 
     /// Renders the focused thread header with clickable `workspace / Thread title [/ Sub-thread]`
-    /// breadcrumb, `← Back to Main` button when drilled in, cached `+/-` diff stat, and `Overview`.
+    /// breadcrumb, cached `+/-` diff stat, and `Overview`.
     pub(super) fn render_focused_thread_header(
         &mut self,
         t: &HomeTask,
@@ -1113,6 +1113,18 @@ impl Root {
         };
         let crumb_data = thread_breadcrumb(&ws_name, &name, drilled_sub);
         let picked = crumb_data.sub_thread.is_some();
+        // A subagent's chat open in the shown view is the last part of this same breadcrumb.
+        let sub_view = match who {
+            Who::Orchestrator => self.home.views.get(&crate::voice::task_pane(&t.id)),
+            Who::Pane(id) => self.code_views.get(id),
+            _ => None,
+        }
+        .cloned();
+        if let Some(v) = &sub_view {
+            v.update(cx, |v, _| v.host_header = true);
+        }
+        let sub_crumb = sub_view.as_ref().and_then(|v| v.read(cx).sub_crumb(c, cx).map(|s| (v.clone(), s)));
+        let deeper = picked || sub_crumb.is_some();
 
         let crumb_btn = |id: &'static str| {
             div()
@@ -1143,13 +1155,23 @@ impl Root {
         };
         let has_ws = !crumb_data.workspace.is_empty();
         let task_id_for_crumb = t.id.clone();
-        let ws_and_title = if picked {
+        let ws_and_title = if deeper {
+            let view = sub_view.clone();
             crumb_btn("thread-crumb-main")
+                .debug_selector(|| "thread-crumb-main".to_string())
                 .min_w_0()
                 .gap_1p5()
                 .text_color(c.muted)
+                .hover(move |d| d.bg(c.hover).text_color(c.fg).underline())
                 .tooltip(|window, cx| Tooltip::new("Back to Main (Esc, ⌘[)").build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id_for_crumb, Some(None), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(v) = &view {
+                        v.update(cx, |v, cx| v.open_sub(None, window, cx));
+                    }
+                    if picked {
+                        this.home_drill(&task_id_for_crumb, Some(None), cx);
+                    }
+                }))
                 .child(badge)
                 .when(has_ws, |d| d.child(div().flex_shrink_0().child(crumb_data.workspace.clone())).child(sep()))
                 .child(div().min_w_0().truncate().child(crumb_data.thread_title.clone()))
@@ -1175,19 +1197,26 @@ impl Root {
             .text_size(px(13.0))
             .child(ws_and_title)
             .when_some(crumb_data.sub_thread, |d, (sub_name, sub_status)| {
+                // The sub-thread itself is a link while one of its subagents is open.
+                let back = sub_crumb.as_ref().map(|(v, _)| v.clone());
                 d.child(sep()).child(
                     div()
+                        .id("thread-crumb-sub")
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .px_1p5()
-                        .flex_shrink_0()
-                        .text_color(c.fg)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(div().size(px(6.5)).rounded_full().bg(sub_dot_color(sub_status, sub_status == AgentStatus::NeedsInput, c)))
-                        .child(sub_name),
+                        .min_w_0()
+                        .max_w(px(260.0))
+                        .when(back.is_none(), |d| d.flex_shrink_0().text_color(c.fg).font_weight(FontWeight::SEMIBOLD))
+                        .child(div().size(px(6.5)).flex_shrink_0().rounded_full().bg(sub_dot_color(sub_status, sub_status == AgentStatus::NeedsInput, c)))
+                        .map(|d| match back {
+                            Some(v) => d.child(crate::ui::code_view::crumb_link("thread-crumb-sub-link", sub_name, c, move |window, cx| v.update(cx, |v, cx| v.open_sub(None, window, cx)))),
+                            None => d.child(div().min_w_0().truncate().child(sub_name)),
+                        }),
                 )
-            });
+            })
+            .children(sub_crumb.as_ref().map(|(v, s)| crate::ui::code_view::sub_segments(v, s, 300.0, c)));
 
         let shown = match who {
             Who::Pane(id) => Some(id.clone()),
@@ -1219,7 +1248,6 @@ impl Root {
                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
         };
 
-        let task_id_back = t.id.clone();
         let (t_more, shown_more) = (t.clone(), shown.clone());
         let mono = crate::fonts::mono(cx);
         div()
@@ -1263,29 +1291,7 @@ impl Root {
                         .child(div().text_color(c.danger).child(format!("-{}", stats.dels))),
                 )
             })
-            .when(picked, |d| {
-                d.child(
-                    div()
-                        .id("thread-back-main")
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .h(px(24.0))
-                        .px_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(Hsla { a: 0.42, ..c.accent })
-                        .bg(Hsla { a: 0.14, ..c.accent })
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c.accent)
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(Hsla { a: 0.22, ..c.accent }))
-                        .tooltip(|window, cx| Tooltip::new("Back to Main (Esc, ⌘[)").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id_back, Some(None), cx)))
-                        .child("← Back to Main"),
-                )
-            })
+            .children(sub_crumb.as_ref().map(|(v, s)| crate::ui::code_view::sub_status(v, s, c)))
             .child(
                 ghost("home-task-more")
                     .px_1()
