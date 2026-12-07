@@ -3166,7 +3166,9 @@ impl CodeView {
         let failed = agents.iter().filter(|t| t.ev.status.as_deref() == Some("failed")).count();
         let stopped = agents.iter().filter(|t| t.ev.status.as_deref() == Some("stopped")).count();
         let finished = agents.len().saturating_sub(running + waiting + failed + stopped);
-        let open = !self.flipped.contains("agent-tree");
+        // Collapsed until the user opens it (`flipped` holds the opened ones); a subagent's own
+        // permission request or question is in the approval area above the composer either way.
+        let open = self.flipped.contains("agent-tree");
         let (state_text, tone) = agent_state_line(running, waiting, finished, stopped, failed, is_swarm);
         let n = agents.len();
         let title = match board.and_then(|b| b.ev.title.as_deref()).filter(|t| !t.is_empty() && *t != "Swarm") {
@@ -5168,27 +5170,75 @@ mod tests {
         draw(vcx);
         draw(vcx);
         assert!(vcx.debug_bounds("cw-agents-head").is_some(), "header");
+        assert!(vcx.debug_bounds("agt-row-a1").is_none(), "collapsed until the user opens it, even with agents running");
+        view.update(vcx, |v, cx| v.toggle("agent-tree", false, cx));
+        draw(vcx);
         for id in ["agt-row-a1", "agt-row-a2", "agt-row-a3"] {
             assert!(vcx.debug_bounds(id).is_some(), "{id}");
         }
         assert!(vcx.debug_bounds("agt-stop-a1").is_some(), "stop for the running one, without hovering");
         assert!(vcx.debug_bounds("agt-stop-a2").is_none() && vcx.debug_bounds("agt-stop-a3").is_none(), "only a running one stops");
 
-        // Collapsed it stays collapsed while the agents stream on.
-        view.update(vcx, |v, cx| v.toggle("agent-tree", true, cx));
-        draw(vcx);
-        assert!(vcx.debug_bounds("agt-row-a1").is_none() && vcx.debug_bounds("cw-agents-head").is_some());
+        // Opened it stays open while the agents stream on and a new one starts.
         view.update(vcx, |v, cx| {
             v.model.update(cx, |m, cx| {
                 m.state.tasks[0].recent_lines.push("Bash ls".into());
+                m.state.tasks.push(CodeTask { ev: TaskEv { id: "a4".into(), agent: Some("Explore".into()), status: Some("running".into()), ..Default::default() }, started_at: now_ms(), ended_at: None, recent_lines: Vec::new() });
                 cx.notify();
             })
         });
         draw(vcx);
-        assert!(vcx.debug_bounds("agt-row-a1").is_none(), "still collapsed after an update");
-        view.update(vcx, |v, cx| v.toggle("agent-tree", false, cx));
+        assert!(vcx.debug_bounds("agt-row-a1").is_some() && vcx.debug_bounds("agt-row-a4").is_some(), "still open after updates");
+        view.update(vcx, |v, cx| v.toggle("agent-tree", true, cx));
         draw(vcx);
-        assert!(vcx.debug_bounds("agt-row-a1").is_some());
+        assert!(vcx.debug_bounds("agt-row-a1").is_none() && vcx.debug_bounds("cw-agents-head").is_some(), "closed again");
+        view.update(vcx, |v, cx| {
+            v.model.update(cx, |m, cx| {
+                m.state.tasks.push(CodeTask { ev: TaskEv { id: "a5".into(), agent: Some("Explore".into()), status: Some("running".into()), ..Default::default() }, started_at: now_ms(), ended_at: None, recent_lines: Vec::new() });
+                cx.notify();
+            })
+        });
+        draw(vcx);
+        assert!(vcx.debug_bounds("agt-row-a5").is_none(), "a new subagent doesn't open it");
+    }
+
+    #[gpui_kit::test]
+    fn the_sub_threads_card_is_collapsed_until_clicked_and_stays_as_left(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::model::{AgentStatus, AppState};
+        use crate::ui::root::thread_view::{SubThreadRow, SubThreadsCard};
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| CodeModel::for_test(app.clone()));
+            CodeView::new(model, app, window, cx)
+        });
+        let row = |id: &str, status: AgentStatus, asks: bool| SubThreadRow { pane_id: id.into(), name: id.into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None };
+        let card = |rows: Vec<SubThreadRow>| SubThreadsCard { task_id: "t1".into(), rows, elapsed: "5s".into(), waiting_line: None, has_asks: false, working_count: 1 };
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        view.update(vcx, |v, cx| v.set_sub_threads(Some(card(vec![row("a", AgentStatus::Working, false), row("b", AgentStatus::NeedsInput, true)])), cx));
+        draw(vcx);
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-threads-t1-head").is_some(), "header");
+        assert!(vcx.debug_bounds("sub-threads-t1-row-0").is_none(), "collapsed, though one is working and one asks");
+        view.update(vcx, |v, cx| v.toggle("sub-threads-t1", false, cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-threads-t1-row-1").is_some(), "opened by the user");
+        view.update(vcx, |v, cx| v.set_sub_threads(Some(card(vec![row("a", AgentStatus::Done, false), row("b", AgentStatus::Working, false), row("c", AgentStatus::Working, false)])), cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-threads-t1-row-2").is_some(), "stays open while it changes");
+        view.update(vcx, |v, cx| v.toggle("sub-threads-t1", true, cx));
+        view.update(vcx, |v, cx| v.set_sub_threads(Some(card(vec![row("a", AgentStatus::Working, false), row("b", AgentStatus::NeedsInput, true)])), cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-threads-t1-row-0").is_none(), "a new status doesn't open it");
     }
 
     #[gpui_kit::test]

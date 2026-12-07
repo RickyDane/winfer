@@ -516,7 +516,8 @@ pub fn agent_state_line(running: usize, waiting: usize, done: usize, stopped: us
 /// aligned to the chat column inside a `CodeView` conversation row.
 pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThreadsCard) -> AnyElement {
     let c = env.c;
-    let open = env.open(key, true);
+    // Collapsed until the user opens it; nothing opens it for them.
+    let open = env.open(key, false);
     let view = env.view.clone();
     let toggle_key = key.to_string();
     let families: Vec<Option<Family>> = card.rows.iter().map(|r| r.family).collect();
@@ -530,7 +531,9 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
     let (state_text, state_tone) = sub_threads_state_line(working_count, asks_count, failed_count, done_count, count);
     let state_color = sub_state_color(state_tone, c);
 
-    let head = card_head(SharedString::from(format!("{key}-head")), c, env.scale, render_model_stack(&families, 22.0, c.panel, c), count_label, state_text, state_color, &card.elapsed, open, None)
+    let head_id = format!("{key}-head");
+    let head = card_head(SharedString::from(head_id.clone()), c, env.scale, render_model_stack(&families, 22.0, c.panel, c), count_label, state_text, state_color, &card.elapsed, open, None)
+        .debug_selector(move || head_id.clone())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&toggle_key, open, cx));
@@ -717,6 +720,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
             rows_box = rows_box.child(
                 div()
                     .id(SharedString::from(format!("{key}-row-{i}")))
+                    .debug_selector({ let sel = format!("{key}-row-{i}"); move || sel.clone() })
                     .w_full()
                     .flex()
                     .items_center()
@@ -748,8 +752,13 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
         } else {
             div().size(px(6.0)).flex_shrink_0().rounded_full().bg(wait_color).into_any_element()
         };
+        // A thread waiting on the user stays reachable while the card is collapsed: its line
+        // drills into the first one that asks.
+        let ask_target = card.rows.iter().find(|r| r.asks || r.status == AgentStatus::NeedsInput).map(|r| (card.task_id.clone(), r.pane_id.clone()));
+        let drill_view = env.view.clone();
         wrap = wrap.child(
             div()
+                .id(SharedString::from(format!("{key}-wait")))
                 .w_full()
                 .flex()
                 .items_center()
@@ -759,6 +768,14 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                 .py_1()
                 .text_size(px(11.5 * env.scale))
                 .text_color(c.muted)
+                .when_some(ask_target, |d, (task_id, pane_id)| {
+                    d.cursor_pointer()
+                        .hover(move |d| d.text_color(c.warning))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            let _ = drill_view.update(cx, |_, cx| cx.emit(SubThreadEvent::Drill { task_id: task_id.clone(), pane_id: pane_id.clone() }));
+                        })
+                })
                 .child(lead)
                 .child(div().min_w_0().truncate().child(wait.clone())),
         );
