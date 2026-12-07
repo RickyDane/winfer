@@ -553,7 +553,7 @@ impl Root {
                 }
             },
             C::WorkspaceSwitchIndex(n) => {
-                let local: Vec<(String, String)> = self.state.read(cx).workspaces.iter().filter(|w| w.remote.is_none()).map(|w| (w.id.clone(), w.name.clone())).collect();
+                let local: Vec<(String, String)> = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| (w.id.clone(), w.name.clone())).collect();
                 match local.get(n.wrapping_sub(1)) {
                     Some((id, _)) => return self.execute_checked(C::WorkspaceSwitch(id.clone()), window, cx),
                     None => Err(format!("There's no workspace {n}: {}.", local.iter().enumerate().map(|(i, (_, name))| format!("{} {name}", i + 1)).collect::<Vec<_>>().join(", "))),
@@ -573,6 +573,10 @@ impl Root {
             C::WorkspaceCreate => {
                 self.execute(C::WorkspaceCreate, window, cx);
                 Ok("Not created yet: winfer opened a folder picker, and the workspace is created once the user picks a folder.".into())
+            }
+            C::NewThread { workspace_id } => {
+                self.execute(C::NewThread { workspace_id }, window, cx);
+                Ok("Opened the New Thread dialog.".into())
             }
             C::Interrupt(target) => self.target_pane(&target, cx).and_then(|p| self.interrupt_pane(&p.id, cx)),
             C::InterruptAll => {

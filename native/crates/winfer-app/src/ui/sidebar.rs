@@ -1,16 +1,21 @@
-//! The sidebar (port of `src/features/workspaces/Sidebar.tsx`, `ActivityFeed.tsx`,
-//! `sidebarMenus.ts` and `sidebarTooltips.ts`), Graphite layout: search and the Sessions ·
-//! Review · History control, agents that need you, the workspaces with their sessions and the
-//! footer. Collapsed, it is a 60 px icon rail.
+//! The threads-first sidebar (Layout #3, ultra-minimal):
+//! - Top: full-width `Home` row (with compact "N needs you" badge when any thread awaits the user),
+//!   borderless `Search threads…` row with `+` (new thread) and `◫` (Overview toggle), and in
+//!   Lifecycle mode workspace filter chips (`All`, per workspace, `No project`).
+//! - Body: 100% threads (one calm row each, never expanding into pane trees), grouped either by
+//!   Lifecycle (`Ready` / `Working` / collapsible `Settled`) or by Workspace (+ `Settled`),
+//!   followed by quiet collapsible `Archived` panes and paired remote machines when present.
+//! - Footer: quiet Sessions / Review / History / Add workspace utility strip above the brand row.
+//! Collapsed, it is a 60 px icon rail.
 
 use super::commands::{Command, PaneRef, ViewTarget};
-use super::menu::MenuItem;
-use super::review::ReviewStatus;
-use super::*;
 use super::home::{HomeTask, Stage, TaskMode};
-use super::home_nav;
+use super::menu::{MenuChoice, MenuItem};
 use super::model_badge::{self, ModelBadge, model_badge};
-use crate::model::{AppState, Overlay, SIDEBAR_GROUP, Workspace};
+use super::review::ReviewStatus;
+use super::threads::{self, LifecycleBucket, ThreadItem, ThreadKind, ThreadModel, ThreadStatus};
+use super::*;
+use crate::model::{AppState, NO_PROJECT_WORKSPACE_ID, Overlay, SIDEBAR_GROUP, ThreadGrouping, Workspace};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use std::collections::HashSet;
@@ -35,12 +40,21 @@ impl Render for DraggedRow {
     }
 }
 
-/// `git worktree list` per folder, read when a row is hovered (for its tooltip).
+/// Sidebar ephemeral UI state: inline rename, search input, active Lifecycle workspace chip,
+/// New Thread dialog, and lazily probed `git worktree list` per folder (for tooltips).
 #[derive(Default)]
 pub(super) struct SidebarUi {
     pub renaming: Option<(String, Entity<InputState>)>,
+    /// True while `renaming` targets a workspace id instead of a pane id.
+    pub renaming_workspace: bool,
     /// The rename field is drawn in the pane header, not the sidebar row (never both: one input can't be focused twice in a frame).
     pub rename_in_header: bool,
+    /// Borderless "Search threads…" input.
+    pub search_input: Option<Entity<InputState>>,
+    /// Active workspace filter chip key in Lifecycle mode (`None` = All).
+    pub filter_workspace: Option<String>,
+    /// Direct `+` New Thread modal state.
+    pub new_thread: Option<super::new_thread::NewThreadUi>,
     listings: HashMap<String, Option<Vec<Value>>>,
     pending: HashSet<String>,
 }
@@ -226,41 +240,22 @@ fn reveal_label() -> &'static str {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Tasks-first grouping: an expanded workspace lists Home's open tasks, each with its agents
-// folded away, and the panes of no task under "Other agents".
+// Threads-first sidebar grouping & persistence helpers.
 
-
-/// How an expanded workspace lists its panes.
+/// Compatibility shim kept for `home_view::Root::sidebar_lists_tasks` (in the threads-first
+/// sidebar, both Lifecycle and Workspace modes always list tasks).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SidebarGrouping {
-    /// One row per open task; its agents show when the task is expanded.
     #[default]
     Tasks,
-    /// Every pane on its own row.
     Agents,
 }
 
+#[allow(dead_code)]
 impl SidebarGrouping {
-    pub fn read(s: &AppState) -> Self {
-        if s.groups_by_task() { Self::Tasks } else { Self::Agents }
-    }
-
-    pub fn write(self, s: &mut AppState) {
-        sidebar_group(s).insert("grouping".into(), Value::String(self.name().into()));
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Tasks => "tasks",
-            Self::Agents => "agents",
-        }
-    }
-
-    pub fn other(self) -> Self {
-        match self {
-            Self::Tasks => Self::Agents,
-            Self::Agents => Self::Tasks,
-        }
+    pub fn read(_s: &AppState) -> Self {
+        Self::Tasks
     }
 }
 
@@ -272,9 +267,7 @@ fn sidebar_group(s: &mut AppState) -> &mut serde_json::Map<String, Value> {
     entry.as_object_mut().expect("object")
 }
 
-/// Expanded task rows ("expandedTasks", by task id), "Other agents" groups ("expandedOther",
-/// by workspace id), and "Archived" groups ("expandedArchived", by workspace id), saved like the
-/// expanded workspaces.
+/// Persisted list under `ui.sidebar.<key>` (collapsed/expanded sections, worktree disclosures).
 pub(super) fn expanded_list(s: &AppState, key: &str) -> Vec<String> {
     s.rest.get(SIDEBAR_GROUP).and_then(|g| g.get(key)).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
@@ -291,6 +284,28 @@ pub(super) fn toggle_expanded(s: &mut AppState, key: &str, id: &str) {
     let extra = list.len().saturating_sub(100);
     list.drain(..extra);
     sidebar_group(s).insert(key.into(), serde_json::json!(list));
+}
+
+const COLLAPSED_SECTIONS: &str = "collapsedSections";
+const EXPANDED_SECTIONS: &str = "expandedSections";
+const EXPANDED_WORKTREES: &str = "expandedWorktrees";
+
+/// Whether a collapsible sidebar section is currently open, persisted under `ui.sidebar`.
+/// Sections that default open (`ready`, `working`, `ws:<id>`) store overrides in
+/// `collapsedSections`; sections that default closed (`settled`, `archived`) store overrides in
+/// `expandedSections`.
+pub(super) fn section_open(s: &AppState, key: &str, default_open: bool) -> bool {
+    if default_open {
+        !expanded_list(s, COLLAPSED_SECTIONS).iter().any(|x| x == key)
+    } else {
+        expanded_list(s, EXPANDED_SECTIONS).iter().any(|x| x == key)
+    }
+}
+
+/// Toggles a collapsible sidebar section's persisted open/closed state.
+pub(super) fn toggle_section(s: &mut AppState, key: &str, default_open: bool) {
+    let list_key = if default_open { COLLAPSED_SECTIONS } else { EXPANDED_SECTIONS };
+    toggle_expanded(s, list_key, key);
 }
 
 /// An open task and its live panes in one workspace.
@@ -386,36 +401,6 @@ pub(super) fn task_row_state(stage: Stage, statuses: &[AgentStatus], asks: bool,
     }
 }
 
-/// The one thread of a task that has only one: its row stands for it, with no disclosure and no
-/// child row. None with no agents or several (which expand).
-fn lone_thread<'a>(panes: &[&'a Pane]) -> Option<&'a Pane> {
-    match panes {
-        [one] => Some(one),
-        _ => None,
-    }
-}
-
-/// Whether a task row discloses its agents' rows.
-fn task_expandable(panes: &[&Pane]) -> bool {
-    panes.len() > 1
-}
-
-/// The pane a task row's click opens: one that needs you, else one working, else the last.
-pub(super) fn task_focus_target<'a>(panes: &[&'a Pane]) -> Option<&'a Pane> {
-    let agents = || panes.iter().copied().filter(|p| p.provider != "shell");
-    agents()
-        .find(|p| p.status == AgentStatus::NeedsInput)
-        .or_else(|| agents().find(|p| p.status == AgentStatus::Working))
-        .or_else(|| panes.last().copied())
-}
-
-/// Whether the chat of a task on screen is its main one (what a click on its row opens), so the
-/// row is lit and not one of its other agents'. `shown`: the agent picked in its thread, or the
-/// focused pane outside Home.
-fn task_row_lit(mode: TaskMode, shown: Option<&str>, panes: &[String], open: impl Fn(&str) -> bool) -> bool {
-    home_nav::who(mode, shown, panes, &open, None, None) == home_nav::who(mode, None, panes, &open, None, None)
-}
-
 /// A task row's title: its smart name, else its goal on one line ("Task N" sits below it).
 pub(super) fn task_row_title(t: &HomeTask) -> String {
     let name = t.name.trim();
@@ -423,128 +408,9 @@ pub(super) fn task_row_title(t: &HomeTask) -> String {
     if title.is_empty() { t.title() } else { title }
 }
 
-/// A task's status icon.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StageIcon {
-    Working,
-    Attention,
-    Ready,
-    Failed,
-    Planning,
-    Checking,
-    Merged,
-    Cancelled,
-    Idle,
-}
-
-/// The colour of a task's status icon and stage text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StageTone {
-    Running,
-    NeedsYou,
-    Ready,
-    Failed,
-    Merged,
-    Muted,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct TaskMark {
-    icon: StageIcon,
-    tone: StageTone,
-    label: &'static str,
-}
-
-/// The mark of a task whose row state is `label` ([`task_row_state`]).
-fn task_mark(stage: Stage, label: &'static str) -> TaskMark {
-    let (icon, tone, label) = match label {
-        "needs you" => (StageIcon::Attention, StageTone::NeedsYou, label),
-        "failed" => (StageIcon::Failed, StageTone::Failed, label),
-        "ready" if stage == Stage::Merged => (StageIcon::Merged, StageTone::Merged, "merged"),
-        "ready" | "done" => (StageIcon::Ready, StageTone::Ready, label),
-        "planning" => (StageIcon::Planning, StageTone::Running, label),
-        "checking" => (StageIcon::Checking, StageTone::Running, label),
-        "running" => (StageIcon::Working, StageTone::Running, label),
-        "cancelled" => (StageIcon::Cancelled, StageTone::Muted, label),
-        _ => (StageIcon::Idle, StageTone::Muted, label),
-    };
-    TaskMark { icon, tone, label }
-}
-
-fn tone_color(tone: StageTone, c: Colors) -> Hsla {
-    match tone {
-        StageTone::Running => crate::theme::hex(if c.light { "#2f6bd8" } else { "#8fb8ff" }),
-        StageTone::NeedsYou => c.warning,
-        StageTone::Ready => c.success,
-        StageTone::Failed => c.danger,
-        StageTone::Merged => crate::theme::hex(if c.light { "#6d56d6" } else { "#9a8cff" }),
-        StageTone::Muted => c.subtle,
-    }
-}
-
-/// A task's status icon, `STAGE_ICON` across, centred in a column `STAGE_COLUMN` wide so task rows
-/// line up with the session rows. The column is `STAGE_HEIGHT` tall.
-const STAGE_ICON: f32 = 12.0;
-const STAGE_HEIGHT: f32 = 22.0;
-const STAGE_COLUMN: f32 = 30.0;
-
-/// The stage's icon; `spin`: a running task's loader turns.
-fn task_mark_view(mark: TaskMark, spin: bool, id: SharedString, c: Colors) -> Div {
-    let color = tone_color(mark.tone, c);
-    let color = if mark.icon == StageIcon::Ready { color.opacity(0.7) } else { color };
-    let name = match mark.icon {
-        StageIcon::Working => IconName::LoaderCircle,
-        StageIcon::Attention => IconName::TriangleAlert,
-        StageIcon::Ready => IconName::Check,
-        StageIcon::Failed => IconName::X,
-        StageIcon::Planning => IconName::ListTodo,
-        StageIcon::Checking => IconName::ListChecks,
-        StageIcon::Merged => IconName::GitMerge,
-        StageIcon::Cancelled => IconName::Minus,
-        StageIcon::Idle => IconName::Ellipsis,
-    };
-    let icon = if spin && mark.icon == StageIcon::Working {
-        super::updates_ui::spinning_icon(name, STAGE_ICON, Some(color), id).into_any_element()
-    } else {
-        Icon::new(name).size(px(STAGE_ICON)).text_color(color).into_any_element()
-    };
-    div().w(px(STAGE_COLUMN)).h(px(STAGE_HEIGHT)).flex_shrink_0().flex().items_center().justify_center().child(icon)
-}
-
-/// The most agent logos a task row shows before "+N".
-const TASK_LOGOS: usize = 6;
-
-/// A task's agents as small overlapping model logos (the agent's own mark when its model is
-/// unknown).
-fn agent_logos(panes: &[&Pane], c: Colors) -> Div {
-    let ring = card_bg(c);
-    let mut row = div().flex().items_center().flex_shrink_0();
-    for (i, p) in panes.iter().take(TASK_LOGOS).enumerate() {
-        let disc = match model_badge(&p.provider, p.current_model.as_deref(), p.model.as_deref()) {
-            Some(b) => model_badge::sized_disc(c, b.family, ring, 12.0),
-            None => div().size(px(16.0)).rounded_full().bg(ring).flex().items_center().justify_center()
-                .child(div().size(px(12.0)).rounded_full().bg(c.hover).flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, &p.provider, 8.0, 1.0))),
-        };
-        row = row.child(disc.when(i > 0, |d| d.ml(px(-6.0))));
-    }
-    row.when(panes.len() > TASK_LOGOS, |d| d.child(div().ml_0p5().text_size(px(10.0)).child(format!("+{}", panes.len() - TASK_LOGOS))))
-}
-
 /// The key a task's name animates under (smart naming's dust swap), apart from pane ids.
 pub(super) fn task_swap_key(id: &str) -> String {
     format!("task:{id}")
-}
-
-/// The count on a collapsed workspace: its open tasks, else its agents, else its panes.
-pub(super) fn header_count(tasks: usize, agents: usize, live: usize) -> Option<String> {
-    let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-    if tasks > 0 {
-        Some(plural(tasks, "task"))
-    } else if agents > 0 {
-        Some(plural(agents, "agent"))
-    } else {
-        (live > 0).then(|| live.to_string())
-    }
 }
 
 /// A task's goal on one short line.
@@ -557,59 +423,183 @@ pub(super) fn short_goal(goal: &str) -> String {
     out
 }
 
-
-/// Tree lines in the Tasks sidebar: a task's (or "Other agents"') children hang off a 1px line
-/// (`border_strong`: `edge` vanishes on a selected row) that drops from under the parent's dot
-/// and ends in └ at the last child.
+/// Tree lines used by paired remote machine groups in `connect_ui`.
 const TREE_INDENT: f32 = 24.0;
-/// The pane column's gap between rows (`gap_0p5`), which the line bridges.
 const TREE_GAP: f32 = 2.0;
-/// Where the line runs: under a task row's status icon (row padding 6 + half of it)…
-const TREE_X_TASK: f32 = 6.0 + STAGE_COLUMN / 2.0;
-/// …and under the "Other agents" icon (row padding 8 + half its 12px icon).
 pub(super) const TREE_X_OTHER: f32 = 8.0 + 6.0;
 
-/// What a click on an agent row does.
-#[derive(Debug, PartialEq, Eq)]
-enum RowClick {
-    /// Open Home on its task's thread, switched to this agent.
-    Thread,
-    /// Focus its pane.
-    Pane,
-    Rename,
-}
-
-/// An agent under a task opens in its task's thread, and a double-click goes on to its pane
-/// (renaming stays in its menu and the pane header). Any other row focuses its pane, and a
-/// double-click renames it, as before.
-fn row_click(in_task: bool, clicks: usize) -> RowClick {
-    match (in_task, clicks >= 2) {
-        (true, false) => RowClick::Thread,
-        (true, true) | (false, false) => RowClick::Pane,
-        (false, true) => RowClick::Rename,
-    }
-}
-
-/// A line centered on `x` (so it sits on whole device pixels at 2x) and the elbow's width from it
-/// to the agent tile, which starts after the indent and the row's own 6px padding.
 fn tree_geometry(x: f32) -> (f32, f32) {
     let left = x - 0.5;
     (left, TREE_INDENT + 6.0 - left)
 }
 
-/// The trunk under an open parent row: from `below` its center (clear of a task's status icon) down
-/// through the gap to its first child. The parent row must be `relative()`.
 pub(super) fn tree_trunk(x: f32, below: f32, c: Colors) -> Div {
     div().absolute().left(px(tree_geometry(x).0)).w(px(1.0)).top(relative(0.5)).mt(px(below)).bottom(px(-TREE_GAP)).bg(c.border_strong)
 }
 
-/// A child row on the tree: the line comes down from above (bridging the gap), and turns into
-/// the row's tile; at the `last` child it stops there in a └, so nothing runs below it.
 pub(super) fn tree_child(row: AnyElement, x: f32, last: bool, c: Colors) -> Div {
     let (left, elbow) = tree_geometry(x);
     div().relative().pl(px(TREE_INDENT)).child(row)
         .child(div().absolute().left(px(left)).w(px(1.0)).top(px(-TREE_GAP)).bg(c.border_strong).map(|d| if last { d.bottom(relative(0.5)) } else { d.bottom_0() }))
         .child(div().absolute().left(px(left)).w(px(elbow)).h(px(1.0)).top(relative(0.5)).mt(px(-0.5)).bg(c.border_strong))
+}
+
+/// Most model discs shown on a calm thread row before "+N".
+const THREAD_DISCS_MAX: usize = 3;
+
+/// Whether a thread row should be highlighted as the active item.
+pub(super) fn thread_row_active(item: &ThreadItem, view: View, home_thread: Option<&str>, focused_pane: Option<&str>) -> bool {
+    match &item.kind {
+        ThreadKind::Task { task_id, .. } => {
+            if view == View::Home {
+                home_thread == Some(task_id.as_str())
+            } else if view == View::Workspace {
+                focused_pane.is_some_and(|fp| item.sub_threads.iter().any(|s| s.pane_id == fp))
+            } else {
+                false
+            }
+        }
+        ThreadKind::Pane { pane_id, .. } => view == View::Workspace && focused_pane == Some(pane_id.as_str()),
+    }
+}
+
+/// Strips the internal `"winfer/"` branch prefix for compact sidebar display.
+pub(super) fn format_branch(branch: Option<&str>) -> Option<String> {
+    let b = branch?.trim();
+    if b.is_empty() {
+        return None;
+    }
+    Some(b.strip_prefix("winfer/").unwrap_or(b).to_string())
+}
+
+/// Collects archived panes across local workspaces, filtered by optional search query and
+/// workspace chip key.
+pub(super) fn filter_archived_panes<'a>(
+    state: &'a AppState,
+    tasks: &'a [HomeTask],
+    query: &str,
+    workspace: Option<&str>,
+) -> Vec<(&'a Workspace, ArchivedPane<'a>)> {
+    let q = query.trim().to_lowercase();
+    let mut out = Vec::new();
+    for ws in state.workspaces.iter().filter(|w| w.remote.is_none()) {
+        if let Some(filter_ws) = workspace.filter(|w| !w.is_empty()) {
+            let matches_ws = if filter_ws == NO_PROJECT_WORKSPACE_ID {
+                ws.is_no_project()
+            } else {
+                ws.id == filter_ws || ws.name.eq_ignore_ascii_case(filter_ws)
+            };
+            if !matches_ws {
+                continue;
+            }
+        }
+        for entry in archived_panes(ws, tasks) {
+            if !q.is_empty() {
+                let label = state.pane_label(entry.pane).to_lowercase();
+                let branch = entry.pane.worktree.as_ref().map(|w| w.branch.to_lowercase()).unwrap_or_default();
+                let ws_name = ws.name.to_lowercase();
+                if !label.contains(&q) && !branch.contains(&q) && !ws_name.contains(&q) {
+                    continue;
+                }
+            }
+            out.push((ws, entry));
+        }
+    }
+    out
+}
+
+/// Compact 15×15 project badge for a thread row (`>_` for shell, sparkles for No project, colored
+/// monogram for a workspace).
+fn project_badge(item: &ThreadItem, c: Colors) -> Div {
+    if item.is_shell() {
+        let fg = crate::theme::hex(if c.light { "#207245" } else { "#86d9a8" });
+        return div().size(px(15.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
+            .bg(Hsla { a: 0.16, ..fg })
+            .child(Icon::new(IconName::SquareTerminal).size(px(9.5)).text_color(fg));
+    }
+    if item.is_no_project() {
+        return div().size(px(15.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
+            .bg(c.hover)
+            .child(Icon::new(IconName::Sparkles).size(px(9.5)).text_color(c.muted));
+    }
+    let color = hsla(name_hue(&item.workspace) / 360.0, 0.65, 0.62, 1.0);
+    div().size(px(15.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
+        .bg(Hsla { a: 0.18, ..color })
+        .text_size(px(9.0)).font_weight(FontWeight::BOLD).text_color(color)
+        .child(monogram(&item.workspace))
+}
+
+/// Purple pill for remote paired machines on thread rows and remote workspace headers.
+fn remote_machine_tag(name: &str, c: Colors) -> Div {
+    let purple = crate::theme::hex(if c.light { "#6d48d6" } else { "#c4b5fd" });
+    div().flex_shrink_0().px_1().py(px(1.0)).rounded(px(4.0))
+        .bg(Hsla { a: 0.16, ..purple })
+        .text_size(px(9.5)).line_height(px(11.0)).text_color(purple)
+        .child(name.to_string())
+}
+
+/// Overlapping model discs (up to 3 + "+N") or a shell disc for a calm thread row.
+fn thread_model_discs(item: &ThreadItem, ring: Hsla, c: Colors) -> Div {
+    if item.is_shell() {
+        let fg = crate::theme::hex(if c.light { "#207245" } else { "#a7f3c8" });
+        return div().size(px(15.0)).flex_shrink_0().rounded_full().bg(Hsla { a: 0.18, ..fg })
+            .flex().items_center().justify_center()
+            .child(Icon::new(IconName::SquareTerminal).size(px(9.0)).text_color(fg));
+    }
+    let mut row = div().flex().items_center().flex_shrink_0();
+    let models: &[ThreadModel] = &item.models;
+    for (i, m) in models.iter().take(THREAD_DISCS_MAX).enumerate() {
+        let disc = match &m.badge {
+            Some(b) => model_badge::sized_disc(c, b.family, ring, 12.0),
+            None => div().size(px(16.0)).rounded_full().bg(ring).flex().items_center().justify_center()
+                .child(div().size(px(12.0)).rounded_full().bg(c.hover).flex().items_center().justify_center()
+                    .child(crate::ui::code_pickers::mark(c, &m.provider, 8.0, 1.0))),
+        };
+        row = row.child(disc.when(i > 0, |d| d.ml(px(-5.0))));
+    }
+    row.when(models.len() > THREAD_DISCS_MAX, |d| {
+        d.child(div().ml_0p5().text_size(px(9.5)).text_color(c.subtle).child(format!("+{}", models.len() - THREAD_DISCS_MAX)))
+    })
+}
+
+/// Status pill on the right of a thread row (needs you / working spinner / ✓ ready / failed /
+/// merged / cancelled / shell / elapsed).
+fn thread_status_pill(item: &ThreadItem, c: Colors) -> Div {
+    let running_color = crate::theme::hex(if c.light { "#2f6bd8" } else { "#7aa7ff" });
+    let merged_color = crate::theme::hex(if c.light { "#6d56d6" } else { "#9a8cff" });
+    let base = div().flex().items_center().gap_1().flex_shrink_0().text_size(px(10.5)).font_weight(FontWeight::MEDIUM);
+    if item.bucket == LifecycleBucket::Settled {
+        return match item.status_label {
+            "merged" => base.text_color(merged_color).child("Merged"),
+            "cancelled" => base.text_color(c.subtle).child("Cancelled"),
+            _ => base.text_color(c.subtle).child(item.summary.elapsed.clone()),
+        };
+    }
+    if item.is_shell() {
+        return base.text_color(c.subtle).child("Shell");
+    }
+    match item.status {
+        ThreadStatus::NeedsYou => base.text_color(c.warning)
+            .child(div().size(px(6.0)).rounded_full().bg(c.warning))
+            .child("Needs you"),
+        ThreadStatus::Failed => base.text_color(c.danger)
+            .child(div().size(px(6.0)).rounded_full().bg(c.danger))
+            .child("Failed"),
+        ThreadStatus::Working => {
+            let label = if item.summary.elapsed == "live" { "Working".to_string() } else { item.summary.elapsed.clone() };
+            let spin_id = SharedString::from(format!("th-sp-{}", item.id.as_str()));
+            base.text_color(running_color)
+                .child(super::updates_ui::spinning_icon(IconName::LoaderCircle, 10.0, Some(running_color), spin_id))
+                .child(label)
+        }
+        ThreadStatus::Ready => base.text_color(c.success)
+            .child(Icon::new(IconName::Check).size(px(10.5)).text_color(c.success))
+            .child("Ready"),
+        ThreadStatus::Idle => {
+            let label = if item.summary.elapsed == "live" { "Idle".to_string() } else { item.summary.elapsed.clone() };
+            base.text_color(c.subtle).child(label)
+        }
+    }
 }
 
 impl Root {
@@ -630,13 +620,46 @@ impl Root {
         .detach();
     }
 
+    fn ensure_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(input) = &self.sidebar.search_input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads…"));
+        cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        self.sidebar.search_input = Some(input.clone());
+        input
+    }
+
+    /// Esc while the sidebar search has text or focus: clears the query and restores focus.
+    pub(super) fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(input) = self.sidebar.search_input.clone() else { return false };
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let non_empty = !input.read(cx).value().is_empty();
+        if !focused && !non_empty {
+            return false;
+        }
+        if non_empty {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        if focused {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn start_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.state.read(cx).pane(id).map(|p| p.custom_title.clone().unwrap_or_else(|| self.state.read(cx).pane_label(p))).unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name this session").default_value(current));
         let pane = id.to_string();
         cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, _, cx| match event {
             InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                if this.sidebar.renaming.as_ref().is_some_and(|(p, _)| *p == pane) {
+                if !this.sidebar.renaming_workspace && this.sidebar.renaming.as_ref().is_some_and(|(p, _)| *p == pane) {
                     let name = input.read(cx).value().to_string();
                     this.sidebar.renaming = None;
                     this.focused_view = None;
@@ -651,6 +674,34 @@ impl Root {
             i.select_all(window, cx);
         });
         self.sidebar.renaming = Some((id.to_string(), input));
+        self.sidebar.renaming_workspace = false;
+        self.sidebar.rename_in_header = false;
+        cx.notify();
+    }
+
+    pub(super) fn start_rename_workspace(&mut self, ws_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.state.read(cx).workspaces.iter().find(|w| w.id == ws_id).map(|w| w.name.clone()).unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Workspace name").default_value(current));
+        let target = ws_id.to_string();
+        cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, _, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                if this.sidebar.renaming_workspace && this.sidebar.renaming.as_ref().is_some_and(|(w, _)| *w == target) {
+                    let name = input.read(cx).value().to_string();
+                    this.sidebar.renaming = None;
+                    this.sidebar.renaming_workspace = false;
+                    this.focused_view = None;
+                    this.update_state(cx, |s| s.rename_workspace(&target, &name));
+                }
+            }
+            _ => {}
+        })
+        .detach();
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        self.sidebar.renaming = Some((ws_id.to_string(), input));
+        self.sidebar.renaming_workspace = true;
         self.sidebar.rename_in_header = false;
         cx.notify();
     }
@@ -659,6 +710,7 @@ impl Root {
     pub(super) fn cancel_rename(&mut self, cx: &mut Context<Self>) -> bool {
         let open = self.sidebar.renaming.take().is_some();
         if open {
+            self.sidebar.renaming_workspace = false;
             self.focused_view = None;
             cx.notify();
         }
@@ -671,7 +723,9 @@ impl Root {
         let id = ws.id.clone();
         let switch = Command::WorkspaceSwitch(id.clone());
         let spawn = |worktree: Option<bool>| Command::Spawn { provider: None, count: 1, prompt: None, worktree, model: None };
+        let showing_wt = expanded_list(s, EXPANDED_WORKTREES).iter().any(|x| x == &id);
         let mut items = vec![
+            MenuItem::command("New thread here…", Command::NewThread { workspace_id: Some(id.clone()) }),
             MenuItem::command("Open", switch.clone()),
             MenuItem::commands(format!("New {agent} here"), vec![switch.clone(), spawn(None)]),
         ];
@@ -679,6 +733,14 @@ impl Root {
             items.push(MenuItem::commands(format!("New {agent} without worktree"), vec![switch.clone(), spawn(Some(false))]));
         }
         items.push(MenuItem::commands("New worktree from a branch…", vec![switch.clone(), Command::Overlay { overlay: Overlay::Branch, provider: None }]));
+        let wt_ws = ws.clone();
+        items.push(MenuItem::run(if showing_wt { "Hide branches / worktrees" } else { "Show branches / worktrees" }, move |this, _, cx| {
+            let wid = wt_ws.id.clone();
+            this.update_state(cx, |s| toggle_expanded(s, EXPANDED_WORKTREES, &wid));
+            if !showing_wt {
+                this.refresh_worktrees(&wt_ws, cx);
+            }
+        }));
         let toggle = id.clone();
         items.push(MenuItem::run(if ws.use_worktrees { "Stop giving new agents a worktree" } else { "Give every new agent a worktree" }, move |this, _, cx| {
             this.update_state(cx, |s| {
@@ -687,6 +749,8 @@ impl Root {
                 }
             });
         }));
+        let rename_ws = id.clone();
+        items.push(MenuItem::run("Rename workspace…", move |this, window, cx| this.start_rename_workspace(&rename_ws, window, cx)));
         items.push(MenuItem::Separator);
         items.push(MenuItem::commands("Open in code editor", vec![switch, Command::EditorOpen { target: None, editor: None }]));
         let (reveal, copy) = (ws.root_dir.clone(), ws.root_dir.clone());
@@ -846,300 +910,393 @@ impl Root {
         })
     }
 
-    /// `task`: the open task the row sits under (Tasks mode), whose thread a click opens.
-    /// `task_number`: owning task number shown as muted text for archived panes.
-    fn render_pane_row(&self, pane: &Pane, index: usize, sortable: bool, task: Option<&str>, task_number: Option<u32>, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn thread_tooltip(&self, item: &ThreadItem, cx: &App) -> String {
         let s = self.state.read(cx);
-        // Under a task in Home: lit while its thread shows this agent.
-        let focused = match task {
-            Some(t) if s.view() == View::Home => self.home.thread.as_deref() == Some(t) && self.home.agent.get(t) == Some(&pane.id),
-            _ => s.focused_pane_id.as_deref() == Some(&pane.id) && s.active_workspace_id == pane.workspace_id,
-        };
-        let label = s.pane_label(pane);
-        let percent = s.progress.get(&pane.id).filter(|_| pane.provider != "shell" && pane.status != AgentStatus::Idle).and_then(|e| e.percent);
-        let branch = pane.worktree.as_ref().map(|t| t.branch.trim_start_matches("winfer/").to_string());
-        let doing = if pane.status == AgentStatus::NeedsInput { Some("Needs your input".to_string()) } else { s.progress.get(&pane.id).and_then(|e| e.step.clone()) };
-        let mut tooltip = self.pane_tooltip(pane, cx);
-        if task.is_some() {
-            tooltip.push_str("\nClick to open its thread in Home · double-click opens its pane");
-        }
-        let (task, menu_task) = (task.map(str::to_string), task.map(str::to_string));
-        let renaming = self.sidebar.renaming.as_ref().filter(|(id, _)| *id == pane.id && !self.sidebar.rename_in_header).map(|(_, input)| input.clone());
-        let status = pane.status;
-        let (focus, menu_pane, rename, hover_dir) = (pane.id.clone(), pane.clone(), pane.id.clone(), pane.cwd.clone());
-        let close = pane.id.clone();
-        let mono = crate::fonts::mono(cx);
-        let drag = DraggedRow { id: pane.id.clone(), label: label.clone(), workspace: false, c };
-        let drop_ws = pane.workspace_id.clone();
-        let emphasized = pane.unseen || focused;
-        let meta = match status {
-            AgentStatus::NeedsInput => Some(("needs you".to_string(), c.warning)),
-            AgentStatus::Done => Some(("done".to_string(), c.success)),
-            AgentStatus::Error => Some(("error".to_string(), c.danger)),
-            _ => percent.map(|n| (format!("{n}%"), c.subtle)),
-        };
-        let mut detail = div().flex().items_center().gap_1().line_height(px(13.0)).text_size(px(11.0)).text_color(c.subtle).min_w_0();
-        let mut has_detail = false;
-        if let Some(n) = task_number {
-            detail = detail.child(div().flex_shrink_0().child(format!("Task {n}")));
-            has_detail = true;
-        }
-        if let Some(b) = &branch {
-            if has_detail {
-                detail = detail.child(div().opacity(0.6).child("·"));
-            }
-            detail = detail.child(div().flex().items_center().gap_1().flex_shrink(1.0).min_w_0().font_family(mono.clone()).text_size(px(10.5))
-                .child(Icon::new(IconName::GitBranch).size(px(10.0)))
-                .child(div().truncate().child(b.clone())));
-            has_detail = true;
-        }
-        if let Some(d) = &doing {
-            if has_detail {
-                detail = detail.child(div().opacity(0.6).child("·"));
-            }
-            detail = detail.child(div().flex_1().min_w_0().truncate().when(status == AgentStatus::NeedsInput, |x| x.text_color(c.warning)).child(d.clone()));
-            has_detail = true;
-        }
-        let row = div().id(SharedString::from(format!("row-{}", pane.id))).flex().items_center().gap(px(9.0)).rounded(px(7.0)).px_1p5().py(px(5.5)).cursor_pointer()
-            .text_size(px(12.5))
-            .when(focused, |d| d.bg(c.active).text_color(c.fg))
-            .when(!focused, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-            .when(pane.archived && !focused, |d| d.opacity(0.6))
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.refresh_listing(hover_dir.clone(), cx);
+        match &item.kind {
+            ThreadKind::Pane { pane_id, .. } => {
+                if let Some(pane) = s.pane(pane_id) {
+                    let mut tip = self.pane_tooltip(pane, cx);
+                    tip.push_str("\nClick to open · double-click to rename · middle-click to close");
+                    return tip;
                 }
-            }))
-            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| match row_click(task.is_some(), e.click_count()) {
-                RowClick::Thread => this.home_drill(task.as_deref().unwrap_or_default(), Some(Some(focus.clone())), cx),
-                // From a task's row, leave Home for the pane (Focus alone would stay in Home).
-                RowClick::Pane if task.is_some() => this.home_focus_pane(&focus, window, cx),
-                RowClick::Pane => this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx),
-                RowClick::Rename => this.start_rename(&rename, window, cx),
-            }))
-            .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                let mut items = this.pane_menu(&menu_pane, cx);
-                // Under a task: its thread first, and "Focus" says where it goes.
-                if let Some(t) = menu_task.clone() {
-                    let (id, pane) = (menu_pane.id.clone(), menu_pane.id.clone());
-                    if menu_pane.headless && !menu_pane.archived {
-                        items.splice(0..1, [
-                            MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&t, Some(Some(id.clone())), cx)),
-                        ]);
+                item.title.clone()
+            }
+            ThreadKind::Task { task_id, number, summary, .. } => {
+                let mut lines = Vec::new();
+                if let Some(task) = self.task(task_id) {
+                    let goal = task.goal.chars().take(280).collect::<String>().trim().to_string();
+                    if task.name.trim().is_empty() {
+                        lines.push(format!("Task {number} · {goal}"));
                     } else {
-                        items.splice(0..1, [
-                            MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&t, Some(Some(id.clone())), cx)),
-                            MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&pane, window, cx)),
-                        ]);
-                    }
-                }
-                let title = menu_pane.worktree.as_ref().map_or(menu_pane.cwd.clone(), |t| t.branch.clone());
-                this.open_menu(e.position, Some(title), items, cx);
-            }))
-            .child(Self::session_tile(pane, status, card_bg(c), c))
-            .child(
-                div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
-                        .child(match renaming {
-                            Some(input) => div().flex_1().child(Input::new(&input)).into_any_element(),
-                            None => div().flex_1().min_w_0().truncate().when(emphasized, |d| d.text_color(c.fg).font_weight(FontWeight::MEDIUM)).child(super::title_swap::title("side", &pane.id, &label)).into_any_element(),
-                        })
-                        .when_some(meta, |d, (text, color)| d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(color).when(percent.is_some() && status == AgentStatus::Working, |d| d.font_family(mono.clone())).child(text))))
-                    .when(has_detail, |d| d.child(detail)),
-            );
-        if !sortable {
-            return row.into_any_element();
-        }
-        row.on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone()))
-            .drag_over::<DraggedRow>(move |d, dragged, _, _| if dragged.workspace { d } else { d })
-            .on_drop(cx.listener(move |this, dragged: &DraggedRow, _, cx| {
-                if dragged.workspace {
-                    return;
-                }
-                let id = dragged.id.clone();
-                this.update_state(cx, |s| {
-                    let Some(w) = s.workspaces.iter_mut().find(|w| w.id == drop_ws) else { return };
-                    let Some(pane) = w.panes.iter().find(|p| p.id == id).cloned() else { return };
-                    let (mut group, rest): (Vec<Pane>, Vec<Pane>) = w.panes.drain(..).partition(|p| p.archived == pane.archived);
-                    if let Some(from) = group.iter().position(|p| p.id == id) {
-                        move_item(&mut group, from, index);
-                    }
-                    w.panes = if pane.archived { rest.into_iter().chain(group).collect() } else { group.into_iter().chain(rest).collect() };
-                });
-            }))
-            .into_any_element()
-    }
-
-    /// A task in an expanded workspace: its stage icon, name and stage over its agents' logos and
-    /// number. Calm on purpose: no live step or percent (the tooltip has the step), and it never
-    /// moves when its status changes.
-    fn render_task_row(&self, ws_id: &str, g: &TaskGroup, open: bool, asks: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let s = self.state.read(cx);
-        let t = g.task;
-        let statuses: Vec<AgentStatus> = g.panes.iter().filter(|p| p.provider != "shell").map(|p| p.status).collect();
-        let working = self.task_working(t, cx);
-        let (dot, stage) = task_row_state(t.stage, &statuses, asks, working);
-        let mut mark = task_mark(t.stage, stage);
-        // Planning and checking turn the loader too while something really works.
-        let spin = dot == AgentStatus::Working && (working || statuses.contains(&AgentStatus::Working));
-        if spin {
-            mark.icon = StageIcon::Working;
-        }
-        let stage = mark.label;
-        let agents: Vec<&Pane> = g.panes.iter().copied().filter(|p| p.provider != "shell").collect();
-        // Lit while its main chat shows: its thread in Home, or (elsewhere) its focused pane. An
-        // other agent's chat lights only that agent's row.
-        let open_pane = |id: &str| s.pane(id).is_some();
-        let lone = lone_thread(&g.panes);
-        let focused = if let Some(p) = lone {
-            // The task's only row: lit for any of its chats in Home, else for its focused pane.
-            if s.view() == View::Home { self.home.thread.as_deref() == Some(t.id.as_str()) } else { s.focused_pane_id.as_deref() == Some(p.id.as_str()) && s.active_workspace_id == p.workspace_id }
-        } else if s.view() == View::Home {
-            self.home.thread.as_deref() == Some(t.id.as_str()) && task_row_lit(t.mode, self.home.agent.get(&t.id).map(String::as_str), &t.panes, open_pane)
-        } else {
-            // A forked or remote task's main chat is no pane of it, only Home shows it.
-            g.panes.iter().any(|p| s.focused_pane_id.as_deref() == Some(p.id.as_str()) && s.active_workspace_id == p.workspace_id && t.mode == TaskMode::Light && task_row_lit(t.mode, Some(&p.id), &t.panes, open_pane))
-        };
-        let target = task_focus_target(&g.panes).map(|p| p.id.clone());
-        let step = target.as_ref().and_then(|id| s.progress.get(id)).and_then(|e| e.step.clone());
-        let label = task_row_title(t);
-        // A task no local workspace shows (another machine's): where it runs goes first.
-        let number = if t.machine.is_some() { format!("{} · {}", t.workspace, t.title()) } else { t.title() };
-        let full_goal = t.goal.chars().take(300).collect::<String>().trim().to_string();
-        let mut tip = if t.name.trim().is_empty() { vec![format!("{} · {full_goal}", t.title())] } else { vec![format!("{} · {}", t.title(), t.name.trim()), full_goal] };
-        tip.push(format!("Stage: {stage}"));
-        tip.push(match g.panes.len() {
-            0 => "No agents here yet".into(),
-            n => format!("Agents: {n}"),
-        });
-        tip.extend(agents.iter().map(|p| {
-            let model = Self::pane_badge(p).map_or_else(|| s.provider_name(&p.provider), |b| b.name);
-            format!("• {} · {model} ({})", s.pane_label(p), status_label(p.status))
-        }));
-        tip.extend(step.map(|a| format!("Now: {}", super::home_nav::one_line(&a))));
-        tip.push(if task_expandable(&g.panes) {
-            "Click to open its thread in Home · ▸ shows its agents · right-click for more".into()
-        } else if lone.is_some() {
-            "Click to open its thread in Home · double-click opens its pane · right-click for more".into()
-        } else {
-            "Click to open its thread in Home · right-click for more".into()
-        });
-        let tip = tip.join("\n");
-        let tone = tone_color(mark.tone, c);
-        let stage = if agents.len() > 1 { format!("{stage} · {}", agents.len()) } else { stage.to_string() };
-        let task_id = t.id.clone();
-        let (lone_click, lone_menu, orchestrated) = (lone.map(|p| p.id.clone()), lone.cloned(), t.mode != TaskMode::Light);
-        let (drill, menu_task, menu_pane) = (t.id.clone(), t.clone(), target.clone());
-        let chevron = task_expandable(&g.panes).then(|| {
-            div().id(SharedString::from(format!("task-chevron-{ws_id}-{}", t.id))).flex().items_center().flex_shrink_0().rounded_sm().px_0p5().text_color(c.subtle)
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .tooltip(move |window, cx| Tooltip::new(if open { "Hide its agents" } else { "Show its agents" }).build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.update_state(cx, |s| toggle_expanded(s, "expandedTasks", &task_id));
-                }))
-                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)))
-        });
-        div().id(SharedString::from(format!("task-{ws_id}-{}", t.id))).relative().flex().items_center().gap(px(9.0)).rounded(px(7.0)).px_1p5().py(px(5.5)).cursor_pointer()
-            .text_size(px(12.5))
-            .when(focused, |d| d.bg(c.active).text_color(c.fg))
-            .when(!focused, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| match &lone_click {
-                // As a click on its agent's row would.
-                Some(pane) => match row_click(true, e.click_count()) {
-                    RowClick::Thread => this.home_drill(&drill, Some(Some(pane.clone())), cx),
-                    _ => this.home_focus_pane(pane, window, cx),
-                },
-                None => this.home_drill(&drill, Some(None), cx),
-            }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                let id = menu_task.id.clone();
-                let items = match &lone_menu {
-                    // Its agent's actions, then the task's.
-                    Some(pane) => {
-                        let mut items = this.pane_menu(pane, cx);
-                        let (thread, agent, open_pane) = (id.clone(), pane.id.clone(), pane.id.clone());
-                        let mut first = vec![
-                            MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&thread, Some(Some(agent.clone())), cx)),
-                        ];
-                        if !pane.headless || pane.archived {
-                            first.push(MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&open_pane, window, cx)));
+                        lines.push(format!("Task {number} · {}", task.name.trim()));
+                        if !goal.is_empty() {
+                            lines.push(goal);
                         }
-                        // A fork's or remote task's main chat is not its agent's.
-                        if orchestrated {
-                            first.push(MenuItem::run("Open orchestrator chat", move |this, _, cx| this.home_drill(&id, Some(None), cx)));
-                        }
-                        items.splice(0..1, first);
-                        items.push(MenuItem::Separator);
-                        // The agent's menu already reveals the worktree, and "Open pane" shows it in its workspace.
-                        items.extend(this.task_menu(&menu_task, None, cx).into_iter().filter(|i| !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree") || label == "Show in its workspace")));
-                        items
                     }
-                    None => {
-                        let mut items = vec![MenuItem::run("Open its thread in Home", move |this, _, cx| this.home_drill(&id, Some(None), cx)), MenuItem::Separator];
-                        items.extend(this.task_menu(&menu_task, menu_pane.as_deref(), cx));
-                        items
-                    }
+                } else {
+                    lines.push(format!("Task {number} · {}", item.title));
+                }
+                let where_line = match &item.remote_machine {
+                    Some(rm) => format!("Workspace: {} ({rm})", item.workspace),
+                    None => format!("Workspace: {}", item.workspace),
                 };
-                this.open_menu(e.position, Some(menu_task.title()), items, cx);
+                lines.push(where_line);
+                lines.push(format!("Status: {}", item.status_label));
+                if let Some(b) = format_branch(item.branch.as_deref()) {
+                    lines.push(format!("Branch: {b}"));
+                }
+                if !summary.trim().is_empty() {
+                    lines.push(super::home_nav::one_line(summary));
+                }
+                if !item.sub_threads.is_empty() {
+                    lines.push(format!("Sub-threads: {} ({})", item.sub_threads.len(), item.summary.text));
+                    for sub in &item.sub_threads {
+                        let model = sub.model.badge.as_ref().map_or_else(|| s.provider_name(&sub.provider), |b| b.name.clone());
+                        let place = if sub.headless { "" } else { " · popped out" };
+                        lines.push(format!("• {} · {model} ({}){place}", sub.name, status_label(sub.status)));
+                    }
+                }
+                lines.push("Click to open thread · right-click for actions".into());
+                lines.join("\n")
+            }
+        }
+    }
+
+    fn thread_menu(&self, item: &ThreadItem, cx: &App) -> (Option<String>, Vec<MenuItem>) {
+        let s = self.state.read(cx);
+        match &item.kind {
+            ThreadKind::Pane { pane_id, .. } => {
+                let Some(pane) = s.pane(pane_id) else { return (None, Vec::new()) };
+                let title = pane.worktree.as_ref().map_or(pane.cwd.clone(), |t| t.branch.clone());
+                (Some(title), self.pane_menu(pane, cx))
+            }
+            ThreadKind::Task { task_id, mode, stage, .. } => {
+                let Some(task) = self.task(task_id).cloned() else { return (None, Vec::new()) };
+                let live_panes: Vec<Pane> = task.panes.iter().filter_map(|p| s.pane(p)).filter(|p| !p.archived).cloned().collect();
+                let id = task.id.clone();
+                let orchestrated = *mode != TaskMode::Light;
+                let mut items = if live_panes.len() == 1 {
+                    let pane = &live_panes[0];
+                    let mut items = self.pane_menu(pane, cx);
+                    let (thread, agent, open_pane) = (id.clone(), pane.id.clone(), pane.id.clone());
+                    let mut first = vec![MenuItem::run("Open thread", move |this, _, cx| this.home_drill(&thread, Some(Some(agent.clone())), cx))];
+                    if !pane.headless || pane.archived {
+                        first.push(MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&open_pane, window, cx)));
+                    }
+                    if orchestrated {
+                        let orch_id = id.clone();
+                        first.push(MenuItem::run("Open main chat", move |this, _, cx| this.home_drill(&orch_id, Some(None), cx)));
+                    }
+                    items.splice(0..1, first);
+                    items.push(MenuItem::Separator);
+                    items.extend(self.task_menu(&task, None, cx).into_iter().filter(|i| {
+                        !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree") || label == "Show in its workspace")
+                    }));
+                    items
+                } else {
+                    let open_id = id.clone();
+                    let mut items = vec![MenuItem::run("Open thread", move |this, _, cx| this.home_drill(&open_id, Some(None), cx))];
+                    let headless: Vec<Pane> = live_panes.iter().filter(|p| p.headless).cloned().collect();
+                    let popped: Vec<Pane> = live_panes.iter().filter(|p| !p.headless && self.can_fold_back(p)).cloned().collect();
+                    if !headless.is_empty() {
+                        let choices: Vec<MenuChoice> = headless
+                            .iter()
+                            .map(|p| {
+                                let pid = p.id.clone();
+                                MenuChoice::new(s.pane_label(p), move |this, window, cx| this.pop_out_pane(&pid, window, cx))
+                            })
+                            .collect();
+                        items.push(MenuItem::choice("Pop out sub-thread", choices));
+                    }
+                    if !popped.is_empty() {
+                        let choices: Vec<MenuChoice> = popped
+                            .iter()
+                            .map(|p| {
+                                let pid = p.id.clone();
+                                MenuChoice::new(s.pane_label(p), move |this, _, cx| this.fold_back_pane(&pid, cx))
+                            })
+                            .collect();
+                        items.push(MenuItem::choice("Fold back into thread", choices));
+                    }
+                    items.push(MenuItem::Separator);
+                    let target = live_panes
+                        .iter()
+                        .find(|p| p.status == AgentStatus::NeedsInput)
+                        .or_else(|| live_panes.iter().find(|p| p.status == AgentStatus::Working))
+                        .or_else(|| live_panes.last())
+                        .map(|p| p.id.as_str());
+                    items.extend(self.task_menu(&task, target, cx));
+                    items
+                };
+                if !stage.open() {
+                    let drop_id = id.clone();
+                    items.push(MenuItem::Separator);
+                    items.push(
+                        MenuItem::run("Remove from settled", move |this, _, cx| {
+                            if this.home.thread.as_deref() == Some(drop_id.as_str()) {
+                                this.home.thread = None;
+                            }
+                            this.home.tasks.retain(|t| t.id != drop_id);
+                            this.save_home(cx);
+                            this.reconcile_orphan_headless(cx);
+                            cx.notify();
+                        })
+                        .danger(),
+                    );
+                }
+                (Some(task.title()), items)
+            }
+        }
+    }
+
+    /// One calm thread row (task or standalone pane). Never expands into pane trees.
+    fn render_thread_row(&self, item: &ThreadItem, show_workspace: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.state.read(cx);
+        let active = thread_row_active(item, s.view(), self.home.thread.as_deref(), s.focused_pane_id.as_deref());
+        let ring = if active { c.active } else { c.panel };
+        let mono = crate::fonts::mono(cx);
+        let branch = format_branch(item.branch.as_deref());
+        let tip = self.thread_tooltip(item, cx);
+        let status_pill = thread_status_pill(item, c);
+        let discs = thread_model_discs(item, ring, c);
+
+        let pane_id_for_rename = item.id.pane_id();
+        let renaming = pane_id_for_rename.and_then(|pid| {
+            self.sidebar
+                .renaming
+                .as_ref()
+                .filter(|(id, _)| !self.sidebar.renaming_workspace && !self.sidebar.rename_in_header && id == pid)
+                .map(|(_, input)| input.clone())
+        });
+        let hover_dir = match &item.kind {
+            ThreadKind::Pane { pane_id, .. } => s.pane(pane_id).map(|p| p.cwd.clone()),
+            ThreadKind::Task { .. } => item
+                .workspace_id
+                .as_deref()
+                .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid && w.is_user_workspace()))
+                .map(|w| w.root_dir.clone()),
+        };
+
+        let title_key = match &item.kind {
+            ThreadKind::Task { task_id, .. } => task_swap_key(task_id),
+            ThreadKind::Pane { pane_id, .. } => pane_id.clone(),
+        };
+        let title_el: AnyElement = match renaming {
+            Some(input) => div().flex_1().min_w_0().child(Input::new(&input)).into_any_element(),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.5))
+                .line_height(px(16.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if item.bucket == LifecycleBucket::Settled && !active { c.muted } else { c.fg })
+                .child(super::title_swap::title("side", &title_key, &item.title))
+                .into_any_element(),
+        };
+
+        let click_kind = item.kind.clone();
+        let middle_kind = item.kind.clone();
+        let menu_item = item.clone();
+        let settled_dim = item.bucket == LifecycleBucket::Settled && !active;
+
+        let mut row = div()
+            .id(SharedString::from(format!("thread-{}", item.id.as_str())))
+            .flex()
+            .flex_col()
+            .gap(px(2.5))
+            .px_2p5()
+            .py(px(6.5))
+            .rounded(px(9.0))
+            .border_1()
+            .cursor_pointer()
+            .when(active, |d| d.bg(c.active).border_color(c.edge))
+            .when(!active, |d| d.border_color(gpui_kit::transparent_black()).hover(move |d| d.bg(c.hover)))
+            .when(settled_dim, |d| d.opacity(0.75))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .when_some(hover_dir, |d, dir| {
+                d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.refresh_listing(dir.clone(), cx);
+                    }
+                }))
+            })
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| match &click_kind {
+                ThreadKind::Task { task_id, .. } => {
+                    this.home_drill(task_id, Some(None), cx);
+                }
+                ThreadKind::Pane { pane_id, .. } => {
+                    if e.click_count() >= 2 {
+                        this.start_rename(pane_id, window, cx);
+                    } else {
+                        this.home_focus_pane(pane_id, window, cx);
+                    }
+                }
             }))
-            .when(open, |d| d.child(tree_trunk(TREE_X_TASK, STAGE_HEIGHT / 2.0, c)))
-            .child(task_mark_view(mark, spin, SharedString::from(format!("task-sp-{ws_id}-{}", t.id)), c))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
-                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(super::title_swap::title("side", &task_swap_key(&t.id), &label)))
-                    .child(div().flex_shrink_0().text_size(px(10.5)).text_color(tone).child(stage))
-                    .children(chevron))
-                .child(div().flex().items_center().gap_1p5().min_w_0().h(px(16.0)).text_size(px(11.0)).text_color(c.subtle)
-                    .when(!agents.is_empty(), |d| d.child(agent_logos(&agents, c)))
-                    .child(div().min_w_0().truncate().line_height(px(13.0)).child(number))))
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(move |this, _, window, cx| match &middle_kind {
+                    ThreadKind::Pane { pane_id, .. } => {
+                        cx.stop_propagation();
+                        this.execute(Command::Close(PaneRef::Id(pane_id.clone())), window, cx);
+                    }
+                    ThreadKind::Task { task_id, mode, stage, .. } if *mode == TaskMode::Light && stage.open() => {
+                        cx.stop_propagation();
+                        this.close_task_with(task_id, false, cx);
+                    }
+                    _ => {}
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    let (title, items) = this.thread_menu(&menu_item, cx);
+                    if !items.is_empty() {
+                        this.open_menu(e.position, title, items, cx);
+                    }
+                }),
+            );
+
+        if show_workspace {
+            row = row
+                .child(
+                    div().flex().items_center().justify_between().gap_1p5().text_size(px(11.0)).text_color(c.muted)
+                        .child(
+                            div().flex().items_center().gap_1().min_w_0()
+                                .child(project_badge(item, c))
+                                .child(div().truncate().child(item.workspace.clone()))
+                                .when_some(item.remote_machine.as_deref(), |d, rm| d.child(remote_machine_tag(rm, c))),
+                        )
+                        .child(status_pill),
+                )
+                .child(div().flex().items_center().min_w_0().child(title_el));
+        } else {
+            row = row.child(
+                div().flex().items_center().justify_between().gap_1p5().min_w_0()
+                    .child(title_el)
+                    .child(status_pill),
+            );
+        }
+
+        let foot_left = branch.unwrap_or_else(|| {
+            if item.sub_threads.len() > 1 {
+                format!("{} sub-threads", item.sub_threads.len())
+            } else {
+                String::new()
+            }
+        });
+        row = row.child(
+            div().flex().items_center().justify_between().gap_1p5().min_w_0().text_size(px(10.5)).text_color(c.subtle)
+                .child(div().flex_1().min_w_0().truncate().font_family(mono).child(foot_left))
+                .child(discs),
+        );
+
+        row.into_any_element()
+    }
+
+    /// Calm muted row for an archived pane under the collapsible Archived section.
+    fn render_archived_row(&self, ws: &Workspace, entry: &ArchivedPane, show_workspace: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.state.read(cx);
+        let pane = entry.pane;
+        let active = s.view() == View::Archive && s.focused_pane_id.as_deref() == Some(pane.id.as_str());
+        let label = s.pane_label(pane);
+        let branch = format_branch(pane.worktree.as_ref().map(|w| w.branch.as_str()));
+        let mono = crate::fonts::mono(cx);
+        let tip = self.pane_tooltip(pane, cx);
+        let focus_id = pane.id.clone();
+        let close_id = pane.id.clone();
+        let menu_pane = pane.clone();
+
+        let mut meta = Vec::new();
+        if show_workspace {
+            meta.push(ws.name.clone());
+        }
+        if let Some(n) = entry.task_number {
+            meta.push(format!("Task {n}"));
+        }
+        if let Some(b) = branch {
+            meta.push(b);
+        }
+        let sub = meta.join(" · ");
+
+        div()
+            .id(SharedString::from(format!("arch-{}", pane.id)))
+            .flex()
+            .flex_col()
+            .gap(px(1.5))
+            .px_2p5()
+            .py(px(5.5))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .when(active, |d| d.bg(c.active).text_color(c.fg))
+            .when(!active, |d| d.opacity(0.7).text_color(c.muted).hover(move |d| d.bg(c.hover).opacity(1.0).text_color(c.fg)))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.execute(Command::Focus(PaneRef::Id(focus_id.clone())), window, cx);
+            }))
+            .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close_id, cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    let items = this.pane_menu(&menu_pane, cx);
+                    let title = menu_pane.worktree.as_ref().map_or(menu_pane.cwd.clone(), |t| t.branch.clone());
+                    this.open_menu(e.position, Some(title), items, cx);
+                }),
+            )
+            .child(
+                div().flex().items_center().gap_1p5().min_w_0()
+                    .child(Icon::new(IconName::Archive).size(px(11.0)).flex_shrink_0().text_color(c.subtle))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).child(label)),
+            )
+            .when(!sub.is_empty(), |d| {
+                d.child(div().pl(px(17.0)).truncate().font_family(mono).text_size(px(10.0)).text_color(c.subtle).child(sub))
+            })
             .into_any_element()
     }
 
-    /// A collapsible group row in an expanded workspace ("Other agents · N", "Archived · N").
-    fn render_collapsible_group_row(
+    /// Collapsible section header (`Ready`, `Working`, `Settled`, `Archived`).
+    fn render_section_header(
         &self,
-        id: String,
-        icon: IconName,
-        label: String,
-        tip: &'static str,
+        id: &'static str,
+        label: &'static str,
+        count: usize,
+        open: bool,
         persist_key: &'static str,
-        ws_id: &str,
-        showing: bool,
+        default_open: bool,
         c: Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let flip = ws_id.to_string();
-        div().id(SharedString::from(id)).relative().flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0)).text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| toggle_expanded(s, persist_key, &flip))))
-            .when(showing, |d| d.child(tree_trunk(TREE_X_OTHER, 0.0, c)))
-            .child(Icon::new(icon).size(px(12.0)))
-            .child(div().flex_1().child(label))
-            .child(Icon::new(if showing { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)))
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_1p5()
+            .pt_2()
+            .pb(px(3.0))
+            .rounded(px(6.0))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.subtle)
+            .cursor_pointer()
+            .hover(move |d| d.text_color(c.muted))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.update_state(cx, |s| toggle_section(s, persist_key, default_open));
+            }))
+            .child(label)
+            .child(
+                div().flex().items_center().gap_1().text_size(px(10.5)).font_weight(FontWeight::NORMAL)
+                    .child(count.to_string())
+                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.5))),
+            )
             .into_any_element()
-    }
-
-    /// One segment of the Sessions · Review · History control.
-    /// One segment of the Sessions · Review · History control; a count takes the icon's place.
-    /// Labels show when the sidebar is wide enough for all three tabs, else the icons alone.
-    fn nav_tab(&self, id: &'static str, icon: IconName, label: &'static str, tip: String, count: usize, labels: bool, c: Colors) -> Stateful<Div> {
-        div().id(id).flex_1().min_w_0().h(px(28.0)).flex().items_center().justify_center().gap_1p5().rounded(px(6.0)).text_size(px(12.0)).text_color(c.muted).cursor_pointer()
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(if count > 0 { Self::count_badge(count, c).into_any_element() } else { Icon::new(icon).size(px(14.0)).flex_shrink_0().into_any_element() })
-            .when(labels, |d| d.child(div().truncate().child(label)))
     }
 
     fn count_badge(n: usize, c: Colors) -> Div {
         div().min_w(px(16.0)).h(px(16.0)).px_1().flex().items_center().justify_center().rounded_full().bg(c.accent).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.on_accent).child(n.to_string())
     }
 
-    /// Agents waiting for you, in every workspace.
+    /// Agents waiting for you, in every workspace (used by collapsed rail).
     fn waiting_panes(&self, cx: &App) -> Vec<Pane> {
         self.state.read(cx).all_panes().filter(|p| !p.archived && p.provider != "shell" && p.status == AgentStatus::NeedsInput).cloned().collect()
     }
@@ -1150,262 +1307,495 @@ impl Root {
         self.review.reviews.iter().filter(|r| r.status == ReviewStatus::Open && (everywhere || r.remote.is_some() || r.workspace_id == s.active_workspace_id)).count()
     }
 
-    pub(super) fn render_sidebar(&mut self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_sidebar(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = *c;
+        let search_input = self.ensure_sidebar_search(window, cx);
+        let query = search_input.read(cx).value().to_string();
+        let searching = !query.trim().is_empty();
+        let threads = self.threads(cx);
+        let needs_you = threads.needs_you_count();
+        let review_count = self.open_reviews(cx);
+
+        let s = self.state.read(cx);
+        let keys = |cmd: Command| commands::keys_for(&cmd, s);
+        let with_keys = |label: &str, k: Option<String>| k.map_or(label.to_string(), |k| format!("{label} ({k})"));
+        let home_tip = with_keys("Home: cross-project orchestrator", keys(Command::View(ViewTarget::Set(View::Home))));
+        let new_thread_tip = with_keys("New thread", keys(Command::NewThread { workspace_id: None }));
+        let overview_tip = with_keys("Overview — show all active threads & panes", keys(Command::View(ViewTarget::Toggle)));
+        let settings_tip = with_keys("Settings", keys(Command::Settings(None)));
+
+        let view = s.view();
+        let home_on = view == View::Home && self.home.thread.is_none();
+        let overview_on = view == View::Overview;
+        let grouping = ThreadGrouping::read(s);
+        let active_ws = s.active_workspace_id.clone();
+
+        // Top row 1: clean full-width Home row with compact "N needs you" badge when any thread awaits.
+        let home_row = div()
+            .id("nav-home")
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2p5()
+            .h(px(34.0))
+            .rounded(px(9.0))
+            .border_1()
+            .cursor_pointer()
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(c.fg)
+            .when(home_on, |d| d.bg(c.active).border_color(c.border_strong))
+            .when(!home_on, |d| d.bg(card_bg(c)).border_color(c.edge).hover(move |d| d.bg(c.hover)))
+            .tooltip(move |window, cx| Tooltip::new(home_tip.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.home_back(cx);
+                this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
+            }))
+            .child(
+                div().flex().items_center().gap_2()
+                    .child(Icon::new(IconName::LayoutDashboard).size(px(14.0)).text_color(if home_on { c.fg } else { c.muted }))
+                    .child("Home"),
+            )
+            .when(needs_you > 0, |d| {
+                d.child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(Hsla { a: 0.18, ..c.warning })
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.warning)
+                        .child(format!("{needs_you} needs you")),
+                )
+            });
+
+        // Top row 2: borderless "Search threads…" with `+` (new thread) and `◫` (Overview toggle).
+        let clear_search_input = search_input.clone();
+        let search_row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py(px(2.0))
+            .child(Icon::new(IconName::Search).size(px(13.0)).flex_shrink_0().text_color(c.subtle))
+            .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).text_size(px(12.0))))
+            .when(!query.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("sidebar-search-clear")
+                        .size(px(20.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .text_color(c.subtle)
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                        .tooltip(|window, cx| Tooltip::new("Clear search (Esc)").build(window, cx))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            clear_search_input.update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.notify();
+                        }))
+                        .child(Icon::new(IconName::X).size(px(11.0))),
+                )
+            })
+            .child(
+                div()
+                    .id("sidebar-new-thread")
+                    .size(px(24.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .text_color(c.muted)
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .tooltip(move |window, cx| Tooltip::new(new_thread_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.execute(Command::NewThread { workspace_id: None }, window, cx);
+                    }))
+                    .child(Icon::new(IconName::Plus).size(px(14.0))),
+            )
+            .child(
+                div()
+                    .id("sidebar-overview-toggle")
+                    .size(px(24.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .when(overview_on, |d| d.bg(c.active).text_color(c.accent))
+                    .when(!overview_on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                    .tooltip(move |window, cx| Tooltip::new(overview_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.state.read(cx).view() == View::Overview {
+                            this.home_back(cx);
+                            this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
+                        } else {
+                            this.execute(Command::View(ViewTarget::Set(View::Overview)), window, cx);
+                        }
+                    }))
+                    .child(Icon::new(IconName::LayoutGrid).size(px(13.5))),
+            );
+
+        // Lifecycle mode only: workspace filter chips (`All`, per workspace, `No project`).
+        let chips_data = (grouping == ThreadGrouping::Lifecycle).then(|| threads::workspace_chips(s, &threads));
+        let active_filter: Option<String> = match (&chips_data, &self.sidebar.filter_workspace) {
+            (Some(chips), Some(selected)) if chips.iter().any(|ch| ch.key.as_deref() == Some(selected.as_str())) => Some(selected.clone()),
+            _ => None,
+        };
+        let chips_row = chips_data.as_ref().map(|chips| {
+            let mut row = div().flex().flex_wrap().gap_1().px_0p5().pt_0p5();
+            for (i, chip) in chips.iter().enumerate() {
+                let selected = chip.key == active_filter;
+                let key = chip.key.clone();
+                let local_ws = chip.local_workspace_id.as_deref().and_then(|wid| s.workspaces.iter().find(|w| w.id == wid).cloned());
+                let renaming_chip = chip
+                    .local_workspace_id
+                    .as_deref()
+                    .and_then(|wid| self.sidebar.renaming.as_ref().filter(|(id, _)| self.sidebar.renaming_workspace && id == wid))
+                    .map(|(_, input)| input.clone());
+                if let Some(input) = renaming_chip {
+                    row = row.child(
+                        div().h(px(22.0)).w(px(110.0)).px_1p5().flex().items_center().rounded(px(6.0)).border_1().border_color(c.accent).bg(c.app)
+                            .child(Input::new(&input).appearance(false).text_size(px(10.5))),
+                    );
+                    continue;
+                }
+                let dbl_ws = local_ws.as_ref().map(|w| w.id.clone());
+                let menu_ws = local_ws;
+                row = row.child(
+                    div()
+                        .id(("ws-chip", i))
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(selected, |d| d.bg(c.active).text_color(c.fg).border_color(c.border_strong))
+                        .when(!selected, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                        .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                            if e.click_count() >= 2
+                                && let Some(wid) = &dbl_ws
+                            {
+                                this.execute(Command::WorkspaceSwitch(wid.clone()), window, cx);
+                                return;
+                            }
+                            this.sidebar.filter_workspace = key.clone();
+                            cx.notify();
+                        }))
+                        .when_some(menu_ws, |d, ws| {
+                            d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                let items = this.workspace_menu(&ws, cx);
+                                this.open_menu(e.position, Some(ws.root_dir.clone()), items, cx);
+                            }))
+                        })
+                        .child(chip.label.clone()),
+                );
+            }
+            row
+        });
+
+        let top = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .px_2()
+            .pt_2p5()
+            .pb_2()
+            .border_b_1()
+            .border_color(c.edge)
+            .child(home_row)
+            .child(search_row)
+            .children(chips_row);
+
+        // Main list: 100% threads in Lifecycle or Workspace mode.
+        let mut body = div().flex().flex_col().gap(px(2.0)).pt_1();
+        let expanded_worktrees = expanded_list(s, EXPANDED_WORKTREES);
+        let settled_open = searching || section_open(s, "settled", false);
+
+        match grouping {
+            ThreadGrouping::Lifecycle => {
+                let sections = threads::lifecycle_sections(&threads, &query, active_filter.as_deref());
+                let ready_open = searching || section_open(s, "ready", true);
+                let working_open = searching || section_open(s, "working", true);
+
+                if !sections.ready.is_empty() {
+                    body = body.child(self.render_section_header("sec-ready", "Ready", sections.ready.len(), ready_open, "ready", true, c, cx));
+                    if ready_open {
+                        for item in &sections.ready {
+                            body = body.child(self.render_thread_row(item, true, c, cx));
+                        }
+                    }
+                }
+                if !sections.working.is_empty() || sections.ready.is_empty() {
+                    body = body.child(self.render_section_header("sec-working", "Working", sections.working.len(), working_open, "working", true, c, cx));
+                    if working_open {
+                        if sections.working.is_empty() && sections.ready.is_empty() {
+                            body = body.child(
+                                div().px_2p5().py_3().text_size(px(11.5)).text_color(c.subtle)
+                                    .child(if searching { "No matching threads" } else { "No active threads" }),
+                            );
+                        } else {
+                            for item in &sections.working {
+                                body = body.child(self.render_thread_row(item, true, c, cx));
+                            }
+                        }
+                    }
+                }
+                if !sections.settled.is_empty() {
+                    body = body.child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), settled_open, "settled", false, c, cx));
+                    if settled_open {
+                        for item in &sections.settled {
+                            body = body.child(self.render_thread_row(item, true, c, cx));
+                        }
+                    }
+                }
+                // Worktrees disclosure when explicitly toggled from a workspace chip's menu.
+                if !searching && !expanded_worktrees.is_empty() {
+                    let wt_workspaces: Vec<Workspace> = self
+                        .state
+                        .read(cx)
+                        .workspaces
+                        .iter()
+                        .filter(|w| w.is_user_workspace() && expanded_worktrees.contains(&w.id))
+                        .cloned()
+                        .collect();
+                    for ws in &wt_workspaces {
+                        if let Some(wt_list) = self.render_worktree_list(ws, c, cx) {
+                            body = body.child(div().px_1().child(wt_list));
+                        }
+                    }
+                }
+            }
+            ThreadGrouping::Workspace => {
+                let (ws_sections, settled) = threads::workspace_sections(self.state.read(cx), &threads, &query);
+                let user_ws_positions: Vec<String> = self.state.read(cx).workspaces.iter().map(|w| w.id.clone()).collect();
+                let mut any_live_section = false;
+                for (idx, sec) in ws_sections.iter().enumerate() {
+                    any_live_section = true;
+                    let (open, local_ws) = {
+                        let s = self.state.read(cx);
+                        (
+                            searching || section_open(s, &sec.key, true),
+                            sec.workspace_id.as_deref().and_then(|wid| s.workspaces.iter().find(|w| w.id == wid).cloned()),
+                        )
+                    };
+                    let is_active_ws = sec.workspace_id.as_deref() == Some(active_ws.as_str());
+                    let renaming_ws = sec
+                        .workspace_id
+                        .as_deref()
+                        .and_then(|wid| self.sidebar.renaming.as_ref().filter(|(id, _)| self.sidebar.renaming_workspace && id == wid))
+                        .map(|(_, input)| input.clone());
+
+                    let badge: AnyElement = if sec.is_no_project {
+                        div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).bg(c.hover)
+                            .child(Icon::new(IconName::Sparkles).size(px(10.0)).text_color(c.muted))
+                            .into_any_element()
+                    } else {
+                        let color = hsla(name_hue(&sec.name) / 360.0, 0.65, 0.62, 1.0);
+                        div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
+                            .bg(Hsla { a: 0.18, ..color })
+                            .text_size(px(9.0)).font_weight(FontWeight::BOLD).text_color(color)
+                            .child(monogram(&sec.name))
+                            .into_any_element()
+                    };
+
+                    let toggle_key = sec.key.clone();
+                    let switch_ws = sec.workspace_id.clone();
+                    let tip = local_ws.as_ref().map(|ws| {
+                        let agents: Vec<AgentStatus> = ws.panes.iter().filter(|p| !p.archived && p.provider != "shell").map(|p| p.status).collect();
+                        workspace_tooltip(ws, self.sidebar.listings.get(&ws.root_dir), open, &agents, "Click to collapse · double-click to open · right-click for actions")
+                    });
+                    let hover_dir = local_ws.as_ref().map(|w| w.root_dir.clone());
+                    let drag_info = local_ws.as_ref().map(|w| (w.id.clone(), w.name.clone(), user_ws_positions.iter().position(|id| id == &w.id).unwrap_or(idx)));
+
+                    let mut hdr = div()
+                        .id(SharedString::from(format!("ws-hdr-{idx}")))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .px_1p5()
+                        .pt_2()
+                        .pb(px(3.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_active_ws { c.fg } else { c.muted })
+                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                        .when_some(tip, |d, t| d.tooltip(move |window, cx| Tooltip::new(t.clone()).build(window, cx)))
+                        .when_some(hover_dir, |d, dir| {
+                            d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.refresh_listing(dir.clone(), cx);
+                                }
+                            }))
+                        })
+                        .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                            if e.click_count() >= 2
+                                && let Some(wid) = &switch_ws
+                            {
+                                this.execute(Command::WorkspaceSwitch(wid.clone()), window, cx);
+                                return;
+                            }
+                            let k = toggle_key.clone();
+                            this.update_state(cx, |s| toggle_section(s, &k, true));
+                        }))
+                        .when_some(local_ws.clone(), |d, ws| {
+                            d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                let items = this.workspace_menu(&ws, cx);
+                                this.open_menu(e.position, Some(ws.root_dir.clone()), items, cx);
+                            }))
+                        })
+                        .child(
+                            div().flex().items_center().gap_1p5().min_w_0()
+                                .child(badge)
+                                .child(match renaming_ws {
+                                    Some(input) => div().flex_1().min_w_0().child(Input::new(&input).appearance(false).text_size(px(11.5))).into_any_element(),
+                                    None => div().truncate().child(sec.name.clone()).into_any_element(),
+                                })
+                                .when(is_active_ws, |d| {
+                                    let dot_color = hsla(name_hue(&sec.name) / 360.0, 0.65, 0.62, 1.0);
+                                    d.child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(dot_color))
+                                })
+                                .when_some(sec.remote_machine.as_deref(), |d, rm| d.child(remote_machine_tag(rm, c))),
+                        )
+                        .child(
+                            div().flex().items_center().gap_1().flex_shrink_0().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle)
+                                .child(sec.threads.len().to_string())
+                                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.5))),
+                        );
+
+                    if let Some((drag_id, drag_label, drop_idx)) = drag_info {
+                        hdr = hdr
+                            .on_drag(DraggedRow { id: drag_id, label: drag_label, workspace: true, c }, |row, _, _, cx| cx.new(|_| row.clone()))
+                            .drag_over::<DraggedRow>(move |d, dragged, _, _| if dragged.workspace { d } else { d })
+                            .on_drop(cx.listener(move |this, dragged: &DraggedRow, _, cx| {
+                                if !dragged.workspace {
+                                    return;
+                                }
+                                let id = dragged.id.clone();
+                                this.update_state(cx, |s| {
+                                    if let Some(from) = s.workspaces.iter().position(|w| w.id == id) {
+                                        move_item(&mut s.workspaces, from, drop_idx);
+                                    }
+                                });
+                            }));
+                    }
+
+                    body = body.child(hdr);
+                    if open {
+                        if sec.threads.is_empty() && !searching {
+                            if let Some(wid) = sec.workspace_id.clone() {
+                                body = body.child(
+                                    div()
+                                        .id(SharedString::from(format!("ws-empty-{wid}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2p5()
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .text_size(px(11.5))
+                                        .text_color(c.subtle)
+                                        .cursor_pointer()
+                                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.execute(Command::NewThread { workspace_id: Some(wid.clone()) }, window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Plus).size(px(11.0)))
+                                        .child("New thread"),
+                                );
+                            }
+                        } else {
+                            for item in &sec.threads {
+                                body = body.child(self.render_thread_row(item, false, c, cx));
+                            }
+                        }
+                        if !searching
+                            && let Some(ws) = local_ws.as_ref()
+                            && expanded_worktrees.contains(&ws.id)
+                            && let Some(wt_list) = self.render_worktree_list(ws, c, cx)
+                        {
+                            body = body.child(div().px_1().child(wt_list));
+                        }
+                    }
+                }
+                if !any_live_section && searching {
+                    body = body.child(div().px_2p5().py_3().text_size(px(11.5)).text_color(c.subtle).child("No matching threads"));
+                }
+                if !settled.is_empty() {
+                    body = body.child(self.render_section_header("sec-settled", "Settled", settled.len(), settled_open, "settled", false, c, cx));
+                    if settled_open {
+                        for item in &settled {
+                            body = body.child(self.render_thread_row(item, true, c, cx));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Archived panes (quiet collapsible section, reachable in both grouping modes).
+        let archived_filter = (grouping == ThreadGrouping::Lifecycle).then_some(active_filter.as_deref()).flatten();
+        let (archived, archived_open): (Vec<(Workspace, Pane, Option<u32>)>, bool) = {
+            let s = self.state.read(cx);
+            let list = filter_archived_panes(s, &self.home.tasks, &query, archived_filter)
+                .into_iter()
+                .map(|(ws, entry)| (ws.clone(), entry.pane.clone(), entry.task_number))
+                .collect();
+            (list, searching || section_open(s, "archived", false))
+        };
+        if !archived.is_empty() {
+            body = body.child(self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, c, cx));
+            if archived_open {
+                for (ws, pane, task_number) in &archived {
+                    body = body.child(self.render_archived_row(ws, &ArchivedPane { pane, task_number: *task_number }, true, c, cx));
+                }
+            }
+        }
+
+        let connected = self.render_connected(c, cx);
+        let footer = self.render_sidebar_footer(false, review_count, &settings_tip, c, cx);
+        let width = px(self.state.read(cx).sidebar_width as f32);
+        div()
+            .w(width)
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded_2xl()
+            .border_1()
+            .border_color(c.edge)
+            .bg(c.panel)
+            .child(top)
+            .child(div().id("sidebar-list").flex_1().min_h_0().overflow_y_scroll().px_2().pb_3().child(body).children(connected))
+            .child(footer)
+    }
+
+    /// Quiet utility strip (Sessions · Review · History · Add workspace) above logo, version,
+    /// update button, theme toggle and settings.
+    fn render_sidebar_footer(&self, rail: bool, review_count: usize, settings_tip: &str, c: Colors, cx: &mut Context<Self>) -> Div {
+        let mono = crate::fonts::mono(cx);
         let s = self.state.read(cx);
         let keys = |cmd: Command| commands::keys_for(&cmd, s);
         let overlay = |o: Overlay| Command::Overlay { overlay: o, provider: None };
         let with_keys = |label: &str, k: Option<String>| k.map_or(label.to_string(), |k| format!("{label} ({k})"));
-        let (progress_tip, review_tip, history_tip) = (
-            with_keys("Session progress", keys(overlay(Overlay::Progress))),
-            with_keys("Review finished work", keys(overlay(Overlay::Review))),
-            with_keys("Merged features", keys(overlay(Overlay::History))),
-        );
-        let settings_tip = with_keys("Settings", keys(Command::Settings(None)));
-        let new_keys = keys(overlay(Overlay::NewPane)).unwrap_or_default();
-        let active_ws = s.active_workspace_id.clone();
-        let review_count = self.open_reviews(cx);
-        let mono = crate::fonts::mono(cx);
-
-        // The three views: icon-only tabs (labels live in the tooltips).
-        let labels = false;
-        let sessions = self.nav_tab("nav-sessions", IconName::Activity, "Sessions", progress_tip, 0,labels, c)
-            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Progress, provider: None }, window, cx)));
-        let review = self.nav_tab("nav-review", IconName::Inbox, "Review", review_tip, review_count,labels, c)
-            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Review, provider: None }, window, cx)));
-        let history = self.nav_tab("nav-history", IconName::Clock, "History", history_tip, 0,labels, c)
-            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::History, provider: None }, window, cx)));
-        let home_nav = self.render_home_nav(false, c, cx);
-        let top = div().flex().flex_col().gap_2().px_2p5().pt_2p5().pb_2()
-            .child(home_nav)
-            .child(div().flex().gap_px().p(px(2.0)).rounded(px(8.0)).bg(c.app).border_1().border_color(c.edge).child(sessions).child(review).child(history));
-
-        // Needs you: approve or open waiting agents without finding their pane.
-        let waiting = self.waiting_panes(cx);
-        let needs = (!waiting.is_empty()).then(|| {
-            let tint = Hsla { a: 0.06, ..c.warning };
-            let mut sec = div().mt_2p5().p_1().rounded_lg().bg(tint).border_1().border_color(Hsla { a: 0.16, ..c.warning })
-                .child(div().flex().items_center().gap(px(7.0)).h(px(26.0)).px_1p5().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.warning)
-                    .child(div().size(px(7.0)).rounded_full().bg(c.warning))
-                    .child("Needs you")
-                    .child(div().font_weight(FontWeight::NORMAL).text_color(c.subtle).font_family(mono.clone()).child(waiting.len().to_string())));
-            let s = self.state.read(cx);
-            for p in &waiting {
-                let ask = s.progress.get(&p.id).and_then(|e| e.step.as_deref()).map_or_else(|| "Waiting for your input".to_string(), super::home_nav::one_line);
-                let (focus, approve, close) = (p.id.clone(), p.id.clone(), p.id.clone());
-                sec = sec.child(
-                    div().id(SharedString::from(format!("need-{}", p.id))).flex().items_center().gap(px(9.0)).rounded_md().px_1p5().py(px(7.0)).cursor_pointer()
-                        .hover(move |d| d.bg(Hsla { a: 0.08, ..c.warning }))
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_waiting_pane(&focus, window, cx)))
-                        .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
-                        .child(Self::session_tile(p, p.status, c.panel, c))
-                        .child(div().flex_1().min_w_0().flex().flex_col()
-                            .child(div().truncate().text_size(px(12.5)).text_color(c.fg).child(s.pane_label(p)))
-                            .child(div().truncate().text_size(px(11.5)).text_color(c.muted).child(ask)))
-                        .child(div().id(SharedString::from(format!("approve-{}", p.id))).flex_shrink_0().h(px(24.0)).px_2p5().flex().items_center().rounded_md().bg(c.accent)
-                            .text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c.on_accent).cursor_pointer().hover(|d| d.opacity(0.9))
-                            .tooltip(|window, cx| Tooltip::new("Approve what it's asking (sends its approve key)").build(window, cx))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.execute(Command::Approve(PaneRef::Id(approve.clone())), window, cx);
-                            }))
-                            .child("Approve")),
-                );
-            }
-            sec
-        });
-
-        let s = self.state.read(cx);
-        let workspaces = s.workspaces.clone();
-        let expanded_ids = s.expanded_workspaces.clone();
-        let grouping = SidebarGrouping::read(s);
-        let (expanded_tasks, expanded_other, expanded_archived) = (expanded_list(s, "expandedTasks"), expanded_list(s, "expandedOther"), expanded_list(s, "expandedArchived"));
-        let tasks = self.home.tasks.clone();
-        let asking = if grouping == SidebarGrouping::Tasks { self.waiting_task_ids(cx) } else { HashSet::new() };
-        let card_bg = card_bg(c);
-        let mut list = div().mt_1().flex().flex_col().gap_1p5();
-        for (i, ws) in workspaces.iter().enumerate() {
-            // Other machines' workspaces are listed under them (Connected).
-            if ws.remote.is_some() {
-                continue;
-            }
-            let active = ws.id == active_ws;
-            let expanded = expanded_ids.contains(&ws.id);
-            let hue = name_hue(&ws.name) / 360.0;
-            let color = hsla(hue, 0.65, 0.62, 1.0);
-            let live: Vec<&Pane> = ws.panes.iter().filter(|p| !p.archived).collect();
-            let agents: Vec<&Pane> = live.iter().copied().filter(|p| p.provider != "shell").collect();
-            let listing = self.sidebar.listings.get(&ws.root_dir);
-            let agent_statuses: Vec<AgentStatus> = agents.iter().map(|p| p.status).collect();
-            let tip = workspace_tooltip(ws, listing, expanded, &agent_statuses, "Double-click to open · drag to reorder");
-            let (toggle, menu_ws, hover_dir) = (ws.id.clone(), ws.clone(), ws.root_dir.clone());
-            let count = |st: AgentStatus| agents.iter().filter(|p| p.status == st).count();
-            let (working, waiting_here, done) = (count(AgentStatus::Working), count(AgentStatus::NeedsInput), count(AgentStatus::Done));
-            let summary = (!expanded && !agents.is_empty()).then(|| agent_summary(working, waiting_here, done, c));
-            let task_count = if grouping == SidebarGrouping::Tasks { group_panes(ws, &tasks).tasks.len() } else { 0 };
-            let count_text = header_count(task_count, agents.len(), live.len());
-            let top_row = div().flex().items_center().gap_2()
-                .child(monogram_tile(&ws.name))
-                .child(div().flex_1().min_w_0().truncate().child(ws.name.clone()))
-                .when(active, |d| d.child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(color)))
-                .when_some(count_text.filter(|_| !expanded), |d, n| d.child(div().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle).font_family(mono.clone()).child(n)))
-                .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.0)).text_color(c.subtle));
-            let header = div().id(SharedString::from(format!("ws-{}", ws.id))).flex().flex_col().justify_center().px_2().py(px(6.0)).cursor_pointer().text_size(px(13.0))
-                .when(expanded, |d| d.rounded_t(px(10.0)))
-                .when(!expanded, |d| d.rounded(px(10.0)))
-                .when(!expanded && active, |d| d.bg(card_bg))
-                .when(active || expanded, |d| d.text_color(c.fg).font_weight(FontWeight::MEDIUM))
-                .when(!(active || expanded), |d| d.text_color(c.muted))
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.refresh_listing(hover_dir.clone(), cx);
-                    }
-                }))
-                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                    if e.click_count() == 2 {
-                        this.execute(Command::WorkspaceSwitch(toggle.clone()), window, cx);
-                    } else {
-                        let id = toggle.clone();
-                        this.update_state(cx, |s| s.toggle_workspace_expanded(&id));
-                    }
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    let items = this.workspace_menu(&menu_ws, cx);
-                    this.open_menu(e.position, Some(menu_ws.root_dir.clone()), items, cx);
-                }))
-                .on_drag(DraggedRow { id: ws.id.clone(), label: ws.name.clone(), workspace: true, c }, |row, _, _, cx| cx.new(|_| row.clone()))
-                .drag_over::<DraggedRow>(move |d, dragged, _, _| if dragged.workspace { d } else { d })
-                .on_drop(cx.listener(move |this, dragged: &DraggedRow, _, cx| {
-                    if !dragged.workspace {
-                        return;
-                    }
-                    let id = dragged.id.clone();
-                    this.update_state(cx, |s| {
-                        if let Some(from) = s.workspaces.iter().position(|w| w.id == id) {
-                            move_item(&mut s.workspaces, from, i);
-                        }
-                    });
-                }))
-                .child(top_row)
-                .children(summary);
-            let mut group = div().relative().rounded(px(10.0)).border_1()
-                .border_color(if expanded || active { c.edge } else { gpui_kit::transparent_black() })
-                .when(expanded, |d| d.bg(card_bg))
-                .child(header);
-            if expanded {
-                let mut panes = div().flex().flex_col().gap_0p5().p_1();
-                let live: Vec<Pane> = ws.panes.iter().filter(|p| !p.archived).cloned().collect();
-                let archived = archived_panes(ws, &tasks);
-                // Tasks: even a workspace without one folds its panes under "Other agents" (those
-                // that need you are in the "Needs you" section anyway).
-                let groups = (grouping == SidebarGrouping::Tasks).then(|| group_panes(ws, &tasks));
-                match groups {
-                    None => {
-                        for (j, p) in live.iter().enumerate() {
-                            panes = panes.child(self.render_pane_row(p, j, true, None, None, c, cx));
-                        }
-                    }
-                    Some(groups) => {
-                        // Rows keep their place among all live panes, so dragging still reorders them.
-                        let at = |p: &Pane| live.iter().position(|x| x.id == p.id).unwrap_or(0);
-                        for g in &groups.tasks {
-                            let open = expanded_tasks.contains(&g.task.id) && task_expandable(&g.panes);
-                            panes = panes.child(self.render_task_row(&ws.id, g, open, asking.contains(&g.task.id), c, cx));
-                            if open {
-                                for (k, p) in g.panes.iter().enumerate() {
-                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, Some(&g.task.id), None, c, cx), TREE_X_TASK, k + 1 == g.panes.len(), c));
-                                }
-                            }
-                        }
-                        if !groups.other.is_empty() {
-                            let showing = expanded_other.contains(&ws.id);
-                            let tip = if showing { "Hide agents that belong to no task" } else { "Show agents that belong to no task" };
-                            panes = panes.child(self.render_collapsible_group_row(format!("other-{}", ws.id), IconName::Users, format!("Other agents · {}", groups.other.len()), tip, "expandedOther", &ws.id, showing, c, cx));
-                            if showing {
-                                for (k, p) in groups.other.iter().enumerate() {
-                                    panes = panes.child(tree_child(self.render_pane_row(p, at(p), true, None, None, c, cx), TREE_X_OTHER, k + 1 == groups.other.len(), c));
-                                }
-                            }
-                        }
-                    }
-                }
-                if !archived.is_empty() {
-                    let showing = expanded_archived.contains(&ws.id);
-                    let tip = if showing { "Hide archived sessions" } else { "Show archived sessions" };
-                    panes = panes.child(self.render_collapsible_group_row(format!("archived-{}", ws.id), IconName::Archive, format!("Archived · {}", archived.len()), tip, "expandedArchived", &ws.id, showing, c, cx));
-                    if showing {
-                        for (j, entry) in archived.iter().enumerate() {
-                            panes = panes.child(tree_child(self.render_pane_row(entry.pane, j, false, None, entry.task_number, c, cx), TREE_X_OTHER, j + 1 == archived.len(), c));
-                        }
-                    }
-                }
-                if let Some(list) = self.render_worktree_list(ws, c, cx) {
-                    panes = panes.child(list);
-                }
-                let target = ws.id.clone();
-                let new_keys = new_keys.clone();
-                panes = panes.child(
-                    div().id(SharedString::from(format!("new-agent-{}", ws.id))).group("new-agent").flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(28.0)).text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
-                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.state.read(cx).active_workspace_id != target {
-                                this.execute(Command::WorkspaceSwitch(target.clone()), window, cx);
-                            }
-                            this.execute(Command::Overlay { overlay: Overlay::NewPane, provider: None }, window, cx);
-                        }))
-                        .child(Icon::new(IconName::Plus).size(px(12.0)))
-                        .child(div().flex_1().child(if ws.panes.is_empty() { "No agents yet · start one" } else { "New agent" }))
-                        .when(!new_keys.is_empty(), |d| d.child(div().invisible().group_hover("new-agent", |d| d.visible()).font_family(mono.clone()).text_size(px(10.0)).child(new_keys))),
-                );
-                group = group.child(panes);
-            }
-            list = list.child(group);
-        }
-        let any_expanded = !expanded_ids.is_empty();
-        let label = div().flex().h(px(26.0)).mt_1().items_center().justify_between().pl_1p5()
-            .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("Workspaces"))
-            .child(div().flex().items_center()
-                .child(div().id("sidebar-grouping").rounded_sm().p_1().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
-                    .tooltip(move |window, cx| Tooltip::new(match grouping {
-                        SidebarGrouping::Tasks => "Grouped by task · click to list every agent",
-                        SidebarGrouping::Agents => "Listing every agent · click to group by task",
-                    }).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| grouping.other().write(s))))
-                    .child(Icon::new(if grouping == SidebarGrouping::Tasks { IconName::ListTodo } else { IconName::Users }).size(px(13.0))))
-                .child(div().id("collapse-all").rounded_sm().p_1().text_color(c.subtle).when(!any_expanded, |d| d.opacity(0.4))
-                    .when(any_expanded, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                    .tooltip(|window, cx| Tooltip::new("Collapse all workspaces").build(window, cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.expanded_workspaces.clear())))
-                    .child(Icon::new(IconName::ChevronsDownUp).size(px(13.0))))
-                .child(div().id("new-workspace").rounded_sm().p_1().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
-                    .tooltip(|window, cx| Tooltip::new("New workspace").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::WorkspaceCreate, window, cx)))
-                    .child(Icon::new(IconName::Plus).size(px(13.0)))));
-
-        // Tasks: the ones no workspace above lists (Home's task panel is hidden then).
-        let elsewhere = (grouping == SidebarGrouping::Tasks).then(|| tasks_elsewhere(&workspaces, &tasks)).filter(|t| !t.is_empty()).map(|rest| {
-            let mut sec = div().flex().flex_col().gap_0p5().px_1()
-                .child(div().flex().h(px(26.0)).mt_2().items_center().pl_1p5().mx(px(-4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("Tasks elsewhere"));
-            for t in rest {
-                sec = sec.child(self.render_task_row("elsewhere", &TaskGroup { task: t, panes: Vec::new() }, false, asking.contains(&t.id), c, cx));
-            }
-            sec
-        });
-        let connected = self.render_connected(c, cx);
-        let footer = self.render_sidebar_footer(false, &settings_tip, c, cx);
-        let width = px(self.state.read(cx).sidebar_width as f32);
-        div().w(width).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel)
-            .child(top)
-            .child(div().id("sidebar-list").flex_1().min_h_0().overflow_y_scroll().px_2().pb_3().children(needs).child(label).child(list).children(elsewhere).children(connected))
-            .child(footer)
-    }
-
-    /// Logo, version, the update button (only when one is out), light/dark and settings.
-    fn render_sidebar_footer(&self, rail: bool, settings_tip: &str, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mono = crate::fonts::mono(cx);
-        let theme_id = self.state.read(cx).theme.clone();
+        let progress_tip = with_keys("Session progress", keys(overlay(Overlay::Progress)));
+        let review_tip = with_keys("Review finished work", keys(overlay(Overlay::Review)));
+        let history_tip = with_keys("Merged features", keys(overlay(Overlay::History)));
+        let theme_id = s.theme.clone();
         let def = theme::theme_by_id(&theme_id);
         let pair = theme::theme_by_id(&def.pair).name.clone();
         let dark = def.mode == "dark";
@@ -1465,22 +1855,67 @@ impl Root {
             return div().flex().flex_col().items_center().gap_1().py_2()
                 .child(logo).children(update_button).child(settings_button);
         }
-        div().flex().items_center().gap_2().pl_3().pr_2().py_2()
-            .child(logo)
-            .child(div().flex().flex_col().min_w_0()
-                .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("winfer"))
-                .child(div().truncate().font_family(mono).text_size(px(10.0)).text_color(c.subtle).child(env!("CARGO_PKG_VERSION"))))
-            .children(update_button)
+        let quiet_strip = div()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .px_2()
+            .pt_1p5()
+            .pb_0p5()
+            .border_t_1()
+            .border_color(c.edge)
+            .child(
+                icon_button("nav-sessions")
+                    .tooltip(move |window, cx| Tooltip::new(progress_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Progress, provider: None }, window, cx)))
+                    .child(Icon::new(IconName::Activity).size(px(13.5))),
+            )
+            .child(
+                icon_button("nav-review")
+                    .relative()
+                    .tooltip(move |window, cx| Tooltip::new(review_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Review, provider: None }, window, cx)))
+                    .child(Icon::new(IconName::Inbox).size(px(13.5)))
+                    .when(review_count > 0, |d| {
+                        d.child(div().absolute().top(px(-2.0)).right(px(-2.0)).child(Self::count_badge(review_count, c)))
+                    }),
+            )
+            .child(
+                icon_button("nav-history")
+                    .tooltip(move |window, cx| Tooltip::new(history_tip.clone()).build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::History, provider: None }, window, cx)))
+                    .child(Icon::new(IconName::Clock).size(px(13.5))),
+            )
             .child(div().flex_1())
-            .child(theme_button)
-            .child(settings_button)
+            .child(
+                icon_button("new-workspace")
+                    .tooltip(|window, cx| Tooltip::new("Add workspace…").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::WorkspaceCreate, window, cx)))
+                    .child(Icon::new(IconName::FolderOpen).size(px(13.5))),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .child(quiet_strip)
+            .child(
+                div().flex().items_center().gap_2().pl_3().pr_2().py_2()
+                    .child(logo)
+                    .child(div().flex().flex_col().min_w_0()
+                        .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("winfer"))
+                        .child(div().truncate().font_family(mono).text_size(px(10.0)).text_color(c.subtle).child(env!("CARGO_PKG_VERSION"))))
+                    .children(update_button)
+                    .child(div().flex_1())
+                    .child(theme_button)
+                    .child(settings_button),
+            )
     }
 
-    /// The collapsed sidebar: a 60 px icon rail with the same sections.
+    /// The collapsed sidebar: a 60 px icon rail with Home, new thread, overview, quiet views and workspaces.
     pub(super) fn render_sidebar_rail(&mut self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = *c;
         let s = self.state.read(cx);
         let settings_tip = commands::keys_for(&Command::Settings(None), s).map_or("Settings".to_string(), |k| format!("Settings ({k})"));
+        let overview_on = s.view() == View::Overview;
         let review_count = self.open_reviews(cx);
         let rail_button = move |id: SharedString, icon: IconName, tip: String| div().id(id).relative().size(px(36.0)).flex().items_center().justify_center().rounded_md().text_color(c.muted).cursor_pointer()
             .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -1489,6 +1924,19 @@ impl Root {
         let home_nav = self.render_home_nav(true, c, cx);
         let mut top = div().flex().flex_col().items_center().gap_1().pt_2p5().pb_2()
             .child(home_nav)
+            .child(rail_button("rail-new-thread".into(), IconName::Plus, "New thread".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::NewThread { workspace_id: None }, window, cx))))
+            .child(
+                rail_button("rail-overview".into(), IconName::LayoutGrid, "Overview".into())
+                    .when(overview_on, |d| d.bg(c.active).text_color(c.accent))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.state.read(cx).view() == View::Overview {
+                            this.home_back(cx);
+                            this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
+                        } else {
+                            this.execute(Command::View(ViewTarget::Set(View::Overview)), window, cx);
+                        }
+                    })),
+            )
             .child(rail_button("rail-search".into(), IconName::Search, "Search or jump to…".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Palette(None), window, cx))))
             .child(rail_button("rail-sessions".into(), IconName::Activity, "Sessions".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Progress, provider: None }, window, cx))));
         top = top.child(rail_button("rail-review".into(), IconName::Inbox, "Review".into())
@@ -1508,7 +1956,7 @@ impl Root {
                         this.refresh_listing(hover_dir.clone(), cx);
                     }
                 }))
-                .on_click(cx.listener(move |this, _, window, cx| if needs_you { this.open_waiting_pane(&focus, window, cx) } else { this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx) }))
+                .on_click(cx.listener(move |this, _, window, cx| if needs_you { this.open_waiting_pane(&focus, window, cx) } else { this.home_focus_pane(&focus, window, cx) }))
                 .on_mouse_up(MouseButton::Middle, Self::close_on_middle_click(close, cx))
                 .child(Self::session_tile(p, p.status, c.panel, c))
         };
@@ -1523,7 +1971,7 @@ impl Root {
         }
         let mono = crate::fonts::mono(cx);
         let s = self.state.read(cx);
-        let workspaces = s.workspaces.clone();
+        let workspaces: Vec<Workspace> = s.workspaces.iter().filter(|w| w.is_user_workspace()).cloned().collect();
         let expanded_ids = s.expanded_workspaces.clone();
         let active_ws = s.active_workspace_id.clone();
         let focused = s.focused_pane_id.clone();
@@ -1581,7 +2029,7 @@ impl Root {
             }
             body = body.child(pill);
         }
-        let footer = self.render_sidebar_footer(true, &settings_tip, c, cx);
+        let footer = self.render_sidebar_footer(true, review_count, &settings_tip, c, cx);
         div().w(px(60.0)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel)
             .child(top)
             .child(div().id("sidebar-rail-list").flex_1().min_h_0().overflow_y_scroll().child(body))
@@ -1597,12 +2045,13 @@ pub(super) fn reveal_path(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        SidebarGrouping, archived_panes, checkout_details, tasks_elsewhere, collapsed_agents_summary, expanded_list, group_panes, header_count, monogram, most_urgent_status, move_item, name_hue, short_goal,
-        task_focus_target, lone_thread, task_expandable, task_row_title, task_mark, StageIcon, StageTone, task_row_lit, TaskMode, task_row_state, task_swap_key, toggle_expanded, tree_geometry, row_click, RowClick, workspace_tooltip, TREE_INDENT, TREE_X_OTHER, TREE_X_TASK,
+        archived_panes, checkout_details, collapsed_agents_summary, expanded_list, filter_archived_panes, format_branch, group_panes, monogram, most_urgent_status, move_item, name_hue, section_open,
+        short_goal, task_row_state, task_row_title, task_swap_key, tasks_elsewhere, thread_row_active, toggle_expanded, toggle_section, tree_geometry, workspace_tooltip, TREE_INDENT, TREE_X_OTHER,
     };
-    use super::super::home::{HomeTask, Stage};
+    use super::super::home::{HomeTask, Stage, TaskMode};
+    use super::super::threads::{LifecycleBucket, SubThread, ThreadId, ThreadItem, ThreadKind, ThreadModel, ThreadStatus, ThreadSummary};
     use serde_json::json;
-    use winfer_core::model::{AgentStatus, AppState, Pane, Workspace};
+    use winfer_core::model::{AgentStatus, AppState, NO_PROJECT_WORKSPACE_ID, Pane, SIDEBAR_GROUP, ThreadGrouping, View, Workspace};
 
     fn pane(id: &str, provider: &str, status: AgentStatus) -> Pane {
         Pane { id: id.into(), provider: provider.into(), status, workspace_id: "w1".into(), ..Default::default() }
@@ -1617,22 +2066,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_rows_under_a_task_open_its_thread() {
-        assert_eq!(row_click(true, 1), RowClick::Thread);
-        assert_eq!(row_click(true, 2), RowClick::Pane, "double-click goes on to the pane");
-        assert_eq!(row_click(false, 1), RowClick::Pane, "Other agents and Agents mode focus the pane");
-        assert_eq!(row_click(false, 2), RowClick::Rename);
-    }
-
-    #[test]
     fn tree_lines_center_on_the_parent_and_end_at_the_agent_tile() {
-        for x in [TREE_X_TASK, TREE_X_OTHER] {
-            let (left, elbow) = tree_geometry(x);
-            assert_eq!(left + 0.5, x, "1px line centered under the parent's dot/icon");
-            assert_eq!(left + elbow, TREE_INDENT + 6.0, "elbow reaches the tile, past the row's 6px padding");
-            assert!(elbow >= 8.0, "elbow stays visible: {elbow}");
-            assert_eq!((left * 2.0).fract(), 0.0, "whole device pixels at 2x");
-        }
+        let (left, elbow) = tree_geometry(TREE_X_OTHER);
+        assert_eq!(left + 0.5, TREE_X_OTHER, "1px line centered under the parent's icon");
+        assert_eq!(left + elbow, TREE_INDENT + 6.0, "elbow reaches the tile, past the row's 6px padding");
+        assert!(elbow >= 8.0, "elbow stays visible: {elbow}");
+        assert_eq!((left * 2.0).fract(), 0.0, "whole device pixels at 2x");
     }
 
     #[test]
@@ -1759,40 +2198,6 @@ mod tests {
     }
 
     #[test]
-    fn a_task_row_opens_the_agent_that_needs_you_then_one_working_then_the_last() {
-        let (a, b, c, sh) = (pane("a", "claude", AgentStatus::Idle), pane("b", "codex", AgentStatus::Working), pane("c", "claude", AgentStatus::NeedsInput), pane("sh", "shell", AgentStatus::Idle));
-        assert_eq!(task_focus_target(&[&a, &b, &c]).map(|p| p.id.as_str()), Some("c"));
-        assert_eq!(task_focus_target(&[&a, &b, &sh]).map(|p| p.id.as_str()), Some("b"));
-        assert_eq!(task_focus_target(&[&b.clone(), &a, &sh]).map(|p| p.id.as_str()), Some("b"));
-        assert_eq!(task_focus_target(&[&a, &sh]).map(|p| p.id.as_str()), Some("sh"));
-        assert!(task_focus_target(&[]).is_none());
-    }
-
-    #[test]
-    fn only_a_task_with_several_threads_expands() {
-        let (a, b) = (pane("a", "claude", AgentStatus::Idle), pane("b", "codex", AgentStatus::Idle));
-        for (panes, lone, expands) in [(vec![], None, false), (vec![&a], Some("a"), false), (vec![&a, &b], None, true)] {
-            assert_eq!(lone_thread(&panes).map(|p| p.id.as_str()), lone);
-            assert_eq!(task_expandable(&panes), expands);
-        }
-    }
-
-    #[test]
-    fn a_task_row_is_lit_only_while_its_main_chat_shows() {
-        let panes = vec!["a".to_string(), "b".to_string()];
-        let all = |_: &str| true;
-        // A fork's main chat is its orchestrator's.
-        assert!(task_row_lit(TaskMode::Fork, None, &panes, all));
-        assert!(!task_row_lit(TaskMode::Fork, Some("a"), &panes, all));
-        // A light task's is its agent's, whether opened from the task row or the agent's.
-        assert!(task_row_lit(TaskMode::Light, None, &panes, all));
-        assert!(task_row_lit(TaskMode::Light, Some("a"), &panes, all));
-        assert!(!task_row_lit(TaskMode::Light, Some("b"), &panes, all));
-        // A picked agent that closed falls back to the main chat.
-        assert!(task_row_lit(TaskMode::Fork, Some("b"), &panes, |p| p != "b"));
-    }
-
-    #[test]
     fn a_task_row_is_titled_by_its_name_else_its_goal() {
         let mut t = task("t1", 1, Stage::Running, &[]);
         t.goal = "Demo: summarize the quizzy project".into();
@@ -1805,37 +2210,6 @@ mod tests {
     }
 
     #[test]
-    fn each_stage_has_its_icon_and_colour() {
-        use {StageIcon as I, StageTone as T};
-        for (stage, label, icon, tone) in [
-            (Stage::Planning, "planning", I::Planning, T::Running),
-            (Stage::Running, "running", I::Working, T::Running),
-            (Stage::Checking, "checking", I::Checking, T::Running),
-            (Stage::NeedsYou, "needs you", I::Attention, T::NeedsYou),
-            (Stage::Ready, "ready", I::Ready, T::Ready),
-            (Stage::Merged, "ready", I::Merged, T::Merged),
-            (Stage::Failed, "failed", I::Failed, T::Failed),
-            (Stage::Cancelled, "cancelled", I::Cancelled, T::Muted),
-            (Stage::Running, "done", I::Ready, T::Ready),
-            (Stage::Running, "idle", I::Idle, T::Muted),
-        ] {
-            let mark = task_mark(stage, label);
-            assert_eq!((mark.icon, mark.tone), (icon, tone), "{label}");
-        }
-        assert_eq!(task_mark(Stage::Merged, "ready").label, "merged");
-    }
-
-    #[test]
-    fn collapsed_header_counts_tasks_then_agents_then_panes() {
-        assert_eq!(header_count(3, 43, 44).as_deref(), Some("3 tasks"));
-        assert_eq!(header_count(1, 2, 2).as_deref(), Some("1 task"));
-        assert_eq!(header_count(0, 43, 44).as_deref(), Some("43 agents"));
-        assert_eq!(header_count(0, 1, 1).as_deref(), Some("1 agent"));
-        assert_eq!(header_count(0, 0, 2).as_deref(), Some("2"));
-        assert_eq!(header_count(0, 0, 0), None);
-    }
-
-    #[test]
     fn goals_shorten_to_one_line() {
         assert_eq!(short_goal("\n  Fix the login bug\nmore detail"), "Fix the login bug");
         let long = "x".repeat(80);
@@ -1843,25 +2217,109 @@ mod tests {
     }
 
     #[test]
-    fn grouping_defaults_to_tasks_and_survives_a_save() {
+    fn thread_grouping_migrates_legacy_settings_and_persists_with_section_collapse() {
         let mut s = AppState::new();
         s.workspaces.push(workspace(vec![]));
-        assert_eq!(SidebarGrouping::read(&s), SidebarGrouping::Tasks);
-        SidebarGrouping::Agents.write(&mut s);
-        assert_eq!(SidebarGrouping::read(&s), SidebarGrouping::Agents);
-        toggle_expanded(&mut s, "expandedTasks", "t1");
-        toggle_expanded(&mut s, "expandedTasks", "t2");
-        toggle_expanded(&mut s, "expandedTasks", "t1");
+        assert_eq!(ThreadGrouping::read(&s), ThreadGrouping::Lifecycle);
+
+        // Legacy persisted "agents" / "tasks" values load cleanly as Lifecycle default.
+        s.rest.insert(SIDEBAR_GROUP.into(), json!({ "grouping": "agents" }));
+        assert_eq!(ThreadGrouping::read(&s), ThreadGrouping::Lifecycle);
+        let reset = super::super::settings_resets::find("sidebar.grouping").unwrap();
+        assert!(!(reset.changed)(&s));
+
+        // Switching to Workspace persists across snapshot -> hydrate and marks reset changed.
+        ThreadGrouping::Workspace.write(&mut s);
+        assert_eq!(ThreadGrouping::read(&s), ThreadGrouping::Workspace);
+        assert!((reset.changed)(&s));
+
+        // Section collapse/expand state persists across snapshot -> hydrate.
+        assert!(section_open(&s, "working", true));
+        assert!(!section_open(&s, "settled", false));
+        toggle_section(&mut s, "working", true);
+        toggle_section(&mut s, "settled", false);
+        assert!(!section_open(&s, "working", true));
+        assert!(section_open(&s, "settled", false));
+
         let mut back = AppState::new();
         back.hydrate(s.snapshot());
-        assert_eq!(SidebarGrouping::read(&back), SidebarGrouping::Agents);
-        assert_eq!(expanded_list(&back, "expandedTasks"), vec!["t2".to_string()]);
-        assert_eq!(SidebarGrouping::Agents.other(), SidebarGrouping::Tasks);
-        let reset = super::super::settings_resets::find("sidebar.grouping").unwrap();
-        assert!((reset.changed)(&back));
+        assert_eq!(ThreadGrouping::read(&back), ThreadGrouping::Workspace);
+        assert!(!section_open(&back, "working", true));
+        assert!(section_open(&back, "settled", false));
+
         (reset.reset)(&mut back);
-        assert_eq!(SidebarGrouping::read(&back), SidebarGrouping::Tasks);
+        assert_eq!(ThreadGrouping::read(&back), ThreadGrouping::Lifecycle);
         assert!(!(reset.changed)(&back));
+    }
+
+    #[test]
+    fn archived_pane_filter_respects_query_and_workspace_chip() {
+        let mut s = AppState::new();
+        s.hydrate(json!({ "workspaces": [], "ui": null }));
+        let ws1 = s.workspaces[0].id.clone();
+        s.workspaces[0].name = "winfer".into();
+        let ws2 = s.create_workspace("MARGO", "/tmp/margo");
+        let chore_ws = s.ensure_no_project_workspace();
+
+        let mut p1 = pane("p1", "claude", AgentStatus::Done);
+        p1.archived = true;
+        p1.custom_title = Some("Old auth work".into());
+        p1.workspace_id = ws1.clone();
+        s.workspaces.iter_mut().find(|w| w.id == ws1).unwrap().panes.push(p1);
+
+        let mut p2 = pane("p2", "codex", AgentStatus::Done);
+        p2.archived = true;
+        p2.custom_title = Some("Shift roster".into());
+        p2.workspace_id = ws2.clone();
+        s.workspaces.iter_mut().find(|w| w.id == ws2).unwrap().panes.push(p2);
+
+        let mut p3 = pane("p3", "winfer", AgentStatus::Done);
+        p3.archived = true;
+        p3.custom_title = Some("Clean downloads".into());
+        p3.workspace_id = chore_ws;
+        s.workspaces.iter_mut().find(|w| w.is_no_project()).unwrap().panes.push(p3);
+
+        assert_eq!(filter_archived_panes(&s, &[], "", None).len(), 3);
+        assert_eq!(filter_archived_panes(&s, &[], "roster", None).len(), 1);
+        assert_eq!(filter_archived_panes(&s, &[], "", Some(&ws1)).len(), 1);
+        assert_eq!(filter_archived_panes(&s, &[], "", Some(NO_PROJECT_WORKSPACE_ID)).len(), 1);
+    }
+
+    #[test]
+    fn thread_row_active_and_branch_formatting() {
+        let task_item = ThreadItem {
+            id: ThreadId::Task("t1".into()),
+            kind: ThreadKind::Task { task_id: "t1".into(), number: 1, mode: TaskMode::Fork, stage: Stage::Running, summary: String::new() },
+            workspace_id: Some("w1".into()),
+            workspace: "winfer".into(),
+            title: "Task".into(),
+            branch: Some("winfer/feat-x".into()),
+            remote_machine: None,
+            models: vec![ThreadModel::from_spec("winfer", None)],
+            status: ThreadStatus::Working,
+            status_label: "running",
+            bucket: LifecycleBucket::Working,
+            sub_threads: vec![SubThread {
+                pane_id: "p1".into(),
+                name: "sub".into(),
+                provider: "winfer".into(),
+                model: ThreadModel::from_spec("winfer", None),
+                status: AgentStatus::Working,
+                detail: String::new(),
+                asks: false,
+                headless: true,
+                branch: None,
+            }],
+            summary: ThreadSummary::default(),
+            updated: 100,
+        };
+        assert!(thread_row_active(&task_item, View::Home, Some("t1"), None));
+        assert!(!thread_row_active(&task_item, View::Home, None, None));
+        assert!(thread_row_active(&task_item, View::Workspace, None, Some("p1")));
+        assert!(!thread_row_active(&task_item, View::Overview, Some("t1"), Some("p1")));
+        assert_eq!(format_branch(Some("winfer/feat-x")).as_deref(), Some("feat-x"));
+        assert_eq!(format_branch(Some("main")).as_deref(), Some("main"));
+        assert_eq!(format_branch(Some("  ")), None);
     }
 
     #[test]

@@ -45,6 +45,8 @@ mod review;
 pub(crate) mod usage;
 #[path = "new_menu.rs"]
 mod new_menu;
+#[path = "new_thread.rs"]
+mod new_thread;
 #[path = "pane_note.rs"]
 mod pane_note;
 #[path = "orchestration.rs"]
@@ -137,8 +139,7 @@ mod home_follow;
 pub(super) mod home_nav;
 #[path = "home_view.rs"]
 mod home_view;
-// Phase 1 threads-first model & API consumed by Phase 2 (sidebar) and Phase 3 (focused thread & overview).
-#[allow(dead_code)]
+// Threads-first model & API consumed by sidebar (Phase 2) and focused thread / overview (Phase 3).
 #[path = "threads.rs"]
 pub mod threads;
 #[path = "desktop/mod.rs"]
@@ -1790,7 +1791,7 @@ impl Root {
             cx.notify();
             return true;
         }
-        if self.close_release_notes(cx) || self.close_bg_popover(cx) || self.close_welcome_picker(cx) || self.close_pane_note(cx) || self.close_menu(cx) || self.cancel_rename(cx) || self.close_search(cx) || self.close_plugin_layer(cx) || self.close_orchestration_layer(cx) {
+        if self.close_release_notes(cx) || self.close_bg_popover(cx) || self.close_welcome_picker(cx) || self.close_new_thread(cx) || self.close_pane_note(cx) || self.close_menu(cx) || self.cancel_rename(cx) || self.close_search(cx) || self.close_plugin_layer(cx) || self.close_orchestration_layer(cx) || self.clear_sidebar_search(window, cx) {
             return true;
         }
         if self.usage.popover.take().is_some() {
@@ -2124,6 +2125,7 @@ impl Render for Root {
         let agent_bar = self.render_agent_bar(&c, window, cx);
         let usage_popover = self.render_usage_popover(&c, cx);
         let new_menu = self.render_new_menu(&c, cx);
+        let new_thread = self.render_new_thread(&c, window, cx);
         let pane_note = self.render_pane_note(&c, cx);
         let bg_popover = self.render_bg_popover(&c, window, cx);
         let apps_menu = self.render_apps_menu(&c, cx);
@@ -2157,7 +2159,7 @@ impl Render for Root {
         let measure = cx.entity();
         // Full sidebar with its resize handle, or the collapsed icon rail.
         let sidebar = if sidebar_open {
-            div().flex().h_full().child(self.render_sidebar(&c, cx)).child(
+            div().flex().h_full().child(self.render_sidebar(&c, window, cx)).child(
                 div().id("sidebar-resize").w(px(8.0)).flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         gpui_kit::base::GlobalState::suppress_text_selection(cx);
@@ -2267,6 +2269,7 @@ impl Render for Root {
             )
             .children(usage_popover)
             .children(new_menu)
+            .children(new_thread)
             .children(pane_note)
             .children(bg_popover)
             .children(settings)

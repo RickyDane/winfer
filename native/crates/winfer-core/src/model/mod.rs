@@ -24,6 +24,10 @@ pub const SIDEBAR_GROUP: &str = "sidebar";
 pub const THREAD_GROUPING_KEY: &str = "threadGrouping";
 /// Key under `ui.sidebar` for opening task sub-threads as tiled panes instead of headless.
 pub const SUB_THREADS_AS_PANES_KEY: &str = "subThreadsAsPanes";
+/// Well-known id of the hidden local workspace holding standalone "No project" chores.
+pub const NO_PROJECT_WORKSPACE_ID: &str = "no-project";
+/// Display name for standalone threads running without a project workspace.
+pub const NO_PROJECT_LABEL: &str = "No project";
 
 /// How the threads-first sidebar groups live threads (`ui.sidebar.threadGrouping`).
 /// Defaults to `Lifecycle`; safely reads legacy `ui.sidebar.grouping` values (`"tasks"`, `"agents"`).
@@ -313,6 +317,16 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// True for the hidden local workspace holding standalone "No project" chores running in `~`.
+    pub fn is_no_project(&self) -> bool {
+        self.id == NO_PROJECT_WORKSPACE_ID
+    }
+
+    /// True for a regular local user workspace (neither a remote mirror nor the hidden No-project holder).
+    pub fn is_user_workspace(&self) -> bool {
+        self.remote.is_none() && !self.is_no_project()
+    }
+
     /// Every pane in stable addressing order: tiled (in layout order), then live headless
     /// sub-threads (in workspace order), then archived panes (in workspace order).
     pub fn ordered_panes(&self) -> Vec<&Pane> {
@@ -682,14 +696,18 @@ impl AppState {
             }
         }
 
+        if workspaces.iter().all(|w| w.is_no_project()) {
+            workspaces.insert(0, new_workspace("home", "~"));
+        }
         let active = str_of("activeWorkspaceId")
-            .and_then(|id| workspaces.iter().position(|w| w.id == id))
+            .and_then(|id| workspaces.iter().position(|w| w.id == id && !w.is_no_project()))
+            .or_else(|| workspaces.iter().position(|w| !w.is_no_project()))
             .unwrap_or(0);
         self.active_workspace_id = workspaces[active].id.clone();
         self.focused_pane_id = first_pane(Some(&workspaces[active]));
         self.sidebar_open = bool_of("sidebarOpen", true);
         self.expanded_workspaces = match ui.get("expandedWorkspaces") {
-            Some(_) => list_of("expandedWorkspaces").into_iter().filter(|id| workspaces.iter().any(|w| &w.id == id)).collect(),
+            Some(_) => list_of("expandedWorkspaces").into_iter().filter(|id| workspaces.iter().any(|w| &w.id == id && !w.is_no_project())).collect(),
             None => vec![self.active_workspace_id.clone()],
         };
         // The side panel starts closed on every launch, whatever was saved.
@@ -940,21 +958,52 @@ impl AppState {
     pub fn remove_workspace(&mut self, id: &str) {
         self.workspaces.retain(|w| w.id != id);
         self.expanded_workspaces.retain(|w| w != id);
-        if self.workspaces.iter().all(|w| w.remote.is_some()) {
+        if self.workspaces.iter().all(|w| !w.is_user_workspace()) {
             self.workspaces.insert(0, new_workspace("home", "~"));
         }
         if self.active_workspace_id == id {
-            let next = self.workspaces.iter().find(|w| w.remote.is_none()).map(|w| w.id.clone()).unwrap_or_default();
+            let next = self.workspaces.iter().find(|w| w.is_user_workspace()).map(|w| w.id.clone()).unwrap_or_default();
             self.active_workspace_id = next;
             self.focused_pane_id = first_pane(self.active());
         }
         self.sync_overview();
     }
 
+    /// Returns the hidden "No project" workspace id (creating it if absent) without changing the
+    /// active workspace or expanded list. Chores run in `~` with worktrees disabled.
+    pub fn ensure_no_project_workspace(&mut self) -> String {
+        if let Some(w) = self.workspaces.iter().find(|w| w.is_no_project()) {
+            return w.id.clone();
+        }
+        self.workspaces.push(Workspace {
+            id: NO_PROJECT_WORKSPACE_ID.to_string(),
+            name: NO_PROJECT_LABEL.to_string(),
+            root_dir: "~".to_string(),
+            panes: Vec::new(),
+            layout: None,
+            zoomed_pane_id: None,
+            preset_index: 0,
+            use_worktrees: false,
+            remote: None,
+        });
+        NO_PROJECT_WORKSPACE_ID.to_string()
+    }
+
+    /// Renames a local user workspace (ignoring empty names or non-user workspaces).
+    pub fn rename_workspace(&mut self, id: &str, name: &str) {
+        let clean: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(w) = self.workspaces.iter_mut().find(|w| w.id == id && w.is_user_workspace()) {
+            w.name = clean;
+        }
+    }
+
     /// The workspace for the folder `root` (the one already there, if any), made without
     /// switching to it: another machine or an agent asked, not the user here.
     pub fn workspace_for_folder(&mut self, root: &str, name: &str) -> String {
-        if let Some(w) = self.workspaces.iter().find(|w| w.remote.is_none() && w.root_dir == root) {
+        if let Some(w) = self.workspaces.iter().find(|w| w.is_user_workspace() && w.root_dir == root) {
             return w.id.clone();
         }
         let ws = new_workspace(name, root);
@@ -967,7 +1016,7 @@ impl AppState {
     /// This machine's workspace with that id or name (any case).
     pub fn workspace_named(&self, key: &str) -> Option<&Workspace> {
         let key = key.trim();
-        self.workspaces.iter().filter(|w| w.remote.is_none()).find(|w| w.id == key).or_else(|| self.workspaces.iter().filter(|w| w.remote.is_none()).find(|w| w.name.eq_ignore_ascii_case(key)))
+        self.workspaces.iter().filter(|w| w.is_user_workspace()).find(|w| w.id == key).or_else(|| self.workspaces.iter().filter(|w| w.is_user_workspace()).find(|w| w.name.eq_ignore_ascii_case(key)))
     }
 
     /// The local workspace showing tiles of `peer`'s workspace `workspace`, made (and switched
@@ -1662,6 +1711,28 @@ mod tests {
         assert!(is_task_title("Task 3 · Fix auth"));
         assert!(is_task_title("Task · Quick fix"));
         assert!(!is_task_title("Fix Task 3"));
+    }
+
+    #[test]
+    fn no_project_workspace_and_rename_workspace() {
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        let main_id = s.workspaces[0].id.clone();
+        s.rename_workspace(&main_id, "  my   project  ");
+        assert_eq!(s.workspaces[0].name, "my project");
+
+        let np = s.ensure_no_project_workspace();
+        assert_eq!(np, NO_PROJECT_WORKSPACE_ID);
+        assert_eq!(s.active_workspace_id, main_id);
+        assert_eq!(s.workspaces.iter().filter(|w| w.is_user_workspace()).count(), 1);
+        // Renaming no-project is ignored.
+        s.rename_workspace(&np, "hacked");
+        assert_eq!(s.workspaces.iter().find(|w| w.is_no_project()).unwrap().name, NO_PROJECT_LABEL);
+
+        // Removing the only user workspace recreates "home" and never activates no-project.
+        s.remove_workspace(&main_id);
+        assert_ne!(s.active_workspace_id, NO_PROJECT_WORKSPACE_ID);
+        assert!(s.active().unwrap().is_user_workspace());
     }
 }
 
