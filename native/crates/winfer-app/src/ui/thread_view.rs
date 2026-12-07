@@ -1155,17 +1155,6 @@ impl Root {
         let sub_crumb = sub_view.as_ref().and_then(|v| v.read(cx).sub_crumb(c, cx).map(|s| (v.clone(), s)));
         let deeper = picked || sub_crumb.is_some();
 
-        let crumb_btn = |id: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .h(px(24.0))
-                .px_1p5()
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .hover(move |d| d.bg(c.hover))
-        };
         let sep = || div().flex_shrink_0().px_0p5().text_color(c.subtle).child("/");
 
         let badge: AnyElement = if crumb_data.is_no_project {
@@ -1186,8 +1175,15 @@ impl Root {
         let task_id_for_crumb = t.id.clone();
         let ws_and_title = if deeper {
             let view = sub_view.clone();
-            crumb_btn("thread-crumb-main")
+            div()
+                .id("thread-crumb-main")
                 .debug_selector(|| "thread-crumb-main".to_string())
+                .flex()
+                .items_center()
+                .h(px(24.0))
+                .px_1p5()
+                .rounded(px(6.0))
+                .cursor_pointer()
                 .min_w_0()
                 .gap_1p5()
                 .text_color(c.muted)
