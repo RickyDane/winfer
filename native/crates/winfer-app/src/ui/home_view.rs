@@ -208,7 +208,7 @@ impl Root {
             && let Some(t) = self.task(&task_id).cloned()
         {
             let waiting: Vec<_> = waiting.into_iter().filter(|w| w.0 != task_id).collect();
-            return panel(div()).children(self.render_task_chat(&t, threads, &waiting, c, window, cx));
+            return panel(div()).relative().children(self.render_task_chat(&t, threads, &waiting, c, window, cx));
         }
 
         let body: AnyElement = match started.and_then(|_| self.home_view_for(CONDUCTOR, window, cx).ok_or_else(|| "Couldn't open the chat.".to_string())) {
@@ -358,6 +358,21 @@ impl Root {
         out.extend(threads_combo.map(IntoElement::into_any_element));
         out.extend(self.render_waiting(waiting, c, cx).map(IntoElement::into_any_element));
         out.push(self.render_task_body(t, &who, &label, sub_card, c, window, cx));
+        // The tiles' sky, first so it lies behind the header, transcript and composer.
+        let view = match &who {
+            Who::Orchestrator => {
+                let pane = task_pane(&t.id);
+                self.home_model(&pane).and_then(|_| self.home.views.get(&pane))
+            }
+            Who::Pane(id) => {
+                let provider = self.state.read(cx).pane(id).map(|p| p.provider.clone()).unwrap_or_default();
+                self.uses_code(&provider, id, cx).then(|| self.code_views.get(id)).flatten()
+            }
+            _ => None,
+        };
+        if let Some(view) = view {
+            out.insert(0, div().absolute().inset_0().rounded_2xl().overflow_hidden().child(view.read(cx).sky_view()).into_any_element());
+        }
         out
     }
 

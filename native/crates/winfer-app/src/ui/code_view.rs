@@ -2740,13 +2740,18 @@ pub struct SpaceSkyView {
     model: Entity<CodeModel>,
     app: Entity<AppState>,
     ticking: bool,
+    /// Ticks since it was last drawn.
+    unseen: u8,
 }
+
+/// A hidden sky stops animating after this many ticks (about a second).
+const SKY_UNSEEN_TICKS: u8 = 20;
 
 impl SpaceSkyView {
     pub fn new(model: Entity<CodeModel>, app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self { model, app, ticking: false }
+        Self { model, app, ticking: false, unseen: 0 }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -2758,13 +2763,14 @@ impl SpaceSkyView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(45)).await;
                 let keep = this.update(cx, |this, cx| {
-                    let empty = this.model.read(cx).state.items.is_empty();
-                    if empty {
+                    this.unseen = this.unseen.saturating_add(1);
+                    let animate = this.model.read(cx).state.items.is_empty() && this.unseen <= SKY_UNSEEN_TICKS;
+                    if animate {
                         cx.notify();
                     } else {
                         this.ticking = false;
                     }
-                    empty
+                    animate
                 });
                 if !keep.unwrap_or(false) {
                     break;
@@ -2780,6 +2786,7 @@ impl Render for SpaceSkyView {
         if !self.model.read(cx).state.items.is_empty() {
             return div().into_any_element();
         }
+        self.unseen = 0;
         self.tick(cx);
         let c = theme::colors(&self.app.read(cx).theme);
         render_space_sky(c, now_ms())
@@ -4669,6 +4676,30 @@ mod tests {
             assert!(x_off + sub_w <= tile_w as i32 - SKY_PAD as i32, "right margin for {bw}x{bh}");
             assert!(y_off + sub_h <= tile_h as i32 - SKY_PAD as i32, "bottom margin for {bw}x{bh}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_hidden_sky_stops_animating(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| CodeModel::for_test(app.clone()));
+            CodeView::new(model, app, window, cx)
+        });
+        // The view alone draws no sky: ticking it stands for one that left the screen.
+        let sky = view.read_with(vcx, |v, _| v.sky_view());
+        sky.update(vcx, |s, cx| s.tick(cx));
+        assert!(sky.read_with(vcx, |s, _| s.ticking));
+        for _ in 0..30 {
+            vcx.executor().advance_clock(std::time::Duration::from_millis(45));
+            vcx.run_until_parked();
+        }
+        assert!(!sky.read_with(vcx, |s, _| s.ticking));
     }
 
     #[gpui_kit::test]
