@@ -68,6 +68,8 @@ pub enum Command {
     WorkspaceCreate,
     WorkspaceRemove(String),
     NewThread { workspace_id: Option<String> },
+    /// Opens the sidebar's project filter (Lifecycle mode).
+    FilterThreads,
     ToggleWorktrees,
     BrowserOpen { url: String, mode: crate::ui::browser::OpenMode },
     BrowserNewTab,
@@ -1115,6 +1117,16 @@ impl Root {
                     });
                 } else {
                     self.browser.update(cx, |b, cx| b.focus_address(window, cx));
+                }
+            }
+            C::FilterThreads => {
+                if crate::model::ThreadGrouping::read(self.state.read(cx)) != crate::model::ThreadGrouping::Lifecycle {
+                    self.toast("The project filter belongs to the Lifecycle view of the sidebar", cx);
+                } else {
+                    if !self.state.read(cx).sidebar_open {
+                        self.update_state(cx, |s| s.sidebar_open = true);
+                    }
+                    self.open_thread_filter(point(px(150.0), px(140.0)), cx);
                 }
             }
             C::ToggleSidebar => self.update_state(cx, |s| s.sidebar_open = !s.sidebar_open),

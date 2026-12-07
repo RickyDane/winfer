@@ -597,43 +597,32 @@ pub fn build_threads(
     ThreadList { items }
 }
 
-/// One filter chip shown in Lifecycle sidebar mode (`All`, each workspace, `No project`).
+/// One entry of the Lifecycle sidebar's project filter (`All projects`, each workspace,
+/// `No project`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkspaceChip {
-    /// Filter key passed to [`ThreadList::filter`] (`None` for `All`).
+pub struct WorkspaceFilter {
+    /// Filter key passed to [`ThreadList::filter`] (`None` for `All projects`).
     pub key: Option<String>,
     pub label: String,
-    /// Local user workspace id when this chip corresponds to a real local workspace.
+    /// Local user workspace id when this entry is a real local workspace.
     pub local_workspace_id: Option<String>,
     pub is_no_project: bool,
 }
 
-/// Builds the ordered Lifecycle workspace filter chips: `All`, every local user workspace, any
-/// remote/unanchored workspace present in threads, and `No project` (when any chore exists).
-pub fn workspace_chips(state: &AppState, threads: &ThreadList) -> Vec<WorkspaceChip> {
-    let mut chips = vec![WorkspaceChip {
-        key: None,
-        label: "All".to_string(),
-        local_workspace_id: None,
-        is_no_project: false,
-    }];
+/// Label of the filter that shows everything.
+pub const ALL_PROJECTS_LABEL: &str = "All projects";
+
+/// The filter's entries in order: `All projects`, every local user workspace, any remote or
+/// unanchored workspace present in threads (as `machine/workspace`), and `No project` (always).
+pub fn workspace_filters(state: &AppState, threads: &ThreadList) -> Vec<WorkspaceFilter> {
+    let mut out = vec![WorkspaceFilter { key: None, label: ALL_PROJECTS_LABEL.to_string(), local_workspace_id: None, is_no_project: false }];
     let mut seen: HashSet<String> = HashSet::new();
     for ws in state.workspaces.iter().filter(|w| w.is_user_workspace()) {
         if seen.insert(ws.id.clone()) {
-            chips.push(WorkspaceChip {
-                key: Some(ws.id.clone()),
-                label: ws.name.clone(),
-                local_workspace_id: Some(ws.id.clone()),
-                is_no_project: false,
-            });
+            out.push(WorkspaceFilter { key: Some(ws.id.clone()), label: ws.name.clone(), local_workspace_id: Some(ws.id.clone()), is_no_project: false });
         }
     }
-    let mut has_no_project = false;
-    for item in &threads.items {
-        if item.is_no_project() {
-            has_no_project = true;
-            continue;
-        }
+    for item in threads.items.iter().filter(|i| !i.is_no_project()) {
         let (key, label) = if let Some(machine) = item.remote_machine.as_deref() {
             let full = format!("{machine}/{}", item.workspace);
             (format!("remote:{full}"), full)
@@ -641,23 +630,21 @@ pub fn workspace_chips(state: &AppState, threads: &ThreadList) -> Vec<WorkspaceC
             (item.workspace_id.clone().unwrap_or_else(|| item.workspace.clone()), item.workspace.clone())
         };
         if !key.is_empty() && seen.insert(key.clone()) {
-            chips.push(WorkspaceChip {
-                key: Some(key),
-                label,
-                local_workspace_id: None,
-                is_no_project: false,
-            });
+            out.push(WorkspaceFilter { key: Some(key), label, local_workspace_id: None, is_no_project: false });
         }
     }
-    if has_no_project {
-        chips.push(WorkspaceChip {
-            key: Some(crate::model::NO_PROJECT_WORKSPACE_ID.to_string()),
-            label: crate::model::NO_PROJECT_LABEL.to_string(),
-            local_workspace_id: None,
-            is_no_project: true,
-        });
-    }
-    chips
+    out.push(WorkspaceFilter {
+        key: Some(crate::model::NO_PROJECT_WORKSPACE_ID.to_string()),
+        label: crate::model::NO_PROJECT_LABEL.to_string(),
+        local_workspace_id: None,
+        is_no_project: true,
+    });
+    out
+}
+
+/// The filter key in force: `selected` while it still names an entry, else `None` (All).
+pub fn active_filter(filters: &[WorkspaceFilter], selected: Option<&str>) -> Option<String> {
+    selected.filter(|sel| filters.iter().any(|f| f.key.as_deref() == Some(*sel))).map(str::to_string)
 }
 
 /// Filtered threads partitioned into Lifecycle sections (`Ready`, `Working`, `Settled`).
@@ -668,7 +655,7 @@ pub struct LifecycleSections<'a> {
     pub settled: Vec<&'a ThreadItem>,
 }
 
-/// Filters `threads` by `query` and `workspace` chip key and splits them into Lifecycle sections.
+/// Filters `threads` by `query` and `workspace` filter key and splits them into Lifecycle sections.
 pub fn lifecycle_sections<'a>(threads: &'a ThreadList, query: &str, workspace: Option<&str>) -> LifecycleSections<'a> {
     let mut out = LifecycleSections::default();
     for item in threads.filter(query, workspace) {
@@ -1105,8 +1092,8 @@ mod tests {
     }
 
     #[test]
-    fn workspace_chips_lifecycle_sections_and_workspace_sections_handle_chores_and_search() {
-        let (mut s, ws1, _ws2) = make_state();
+    fn workspace_filters_lifecycle_sections_and_workspace_sections_handle_chores_and_search() {
+        let (mut s, ws1, _ws2_id) = make_state();
         let chore_ws = s.ensure_no_project_workspace();
 
         let p_ready = s.add_pane("winfer", AddPane { workspace_id: Some(ws1.clone()), headless: true, ..Default::default() });
@@ -1133,11 +1120,21 @@ mod tests {
         // Badge count: only t-chore needs you (t-done is settled).
         assert_eq!(list.needs_you_count(), 1);
 
-        // Chips order: All, local user workspaces (winfer, MARGO), remote workspace (win-pc/atlas), No project last.
-        let chips = workspace_chips(&s, &list);
-        let labels: Vec<&str> = chips.iter().map(|c| c.label.as_str()).collect();
-        assert_eq!(labels, vec!["All", "winfer", "MARGO", "win-pc/atlas", "No project"]);
-        assert!(chips.last().unwrap().is_no_project);
+        // Filter order: All projects, local user workspaces (winfer, MARGO), remote workspace (win-pc/atlas), No project last.
+        let filters = workspace_filters(&s, &list);
+        let labels: Vec<&str> = filters.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["All projects", "winfer", "MARGO", "win-pc/atlas", "No project"]);
+        assert!(filters.last().unwrap().is_no_project);
+
+        // The selection holds while its entry exists and falls back to All when it is gone.
+        assert_eq!(active_filter(&filters, Some(&ws1)), Some(ws1.clone()));
+        assert_eq!(active_filter(&filters, Some(crate::model::NO_PROJECT_WORKSPACE_ID)).as_deref(), Some(crate::model::NO_PROJECT_WORKSPACE_ID));
+        assert_eq!(active_filter(&filters, Some("closed-workspace")), None);
+        assert_eq!(active_filter(&filters, None), None);
+
+        // No project is offered even when no chore exists.
+        let empty = build_threads(&s, &[], &HashMap::new(), 2600);
+        assert!(workspace_filters(&s, &empty).last().unwrap().is_no_project);
 
         // Lifecycle sections: All vs No project chip vs search.
         let all_sec = lifecycle_sections(&list, "", None);
@@ -1149,6 +1146,14 @@ mod tests {
         assert!(chore_sec.ready.is_empty());
         assert_eq!(chore_sec.working.len(), 1);
         assert_eq!(chore_sec.working[0].id, ThreadId::Task("t-chore".into()));
+
+        // Search and filter combine; a filter that matches nothing leaves every section empty.
+        let both = lifecycle_sections(&list, "refactor", Some(&ws1));
+        assert_eq!(both.ready.len(), 1);
+        let miss = lifecycle_sections(&list, "refactor", Some(crate::model::NO_PROJECT_WORKSPACE_ID));
+        assert!(miss.ready.is_empty() && miss.working.is_empty() && miss.settled.is_empty());
+        let none = lifecycle_sections(&list, "", Some(&_ws2_id));
+        assert!(none.ready.is_empty() && none.working.is_empty() && none.settled.is_empty());
 
         let search_sec = lifecycle_sections(&list, "win-pc", None);
         assert_eq!(search_sec.working.len(), 1);
@@ -1168,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn needs_you_sorts_first_in_working_and_remote_chip_never_collides_with_local_workspace() {
+    fn needs_you_sorts_first_in_working_and_remote_filter_never_collides_with_local_workspace() {
         let (mut s, ws1, _ws2) = make_state();
         let waiting_pane = s.add_pane("claude", AddPane { workspace_id: Some(ws1.clone()), ..Default::default() });
         s.pane_mut(&waiting_pane).unwrap().status = AgentStatus::NeedsInput;
@@ -1186,10 +1191,10 @@ mod tests {
         assert_eq!(working[0].id, ThreadId::Pane(waiting_pane));
         assert!(working[0].status.needs_you());
 
-        // Remote chip for `mac-studio/winfer` stays distinct from local `winfer` chip.
-        let chips = workspace_chips(&s, &list);
-        let rem_chip = chips.iter().find(|c| c.label == "mac-studio/winfer").expect("distinct remote chip");
-        let rem_only = lifecycle_sections(&list, "", rem_chip.key.as_deref()).working;
+        // The `mac-studio/winfer` entry stays distinct from the local `winfer` one.
+        let filters = workspace_filters(&s, &list);
+        let rem_filter = filters.iter().find(|c| c.label == "mac-studio/winfer").expect("distinct remote entry");
+        let rem_only = lifecycle_sections(&list, "", rem_filter.key.as_deref()).working;
         assert_eq!(rem_only.len(), 1);
         assert_eq!(rem_only[0].id, ThreadId::Task("t-rem-winfer".into()));
 

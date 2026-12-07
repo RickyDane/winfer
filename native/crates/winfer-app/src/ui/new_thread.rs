@@ -276,7 +276,7 @@ impl Root {
         out
     }
 
-    /// Opens the direct New Thread modal (pre-selecting `workspace_id`, the active filter chip, or
+    /// Opens the direct New Thread modal (pre-selecting `workspace_id`, the selected project filter, or
     /// the active workspace) and focuses the modal so `Enter`, `Esc`, and arrow keys work at once.
     pub(super) fn open_new_thread(&mut self, workspace_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let preferred = workspace_id.or_else(|| self.sidebar.filter_workspace.clone());

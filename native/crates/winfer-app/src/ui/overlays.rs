@@ -123,6 +123,7 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     }
     add("Archived sessions", C::View(ViewTarget::Set(View::Archive)));
     add("New thread…", C::NewThread { workspace_id: None });
+    add("Filter threads by project…", C::FilterThreads);
     add("Home: orchestrator for every workspace", C::View(ViewTarget::Set(View::Home)));
     add("Overview of all workspaces", C::View(ViewTarget::Set(View::Overview)));
     add("Back to the workspace view", C::View(ViewTarget::Set(View::Workspace)));

@@ -1,7 +1,8 @@
 //! The threads-first sidebar (Layout #3, ultra-minimal):
 //! - Top: full-width `Home` row (with compact "N needs you" badge when any thread awaits the user),
 //!   borderless `Search threads…` row with `+` (new thread) and `◫` (Overview toggle), and in
-//!   Lifecycle mode workspace filter chips (`All`, per workspace, `No project`).
+//!   Lifecycle mode project filter: a button next to `+` opening a popover (`All projects`,
+//!   `No project`, per workspace).
 //! - Body: 100% threads (one calm row each, never expanding into pane trees), grouped either by
 //!   Lifecycle (`Ready` / `Working` / collapsible `Settled`) or by Workspace (+ `Settled`),
 //!   followed by quiet collapsible `Archived` panes and paired remote machines when present.
@@ -10,7 +11,7 @@
 
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Stage, TaskMode};
-use super::menu::{MenuChoice, MenuItem};
+use super::menu::{Badge, MenuChoice, MenuItem};
 use super::model_badge::{self, ModelBadge, model_badge};
 use super::review::ReviewStatus;
 use super::threads::{self, LifecycleBucket, ThreadItem, ThreadKind, ThreadModel, ThreadStatus};
@@ -40,7 +41,7 @@ impl Render for DraggedRow {
     }
 }
 
-/// Sidebar ephemeral UI state: inline rename, search input, active Lifecycle workspace chip,
+/// Sidebar ephemeral UI state: inline rename, search input, Lifecycle project filter,
 /// New Thread dialog, and lazily probed `git worktree list` per folder (for tooltips).
 #[derive(Default)]
 pub(super) struct SidebarUi {
@@ -51,8 +52,11 @@ pub(super) struct SidebarUi {
     pub rename_in_header: bool,
     /// Borderless "Search threads…" input.
     pub search_input: Option<Entity<InputState>>,
-    /// Active workspace filter chip key in Lifecycle mode (`None` = All).
+    /// Selected project filter key in Lifecycle mode (`None` = All projects). Not persisted; one
+    /// that names a workspace that is gone counts as All (see `threads::active_filter`).
     pub filter_workspace: Option<String>,
+    /// The filter's entries as of the last Lifecycle render (what its popover lists).
+    pub filters: Vec<threads::WorkspaceFilter>,
     /// Direct `+` New Thread modal state.
     pub new_thread: Option<super::new_thread::NewThreadUi>,
     listings: HashMap<String, Option<Vec<Value>>>,
@@ -500,7 +504,7 @@ pub(super) fn thread_subtitle_branch(thread_branch: Option<&str>, workspace_bran
 }
 
 /// Collects archived panes across local workspaces, filtered by optional search query and
-/// workspace chip key.
+/// workspace filter key.
 pub(super) fn filter_archived_panes<'a>(
     state: &'a AppState,
     tasks: &'a [HomeTask],
@@ -673,6 +677,42 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// The Lifecycle project filter's popover at `at`: `All projects`, each open workspace and
+    /// `No project`, a checkmark on the one in force and a workspace's git checkout as tooltip.
+    pub(super) fn open_thread_filter(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let active = threads::active_filter(&self.sidebar.filters, self.sidebar.filter_workspace.as_deref());
+        let items: Vec<MenuItem> = self
+            .sidebar
+            .filters
+            .iter()
+            .map(|f| {
+                let key = f.key.clone();
+                let tip = f.local_workspace_id.as_deref().and_then(|wid| self.state.read(cx).workspaces.iter().find(|w| w.id == wid)).map(|ws| {
+                    let agents: Vec<AgentStatus> = ws.panes.iter().filter(|p| !p.archived && p.provider != "shell").map(|p| p.status).collect();
+                    workspace_tooltip(ws, self.sidebar.listings.get(&ws.root_dir), false, &agents, "Click to filter the threads")
+                });
+                let badge = match (&f.key, f.is_no_project) {
+                    (None, _) => Badge::All,
+                    (_, true) => Badge::NoProject,
+                    _ => Badge::Monogram(f.label.clone()),
+                };
+                MenuItem::run(f.label.clone(), move |this, _, cx| {
+                    this.sidebar.filter_workspace = key.clone();
+                    cx.notify();
+                })
+                .badge(badge)
+                .checked(f.key == active)
+                .tip(tip)
+            })
+            .collect();
+        self.open_menu(at, None, items, cx);
+    }
+
+    /// The filter's label, for tooltips and the empty state.
+    fn filter_label(&self, key: &str) -> String {
+        self.sidebar.filters.iter().find(|f| f.key.as_deref() == Some(key)).map_or_else(|| key.to_string(), |f| f.label.clone())
     }
 
     fn ensure_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -1490,6 +1530,52 @@ impl Root {
                 )
             });
 
+        // Lifecycle mode only: the project filter (button in the search row, popover on click).
+        let filters = (grouping == ThreadGrouping::Lifecycle).then(|| threads::workspace_filters(s, threads));
+        let active_filter: Option<String> = filters.as_ref().and_then(|f| threads::active_filter(f, self.sidebar.filter_workspace.as_deref()));
+        let filter_dirs: Vec<String> = filters
+            .iter()
+            .flatten()
+            .filter_map(|f| f.local_workspace_id.as_deref())
+            .filter_map(|wid| s.workspaces.iter().find(|w| w.id == wid).map(|w| w.root_dir.clone()))
+            .collect();
+        if let Some(f) = filters {
+            self.sidebar.filters = f;
+        }
+        let filter_on = grouping == ThreadGrouping::Lifecycle;
+        let filter_tip = match &active_filter {
+            Some(key) => format!("Showing {} only · change the project filter", self.filter_label(key)),
+            None => "Filter threads by project".to_string(),
+        };
+        let filter_button = filter_on.then(|| {
+            let on = active_filter.is_some();
+            div()
+                .id("sidebar-filter")
+                .size(px(24.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .when(on, |d| d.bg(Hsla { a: 0.16, ..c.accent }).text_color(c.accent).hover(move |d| d.bg(Hsla { a: 0.26, ..c.accent })))
+                .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                .tooltip(move |window, cx| Tooltip::new(filter_tip.clone()).build(window, cx))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        for dir in &filter_dirs {
+                            this.refresh_listing(dir.clone(), cx);
+                        }
+                    }
+                }))
+                .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                    // Just under the button, not over it.
+                    let at = e.position();
+                    this.open_thread_filter(point(at.x - px(6.0), at.y + px(16.0)), cx)
+                }))
+                .child(Icon::new(IconName::ListFilter).size(px(14.0)))
+        });
+
         // Top row 2: borderless "Search threads…" with `+` (new thread) and `◫` (Overview toggle).
         let clear_search_input = search_input.clone();
         let search_row = div()
@@ -1520,6 +1606,7 @@ impl Root {
                         .child(Icon::new(IconName::X).size(px(11.0))),
                 )
             })
+            .children(filter_button)
             .child(
                 div()
                     .id("sidebar-new-thread")
@@ -1539,81 +1626,6 @@ impl Root {
                     .child(Icon::new(IconName::Plus).size(px(14.0))),
             );
 
-        // Lifecycle mode only: workspace filter chips (`All`, per workspace, `No project`).
-        let chips_data = (grouping == ThreadGrouping::Lifecycle).then(|| threads::workspace_chips(s, threads));
-        let active_filter: Option<String> = match (&chips_data, &self.sidebar.filter_workspace) {
-            (Some(chips), Some(selected)) if chips.iter().any(|ch| ch.key.as_deref() == Some(selected.as_str())) => Some(selected.clone()),
-            _ => None,
-        };
-        let chips_row = chips_data.as_ref().map(|chips| {
-            let mut row = div().flex().flex_wrap().gap_1().px_0p5().pt_0p5();
-            for (i, chip) in chips.iter().enumerate() {
-                let selected = chip.key == active_filter;
-                let key = chip.key.clone();
-                let local_ws = chip.local_workspace_id.as_deref().and_then(|wid| s.workspaces.iter().find(|w| w.id == wid).cloned());
-                let renaming_chip = chip
-                    .local_workspace_id
-                    .as_deref()
-                    .and_then(|wid| self.sidebar.renaming.as_ref().filter(|(id, _)| self.sidebar.renaming_workspace && id == wid))
-                    .map(|(_, input)| input.clone());
-                if let Some(input) = renaming_chip {
-                    row = row.child(
-                        div().h(px(22.0)).w(px(110.0)).px_1p5().flex().items_center().rounded(px(6.0)).border_1().border_color(c.accent).bg(c.app)
-                            .child(Input::new(&input).appearance(false).text_size(px(10.5))),
-                    );
-                    continue;
-                }
-                let dbl_ws = local_ws.as_ref().map(|w| w.id.clone());
-                let chip_tip = local_ws.as_ref().map(|ws| {
-                    let agents: Vec<AgentStatus> = ws.panes.iter().filter(|p| !p.archived && p.provider != "shell").map(|p| p.status).collect();
-                    workspace_tooltip(ws, self.sidebar.listings.get(&ws.root_dir), false, &agents, "Click to filter · double-click to open · right-click for actions")
-                });
-                let chip_hover_dir = local_ws.as_ref().map(|w| w.root_dir.clone());
-                let menu_ws = local_ws;
-                row = row.child(
-                    div()
-                        .id(("ws-chip", i))
-                        .h(px(22.0))
-                        .px(px(7.0))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .cursor_pointer()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .when(selected, |d| d.bg(c.active).text_color(c.fg).border_color(c.border_strong))
-                        .when(!selected, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                        .when_some(chip_tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-                        .when_some(chip_hover_dir, |d, dir| {
-                            d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    this.refresh_listing(dir.clone(), cx);
-                                }
-                            }))
-                        })
-                        .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                            if e.click_count() >= 2
-                                && let Some(wid) = &dbl_ws
-                            {
-                                this.execute(Command::WorkspaceSwitch(wid.clone()), window, cx);
-                                return;
-                            }
-                            this.sidebar.filter_workspace = key.clone();
-                            cx.notify();
-                        }))
-                        .when_some(menu_ws, |d, ws| {
-                            d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                let items = this.workspace_menu(&ws, cx);
-                                this.open_menu(e.position, Some(ws.root_dir.clone()), items, cx);
-                            }))
-                        })
-                        .child(chip.label.clone()),
-                );
-            }
-            row
-        });
-
         let top = div()
             .flex()
             .flex_col()
@@ -1624,8 +1636,7 @@ impl Root {
             .border_b_1()
             .border_color(c.edge)
             .child(home_row)
-            .child(search_row)
-            .children(chips_row);
+            .child(search_row);
 
         // Main list: 100% threads in Lifecycle or Workspace mode.
         let mut body = div().flex().flex_col().gap(px(2.0));
@@ -1653,9 +1664,27 @@ impl Root {
                     has_leading_content = true;
                     if working_open {
                         if sections.working.is_empty() && sections.ready.is_empty() {
+                            let empty = match (&active_filter, searching) {
+                                (Some(key), true) => format!("No matching threads in {}", self.filter_label(key)),
+                                (Some(key), false) => format!("No threads in {}", self.filter_label(key)),
+                                (None, true) => "No matching threads".to_string(),
+                                (None, false) => "No active threads".to_string(),
+                            };
                             body = body.child(
-                                div().px_2p5().py_3().text_size(px(11.5)).text_color(c.subtle)
-                                    .child(if searching { "No matching threads" } else { "No active threads" }),
+                                div().px_2p5().py_3().flex().flex_col().items_start().gap_1p5().text_size(px(11.5)).text_color(c.subtle)
+                                    .child(empty)
+                                    .when(active_filter.is_some(), |d| {
+                                        d.child(
+                                            div().id("sidebar-filter-show-all").h(px(22.0)).px_2().flex().items_center().rounded(px(6.0)).border_1().border_color(c.edge)
+                                                .text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.muted).cursor_pointer()
+                                                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sidebar.filter_workspace = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("Show all projects"),
+                                        )
+                                    }),
                             );
                         } else {
                             for item in &sections.working {
@@ -1673,7 +1702,7 @@ impl Root {
                         }
                     }
                 }
-                // Worktrees disclosure when explicitly toggled from a workspace chip's menu.
+                // Worktrees disclosure when explicitly toggled (Toggle worktrees command).
                 if !searching && !expanded_worktrees.is_empty() {
                     let wt_workspaces: Vec<Workspace> = self
                         .state
@@ -2383,7 +2412,7 @@ mod tests {
     }
 
     #[test]
-    fn archived_pane_filter_respects_query_and_workspace_chip() {
+    fn archived_pane_filter_respects_query_and_workspace_filter() {
         let mut s = AppState::new();
         s.seed_home_workspace();
         let ws1 = s.workspaces[0].id.clone();

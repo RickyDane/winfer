@@ -12,11 +12,30 @@ pub(super) type MenuRun = Rc<dyn Fn(&mut Root, &mut Window, &mut Context<Root>)>
 
 #[derive(Clone)]
 pub(super) enum MenuItem {
-    Item { label: String, hint: Option<String>, danger: bool, disabled: bool, run: MenuRun },
+    Item { label: String, hint: Option<String>, danger: bool, disabled: bool, run: MenuRun, look: ItemLook },
     /// A step that asks how: clicked, it turns in place into its choices side by side (the
     /// menu stays open); a choice runs and closes the menu.
     Choice { label: String, danger: bool, choices: Vec<MenuChoice> },
     Separator,
+}
+
+/// What a row may show besides its label: a leading badge, a checkmark, a tooltip.
+#[derive(Clone, Default)]
+pub(super) struct ItemLook {
+    pub badge: Option<Badge>,
+    pub checked: bool,
+    pub tip: Option<String>,
+}
+
+/// The small square before a row's label.
+#[derive(Clone)]
+pub(super) enum Badge {
+    /// A workspace's monogram on its own colour.
+    Monogram(String),
+    /// "No project".
+    NoProject,
+    /// "All projects".
+    All,
 }
 
 /// One of a `MenuItem::Choice`'s buttons.
@@ -130,7 +149,7 @@ impl OpenMenu {
 
 impl MenuItem {
     pub fn run(label: impl Into<String>, run: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static) -> Self {
-        Self::Item { label: label.into(), hint: None, danger: false, disabled: false, run: Rc::new(run) }
+        Self::Item { label: label.into(), hint: None, danger: false, disabled: false, run: Rc::new(run), look: ItemLook::default() }
     }
 
     pub fn command(label: impl Into<String>, command: Command) -> Self {
@@ -161,6 +180,28 @@ impl MenuItem {
 
     pub fn choice(label: impl Into<String>, choices: Vec<MenuChoice>) -> Self {
         Self::Choice { label: label.into(), danger: false, choices }
+    }
+
+    pub fn badge(mut self, badge: Badge) -> Self {
+        if let Self::Item { look, .. } = &mut self {
+            look.badge = Some(badge);
+        }
+        self
+    }
+
+    /// Shows a checkmark when `on`.
+    pub fn checked(mut self, on: bool) -> Self {
+        if let Self::Item { look, .. } = &mut self {
+            look.checked = on;
+        }
+        self
+    }
+
+    pub fn tip(mut self, tip: Option<String>) -> Self {
+        if let Self::Item { look, .. } = &mut self {
+            look.tip = tip;
+        }
+        self
     }
 
     pub fn disabled(mut self, off: bool) -> Self {
@@ -275,16 +316,22 @@ impl Root {
         for (i, item) in menu.items.iter().enumerate() {
             list = match item {
                 MenuItem::Separator => list.child(div().my(px((SEPARATOR_H - 1.0) / 2.0)).h(px(1.0)).flex_shrink_0().bg(c.border)),
-                MenuItem::Item { label, hint, danger, disabled, .. } => {
+                MenuItem::Item { label, hint, danger, disabled, look, .. } => {
                     let off = *disabled;
+                    let badge = look.badge.clone().map(|b| menu_badge(c, b));
+                    let tip = look.tip.clone();
+                    let checked = look.checked;
                     list.child(
                         div().id(("menu-item", i)).h(px(ROW_H)).flex_shrink_0().flex().items_center().gap_2().rounded_md().px_2().text_xs()
                             .text_color(if *danger { c.danger } else { c.fg })
                             .when(off, |d| d.opacity(0.4))
                             .when(menu.active == Some(i), |d| d.bg(c.hover))
                             .when(!off, |d| d.cursor_pointer().on_mouse_move(cx.listener(move |this, _, _, cx| this.hover_menu_row(i, cx))))
+                            .when_some(badge, |d, b| d.child(b))
                             .child(div().flex_1().truncate().child(label.clone()))
                             .when_some(hint.clone(), |d, h| d.child(div().text_size(px(11.0)).text_color(c.subtle).child(h)))
+                            .when(checked, |d| d.child(Icon::new(IconName::Check).size(px(12.0)).flex_shrink_0().text_color(c.accent)))
+                            .when_some(tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let Some(Pressed::Run(run)) = this.menu.as_mut().map(|m| m.press(i)) else { return };
                                 this.menu = None;
@@ -351,6 +398,19 @@ impl Root {
     }
 }
 
+/// The 16px badge before a row: a monogram tile in the workspace's colour, like the sidebar's cards.
+fn menu_badge(c: Colors, badge: Badge) -> Div {
+    let tile = div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0));
+    match badge {
+        Badge::Monogram(name) => {
+            let color = hsla(super::sidebar::name_hue(&name) / 360.0, 0.65, 0.62, 1.0);
+            tile.bg(Hsla { a: 0.18, ..color }).text_size(px(9.0)).font_weight(FontWeight::BOLD).text_color(color).child(super::sidebar::monogram(&name))
+        }
+        Badge::NoProject => tile.bg(c.hover).child(Icon::new(IconName::Sparkles).size(px(10.0)).text_color(c.muted)),
+        Badge::All => tile.bg(c.hover).child(Icon::new(IconName::Layers).size(px(10.0)).text_color(c.muted)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{MenuChoice, MenuItem, OpenMenu, Pressed, tidy};
@@ -386,6 +446,21 @@ mod tests {
         m.key("left");
         assert_eq!(m.choosing, None);
         assert!(m.key("a").is_none());
+    }
+
+    #[test]
+    fn a_filter_row_carries_its_badge_check_and_tip_and_the_keyboard_runs_it() {
+        use super::{Badge, ItemLook};
+        let row = MenuItem::run("MARGO", |_, _, _| {}).badge(Badge::Monogram("MARGO".into())).checked(true).tip(Some("git: main".into()));
+        let MenuItem::Item { look: ItemLook { badge, checked, tip }, .. } = &row else { panic!("an item") };
+        assert!(matches!(badge, Some(Badge::Monogram(n)) if n == "MARGO") && *checked && tip.as_deref() == Some("git: main"));
+        let plain = MenuItem::run("All projects", |_, _, _| {});
+        assert!(matches!(&plain, MenuItem::Item { look, .. } if look.badge.is_none() && !look.checked && look.tip.is_none()));
+        let mut m = OpenMenu { at: point(px(0.0), px(0.0)), title: None, items: tidy(vec![plain, row]), choosing: None, active: None, choice: 0, scroll: ScrollHandle::new(), _keys: None };
+        m.key("down");
+        m.key("down");
+        assert_eq!(m.active, Some(1));
+        assert!(matches!(m.key("enter"), Some(Pressed::Run(_))));
     }
 
     #[test]
