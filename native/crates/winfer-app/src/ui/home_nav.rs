@@ -11,28 +11,25 @@ use gpui_kit::component::text::{InlineElement, InlineRenderContext, MarkdownNode
 use gpui_kit::*;
 use std::sync::Arc;
 
+/// The task still on Home (open or settled) that owns `pane`, preferring an open task over a
+/// settled one and newest `updated` on ties. `remote`: for a tile of another machine's pane,
+/// `(peer, pane there)`.
+pub fn owning_task<'a>(tasks: &'a [HomeTask], pane: &str, remote: Option<(&str, &str)>) -> Option<&'a str> {
+    let has = |t: &&HomeTask| {
+        t.panes.iter().any(|p| p == pane)
+            || (t.mode == TaskMode::Remote && remote.is_some_and(|(peer, there)| t.machine.as_deref() == Some(peer) && t.remote_pane.as_deref() == Some(there)))
+    };
+    tasks.iter().filter(has).max_by_key(|t| (t.stage.open(), t.updated)).map(|t| t.id.as_str())
+}
+
 /// Where a click on a waiting agent goes: the task whose chat Home shows it in, or None to focus
 /// its pane. `remote`: for a tile of another machine's pane, (peer, pane there). An open task wins
 /// over a finished one that had the same agent.
 pub fn waiting_target<'a>(home_open: bool, tasks: &'a [HomeTask], pane: &str, remote: Option<(&str, &str)>) -> Option<&'a str> {
-    let has = |t: &&HomeTask| {
-        t.panes.iter().any(|p| p == pane) || (t.mode == TaskMode::Remote && remote.is_some_and(|(peer, there)| t.machine.as_deref() == Some(peer) && t.remote_pane.as_deref() == Some(there)))
-    };
     if !home_open {
         return None;
     }
-    tasks.iter().filter(has).max_by_key(|t| (t.stage.open(), t.updated)).map(|t| t.id.as_str())
-}
-
-/// The open task that owns `pane` (newest first if more than one). Closed tasks are excluded so a
-/// headless pane whose task finished or was removed is never trapped in a dead thread.
-pub fn owning_open_task<'a>(tasks: &'a [HomeTask], pane: &str, remote: Option<(&str, &str)>) -> Option<&'a str> {
-    let has = |t: &&HomeTask| {
-        t.stage.open()
-            && (t.panes.iter().any(|p| p == pane)
-                || (t.mode == TaskMode::Remote && remote.is_some_and(|(peer, there)| t.machine.as_deref() == Some(peer) && t.remote_pane.as_deref() == Some(there))))
-    };
-    tasks.iter().filter(has).max_by_key(|t| t.updated).map(|t| t.id.as_str())
+    owning_task(tasks, pane, remote)
 }
 
 /// What a task's chat in Home shows.

@@ -329,11 +329,13 @@ impl ThreadList {
         self.items.iter().find(|t| &t.id == id)
     }
 
-    /// Finds the thread (task or standalone pane) that owns `pane_id`.
+    /// Finds the thread (task or standalone pane) that owns `pane_id`, preferring a live (open)
+    /// thread over a settled one and newest `updated` on ties.
     pub fn find_for_pane(&self, pane_id: &str) -> Option<&ThreadItem> {
-        self.items
-            .iter()
-            .find(|t| t.id.pane_id() == Some(pane_id) || t.sub_threads.iter().any(|s| s.pane_id == pane_id))
+        let matches = |t: &&ThreadItem| {
+            t.id.pane_id() == Some(pane_id) || t.sub_threads.iter().any(|s| s.pane_id == pane_id)
+        };
+        self.items.iter().filter(matches).max_by_key(|t| (t.is_live(), t.updated))
     }
 }
 
@@ -893,23 +895,30 @@ mod tests {
         // Ordinary panes stay tiled.
         assert!(!should_spawn_headless(&ordinary, "winfer", false));
 
-        // Orphan headless detection: owned by open task stays headless; closed or unowned task -> orphan!
+        // Orphan headless detection: panes listed by ANY task still on Home (open, merged, or
+        // cancelled) stay headless; only panes no remaining task lists (dropped/detached) are orphaned.
         let ws = Workspace {
             id: "w1".into(),
             name: "app".into(),
             panes: vec![
-                Pane { id: "p-owned".into(), provider: "winfer".into(), headless: true, ..Default::default() },
-                Pane { id: "p-closed".into(), provider: "winfer".into(), headless: true, ..Default::default() },
-                Pane { id: "p-unowned".into(), provider: "winfer".into(), headless: true, ..Default::default() },
+                Pane { id: "p-open".into(), provider: "winfer".into(), headless: true, ..Default::default() },
+                Pane { id: "p-merged".into(), provider: "winfer".into(), headless: true, ..Default::default() },
+                Pane { id: "p-cancelled".into(), provider: "winfer".into(), headless: true, ..Default::default() },
+                Pane { id: "p-dropped".into(), provider: "winfer".into(), headless: true, ..Default::default() },
                 Pane { id: "p-tiled".into(), provider: "claude".into(), headless: false, ..Default::default() },
             ],
             ..Default::default()
         };
         let tasks = vec![
-            task("t-open", 1, Some("w1"), "app", TaskMode::Fork, Stage::Running, vec!["p-owned".into()], 100),
-            task("t-closed", 2, Some("w1"), "app", TaskMode::Fork, Stage::Merged, vec!["p-closed".into()], 90),
+            task("t-open", 1, Some("w1"), "app", TaskMode::Fork, Stage::Running, vec!["p-open".into()], 100),
+            task("t-merged", 2, Some("w1"), "app", TaskMode::Fork, Stage::Merged, vec!["p-merged".into()], 90),
+            task("t-cancelled", 3, Some("w1"), "app", TaskMode::Light, Stage::Cancelled, vec!["p-cancelled".into()], 80),
         ];
-        assert_eq!(orphan_headless_panes(&[ws], &tasks), vec!["p-closed", "p-unowned"]);
+        assert_eq!(orphan_headless_panes(&[ws.clone()], &tasks), vec!["p-dropped"]);
+
+        // Once the merged task card is dropped, its headless pane becomes orphaned and is popped out.
+        let without_merged: Vec<HomeTask> = tasks.iter().filter(|t| t.id != "t-merged").cloned().collect();
+        assert_eq!(orphan_headless_panes(&[ws], &without_merged), vec!["p-merged", "p-dropped"]);
 
         // Settings reset entry for "Open sub-threads as panes".
         let mut st = AppState::new();
@@ -921,5 +930,40 @@ mod tests {
         (reset.reset)(&mut st);
         assert!(!open_sub_threads_as_panes(&st));
         assert!(!(reset.changed)(&st));
+    }
+
+    #[test]
+    fn settled_task_headless_panes_remain_reachable_and_open_task_wins_on_overlap() {
+        let (mut s, ws1, _) = make_state();
+        let p_settled = s.add_pane("winfer", AddPane { workspace_id: Some(ws1.clone()), headless: true, ..Default::default() });
+        let p_shared = s.add_pane("winfer", AddPane { workspace_id: Some(ws1.clone()), headless: true, ..Default::default() });
+        let p_old_settled = s.add_pane("winfer", AddPane { workspace_id: Some(ws1.clone()), headless: true, ..Default::default() });
+
+        let mut tasks = vec![
+            task("t-settled", 1, Some(&ws1), "winfer", TaskMode::Fork, Stage::Merged, vec![p_settled.clone(), p_shared.clone()], 500),
+            task("t-open", 2, Some(&ws1), "winfer", TaskMode::Fork, Stage::Running, vec![p_shared.clone()], 400),
+        ];
+
+        // owning_task resolves settled tasks and prefers an open task over a newer settled one.
+        assert_eq!(home_nav::owning_task(&tasks, &p_settled, None), Some("t-settled"));
+        assert_eq!(home_nav::owning_task(&tasks, &p_shared, None), Some("t-open"));
+
+        // ThreadList::find_for_pane resolves settled tasks and prefers open over settled on overlap.
+        let list = build_threads(&s, &tasks, &HashMap::new(), 600);
+        assert_eq!(list.find_for_pane(&p_settled).map(|t| &t.id), Some(&ThreadId::Task("t-settled".into())));
+        assert_eq!(list.find_for_pane(&p_shared).map(|t| &t.id), Some(&ThreadId::Task("t-open".into())));
+
+        // Even past the 12-card Home rail cap, a settled task that still has a live headless pane
+        // stays listed in listed_tasks and reachable in build_threads.
+        for n in 3..=16 {
+            tasks.push(task(&format!("t-{n}"), n, Some(&ws1), "winfer", TaskMode::Light, Stage::Running, vec![], 600 + u64::from(n)));
+        }
+        tasks.push(task("t-old-settled", 17, Some(&ws1), "winfer", TaskMode::Light, Stage::Cancelled, vec![p_old_settled.clone()], 10));
+
+        let listed = super::super::home::listed_tasks(&tasks);
+        assert!(listed.iter().any(|t| t.id == "t-old-settled"), "settled task with live pane must survive 12-card cap");
+        let full = build_threads(&s, &tasks, &HashMap::new(), 700);
+        assert_eq!(full.find_for_pane(&p_old_settled).map(|t| &t.id), Some(&ThreadId::Task("t-old-settled".into())));
+        assert!(super::super::home::orphan_headless_panes(&s.workspaces, &tasks).is_empty());
     }
 }

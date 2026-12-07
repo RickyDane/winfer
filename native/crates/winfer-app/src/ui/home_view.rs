@@ -958,14 +958,15 @@ impl Root {
     }
 
     /// Opens the pane's task chat in Home, at its latest (where its question is), when the pane is
-    /// a headless sub-thread of an open task, or when Home is already open and the pane belongs to a task.
+    /// a headless sub-thread of any remaining task (open or settled, preferring open), or when Home
+    /// is already open and the pane belongs to a task.
     pub(super) fn show_in_home(&mut self, pane_id: &str, cx: &mut Context<Self>) -> bool {
         let s = self.state.read(cx);
         let pane = s.pane(pane_id);
         let headless = pane.is_some_and(|p| p.headless && !p.archived);
         let remote = pane.and_then(|p| p.remote.as_ref()).map(|r| (r.peer.as_str(), r.pane.as_str()));
         let task = if headless {
-            home_nav::owning_open_task(&self.home.tasks, pane_id, remote).map(str::to_string)
+            home_nav::owning_task(&self.home.tasks, pane_id, remote).map(str::to_string)
         } else {
             home_nav::waiting_target(s.view() == View::Home, &self.home.tasks, pane_id, remote).map(str::to_string)
         };
@@ -987,13 +988,14 @@ impl Root {
         }
     }
 
-    /// Whether a tiled pane belongs to an open task and can be folded back into a headless sub-thread.
+    /// Whether a tiled pane belongs to a task still on Home (open or settled) and can be folded
+    /// back into a headless sub-thread.
     pub(super) fn can_fold_back(&self, pane: &Pane) -> bool {
         !pane.headless
             && !pane.archived
             && pane.remote.is_none()
             && pane.provider != "shell"
-            && home_nav::owning_open_task(&self.home.tasks, &pane.id, None).is_some()
+            && home_nav::owning_task(&self.home.tasks, &pane.id, None).is_some()
     }
 
     /// Promotes a headless sub-thread into a normal tiled pane and focuses it in its workspace.

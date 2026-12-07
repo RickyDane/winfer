@@ -374,11 +374,15 @@ pub fn remote_pane_open(t: &HomeTask, mirror: Option<&Mirror>, starting: bool) -
 }
 
 /// The tasks Home's panel lists (and the phones): open ones first (newest first), then the done
-/// ones that still have something to clean up.
+/// ones that still have something to clean up. Capped at 12 cards, except any task that still
+/// lists a live pane is kept past the cap so headless sub-threads stay reachable.
 pub fn listed_tasks(tasks: &[HomeTask]) -> Vec<&HomeTask> {
     let mut list: Vec<&HomeTask> = tasks.iter().collect();
     list.sort_by_key(|t| (!t.stage.open(), std::cmp::Reverse(t.updated)));
-    list.truncate(12);
+    if list.len() > 12 {
+        let tail = list.split_off(12);
+        list.extend(tail.into_iter().filter(|t| !t.panes.is_empty()));
+    }
     list
 }
 
@@ -765,8 +769,9 @@ pub(super) fn home_settings(s: &AppState) -> HomeSettings {
     }
 }
 
-/// Headless panes that do not belong to any open task (and are not under a live remote task
-/// orchestrator pane in their workspace): must be popped back out so they never become unreachable.
+/// Headless panes that are not listed by any task still on Home (open or settled) and are not
+/// under a live remote task orchestrator pane in their workspace: must be popped back out so they
+/// never become unreachable when a task card is dropped or detached.
 pub(super) fn orphan_headless_panes(workspaces: &[Workspace], tasks: &[HomeTask]) -> Vec<String> {
     let mut out = Vec::new();
     for ws in workspaces {
@@ -781,7 +786,7 @@ pub(super) fn orphan_headless_panes(workspaces: &[Workspace], tasks: &[HomeTask]
             if !p.headless || p.archived || p.remote.is_some() {
                 continue;
             }
-            if super::home_nav::owning_open_task(tasks, &p.id, None).is_some() {
+            if super::home_nav::owning_task(tasks, &p.id, None).is_some() {
                 continue;
             }
             if has_remote_task_orch {
