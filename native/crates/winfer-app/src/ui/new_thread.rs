@@ -113,6 +113,19 @@ pub fn resolve_target(state: &mut AppState, choice: &TargetChoice, use_worktree:
     }
 }
 
+/// A workspace pill: its leading tile sits equally far from the top, bottom and left edge
+/// (30px high, 1px border), with a corner concentric to the pill's.
+const PILL_HEIGHT: f32 = 30.0;
+const PILL_TILE: f32 = 20.0;
+const PILL_INSET: f32 = (PILL_HEIGHT - 2.0 - PILL_TILE) / 2.0;
+const PILL_RADIUS: f32 = 9.0;
+const PILL_TILE_RADIUS: f32 = PILL_RADIUS - PILL_INSET - 1.0;
+
+/// An icon in the place of a pill's monogram tile.
+fn pill_slot(icon: Icon) -> Div {
+    div().size(px(PILL_TILE)).flex_shrink_0().flex().items_center().justify_center().child(icon)
+}
+
 /// Default harness for a new thread: prefers WinferCode (`"winfer"`) when installed, else falls
 /// back to the user's default or first installed non-shell provider.
 pub fn default_provider(state: &AppState) -> String {
@@ -429,9 +442,10 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .h(px(30.0))
-                    .px_2p5()
-                    .rounded_lg()
+                    .h(px(PILL_HEIGHT))
+                    .pl(px(PILL_INSET))
+                    .pr_2p5()
+                    .rounded(px(PILL_RADIUS))
                     .border_1()
                     .cursor_pointer()
                     .text_size(px(12.0))
@@ -449,7 +463,7 @@ impl Root {
                             cx.notify();
                         }
                     }))
-                    .child(monogram_tile(name))
+                    .child(monogram_tile(name).size(px(PILL_TILE)).rounded(px(PILL_TILE_RADIUS)).text_size(px(10.5)).line_height(px(PILL_TILE)))
                     .child(name.clone()),
             );
         }
@@ -463,9 +477,10 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .h(px(30.0))
-                    .px_2p5()
-                    .rounded_lg()
+                    .h(px(PILL_HEIGHT))
+                    .pl(px(PILL_INSET))
+                    .pr_2p5()
+                    .rounded(px(PILL_RADIUS))
                     .border_1()
                     .cursor_pointer()
                     .text_size(px(12.0))
@@ -484,7 +499,7 @@ impl Root {
                             cx.notify();
                         }
                     }))
-                    .child(Icon::new(IconName::Server).size(px(12.0)).text_color(if on { c.accent } else { c.subtle }))
+                    .child(pill_slot(Icon::new(IconName::Server).size(px(12.0)).text_color(if on { c.accent } else { c.subtle })))
                     .child(format!("{}/{}", remote.machine, remote.workspace_name)),
             );
         }
@@ -494,9 +509,10 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .h(px(30.0))
-                .px_2p5()
-                .rounded_lg()
+                .h(px(PILL_HEIGHT))
+                .pl(px(PILL_INSET))
+                .pr_2p5()
+                .rounded(px(PILL_RADIUS))
                 .border_1()
                 .cursor_pointer()
                 .text_size(px(12.0))
@@ -515,7 +531,7 @@ impl Root {
                         cx.notify();
                     }
                 }))
-                .child(Icon::new(IconName::Sparkles).size(px(12.5)).text_color(if no_project_selected { c.accent } else { c.subtle }))
+                .child(pill_slot(Icon::new(IconName::Sparkles).size(px(12.5)).text_color(if no_project_selected { c.accent } else { c.subtle })))
                 .child(NO_PROJECT_LABEL),
         );
         ws_row = ws_row.child(
@@ -524,9 +540,10 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .h(px(30.0))
-                .px_2p5()
-                .rounded_lg()
+                .h(px(PILL_HEIGHT))
+                .pl(px(PILL_INSET))
+                .pr_2p5()
+                .rounded(px(PILL_RADIUS))
                 .border_1()
                 .border_color(c.edge)
                 .text_size(px(12.0))
@@ -537,7 +554,7 @@ impl Root {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_folder_for_new_thread(window, cx);
                 }))
-                .child(Icon::new(IconName::FolderOpen).size(px(12.5)).text_color(c.subtle))
+                .child(pill_slot(Icon::new(IconName::FolderOpen).size(px(12.5)).text_color(c.subtle)))
                 .child("Open folder…"),
         );
 
