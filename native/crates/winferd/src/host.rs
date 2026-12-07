@@ -44,6 +44,10 @@ enum PaneAsk {
     Unsupported,
 }
 
+/// The abilities winferd tells its clients about in the mirror's `server.caps`.
+/// `transcript`: `read_pane` returns a WinferCode pane's chat.
+pub const SERVER_CAPS: [&str; 1] = ["transcript"];
+
 impl PaneAsk {
     fn describe(&self) -> String {
         match self {
@@ -317,6 +321,8 @@ impl Host {
             "version": crate::update::VERSION, "latest": crate::update::latest_known(), "update": crate::update::available(),
             "docker": crate::update::in_docker(), "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "stats": crate::machine::stats(), "phones": crate::phone::paired(),
+            // What this winferd can do that older ones can't (clients fall back without it).
+            "caps": SERVER_CAPS,
         });
         json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "server": server })
     }

@@ -1201,9 +1201,10 @@ impl Root {
             });
             match (task, peer) {
                 (Some(t), _) => self.home_drill(&t, None, cx),
-                (None, Some(peer)) => {
-                    self.connect.expanded.insert(peer);
-                    self.toast(format!("{name} has no open task; its workspaces are in the sidebar."), cx);
+                (None, Some(_)) => {
+                    // Its threads, in the sidebar's filter.
+                    self.sidebar.filter_workspace = Some(super::threads::machine_key(&name));
+                    self.toast(format!("{name} has no open task; its threads are in the sidebar."), cx);
                 }
                 (None, None) => self.toast(format!("{name} isn't paired anymore."), cx),
             }

@@ -1,13 +1,11 @@
 //! Winfer Connect, the client side: the panes of paired machines (their mobile-protocol mirror,
-//! docs/mobile/protocol.md), the sidebar's Connected section, requests to them and notifications.
+//! docs/mobile/protocol.md), their sessions as threads, requests to them and notifications.
 //! The host side is the mobile bridge itself (`mobile.rs`): peers are devices `connect:<peer>`.
 
 use super::commands::{Command, PaneRef};
 use super::menu::MenuItem;
-use super::settings_kit::alpha;
-use super::sidebar::{TREE_X_OTHER, agent_summary, card_bg, monogram_tile, tree_child, tree_trunk};
-use super::*;
 use gpui_kit::component::tooltip::Tooltip;
+use super::*;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Instant;
@@ -125,6 +123,8 @@ pub struct ServerInfo {
     pub version: String,
     pub update: Option<String>,
     pub docker: bool,
+    /// What it can do that older winferds can't (`transcript`: read_pane of a WinferCode chat).
+    pub caps: Vec<String>,
     /// "load 0.4/8 · mem 2.1/7.8 GB · disk 41% · up 3 d", when it reports them.
     pub health: Option<String>,
     /// Phones paired with it directly: (device id, name, notifications on).
@@ -158,6 +158,7 @@ impl ServerInfo {
             version: v["version"].as_str()?.to_string(),
             update: v["update"].as_str().map(str::to_string),
             docker: v["docker"].as_bool().unwrap_or(false),
+            caps: v["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(),
             health: health(&v["stats"]),
             phones: v["phones"].as_array().into_iter().flatten().filter_map(|p| Some((p["deviceId"].as_str()?.to_string(), p["name"].as_str().unwrap_or("Phone").to_string(), p["push"] == true))).collect(),
         })
@@ -167,8 +168,8 @@ impl ServerInfo {
 #[derive(Default)]
 pub(super) struct ConnectClient {
     pub mirrors: HashMap<String, Mirror>,
-    /// Machines (`peer`) and their workspaces (`peer/workspace`) opened in the sidebar (closed by default).
-    pub expanded: HashSet<String>,
+    /// Sessions there whose thread was closed here (peer, pane): not listed again while they run.
+    pub dismissed: HashSet<(String, String)>,
     /// Workspace removals asked of another machine: request id → what to say once it's done.
     pub removing: HashMap<String, String>,
     seq: u64,
@@ -461,13 +462,13 @@ impl Root {
     /// The tile showing another machine's pane here, added (without leaving the current view)
     /// when there's none yet: Home shows a remote task's orchestrator through it.
     pub(super) fn remote_tile(&mut self, peer: &str, pane_id: &str, cx: &mut Context<Self>) -> Option<String> {
-        self.remote_tile_for(peer, pane_id, None, false, cx)
+        self.remote_tile_for(peer, pane_id, None, false, false, cx)
     }
 
     /// `remote_tile`; with a `parent` (the chat of the thread that started the pane) it's that
-    /// thread's sub-agent. `hidden`: not tiled (a sub-thread of a task), and the open workspace
-    /// and focus stay as they are.
-    pub(super) fn remote_tile_for(&mut self, peer: &str, pane_id: &str, parent: Option<&str>, hidden: bool, cx: &mut Context<Self>) -> Option<String> {
+    /// thread's sub-agent. `hidden`: not tiled (a sub-thread of a task). `quiet`: the open
+    /// workspace and focus stay as they are (always for a hidden one).
+    pub(super) fn remote_tile_for(&mut self, peer: &str, pane_id: &str, parent: Option<&str>, hidden: bool, quiet: bool, cx: &mut Context<Self>) -> Option<String> {
         let existing = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane_id)).map(|p| p.id.clone());
         if existing.is_some() {
             return existing;
@@ -478,11 +479,13 @@ impl Root {
         let title = format!("{} · {machine}", remote.title);
         Some(self.state.update(cx, |s, cx| {
             let (active, focus) = (s.active_workspace_id.clone(), s.focused_pane_id.clone());
-            // In a workspace of that machine's workspace (listed under the machine), not the one
-            // open here.
+            // In a workspace of that machine's workspace, not the one open here.
             let ws = s.remote_workspace(peer, &remote.workspace_id, &format!("{} · {machine}", remote.workspace));
+            if quiet || hidden {
+                (s.active_workspace_id, s.focused_pane_id) = (active.clone(), focus.clone());
+            }
             let id = s.add_pane(&remote.provider, crate::model::AddPane { workspace_id: Some(ws), worktree: Some(false), custom_title: Some(title), cwd: Some(String::new()), headless: hidden, ..Default::default() });
-            if hidden {
+            if quiet || hidden {
                 (s.active_workspace_id, s.focused_pane_id) = (active, focus);
             }
             if let Some(p) = s.workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()).find(|p| p.id == id) {
@@ -650,16 +653,8 @@ impl Root {
                     loaded: true,
                     server: ServerInfo::parse(&msg["server"]),
                 };
-                let newly_archived: Vec<String> = self.connect.mirrors.get(&peer).map(|prev| {
-                    mirror.panes.iter()
-                        .filter(|p| p.archived && prev.panes.iter().any(|old| old.id == p.id && !old.archived))
-                        .map(|p| p.id.clone())
-                        .collect()
-                }).unwrap_or_default();
                 self.connect.mirrors.insert(peer.clone(), mirror);
-                for pane_id in newly_archived {
-                    self.close_remote_tiles(&peer, &pane_id, cx);
-                }
+                self.sync_remote_threads(&peer, cx);
                 self.open_new_terminals(&peer, window, cx);
                 cx.notify();
             }
@@ -682,6 +677,7 @@ impl Root {
                 let Some(pane) = RemotePane::parse(&msg["pane"]) else { return };
                 let mirror = self.connect.mirrors.entry(peer.clone()).or_default();
                 let before = mirror.panes.iter().find(|p| p.id == pane.id).map(|p| (p.status, p.archived));
+                let new = before.is_none();
                 match mirror.panes.iter_mut().find(|p| p.id == pane.id) {
                     Some(p) => *p = pane.clone(),
                     None => mirror.panes.push(pane.clone()),
@@ -689,10 +685,9 @@ impl Root {
                 if msg["silent"] != true && before.map(|(s, _)| s) != Some(pane.status) {
                     self.connect_notify(&peer, &pane, cx);
                 }
-                if before.is_some_and(|(_, was)| !was) && pane.archived {
-                    self.close_remote_tiles(&peer, &pane.id, cx);
-                } else {
-                    self.sync_remote_tiles(&peer, &pane, cx);
+                self.sync_remote_tiles(&peer, &pane, cx);
+                if new || before.is_some_and(|(_, was)| was != pane.archived) {
+                    self.sync_remote_threads(&peer, cx);
                 }
                 self.open_new_terminals(&peer, window, cx);
                 cx.notify();
@@ -908,12 +903,14 @@ impl Root {
             ("decline", _) => self.remote_action(&peer, &pane, "decline", None, cx),
             ("reply", Some(text)) => self.remote_action(&peer, &pane, "send", Some(text), cx),
             _ => {
-                // Open the machine and the pane's workspace, so its row shows.
-                if let Some(p) = self.connect.mirrors.get(&peer).and_then(|m| m.panes.iter().find(|p| p.id == pane)) {
-                    self.connect.expanded.insert(format!("{peer}/{}", p.workspace_id));
+                // Its thread, in front.
+                let stub = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane)).map(|p| p.id.clone());
+                if let Some(id) = stub {
+                    self.update_state(cx, |s| {
+                        s.view = Some(crate::model::View::Workspace);
+                        s.focus_pane(&id);
+                    });
                 }
-                self.connect.expanded.insert(peer);
-                cx.notify();
             }
         }
         true
@@ -939,20 +936,48 @@ impl Root {
         if let Some(mirror) = self.connect.mirrors.get_mut(peer) {
             set_mirror_archived(mirror, pane, !restore);
         }
-        if !restore {
-            self.close_remote_tiles(peer, pane, cx);
+        if restore {
+            self.connect.dismissed.remove(&(peer.to_string(), pane.to_string()));
         }
+        self.sync_remote_threads(peer, cx);
         cx.notify();
     }
 
-    /// Closes any local remote tiles displaying `(peer, pane)` without closing the pane on its host.
-    fn close_remote_tiles(&mut self, peer: &str, pane: &str, cx: &mut Context<Self>) {
-        let locals: Vec<String> = self.state.read(cx).all_panes()
-            .filter(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane))
-            .map(|p| p.id.clone())
+    /// Every session on a paired machine is a thread here: a stub pane for each live one in its
+    /// mirror, archived with it and gone when the session is. A thread closed here stays closed
+    /// while the session runs.
+    pub(super) fn sync_remote_threads(&mut self, peer: &str, cx: &mut Context<Self>) {
+        let Some(mirror) = self.connect.mirrors.get(peer).filter(|m| m.loaded).cloned() else { return };
+        let up = crate::connect::get().is_some_and(|c| c.is_up(peer));
+        let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into());
+        let stubs: Vec<(String, String, bool)> = self.state.read(cx).all_panes()
+            .filter_map(|p| p.remote.as_ref().filter(|r| r.peer == peer).map(|r| (p.id.clone(), r.pane.clone(), p.archived)))
             .collect();
-        for local in locals {
-            self.close_pane(&local, cx);
+        let dismissed: HashSet<String> = self.connect.dismissed.iter().filter(|(p, _)| p == peer).map(|(_, id)| id.clone()).collect();
+        let plan = plan_remote_threads(&stubs, &mirror.panes, up, &dismissed);
+        for local in &plan.close {
+            self.close_pane(local, cx);
+        }
+        let suffix = format!(" · {machine}");
+        self.update_state(cx, |s| {
+            for local in &plan.archive {
+                s.archive_pane(local);
+            }
+            for local in &plan.restore {
+                s.unarchive_pane(local);
+            }
+            // Named as the machine names it, unless the user renamed it here.
+            for (local, remote, _) in &stubs {
+                let Some(rp) = mirror.panes.iter().find(|p| p.id == *remote) else { continue };
+                let title = format!("{}{suffix}", rp.title);
+                if let Some(p) = s.pane_mut(local).filter(|p| p.custom_title.as_deref().is_some_and(|t| t.ends_with(&suffix) && *t != title)) {
+                    p.custom_title = Some(title);
+                }
+            }
+        });
+        self.connect.dismissed.retain(|(p, id)| p != peer || mirror.panes.iter().any(|m| m.id == *id));
+        for id in &plan.create {
+            self.remote_tile_for(peer, id, None, false, true, cx);
         }
     }
 
@@ -1221,6 +1246,13 @@ impl Root {
                     }
                     args["pane"] = json!(target.id);
                     self.home.follows.sending(call, &peer, &target);
+                }
+                // An older winferd shows a WinferCode chat as a blank terminal: say so, don't mislead.
+                if tool == "read_pane"
+                    && let Some(target) = number.parse::<usize>().ok().and_then(|n| self.remote_order(&peer).into_iter().nth(n.checked_sub(1)?))
+                    && !reads_chats(self.connect.mirrors.get(&peer), &target)
+                {
+                    return Some(ToolOutcome::Done(Ok(format!("{name} runs an older winferd that can't read a WinferCode chat's text. Update it (its menu in the sidebar's machine filter), or send_to_pane and wait for its report."))));
                 }
                 Some(self.remote_tool(call, &peer, &name, tool, args, &caller, cx))
             }
@@ -1873,245 +1905,64 @@ impl Root {
         let _ = cx;
     }
 
-    /// The sidebar's Connected section: each paired machine with its sessions.
-    pub(super) fn render_connected(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
-        let connect = crate::connect::get()?;
-        let status = connect.status();
-        if status.peers.is_empty() {
-            return None;
-        }
-        let mono = crate::fonts::mono(cx);
-        let card_bg = card_bg(c);
-        let mut list = div().flex().flex_col().gap_1p5();
-        for peer in &status.peers {
-            let up = peer.link.via.is_some();
-            let mirror = self.connect.mirrors.get(&peer.peer_id).cloned().unwrap_or_default();
-            let live: Vec<&RemotePane> = mirror.panes.iter().filter(|p| !p.archived).collect();
-            let agents = live.iter().filter(|p| p.provider != "shell").count();
-            let count = |st: AgentStatus| live.iter().filter(|p| p.provider != "shell" && p.status == st).count();
-            let (working, done) = (count(AgentStatus::Working), count(AgentStatus::Done));
-            let waiting = live.iter().filter(|p| p.status == AgentStatus::NeedsInput).count();
-            let collapsed = !self.connect.expanded.contains(&peer.peer_id);
-            let icon = if peer.kind == Kind::Server { IconName::Server } else { IconName::Monitor };
-            let (label, _) = super::settings_connect::link_label(peer, now_ms());
-            let toggle = peer.peer_id.clone();
-            let add_peer = peer.peer_id.clone();
-            let about = mirror.server.as_ref().map(|sv| format!("\nwinferd {}{}", sv.version, sv.health.as_ref().map_or(String::new(), |h| format!("\n{h}")))).unwrap_or_default();
-            let tip = format!("{}\n{label}{about}\nClick to show or hide its sessions{}", peer.name, if up && mirror.loaded { ", right-click for more" } else { "" });
-            let menu_ready = up && mirror.loaded;
-            let header = div().id(SharedString::from(format!("peer-{}", peer.peer_id))).flex().flex_col().justify_center().px_2().py(px(6.0)).cursor_pointer().text_size(px(13.0))
-                .when(collapsed, |d| d.rounded(px(10.0)))
-                .when(!collapsed, |d| d.rounded_t(px(10.0)))
-                .text_color(if up { c.fg } else { c.muted })
-                .when(up, |d| d.font_weight(FontWeight::MEDIUM))
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.connect.expanded.remove(&toggle) {
-                        this.connect.expanded.insert(toggle.clone());
-                    }
-                    cx.notify();
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    if menu_ready {
-                        let items = this.remote_machine_menu(&add_peer);
-                        this.open_menu(e.position, None, items, cx);
-                    }
-                }));
-            let top_row = div().flex().items_center().gap_2()
-                .child(div().relative().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(6.0)).bg(c.hover)
-                    .child(Icon::new(icon).size(px(12.0)).text_color(c.muted))
-                    .child(div().absolute().right(px(-2.0)).bottom(px(-2.0)).size(px(7.0)).rounded_full().bg(if up { c.success } else { c.subtle })))
-                .child(div().flex_1().min_w_0().truncate().child(peer.name.clone()))
-                .when_some(mirror.server.clone().filter(|_| up).and_then(|sv| sv.update.clone().map(|u| (sv, u))), |d, (sv, update)| {
-                    let (peer, name) = (peer.peer_id.clone(), peer.name.clone());
-                    let tip = if sv.docker { format!("winferd {} → {update}\nClick to copy the docker pull command", sv.version) } else { format!("winferd {} → {update}\nClick to update and restart it", sv.version) };
-                    d.child(div().id(SharedString::from(format!("peer-update-{}", peer))).px_1p5().rounded_sm().text_size(px(10.5)).text_color(c.accent).bg(alpha(c.accent, 0.12)).hover(move |d| d.bg(alpha(c.accent, 0.22)))
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            if sv.docker {
-                                cx.write_to_clipboard(ClipboardItem::new_string("docker pull ghcr.io/rickydane/winferd".to_string()));
-                                this.toast(format!("{name} runs in Docker: pull the new image (copied) and recreate the container"), cx);
-                            } else {
-                                this.connect_request(&peer, json!({"t": "server.update"}), Some(format!("Couldn't update {name}")));
-                                this.toast(format!("Updating {name} to {update}…"), cx);
-                            }
-                        }))
-                        .child("Update"))
-                })
-                .when(collapsed && agents > 0, |d| d.child(div().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle).font_family(mono.clone()).child(format!("{agents} agent{}", if agents == 1 { "" } else { "s" }))))
-                .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(13.0)).text_color(c.subtle));
-            let summary = (collapsed && (agents > 0 || waiting > 0)).then(|| agent_summary(working, waiting, done, c));
-            let mut group = div().flex().flex_col().rounded(px(10.0)).border_1().border_color(c.edge).bg(card_bg)
-                .child(header.child(top_row).children(summary));
-            if !collapsed {
-                let mut rows = div().flex().flex_col().gap_0p5().p_1();
-                if !up && mirror.panes.is_empty() {
-                    rows = rows.child(div().px_2().py_1().text_size(px(11.5)).text_color(c.subtle).child(label.clone()));
-                } else if mirror.panes.is_empty() && mirror.loaded && mirror.workspaces.len() <= 1 {
-                    rows = rows.child(div().px_2().py_1().text_size(px(11.5)).text_color(c.subtle).child("No sessions"));
-                }
-                // Finished work on that machine waiting to be merged: opens Review at its first.
-                let to_review: Vec<String> = self.review.reviews.iter().filter(|r| r.status == super::review::ReviewStatus::Open && r.remote.as_ref().is_some_and(|(p, _)| p == &peer.peer_id)).map(|r| r.id.clone()).collect();
-                if let Some(first) = to_review.first().cloned() {
-                    let n = to_review.len();
-                    rows = rows.child(div().id(SharedString::from(format!("peer-review-{}", peer.peer_id))).flex().items_center().gap_2().px_2().py_1().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.muted)
-                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.review.selected = Some(first.clone());
-                            this.update_state(cx, |s| s.overlay = crate::model::Overlay::Review);
-                        }))
-                        .child(Icon::new(IconName::Inbox).size(px(12.0)).text_color(c.accent))
-                        .child(div().flex_1().child(if n == 1 { "1 task to review".to_string() } else { format!("{n} tasks to review") })));
-                }
-                let many_workspaces = mirror.workspaces.len() > 1;
-                for (ws_id, ws_name) in &mirror.workspaces {
-                    let panes: Vec<&&RemotePane> = live.iter().filter(|p| &p.workspace_id == ws_id).collect();
-                    let archived: Vec<&RemotePane> = mirror.panes.iter().filter(|p| p.archived && &p.workspace_id == ws_id).collect();
-                    // Each workspace folds on its own (click its name).
-                    let fold_key = format!("{}/{ws_id}", peer.peer_id);
-                    let folded = many_workspaces && !self.connect.expanded.contains(&fold_key);
-                    // With several workspaces, each is a card of its own, like the local ones.
-                    let header = many_workspaces.then(|| {
-                        let (menu_peer, menu_ws, title) = (peer.peer_id.clone(), ws_id.clone(), ws_name.clone());
-                        let tip = if up { "Click to show or hide its sessions, right-click for a new session, its browser or removing it" } else { "Click to show or hide its sessions" };
-                        let agents: Vec<&&&RemotePane> = panes.iter().filter(|p| p.provider != "shell").collect();
-                        let count = |st: AgentStatus| agents.iter().filter(|p| p.status == st).count();
-                        let summary = (folded && !agents.is_empty()).then(|| agent_summary(count(AgentStatus::Working), count(AgentStatus::NeedsInput), count(AgentStatus::Done), c));
-                        let top_row = div().flex().items_center().gap_2()
-                            .child(monogram_tile(ws_name))
-                            .child(div().flex_1().min_w_0().truncate().child(ws_name.clone()))
-                            .when(folded && !panes.is_empty(), |d| d.child(div().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle).font_family(mono.clone())
-                                .child(if agents.is_empty() { format!("{}", panes.len()) } else { format!("{} agent{}", agents.len(), if agents.len() == 1 { "" } else { "s" }) })))
-                            .child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(13.0)).text_color(c.subtle));
-                        div().id(SharedString::from(format!("peer-ws-{}-{ws_id}", peer.peer_id))).flex().flex_col().justify_center().px_2().py(px(6.0)).cursor_pointer().text_size(px(13.0))
-                            .when(folded, |d| d.rounded(px(8.0)).text_color(c.muted))
-                            .when(!folded, |d| d.rounded_t(px(8.0)).text_color(c.fg).font_weight(FontWeight::MEDIUM))
-                            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.connect.expanded.remove(&fold_key) {
-                                    this.connect.expanded.insert(fold_key.clone());
-                                }
-                                cx.notify();
-                            }))
-                            .when(up, |d| d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                let items = this.remote_workspace_menu(&menu_peer, &menu_ws);
-                                this.open_menu(e.position, Some(title.clone().into()), items, cx);
-                            })))
-                            .child(top_row)
-                            .children(summary)
-                    });
-                    let mut sessions = div().flex().flex_col().gap_0p5().when(many_workspaces, |d| d.p_1());
-                    if !folded {
-                        // A workspace with no sessions yet (just opened or cloned): start one there.
-                        if panes.is_empty() && many_workspaces && up {
-                            let (target, ws) = (peer.peer_id.clone(), ws_id.clone());
-                            sessions = sessions.child(div().id(SharedString::from(format!("peer-ws-new-{}-{ws_id}", peer.peer_id))).flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(28.0)).cursor_pointer().text_size(px(12.0)).text_color(c.subtle)
-                                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                                .on_click(cx.listener(move |this, _, _, cx| this.remote_new_pane(&target, Some(ws.clone()), None, cx)))
-                                .child(Icon::new(IconName::Plus).size(px(12.0)))
-                                .child("No agents yet · start one"));
-                        }
-                        for p in &panes {
-                            sessions = sessions.child(self.render_remote_row(&peer.peer_id, p, up, c, cx));
-                        }
-                        if !archived.is_empty() {
-                            let archived_key = format!("{}/{ws_id}/archived", peer.peer_id);
-                            let showing = self.connect.expanded.contains(&archived_key);
-                            let tip = if showing { "Hide archived sessions" } else { "Show archived sessions" };
-                            let toggle_archived = archived_key.clone();
-                            sessions = sessions.child(
-                                div().id(SharedString::from(format!("peer-archived-{}-{ws_id}", peer.peer_id)))
-                                    .relative().flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(26.0))
-                                    .text_size(px(12.0)).text_color(c.subtle).cursor_pointer()
-                                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.connect.expanded.remove(&toggle_archived) {
-                                            this.connect.expanded.insert(toggle_archived.clone());
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .when(showing, |d| d.child(tree_trunk(TREE_X_OTHER, 0.0, c)))
-                                    .child(Icon::new(IconName::Archive).size(px(12.0)))
-                                    .child(div().flex_1().child(format!("Archived · {}", archived.len())))
-                                    .child(Icon::new(if showing { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0))),
-                            );
-                            if showing {
-                                for (j, p) in archived.iter().enumerate() {
-                                    sessions = sessions.child(tree_child(self.render_remote_row(&peer.peer_id, p, up, c, cx), TREE_X_OTHER, j + 1 == archived.len(), c));
-                                }
-                            }
-                        }
-                    }
-                    rows = match header {
-                        Some(header) => rows.child(div().flex().flex_col().rounded(px(8.0)).border_1()
-                            .border_color(if folded { gpui_kit::transparent_black() } else { c.edge })
-                            .when(!folded, |d| d.bg(c.panel))
-                            .child(header)
-                            // Nothing to pad under a closed card, or an empty one of a machine that's offline.
-                            .when(!folded && (up || !panes.is_empty() || !archived.is_empty()), |d| d.child(sessions))),
-                        None => rows.child(sessions),
-                    };
-                }
-                group = group.child(rows);
-            }
-            list = list.child(group);
-        }
-        Some(div().flex().flex_col()
-            .child(div().flex().h(px(26.0)).mt_2().items_center().pl_1p5().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("Connected"))
-            .child(list))
+    /// The paired machines, for the thread filter: each with whether its link is up.
+    pub(super) fn machine_statuses(&self) -> Vec<super::threads::MachineStatus> {
+        let Some(connect) = crate::connect::get() else { return Vec::new() };
+        connect.status().peers.iter().map(|p| super::threads::MachineStatus { name: p.name.clone(), up: p.link.via.is_some() }).collect()
     }
 
-    fn render_remote_row(&self, peer: &str, pane: &RemotePane, up: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let meta = match pane.status {
-            AgentStatus::NeedsInput => Some(("needs you", c.warning)),
-            AgentStatus::Done => Some(("done", c.success)),
-            AgentStatus::Error => Some(("error", c.danger)),
-            _ => None,
-        };
-        let detail = if pane.status == AgentStatus::NeedsInput { pane.request_text.clone().or(pane.message.clone()) } else { pane.message.clone() }
-            .map(|t| t.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string())
-            .filter(|t| !t.is_empty());
-        let (menu_peer, menu_pane, menu_status, menu_archived) = (peer.to_string(), pane.id.clone(), pane.status, pane.archived);
-        let (open_peer, open_pane) = (peer.to_string(), pane.id.clone());
-        let asking = pane.status == AgentStatus::NeedsInput && pane.request_kind.as_deref() == Some("approval");
-        let (approve_peer, approve_pane) = (peer.to_string(), pane.id.clone());
-        let tip = format!("{} · {}{}", pane.title, pane.workspace, detail.as_ref().map_or(String::new(), |d| format!("\n{d}")));
-        // Its tile is the focused one, in its workspace or the overview (like a local pane's row).
-        let s = self.state.read(cx);
-        let selected = s.focused_pane_id.as_deref().and_then(|id| s.pane(id)).is_some_and(|t| t.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane.id));
-        div().id(SharedString::from(format!("rrow-{peer}-{}", pane.id))).flex().items_center().gap(px(9.0)).rounded(px(7.0)).px_1p5().py(px(5.0))
-            .text_size(px(12.5)).text_color(c.muted).when(!up, |d| d.opacity(0.6))
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-            .when(selected, |d| d.bg(c.active).text_color(c.fg))
-            .when(up, |d| d.cursor_pointer())
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if up {
-                    this.open_remote_pane(&open_peer, &open_pane, window, cx);
-                }
-            }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                let items = remote_pane_menu(&menu_peer, &menu_pane, menu_status, menu_archived);
-                this.open_menu(e.position, None, items, cx);
-            }))
-            .child(Self::agent_tile(&pane.id, &pane.provider, pane.status, c))
-            .child(div().flex_1().min_w_0().flex().flex_col()
-                .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
-                    .child(div().flex_1().min_w_0().truncate().child(pane.title.clone()))
-                    .when_some(meta, |d, (text, color)| d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(color).child(text))))
-                .when_some(detail, |d, t| d.child(div().truncate().text_size(px(11.0)).text_color(if pane.status == AgentStatus::NeedsInput { c.warning } else { c.subtle }).child(t))))
-            .when(asking && up, |d| d.child(div().id(SharedString::from(format!("rapprove-{peer}-{}", pane.id))).flex_shrink_0().h(px(22.0)).px_2().flex().items_center().rounded_md().bg(c.accent)
-                .text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.on_accent).cursor_pointer().hover(|d| d.opacity(0.9))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.remote_action(&approve_peer, &approve_pane, "approve", None, cx);
+    /// A paired machine by its name: its peer id, whether it's up and how it's linked, in words.
+    pub(super) fn machine_named(&self, name: &str) -> Option<(String, bool, String)> {
+        let connect = crate::connect::get()?;
+        let status = connect.status();
+        let peer = status.peers.iter().find(|p| p.name == name)?;
+        let (label, up) = super::settings_connect::link_label(peer, now_ms());
+        Some((peer.peer_id.clone(), up, label))
+    }
+
+    /// While the sidebar shows one machine's threads: a line saying whether it's reachable, with
+    /// its menu (new session, workspace, browser, files, update).
+    pub(super) fn render_machine_strip(&mut self, filter: Option<&str>, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let name = filter?.strip_prefix("machine:")?.to_string();
+        let (peer, up, link) = self.machine_named(&name)?;
+        let mirror = self.connect.mirrors.get(&peer);
+        let health = mirror.and_then(|m| m.server.as_ref()).and_then(|sv| sv.health.clone()).filter(|_| up);
+        let ready = up && mirror.is_some_and(|m| m.loaded);
+        let tip = format!("{name}\n{link}{}", health.map_or(String::new(), |h| format!("\n{h}")));
+        Some(
+            div().id("machine-strip").flex().items_center().gap_2().mx_1().mb_1().px_2().h(px(30.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(super::sidebar::card_bg(c))
+                .text_size(px(12.0)).text_color(if up { c.fg } else { c.muted })
+                .when(ready, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    let items = this.machine_menu(&peer, None);
+                    if ready && !items.is_empty() {
+                        this.open_menu(e.position(), None, items, cx);
+                    }
                 }))
-                .child("Approve")))
-            .into_any_element()
+                .child(div().relative().size(px(18.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(c.hover)
+                    .child(Icon::new(IconName::Server).size(px(11.0)).text_color(c.muted))
+                    .child(div().absolute().right(px(-2.0)).bottom(px(-2.0)).size(px(6.0)).rounded_full().bg(if up { c.success } else { c.subtle })))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
+                .child(div().flex_shrink_0().text_size(px(10.5)).text_color(c.subtle).child(if up { "online".to_string() } else { "offline".to_string() }))
+                .when(ready, |d| d.child(Icon::new(IconName::Ellipsis).size(px(13.0)).text_color(c.subtle)))
+                .into_any_element(),
+        )
+    }
+
+    /// What right-clicking a paired machine (or its workspace in the sidebar) offers: that
+    /// workspace's sessions, browser and files, then the machine's own.
+    pub(super) fn machine_menu(&self, peer: &str, workspace: Option<&str>) -> Vec<MenuItem> {
+        match workspace {
+            Some(ws) => {
+                let mut items = self.remote_workspace_menu(peer, ws);
+                items.push(MenuItem::Separator);
+                let p = peer.to_string();
+                items.push(MenuItem::run("New workspace (folder or git clone)…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_remote_folder(&p, window, cx)));
+                items
+            }
+            None => self.remote_machine_menu(peer),
+        }
     }
 
     /// A machine's menu (right-click on it): with one workspace, that workspace's menu; then its
@@ -2130,6 +1981,21 @@ impl Root {
         }
         let p = peer.to_string();
         items.push(MenuItem::run("New workspace (folder or git clone)…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_remote_folder(&p, window, cx)));
+        // A newer winferd there: update it from here.
+        if let Some((sv, update)) = mirror.server.clone().and_then(|sv| sv.update.clone().map(|u| (sv, u))) {
+            let (p, name) = (peer.to_string(), crate::connect::peer_name(peer).unwrap_or_else(|| "the machine".into()));
+            let label = if sv.docker { format!("Copy docker pull command (winferd {} → {update})", sv.version) } else { format!("Update winferd {} → {update} and restart it", sv.version) };
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::run(label, move |this: &mut Root, _: &mut Window, cx: &mut Context<Root>| {
+                if sv.docker {
+                    cx.write_to_clipboard(ClipboardItem::new_string("docker pull ghcr.io/rickydane/winferd".to_string()));
+                    this.toast(format!("{name} runs in Docker: pull the new image (copied) and recreate the container"), cx);
+                } else {
+                    this.connect_request(&p, json!({"t": "server.update"}), Some(format!("Couldn't update {name}")));
+                    this.toast(format!("Updating {name} to {update}…"), cx);
+                }
+            }));
+        }
         items
     }
 
@@ -2225,7 +2091,40 @@ impl Root {
 
 }
 
-fn remote_pane_menu(peer: &str, pane: &str, status: AgentStatus, archived: bool) -> Vec<MenuItem> {
+/// What `sync_remote_threads` changes.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ThreadPlan {
+    /// Stubs (local ids) of sessions that are gone.
+    close: Vec<String>,
+    archive: Vec<String>,
+    restore: Vec<String>,
+    /// Sessions (ids there) without a thread yet.
+    create: Vec<String>,
+}
+
+/// `stubs`: (local id, pane there, archived here). `up`: only a machine that answers can say a
+/// session is gone. `dismissed`: sessions whose thread was closed here.
+fn plan_remote_threads(stubs: &[(String, String, bool)], panes: &[RemotePane], up: bool, dismissed: &HashSet<String>) -> ThreadPlan {
+    let mut plan = ThreadPlan::default();
+    for (local, remote, archived) in stubs {
+        match panes.iter().find(|p| p.id == *remote) {
+            None if up => plan.close.push(local.clone()),
+            Some(p) if p.archived && !archived => plan.archive.push(local.clone()),
+            Some(p) if !p.archived && *archived => plan.restore.push(local.clone()),
+            _ => {}
+        }
+    }
+    plan.create = panes.iter().filter(|p| !p.archived && !dismissed.contains(&p.id) && !stubs.iter().any(|(_, r, _)| *r == p.id)).map(|p| p.id.clone()).collect();
+    plan
+}
+
+/// Whether `read_pane` on `pane` of this machine can return its text: not for a WinferCode chat on
+/// a winferd that doesn't list `transcript` among its caps (desktops answer from the chat itself).
+fn reads_chats(mirror: Option<&Mirror>, pane: &RemotePane) -> bool {
+    pane.provider != "winfer" || mirror.and_then(|m| m.server.as_ref()).is_none_or(|sv| sv.caps.iter().any(|c| c == "transcript"))
+}
+
+pub(super) fn remote_pane_menu(peer: &str, pane: &str, status: AgentStatus, archived: bool) -> Vec<MenuItem> {
     let mut items = Vec::new();
     let action = |label: &str, kind: &'static str| {
         let (peer, pane) = (peer.to_string(), pane.to_string());
@@ -2330,7 +2229,7 @@ impl KeptView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, Value, View, no_spawn_workspace, parse_status, show_exit, show_snapshot, spawn_workspace, terminal};
+    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, ThreadPlan, Value, View, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
     use crate::model::{AddPane, AppState};
     use gpui_kit::gpui;
 
@@ -2447,6 +2346,52 @@ mod tests {
         assert!(!mirror.panes[0].archived);
         assert_eq!(mirror.ordered().len(), 1);
         assert!(!set_mirror_archived(&mut mirror, "missing", true));
+    }
+
+    fn there(id: &str, archived: bool) -> RemotePane {
+        RemotePane::parse(&serde_json::json!({"id": id, "title": "web", "workspaceId": "w", "workspace": "web", "provider": "winfer", "status": "idle", "archived": archived})).expect("a pane")
+    }
+
+    #[test]
+    fn every_live_session_of_a_machine_is_a_thread_and_archiving_follows_it() {
+        let none = std::collections::HashSet::new();
+        let stubs = vec![("l1".to_string(), "p1".to_string(), false), ("l2".to_string(), "p2".to_string(), false), ("l3".to_string(), "p3".to_string(), true)];
+        let panes = [there("p1", false), there("p2", true), there("p3", false), there("p4", false), there("p5", true)];
+        let plan = plan_remote_threads(&stubs, &panes, true, &none);
+        // p4 is new; the archived p5 gets no thread; p2 was archived there, p3 restored.
+        assert_eq!(plan, ThreadPlan { close: vec![], archive: vec!["l2".into()], restore: vec!["l3".into()], create: vec!["p4".into()] });
+    }
+
+    #[test]
+    fn a_gone_session_closes_its_thread_only_when_its_machine_answers() {
+        let none = std::collections::HashSet::new();
+        let stubs = vec![("l1".to_string(), "p1".to_string(), false)];
+        assert_eq!(plan_remote_threads(&stubs, &[], true, &none).close, ["l1"]);
+        // Offline: what was last known stays.
+        assert!(plan_remote_threads(&stubs, &[], false, &none).close.is_empty());
+    }
+
+    #[test]
+    fn a_thread_closed_here_is_not_listed_again() {
+        let dismissed = std::collections::HashSet::from(["p1".to_string()]);
+        let plan = plan_remote_threads(&[], &[there("p1", false), there("p2", false)], true, &dismissed);
+        assert_eq!(plan.create, ["p2"]);
+    }
+
+    #[test]
+    fn an_older_winferd_cant_read_a_winferd_chat_but_everything_else_reads() {
+        use super::{Mirror, ServerInfo, reads_chats};
+        let chat = there("p1", false);
+        let mut shell = there("p2", false);
+        shell.provider = "claude".into();
+        let server = |caps: &[&str]| Mirror { server: Some(ServerInfo { version: "1".into(), caps: caps.iter().map(|c| c.to_string()).collect(), ..Default::default() }), ..Default::default() };
+        assert!(!reads_chats(Some(&server(&[])), &chat), "no cap: an older server");
+        assert!(reads_chats(Some(&server(&["transcript"])), &chat));
+        assert!(reads_chats(Some(&server(&[])), &shell), "a terminal agent reads as before");
+        // A desktop has no server info: it answers from the chat itself.
+        assert!(reads_chats(Some(&Mirror::default()), &chat));
+        let parsed = ServerInfo::parse(&serde_json::json!({"version": "1.2", "caps": ["transcript"]})).unwrap();
+        assert_eq!(parsed.caps, ["transcript"]);
     }
 }
 

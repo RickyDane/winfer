@@ -262,6 +262,8 @@ impl ThreadList {
                 if let Some(ws) = workspace.filter(|w| !w.is_empty()) {
                     let matches_ws = if ws == crate::model::NO_PROJECT_WORKSPACE_ID {
                         t.is_no_project()
+                    } else if let Some(machine) = ws.strip_prefix("machine:") {
+                        t.remote_machine.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(machine))
                     } else if let Some(remote_spec) = ws.strip_prefix("remote:") {
                         t.remote_machine
                             .as_deref()
@@ -512,7 +514,11 @@ fn build_pane_item(state: &AppState, ws: &crate::model::Workspace, pane: &Pane) 
             is_shell,
         },
         workspace_id: Some(ws.id.clone()),
-        workspace: ws.name.clone(),
+        // A machine's workspace is called "web · machine" here; the thread names the machine apart.
+        workspace: match &pane.remote {
+            Some(r) => ws.name.strip_suffix(&format!(" · {}", r.machine)).unwrap_or(&ws.name).to_string(),
+            None => ws.name.clone(),
+        },
         title: state.pane_label(pane),
         branch,
         remote_machine,
@@ -550,7 +556,8 @@ pub fn build_threads(
     let mut items = Vec::new();
     let mut seen_tasks: HashSet<String> = HashSet::new();
 
-    for ws in state.workspaces.iter().filter(|w| w.remote.is_none()) {
+    // Every workspace: a paired machine's sessions are threads like the local ones.
+    for ws in &state.workspaces {
         let grouped = group_panes(ws, tasks);
         for g in grouped.tasks {
             if !seen_tasks.insert(g.task.id.clone()) {
@@ -578,6 +585,11 @@ pub fn build_threads(
         for pane in grouped.other {
             // Standalone panes are tiled direct agents/shells (orphaned headless panes are popped out).
             if pane.headless {
+                continue;
+            }
+            // A remote task's orchestrator on its machine is that task's chat, not a thread of its own.
+            let remote = pane.remote.as_ref().map(|r| (r.peer.as_str(), r.pane.as_str()));
+            if remote.is_some() && home_nav::owning_task(tasks, &pane.id, remote).and_then(|id| tasks.iter().find(|t| t.id == id)).is_some_and(|t| t.stage.open()) {
                 continue;
             }
             items.push(build_pane_item(state, ws, pane));
@@ -652,6 +664,20 @@ pub struct WorkspaceFilter {
     /// Local user workspace id when this entry is a real local workspace.
     pub local_workspace_id: Option<String>,
     pub is_no_project: bool,
+    /// For a paired machine's entry: whether its link is up.
+    pub machine_up: Option<bool>,
+}
+
+/// A paired machine for the filter: its name and whether its link is up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineStatus {
+    pub name: String,
+    pub up: bool,
+}
+
+/// The filter key of a paired machine's threads.
+pub fn machine_key(name: &str) -> String {
+    format!("machine:{name}")
 }
 
 /// Label of the filter that shows everything.
@@ -659,12 +685,19 @@ pub const ALL_PROJECTS_LABEL: &str = "All projects";
 
 /// The filter's entries in order: `All projects`, every local user workspace, any remote or
 /// unanchored workspace present in threads (as `machine/workspace`), and `No project` (always).
+#[cfg(test)]
 pub fn workspace_filters(state: &AppState, threads: &ThreadList) -> Vec<WorkspaceFilter> {
-    let mut out = vec![WorkspaceFilter { key: None, label: ALL_PROJECTS_LABEL.to_string(), local_workspace_id: None, is_no_project: false }];
+    workspace_filters_with(state, threads, &[])
+}
+
+/// `workspace_filters`, with each paired machine (online or not) as an entry of its own after the
+/// workspaces: its threads, and whether it's reachable.
+pub fn workspace_filters_with(state: &AppState, threads: &ThreadList, machines: &[MachineStatus]) -> Vec<WorkspaceFilter> {
+    let mut out = vec![WorkspaceFilter { key: None, label: ALL_PROJECTS_LABEL.to_string(), local_workspace_id: None, is_no_project: false, machine_up: None }];
     let mut seen: HashSet<String> = HashSet::new();
     for ws in state.workspaces.iter().filter(|w| w.is_user_workspace()) {
         if seen.insert(ws.id.clone()) {
-            out.push(WorkspaceFilter { key: Some(ws.id.clone()), label: ws.name.clone(), local_workspace_id: Some(ws.id.clone()), is_no_project: false });
+            out.push(WorkspaceFilter { key: Some(ws.id.clone()), label: ws.name.clone(), local_workspace_id: Some(ws.id.clone()), is_no_project: false, machine_up: None });
         }
     }
     for item in threads.items.iter().filter(|i| !i.is_no_project()) {
@@ -675,14 +708,18 @@ pub fn workspace_filters(state: &AppState, threads: &ThreadList) -> Vec<Workspac
             (item.workspace_id.clone().unwrap_or_else(|| item.workspace.clone()), item.workspace.clone())
         };
         if !key.is_empty() && seen.insert(key.clone()) {
-            out.push(WorkspaceFilter { key: Some(key), label, local_workspace_id: None, is_no_project: false });
+            out.push(WorkspaceFilter { key: Some(key), label, local_workspace_id: None, is_no_project: false, machine_up: None });
         }
+    }
+    for m in machines {
+        out.push(WorkspaceFilter { key: Some(machine_key(&m.name)), label: m.name.clone(), local_workspace_id: None, is_no_project: false, machine_up: Some(m.up) });
     }
     out.push(WorkspaceFilter {
         key: Some(crate::model::NO_PROJECT_WORKSPACE_ID.to_string()),
         label: crate::model::NO_PROJECT_LABEL.to_string(),
         local_workspace_id: None,
         is_no_project: true,
+        machine_up: None,
     });
     out
 }
@@ -1230,6 +1267,26 @@ mod tests {
         let subs = &list.items[0].sub_threads;
         assert_eq!(subs.iter().map(|t| (t.pane_id.as_str(), t.remote.as_deref())).collect::<Vec<_>>(), [(local.as_str(), None), (stub.as_str(), Some("mac"))]);
         assert!(subs.iter().all(|t| t.headless));
+    }
+
+    #[test]
+    fn a_machines_sessions_are_threads_filtered_by_machine_with_its_status() {
+        let (mut s, _ws1, _) = make_state();
+        let rws = s.remote_workspace("peer-1", "w", "web · mac");
+        let a = s.add_pane("winfer", AddPane { workspace_id: Some(rws.clone()), ..Default::default() });
+        s.pane_mut(&a).unwrap().remote = Some(crate::model::RemoteRef { peer: "peer-1".into(), pane: "ra".into(), machine: "mac".into(), parent: None, told: None });
+        s.pane_mut(&a).unwrap().status = AgentStatus::Working;
+        let list = build_threads(&s, &[], &HashMap::new(), 100);
+        let item = list.items.iter().find(|i| i.id == ThreadId::Pane(a.clone())).expect("a thread for the remote session");
+        // The machine is named apart; its workspace is just "web".
+        assert_eq!((item.remote_machine.as_deref(), item.workspace.as_str()), (Some("mac"), "web"));
+        let machines = [MachineStatus { name: "mac".into(), up: true }, MachineStatus { name: "pi".into(), up: false }];
+        let filters = workspace_filters_with(&s, &list, &machines);
+        let found: Vec<(&str, Option<bool>)> = filters.iter().filter(|f| f.machine_up.is_some()).map(|f| (f.label.as_str(), f.machine_up)).collect();
+        assert_eq!(found, [("mac", Some(true)), ("pi", Some(false))]);
+        assert!(filters.last().unwrap().is_no_project);
+        assert_eq!(list.filter("", Some(&machine_key("mac"))).len(), 1);
+        assert!(list.filter("", Some(&machine_key("pi"))).is_empty());
     }
 
     #[test]

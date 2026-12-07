@@ -151,25 +151,6 @@ pub(super) fn monogram_tile(name: &str) -> Div {
         .text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(monogram(name))
 }
 
-/// The line under a closed card: how its agents are doing.
-pub(super) fn agent_summary(working: usize, waiting: usize, done: usize, c: Colors) -> Div {
-    let mut parts: Vec<AnyElement> = vec![div().child(format!("{working} working")).into_any_element()];
-    if waiting > 0 {
-        parts.push(div().text_color(c.warning).font_weight(FontWeight::MEDIUM).child(format!("{waiting} need{} you", if waiting == 1 { "s" } else { "" })).into_any_element());
-    }
-    if done > 0 {
-        parts.push(div().text_color(c.success).child(format!("{done} done")).into_any_element());
-    }
-    let mut line = div().flex().flex_wrap().gap_1().pl(px(30.0)).mt(px(2.0)).text_size(px(11.0)).font_weight(FontWeight::NORMAL).text_color(c.subtle);
-    for (k, part) in parts.into_iter().enumerate() {
-        if k > 0 {
-            line = line.child("·");
-        }
-        line = line.child(part);
-    }
-    line
-}
-
 fn status_urgency(status: AgentStatus) -> u8 {
     match status {
         AgentStatus::NeedsInput => 0,
@@ -456,27 +437,6 @@ pub(super) fn short_goal(goal: &str) -> String {
     out
 }
 
-/// Tree lines used by paired remote machine groups in `connect_ui`.
-const TREE_INDENT: f32 = 24.0;
-const TREE_GAP: f32 = 2.0;
-pub(super) const TREE_X_OTHER: f32 = 8.0 + 6.0;
-
-fn tree_geometry(x: f32) -> (f32, f32) {
-    let left = x - 0.5;
-    (left, TREE_INDENT + 6.0 - left)
-}
-
-pub(super) fn tree_trunk(x: f32, below: f32, c: Colors) -> Div {
-    div().absolute().left(px(tree_geometry(x).0)).w(px(1.0)).top(relative(0.5)).mt(px(below)).bottom(px(-TREE_GAP)).bg(c.border_strong)
-}
-
-pub(super) fn tree_child(row: AnyElement, x: f32, last: bool, c: Colors) -> Div {
-    let (left, elbow) = tree_geometry(x);
-    div().relative().pl(px(TREE_INDENT)).child(row)
-        .child(div().absolute().left(px(left)).w(px(1.0)).top(px(-TREE_GAP)).bg(c.border_strong).map(|d| if last { d.bottom(relative(0.5)) } else { d.bottom_0() }))
-        .child(div().absolute().left(px(left)).w(px(elbow)).h(px(1.0)).top(relative(0.5)).mt(px(-0.5)).bg(c.border_strong))
-}
-
 /// Most model discs shown on a calm thread row before "+N".
 const THREAD_DISCS_MAX: usize = 3;
 
@@ -522,7 +482,7 @@ pub(super) fn filter_archived_panes<'a>(
 ) -> Vec<(&'a Workspace, ArchivedPane<'a>)> {
     let q = query.trim().to_lowercase();
     let mut out = Vec::new();
-    for ws in state.workspaces.iter().filter(|w| w.remote.is_none()) {
+    for ws in &state.workspaces {
         if let Some(filter_ws) = workspace.filter(|w| !w.is_empty()) {
             let matches_ws = if filter_ws == NO_PROJECT_WORKSPACE_ID {
                 ws.is_no_project()
@@ -570,11 +530,13 @@ fn project_badge(item: &ThreadItem, c: Colors) -> Div {
 }
 
 /// Purple pill for remote paired machines on thread rows and remote workspace headers.
-fn remote_machine_tag(name: &str, c: Colors) -> Div {
+/// `up`: whether the machine is reachable (a dot says so), None when it isn't known.
+fn remote_machine_tag(name: &str, up: Option<bool>, c: Colors) -> Div {
     let purple = crate::theme::hex(if c.light { "#6d48d6" } else { "#c4b5fd" });
-    div().flex_shrink_0().px_1().py(px(1.0)).rounded(px(4.0))
+    div().flex_shrink_0().flex().items_center().gap_1().px_1().py(px(1.0)).rounded(px(4.0))
         .bg(Hsla { a: 0.16, ..purple })
         .text_size(px(9.5)).line_height(px(11.0)).text_color(purple)
+        .children(up.map(|up| div().size(px(5.0)).flex_shrink_0().rounded_full().bg(if up { c.success } else { c.subtle })))
         .child(name.to_string())
 }
 
@@ -751,11 +713,14 @@ impl Root {
                     let agents: Vec<AgentStatus> = ws.panes.iter().filter(|p| !p.archived && p.provider != "shell").map(|p| p.status).collect();
                     workspace_tooltip(ws, self.sidebar.listings.get(&ws.root_dir), false, &agents, "Click to filter the threads")
                 });
-                let badge = match (&f.key, f.is_no_project) {
-                    (None, _) => Badge::All,
-                    (_, true) => Badge::NoProject,
+                let badge = match (&f.key, f.is_no_project, f.machine_up) {
+                    (None, _, _) => Badge::All,
+                    (_, true, _) => Badge::NoProject,
+                    (_, _, Some(up)) => Badge::Machine(up),
                     _ => Badge::Monogram(f.label.clone()),
                 };
+                // A machine says how it's reachable (or since when it isn't).
+                let tip = tip.or_else(|| f.machine_up.and_then(|_| self.machine_named(&f.label)).map(|(_, up, link)| if up { format!("Online · {link}") } else { link }));
                 MenuItem::run(f.label.clone(), move |this, _, cx| {
                     this.sidebar.filter_workspace = key.clone();
                     cx.notify();
@@ -966,6 +931,14 @@ impl Root {
         let keys = |cmd: Command| commands::keys_for(&cmd, s);
         let agent = pane.provider != "shell";
         let mut items = vec![MenuItem::command("Focus", Command::Focus(target.clone()))];
+        // A session on another machine: what it can do there (archive, approve, interrupt, close).
+        if let Some(r) = &pane.remote {
+            let rename = pane.id.clone();
+            items.push(MenuItem::run("Rename…", move |this, window, cx| this.start_rename(&rename, window, cx)));
+            items.push(MenuItem::Separator);
+            items.extend(super::connect_ui::remote_pane_menu(&r.peer, &r.pane, pane.status, self.remote_pane_archived(r).unwrap_or(pane.archived)));
+            return items;
+        }
         if pane.archived {
             items.push(MenuItem::command("Restore from archive", Command::Archive { target: target.clone(), restore: true }));
         } else if pane.headless {
@@ -1618,7 +1591,8 @@ impl Root {
             });
 
         // Lifecycle mode only: the project filter (button in the search row, popover on click).
-        let filters = (grouping == ThreadGrouping::Lifecycle).then(|| threads::workspace_filters(s, threads));
+        let machines = self.machine_statuses();
+        let filters = (grouping == ThreadGrouping::Lifecycle).then(|| threads::workspace_filters_with(s, threads, &machines));
         let active_filter: Option<String> = filters.as_ref().and_then(|f| threads::active_filter(f, self.sidebar.filter_workspace.as_deref()));
         let filter_dirs: Vec<String> = filters
             .iter()
@@ -1753,6 +1727,9 @@ impl Root {
                 let sections = threads::lifecycle_sections(threads, &query, active_filter.as_deref());
                 let ready_open = searching || section_open(s, "ready", true);
                 let working_open = searching || section_open(s, "working", true);
+                if let Some(strip) = self.render_machine_strip(active_filter.as_deref(), c, cx) {
+                    body = body.child(strip);
+                }
 
                 if !sections.ready.is_empty() {
                     body = body.child(self.render_section_header("sec-ready", "Ready", sections.ready.len(), ready_open, "ready", true, !has_leading_content, c, cx));
@@ -1838,6 +1815,10 @@ impl Root {
                             sec.workspace_id.as_deref().and_then(|wid| s.workspaces.iter().find(|w| w.id == wid).cloned()),
                         )
                     };
+                    // A paired machine's workspace: its menu is the machine's.
+                    let remote_ws = local_ws.as_ref().and_then(|w| w.remote.clone());
+                    let local_ws = local_ws.filter(|w| w.remote.is_none());
+                    let machine = sec.remote_machine.as_deref().and_then(|m| self.machine_named(m));
                     let is_active_ws = sec.workspace_id.as_deref() == Some(active_ws.as_str());
                     let framed = workspace_card_framed(open, is_active_ws);
                     let renaming_ws = sec
@@ -1907,6 +1888,13 @@ impl Root {
                                 this.open_menu(e.position, Some(ws.root_dir.clone()), items, cx);
                             }))
                         })
+                        .when_some(remote_ws.filter(|_| machine.as_ref().is_some_and(|m| m.1)), |d, rw| {
+                            let title = sec.name.clone();
+                            d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                let items = this.machine_menu(&rw.peer, Some(&rw.workspace));
+                                this.open_menu(e.position, Some(title.clone()), items, cx);
+                            }))
+                        })
                         .child(
                             div().flex().items_center().gap_1p5().min_w_0()
                                 .child(badge)
@@ -1918,7 +1906,7 @@ impl Root {
                                     let dot_color = hsla(name_hue(&sec.name) / 360.0, 0.65, 0.62, 1.0);
                                     d.child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(dot_color))
                                 })
-                                .when_some(sec.remote_machine.as_deref(), |d, rm| d.child(remote_machine_tag(rm, c))),
+                                .when_some(sec.remote_machine.as_deref(), |d, rm| d.child(remote_machine_tag(rm, machine.as_ref().map(|m| m.1), c))),
                         )
                         .child(
                             div().flex().items_center().gap_1().flex_shrink_0().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle)
@@ -2030,7 +2018,6 @@ impl Root {
             }
         }
 
-        let connected = self.render_connected(c, cx);
         let footer = self.render_sidebar_footer(false, review_count, &settings_tip, c, cx);
         let width = px(self.state.read(cx).sidebar_width as f32);
         div()
@@ -2054,8 +2041,7 @@ impl Root {
                     .px(px(SIDEBAR_LIST_INSET))
                     .pt(px(SIDEBAR_LIST_INSET))
                     .pb_3()
-                    .child(body)
-                    .children(connected),
+                    .child(body),
             )
             .child(footer)
     }
@@ -2302,7 +2288,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         archived_panes, checkout_details, collapsed_agents_summary, expanded_list, filter_archived_panes, format_branch, group_panes, monogram, most_urgent_status, move_item, name_hue, section_open,
-        short_goal, task_row_state, task_row_title, task_swap_key, tasks_elsewhere, thread_row_active, toggle_expanded, toggle_section, tree_geometry, workspace_tooltip, TREE_INDENT, TREE_X_OTHER,
+        short_goal, task_row_state, task_row_title, task_swap_key, tasks_elsewhere, thread_row_active, toggle_expanded, toggle_section, workspace_tooltip,
     };
     use super::super::home::{HomeTask, Stage, TaskMode};
     use super::super::threads::{LifecycleBucket, SubThread, ThreadId, ThreadItem, ThreadKind, ThreadModel, ThreadStatus, ThreadSummary};
@@ -2319,15 +2305,6 @@ mod tests {
 
     fn workspace(panes: Vec<Pane>) -> Workspace {
         Workspace { id: "w1".into(), name: "winfer".into(), root_dir: "/repo".into(), panes, ..Default::default() }
-    }
-
-    #[test]
-    fn tree_lines_center_on_the_parent_and_end_at_the_agent_tile() {
-        let (left, elbow) = tree_geometry(TREE_X_OTHER);
-        assert_eq!(left + 0.5, TREE_X_OTHER, "1px line centered under the parent's icon");
-        assert_eq!(left + elbow, TREE_INDENT + 6.0, "elbow reaches the tile, past the row's 6px padding");
-        assert!(elbow >= 8.0, "elbow stays visible: {elbow}");
-        assert_eq!((left * 2.0).fract(), 0.0, "whole device pixels at 2x");
     }
 
     #[test]

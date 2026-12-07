@@ -1118,6 +1118,10 @@ impl Root {
                 && (p.custom_title.as_deref().is_some_and(crate::model::is_task_title)
                     || p.orchestrator_title.as_deref().is_some_and(crate::model::is_task_title))
         });
+        // A session on another machine closed here stays closed (it runs on there).
+        if let Some(r) = self.state.read(cx).pane(id).and_then(|p| p.remote.as_ref()) {
+            self.connect.dismissed.insert((r.peer.clone(), r.pane.clone()));
+        }
         terminal::close(id);
         self.terminals.remove(id);
         self.forget_code(id);
