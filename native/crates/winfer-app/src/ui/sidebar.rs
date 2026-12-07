@@ -67,6 +67,10 @@ pub(super) struct SidebarUi {
     reading_heads: bool,
     /// Pull requests of the threads' branches.
     pub(super) prs: super::pull_requests::PrCache,
+    /// Scroll handle for the main sidebar thread list (`#sidebar-list`).
+    list_scroll: ScrollHandle,
+    /// Scroll to the bottom on the next render after expanding a docked "Settled" header.
+    scroll_to_settled: bool,
 }
 
 /// Seconds between looks at those folders for a branch switch.
@@ -83,6 +87,12 @@ fn head_dirs(s: &AppState) -> HashSet<String> {
         })
         .filter(|d| !d.is_empty())
         .collect()
+}
+
+/// Whether the "Settled" section header should dock to the bottom of the sidebar panel
+/// (above the bottom bar) instead of floating directly under active sections in the scroll list.
+fn dock_collapsed_settled(grouping: ThreadGrouping, settled_count: usize, settled_open: bool) -> bool {
+    grouping == ThreadGrouping::Lifecycle && settled_count > 0 && !settled_open
 }
 
 /// Whether a thread row has a third line: it has something to say there, or its folder's branch
@@ -1517,6 +1527,9 @@ impl Root {
             .cursor_pointer()
             .hover(move |d| d.text_color(c.muted))
             .on_click(cx.listener(move |this, _, _, cx| {
+                if persist_key == "settled" && !open {
+                    this.sidebar.scroll_to_settled = true;
+                }
                 this.update_state(cx, |s| toggle_section(s, persist_key, default_open));
             }))
             .child(label)
@@ -1743,6 +1756,7 @@ impl Root {
         let mut has_leading_content = false;
         let expanded_worktrees = expanded_list(s, EXPANDED_WORKTREES);
         let settled_open = searching || section_open(s, "settled", false);
+        let mut docked_settled: Option<AnyElement> = None;
 
         match grouping {
             ThreadGrouping::Lifecycle => {
@@ -1797,9 +1811,21 @@ impl Root {
                     }
                 }
                 if !sections.settled.is_empty() {
-                    body = body.child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), settled_open, "settled", false, !has_leading_content, c, cx));
-                    has_leading_content = true;
-                    if settled_open {
+                    if dock_collapsed_settled(grouping, sections.settled.len(), settled_open) {
+                        docked_settled = Some(
+                            div()
+                                .id("sidebar-settled-dock")
+                                .debug_selector(|| "sidebar-settled-dock".to_string())
+                                .flex_shrink_0()
+                                .px(px(SIDEBAR_LIST_INSET))
+                                .pt_1p5()
+                                .pb_1p5()
+                                .child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), false, "settled", false, true, c, cx))
+                                .into_any_element(),
+                        );
+                    } else {
+                        body = body.child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), settled_open, "settled", false, !has_leading_content, c, cx));
+                        has_leading_content = true;
                         for item in &sections.settled {
                             body = body.child(self.render_thread_row(item, true, c, cx));
                         }
@@ -2040,6 +2066,9 @@ impl Root {
             }
         }
 
+        if std::mem::take(&mut self.sidebar.scroll_to_settled) {
+            self.sidebar.list_scroll.scroll_to_bottom();
+        }
         let footer = self.render_sidebar_footer(false, review_count, &settings_tip, c, cx);
         let width = px(self.state.read(cx).sidebar_width as f32);
         div()
@@ -2060,11 +2089,13 @@ impl Root {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.sidebar.list_scroll)
                     .px(px(SIDEBAR_LIST_INSET))
                     .pt(px(SIDEBAR_LIST_INSET))
                     .pb_3()
                     .child(body),
             )
+            .children(docked_settled)
             .child(footer)
     }
 
@@ -2702,5 +2733,17 @@ mod tests {
         assert_eq!(SIDEBAR_LIST_INSET, 8.0);
         assert_eq!(section_header_top_pad(true), 0.0);
         assert_eq!(section_header_top_pad(false), SIDEBAR_LIST_INSET);
+    }
+
+    #[test]
+    fn lifecycle_docks_collapsed_settled_header_at_bottom_only_when_collapsed_and_non_empty() {
+        use super::dock_collapsed_settled;
+        use crate::model::ThreadGrouping;
+
+        assert!(dock_collapsed_settled(ThreadGrouping::Lifecycle, 3, false));
+        assert!(!dock_collapsed_settled(ThreadGrouping::Lifecycle, 0, false));
+        assert!(!dock_collapsed_settled(ThreadGrouping::Lifecycle, 3, true));
+        assert!(!dock_collapsed_settled(ThreadGrouping::Workspace, 3, false));
+        assert!(!dock_collapsed_settled(ThreadGrouping::Workspace, 3, true));
     }
 }
