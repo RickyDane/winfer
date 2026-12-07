@@ -9,7 +9,7 @@ use super::home_nav::{self, Who};
 use super::home_view::machine_chip;
 use super::model_badge::{self, Family};
 use super::sidebar::monogram_tile;
-use super::threads::{SubThread, ThreadItem, sub_thread_summary};
+use super::threads::{SubThread, ThreadItem};
 use super::*;
 use crate::code::protocol::{Approval, Cmd, Decision};
 use crate::model::AgentStatus;
@@ -67,16 +67,67 @@ impl Hash for SubThreadRow {
     }
 }
 
-/// Snapshot of the inline collapsible "Sub-threads" card shown inside a Main chat.
+/// Snapshot of the inline collapsible "Sub-threads" section shown inside a Main chat.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SubThreadsCard {
     pub task_id: String,
     pub rows: Vec<SubThreadRow>,
-    pub summary_text: String,
     pub elapsed: String,
     pub waiting_line: Option<String>,
     pub has_asks: bool,
     pub working_count: usize,
+}
+
+/// Semantic colour tone for the second line of a sub-threads header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubStateTone {
+    Asking,
+    Working,
+    Failed,
+    Done,
+    Idle,
+}
+
+/// Computes `(shown_discs, overflow_count)` for a stack capped at 3 discs + optional `+N` disc.
+pub fn model_stack_overflow(total: usize) -> (usize, usize) {
+    (total.min(3), total.saturating_sub(3))
+}
+
+/// Computes the calm two-line sub-threads state text and tone:
+/// - asking: `"2 working · 1 asks"` / `"1 asks"` (warning amber)
+/// - working: `"2 working"` (accent)
+/// - failed: `"1 failed"` (danger)
+/// - all done: `"done"` (green)
+/// - otherwise: `"idle"` (muted)
+pub fn sub_threads_state_line(working: usize, asks: usize, failed: usize, done: usize, total: usize) -> (String, SubStateTone) {
+    if asks > 0 {
+        let text = if working > 0 {
+            format!("{working} working · {asks} asks")
+        } else {
+            format!("{asks} asks")
+        };
+        return (text, SubStateTone::Asking);
+    }
+    if working > 0 {
+        return (format!("{working} working"), SubStateTone::Working);
+    }
+    if failed > 0 {
+        return (format!("{failed} failed"), SubStateTone::Failed);
+    }
+    if total > 0 && done == total {
+        return ("done".to_string(), SubStateTone::Done);
+    }
+    ("idle".to_string(), SubStateTone::Idle)
+}
+
+pub(super) fn sub_state_color(tone: SubStateTone, c: Colors) -> Hsla {
+    match tone {
+        SubStateTone::Asking => c.warning,
+        SubStateTone::Working => c.accent,
+        SubStateTone::Failed => c.danger,
+        SubStateTone::Done => c.success,
+        SubStateTone::Idle => c.muted,
+    }
 }
 
 /// Step-by-step back navigation result for Esc / `⌘[` inside a focused thread.
@@ -357,26 +408,35 @@ pub(super) fn sub_dot_color(status: AgentStatus, asks: bool, c: Colors) -> Hsla 
     }
 }
 
-/// Renders up to 3 overlapping model maker discs (matching the approved mockup `.stack` / `.disc`).
+/// Renders up to 3 overlapping calm dark circular provider discs (`size` px) plus a matching
+/// dark `"+N"` overflow disc when there are more than 3 sub-threads.
 pub(super) fn render_model_stack(families: &[Option<Family>], size: f32, ring: Hsla, c: Colors) -> Div {
     let mut stack = div().flex().items_center().flex_shrink_0();
-    let list: Vec<Family> = families
-        .iter()
-        .map(|f| f.unwrap_or(Family::Other))
-        .take(3)
-        .collect();
-    let list = if list.is_empty() { vec![Family::Claude] } else { list };
-    for (i, fam) in list.into_iter().enumerate() {
+    let (shown, extra) = model_stack_overflow(families.len());
+    let overlap = -(size * 0.28).round();
+    if shown == 0 {
+        return stack.child(model_badge::calm_disc(c, Family::Claude, ring, size));
+    }
+    for (i, fam) in families.iter().take(shown).enumerate() {
         let mut item = div().flex_shrink_0();
         if i > 0 {
-            item = item.ml(px(-5.0));
+            item = item.ml(px(overlap));
         }
-        stack = stack.child(item.child(model_badge::sized_disc(c, fam, ring, size)));
+        stack = stack.child(item.child(model_badge::calm_disc(c, fam.unwrap_or(Family::Other), ring, size)));
+    }
+    if extra > 0 {
+        stack = stack.child(
+            div()
+                .flex_shrink_0()
+                .ml(px(overlap))
+                .child(model_badge::overflow_disc(c, extra, ring, size)),
+        );
     }
     stack
 }
 
-/// Renders the inline collapsible "Sub-threads" card INSIDE a `CodeView` conversation row.
+/// Renders the calm "T3 Code" style inline collapsible sub-threads header + indented list
+/// aligned to the chat column inside a `CodeView` conversation row.
 pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThreadsCard) -> AnyElement {
     let c = env.c;
     let open = env.open(key, true);
@@ -385,25 +445,25 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
     let families: Vec<Option<Family>> = card.rows.iter().map(|r| r.family).collect();
     let count = card.rows.len();
     let count_label = format!("{count} sub-thread{}", if count == 1 { "" } else { "s" });
-    let sum_color = if card.has_asks {
-        c.warning
-    } else if card.working_count > 0 {
-        c.accent
-    } else if card.rows.iter().any(|r| r.status == AgentStatus::Error) {
-        c.danger
-    } else {
-        c.success
-    };
 
+    let asks_count = card.rows.iter().filter(|r| r.asks || r.status == AgentStatus::NeedsInput).count();
+    let working_count = card.rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
+    let failed_count = card.rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Error).count();
+    let done_count = card.rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Done).count();
+    let (state_text, state_tone) = sub_threads_state_line(working_count, asks_count, failed_count, done_count, count);
+    let state_color = sub_state_color(state_tone, c);
+
+    // Borderless on transparent, subtle rounded hover fill, aligned to chat column width.
     let head = div()
         .id(SharedString::from(format!("{key}-head")))
         .w_full()
         .flex()
         .items_center()
         .justify_between()
-        .gap_2()
-        .px_3()
-        .py_2()
+        .gap_3()
+        .px_2()
+        .py_1p5()
+        .rounded_lg()
         .cursor_pointer()
         .hover(move |d| d.bg(c.hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -414,19 +474,40 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_2p5()
                 .min_w_0()
-                .child(render_model_stack(&families, 16.0, c.raised, c))
-                .child(div().flex_shrink_0().text_size(px(12.5 * env.scale)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(count_label))
-                .when(!card.summary_text.is_empty(), |d| {
-                    d.child(div().min_w_0().truncate().text_size(px(11.5 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(sum_color).child(card.summary_text.clone()))
-                }),
+                .child(render_model_stack(&families, 22.0, c.panel, c))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.0 * env.scale))
+                                .line_height(px(17.0 * env.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.fg)
+                                .child(count_label),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5 * env.scale))
+                                .line_height(px(15.0 * env.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(state_color)
+                                .child(state_text),
+                        ),
+                ),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1p5()
                 .flex_shrink_0()
                 .when(!card.elapsed.is_empty(), |d| d.child(div().text_size(px(11.0 * env.scale)).text_color(c.subtle).child(card.elapsed.clone())))
                 .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.0)).text_color(c.subtle)),
@@ -436,15 +517,16 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
         .w_full()
         .flex()
         .flex_col()
-        .rounded_xl()
-        .border_1()
-        .border_color(if card.has_asks { Hsla { a: 0.42, ..c.warning } } else { c.edge })
-        .bg(c.raised)
-        .overflow_hidden()
+        .gap_0p5()
         .child(head);
 
     if open {
-        let mut rows_box = div().w_full().flex().flex_col().border_t_1().border_color(c.edge);
+        let mut rows_box = div()
+            .w_full()
+            .pl(px(30.0))
+            .pr_1()
+            .flex()
+            .flex_col();
         let total = card.rows.len();
         for (i, row) in card.rows.iter().enumerate() {
             let is_last = i + 1 == total;
@@ -571,37 +653,43 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                 }
             }
 
-            actions = actions.child(div().text_size(px(11.0)).text_color(c.subtle).child("Open →"));
-
             let left = div()
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .gap_0p5()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(dot))
+                .child(model_badge::calm_disc(c, row.family.unwrap_or(Family::Other), c.panel, 16.0))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
+                        .flex_1()
                         .min_w_0()
-                        .child(div().size(px(6.5)).flex_shrink_0().rounded_full().bg(dot))
-                        .child(div().min_w_0().truncate().text_size(px(12.5 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(row.name.clone()))
-                        .when(!row.model_name.is_empty(), |d| {
-                            d.child(div().flex_shrink_0().text_size(px(11.0 * env.scale)).text_color(c.subtle).child(format!("· {}", row.model_name)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(div().min_w_0().truncate().text_size(px(12.5 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(row.name.clone()))
+                                .when(!row.model_name.is_empty(), |d| {
+                                    d.child(div().flex_shrink_0().text_size(px(11.0 * env.scale)).text_color(c.subtle).child(row.model_name.clone()))
+                                }),
+                        )
+                        .when(!row.detail.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5 * env.scale))
+                                    .text_color(if row.asks { c.warning } else { c.muted })
+                                    .child(row.detail.clone()),
+                            )
                         }),
-                )
-                .when(!row.detail.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .pl(px(12.5))
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5 * env.scale))
-                            .text_color(if row.asks { c.warning } else { c.muted })
-                            .child(row.detail.clone()),
-                    )
-                });
+                );
 
             rows_box = rows_box.child(
                 div()
@@ -611,9 +699,10 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .px_3()
-                    .py_2()
-                    .when(!is_last, |d| d.border_b_1().border_color(Hsla { a: 0.45, ..c.edge }))
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .when(!is_last, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
                     .cursor_pointer()
                     .hover(move |d| d.bg(c.hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -642,11 +731,9 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                 .flex()
                 .items_center()
                 .gap_2()
-                .px_3()
-                .py_1p5()
-                .border_t_1()
-                .border_color(c.edge)
-                .bg(Hsla { a: 0.06, ..wait_color })
+                .pl(px(30.0))
+                .pr_2()
+                .py_1()
                 .text_size(px(11.5 * env.scale))
                 .text_color(c.muted)
                 .child(lead)
@@ -654,7 +741,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
         );
     }
 
-    div().w_full().py_1p5().child(wrap).into_any_element()
+    div().w_full().py_1().child(wrap).into_any_element()
 }
 
 impl Root {
@@ -706,15 +793,12 @@ impl Root {
                 }
             })
             .collect();
-        let sub_refs: Vec<SubThread> = subs.into_iter().cloned().collect();
-        let summary_text = sub_thread_summary(&sub_refs);
         let has_asks = rows.iter().any(|r| r.asks);
         let working_count = rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
         let waiting_line = waiting_status_line(&rows, main_busy);
         Some(SubThreadsCard {
             task_id: t.id.clone(),
             rows,
-            summary_text,
             elapsed: item.summary.elapsed.clone(),
             waiting_line,
             has_asks,
@@ -1347,5 +1431,20 @@ mod tests {
             waiting_status_line(&[r_work.clone(), r_done.clone()], true).as_deref(),
             Some("Coordinating 2 sub-threads · 1 working")
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn sub_threads_state_line_and_disc_overflow_match_t3_style() {
+        assert_eq!(model_stack_overflow(0), (0, 0));
+        assert_eq!(model_stack_overflow(2), (2, 0));
+        assert_eq!(model_stack_overflow(3), (3, 0));
+        assert_eq!(model_stack_overflow(5), (3, 2));
+
+        assert_eq!(sub_threads_state_line(2, 1, 0, 0, 3), ("2 working · 1 asks".into(), SubStateTone::Asking));
+        assert_eq!(sub_threads_state_line(0, 1, 0, 1, 2), ("1 asks".into(), SubStateTone::Asking));
+        assert_eq!(sub_threads_state_line(3, 0, 0, 0, 3), ("3 working".into(), SubStateTone::Working));
+        assert_eq!(sub_threads_state_line(0, 0, 1, 1, 2), ("1 failed".into(), SubStateTone::Failed));
+        assert_eq!(sub_threads_state_line(0, 0, 0, 2, 2), ("done".into(), SubStateTone::Done));
+        assert_eq!(sub_threads_state_line(0, 0, 0, 0, 2), ("idle".into(), SubStateTone::Idle));
     }
 }

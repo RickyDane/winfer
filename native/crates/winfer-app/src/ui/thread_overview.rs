@@ -10,9 +10,10 @@ use super::model_badge::Family;
 use super::review::DiffStats;
 use super::sidebar::monogram_tile;
 use super::thread_view::{
-    SubThreadActionKind, compact_option_label, render_model_stack, sub_dot_color, visible_sub_threads,
+    SubThreadActionKind, compact_option_label, render_model_stack, sub_dot_color, sub_state_color,
+    sub_threads_state_line, visible_sub_threads,
 };
-use super::threads::{LifecycleBucket, SubThread, ThreadId, ThreadList, sub_thread_summary};
+use super::threads::{LifecycleBucket, SubThread, ThreadId, ThreadList};
 use super::*;
 use crate::code::protocol::Cmd;
 use crate::model::{AgentStatus, AppState, THREAD_TILE_PREFIX, View, WorktreeInfo, is_thread_tile_id};
@@ -895,7 +896,7 @@ impl Root {
             None
         };
         let sub_strip = (drilled_sub.is_none() && !subs.is_empty())
-            .then(|| self.render_tile_sub_threads_strip(&task, &subs, c, mono.clone(), cx));
+            .then(|| self.render_tile_sub_threads_strip(&task, &subs, &item.summary.elapsed, c, mono.clone(), cx));
 
         // ---- Live body (real CodeView / TerminalView / Resume or Remote state) ----
         let (sky, live_body) = self.render_tile_live_body(tile_id, &task, &surface, drilled_sub.as_ref(), pane_tile_ids, c, window, cx);
@@ -1012,27 +1013,34 @@ impl Root {
             )
     }
 
-    /// Compact collapsible sub-threads strip docked above the tile's live `CodeView`.
+    /// Calm "T3 Code" style collapsible sub-threads strip compactly scaled for Overview tiles,
+    /// aligned to the chat column width with borderless header + overlapping dark discs + indented rows.
     fn render_tile_sub_threads_strip(
         &self,
         task: &HomeTask,
         subs: &[SubThread],
+        elapsed: &str,
         c: Colors,
         mono: SharedString,
         cx: &mut Context<Self>,
     ) -> Div {
-        let has_asks = subs.iter().any(|s| s.asks || s.status == AgentStatus::NeedsInput);
-        let working = subs.iter().filter(|s| !s.asks && s.status == AgentStatus::Working).count();
+        let asks_count = subs.iter().filter(|s| s.asks || s.status == AgentStatus::NeedsInput).count();
+        let has_asks = asks_count > 0;
+        let working_count = subs.iter().filter(|s| !s.asks && s.status == AgentStatus::Working).count();
+        let failed_count = subs.iter().filter(|s| !s.asks && s.status == AgentStatus::Error).count();
+        let done_count = subs.iter().filter(|s| !s.asks && s.status == AgentStatus::Done).count();
         let expanded = tile_expanded_state(&self.thread_ui.tile_expanded, &task.id, has_asks);
-        let sum = sub_thread_summary(subs);
-        let sum_color = if has_asks { c.warning } else if working > 0 { c.accent } else { c.success };
+        let (state_text, state_tone) = sub_threads_state_line(working_count, asks_count, failed_count, done_count, subs.len());
+        let state_color = sub_state_color(state_tone, c);
         let families: Vec<Option<Family>> = subs.iter().map(|s| s.model.badge.as_ref().map(|b| b.family)).collect();
         let toggle_tid = task.id.clone();
 
         let head = div()
             .id(SharedString::from(format!("ov-sub-pill-{}", task.id)))
-            .h(px(28.0))
-            .px_2p5()
+            .w_full()
+            .px_2()
+            .py_1()
+            .rounded_lg()
             .flex()
             .items_center()
             .justify_between()
@@ -1049,29 +1057,51 @@ impl Root {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_2()
                     .min_w_0()
-                    .child(render_model_stack(&families, 14.0, c.app, c))
+                    .child(render_model_stack(&families, 18.0, c.panel, c))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.fg)
-                            .child(format!("{} sub-thread{}", subs.len(), if subs.len() == 1 { "" } else { "s" })),
-                    )
-                    .when(!sum.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(11.0)).text_color(sum_color).child(sum))),
+                            .flex()
+                            .flex_col()
+                            .gap(px(0.5))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .line_height(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.fg)
+                                    .child(format!("{} sub-thread{}", subs.len(), if subs.len() == 1 { "" } else { "s" })),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .line_height(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(state_color)
+                                    .child(state_text),
+                            ),
+                    ),
             )
-            .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.subtle));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .when(!elapsed.is_empty(), |d| d.child(div().text_size(px(10.5)).text_color(c.subtle).child(elapsed.to_string())))
+                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.subtle)),
+            );
 
-        let mut strip = div()
+        let mut col = div()
             .w_full()
-            .flex_shrink_0()
+            .max_w(px(760.0))
             .flex()
             .flex_col()
-            .bg(if has_asks { Hsla { a: 0.06, ..c.warning } } else { Hsla { a: 0.65, ..c.raised } })
-            .border_b_1()
-            .border_color(if has_asks { Hsla { a: 0.35, ..c.warning } } else { c.edge })
+            .gap_0p5()
             .child(head);
 
         if expanded {
@@ -1080,59 +1110,46 @@ impl Root {
                 .w_full()
                 .max_h(px(156.0))
                 .overflow_y_scroll()
+                .pl(px(24.0))
+                .pr_1()
                 .flex()
-                .flex_col()
-                .bg(c.app)
-                .border_t_1()
-                .border_color(c.edge);
+                .flex_col();
             let total = subs.len();
             for (i, s) in subs.iter().enumerate() {
                 let is_last = i + 1 == total;
                 let action = self.sub_thread_ask_action(&s.pane_id, cx);
                 let asks = s.asks || action.is_some();
                 let dot = sub_dot_color(s.status, asks, c);
-                let model_short = s
-                    .model
-                    .badge
-                    .as_ref()
-                    .map(|b| b.name.clone())
-                    .unwrap_or_else(|| self.state.read(cx).provider_name(&s.provider));
+                let fam = s.model.badge.as_ref().map(|b| b.family).unwrap_or(Family::Other);
                 let (drill_tid, drill_pid) = (task.id.clone(), s.pane_id.clone());
 
-                let right: AnyElement = if let Some(act) = &action {
-                    self.render_tile_inline_actions(&task.id, &s.pane_id, act, true, c, cx).into_any_element()
-                } else {
-                    let diff = self.cached_pane_diff(&s.pane_id, cx).filter(|d| d.adds > 0 || d.dels > 0);
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_shrink_0()
-                        .when_some(diff, |d, st| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .gap_0p5()
-                                    .font_family(mono.clone())
-                                    .text_size(px(10.0))
-                                    .child(div().text_color(c.success).child(format!("+{}", st.adds)))
-                                    .child(div().text_color(c.danger).child(format!("-{}", st.dels))),
-                            )
-                        })
-                        .child(div().text_size(px(10.5)).text_color(c.subtle).child(model_short))
-                        .into_any_element()
-                };
+                let mut right = div().flex().items_center().gap_1p5().flex_shrink_0();
+                if let Some(st) = self.cached_pane_diff(&s.pane_id, cx).filter(|d| d.adds > 0 || d.dels > 0) {
+                    right = right.child(
+                        div()
+                            .flex()
+                            .gap_0p5()
+                            .font_family(mono.clone())
+                            .text_size(px(10.0))
+                            .child(div().text_color(c.success).child(format!("+{}", st.adds)))
+                            .child(div().text_color(c.danger).child(format!("-{}", st.dels))),
+                    );
+                }
+                if let Some(act) = &action {
+                    right = right.child(self.render_tile_inline_actions(&task.id, &s.pane_id, act, true, c, cx));
+                }
 
                 rows = rows.child(
                     div()
                         .id(SharedString::from(format!("ov-sub-{}-{i}", task.id)))
-                        .px_2p5()
+                        .px_2()
                         .py_1()
+                        .rounded_md()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .when(!is_last, |d| d.border_b_1().border_color(Hsla { a: 0.45, ..c.edge }))
+                        .when(!is_last, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
                         .cursor_pointer()
                         .hover(move |d| d.bg(c.hover))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1147,16 +1164,36 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(dot))
-                                .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(c.fg).child(s.name.clone())),
+                                .child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(dot))
+                                .child(super::model_badge::calm_disc(c, fam, c.panel, 14.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().min_w_0().truncate().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(s.name.clone()))
+                                        .when(!s.detail.is_empty(), |d| {
+                                            d.child(div().min_w_0().truncate().text_size(px(10.5)).text_color(if asks { c.warning } else { c.muted }).child(s.detail.clone()))
+                                        }),
+                                ),
                         )
                         .child(right),
                 );
             }
-            strip = strip.child(rows);
+            col = col.child(rows);
         }
 
-        strip
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .justify_center()
+            .px_2p5()
+            .py_1()
+            .border_b_1()
+            .border_color(Hsla { a: 0.4, ..c.edge })
+            .child(col)
     }
 
     /// Compact `"← Back to Main"` breadcrumb bar shown at the top of a tile when drilled into a sub-thread.

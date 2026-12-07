@@ -124,6 +124,69 @@ pub(super) fn sized_disc(c: Colors, family: Family, ring: Hsla, size: f32) -> Di
     div().size(px(size + 4.0)).rounded_full().bg(ring).flex().items_center().justify_center().child(inner)
 }
 
+/// Calm theme-derived circular provider disc (dark raised fill + subtle border + thin cutout ring
+/// in `ring`) with the provider mark inside — avoids loud solid bright circles in dark & light themes.
+pub(super) fn calm_disc(c: Colors, family: Family, ring: Hsla, size: f32) -> Div {
+    let hex = crate::theme::hex;
+    let mono = if c.light { hex("#1f1f1f") } else { hex("#e6e6e6") };
+    let (glyph_color, file) = match family {
+        Family::Claude => (hex("#d97757"), Some("claude")),
+        Family::OpenAi => (mono, Some("openai")),
+        Family::Gemini => (hex("#5b8def"), Some("agy")),
+        Family::MiniMax => (c.muted, None),
+        Family::Grok => (mono, Some("grok")),
+        Family::Muse => (hex("#fb7185"), Some("muse")),
+        Family::Cursor => (hex("#a0a0ff"), Some("cursor")),
+        Family::Other => (c.muted, Some("local")),
+    };
+    let inner = div()
+        .size(px(size))
+        .rounded_full()
+        .bg(c.raised)
+        .border_1()
+        .border_color(c.border)
+        .flex()
+        .items_center()
+        .justify_center();
+    let inner = match file {
+        Some(f) => inner.child(svg().path(SharedString::from(format!("providers/{f}.svg"))).size(px(size * 0.56)).flex_shrink_0().text_color(glyph_color)),
+        None => inner.text_size(px(size * 0.52)).line_height(px(size * 0.62)).font_weight(FontWeight::BOLD).text_color(glyph_color).child("M"),
+    };
+    div()
+        .size(px(size + 3.0))
+        .rounded_full()
+        .bg(ring)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner)
+}
+
+/// Matching calm overflow disc (`"+N"`) for stacks with more than 3 provider discs.
+pub(super) fn overflow_disc(c: Colors, extra: usize, ring: Hsla, size: f32) -> Div {
+    let inner = div()
+        .size(px(size))
+        .rounded_full()
+        .bg(c.raised)
+        .border_1()
+        .border_color(c.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px((size * 0.43).clamp(8.5, 10.5)))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c.muted)
+        .child(format!("+{extra}"));
+    div()
+        .size(px(size + 3.0))
+        .rounded_full()
+        .bg(ring)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Family, model_badge};
