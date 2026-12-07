@@ -1654,7 +1654,8 @@ impl Root {
                 .child(Icon::new(IconName::ListFilter).size(px(14.0)))
         });
 
-        // Top row 2: borderless "Search threads…" with `+` (new thread) and `◫` (Overview toggle).
+        // Top row 2: borderless "Search threads…" with the folder (add workspace), the project filter
+        // (Lifecycle only) and `+` (new thread).
         let clear_search_input = search_input.clone();
         let search_row = div()
             .flex()
@@ -1684,6 +1685,22 @@ impl Root {
                         .child(Icon::new(IconName::X).size(px(11.0))),
                 )
             })
+            .child(
+                div()
+                    .id("new-workspace")
+                    .size(px(24.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .text_color(c.muted)
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .tooltip(|window, cx| Tooltip::new("Add workspace…").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::WorkspaceCreate, window, cx)))
+                    .child(Icon::new(IconName::FolderOpen).size(px(14.0))),
+            )
             .children(filter_button)
             .child(
                 div()
@@ -2135,13 +2152,6 @@ impl Root {
                     .tooltip(move |window, cx| Tooltip::new(history_tip.clone()).build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::History, provider: None }, window, cx)))
                     .child(Icon::new(IconName::Clock).size(px(13.5))),
-            )
-            .child(div().flex_1())
-            .child(
-                icon_button("new-workspace")
-                    .tooltip(|window, cx| Tooltip::new("Add workspace…").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::WorkspaceCreate, window, cx)))
-                    .child(Icon::new(IconName::FolderOpen).size(px(13.5))),
             );
         div()
             .flex()
