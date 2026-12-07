@@ -38,6 +38,8 @@ pub enum EventKind {
     Opened,
     /// "The user mentioned these workspaces …": shown as a divider.
     Mention,
+    /// "The user mentioned these models …": shown as a divider.
+    ModelMention,
     /// Any other app note.
     Info,
 }
@@ -141,13 +143,14 @@ impl HomeEvent {
             EventKind::BgExit => self.bg.as_ref().map_or_else(|| "Background task".to_string(), |b| format!("Background task {}", b.title())),
             EventKind::Opened => "Home opened · brief requested".into(),
             EventKind::Mention => "Mentioned workspaces".into(),
+            EventKind::ModelMention => "Mentioned models".into(),
             EventKind::Info => first_line(self.raw.strip_prefix(PREFIX).unwrap_or(&self.raw)),
         }
     }
 
     /// Prompts from the app, not things that happened: drawn as a muted divider.
     pub fn is_divider(&self) -> bool {
-        matches!(self.kind, EventKind::Opened | EventKind::Mention)
+        matches!(self.kind, EventKind::Opened | EventKind::Mention | EventKind::ModelMention)
     }
 }
 
@@ -184,6 +187,9 @@ pub fn parse(text: &str) -> Option<HomeEvent> {
     }
     if body.starts_with("The user mentioned these workspaces") {
         return Some(HomeEvent::new(EventKind::Mention, raw));
+    }
+    if body.starts_with("The user mentioned these models") {
+        return Some(HomeEvent::new(EventKind::ModelMention, raw));
     }
     if let Some(note) = bg_note::parse(body) {
         let mut e = HomeEvent::new(EventKind::BgExit, raw);
@@ -308,6 +314,10 @@ mod tests {
         assert_eq!((b.kind, b.bg.as_ref().unwrap().code, b.detail.as_str()), (EventKind::BgExit, Some(0), "ok"));
         assert_eq!(HomeEvent::prompt("The user opened Home. Give a short brief.").kind, EventKind::Opened);
         assert!(parse("[winfer] The user mentioned these workspaces (…):\n- @api = x").unwrap().is_divider());
+        let model = parse("[winfer] The user mentioned these models (…):\n- @opus = x").unwrap();
+        assert_eq!((model.kind, model.is_divider(), model.summary().as_str()), (EventKind::ModelMention, true, "Mentioned models"));
+        let both = parse_message("[winfer] The user mentioned these workspaces (…):\n- @api = x\n\n[winfer] The user mentioned these models (…):\n- @opus = y").unwrap();
+        assert_eq!(both.iter().map(HomeEvent::summary).collect::<Vec<_>>(), ["Mentioned workspaces", "Mentioned models"]);
         assert_eq!(parse("[winfer] Home switched your agents (a) to b: r").unwrap().kind, EventKind::Info);
         assert!(parse("hello").is_none());
     }

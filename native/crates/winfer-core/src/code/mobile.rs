@@ -17,7 +17,7 @@ fn event_row(id: &str, e: &super::home_event::HomeEvent, at: u64) -> Value {
         Error | Quota => "error",
         Report => "report",
         BgExit => "bg",
-        Opened | Mention => "prompt",
+        Opened | Mention | ModelMention => "prompt",
         Info => "info",
     };
     json!({ "id": id, "role": "notice", "kind": "event", "event": kind, "text": e.summary(), "detail": e.detail, "ts": (at > 0).then_some(at) })

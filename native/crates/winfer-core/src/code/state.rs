@@ -402,6 +402,9 @@ fn find_last(items: &[Item], f: impl Fn(&Item) -> bool) -> Option<usize> {
 /// How the note `submit_noted` adds starts; a restored transcript shows the text without it.
 pub const MENTION_NOTE: &str = "\n\n[winfer] The user mentioned these workspaces";
 
+/// The same for the models the user mentioned.
+pub const MODEL_NOTE: &str = "\n\n[winfer] The user mentioned these models";
+
 /// How the note carrying Jarvis's memory excerpt starts (see `memory::tools::prompt_note`).
 pub const MEMORY_NOTE: &str = "\n\n[winfer] Memory";
 
@@ -410,7 +413,7 @@ pub const LISTEN_NOTE: &str = "\n\n[winfer] Overheard";
 
 /// A user message as the transcript shows it: without the notes added for the model.
 pub fn without_note(text: String) -> String {
-    match [MENTION_NOTE, MEMORY_NOTE, LISTEN_NOTE].iter().filter_map(|n| text.find(n)).min() {
+    match [MENTION_NOTE, MODEL_NOTE, MEMORY_NOTE, LISTEN_NOTE].iter().filter_map(|n| text.find(n)).min() {
         Some(i) => text[..i].to_string(),
         None => text,
     }
@@ -1288,6 +1291,8 @@ mod tests {
         assert!(matches!(&s.items[0], Item::User { text, .. } if text == "fix @api"));
         assert_eq!(s.outbox.last().unwrap().json()["text"], "fix @api\n\n[winfer] @api = workspace api");
         assert_eq!(without_note("fix @api\n\n[winfer] The user mentioned these workspaces (…):\n- @api = x".into()), "fix @api");
+        assert_eq!(without_note("use @opus\n\n[winfer] The user mentioned these models (…):\n- @opus = x".into()), "use @opus");
+        assert_eq!(without_note("@opus @api\n\n[winfer] The user mentioned these workspaces (…):\n- @api = x\n\n[winfer] The user mentioned these models (…):\n- @opus = y".into()), "@opus @api");
         assert_eq!(without_note("plain".into()), "plain");
     }
 
