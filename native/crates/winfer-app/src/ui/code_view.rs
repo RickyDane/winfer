@@ -559,7 +559,7 @@ fn describe_step_raw(step: Option<&Item>) -> String {
                     } else if !title.is_empty() {
                         format!("Running agent · {}", truncate_chars(title, 34))
                     } else {
-                        "Running subagent".into()
+                        "Running sub-agent".into()
                     }
                 }
                 "websearch" | "codesearch" => if title.is_empty() { "Searching the web".into() } else { format!("Searching web · {}", truncate_chars(title, 34)) },
@@ -1225,7 +1225,7 @@ impl CodeView {
                 d.child(
                     div().id("cw-sub-stop").debug_selector(|| "cw-sub-stop".to_string()).flex_shrink_0().flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().border_1().border_color(alpha(c.danger, 0.4)).cursor_pointer().text_color(c.danger)
                         .hover(move |d| d.bg(alpha(c.danger, 0.14)))
-                        .tooltip(tip("Stop this subagent"))
+                        .tooltip(tip("Stop this sub-agent"))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| this.send(Cmd::StopTask(stop_id.clone()), cx)))
                         .child(Icon::new(IconName::CircleStop).size(px(12.0)))

@@ -752,7 +752,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                         if b.proc.is_some() {
                             match b.children.get(&thread).and_then(|c| c.turn.clone()) {
                                 Some(turn) => b.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Ignore),
-                                None => b.emit(Ev::Notice("That subagent isn't running.".into())),
+                                None => b.emit(Ev::Notice("That sub-agent isn't running.".into())),
                             }
                         }
                     }
@@ -1195,7 +1195,7 @@ impl Bridge {
         }
         let title = questions[0].question.clone();
         let task = p["threadId"].as_str().filter(|t| self.children.contains_key(*t)).map(str::to_string);
-        let detail = if task.is_some() { "Asked by a subagent.".into() } else { String::new() };
+        let detail = if task.is_some() { "Asked by a sub-agent.".into() } else { String::new() };
         self.asks.insert(key.clone(), ask);
         self.emit(Ev::Approval(Approval { id: key, tool: "Question".into(), title, detail, questions, task, ..Default::default() }));
     }
@@ -1256,7 +1256,7 @@ impl Bridge {
                 }
                 a.task = p["threadId"].as_str().filter(|t| self.children.contains_key(*t)).map(str::to_string);
                 if a.task.is_some() && a.detail.is_empty() {
-                    a.detail = "Asked by a subagent.".into();
+                    a.detail = "Asked by a sub-agent.".into();
                 }
                 self.approvals.insert(key, (id, kind));
                 self.emit(Ev::Approval(a));
@@ -1814,7 +1814,7 @@ fn s(v: &Value, k: &str) -> String {
 
 /// `/root/auth_probe` → `auth probe`.
 fn agent_name(path: &str) -> String {
-    let last = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("subagent");
+    let last = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("sub-agent");
     last.replace(['_', '-'], " ")
 }
 

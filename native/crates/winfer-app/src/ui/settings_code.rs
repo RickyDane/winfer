@@ -38,8 +38,8 @@ const TABS: [(CodeTab, &str, IconName); 6] = [
 /// The tab a setting found by the settings search is on.
 pub(super) fn tab_for_label(label: &str) -> CodeTab {
     match label {
-        "Model" | "Reasoning effort" | "Main model" | "Subagents" => CodeTab::Models,
-        l if l.starts_with("Subagent model") => CodeTab::Models,
+        "Model" | "Reasoning effort" | "Main model" | "Sub-agents" => CodeTab::Models,
+        l if l.starts_with("Sub-agent model") => CodeTab::Models,
         "Permission mode" | "Auto-approve in panes" | "Always-allowed commands" | "Resume after usage limits" => CodeTab::Permissions,
         "Micro-compact at" | "Full compact at" | "Context compaction" => CodeTab::Efficiency,
         "Custom APIs" | "Custom & local APIs" | "Use custom / local API" | "Endpoint URL" | "API format"
@@ -83,7 +83,7 @@ const WEB_OPTS: [(&str, &str, &str, bool, IconName, &str); 10] = [
     ("showContext", "Context meter", "Click it for the breakdown", true, IconName::Gauge, "Status line"),
     ("showCost", "Session cost", "When the backend reports one", true, IconName::Coins, "Status line"),
     ("showRate", "Tokens per second", "Next to the working indicator", true, IconName::Zap, "Status line"),
-    ("showPlan", "Plan above the composer", "Todos and running subagents", true, IconName::ListChecks, "Transcript"),
+    ("showPlan", "Plan above the composer", "Todos and running sub-agents", true, IconName::ListChecks, "Transcript"),
     ("expandThinking", "Show thinking", "Expanded, not collapsed", false, IconName::Brain, "Transcript"),
     ("expandShell", "Live shell output", "Open while a command runs", false, IconName::SquareTerminal, "Transcript"),
     ("compactTools", "Compact tool calls", "One live row, click to expand", true, IconName::Rows3, "Transcript"),
@@ -493,7 +493,7 @@ impl Root {
                     .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(7.0)).bg(tile_bg).text_color(tile_fg).text_size(px(11.0)).font_weight(FontWeight::BOLD).child(tile))
                     .child(div().w(px(78.0)).flex_shrink_0().flex().flex_col()
                         .child(div().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.replace(" account", "")))
-                        .child(div().text_size(px(10.5)).text_color(if lit { c.accent } else { c.subtle }).child(if lit { "active backend" } else { "subagents" })))
+                        .child(div().text_size(px(10.5)).text_color(if lit { c.accent } else { c.subtle }).child(if lit { "active backend" } else { "sub-agents" })))
                     .child(div().flex_1().min_w_0().child(model_select))
                     .children(effort_select.map(|e| div().w(px(82.0)).flex_shrink_0().child(e))),
             );
@@ -505,8 +505,8 @@ impl Root {
             .child(intro(c, "New sessions start with these.", Some(div().flex().gap_1().child(kbd(c, &mono, "/model")).child(kbd(c, &mono, "/effort")).child(kbd(c, &mono, "/subagent-model")).into_any_element())))
             .child(div().flex().items_center().child(main).child(subs))
             .child(div().flex().gap_3()
-                .child(explain(IconName::Sparkles, "The main model", "Plans the work, writes the important changes and checks what subagents bring back."))
-                .child(explain(IconName::GitFork, "Subagents", "Explore the code, look things up and make small fixes, so a cheaper model can do them. One per backend.")))
+                .child(explain(IconName::Sparkles, "The main model", "Plans the work, writes the important changes and checks what sub-agents bring back."))
+                .child(explain(IconName::GitFork, "Sub-agents", "Explore the code, look things up and make small fixes, so a cheaper model can do them. One per backend.")))
     }
 
     /* Permissions */
@@ -1209,7 +1209,7 @@ mod tests {
     #[test]
     fn search_hits_open_the_right_tab() {
         assert_eq!(tab_for_label("Use TUI style"), CodeTab::Interface);
-        assert_eq!(tab_for_label("Subagent model · Codex"), CodeTab::Models);
+        assert_eq!(tab_for_label("Sub-agent model · Codex"), CodeTab::Models);
         assert_eq!(tab_for_label("Always-allowed commands"), CodeTab::Permissions);
         assert_eq!(tab_for_label("Resume after usage limits"), CodeTab::Permissions);
         assert_eq!(tab_for_label("Full compact at"), CodeTab::Efficiency);

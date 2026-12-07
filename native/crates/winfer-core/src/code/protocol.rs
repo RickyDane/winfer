@@ -458,7 +458,7 @@ impl Cmd {
 /// Mirrors `tui::app::COMMANDS`.
 pub const COMMANDS: [(&str, &str); 24] = [
     ("/model", "Switch model (ChatGPT, Claude, Codex, Muse)"),
-    ("/subagent-model", "Model subagents run on while the main model orchestrates"),
+    ("/subagent-model", "Model sub-agents run on while the main model orchestrates"),
     ("/effort", "Set reasoning effort"),
     ("/ultracode", "Toggle Ultracode multi-agent mode (Claude, Codex & Gemini)"),
     ("/mode", "Permission mode: ask, auto-edit, plan, yolo-plan, yolo"),
@@ -474,7 +474,7 @@ pub const COMMANDS: [(&str, &str); 24] = [
     ("/cost", "Token usage, context breakdown and cost"),
     ("/copy", "Copy the last reply"),
     ("/export", "Save the conversation as Markdown"),
-    ("/agents", "Subagents and background tasks (ctrl+g)"),
+    ("/agents", "Sub-agents and background tasks (ctrl+g)"),
     ("/tasks", "Background shells and their output (ctrl+b)"),
     ("/mcp", "MCP servers in use"),
     ("/status", "Session, model and directory"),

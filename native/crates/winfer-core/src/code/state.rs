@@ -482,7 +482,7 @@ impl CodeState {
         } else if let Some(text) = self.task_output(id).filter(|t| !t.trim().is_empty()) {
             items.push(Item::Text { key: format!("sub-out-{id}"), text, streaming: false });
         } else {
-            items.push(note("No transcript of this subagent was kept."));
+            items.push(note("No transcript of this sub-agent was kept."));
         }
         items
     }

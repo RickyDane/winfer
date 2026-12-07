@@ -528,7 +528,7 @@ impl Bridge {
             Cmd::SetSubagent { .. } => {
                 if !self.explained_subagent {
                     self.explained_subagent = true;
-                    self.emit(Ev::Notice("Muse runs its subagents on the main model in exec mode; a separate subagent model isn't available.".into()));
+                    self.emit(Ev::Notice("Muse runs its sub-agents on the main model in exec mode; a separate sub-agent model isn't available.".into()));
                 }
             }
             Cmd::Undo { .. } => self.emit(Ev::Undone(Err("Muse can't drop a turn from its session in exec mode.".into()))),

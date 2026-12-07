@@ -1790,7 +1790,7 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
             id: approval_id.clone(),
             tool: display,
             title,
-            detail: sub.map(|s| format!("Asked by subagent “{}”.", s.title)).unwrap_or_default(),
+            detail: sub.map(|s| format!("Asked by sub-agent “{}”.", s.title)).unwrap_or_default(),
             diff: tools::preview(&shared.cwd, name, &args),
             task: sub.map(|s| s.id.clone()),
             input: Some(match &mcp {
@@ -1966,7 +1966,7 @@ fn run_agent(shared: &Arc<Shared>, call_id: &str, args: &Value) -> String {
     let emit = |e: Ev| {
         let _ = shared.events.send(e);
     };
-    let title = args["description"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("subagent").to_string();
+    let title = args["description"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("sub-agent").to_string();
     let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
     let background = args["background"].as_bool() == Some(true);
     let (model, effort) = sub_model(&shared.state.lock().unwrap(), args["model"].as_str() == Some("main"));

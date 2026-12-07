@@ -378,7 +378,7 @@ impl Bridge {
             Cmd::SetSubagent { .. } | Cmd::SetUltracode(_) => {}
             Cmd::Undo { .. } => self.emit(Ev::Undone(Err("OpenCode can't undo a turn from winfer code.".into()))),
             Cmd::StopTask(id) if crate::harness::bg::stop(&id) => {}
-            Cmd::StopTask(_) => self.emit(Ev::Notice("OpenCode's subagents can't be stopped on their own; Esc stops the turn.".into())),
+            Cmd::StopTask(_) => self.emit(Ev::Notice("OpenCode's sub-agents can't be stopped on their own; Esc stops the turn.".into())),
             // Only Claude Code and Codex have accounts to move between.
             Cmd::Failover(_) => {}
             Cmd::Shutdown => return false,

@@ -689,7 +689,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                             .cursor_pointer()
                             .opacity(0.6)
                             .hover(move |d| d.opacity(1.0).bg(Hsla { a: 0.14, ..c.danger }))
-                            .tooltip(|window, cx| Tooltip::new("Stop this subagent").build(window, cx))
+                            .tooltip(|window, cx| Tooltip::new("Stop this sub-agent").build(window, cx))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();

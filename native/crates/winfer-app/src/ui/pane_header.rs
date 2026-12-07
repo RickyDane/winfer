@@ -1852,7 +1852,7 @@ impl Root {
         let open = self.bg_popover.as_ref().is_some_and(|(p, _)| p == pane_id);
         let mut parts = Vec::new();
         if agents > 0 {
-            parts.push(format!("{agents} subagent{}", if agents == 1 { "" } else { "s" }));
+            parts.push(format!("{agents} sub-agent{}", if agents == 1 { "" } else { "s" }));
         }
         if shells > 0 {
             parts.push(format!("{shells} background shell{}", if shells == 1 { "" } else { "s" }));

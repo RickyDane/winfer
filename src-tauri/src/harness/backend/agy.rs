@@ -1717,7 +1717,7 @@ impl Bridge {
         if list.is_empty() {
             let id = format!("s{index}");
             if !self.calls.contains_key(&id) {
-                self.emit(Ev::ToolStart { id: id.clone(), name: "Agent".into(), title: "subagent".into(), input: s["subagent_info"].clone() });
+                self.emit(Ev::ToolStart { id: id.clone(), name: "Agent".into(), title: "sub-agent".into(), input: s["subagent_info"].clone() });
                 self.calls.insert(id.clone(), Call { before: None });
             }
             if !running {
@@ -1732,7 +1732,7 @@ impl Bridge {
         let mut spawned = false;
         for (i, sub) in list.iter().enumerate() {
             let card_id = if multi { format!("s{index}-{i}") } else { format!("s{index}") };
-            let agent = sub["type_name"].as_str().filter(|v| !v.is_empty()).unwrap_or("subagent").to_string();
+            let agent = sub["type_name"].as_str().filter(|v| !v.is_empty()).unwrap_or("sub-agent").to_string();
             let role = sub["role"].as_str().filter(|v| !v.is_empty());
             let prompt = sub["initial_prompt"].as_str().filter(|v| !v.is_empty());
             let card_title = role
@@ -1796,10 +1796,10 @@ impl Bridge {
                         }
                     }
                     if existed {
-                        self.emit(Ev::ToolEnd { id: card_id, ok: true, output: format!("Started {agent} subagent ({card_title})."), diff: None });
+                        self.emit(Ev::ToolEnd { id: card_id, ok: true, output: format!("Started {agent} sub-agent ({card_title})."), diff: None });
                     }
                 } else if existed {
-                    let output = s["error"].as_str().unwrap_or("Subagent failed to start.").to_string();
+                    let output = s["error"].as_str().unwrap_or("Sub-agent failed to start.").to_string();
                     self.emit(Ev::ToolEnd { id: card_id, ok: false, output, diff: None });
                 }
             }

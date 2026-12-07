@@ -124,7 +124,7 @@ pub(crate) const BTW_CONTEXT_BYTES: usize = 120_000;
 pub const COMMANDS: [(&str, &str); 27] = [
     ("/model", "Switch model (ChatGPT, Claude, Codex, Muse)"),
     ("/fast", "Toggle fast mode (increased usage)"),
-    ("/subagent-model", "Model subagents run on while the main model orchestrates"),
+    ("/subagent-model", "Model sub-agents run on while the main model orchestrates"),
     ("/effort", "Set reasoning effort (ctrl+r cycles)"),
     ("/mode", "Permission mode: ask, auto-edit, plan, yolo-plan, yolo"),
     ("/new", "Start a new conversation"),
@@ -139,7 +139,7 @@ pub const COMMANDS: [(&str, &str); 27] = [
     ("/cost", "Token usage and cost"),
     ("/copy", "Copy the last reply"),
     ("/export", "Save the conversation as Markdown"),
-    ("/agents", "Subagents running and finished (ctrl+g)"),
+    ("/agents", "Sub-agents running and finished (ctrl+g)"),
     ("/tasks", "Background shells running and finished (ctrl+b)"),
     ("/mcp", "MCP servers in use"),
     ("/login", "How to sign in to each backend"),
@@ -1417,7 +1417,7 @@ impl App {
     }
 
     fn help(&mut self) {
-        let mut s = String::from("Keys\n  enter send · shift/alt+enter or ctrl+j newline · esc interrupt · ctrl+c clear/quit\n  shift+tab permission mode · ctrl+o expand details · ctrl+p command palette · ctrl+t model · ctrl+r effort · ctrl+g subagents · ctrl+b background tasks (ctrl+x there stops one) · ctrl+x plan (or click it)\n  ↑/↓ history · pgup/pgdn or wheel scroll · @ attach file · ctrl+v paste image · ! run shell command\n  drag to select and copy · double-click a word · triple-click a line · shift+drag for the terminal's own selection\n\nCommands\n");
+        let mut s = String::from("Keys\n  enter send · shift/alt+enter or ctrl+j newline · esc interrupt · ctrl+c clear/quit\n  shift+tab permission mode · ctrl+o expand details · ctrl+p command palette · ctrl+t model · ctrl+r effort · ctrl+g sub-agents · ctrl+b background tasks (ctrl+x there stops one) · ctrl+x plan (or click it)\n  ↑/↓ history · pgup/pgdn or wheel scroll · @ attach file · ctrl+v paste image · ! run shell command\n  drag to select and copy · double-click a word · triple-click a line · shift+drag for the terminal's own selection\n\nCommands\n");
         for (c, d) in COMMANDS {
             s.push_str(&format!("  {c:<10} {d}\n"));
         }
@@ -1450,19 +1450,19 @@ impl App {
     /// `/subagent-model`: the current backend's models, for its subagents.
     fn open_sub_models(&mut self) {
         if !matches!(self.kind, Kind::ChatGpt | Kind::Local | Kind::Claude | Kind::Codex) {
-            self.toast(format!("{}'s subagents run on its main model.", self.kind.label()), NoticeKind::Info);
+            self.toast(format!("{}'s sub-agents run on its main model.", self.kind.label()), NoticeKind::Info);
             return;
         }
         let (cur, _) = self.config.subagent_for(self.kind.id());
         let cur = cur.unwrap_or_default();
         let prefix = format!("{}/", self.kind.id());
-        let mut items = vec![PickItem::new("Same as main model", "subagents inherit the model you orchestrate with", "").current(cur.is_empty())];
+        let mut items = vec![PickItem::new("Same as main model", "sub-agents inherit the model you orchestrate with", "").current(cur.is_empty())];
         items.extend(self.models.iter().filter_map(|m| {
             let id = m.spec.strip_prefix(&prefix)?;
             let tier = super::view::ModelTier::of(&m.spec, &m.detail).glyph();
             Some(PickItem::new(format!("{tier} {}", m.label), m.detail.clone(), id).current(id == cur))
         }));
-        let mut p = Picker::new(PickKind::SubModel, "Subagent model", items);
+        let mut p = Picker::new(PickKind::SubModel, "Sub-agent model", items);
         p.loading = self.models.is_empty();
         self.open(p);
     }
@@ -1478,7 +1478,7 @@ impl App {
         };
         let mut items = vec![PickItem::new("Default", "the model's default", format!("{model}\t")).current(cur.is_empty())];
         items.extend(levels.iter().map(|l| PickItem::new(l.clone(), "", format!("{model}\t{l}")).current(*l == cur)));
-        self.open(Picker::new(PickKind::SubEffort, "Subagent effort", items));
+        self.open(Picker::new(PickKind::SubEffort, "Sub-agent effort", items));
     }
 
     /// Sets the model ("" = the main one) and effort the current backend's subagents run on.
@@ -1491,9 +1491,9 @@ impl App {
         Config::update(|c| c.set_subagent(kind, m, e));
         self.send(Cmd::SetSubagent { model: model.clone(), effort: effort.clone() });
         let text = match (&model, &effort) {
-            (None, _) => "Subagents: same as main model".to_string(),
-            (Some(m), None) => format!("Subagents: {}", super::view::friendly_model(m)),
-            (Some(m), Some(e)) => format!("Subagents: {} · {e}", super::view::friendly_model(m)),
+            (None, _) => "Sub-agents: same as main model".to_string(),
+            (Some(m), None) => format!("Sub-agents: {}", super::view::friendly_model(m)),
+            (Some(m), Some(e)) => format!("Sub-agents: {} · {e}", super::view::friendly_model(m)),
         };
         self.toast(text, NoticeKind::Success);
     }
@@ -1782,7 +1782,7 @@ impl App {
                     Status::Failed => format!("stopped after {took}"),
                 };
                 let detail = if a.model.is_empty() { detail } else { format!("{} · {detail}", super::view::friendly_model(a.model)) };
-                let label = if a.title.trim().is_empty() { "(subagent)".to_string() } else { a.title.to_string() };
+                let label = if a.title.trim().is_empty() { "(sub-agent)".to_string() } else { a.title.to_string() };
                 PickItem::new(label, detail, a.id).group(if a.status == Status::Running { "Running" } else { "Finished" })
             })
             .collect()
@@ -1791,10 +1791,10 @@ impl App {
     pub fn open_agents(&mut self) {
         let items = self.agent_items();
         if items.is_empty() {
-            self.toast("No subagents in this conversation yet.", NoticeKind::Info);
+            self.toast("No sub-agents in this conversation yet.", NoticeKind::Info);
             return;
         }
-        self.open(Picker::new(PickKind::Agents, "Subagents", items));
+        self.open(Picker::new(PickKind::Agents, "Sub-agents", items));
     }
 
     /// Stops the running subagent picked in `/agents` (by its card id or task id).
@@ -1804,9 +1804,9 @@ impl App {
             Some(t) if t.status == Status::Running => {
                 let id = t.id.clone();
                 self.send(Cmd::StopTask(id));
-                self.toast("Stopping subagent…", NoticeKind::Info);
+                self.toast("Stopping sub-agent…", NoticeKind::Info);
             }
-            Some(_) => self.toast("That subagent already finished.", NoticeKind::Info),
+            Some(_) => self.toast("That sub-agent already finished.", NoticeKind::Info),
             // A foreground agent with no task: only interrupting the turn stops it.
             None => self.toast("Can't stop that one on its own; esc interrupts the turn.", NoticeKind::Info),
         }
@@ -3771,7 +3771,7 @@ mod tests {
         assert_eq!(a.picker.as_ref().unwrap().kind, PickKind::Agents);
         a.overlay = Tween::new(1.0);
         let s = screen(&mut a, 120, 30);
-        assert!(s.contains("Subagents") && s.contains("Running") && s.contains("Finished") && s.contains("ctrl+x stop"), "{s}");
+        assert!(s.contains("Sub-agents") && s.contains("Running") && s.contains("Finished") && s.contains("ctrl+x stop"), "{s}");
         assert!(s.contains("2 tools · Read auth.rs") && s.contains("done in"), "{s}");
 
         // The list stays live while open.

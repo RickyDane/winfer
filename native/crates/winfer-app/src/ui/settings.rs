@@ -88,9 +88,17 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
         ("browser", "Resolution", "scale retina hidpi dpi pixel density viewport browser"),
         ("browser", "Remote quality", "paired server connect relay lan stream quality adaptive browser"),
         ("browser", "Hardware acceleration", "gpu graphics disable-gpu software rendering chromium engine restart browser"),
-        ("theme", "Open sub-agents as panes", "headless sub-agents sub-threads task agents tiles layout sidebar"),
+        ("theme", "Open sub-agents as panes", "headless sub-agents subagents sub-threads task agents tiles layout sidebar"),
+        ("winfer-code", "Sub-agents", "sub-agent subagent subagents model delegate explore"),
+        ("winfer-code", "Plan above the composer", "sub-agents subagents"),
     ] {
-        merged.push((page.into(), label.into(), words.into()));
+        match merged.iter_mut().find(|m| m.0 == page && m.1 == label) {
+            Some(m) => {
+                m.2.push(' ');
+                m.2.push_str(words);
+            }
+            None => merged.push((page.into(), label.into(), words.into())),
+        }
     }
     merged.into_iter().map(|(p, l, w)| (&*p.leak(), &*l.leak(), &*w.leak())).collect()
 });
