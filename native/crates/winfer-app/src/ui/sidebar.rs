@@ -83,6 +83,13 @@ fn head_dirs(s: &AppState) -> HashSet<String> {
         .collect()
 }
 
+/// Whether a thread row has a third line: it has something to say there, or its folder's branch
+/// isn't read yet (so the row doesn't grow a moment after it appears). Without one the model
+/// discs move up to the title.
+fn has_foot_line(foot: &str, branch_pending: bool) -> bool {
+    !foot.is_empty() || branch_pending
+}
+
 /// The last word's first letter: "orbit-web" and "orbit-api" get W and A, not two O's.
 pub fn monogram(name: &str) -> String {
     name.split(|c: char| "-_ ./".contains(c))
@@ -1232,6 +1239,13 @@ impl Root {
             hover_dir.as_deref().and_then(|dir| self.sidebar.heads.get(dir).cloned().flatten())
         };
         let foot_left = thread_subtitle_branch(item.branch.as_deref(), fallback_branch.as_deref()).unwrap_or_default();
+        let branch_pending = item.branch.is_none()
+            && !item.is_no_project()
+            && item.remote_machine.is_none()
+            && hover_dir.as_deref().is_some_and(|dir| !dir.is_empty() && !self.sidebar.heads.contains_key(dir));
+        let foot = has_foot_line(&foot_left, branch_pending);
+        let discs = div().debug_selector(|| "thread-discs".into()).flex_shrink_0().child(discs);
+        let (title_discs, foot_discs) = if foot { (None, Some(discs)) } else { (Some(discs), None) };
 
         let title_key = match &item.kind {
             ThreadKind::Task { task_id, .. } => task_swap_key(task_id),
@@ -1328,20 +1342,23 @@ impl Root {
                         )
                         .child(status_pill),
                 )
-                .child(div().flex().items_center().min_w_0().child(title_el));
+                .child(div().flex().items_center().gap_1p5().min_w_0().child(title_el).children(title_discs));
         } else {
             row = row.child(
                 div().flex().items_center().justify_between().gap_1p5().min_w_0()
                     .child(title_el)
+                    .children(title_discs)
                     .child(status_pill),
             );
         }
 
-        row = row.child(
-            div().flex().items_center().justify_between().gap_1p5().min_w_0().text_size(px(10.5)).text_color(c.subtle)
-                .child(div().flex_1().min_w_0().truncate().font_family(mono).child(foot_left))
-                .child(discs),
-        );
+        if let Some(discs) = foot_discs {
+            row = row.child(
+                div().flex().items_center().justify_between().gap_1p5().min_w_0().text_size(px(10.5)).text_color(c.subtle)
+                    .child(div().flex_1().min_w_0().truncate().font_family(mono).child(foot_left))
+                    .child(discs),
+            );
+        }
 
         row.into_any_element()
     }
@@ -2560,6 +2577,14 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_nothing_for_a_third_line_has_none_unless_its_branch_is_still_being_read() {
+        use super::has_foot_line;
+        assert!(has_foot_line("main", false));
+        assert!(!has_foot_line("", false), "a non-git folder: the discs sit on the title row");
+        assert!(has_foot_line("", true), "kept until the folder was read, so the row doesn't jump");
+    }
+
+    #[::core::prelude::v1::test]
     fn thread_subtitle_shows_worktree_branch_else_cached_workspace_branch_never_subthread_count() {
         use super::{head_dirs, thread_subtitle_branch};
         use crate::model::{AddPane, AppState};
