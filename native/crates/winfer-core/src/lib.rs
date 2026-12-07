@@ -27,6 +27,7 @@ pub mod reminders;
 pub mod request;
 pub mod review;
 pub mod scrcpy;
+pub mod settle;
 pub mod usage;
 pub mod status;
 pub mod terminal;

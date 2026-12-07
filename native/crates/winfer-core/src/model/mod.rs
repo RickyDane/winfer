@@ -513,6 +513,11 @@ pub struct AppState {
     pub sidebar_width: f64,
     /// The diff view lists changed files as a folder tree.
     pub diff_tree: bool,
+    /// Threads untouched for `auto_settle_hours` move to Settled by themselves.
+    pub auto_settle: bool,
+    pub auto_settle_hours: u32,
+    /// When each thread was last touched, and which are settled.
+    pub thread_marks: crate::settle::Marks,
     pub side_panel: Option<SidePanel>,
     pub viewer: ViewerDocs,
     pub theme: String,
@@ -546,13 +551,13 @@ pub struct AppState {
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 31] = [
+const OWNED_UI: [&str; 35] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
     "recentSessions", "paneTasks", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
-    "headlessPanes", "poppedOutPanes", "paneModels",
+    "headlessPanes", "poppedOutPanes", "paneModels", "diffTree", "autoSettle", "autoSettleHours", "threadMarks",
 ];
 
 #[derive(Clone, Debug)]
@@ -639,6 +644,9 @@ impl AppState {
             browser_width: DEFAULT_BROWSER_WIDTH,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             diff_tree: false,
+            auto_settle: true,
+            auto_settle_hours: crate::settle::DEFAULT_HOURS,
+            thread_marks: Default::default(),
             side_panel: Some(SidePanel::Browser),
             theme: "dark".into(),
             theme_mode: "manual".into(),
@@ -730,6 +738,9 @@ impl AppState {
         self.focused_pane_id = active.and_then(|i| first_pane(Some(&workspaces[i])));
         self.sidebar_open = bool_of("sidebarOpen", true);
         self.diff_tree = bool_of("diffTree", false);
+        self.auto_settle = bool_of("autoSettle", true);
+        self.auto_settle_hours = ui.get("autoSettleHours").and_then(Value::as_u64).map_or(crate::settle::DEFAULT_HOURS, |h| h.clamp(1, 24 * 90) as u32);
+        self.thread_marks = ui.get("threadMarks").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         self.expanded_workspaces = match ui.get("expandedWorkspaces") {
             Some(_) => list_of("expandedWorkspaces").into_iter().filter(|id| workspaces.iter().any(|w| &w.id == id && !w.is_no_project())).collect(),
             None => vec![self.active_workspace_id.clone()],
@@ -816,7 +827,7 @@ impl AppState {
             "agentModels": self.agent_models, "paneNotes": self.pane_notes.iter().filter(|(id, _)| open.contains(&id.as_str())).collect::<HashMap<_, _>>(), "autoApprove": self.auto_approve,
             "systemPrompt": self.system_prompt, "enabledTools": self.enabled_tools,
             "defaultProvider": self.default_provider, "editor": self.editor, "shortcuts": self.shortcuts,
-            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "diffTree": self.diff_tree,
+            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "diffTree": self.diff_tree, "autoSettle": self.auto_settle, "autoSettleHours": self.auto_settle_hours, "threadMarks": self.thread_marks,
             "sidePanel": self.side_panel().name(), "viewer": self.viewer, "theme": self.theme, "themeMode": self.theme_mode, "themePicks": self.theme_picks, "view": self.view().name(),
             "terminalFontSize": self.terminal_font_size, "overviewLayout": self.overview.layout,
             "showPaneCost": self.show_pane_cost,
@@ -1593,6 +1604,24 @@ mod tests {
         assert_eq!(s.pane_label(&pane), "Add CSV export endpoint");
         let unnamed = Pane { session_id: None, ..pane };
         assert_eq!(s.pane_label(&unnamed), "CSV export API");
+    }
+
+    #[test]
+    fn auto_settle_settings_and_marks_default_for_old_saves_and_round_trip() {
+        let mut old = AppState::new();
+        old.hydrate(serde_json::json!({ "workspaces": [Workspace { id: "w".into(), ..Default::default() }], "ui": {} }));
+        assert!(old.auto_settle && old.auto_settle_hours == 24 && old.thread_marks.0.is_empty());
+
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({
+            "workspaces": [Workspace { id: "w".into(), ..Default::default() }],
+            "ui": { "autoSettle": false, "autoSettleHours": 72, "threadMarks": { "task:a": { "last": 5, "settled": { "auto": true } } } }
+        }));
+        assert!(!s.auto_settle && s.auto_settle_hours == 72);
+        assert_eq!(s.thread_marks.settled("task:a"), Some(crate::settle::Settled { auto: true }));
+        let mut back = AppState::new();
+        back.hydrate(s.snapshot());
+        assert!(!back.auto_settle && back.auto_settle_hours == 72 && back.thread_marks == s.thread_marks);
     }
 
     #[test]

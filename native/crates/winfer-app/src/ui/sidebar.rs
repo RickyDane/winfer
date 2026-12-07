@@ -1161,6 +1161,15 @@ impl Root {
     }
 
     fn thread_menu(&self, item: &ThreadItem, cx: &App) -> (Option<String>, Vec<MenuItem>) {
+        let (title, mut items) = self.thread_menu_base(item, cx);
+        if let Some(settle) = self.settle_menu_item(item).filter(|_| !items.is_empty()) {
+            items.push(MenuItem::Separator);
+            items.push(settle);
+        }
+        (title, items)
+    }
+
+    fn thread_menu_base(&self, item: &ThreadItem, cx: &App) -> (Option<String>, Vec<MenuItem>) {
         let s = self.state.read(cx);
         match &item.kind {
             ThreadKind::Pane { pane_id, .. } => {
@@ -2546,6 +2555,7 @@ mod tests {
             status: ThreadStatus::Working,
             status_label: "running",
             bucket: LifecycleBucket::Working,
+            settled: None,
             sub_threads: vec![SubThread {
                 pane_id: "p1".into(),
                 name: "sub".into(),

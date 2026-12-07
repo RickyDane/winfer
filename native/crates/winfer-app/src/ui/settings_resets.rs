@@ -92,6 +92,8 @@ pub const RESETS: &[Reset] = &[
         changed: |s| s.open_sub_threads_as_panes(),
         reset: |s| s.set_open_sub_threads_as_panes(false),
     },
+    Reset { id: "sidebar.autoSettle", page: "theme", label: "Settle idle threads", changed: |s| !s.auto_settle, reset: |s| s.auto_settle = true },
+    Reset { id: "sidebar.autoSettleHours", page: "theme", label: "Settle after", changed: |s| s.auto_settle_hours != winfer_core::settle::DEFAULT_HOURS, reset: |s| s.auto_settle_hours = winfer_core::settle::DEFAULT_HOURS },
     Reset { id: "usage.cost", page: "usage", label: "Show task cost on panes", changed: |s| s.show_pane_cost, reset: |s| s.show_pane_cost = false },
     Reset { id: "plugins.icons", page: "plugins", label: "Hide names on plugin tabs", changed: |s| s.page_tab_icons_only, reset: |s| s.page_tab_icons_only = false },
     Reset { id: "browser.maxFps", page: "browser", label: "Frame rate", changed: |s| s.browser_settings().max_fps != 0, reset: |s| rest_set(s, BROWSER_SETTINGS_GROUP, "maxFps", json!(0)) },

@@ -89,6 +89,8 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
         ("browser", "Remote quality", "paired server connect relay lan stream quality adaptive browser"),
         ("browser", "Hardware acceleration", "gpu graphics disable-gpu software rendering chromium engine restart browser"),
         ("theme", "Open sub-agents as panes", "headless sub-agents subagents sub-threads task agents tiles layout sidebar"),
+        ("theme", "Settle idle threads", "auto-settle automatic settled idle inactive stale old threads archive sidebar 24 hours"),
+        ("theme", "Settle after", "auto-settle duration hours days idle inactive threads settled 1h 6h 24h 3d 7d"),
         ("winfer-code", "Sub-agents", "sub-agent subagent subagents model delegate explore"),
         ("winfer-code", "Plan above the composer", "sub-agents subagents"),
     ] {
@@ -208,6 +210,9 @@ pub(super) fn row_marked(c: Colors, label: impl Into<SharedString>, mark: Option
 pub(super) fn plain_button(c: Colors, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div().id(id).h(px(28.0)).flex().items_center().gap_1p5().rounded_md().border_1().border_color(c.edge).px_2p5().text_xs().text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover)).child(label.into())
 }
+
+/// The times auto-settle offers: hours, and what to call them.
+const AUTO_SETTLE_PRESETS: [(u32, &str); 5] = [(1, "1h"), (6, "6h"), (24, "24h"), (72, "3d"), (168, "7d")];
 
 impl Root {
     fn settings_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -736,6 +741,30 @@ impl Root {
         let subthreads_toggle = self.toggle("sidebar-sub-threads-as-panes", open_as_panes, c, cx, |this, cx| {
             this.update_state(cx, |s| s.set_open_sub_threads_as_panes(!s.open_sub_threads_as_panes()));
         });
+        // Threads nobody touches for a while settle on their own.
+        let (settle_on, settle_hours) = {
+            let s = self.state.read(cx);
+            (s.auto_settle, s.auto_settle_hours)
+        };
+        let settle_toggle = self.toggle("sidebar-auto-settle", settle_on, c, cx, |this, cx| {
+            this.update_state(cx, |s| s.auto_settle = !s.auto_settle);
+            this.auto_settle_sweep(cx);
+        });
+        let settle_after = div().flex().gap_0p5().p(px(2.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(c.app).opacity(if settle_on { 1.0 } else { 0.5 })
+            .children(AUTO_SETTLE_PRESETS.iter().map(|&(hours, label)| {
+                let on = settle_hours == hours;
+                div().id(SharedString::from(format!("auto-settle-{hours}"))).h(px(26.0)).px_2p5().flex().items_center().rounded(px(6.0)).text_size(px(12.0)).cursor_pointer()
+                    .text_color(if on { c.fg } else { c.muted }).when(on, |d| d.bg(c.active))
+                    .hover(move |d| d.text_color(c.fg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_state(cx, |s| s.auto_settle_hours = hours);
+                        this.auto_settle_sweep(cx);
+                    }))
+                    .child(label)
+            }));
+        let settle_mark = self.reset_mark("sidebar.autoSettle", c, cx);
+        let settle_hours_mark = self.reset_mark("sidebar.autoSettleHours", c, cx);
+        let settle_hint = "A thread nobody touched for the time below (no message sent, no work by it or its sub-agents) moves to Settled. Anything working, asking, with a running sub-agent or background process, or open right now stays. Working in it again, or sending a message, brings it back.".to_string();
         div()
             .flex()
             .flex_col()
@@ -744,7 +773,9 @@ impl Root {
             .child(
                 card(c, "Sidebar", None)
                     .child(row_marked(c, "Group threads by", grouping_mark, Some(grouping_hint), grouping_picker))
-                    .child(row_marked(c, "Open sub-agents as panes", subthreads_mark, Some(subthreads_hint), subthreads_toggle)),
+                    .child(row_marked(c, "Open sub-agents as panes", subthreads_mark, Some(subthreads_hint), subthreads_toggle))
+                    .child(row_marked(c, "Settle idle threads", settle_mark, Some(settle_hint), settle_toggle))
+                    .child(row_marked(c, "Settle after", settle_hours_mark, None, settle_after)),
             )
             // Only the themes of the selected mode; System shows both, one for each.
             .when(system || dark, |d| d.child(card(c, if system { "Dark theme" } else { "Dark themes" }, None).child(dark_grid)))

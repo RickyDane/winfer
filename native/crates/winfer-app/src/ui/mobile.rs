@@ -242,7 +242,7 @@ fn provider_models_json(
 
 impl Root {
     /// A chat pane's process side, when this pane is one that's running.
-    fn chat(&self, id: &str) -> Option<Entity<CodeModel>> {
+    pub(super) fn chat(&self, id: &str) -> Option<Entity<CodeModel>> {
         self.code_models.get(id).cloned().or_else(|| self.home_model(id))
     }
 
@@ -311,6 +311,7 @@ impl Root {
     /// The chat changed: tell the phones if what it waits on did, and stream the thread to the
     /// phones reading it.
     pub(super) fn on_code_changed(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.note_chat_activity(id, cx);
         self.show_handed_plan(id, cx);
         let Some(pane) = self.state.read(cx).pane(id).cloned() else { return };
         // The sidebar's model badge follows the chat's model.

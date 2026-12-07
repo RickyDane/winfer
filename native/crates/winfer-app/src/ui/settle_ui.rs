@@ -1,0 +1,146 @@
+//! Auto-settle: threads nobody has touched for a while move to Settled by themselves. The rules
+//! and the saved times are `winfer_core::settle`; this wires them to the running app: what counts
+//! as activity, the periodic check and the thread menu's Settle / Move out of settled.
+
+use super::threads::{LifecycleBucket, ThreadItem, ThreadKind, ThreadStatus};
+use super::menu::MenuItem;
+use super::*;
+use crate::code::state::now_ms;
+use winfer_core::settle::{self, Candidate};
+
+/// A thread's key in the saved marks.
+pub(super) fn item_key(item: &ThreadItem) -> String {
+    match &item.kind {
+        ThreadKind::Task { task_id, .. } => settle::task_key(task_id),
+        ThreadKind::Pane { pane_id, .. } => settle::pane_key(pane_id),
+    }
+}
+
+impl Root {
+    /// Everything the check needs to know about each listed thread.
+    fn settle_candidates(&self, cx: &App) -> Vec<Candidate> {
+        let s = self.state.read(cx);
+        let focused = s.focused_pane_id.clone();
+        self.threads(cx)
+            .items
+            .iter()
+            .map(|item| {
+                let panes: Vec<&str> = item.id.pane_id().into_iter().chain(item.sub_threads.iter().map(|t| t.pane_id.as_str())).collect();
+                let task = match &item.id {
+                    super::threads::ThreadId::Task(id) => Some(id.as_str()),
+                    _ => None,
+                };
+                let viewed = task.is_some_and(|id| self.home.thread.as_deref() == Some(id))
+                    || focused.as_deref().is_some_and(|f| panes.contains(&f) || task.zip(super::thread_overview::parse_thread_tile_id(f)).is_some_and(|(id, tile)| id == tile));
+                let background = panes.iter().any(|p| self.bg_tasks.get(*p).is_some_and(|t| t.iter().any(|t| t.status == "running")));
+                let active = matches!(item.status, ThreadStatus::Working | ThreadStatus::NeedsYou) || item.summary.working > 0 || item.summary.asks > 0 || background;
+                // Closed by stage already, a shell, or on another machine (no activity time here).
+                let exempt = (item.bucket == LifecycleBucket::Settled && item.settled.is_none()) || item.is_shell() || item.remote_machine.is_some();
+                Candidate { key: item_key(item), exempt, active, viewed }
+            })
+            .collect()
+    }
+
+    /// Settles what has been quiet long enough. Runs at launch and every few minutes, never while
+    /// drawing.
+    pub(super) fn auto_settle_sweep(&mut self, cx: &mut Context<Self>) {
+        self.load_home(cx);
+        if !self.home.loaded || !self.state.read(cx).hydrated {
+            return;
+        }
+        let now = now_ms();
+        let candidates = self.settle_candidates(cx);
+        let checked_ago = self.settle_checked.replace(now).map(|at| now.saturating_sub(at));
+        let (enabled, hours) = {
+            let s = self.state.read(cx);
+            (s.auto_settle, s.auto_settle_hours)
+        };
+        let before = self.state.read(cx).thread_marks.clone();
+        let mut after = before.clone();
+        after.sweep(&candidates, now, hours, enabled, checked_ago);
+        if after != before {
+            self.state.update(cx, |s, cx| {
+                s.thread_marks = after;
+                cx.notify();
+            });
+        }
+    }
+
+    /// Once the saved state and the tasks are in: a check shortly after launch, then regularly.
+    pub(super) fn start_auto_settle(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            // Remote machines and chats report in over the first moments.
+            cx.background_executor().timer(Duration::from_secs(20)).await;
+            loop {
+                if this.update(cx, |this, cx| this.auto_settle_sweep(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(settle::CHECK_EVERY_MS)).await;
+            }
+        })
+        .detach();
+    }
+
+    /// The thread a pane belongs to, as a key.
+    fn pane_thread_key(&self, pane: &str) -> String {
+        match super::home_nav::owning_task(&self.home.tasks, pane, None) {
+            Some(task) => settle::task_key(task),
+            None => settle::pane_key(pane),
+        }
+    }
+
+    /// Work or a question in a pane's chat: its thread was touched, and is no longer settled.
+    /// Opening or viewing a chat is not this.
+    pub(super) fn note_chat_activity(&mut self, pane: &str, cx: &mut Context<Self>) {
+        let active = self.chat(pane).is_some_and(|m| {
+            let st = &m.read(cx).state;
+            st.busy || !st.approvals.is_empty()
+        });
+        if active {
+            self.touch_thread(&self.pane_thread_key(pane), cx);
+        }
+    }
+
+    /// Output of a terminal pane.
+    pub(super) fn note_pane_output(&mut self, pane: &str, cx: &mut Context<Self>) {
+        self.touch_thread(&self.pane_thread_key(pane), cx);
+    }
+
+    fn touch_thread(&mut self, key: &str, cx: &mut Context<Self>) {
+        let now = now_ms();
+        if !self.state.read(cx).thread_marks.stale(key, now) {
+            return;
+        }
+        self.state.update(cx, |s, cx| {
+            s.thread_marks.touch(key, now);
+            cx.notify();
+        });
+    }
+
+    /// The thread menu's entry: Settle a live thread, or move a settled one back.
+    pub(super) fn settle_menu_item(&self, item: &ThreadItem) -> Option<MenuItem> {
+        if item.is_shell() || item.remote_machine.is_some() {
+            return None;
+        }
+        let key = item_key(item);
+        if item.settled.is_some() {
+            return Some(MenuItem::run("Move out of settled", move |this, _, cx| this.touch_thread_now(&key, cx)));
+        }
+        (item.bucket != LifecycleBucket::Settled).then(|| {
+            MenuItem::run("Settle", move |this, _, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.thread_marks.settle(&key, now_ms(), false);
+                    cx.notify();
+                });
+            })
+        })
+    }
+
+    fn touch_thread_now(&mut self, key: &str, cx: &mut Context<Self>) {
+        let now = now_ms();
+        self.state.update(cx, |s, cx| {
+            s.thread_marks.touch(key, now);
+            cx.notify();
+        });
+    }
+}

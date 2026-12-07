@@ -167,6 +167,8 @@ pub struct ThreadItem {
     /// Fine-grained status label from `task_row_state` (or `"shell"` / `"ready"` / `"working"`).
     pub status_label: &'static str,
     pub bucket: LifecycleBucket,
+    /// Settled by the user or on its own (apart from a merged or cancelled task).
+    pub settled: Option<winfer_core::settle::Settled>,
     /// Sub-threads of a task (empty for standalone panes).
     pub sub_threads: Vec<SubThread>,
     /// Current subagents of the thread's chats: counted with the sub-threads, but they have no
@@ -437,7 +439,8 @@ fn build_task_item(
     let (row_status, row_label) = task_row_state(task.stage, &statuses, asks, working);
     let status = thread_status_from_row(task.stage, row_status, row_label);
     let status_label = if row_label == "ready" && task.stage == Stage::Merged { "merged" } else { row_label };
-    let bucket = lifecycle_bucket(Some(task.stage), status);
+    let key = winfer_core::settle::task_key(&task.id);
+    let (bucket, settled) = settle_bucket(lifecycle_bucket(Some(task.stage), status), status, state.thread_marks.settled(&key), false);
 
     let mut models: Vec<ThreadModel> = sub_threads.iter().filter(|s| s.provider != "shell").map(|s| s.model.clone()).collect();
     if models.is_empty() {
@@ -473,6 +476,7 @@ fn build_task_item(
         status,
         status_label,
         bucket,
+        settled,
         sub_threads,
         subagents: Vec::new(),
         summary,
@@ -493,7 +497,8 @@ fn build_pane_item(state: &AppState, ws: &crate::model::Workspace, pane: &Pane) 
             AgentStatus::Idle => (ThreadStatus::Idle, "idle"),
         }
     };
-    let bucket = lifecycle_bucket(None, status);
+    let key = winfer_core::settle::pane_key(&pane.id);
+    let (bucket, settled) = settle_bucket(lifecycle_bucket(None, status), status, state.thread_marks.settled(&key), is_shell);
     let branch = pane.worktree.as_ref().map(|w| w.branch.clone());
     let remote_machine = pane.remote.as_ref().map(|r| r.machine.clone());
     ThreadItem {
@@ -512,11 +517,22 @@ fn build_pane_item(state: &AppState, ws: &crate::model::Workspace, pane: &Pane) 
         status,
         status_label,
         bucket,
+        settled,
         sub_threads: Vec::new(),
         subagents: Vec::new(),
         summary: ThreadSummary { elapsed: "live".to_string(), ..Default::default() },
         updated: 0,
     }
+}
+
+/// A thread's bucket with settling applied: a settled thread that works or asks something is
+/// live again (the next check forgets its mark); a shell has nothing to settle.
+fn settle_bucket(bucket: LifecycleBucket, status: ThreadStatus, mark: Option<winfer_core::settle::Settled>, shell: bool) -> (LifecycleBucket, Option<winfer_core::settle::Settled>) {
+    let Some(mark) = mark.filter(|_| !shell && bucket != LifecycleBucket::Settled) else { return (bucket, None) };
+    if matches!(status, ThreadStatus::Working | ThreadStatus::NeedsYou) {
+        return (bucket, None);
+    }
+    (LifecycleBucket::Settled, Some(mark))
 }
 
 /// Pure builder for the unified thread list.
@@ -886,6 +902,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_settled_mark_moves_a_thread_to_settled_unless_it_works_or_asks() {
+        use winfer_core::settle::{Settled, pane_key, task_key};
+        let (mut s, ws1, _) = make_state();
+        let p = s.add_pane("winfer", AddPane { workspace_id: Some(ws1.clone()), ..Default::default() });
+        let sh = s.add_pane("shell", AddPane { workspace_id: Some(ws1.clone()), ..Default::default() });
+        let tasks = vec![task("t1", 1, Some(&ws1), "winfer", TaskMode::Light, Stage::Ready, vec![], 100)];
+        let bucket_of = |s: &AppState, id: ThreadId| {
+            let list = build_threads(s, &tasks, &HashMap::new(), 2000);
+            let item = list.find(&id).map(|i| (i.bucket, i.settled));
+            item.unwrap()
+        };
+        let auto = Some(Settled { auto: true });
+        assert_eq!(bucket_of(&s, ThreadId::Pane(p.clone())).0, LifecycleBucket::Working);
+        s.thread_marks.settle(&pane_key(&p), 0, true);
+        s.thread_marks.settle(&pane_key(&sh), 0, true);
+        s.thread_marks.settle(&task_key("t1"), 0, false);
+        assert_eq!(bucket_of(&s, ThreadId::Pane(p.clone())), (LifecycleBucket::Settled, auto));
+        assert_eq!(bucket_of(&s, ThreadId::Task("t1".into())), (LifecycleBucket::Settled, Some(Settled { auto: false })));
+        assert_eq!(bucket_of(&s, ThreadId::Pane(sh)).1, None, "a shell has nothing to settle");
+        // Working again: back among the live ones at once, before the next check forgets the mark.
+        s.pane_mut(&p).unwrap().status = AgentStatus::Working;
+        assert_eq!(bucket_of(&s, ThreadId::Pane(p.clone())), (LifecycleBucket::Working, None));
+        s.pane_mut(&p).unwrap().status = AgentStatus::NeedsInput;
+        assert_eq!(bucket_of(&s, ThreadId::Pane(p)).0, LifecycleBucket::Working);
+    }
+
     #[::core::prelude::v1::test]
     fn subagents_count_with_the_sub_threads_without_becoming_panes() {
         let row = |status, asks| super::super::thread_view::SubThreadRow { pane_id: String::new(), name: "a".into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None };
@@ -901,6 +944,7 @@ mod tests {
             status: ThreadStatus::Working,
             status_label: "running",
             bucket: LifecycleBucket::Working,
+            settled: None,
             sub_threads: Vec::new(),
             subagents: Vec::new(),
             summary: ThreadSummary { elapsed: "live".into(), ..Default::default() },
