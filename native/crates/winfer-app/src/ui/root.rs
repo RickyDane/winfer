@@ -1592,7 +1592,14 @@ impl Root {
                         tab("tab-overview", IconName::Layers, "Overview".into(), view == View::Overview)
                             .child(div().text_size(px(10.0)).text_color(c.subtle).child(sessions.to_string()))
                             .when(waiting, |d| d.child(div().size_1p5().rounded_full().bg(c.warning)))
-                            .on_click(set(View::Overview)),
+                            .tooltip(crate::ui::code_view::tip(if view == View::Overview {
+                                "Exit Overview (⇧⌘O)"
+                            } else {
+                                "Overview of all threads & panes (⇧⌘O)"
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.execute(Command::View(commands::ViewTarget::Toggle), window, cx);
+                            })),
                     )
                     .when(archived > 0 || view == View::Archive, |d| {
                         d.child(
@@ -2142,7 +2149,7 @@ impl Render for Root {
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)
         };
         let c = theme::colors(&theme_id);
-        let overview_header = (view == View::Overview).then(|| self.render_overview_header(live_count, &c, cx));
+        let overview_header = (view == View::Overview).then(|| self.render_overview_header(&c, cx));
         // Home's opening brief: when the user comes to Home after a while away.
         let home_on = view == View::Home;
         if home_on != self.home.shown {
@@ -2154,7 +2161,7 @@ impl Render for Root {
             }
         }
         let tiles = match view {
-            View::Home => self.render_home(&threads, live_count, &c, window, cx),
+            View::Home => self.render_home(&threads, &c, window, cx),
             View::Archive => self.render_archive(&c, window, cx),
             View::Page(key) => self.render_plugin_page(&key, &c, cx),
             _ => self.render_tiles(tree, zoomed, &threads, &c, window, cx),
@@ -2258,7 +2265,7 @@ impl Render for Root {
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && (this.close_top_layer(window, cx) || this.voice_escape(cx)) {
                     cx.stop_propagation();
-                } else if this.home_back_key(event, cx) || this.overview_back_key(event, cx) {
+                } else if this.home_back_key(event, cx) || this.overview_back_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))

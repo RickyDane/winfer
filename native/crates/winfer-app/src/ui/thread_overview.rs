@@ -3,15 +3,14 @@
 //! overview `LayoutNode` tree so resize, zoom, presets, drag, keyboard focus, and pane numbering
 //! shortcuts keep working seamlessly.
 
-use super::commands::{Command, PaneRef};
+use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, TaskMode};
-use super::home_view::{DEMO_PEER, home_mark, machine_chip, machine_name};
+use super::home_view::{DEMO_PEER, machine_chip, machine_name};
 use super::model_badge::Family;
 use super::review::DiffStats;
 use super::sidebar::monogram_tile;
 use super::thread_view::{
-    BackAction, SubThreadActionKind, compact_option_label, render_model_stack, resolve_back_step, sub_dot_color,
-    visible_sub_threads,
+    SubThreadActionKind, compact_option_label, render_model_stack, sub_dot_color, visible_sub_threads,
 };
 use super::threads::{LifecycleBucket, SubThread, ThreadId, ThreadList, sub_thread_summary};
 use super::*;
@@ -172,6 +171,31 @@ pub fn resolve_tile_surface(
                 OverviewTileSurface::UnreachableRemote
             }
         }
+    }
+}
+
+/// Action taken on `⌘[` or `Esc` while viewing Overview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverviewBackAction {
+    None,
+    /// Step back from an in-tile drilled sub-thread to that tile's Main chat.
+    ToTileMain,
+    /// Leave Overview and return to the previous non-overview view (Home or Workspace).
+    ExitOverview,
+}
+
+/// Resolves `⌘[` / `Esc` back-navigation inside Overview:
+/// - `⌘[` always steps back (drilled sub-thread -> Main -> exit Overview).
+/// - `Esc` only steps back when the active tile's chat is idle (never steals `Esc` from typing,
+///   a running turn, an approval, an open sheet/popup, or a terminal pane).
+pub fn resolve_overview_back(drilled: bool, is_esc: bool, chat_idle: bool) -> OverviewBackAction {
+    if is_esc && !chat_idle {
+        return OverviewBackAction::None;
+    }
+    if drilled {
+        OverviewBackAction::ToTileMain
+    } else {
+        OverviewBackAction::ExitOverview
     }
 }
 
@@ -516,53 +540,89 @@ impl Root {
         }
     }
 
-    /// `⌘[` or idle `Esc` inside a focused Overview thread tile: steps back from a drilled
-    /// sub-thread to Main without stealing `Esc` from an active composer, popup, sheet, or terminal.
-    pub(super) fn overview_back_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    /// Whether the currently focused tile in Overview is idle (no typing, running turn, approval,
+    /// open sheet, or terminal session that owns `Esc`).
+    fn overview_focused_idle(&mut self, cx: &App) -> bool {
+        let Some(focused) = self.state.read(cx).focused_pane_id.clone() else { return true };
+        if let Some(task_id) = parse_thread_tile_id(&focused) {
+            let task_id = task_id.to_string();
+            let Some(task) = self.task(&task_id).cloned() else { return true };
+            let drilled = self.overview_drilled_pane_id(&task, cx);
+            let main = self.overview_main_pane_id_readonly(&task, cx);
+            return match resolve_tile_surface(task.mode, drilled.as_deref(), main.as_deref(), self.home.pending_remote.contains_key(&task_id)) {
+                OverviewTileSurface::ForkOrchestrator => {
+                    let quiet = self.home_model(&task_pane(&task_id)).is_none_or(|m| {
+                        let st = &m.read(cx).state;
+                        !st.busy && st.approvals.is_empty() && st.sheet.is_none()
+                    });
+                    let empty = self
+                        .overview_tile_active_code_view(&task_id, cx)
+                        .is_none_or(|v| v.read(cx).composer_empty(cx));
+                    quiet && empty
+                }
+                OverviewTileSurface::SubThread(pid) | OverviewTileSurface::MainPane(pid) => {
+                    let provider = self.state.read(cx).pane(&pid).map(|p| p.provider.clone()).unwrap_or_default();
+                    if !self.uses_code(&provider, &pid, cx) {
+                        false
+                    } else {
+                        let quiet = self.code_models.get(&pid).is_none_or(|m| {
+                            let st = &m.read(cx).state;
+                            !st.busy && st.approvals.is_empty() && st.sheet.is_none()
+                        });
+                        let empty = self
+                            .overview_tile_active_code_view(&task_id, cx)
+                            .is_none_or(|v| v.read(cx).composer_empty(cx));
+                        quiet && empty
+                    }
+                }
+                _ => true,
+            };
+        }
+        let provider = self.state.read(cx).pane(&focused).map(|p| p.provider.clone()).unwrap_or_default();
+        if !self.uses_code(&provider, &focused, cx) {
+            return false;
+        }
+        let quiet = self.code_models.get(&focused).is_none_or(|m| {
+            let st = &m.read(cx).state;
+            !st.busy && st.approvals.is_empty() && st.sheet.is_none()
+        });
+        let empty = self.code_views.get(&focused).is_none_or(|v| v.read(cx).composer_empty(cx));
+        quiet && empty
+    }
+
+    /// `⌘[` or idle `Esc` in Overview: steps back from a drilled sub-thread to Main, or exits
+    /// Overview back to Home / the previous view without stealing `Esc` from active chat/terminal input.
+    pub(super) fn overview_back_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.state.read(cx).view() != View::Overview || self.menu.is_some() {
             return false;
         }
-        let Some(task_id) = self
-            .state
-            .read(cx)
-            .focused_pane_id
-            .as_deref()
-            .and_then(parse_thread_tile_id)
-            .map(str::to_string)
-        else {
-            return false;
-        };
-        let Some(task) = self.task(&task_id).cloned() else { return false };
-        let Some(drilled_pid) = self.overview_drilled_pane_id(&task, cx) else { return false };
-
         let k = &e.keystroke;
         let cmd_bracket = k.key == "[" && k.modifiers.platform && !k.modifiers.shift && !k.modifiers.alt && !k.modifiers.control;
         let esc = k.key == "escape" && !k.modifiers.modified();
         if !cmd_bracket && !esc {
             return false;
         }
-        let idle = if !esc {
-            true
-        } else {
-            let provider = self.state.read(cx).pane(&drilled_pid).map(|p| p.provider.clone()).unwrap_or_default();
-            if !self.uses_code(&provider, &drilled_pid, cx) {
-                false
-            } else {
-                let quiet = self.code_models.get(&drilled_pid).is_none_or(|m| {
-                    let st = &m.read(cx).state;
-                    !st.busy && st.approvals.is_empty() && st.sheet.is_none()
-                });
-                let empty = self
-                    .overview_tile_active_code_view(&task_id, cx)
-                    .is_none_or(|v| v.read(cx).composer_empty(cx));
-                quiet && empty
+        let drilled_task = self
+            .state
+            .read(cx)
+            .focused_pane_id
+            .as_deref()
+            .and_then(parse_thread_tile_id)
+            .and_then(|tid| self.task(tid).filter(|t| self.overview_drilled_pane_id(t, cx).is_some()).map(|t| t.id.clone()));
+        let idle = !esc || self.overview_focused_idle(cx);
+        match resolve_overview_back(drilled_task.is_some(), esc, idle) {
+            OverviewBackAction::None => false,
+            OverviewBackAction::ToTileMain => {
+                if let Some(tid) = drilled_task {
+                    self.exit_overview_sub_thread(&tid, cx);
+                }
+                true
             }
-        };
-        if resolve_back_step(true, true, esc, idle) == BackAction::ToMain {
-            self.exit_overview_sub_thread(&task_id, cx);
-            return true;
+            OverviewBackAction::ExitOverview => {
+                self.execute(Command::View(ViewTarget::Toggle), window, cx);
+                true
+            }
         }
-        false
     }
 
     /// Returns a `CodeView` for `pane_id` inside an Overview thread tile. When `dual_mounted` is
@@ -587,20 +647,13 @@ impl Root {
         Some(view)
     }
 
-    /// Stage header rendered above the Overview tile grid (matches Home header's `Chat | Overview` switch).
-    pub(super) fn render_overview_header(&self, live_count: usize, c: &Colors, cx: &mut Context<Self>) -> Div {
+    /// Stage header rendered above the Overview tile grid, with a direct back button and layout controls.
+    pub(super) fn render_overview_header(&self, c: &Colors, cx: &mut Context<Self>) -> Div {
         let c = *c;
-        let title = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_1p5()
-            .flex_shrink_0()
-            .text_size(px(13.0))
-            .text_color(c.fg)
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(home_mark(c))
-            .child("Home");
+        let back_label = match &self.thread_ui.prev_non_overview {
+            Some(View::Workspace) => "← Back",
+            _ => "← Home",
+        };
         let ghost = |id: &'static str| {
             div()
                 .id(id)
@@ -615,6 +668,17 @@ impl Root {
                 .cursor_pointer()
                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
         };
+        let title = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_1()
+            .flex_shrink_0()
+            .text_size(px(13.0))
+            .text_color(c.fg)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(Icon::new(IconName::Layers).size(px(13.0)).text_color(c.muted))
+            .child("Overview");
         div()
             .h(px(40.0))
             .mb_2()
@@ -627,8 +691,19 @@ impl Root {
             .border_1()
             .border_color(c.edge)
             .bg(c.panel)
+            .child(
+                ghost("ov-back")
+                    .border_1()
+                    .border_color(c.edge)
+                    .bg(c.app)
+                    .font_weight(FontWeight::MEDIUM)
+                    .tooltip(|window, cx| Tooltip::new("Exit Overview (⇧⌘O, ⌘[, or Esc)").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.execute(Command::View(ViewTarget::Toggle), window, cx);
+                    }))
+                    .child(back_label),
+            )
             .child(title)
-            .child(self.render_home_mode_switch(live_count, c, cx))
             .child(div().flex_1())
             .child(
                 div()
@@ -1698,5 +1773,20 @@ mod tests {
         pane_tiles.insert("p-popped".to_string());
         assert!(pane_is_dual_mounted("p-popped", &pane_tiles));
         assert!(!pane_is_dual_mounted("p-headless", &pane_tiles));
+    }
+
+    #[::core::prelude::v1::test]
+    fn overview_back_key_steps_from_drilled_to_main_then_exits_overview_when_idle() {
+        // Esc while typing/busy/terminal -> never steals Esc.
+        assert_eq!(resolve_overview_back(true, true, false), OverviewBackAction::None);
+        assert_eq!(resolve_overview_back(false, true, false), OverviewBackAction::None);
+
+        // Esc when idle -> drilled steps back to Main; Main exits Overview.
+        assert_eq!(resolve_overview_back(true, true, true), OverviewBackAction::ToTileMain);
+        assert_eq!(resolve_overview_back(false, true, true), OverviewBackAction::ExitOverview);
+
+        // Cmd+[ always steps back regardless of chat busy/typing state.
+        assert_eq!(resolve_overview_back(true, false, false), OverviewBackAction::ToTileMain);
+        assert_eq!(resolve_overview_back(false, false, false), OverviewBackAction::ExitOverview);
     }
 }

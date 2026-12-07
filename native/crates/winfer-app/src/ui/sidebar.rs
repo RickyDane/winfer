@@ -1306,12 +1306,10 @@ impl Root {
         let with_keys = |label: &str, k: Option<String>| k.map_or(label.to_string(), |k| format!("{label} ({k})"));
         let home_tip = with_keys("Home: cross-project orchestrator", keys(Command::View(ViewTarget::Set(View::Home))));
         let new_thread_tip = with_keys("New thread", keys(Command::NewThread { workspace_id: None }));
-        let overview_tip = with_keys("Overview — show all active threads & panes", keys(Command::View(ViewTarget::Toggle)));
         let settings_tip = with_keys("Settings", keys(Command::Settings(None)));
 
         let view = s.view();
         let home_on = view == View::Home && self.home.thread.is_none();
-        let overview_on = view == View::Overview;
         let grouping = ThreadGrouping::read(s);
         let active_ws = s.active_workspace_id.clone();
 
@@ -1411,24 +1409,6 @@ impl Root {
                         this.execute(Command::NewThread { workspace_id: None }, window, cx);
                     }))
                     .child(Icon::new(IconName::Plus).size(px(14.0))),
-            )
-            .child(
-                div()
-                    .id("sidebar-overview-toggle")
-                    .size(px(24.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .when(overview_on, |d| d.bg(c.active).text_color(c.accent))
-                    .when(!overview_on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                    .tooltip(move |window, cx| Tooltip::new(overview_tip.clone()).build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.execute(Command::View(ViewTarget::Toggle), window, cx);
-                    }))
-                    .child(Icon::new(IconName::LayoutGrid).size(px(13.5))),
             );
 
         // Lifecycle mode only: workspace filter chips (`All`, per workspace, `No project`).
@@ -1911,12 +1891,11 @@ impl Root {
             )
     }
 
-    /// The collapsed sidebar: a 60 px icon rail with Home, new thread, overview, quiet views and workspaces.
+    /// The collapsed sidebar: a 60 px icon rail with Home, new thread, quiet views and workspaces.
     pub(super) fn render_sidebar_rail(&mut self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = *c;
         let s = self.state.read(cx);
         let settings_tip = commands::keys_for(&Command::Settings(None), s).map_or("Settings".to_string(), |k| format!("Settings ({k})"));
-        let overview_on = s.view() == View::Overview;
         let review_count = self.open_reviews(cx);
         let rail_button = move |id: SharedString, icon: IconName, tip: String| div().id(id).relative().size(px(36.0)).flex().items_center().justify_center().rounded_md().text_color(c.muted).cursor_pointer()
             .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -1926,13 +1905,6 @@ impl Root {
         let mut top = div().flex().flex_col().items_center().gap_1().pt_2p5().pb_2()
             .child(home_nav)
             .child(rail_button("rail-new-thread".into(), IconName::Plus, "New thread".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::NewThread { workspace_id: None }, window, cx))))
-            .child(
-                rail_button("rail-overview".into(), IconName::LayoutGrid, "Overview".into())
-                    .when(overview_on, |d| d.bg(c.active).text_color(c.accent))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.execute(Command::View(ViewTarget::Toggle), window, cx);
-                    })),
-            )
             .child(rail_button("rail-search".into(), IconName::Search, "Search or jump to…".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Palette(None), window, cx))))
             .child(rail_button("rail-sessions".into(), IconName::Activity, "Sessions".into()).on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Progress, provider: None }, window, cx))));
         top = top.child(rail_button("rail-review".into(), IconName::Inbox, "Review".into())

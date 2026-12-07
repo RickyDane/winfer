@@ -111,10 +111,10 @@ pub(super) fn home_mark(c: Colors) -> Div {
 }
 
 impl Root {
-    pub(super) fn render_home(&mut self, threads: &super::threads::ThreadList, live_count: usize, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_home(&mut self, threads: &super::threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = *c;
         self.load_home(cx);
-        let chat = self.render_home_chat(threads, live_count, c, window, cx);
+        let chat = self.render_home_chat(threads, c, window, cx);
         // The sidebar lists the tasks when it groups by them; the panel only when it doesn't (or is closed).
         let rail = (!self.sidebar_lists_tasks(cx)).then(|| self.render_home_rail(c, cx));
         div().size_full().flex().gap_2().child(chat).children(rail)
@@ -186,7 +186,7 @@ impl Root {
         Refs { tasks, machines, info }
     }
 
-    fn render_home_chat(&mut self, threads: &super::threads::ThreadList, live_count: usize, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_home_chat(&mut self, threads: &super::threads::ThreadList, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(t) = self.home.thread.clone()
             && self.task(&t).is_none()
         {
@@ -229,7 +229,6 @@ impl Root {
             .border_b_1()
             .border_color(c.edge)
             .child(title)
-            .child(self.render_home_mode_switch(live_count, c, cx))
             .children(self.local_badge(c))
             .child(div().flex_1())
             .children(step.map(|s| div().max_w(px(260.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))

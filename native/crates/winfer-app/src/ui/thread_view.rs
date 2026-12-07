@@ -1,9 +1,9 @@
 //! Focused thread view: inline collapsible sub-threads card inside the Main conversation,
 //! breadcrumb navigation ("workspace / Thread title / Sub-thread name" + "← Back to Main"),
-//! inline quick-answer / Approve routing, and the Home header `Chat | Overview` switch.
+//! and inline quick-answer / Approve routing.
 
 use super::answer::Via;
-use super::commands::{Command, PaneRef, ViewTarget};
+use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
 use super::home_nav::{self, Who};
 use super::home_view::machine_chip;
@@ -12,7 +12,7 @@ use super::sidebar::monogram_tile;
 use super::threads::{SubThread, ThreadItem, sub_thread_summary};
 use super::*;
 use crate::code::protocol::{Approval, Cmd, Decision};
-use crate::model::{AgentStatus, View};
+use crate::model::AgentStatus;
 use crate::ui::code_view::{Env, spinner};
 use gpui_kit::component::tooltip::Tooltip;
 use std::hash::{Hash, Hasher};
@@ -658,45 +658,6 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
 }
 
 impl Root {
-    /// Segmented `Chat | Overview · N` switch shared by the Home header and the Overview header.
-    pub(super) fn render_home_mode_switch(&self, live_count: usize, c: Colors, cx: &mut Context<Self>) -> Div {
-        let view = self.state.read(cx).view();
-        let is_ov = view == View::Overview;
-        let ov_label = if live_count > 0 { format!("Overview · {live_count}") } else { "Overview".to_string() };
-        let seg_btn = |id: &'static str, label: String, active: bool| {
-            div()
-                .id(id)
-                .h(px(22.0))
-                .px_2p5()
-                .flex()
-                .items_center()
-                .rounded(px(6.0))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .when(active, |d| d.bg(c.raised).text_color(c.fg))
-                .when(!active, |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
-                .child(label)
-        };
-        let chat_btn = seg_btn("home-mode-chat", "Chat".to_string(), !is_ov).on_click(cx.listener(|this, _, window, cx| {
-            this.open_home_chat(window, cx);
-        }));
-        let ov_btn = seg_btn("home-mode-overview", ov_label, is_ov).on_click(cx.listener(|this, _, window, cx| {
-            this.execute(Command::View(ViewTarget::Set(View::Overview)), window, cx);
-        }));
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
-            .rounded(px(8.0))
-            .bg(c.app)
-            .border_1()
-            .border_color(c.edge)
-            .child(chat_btn)
-            .child(ov_btn)
-    }
-
     /// Computes the inline action for a sub-thread pane using the live approval and ask state.
     pub(super) fn sub_thread_ask_action(&self, pane_id: &str, cx: &App) -> Option<SubThreadActionKind> {
         let approval = self
@@ -1042,14 +1003,6 @@ impl Root {
                         .child("← Back to Main"),
                 )
             })
-            .child(
-                ghost("thread-hdr-overview")
-                    .border_1()
-                    .border_color(c.edge)
-                    .tooltip(|window, cx| Tooltip::new("Show all active threads and shells in Overview").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::View(ViewTarget::Set(View::Overview)), window, cx)))
-                    .child("Overview"),
-            )
             .child(
                 ghost("home-task-more")
                     .px_1()
