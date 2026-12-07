@@ -1157,21 +1157,10 @@ impl Root {
 
         let sep = || div().flex_shrink_0().px_0p5().text_color(c.subtle).child("/");
 
-        let badge: AnyElement = if crumb_data.is_no_project {
-            div()
-                .size(px(16.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.0))
-                .bg(c.hover)
-                .child(Icon::new(IconName::Sparkles).size(px(10.0)).text_color(c.subtle))
-                .into_any_element()
-        } else {
-            monogram_tile(&crumb_data.workspace).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5)).into_any_element()
-        };
         let has_ws = !crumb_data.workspace.is_empty();
+        let badge: Option<AnyElement> = (!crumb_data.is_no_project && has_ws).then(|| {
+            monogram_tile(&crumb_data.workspace).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5)).into_any_element()
+        });
         let task_id_for_crumb = t.id.clone();
         let ws_and_title = if deeper {
             let view = sub_view.clone();
@@ -1197,7 +1186,7 @@ impl Root {
                         this.home_drill(&task_id_for_crumb, Some(None), cx);
                     }
                 }))
-                .child(badge)
+                .children(badge)
                 .when(has_ws, |d| d.child(div().flex_shrink_0().child(crumb_data.workspace.clone())).child(sep()))
                 .child(div().min_w_0().truncate().child(crumb_data.thread_title.clone()))
                 .into_any_element()
@@ -1208,7 +1197,7 @@ impl Root {
                 .gap_1p5()
                 .min_w_0()
                 .px_1p5()
-                .child(badge)
+                .children(badge)
                 .when(has_ws, |d| d.child(div().flex_shrink_0().text_color(c.muted).child(crumb_data.workspace.clone())).child(sep()))
                 .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(crumb_data.thread_title.clone()))
                 .into_any_element()
