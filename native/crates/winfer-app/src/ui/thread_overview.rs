@@ -59,6 +59,20 @@ fn light_task_all_panes_archived(state: &AppState, task: &HomeTask) -> bool {
     found
 }
 
+/// True when a `TaskMode::Remote` task's local mirror stub pane exists and is archived.
+pub(super) fn remote_task_archived(state: &AppState, task: &HomeTask) -> bool {
+    if task.mode != TaskMode::Remote {
+        return false;
+    }
+    let (Some(peer), Some(rpane)) = (task.machine.as_deref(), task.remote_pane.as_deref()) else {
+        return false;
+    };
+    state
+        .all_panes()
+        .find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == rpane))
+        .is_some_and(|p| p.archived)
+}
+
 /// Computes the effective header status for an Overview thread tile:
 /// - When drilled into a sub-thread: that sub-thread pane's own status.
 /// - When on Main: preserves thread-level `NeedsYou` / `Failed` / `Working` (including asking sub-threads).
@@ -90,7 +104,9 @@ pub fn overview_tile_ids(state: &AppState, tasks: &[HomeTask], threads: &ThreadL
     for item in threads.live() {
         match &item.id {
             ThreadId::Task(tid) => {
-                if tasks.iter().find(|t| t.id == *tid).is_some_and(|t| light_task_all_panes_archived(state, t)) {
+                if tasks.iter().find(|t| t.id == *tid).is_some_and(|t| {
+                    light_task_all_panes_archived(state, t) || remote_task_archived(state, t)
+                }) {
                     continue;
                 }
                 let id = thread_tile_id(tid);
@@ -476,7 +492,7 @@ impl Root {
     }
 
     /// Read-only main pane lookup (no lazy remote tile creation) for focus, shortcuts, and interrupt.
-    fn overview_main_pane_id_readonly(&self, task: &HomeTask, cx: &App) -> Option<String> {
+    pub(super) fn overview_main_pane_id_readonly(&self, task: &HomeTask, cx: &App) -> Option<String> {
         let s = self.state.read(cx);
         match task.mode {
             TaskMode::Fork => None,
@@ -796,18 +812,18 @@ impl Root {
         let diff_pane_id = if drilled {
             active_pane
                 .as_ref()
-                .filter(|p| p.remote.is_none() && p.worktree.is_some())
+                .filter(|p| self.pane_has_diff(&p.id, cx))
                 .map(|p| p.id.clone())
         } else {
             active_pane
                 .as_ref()
-                .filter(|p| p.remote.is_none() && p.worktree.is_some())
+                .filter(|p| self.pane_has_diff(&p.id, cx))
                 .map(|p| p.id.clone())
                 .or_else(|| {
                     let s = self.state.read(cx);
                     task.panes.iter().find_map(|pid| {
                         let p = s.pane(pid)?;
-                        (!p.archived && p.remote.is_none() && p.worktree.is_some()).then(|| p.id.clone())
+                        (!p.archived && self.pane_has_diff(&p.id, cx)).then(|| p.id.clone())
                     })
                 })
         };
@@ -1755,5 +1771,61 @@ mod tests {
         s.unarchive_pane(&p_main);
         let threads = build_threads(&s, &tasks, &HashMap::new(), 1_000);
         assert_eq!(overview_tile_ids(&s, &tasks, &threads), vec!["thread:t1"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn adopted_remote_thread_maps_to_thread_tile_and_remote_shell_stays_pane_tile() {
+        let mut s = AppState::new();
+        let rws = s.remote_workspace("peer-1", "rw-1", "home · dane-server");
+        let agent_stub = s.add_pane("winfer", AddPane { workspace_id: Some(rws.clone()), headless: true, ..Default::default() });
+        s.pane_mut(&agent_stub).unwrap().remote = Some(crate::model::RemoteRef {
+            peer: "peer-1".into(),
+            pane: "rp-agent".into(),
+            machine: "dane-server".into(),
+            parent: None,
+            told: None,
+        });
+        let shell_stub = s.add_pane("shell", AddPane { workspace_id: Some(rws), headless: false, ..Default::default() });
+        s.pane_mut(&shell_stub).unwrap().remote = Some(crate::model::RemoteRef {
+            peer: "peer-1".into(),
+            pane: "rp-shell".into(),
+            machine: "dane-server".into(),
+            parent: None,
+            told: None,
+        });
+
+        let mut rt_task = task("t-rem", 1, None, TaskMode::Remote, Stage::Running, vec![]);
+        rt_task.workspace = "dane-server/home".into();
+        rt_task.machine = Some("peer-1".into());
+        rt_task.remote_pane = Some("rp-agent".into());
+        rt_task.managed_by_home = Some(false);
+        let tasks = vec![rt_task];
+
+        let mut runtime = HashMap::new();
+        runtime.insert(
+            "t-rem".into(),
+            super::threads::TaskRuntime {
+                remote_machine: Some("dane-server".into()),
+                remote_status: Some(AgentStatus::Idle),
+                ..Default::default()
+            },
+        );
+        let threads = build_threads(&s, &tasks, &runtime, 1_000);
+        let item = threads.find(&ThreadId::Task("t-rem".into())).expect("adopted remote thread");
+        assert_eq!(item.status, ThreadStatus::Idle, "idle remote session must not spin as running");
+        assert_eq!(item.workspace, "home");
+        assert_eq!(item.remote_machine.as_deref(), Some("dane-server"));
+
+        let tiles = overview_tile_ids(&s, &tasks, &threads);
+        assert!(tiles.contains(&"thread:t-rem".to_string()));
+        assert!(tiles.contains(&shell_stub));
+        assert!(!tiles.contains(&agent_stub), "headless remote agent stub must not also appear as a raw pane tile");
+
+        // Archiving the remote stub hides the remote thread from live Overview tiles.
+        s.archive_pane(&agent_stub);
+        let threads = build_threads(&s, &tasks, &runtime, 1_000);
+        assert!(threads.find(&ThreadId::Task("t-rem".into())).is_none());
+        let tiles_archived = overview_tile_ids(&s, &tasks, &threads);
+        assert!(!tiles_archived.contains(&"thread:t-rem".to_string()));
     }
 }

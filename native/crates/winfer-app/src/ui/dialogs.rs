@@ -69,10 +69,24 @@ impl Loaded {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RemoteDiff {
+    Review { peer: String, review_id: String },
+    Pane { peer: String, pane_id: String },
+}
+
+impl RemoteDiff {
+    fn peer(&self) -> &str {
+        match self {
+            Self::Review { peer, .. } | Self::Pane { peer, .. } => peer,
+        }
+    }
+}
+
 pub struct DiffDialog {
     pane: String,
-    /// A paired server's review (`peer`, its review id): its changes come over Connect.
-    remote: Option<(String, String)>,
+    /// A paired server's review or worktree pane: its changes come over Connect (`review.diff`).
+    remote: Option<RemoteDiff>,
     info: WorktreeInfo,
     /// The loaded changes' files; `None` until they are. The changes themselves are `view`'s.
     files: Option<usize>,
@@ -512,6 +526,28 @@ impl Root {
         )
     }
 
+    /// Returns the worktree branch of a remote pane on `peer` from its mirror, if any.
+    pub(super) fn remote_pane_branch(&self, peer: &str, remote_pane: &str) -> Option<String> {
+        self.connect
+            .mirrors
+            .get(peer)?
+            .panes
+            .iter()
+            .find(|p| p.id == remote_pane)
+            .and_then(|p| p.branch.clone())
+    }
+
+    /// True if `pane_id` has a local worktree or is a remote pane whose mirror reports a branch.
+    pub(super) fn pane_has_diff(&self, pane_id: &str, cx: &App) -> bool {
+        let Some(p) = self.state.read(cx).pane(pane_id) else { return false };
+        if p.worktree.is_some() {
+            return true;
+        }
+        p.remote
+            .as_ref()
+            .is_some_and(|r| self.remote_pane_branch(&r.peer, &r.pane).is_some())
+    }
+
     fn open_diff(&mut self, pane: String, cx: &mut Context<Self>) {
         // `review:‹peer›|‹review›`: a server's review.
         if let Some(id) = pane.strip_prefix("review:") {
@@ -519,12 +555,38 @@ impl Root {
                 return self.update_state(cx, |s| s.diff_pane_id = None);
             };
             let info = WorktreeInfo { path: r.dir.clone(), branch: r.branch.clone().unwrap_or_default(), base: r.base.clone().unwrap_or_default(), ..Default::default() };
-            let remote = r.remote.clone();
+            let remote = r.remote.clone().map(|(peer, review_id)| RemoteDiff::Review { peer, review_id });
             let view = self.new_diff_view(cx);
             self.diff_dialog = Some(DiffDialog { pane, remote, info, files: None, view, ahead: 0, dirty: false, error: None, loading: false });
             return self.reload_diff(cx);
         }
-        let Some(info) = self.state.read(cx).pane(&pane).and_then(|p| p.worktree.clone()) else {
+        let local_pane = self.state.read(cx).pane(&pane).cloned();
+        if let Some(p) = &local_pane
+            && let Some(rem) = &p.remote
+            && let Some(branch) = self.remote_pane_branch(&rem.peer, &rem.pane)
+        {
+            // Prefer an existing remote review (works even on older winferd), else request pane diff.
+            let remote = self
+                .review
+                .reviews
+                .iter()
+                .find(|r| r.pane_id == rem.pane && r.remote.as_ref().is_some_and(|(pr, _)| pr == &rem.peer))
+                .and_then(|r| r.remote.clone())
+                .map(|(peer, review_id)| RemoteDiff::Review { peer, review_id })
+                .unwrap_or_else(|| RemoteDiff::Pane { peer: rem.peer.clone(), pane_id: rem.pane.clone() });
+            let cwd = self
+                .connect
+                .mirrors
+                .get(&rem.peer)
+                .and_then(|m| m.panes.iter().find(|rp| rp.id == rem.pane))
+                .map(|rp| rp.cwd.clone())
+                .unwrap_or_default();
+            let info = WorktreeInfo { path: cwd, branch, base: String::new(), ..Default::default() };
+            let view = self.new_diff_view(cx);
+            self.diff_dialog = Some(DiffDialog { pane, remote: Some(remote), info, files: None, view, ahead: 0, dirty: false, error: None, loading: false });
+            return self.reload_diff(cx);
+        }
+        let Some(info) = local_pane.and_then(|p| p.worktree) else {
             return self.update_state(cx, |s| s.diff_pane_id = None);
         };
         let view = self.new_diff_view(cx);
@@ -543,9 +605,19 @@ impl Root {
         view
     }
 
-    /// A server's `review.diff` (or its failure), for the dialog showing that review.
+    /// A server's `review.diff` (or its failure), for the dialog showing that review or remote pane.
     pub(super) fn on_remote_diff(&mut self, peer: &str, msg: &Value, cx: &mut Context<Self>) {
-        let Some(d) = self.diff_dialog.as_mut().filter(|d| d.remote.as_ref().is_some_and(|(p, r)| p == peer && msg["reviewId"].as_str().is_none_or(|id| id == r))) else { return };
+        let Some(d) = self.diff_dialog.as_mut().filter(|d| {
+            d.remote.as_ref().is_some_and(|r| {
+                r.peer() == peer
+                    && match r {
+                        RemoteDiff::Review { review_id, .. } => msg["reviewId"].as_str().is_none_or(|id| id == review_id),
+                        RemoteDiff::Pane { pane_id, .. } => msg["paneId"].as_str().is_none_or(|id| id == pane_id),
+                    }
+            })
+        }) else {
+            return;
+        };
         if msg["t"] != "review.diff" {
             d.loading = false;
             d.error = Some(msg["error"].as_str().unwrap_or("Couldn't load the changes.").to_string());
@@ -578,8 +650,12 @@ impl Root {
         let Some(dialog) = self.diff_dialog.as_mut() else { return };
         dialog.loading = true;
         dialog.error = None;
-        if let Some((peer, review)) = dialog.remote.clone() {
-            let id = self.connect_request(&peer, serde_json::json!({"t": "review.diff", "reviewId": review}), None);
+        if let Some(remote) = dialog.remote.clone() {
+            let (peer, req) = match remote {
+                RemoteDiff::Review { peer, review_id } => (peer, serde_json::json!({"t": "review.diff", "reviewId": review_id})),
+                RemoteDiff::Pane { peer, pane_id } => (peer, serde_json::json!({"t": "review.diff", "paneId": pane_id})),
+            };
+            let id = self.connect_request(&peer, req, None);
             self.connect.diff_request = Some(id);
             return cx.notify();
         }

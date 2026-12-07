@@ -169,6 +169,10 @@ pub struct HomeTask {
     /// only in tasks saved before this (classified once they load).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed_by_home: Option<bool>,
+    /// True once the user explicitly renamed this thread locally (prevents remote title sync
+    /// from overwriting their custom name).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_name: bool,
 }
 
 impl HomeTask {
@@ -423,7 +427,7 @@ pub(super) fn goal_from_prompt(prompt: &str) -> String {
 }
 
 /// Numbers are reused, so a task's id carries more than its number.
-fn new_task_id(number: u32) -> String {
+pub(super) fn new_task_id(number: u32) -> String {
     crate::model::new_id(&format!("t{number}"))
 }
 
@@ -2528,7 +2532,8 @@ impl Root {
     /// task (the sidebar lists them under "Other agents", and closing it doesn't tidy them away);
     /// else their panes close too. Their worktrees stay either way, uncommitted work included.
     pub(super) fn close_task_with(&mut self, id: &str, keep_agents: bool, cx: &mut Context<Self>) {
-        let panes = self.task(id).map(|t| t.panes.clone()).unwrap_or_default();
+        let task_snapshot = self.task(id).cloned();
+        let panes = task_snapshot.as_ref().map(|t| t.panes.clone()).unwrap_or_default();
         if keep_agents {
             // Out of the task first: cleanup only closes a finished task's own agents.
             if let Some(t) = self.task_mut(id) {
@@ -2545,12 +2550,44 @@ impl Root {
             self.save_home(cx);
             self.reconcile_orphan_headless(cx);
         } else {
-            let local: Vec<String> = {
+            let (local, remote_stubs): (Vec<String>, Vec<(String, String, String)>) = {
                 let s = self.state.read(cx);
-                panes.into_iter().filter(|p| s.pane(p).is_some_and(|p| p.remote.is_none())).collect()
+                let mut local = Vec::new();
+                let mut remote_stubs = Vec::new();
+                for p in &panes {
+                    if let Some(pane) = s.pane(p) {
+                        if let Some(r) = &pane.remote {
+                            remote_stubs.push((pane.id.clone(), r.peer.clone(), r.pane.clone()));
+                        } else {
+                            local.push(pane.id.clone());
+                        }
+                    }
+                }
+                if let Some(t) = &task_snapshot
+                    && t.mode == TaskMode::Remote
+                    && let (Some(peer), Some(rpane)) = (t.machine.as_deref(), t.remote_pane.as_deref())
+                    && !remote_stubs.iter().any(|(_, pr, rp)| pr == peer && rp == rpane)
+                {
+                    let stub_id = s
+                        .all_panes()
+                        .find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == rpane))
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default();
+                    remote_stubs.push((stub_id, peer.to_string(), rpane.to_string()));
+                }
+                (local, remote_stubs)
             };
             for p in local {
                 self.close_pane(&p, cx);
+            }
+            for (stub_id, peer, rpane) in remote_stubs {
+                self.connect.dismissed.insert((peer.clone(), rpane.clone()));
+                if crate::connect::get().is_some_and(|c| c.is_up(&peer)) {
+                    self.remote_action(&peer, &rpane, "pane.close", None, cx);
+                }
+                if !stub_id.is_empty() {
+                    self.close_pane(&stub_id, cx);
+                }
             }
         }
         cx.notify();
@@ -2745,19 +2782,44 @@ impl Root {
         Ok((task, pane))
     }
 
-    /// A new remote Home task started directly from the New Thread dialog on a paired machine.
+    /// A new remote Home task started directly from Welcome, New Thread, or remote workspace `+`
+    /// on a paired machine: honors the user's selected provider, model, effort, worktree, and plain
+    /// prompt (never forces `"role": "task"`, orchestrator model, or `fork_brief` wrapping).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn start_direct_remote_task(&mut self, peer: &str, machine: &str, workspace: &str, provider: &str, prompt: &str, model: Option<String>, effort: Option<String>, cx: &mut Context<Self>) -> Result<HomeTask, String> {
+    pub(super) fn start_direct_remote_task(
+        &mut self,
+        peer: &str,
+        machine: &str,
+        workspace: &str,
+        provider: &str,
+        prompt: &str,
+        worktree: Option<bool>,
+        model: Option<String>,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<HomeTask, String> {
         self.load_home(cx);
         if !crate::connect::get().is_some_and(|c| c.is_up(peer)) {
             return Err(format!("{machine} is offline."));
         }
+        let ws_id = self
+            .connect
+            .mirrors
+            .get(peer)
+            .and_then(|m| {
+                m.workspaces
+                    .iter()
+                    .find(|(id, name)| id == workspace || name == workspace)
+                    .or_else(|| m.workspaces.first())
+                    .map(|(id, _)| id.clone())
+            })
+            .ok_or_else(|| format!("{machine} has no matching workspace “{workspace}”."))?;
         let number = free_number(&self.home.tasks);
         let goal = goal_from_prompt(prompt);
-        let mut task = HomeTask {
+        let task = HomeTask {
             id: new_task_id(number),
             number,
-            goal: goal.clone(),
+            goal,
             workspace: format!("{machine}/{workspace}"),
             machine: Some(peer.to_string()),
             mode: TaskMode::Remote,
@@ -2770,16 +2832,12 @@ impl Root {
             managed_by_home: Some(false),
             ..Default::default()
         };
-        let prefix = format!("{} ·", task.title());
-        task.earlier_panes = self.connect.mirrors.get(peer).map(|m| m.panes.iter().filter(|p| p.title.starts_with(&prefix)).map(|p| p.id.clone()).collect()).unwrap_or_default();
-        let orch_model = home_settings(self.state.read(cx)).task_model;
-        let args = remote_spawn_args(&task, prompt, workspace, orch_model.as_deref());
-        let me = crate::connect::get().map(|c| c.status().name).unwrap_or_default();
-        let call = self.connect_request(peer, json!({"t": "tool.call", "name": "spawn_agent", "args": args, "caller": format!("Home on {me}")}), None);
-        self.home.remote_calls.insert(call, task.id.clone());
+        let msg = direct_remote_pane_new_msg(&ws_id, provider, prompt, worktree, task.model.as_deref(), task.effort.as_deref());
+        let call = self.connect_request(peer, msg, Some(format!("Couldn't start a thread on {machine}")));
+        self.connect.remote_thread_requests.insert(call, task.id.clone());
         self.home.pending_remote.insert(task.id.clone(), Instant::now());
         self.add_task(task.clone(), cx);
-        crate::telemetry::home_task_started("remote", Some("winfer"), orch_model.as_deref());
+        crate::telemetry::home_task_started("remote", Some(provider), task.model.as_deref());
         Ok(task)
     }
 
@@ -2986,9 +3044,54 @@ pub(super) enum Place {
     Remote { peer: String, machine: String, workspace: String },
 }
 
-/// Builds the `spawn_agent` args for a remote Home task.
-/// When `prompt` is empty (a direct new thread with no initial prompt), `"prompt"` is omitted
-/// so the remote orchestrator opens idle without starting a model turn or spending usage.
+/// Maps a remote session's mirror status to the corresponding open `HomeTask::stage`.
+pub(super) fn stage_from_remote_status(status: AgentStatus, current: Option<Stage>) -> Stage {
+    match status {
+        AgentStatus::Working => Stage::Running,
+        AgentStatus::NeedsInput => Stage::NeedsYou,
+        AgentStatus::Error => Stage::Failed,
+        AgentStatus::Done => Stage::Ready,
+        AgentStatus::Idle => match current {
+            Some(Stage::Ready) => Stage::Ready,
+            _ => Stage::Running,
+        },
+    }
+}
+
+/// Builds the `pane.new` request for a direct user-started remote thread (Welcome / `+ New thread` /
+/// remote workspace `+`). Preserves the user's provider, model, effort, worktree, and plain prompt
+/// without adding `"role": "task"` or `fork_brief`.
+pub(super) fn direct_remote_pane_new_msg(
+    workspace_id: &str,
+    provider: &str,
+    prompt: &str,
+    worktree: Option<bool>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Value {
+    let mut msg = json!({
+        "t": "pane.new",
+        "workspaceId": workspace_id,
+        "provider": provider,
+    });
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        msg["text"] = json!(trimmed);
+    }
+    if let Some(wt) = worktree {
+        msg["worktree"] = json!(wt);
+    }
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        msg["model"] = json!(m);
+    }
+    if let Some(e) = effort.map(str::trim).filter(|e| !e.is_empty() && *e != "default") {
+        msg["effort"] = json!(e);
+    }
+    msg
+}
+
+/// Builds the `spawn_agent` args for a Home-orchestrated remote task (`start_task`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn remote_spawn_args(task: &HomeTask, prompt: &str, workspace: &str, orch_model: Option<&str>) -> Value {
     let trimmed = prompt.trim();
     let title = if task.goal.trim().is_empty() {
@@ -3523,7 +3626,7 @@ mod tests {
         assert!(remote_pane_open(&t, None, false), "offline: unknown");
         let mut mirror = Mirror { loaded: true, ..Default::default() };
         assert!(!remote_pane_open(&t, Some(&mirror), false));
-        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, setup: None };
+        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None };
         mirror.panes.push(pane);
         assert!(remote_pane_open(&t, Some(&mirror), false));
         // Not seen yet: found by its title, or still starting.
@@ -3666,6 +3769,7 @@ mod tests {
             branch: None,
             local_only: false,
             head: None,
+            parent: None,
             setup: None,
         };
         assert!(empty.orchestrated_by(&rp));
@@ -3686,5 +3790,40 @@ mod tests {
         assert_eq!(round.goal, "");
         assert_eq!(round.name, "");
         assert_eq!(round.stage, Stage::Running);
+    }
+
+    #[test]
+    fn direct_remote_pane_new_honors_user_selection_without_task_role_or_fork_brief() {
+        use super::{direct_remote_pane_new_msg, stage_from_remote_status};
+        let msg = direct_remote_pane_new_msg(
+            "ws-1",
+            "claude",
+            "Fix the cache race",
+            Some(true),
+            Some("claude/opus"),
+            Some("high"),
+        );
+        assert_eq!(msg["t"], "pane.new");
+        assert_eq!(msg["workspaceId"], "ws-1");
+        assert_eq!(msg["provider"], "claude");
+        assert_eq!(msg["text"], "Fix the cache race");
+        assert_eq!(msg["worktree"], true);
+        assert_eq!(msg["model"], "claude/opus");
+        assert_eq!(msg["effort"], "high");
+        assert!(msg.get("role").is_none(), "direct remote threads must not force role=task");
+
+        // Empty prompt omits text and default effort omits effort.
+        let empty = direct_remote_pane_new_msg("ws-1", "winfer", "   ", Some(false), None, Some("default"));
+        assert!(empty.get("text").is_none());
+        assert!(empty.get("effort").is_none());
+        assert!(empty.get("model").is_none());
+        assert_eq!(empty["worktree"], false);
+
+        // Remote status maps cleanly to open task stages.
+        assert_eq!(stage_from_remote_status(AgentStatus::Working, None), Stage::Running);
+        assert_eq!(stage_from_remote_status(AgentStatus::NeedsInput, None), Stage::NeedsYou);
+        assert_eq!(stage_from_remote_status(AgentStatus::Error, None), Stage::Failed);
+        assert_eq!(stage_from_remote_status(AgentStatus::Done, None), Stage::Ready);
+        assert_eq!(stage_from_remote_status(AgentStatus::Idle, Some(Stage::Ready)), Stage::Ready);
     }
 }

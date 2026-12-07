@@ -817,11 +817,32 @@ impl Root {
                     let name = input.read(cx).value().trim().to_string();
                     this.sidebar.renaming = None;
                     this.focused_view = None;
+                    let remote_target = this.task(&tid).and_then(|t| {
+                        (t.mode == super::home::TaskMode::Remote)
+                            .then(|| t.machine.clone().zip(t.remote_pane.clone()))
+                            .flatten()
+                    });
                     if let Some(t) = this.task_mut(&tid) {
                         t.name = name.clone();
+                        t.custom_name = !name.is_empty();
                         this.save_home(cx);
                     }
-                    if let Some(pid) = main_pane_id.as_deref() {
+                    if let Some((peer, rpane)) = remote_target {
+                        if crate::connect::get().is_some_and(|c| c.is_up(&peer)) {
+                            this.connect_request(&peer, serde_json::json!({"t": "pane.set", "paneId": rpane, "title": name}), None);
+                        }
+                        let stub = this
+                            .state
+                            .read(cx)
+                            .all_panes()
+                            .find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == rpane))
+                            .map(|p| p.id.clone());
+                        if let Some(pid) = stub {
+                            this.update_state(cx, |s| s.rename_pane(&pid, &name));
+                        } else {
+                            cx.notify();
+                        }
+                    } else if let Some(pid) = main_pane_id.as_deref() {
                         let pid = pid.to_string();
                         this.update_state(cx, |s| s.rename_pane(&pid, &name));
                     } else {
@@ -1170,7 +1191,7 @@ impl Root {
                     items.splice(0..1, first);
                     items.push(MenuItem::Separator);
                     items.extend(self.task_menu(&task, None, cx).into_iter().filter(|i| {
-                        !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree") || label.starts_with("Merge ") || label == "Show in its workspace")
+                        !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree") || label.starts_with("Merge ") || label == "Show in its workspace" || label == "Rename…" || label == "Archive thread…")
                     }));
                     items
                 } else {
@@ -1204,8 +1225,9 @@ impl Root {
                         .find(|p| p.status == AgentStatus::NeedsInput)
                         .or_else(|| live_panes.iter().find(|p| p.status == AgentStatus::Working))
                         .or_else(|| live_panes.last())
-                        .map(|p| p.id.as_str());
-                    items.extend(self.task_menu(&task, target, cx));
+                        .map(|p| p.id.clone())
+                        .or_else(|| self.overview_main_pane_id_readonly(&task, cx));
+                    items.extend(self.task_menu(&task, target.as_deref(), cx));
                     items
                 };
                 if !stage.open() {

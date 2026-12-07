@@ -110,6 +110,23 @@ pub(super) fn home_mark(c: Colors) -> Div {
         .text_size(px(8.5)).font_weight(FontWeight::BOLD).text_color(c.accent).child("HM")
 }
 
+/// Formats the main agent label for a `TaskMode::Remote` thread:
+/// `"Orchestrator on {m}"` only when Home-orchestrated (`managed == true`);
+/// for direct/adopted remote threads, uses the agent/provider name (e.g. `"WinferCode on {m}"`).
+pub(super) fn remote_agent_label(managed: bool, agent: &str, machine: Option<&str>) -> String {
+    let base = if managed {
+        "Orchestrator"
+    } else if agent.trim().is_empty() {
+        "Agent"
+    } else {
+        agent.trim()
+    };
+    match machine.filter(|m| !m.is_empty()) {
+        Some(m) => format!("{base} on {m}"),
+        None => base.to_string(),
+    }
+}
+
 impl Root {
     pub(super) fn render_home(&mut self, threads: &super::threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = *c;
@@ -282,10 +299,20 @@ impl Root {
     /// What to call an agent of a task: its pane's name, or "Orchestrator".
     fn agent_label(&self, t: &HomeTask, who: &Who, cx: &App) -> String {
         match who {
-            Who::Pane(_) if t.mode == TaskMode::Remote => match t.machine.as_deref().and_then(machine_name) {
-                Some(m) => format!("Orchestrator on {m}"),
-                None => "Orchestrator".into(),
-            },
+            Who::Pane(id) if t.mode == TaskMode::Remote && !t.panes.iter().any(|p| p == id) => {
+                let s = self.state.read(cx);
+                let agent = s
+                    .pane(id)
+                    .map(|p| s.provider_name(&p.provider))
+                    .or_else(|| t.agent.as_deref().map(|a| s.provider_name(a)))
+                    .unwrap_or_else(|| "Agent".to_string());
+                let machine = t
+                    .machine
+                    .as_deref()
+                    .and_then(machine_name)
+                    .or_else(|| t.workspace.split_once('/').map(|(m, _)| m.to_string()));
+                remote_agent_label(t.managed(), &agent, machine.as_deref())
+            }
             Who::Pane(id) => {
                 let s = self.state.read(cx);
                 s.pane(id).map_or_else(|| "Agent".into(), |p| s.pane_label(p))
@@ -643,9 +670,19 @@ impl Root {
                 let why = match t.mode {
                     TaskMode::Remote if self.home.pending_remote.contains_key(&t.id) => {
                         let machine = t.machine.as_deref().and_then(machine_name).unwrap_or_else(|| "the remote machine".into());
-                        format!("Starting {}'s orchestrator on {machine}…", t.title())
+                        if t.managed() {
+                            format!("Starting {}'s orchestrator on {machine}…", t.title())
+                        } else {
+                            format!("Starting thread on {machine}…")
+                        }
                     }
-                    TaskMode::Remote => format!("{}'s orchestrator isn't reachable: its machine is offline or the pane closed there.", t.title()),
+                    TaskMode::Remote => {
+                        if t.managed() {
+                            format!("{}'s orchestrator isn't reachable: its machine is offline or the pane closed there.", t.title())
+                        } else {
+                            "This remote thread isn't reachable: its machine is offline or the session closed there.".into()
+                        }
+                    }
                     _ => format!("No agent of {} is open anymore.", t.title()),
                 };
                 note(why).into_any_element()
@@ -671,7 +708,7 @@ impl Root {
             }
         }
         let worktree = pane.and_then(|p| p.worktree.as_ref().map(|w| w.path.clone())).or_else(|| t.worktrees.iter().find(|w| std::path::Path::new(w).exists()).cloned());
-        if let Some(p) = pane.filter(|p| p.worktree.is_some()) {
+        if let Some(p) = pane.filter(|p| self.pane_has_diff(&p.id, cx)) {
             items.push(MenuItem::command("Show changes", Command::ShowChanges(PaneRef::Id(p.id.clone()))));
         }
         for (id, label) in super::thread_overview::thread_merge_targets(s, t, shown) {
@@ -679,6 +716,26 @@ impl Root {
         }
         if let Some(path) = worktree {
             items.push(MenuItem::run(if cfg!(target_os = "macos") { "Open worktree in Finder" } else { "Open worktree in Explorer" }, move |_, _, _| super::sidebar::reveal_path(&path)));
+        }
+        if t.stage.open() {
+            let rename_tid = t.id.clone();
+            let main_pid = pane.filter(|p| p.remote.is_none()).map(|p| p.id.clone());
+            items.push(MenuItem::run("Rename…", move |this, window, cx| {
+                this.start_rename_task(&rename_tid, main_pid.clone(), window, cx);
+            }));
+            if let Some(p) = pane {
+                let arch_tid = t.id.clone();
+                let arch_title = super::sidebar::task_row_title(t);
+                let sub_count = t
+                    .panes
+                    .iter()
+                    .filter(|pid| *pid != &p.id && s.pane(pid).is_some_and(|sp| !sp.archived))
+                    .count();
+                let remote_info = p.remote.as_ref().map(|r| (p.id.clone(), r.machine.clone()));
+                items.push(MenuItem::run("Archive thread…", move |this, window, cx| {
+                    this.confirm_archive_thread(&arch_tid, &arch_title, sub_count, remote_info.clone(), window, cx);
+                }));
+            }
         }
         let all = t.clone();
         let n = t.panes.iter().filter(|p| s.pane(p).is_some()).count();
@@ -695,12 +752,23 @@ impl Root {
         }
         if t.stage.open() {
             let id = t.id.clone();
+            let title = super::sidebar::task_row_title(t);
+            let sub_count = t.panes.iter().filter(|pid| Some(pid.as_str()) != shown && s.pane(pid).is_some_and(|p| !p.archived)).count();
             items.push(MenuItem::Separator);
-            let keep = id.clone();
-            items.push(MenuItem::choice("Close task", vec![
-                MenuChoice::new("Remove agents", move |this, _, cx| this.close_task_with(&id, false, cx)).danger().tip("Close the task and its agents' panes (their worktrees stay)"),
-                MenuChoice::new("Keep agents", move |this, _, cx| this.close_task_with(&keep, true, cx)).tip("Close the task; its agents stay, under \"Other agents\""),
-            ]).danger());
+            if t.mode == TaskMode::Remote {
+                items.push(
+                    MenuItem::run("Close thread…", move |this, window, cx| {
+                        this.confirm_close_thread(&id, &title, sub_count, window, cx);
+                    })
+                    .danger(),
+                );
+            } else {
+                let keep = id.clone();
+                items.push(MenuItem::choice("Close task", vec![
+                    MenuChoice::new("Remove agents", move |this, _, cx| this.close_task_with(&id, false, cx)).danger().tip("Close the task and its agents' panes (their worktrees stay)"),
+                    MenuChoice::new("Keep agents", move |this, _, cx| this.close_task_with(&keep, true, cx)).tip("Close the task; its agents stay, under \"Other agents\""),
+                ]).danger());
+            }
         }
         items
     }

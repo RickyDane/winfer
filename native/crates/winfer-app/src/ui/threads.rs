@@ -222,6 +222,8 @@ pub struct TaskRuntime {
     pub remote_machine: Option<String>,
     /// Cached branch reported by a remote task's pane on the paired machine, if any.
     pub remote_branch: Option<String>,
+    /// Live status of a remote task's main pane on the paired machine, if known.
+    pub remote_status: Option<AgentStatus>,
     /// Per-pane thread snapshot from `Root::task_threads`: `(pane_id, name, status, detail, asks)`.
     pub pane_threads: HashMap<String, PaneThreadInfo>,
 }
@@ -439,6 +441,12 @@ fn build_task_item(
         });
     }
 
+    if task.mode == TaskMode::Remote
+        && let Some(rs) = rt.and_then(|r| r.remote_status)
+    {
+        statuses.push(rs);
+    }
+
     let asks = rt.is_some_and(|r| r.asks) || any_sub_asks;
     let working = rt.is_some_and(|r| r.working);
     let (row_status, row_label) = task_row_state(task.stage, &statuses, asks, working);
@@ -476,7 +484,9 @@ fn build_task_item(
         workspace: ws_name,
         title: task_row_title(task),
         branch,
-        remote_machine: rt.and_then(|r| r.remote_machine.clone()),
+        remote_machine: rt
+            .and_then(|r| r.remote_machine.clone())
+            .or_else(|| (task.mode == TaskMode::Remote).then(|| task.workspace.split_once('/').map(|(m, _)| m.to_string())).flatten()),
         models,
         status,
         status_label,
@@ -563,6 +573,9 @@ pub fn build_threads(
             if !seen_tasks.insert(g.task.id.clone()) {
                 continue;
             }
+            if super::thread_overview::remote_task_archived(state, g.task) {
+                continue;
+            }
             // Collect all live panes of this task across workspaces if any spanned workspaces.
             let mut panes = g.panes;
             for pid in &g.task.panes {
@@ -572,12 +585,17 @@ pub fn build_threads(
                     panes.push(extra);
                 }
             }
+            let ws_name = if ws.remote.is_some() {
+                ws.name.rsplit_once(" · ").map_or_else(|| ws.name.clone(), |(n, _)| n.to_string())
+            } else {
+                ws.name.clone()
+            };
             items.push(build_task_item(
                 state,
                 g.task,
                 &panes,
                 Some(ws.id.clone()),
-                ws.name.clone(),
+                ws_name,
                 runtime.get(&g.task.id),
                 now_secs,
             ));
@@ -599,6 +617,9 @@ pub fn build_threads(
     // Open tasks not anchored to any local workspace (remote tasks or removed workspaces).
     for task in tasks_elsewhere(&state.workspaces, tasks) {
         if !seen_tasks.insert(task.id.clone()) {
+            continue;
+        }
+        if super::thread_overview::remote_task_archived(state, task) {
             continue;
         }
         let panes: Vec<&Pane> = task.panes.iter().filter_map(|id| state.pane(id)).filter(|p| !p.archived).collect();
@@ -856,23 +877,31 @@ impl Root {
                     Some((id, PaneThreadInfo { name: th.name, status: th.status, detail: th.sub, asks: th.asks }))
                 })
                 .collect();
-            let orchestrator_model = (t.mode == TaskMode::Fork)
-                .then(|| self.home_model(&task_pane(&t.id)))
-                .flatten()
-                .and_then(|m| {
+            let orchestrator_model = match t.mode {
+                TaskMode::Fork => self.home_model(&task_pane(&t.id)).and_then(|m| {
                     let st = &m.read(cx).state;
                     (!st.model.is_empty()).then(|| st.model.clone())
-                });
+                }),
+                TaskMode::Remote => self
+                    .overview_main_pane_id_readonly(t, cx)
+                    .and_then(|pid| self.code_models.get(&pid))
+                    .and_then(|m| {
+                        let st = &m.read(cx).state;
+                        (!st.model.is_empty()).then(|| st.model.clone())
+                    }),
+                TaskMode::Light => None,
+            };
             let remote_machine = t.machine.as_deref().and_then(super::home_view::machine_name);
-            let remote_branch = t.machine.as_deref().and_then(|peer| {
+            let remote_mirror_pane = t.machine.as_deref().and_then(|peer| {
                 self.connect
                     .mirrors
                     .get(peer)?
                     .panes
                     .iter()
                     .find(|p| t.orchestrated_by(p))
-                    .and_then(|p| p.branch.clone().or_else(|| p.head.clone()))
             });
+            let remote_branch = remote_mirror_pane.and_then(|p| p.branch.clone().or_else(|| p.head.clone()));
+            let remote_status = remote_mirror_pane.map(|p| p.status);
             runtime.insert(
                 t.id.clone(),
                 TaskRuntime {
@@ -881,6 +910,7 @@ impl Root {
                     orchestrator_model,
                     remote_machine,
                     remote_branch,
+                    remote_status,
                     pane_threads,
                 },
             );
@@ -895,6 +925,14 @@ impl Root {
             if let ThreadKind::Task { task_id, mode: TaskMode::Fork, .. } = &item.kind {
                 let pane = task_pane(task_id);
                 chats.extend(self.home_model(&pane).map(|m| (pane, m)));
+            }
+            if let ThreadKind::Task { task_id, mode: TaskMode::Remote, .. } = &item.kind
+                && let Some(task) = self.task(task_id)
+                && let Some(main_pid) = self.overview_main_pane_id_readonly(task, cx)
+                && !chats.iter().any(|(p, _)| p == &main_pid)
+                && let Some(m) = self.code_models.get(&main_pid).cloned()
+            {
+                chats.push((main_pid, m));
             }
             let subagents = chats
                 .iter()

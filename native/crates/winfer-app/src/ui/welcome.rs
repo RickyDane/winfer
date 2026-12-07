@@ -586,11 +586,15 @@ impl Root {
                 self.toast("Remove the attachments first: a thread on another machine can't take them.", cx);
                 return;
             }
-            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, "winfer", &task, None, None, cx) {
+            let model = self.welcome.model.clone();
+            let effort = self.welcome.effort.clone().filter(|e| !e.is_empty() && e != "default");
+            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, &task, Some(true), model, effort, cx) {
                 Ok(started) => {
                     self.clear_welcome_draft(window, cx);
                     self.focused_view = None;
-                    self.thread_ui.pending_code_focus = Some(started.id.clone());
+                    if provider == "winfer" {
+                        self.thread_ui.pending_code_focus = Some(started.id.clone());
+                    }
                     self.home_drill(&started.id, Some(None), cx);
                 }
                 Err(err) => self.toast(err, cx),

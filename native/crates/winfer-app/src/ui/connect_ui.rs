@@ -41,6 +41,8 @@ pub struct RemotePane {
     pub local_only: bool,
     /// The branch checked out in its folder there, when it works without a worktree.
     pub head: Option<String>,
+    /// Parent pane id on that machine when spawned as a sub-agent (additive; None on older servers).
+    pub parent: Option<String>,
     /// Live worktree/agent setup steps reported by winferd (None on older servers).
     pub setup: Option<winfer_core::setup::ThreadSetup>,
 }
@@ -70,6 +72,7 @@ impl RemotePane {
             branch: v["branch"].as_str().map(str::to_string),
             local_only: v["localOnly"] == true,
             head: v["head"].as_str().map(str::to_string),
+            parent: v["parent"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
             setup: serde_json::from_value(v["setup"].clone()).ok(),
         })
     }
@@ -194,6 +197,8 @@ pub(super) struct ConnectClient {
     pending: HashMap<String, String>,
     /// Terminals asked for and not yet answered (request ids): their tile opens here.
     terminal_requests: HashSet<String>,
+    /// Direct remote threads asked for via `pane.new`: request id → local `HomeTask.id`.
+    pub remote_thread_requests: HashMap<String, String>,
     /// Terminals started on a peer (peer, pane), to open once its pane list has them.
     terminal_opens: Vec<(String, String)>,
     /// When each peer last told us its user was at it.
@@ -475,14 +480,29 @@ impl Root {
             .is_some_and(|s| s.caps.iter().any(|c| c == "setup"))
     }
 
-    /// Opens a paired machine's pane as a tile here (or focuses the one already open).
+    /// Opens a paired machine's session: agent sessions open in Focused Thread view as real
+    /// threads (never tiled Workspace view), while shells open as workspace panes.
     pub(super) fn open_remote_pane(&mut self, peer: &str, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_home(cx);
+        let is_shell = self
+            .connect
+            .mirrors
+            .get(peer)
+            .and_then(|m| m.panes.iter().find(|p| p.id == pane_id))
+            .is_some_and(|p| p.provider == "shell");
+        if !is_shell {
+            self.sync_remote_threads(peer, cx);
+            if let Some((task_id, pick)) = self.remote_task_target(peer, pane_id, cx) {
+                self.home_drill(&task_id, Some(pick), cx);
+                return;
+            }
+        }
         let existing = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane_id)).map(|p| p.id.clone());
         if let Some(id) = existing {
             self.execute(Command::Focus(PaneRef::Id(id)), window, cx);
             return;
         }
-        let Some(id) = self.remote_tile(peer, pane_id, cx) else { return };
+        let Some(id) = self.remote_tile_for(peer, pane_id, None, false, false, cx) else { return };
         self.state.update(cx, |s, cx| {
             if s.view() != crate::model::View::Workspace {
                 s.view = Some(crate::model::View::Workspace);
@@ -492,14 +512,40 @@ impl Root {
         });
     }
 
+    /// Resolves `(task_id, pick)` for a remote pane on `peer`: `pick = None` when it is the
+    /// task's Main chat (`remote_pane`), `Some(local_stub_id)` when it is a sub-agent of that task.
+    pub(super) fn remote_task_target(&self, peer: &str, remote_pane_id: &str, cx: &App) -> Option<(String, Option<String>)> {
+        let s = self.state.read(cx);
+        if let Some(task) = self.home.tasks.iter().filter(|t| t.stage.open()).find(|t| {
+            t.mode == super::home::TaskMode::Remote
+                && t.machine.as_deref() == Some(peer)
+                && t.remote_pane.as_deref() == Some(remote_pane_id)
+        }) {
+            return Some((task.id.clone(), None));
+        }
+        let stub_id = s
+            .all_panes()
+            .find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == remote_pane_id))
+            .map(|p| p.id.clone())?;
+        let task_id = super::home_nav::owning_task(&self.home.tasks, &stub_id, Some((peer, remote_pane_id)))?;
+        let task = self.task(task_id)?;
+        if !task.stage.open() {
+            return None;
+        }
+        let pick = (task.remote_pane.as_deref() != Some(remote_pane_id)).then_some(stub_id);
+        Some((task.id.clone(), pick))
+    }
+
     /// The tile showing another machine's pane here, added (without leaving the current view)
-    /// when there's none yet: Home shows a remote task's orchestrator through it.
+    /// when there's none yet: headless by default so remote threads never leak into Workspace
+    /// view unless explicitly popped out or `open_sub_threads_as_panes()` is enabled.
     pub(super) fn remote_tile(&mut self, peer: &str, pane_id: &str, cx: &mut Context<Self>) -> Option<String> {
-        self.remote_tile_for(peer, pane_id, None, false, false, cx)
+        let hidden = !self.state.read(cx).open_sub_threads_as_panes();
+        self.remote_tile_for(peer, pane_id, None, hidden, true, cx)
     }
 
     /// `remote_tile`; with a `parent` (the chat of the thread that started the pane) it's that
-    /// thread's sub-agent. `hidden`: not tiled (a sub-thread of a task). `quiet`: the open
+    /// thread's sub-agent. `hidden`: not tiled (a thread/sub-thread stub). `quiet`: the open
     /// workspace and focus stay as they are (always for a hidden one).
     pub(super) fn remote_tile_for(&mut self, peer: &str, pane_id: &str, parent: Option<&str>, hidden: bool, quiet: bool, cx: &mut Context<Self>) -> Option<String> {
         let existing = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane_id)).map(|p| p.id.clone());
@@ -507,6 +553,8 @@ impl Root {
             return existing;
         }
         let remote = self.connect.mirrors.get(peer).and_then(|m| m.panes.iter().find(|p| p.id == pane_id)).cloned()?;
+        // Remote shells stay tiled workspace panes (matching local shells).
+        let hidden = hidden && remote.provider != "shell";
         let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into());
         let reference = crate::model::RemoteRef { peer: peer.to_string(), pane: pane_id.to_string(), machine: machine.clone(), parent: parent.map(str::to_string), told: None };
         let title = format!("{} · {machine}", remote.title);
@@ -779,6 +827,24 @@ impl Root {
                 {
                     self.toast(done, cx);
                 }
+                if let Some(task_id) = self.connect.remote_thread_requests.remove(id) {
+                    self.home.pending_remote.remove(&task_id);
+                    if msg["ok"] == true
+                        && let Some(rpane) = msg["paneId"].as_str()
+                    {
+                        if let Some(t) = self.task_mut(&task_id) {
+                            t.remote_pane = Some(rpane.to_string());
+                        }
+                        self.save_home(cx);
+                        let hidden = !self.state.read(cx).open_sub_threads_as_panes();
+                        self.remote_tile_for(&peer, rpane, None, hidden, true, cx);
+                        self.sync_remote_threads(&peer, cx);
+                    } else if msg["ok"] != true {
+                        let why = msg["error"].as_str().unwrap_or("Couldn't start remote thread.");
+                        self.set_task(&task_id, Some(super::home::Stage::Failed), Some(why), cx);
+                    }
+                    cx.notify();
+                }
                 if self.connect.terminal_requests.remove(id)
                     && msg["ok"] == true
                     && let Some(pane) = msg["paneId"].as_str()
@@ -944,13 +1010,19 @@ impl Root {
             ("decline", _) => self.remote_action(&peer, &pane, "decline", None, cx),
             ("reply", Some(text)) => self.remote_action(&peer, &pane, "send", Some(text), cx),
             _ => {
-                // Its thread, in front.
-                let stub = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane)).map(|p| p.id.clone());
-                if let Some(id) = stub {
-                    self.update_state(cx, |s| {
-                        s.view = Some(crate::model::View::Workspace);
-                        s.focus_pane(&id);
-                    });
+                // Its thread in Focused Thread view (or Workspace view for a remote shell).
+                self.load_home(cx);
+                self.sync_remote_threads(&peer, cx);
+                if let Some((task_id, pick)) = self.remote_task_target(&peer, &pane, cx) {
+                    self.home_drill(&task_id, Some(pick), cx);
+                } else {
+                    let stub = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane)).map(|p| p.id.clone());
+                    if let Some(id) = stub {
+                        self.update_state(cx, |s| {
+                            s.view = Some(crate::model::View::Workspace);
+                            s.focus_pane(&id);
+                        });
+                    }
                 }
             }
         }
@@ -984,41 +1056,186 @@ impl Root {
         cx.notify();
     }
 
-    /// Every session on a paired machine is a thread here: a stub pane for each live one in its
-    /// mirror, archived with it and gone when the session is. A thread closed here stays closed
-    /// while the session runs.
+    /// Every live non-shell session on a paired machine becomes a real `HomeTask` thread
+    /// (`TaskMode::Remote`, `managed_by_home: Some(false)`) with a headless stub pane; child
+    /// panes (`parent`) attach as hidden sub-agents of their parent's thread; remote shells stay
+    /// standalone workspace panes. Archived/gone status stays in sync while online and is
+    /// preserved while offline.
     pub(super) fn sync_remote_threads(&mut self, peer: &str, cx: &mut Context<Self>) {
+        self.load_home(cx);
         let Some(mirror) = self.connect.mirrors.get(peer).filter(|m| m.loaded).cloned() else { return };
         let up = crate::connect::get().is_some_and(|c| c.is_up(peer));
         let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into());
-        let stubs: Vec<(String, String, bool)> = self.state.read(cx).all_panes()
+        let open_as_panes = self.state.read(cx).open_sub_threads_as_panes();
+        let stubs: Vec<(String, String, bool)> = self
+            .state
+            .read(cx)
+            .all_panes()
             .filter_map(|p| p.remote.as_ref().filter(|r| r.peer == peer).map(|r| (p.id.clone(), r.pane.clone(), p.archived)))
             .collect();
         let dismissed: HashSet<String> = self.connect.dismissed.iter().filter(|(p, _)| p == peer).map(|(_, id)| id.clone()).collect();
-        let plan = plan_remote_threads(&stubs, &mirror.panes, up, &dismissed);
-        for local in &plan.close {
-            self.close_pane(local, cx);
+        let pending: HashSet<String> = self.home.pending_remote.keys().cloned().collect();
+        let plan = plan_remote_sessions(peer, &stubs, &self.home.tasks, &mirror.panes, up, &dismissed, &pending);
+
+        // 1. Clean up tasks whose remote main pane disappeared while online.
+        for tid in &plan.close_tasks {
+            let sub_panes = self.task(tid).map(|t| t.panes.clone()).unwrap_or_default();
+            if self.home.thread.as_deref() == Some(tid.as_str()) {
+                self.home.thread = None;
+            }
+            self.close_task(tid, super::home::Stage::Cancelled, cx);
+            for pid in sub_panes {
+                if self.state.read(cx).pane(&pid).is_some() {
+                    self.close_pane(&pid, cx);
+                }
+            }
         }
+
+        // 2. Clean up stubs whose remote pane disappeared while online.
+        for local in &plan.close_stubs {
+            if self.state.read(cx).pane(local).is_some() {
+                self.close_pane(local, cx);
+            }
+        }
+
+        // 3. Archive / restore / sync stub titles & migrate pre-existing non-headless agent stubs.
         let suffix = format!(" · {machine}");
         self.update_state(cx, |s| {
-            for local in &plan.archive {
+            for local in &plan.archive_stubs {
                 s.archive_pane(local);
             }
-            for local in &plan.restore {
+            for local in &plan.restore_stubs {
                 s.unarchive_pane(local);
             }
-            // Named as the machine names it, unless the user renamed it here.
             for (local, remote, _) in &stubs {
                 let Some(rp) = mirror.panes.iter().find(|p| p.id == *remote) else { continue };
                 let title = format!("{}{suffix}", rp.title);
                 if let Some(p) = s.pane_mut(local).filter(|p| p.custom_title.as_deref().is_some_and(|t| t.ends_with(&suffix) && *t != title)) {
                     p.custom_title = Some(title);
                 }
+                // Migrate legacy non-headless remote agent stubs into headless thread stubs
+                // unless the user explicitly popped them out or prefers tiled sub-threads.
+                if rp.provider != "shell"
+                    && !open_as_panes
+                    && !s.popped_out_panes.contains(local)
+                    && s.pane(local).is_some_and(|p| !p.headless && !p.archived)
+                {
+                    s.fold_back(local);
+                }
             }
         });
         self.connect.dismissed.retain(|(p, id)| p != peer || mirror.panes.iter().any(|m| m.id == *id));
-        for id in &plan.create {
-            self.remote_tile_for(peer, id, None, false, true, cx);
+
+        // 4. Sync existing open TaskMode::Remote tasks with their live mirror pane.
+        let mut tasks_changed = false;
+        for t in &mut self.home.tasks {
+            if t.mode != super::home::TaskMode::Remote || !t.stage.open() || t.machine.as_deref() != Some(peer) {
+                continue;
+            }
+            let Some(rp) = mirror.panes.iter().find(|p| t.orchestrated_by(p)) else { continue };
+            if t.remote_pane.is_none() {
+                t.remote_pane = Some(rp.id.clone());
+                tasks_changed = true;
+            }
+            let ws_label = format!("{machine}/{}", rp.workspace);
+            if t.workspace != ws_label {
+                t.workspace = ws_label;
+                tasks_changed = true;
+            }
+            if t.agent.as_deref() != Some(rp.provider.as_str()) {
+                t.agent = Some(rp.provider.clone());
+                tasks_changed = true;
+            }
+            if !t.custom_name && !t.managed() && t.name != rp.title {
+                t.name = rp.title.clone();
+                tasks_changed = true;
+            }
+            if !rp.archived && !t.managed() {
+                let next_stage = super::home::stage_from_remote_status(rp.status, Some(t.stage));
+                if t.stage != next_stage {
+                    t.stage = next_stage;
+                    t.updated = super::home::now_secs();
+                    tasks_changed = true;
+                }
+            }
+        }
+
+        // 5. Adopt new top-level non-shell remote sessions as real HomeTasks + headless stubs.
+        let hidden = !open_as_panes;
+        for rid in &plan.adopt_tasks {
+            let Some(rp) = mirror.panes.iter().find(|p| p.id == *rid) else { continue };
+            let number = super::home::free_number(&self.home.tasks);
+            let now = super::home::now_secs();
+            let task = super::home::HomeTask {
+                id: super::home::new_task_id(number),
+                number,
+                goal: String::new(),
+                name: rp.title.clone(),
+                workspace: format!("{machine}/{}", rp.workspace),
+                workspace_id: None,
+                machine: Some(peer.to_string()),
+                mode: super::home::TaskMode::Remote,
+                stage: super::home::stage_from_remote_status(rp.status, None),
+                remote_pane: Some(rp.id.clone()),
+                agent: Some(rp.provider.clone()),
+                created: now,
+                updated: now,
+                managed_by_home: Some(false),
+                ..Default::default()
+            };
+            self.home.tasks.push(task);
+            tasks_changed = true;
+            self.remote_tile_for(peer, rid, None, hidden, true, cx);
+        }
+
+        // 6. Ensure existing open remote tasks have their local mirror stub.
+        for rid in &plan.ensure_task_stubs {
+            self.remote_tile_for(peer, rid, None, hidden, true, cx);
+        }
+
+        // 7. Adopt remote child panes (`parent`) as hidden sub-agents of their parent's task.
+        for (child_rid, parent_rid) in &plan.adopt_sub_agents {
+            let parent_task_id = self
+                .home
+                .tasks
+                .iter()
+                .filter(|t| t.stage.open())
+                .find(|t| {
+                    (t.machine.as_deref() == Some(peer) && t.remote_pane.as_deref() == Some(parent_rid.as_str()))
+                        || t.panes.iter().any(|pid| {
+                            self.state
+                                .read(cx)
+                                .pane(pid)
+                                .and_then(|p| p.remote.as_ref())
+                                .is_some_and(|r| r.peer == peer && r.pane == *parent_rid)
+                        })
+                })
+                .map(|t| t.id.clone());
+            if let Some(tid) = parent_task_id {
+                let parent_local = self
+                    .state
+                    .read(cx)
+                    .all_panes()
+                    .find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == *parent_rid))
+                    .map(|p| p.id.clone());
+                if let Some(local_id) = self.remote_tile_for(peer, child_rid, parent_local.as_deref(), hidden, true, cx)
+                    && let Some(t) = self.task_mut(&tid)
+                    && !t.panes.contains(&local_id)
+                {
+                    t.panes.push(local_id);
+                    t.updated = super::home::now_secs();
+                    tasks_changed = true;
+                }
+            }
+        }
+
+        // 8. Standalone remote shells stay tiled workspace panes.
+        for rid in &plan.create_shells {
+            self.remote_tile_for(peer, rid, None, false, true, cx);
+        }
+
+        if tasks_changed {
+            self.save_home(cx);
         }
     }
 
@@ -1027,23 +1244,40 @@ impl Root {
         self.connect.mirrors.get(&remote.peer)?.panes.iter().find(|p| p.id == remote.pane).map(|p| p.archived)
     }
 
-    /// Starts a session on a paired machine, in its first (or given) workspace. A plain
-    /// terminal also opens as a tile here.
+    /// Starts a session on a paired machine, in its first (or given) workspace.
+    /// Non-shell sessions start as real `TaskMode::Remote` threads and open in Focused Thread view;
+    /// plain terminals (`shell`) open as workspace tiles.
     pub(super) fn remote_new_pane(&mut self, peer: &str, workspace: Option<String>, provider: Option<String>, cx: &mut Context<Self>) {
-        let Some(mirror) = self.connect.mirrors.get(peer) else { return };
-        let Some(ws) = workspace.or_else(|| mirror.workspaces.first().map(|w| w.0.clone())) else {
+        let Some(mirror) = self.connect.mirrors.get(peer).cloned() else { return };
+        let Some((ws_id, ws_name)) = workspace
+            .and_then(|id| mirror.workspaces.iter().find(|(w, _)| *w == id).cloned())
+            .or_else(|| mirror.workspaces.first().cloned())
+        else {
             self.toast("That machine has no workspace yet.", cx);
             return;
         };
-        let mut msg = json!({"t": "pane.new", "workspaceId": ws});
         let terminal = provider.as_deref() == Some("shell");
-        if let Some(p) = provider {
-            msg["provider"] = json!(p);
-        }
-        let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
-        let id = self.connect_request(peer, msg, Some(format!("Couldn't start a session on {name}")));
         if terminal {
+            let msg = json!({"t": "pane.new", "workspaceId": ws_id, "provider": "shell"});
+            let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+            let id = self.connect_request(peer, msg, Some(format!("Couldn't start a session on {name}")));
             self.connect.terminal_requests.insert(id);
+            return;
+        }
+        let chosen_provider = provider
+            .filter(|p| !p.is_empty() && p != "default")
+            .or_else(|| mirror.default_provider.clone())
+            .unwrap_or_else(|| "winfer".to_string());
+        let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+        match self.start_direct_remote_task(peer, &machine, &ws_name, &chosen_provider, "", None, None, None, cx) {
+            Ok(task) => {
+                self.focused_view = None;
+                if chosen_provider == "winfer" {
+                    self.thread_ui.pending_code_focus = Some(task.id.clone());
+                }
+                self.home_drill(&task.id, Some(None), cx);
+            }
+            Err(err) => self.toast(err, cx),
         }
     }
 
@@ -2181,7 +2415,8 @@ impl Root {
 
 }
 
-/// What `sync_remote_threads` changes.
+/// What `sync_remote_threads` changes (legacy helper kept for tests).
+#[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ThreadPlan {
     /// Stubs (local ids) of sessions that are gone.
@@ -2194,6 +2429,7 @@ struct ThreadPlan {
 
 /// `stubs`: (local id, pane there, archived here). `up`: only a machine that answers can say a
 /// session is gone. `dismissed`: sessions whose thread was closed here.
+#[cfg(test)]
 fn plan_remote_threads(stubs: &[(String, String, bool)], panes: &[RemotePane], up: bool, dismissed: &HashSet<String>) -> ThreadPlan {
     let mut plan = ThreadPlan::default();
     for (local, remote, archived) in stubs {
@@ -2205,6 +2441,118 @@ fn plan_remote_threads(stubs: &[(String, String, bool)], panes: &[RemotePane], u
         }
     }
     plan.create = panes.iter().filter(|p| !p.archived && !dismissed.contains(&p.id) && !stubs.iter().any(|(_, r, _)| *r == p.id)).map(|p| p.id.clone()).collect();
+    plan
+}
+
+/// Full reconciliation plan for `sync_remote_threads`: adopts live non-shell sessions as real
+/// `TaskMode::Remote` `HomeTask`s, attaches `parent` children as hidden sub-agents, keeps remote
+/// shells as standalone workspace panes, and cleans up gone sessions only while online.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RemoteSessionPlan {
+    close_stubs: Vec<String>,
+    close_tasks: Vec<String>,
+    archive_stubs: Vec<String>,
+    restore_stubs: Vec<String>,
+    create_shells: Vec<String>,
+    adopt_tasks: Vec<String>,
+    adopt_sub_agents: Vec<(String, String)>,
+    ensure_task_stubs: Vec<String>,
+}
+
+fn plan_remote_sessions(
+    peer: &str,
+    stubs: &[(String, String, bool)],
+    tasks: &[super::home::HomeTask],
+    panes: &[RemotePane],
+    up: bool,
+    dismissed: &HashSet<String>,
+    pending_remote: &HashSet<String>,
+) -> RemoteSessionPlan {
+    let mut plan = RemoteSessionPlan::default();
+
+    for (local, remote, archived) in stubs {
+        match panes.iter().find(|p| p.id == *remote) {
+            None if up => plan.close_stubs.push(local.clone()),
+            Some(p) if p.archived && !archived => plan.archive_stubs.push(local.clone()),
+            Some(p) if !p.archived && *archived => plan.restore_stubs.push(local.clone()),
+            _ => {}
+        }
+    }
+
+    let stub_by_remote = |rid: &str| stubs.iter().any(|(_, r, _)| r == rid);
+    let mut owned_remote: HashSet<String> = HashSet::new();
+
+    for t in tasks.iter().filter(|t| t.stage.open()) {
+        // Any sub-agent stub already listed in an open task's panes is owned.
+        for pid in &t.panes {
+            if let Some((_, remote_id, _)) = stubs.iter().find(|(local, _, _)| local == pid) {
+                owned_remote.insert(remote_id.clone());
+            }
+        }
+        if t.mode != super::home::TaskMode::Remote || t.machine.as_deref() != Some(peer) {
+            continue;
+        }
+        if let Some(rid) = t.remote_pane.as_deref() {
+            match panes.iter().find(|p| p.id == rid) {
+                None if up && !pending_remote.contains(&t.id) => {
+                    plan.close_tasks.push(t.id.clone());
+                }
+                Some(rp) => {
+                    owned_remote.insert(rp.id.clone());
+                    if !rp.archived && !stub_by_remote(&rp.id) {
+                        plan.ensure_task_stubs.push(rp.id.clone());
+                    }
+                }
+                None => {
+                    // Offline or pending: keep ownership so nothing duplicates.
+                    owned_remote.insert(rid.to_string());
+                }
+            }
+        } else if let Some(rp) = panes.iter().find(|p| t.orchestrated_by(p)) {
+            owned_remote.insert(rp.id.clone());
+            if !rp.archived && !stub_by_remote(&rp.id) {
+                plan.ensure_task_stubs.push(rp.id.clone());
+            }
+        }
+    }
+
+    // Pass 1: shells -> standalone panes; top-level non-shell sessions -> HomeTask threads.
+    let mut deferred_children: Vec<(String, String)> = Vec::new();
+    for rp in panes.iter().filter(|p| !p.archived && !dismissed.contains(&p.id)) {
+        if rp.provider == "shell" {
+            if !stub_by_remote(&rp.id) {
+                plan.create_shells.push(rp.id.clone());
+            }
+            continue;
+        }
+        if owned_remote.contains(&rp.id) {
+            continue;
+        }
+        if let Some(parent_id) = rp.parent.as_deref().filter(|pid| *pid != rp.id.as_str()) {
+            let parent_is_agent = owned_remote.contains(parent_id)
+                || panes
+                    .iter()
+                    .any(|p| p.id == parent_id && !p.archived && p.provider != "shell" && !dismissed.contains(&p.id));
+            if parent_is_agent {
+                deferred_children.push((rp.id.clone(), parent_id.to_string()));
+                continue;
+            }
+        }
+        owned_remote.insert(rp.id.clone());
+        plan.adopt_tasks.push(rp.id.clone());
+    }
+
+    // Pass 2: attach children whose parent is owned (or just adopted in Pass 1); promote orphans.
+    for (child_id, parent_id) in deferred_children {
+        if owned_remote.contains(&parent_id) {
+            owned_remote.insert(child_id.clone());
+            plan.adopt_sub_agents.push((child_id, parent_id));
+        } else {
+            owned_remote.insert(child_id.clone());
+            plan.adopt_tasks.push(child_id);
+        }
+    }
+
     plan
 }
 
@@ -2536,6 +2884,81 @@ mod tests {
         let after = app.pane_setups.get("local-1").unwrap();
         assert!(!after.collapsed);
         assert!(after.details_open);
+    }
+
+    #[test]
+    fn remote_sessions_adopt_agents_as_tasks_sub_agents_under_parent_and_keep_shells_as_panes() {
+        use super::{RemotePane, RemoteSessionPlan, plan_remote_sessions};
+        use super::super::home::{HomeTask, Stage, TaskMode};
+        use std::collections::HashSet;
+
+        let mk = |id: &str, provider: &str, archived: bool, parent: Option<&str>| {
+            RemotePane::parse(&serde_json::json!({
+                "id": id,
+                "title": format!("Title {id}"),
+                "workspaceId": "w1",
+                "workspace": "home",
+                "provider": provider,
+                "status": "idle",
+                "archived": archived,
+                "parent": parent,
+            }))
+            .unwrap()
+        };
+
+        // Child appears BEFORE parent in mirror.panes: still attaches under parent, shell stays pane.
+        let panes = vec![
+            mk("sub-1", "claude", false, Some("main-1")),
+            mk("main-1", "winfer", false, None),
+            mk("sh-1", "shell", false, None),
+            mk("arch-1", "winfer", true, None),
+            mk("orphan-sub", "codex", false, Some("gone-parent")),
+        ];
+        let none = HashSet::new();
+        let plan = plan_remote_sessions("peer-1", &[], &[], &panes, true, &none, &none);
+        assert_eq!(plan.adopt_tasks, vec!["main-1", "orphan-sub"]);
+        assert_eq!(plan.adopt_sub_agents, vec![("sub-1".to_string(), "main-1".to_string())]);
+        assert_eq!(plan.create_shells, vec!["sh-1"]);
+        assert!(plan.close_tasks.is_empty());
+        assert!(plan.close_stubs.is_empty());
+
+        // Resync / restart idempotency: already-adopted HomeTask + stubs produce no duplicates.
+        let existing_task = HomeTask {
+            id: "t1".into(),
+            number: 1,
+            mode: TaskMode::Remote,
+            stage: Stage::Running,
+            machine: Some("peer-1".into()),
+            remote_pane: Some("main-1".into()),
+            panes: vec!["local-sub-1".into()],
+            managed_by_home: Some(false),
+            ..Default::default()
+        };
+        let stubs = vec![
+            ("local-main-1".into(), "main-1".into(), false),
+            ("local-sub-1".into(), "sub-1".into(), false),
+            ("local-sh-1".into(), "sh-1".into(), false),
+        ];
+        let resync = plan_remote_sessions(
+            "peer-1",
+            &stubs,
+            &[existing_task.clone()],
+            &[panes[0].clone(), panes[1].clone(), panes[2].clone()],
+            true,
+            &none,
+            &none,
+        );
+        assert_eq!(resync, RemoteSessionPlan::default());
+
+        // Offline preservation: empty mirror while offline closes NOTHING.
+        let offline = plan_remote_sessions("peer-1", &stubs, &[existing_task.clone()], &[], false, &none, &none);
+        assert!(offline.close_tasks.is_empty());
+        assert!(offline.close_stubs.is_empty());
+
+        // Online removal: empty mirror while online closes both the adopted task and gone stubs.
+        let online_gone = plan_remote_sessions("peer-1", &stubs, &[existing_task], &[], true, &none, &none);
+        assert_eq!(online_gone.close_tasks, vec!["t1"]);
+        assert_eq!(online_gone.close_stubs, vec!["local-main-1", "local-sub-1", "local-sh-1"]);
     }
 }
 

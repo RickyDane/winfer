@@ -284,13 +284,28 @@ pub fn resolve_back_step(in_thread: bool, drilled_in_sub: bool, is_esc: bool, ch
     if drilled_in_sub { BackAction::ToMain } else { BackAction::ToHome }
 }
 
+/// Strips redundant `{machine}/` prefixes and ` · {machine}` suffixes from a workspace name
+/// when the remote machine chip is shown separately in the header.
+pub fn focused_workspace_label(raw_ws: &str, machine: Option<&str>) -> String {
+    let trimmed = raw_ws.trim();
+    let ws = if let Some(m) = machine.filter(|m| !m.is_empty()) {
+        trimmed
+            .strip_prefix(&format!("{m}/"))
+            .or_else(|| trimmed.strip_suffix(&format!(" · {m}")))
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    ws.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(ws).to_string()
+}
+
 /// Builds the focused thread breadcrumb data (`workspace / Thread title [/ Sub-thread name]`).
 /// `"No project"` chores omit the workspace prefix and set `is_no_project = true`.
 pub fn thread_breadcrumb(workspace: &str, thread_title: &str, drilled_sub: Option<(&str, AgentStatus)>) -> ThreadBreadcrumb {
-    let ws = workspace.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(workspace);
+    let ws = focused_workspace_label(workspace, None);
     let is_no_project = ws.is_empty() || ws == crate::model::NO_PROJECT_LABEL || ws == crate::model::NO_PROJECT_WORKSPACE_ID;
     ThreadBreadcrumb {
-        workspace: if is_no_project { String::new() } else { ws.to_string() },
+        workspace: if is_no_project { String::new() } else { ws },
         is_no_project,
         thread_title: thread_title.to_string(),
         sub_thread: drilled_sub.map(|(n, s)| (n.to_string(), s)),
@@ -1108,15 +1123,22 @@ impl Root {
         } else {
             t.name.trim().to_string()
         };
+        let machine_label = t
+            .machine
+            .as_deref()
+            .and_then(super::home_view::machine_name)
+            .or_else(|| (t.mode == TaskMode::Remote).then(|| t.workspace.split_once('/').map(|(m, _)| m.to_string())).flatten());
         let is_no_project_task = t.workspace_id.as_deref() == Some(crate::model::NO_PROJECT_WORKSPACE_ID)
             || (t.workspace_id.is_none() && t.workspace == crate::model::NO_PROJECT_LABEL);
         let ws_name = if is_no_project_task {
             String::new()
         } else {
-            t.workspace_id
+            let raw = t
+                .workspace_id
                 .as_deref()
                 .and_then(|wid| self.state.read(cx).workspaces.iter().find(|w| w.id == wid && !w.is_no_project()).map(|w| w.name.clone()))
-                .unwrap_or_else(|| t.workspace.clone())
+                .unwrap_or_else(|| t.workspace.clone());
+            focused_workspace_label(&raw, machine_label.as_deref())
         };
         let crumb_data = thread_breadcrumb(&ws_name, &name, drilled_sub);
         let picked = crumb_data.sub_thread.is_some();
@@ -1237,8 +1259,12 @@ impl Root {
         let diff_stat = self.cached_thread_diff(t, cx);
         let diff_pane_id = shown
             .clone()
-            .filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.worktree.is_some()))
-            .or_else(|| t.panes.iter().find(|p| self.state.read(cx).pane(p).is_some_and(|p| p.worktree.is_some())).cloned());
+            .filter(|id| self.pane_has_diff(id, cx))
+            .or_else(|| t.panes.iter().find(|p| self.pane_has_diff(p, cx)).cloned());
+        let remote_diff_btn = (diff_stat.as_ref().is_none_or(|d| d.adds == 0 && d.dels == 0))
+            .then(|| diff_pane_id.clone())
+            .flatten()
+            .filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.remote.is_some()));
 
         let ghost = |id: &'static str| {
             div()
@@ -1270,7 +1296,21 @@ impl Root {
             .child(div().flex_1())
             .children(step.map(|s| div().max_w(px(200.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
             .children(bg_chip)
-            .children(t.machine.as_deref().and_then(super::home_view::machine_name).map(|m| machine_chip(&m, c)))
+            .children(machine_label.as_deref().map(|m| machine_chip(m, c)))
+            .when_some(remote_diff_btn, |d, target| {
+                d.child(
+                    ghost("thread-hdr-remote-diff")
+                        .border_1()
+                        .border_color(c.edge)
+                        .bg(c.raised)
+                        .tooltip(|window, cx| Tooltip::new("Show remote worktree changes").build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.execute(Command::ShowChanges(PaneRef::Id(target.clone())), window, cx);
+                        }))
+                        .child(Icon::new(IconName::GitBranch).size(px(11.5)).text_color(c.muted))
+                        .child("Changes"),
+                )
+            })
             .when_some(diff_stat.filter(|d| d.adds > 0 || d.dels > 0), |d, stats| {
                 let target = diff_pane_id.clone();
                 d.child(
@@ -1304,7 +1344,14 @@ impl Root {
                     .px_1()
                     .tooltip(|window, cx| Tooltip::new("More").build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let items = this.task_menu(&t_more, shown_more.as_deref(), cx);
+                        let mut items = this.task_menu(&t_more, shown_more.as_deref(), cx);
+                        if let Some(settle) = this.task_settle_menu_item(&t_more.id, t_more.stage.open(), cx) {
+                            let insert_at = items
+                                .iter()
+                                .rposition(|i| matches!(i, super::menu::MenuItem::Separator))
+                                .unwrap_or(items.len());
+                            items.insert(insert_at, settle);
+                        }
                         let at = window.mouse_position();
                         this.open_menu(at, None, items, cx);
                     }))
@@ -1672,5 +1719,26 @@ mod tests {
         assert_eq!(sub_threads_state_line(0, 0, 1, 1, 2), ("1 failed".into(), SubStateTone::Failed));
         assert_eq!(sub_threads_state_line(0, 0, 0, 2, 2), ("done".into(), SubStateTone::Done));
         assert_eq!(sub_threads_state_line(0, 0, 0, 0, 2), ("idle".into(), SubStateTone::Idle));
+    }
+
+    #[::core::prelude::v1::test]
+    fn remote_breadcrumb_strips_machine_prefix_and_agent_label_distinguishes_managed() {
+        assert_eq!(focused_workspace_label("dane-server/home", Some("dane-server")), "home");
+        assert_eq!(focused_workspace_label("home · dane-server", Some("dane-server")), "home");
+        assert_eq!(focused_workspace_label("winfer", None), "winfer");
+
+        let crumb = thread_breadcrumb(&focused_workspace_label("dane-server/home", Some("dane-server")), "Fix API", None);
+        assert_eq!(crumb.workspace, "home");
+        assert_eq!(crumb.thread_title, "Fix API");
+
+        assert_eq!(
+            super::home_view::remote_agent_label(true, "WinferCode", Some("dane-server")),
+            "Orchestrator on dane-server"
+        );
+        assert_eq!(
+            super::home_view::remote_agent_label(false, "WinferCode", Some("dane-server")),
+            "WinferCode on dane-server"
+        );
+        assert_eq!(super::home_view::remote_agent_label(false, "Claude Code", None), "Claude Code");
     }
 }

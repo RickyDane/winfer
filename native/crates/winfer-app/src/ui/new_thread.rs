@@ -331,11 +331,13 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if let TargetChoice::Remote(remote) = target_choice {
-            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, "winfer", "", None, None, cx) {
+            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, "", use_worktree, None, None, cx) {
                 Ok(task) => {
                     self.sidebar.new_thread = None;
                     self.focused_view = None;
-                    self.thread_ui.pending_code_focus = Some(task.id.clone());
+                    if provider == "winfer" {
+                        self.thread_ui.pending_code_focus = Some(task.id.clone());
+                    }
                     self.home_drill(&task.id, Some(None), cx);
                 }
                 Err(err) => {

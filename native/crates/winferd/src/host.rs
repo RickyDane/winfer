@@ -330,6 +330,7 @@ impl Host {
             // Its own worktree's branch (none: it works in the project folder).
             "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
             "head": pane.worktree.is_none().then(|| winfer_core::folders::head_branch(&pane.cwd)).flatten(),
+            "parent": pane.parent_pane,
             "setup": s.pane_setups.get(&pane.id),
         })
     }
@@ -654,7 +655,17 @@ impl Host {
             }
             "pane.set" => {
                 let Some(pane) = msg["paneId"].as_str().and_then(|id| self.state.lock().pane(id).cloned()) else { return reply(no("That agent is gone.")) };
+                let title = msg.get("title").and_then(Value::as_str);
                 let (model, effort) = (msg["model"].as_str().filter(|m| !m.is_empty()), msg["effort"].as_str().filter(|e| !e.is_empty()));
+                if let Some(title) = title {
+                    self.state.lock().rename_pane(&pane.id, title);
+                    self.log(&pane, format!("Renamed from {}", client_name(peer)));
+                    self.save();
+                    self.push_changes();
+                    if model.is_none() && effort.is_none() {
+                        return reply(ok());
+                    }
+                }
                 match crate::chats::set(&pane.id, model, effort) {
                     Ok(()) => {
                         let what: Vec<String> = [model.map(|m| winfer_core::code::names::model_name(m, None)), effort.map(|e| format!("{e} effort"))].into_iter().flatten().collect();
@@ -906,15 +917,16 @@ impl Host {
                 (Some("task"), Some(t)) => Some(format!("Task · {t}")),
                 (_, t) => t,
             };
+            let parent_pane = req["parent"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             if wanted == "winfer"
                 && let Some(p) = &prompt
             {
                 // A chat takes its first message as a command once it's up.
-                let id = s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), model, effort, worktree, custom_title, ..Default::default() });
+                let id = s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), model, effort, worktree, custom_title, parent_pane, ..Default::default() });
                 self.first_messages.lock().insert(id.clone(), p.clone());
                 (id, name, ws)
             } else {
-                (s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), prompt, model, effort, worktree, custom_title, ..Default::default() }), name, ws)
+                (s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), prompt, model, effort, worktree, custom_title, parent_pane, ..Default::default() }), name, ws)
             }
         };
         let via = client_name(peer);
@@ -1090,7 +1102,7 @@ impl Host {
             }
             "spawn_agent" => {
                 let ws = spawn_workspace(&self.state.lock(), a["workspace"].as_str())?;
-                let req = json!({"workspaceId": ws, "provider": a["provider"], "text": a["prompt"], "worktree": a["worktree"], "model": a["model"], "effort": a["effort"], "role": a["role"], "title": a["title"]});
+                let req = json!({"workspaceId": ws, "provider": a["provider"], "text": a["prompt"], "worktree": a["worktree"], "model": a["model"], "effort": a["effort"], "role": a["role"], "title": a["title"], "parent": a["parent"]});
                 let r = self.new_pane(&req, "");
                 if r["ok"] != true {
                     return Err(r["error"].as_str().unwrap_or("Couldn't start it.").to_string());
@@ -1312,7 +1324,13 @@ impl Host {
                     None => Err("No such pane. list_panes shows them.".into()),
                 }
             }
-            "spawn_agent" => self.remote_tool("", tool, a),
+            "spawn_agent" => {
+                let mut with_parent = a.clone();
+                if !me.is_empty() && with_parent.get("parent").is_none_or(Value::is_null) {
+                    with_parent["parent"] = json!(me);
+                }
+                self.remote_tool("", tool, &with_parent)
+            }
             // Models: what WinferCode agents here can run, and switching one mid-run.
             "list_models" => {
                 let models = crate::chats::config(me).map(|(_, m)| m).unwrap_or_default();
@@ -1597,6 +1615,24 @@ mod tests {
         assert_eq!(spawn_workspace(&s, None).as_deref(), Ok(api.as_str()));
         assert_eq!(spawn_workspace(&s, Some("api")).as_deref(), Ok(api.as_str()));
         assert!(spawn_workspace(&s, Some(winfer_core::model::NO_PROJECT_LABEL)).is_err());
+    }
+
+    #[test]
+    fn pane_json_includes_parent_pane_and_roundtrips_through_snapshot() {
+        let mut s = AppState::default();
+        let ws = s.workspace_for_folder("/srv/api", "api");
+        let parent = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), worktree: Some(false), ..Default::default() });
+        let child = s.add_pane(
+            "claude",
+            AddPane { workspace_id: Some(ws), worktree: Some(false), parent_pane: Some(parent.clone()), ..Default::default() },
+        );
+        assert!(super::Host::pane_json(&s, s.pane(&parent).unwrap())["parent"].is_null());
+        assert_eq!(super::Host::pane_json(&s, s.pane(&child).unwrap())["parent"], parent);
+
+        let snap = s.snapshot();
+        let mut restored = AppState::default();
+        restored.hydrate(snap);
+        assert_eq!(restored.pane(&child).unwrap().parent_pane.as_deref(), Some(parent.as_str()));
     }
 }
 

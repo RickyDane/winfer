@@ -978,9 +978,9 @@ impl Root {
                 }
             }
             C::ShowChanges(target) => {
-                if let Some(pane) = self.worktree_of(&target, cx) {
+                if let Some(id) = self.resolve_pane(&target, cx).filter(|id| self.pane_has_diff(id, cx)) {
                     self.update_state(cx, |s| {
-                        s.diff_pane_id = Some(pane.id.clone());
+                        s.diff_pane_id = Some(id);
                         s.palette_query = None;
                         s.cheat_sheet_open = false;
                     });

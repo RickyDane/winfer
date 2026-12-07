@@ -119,7 +119,7 @@ impl Root {
 
     /// The thread menu's entry: Settle a live thread, or move a settled one back.
     pub(super) fn settle_menu_item(&self, item: &ThreadItem) -> Option<MenuItem> {
-        if item.is_shell() || item.remote_machine.is_some() {
+        if item.is_shell() {
             return None;
         }
         let key = item_key(item);
@@ -134,6 +134,24 @@ impl Root {
                 });
             })
         })
+    }
+
+    /// Settle / Move out of settled menu item for a task's focused-thread `⋯` menu.
+    pub(super) fn task_settle_menu_item(&self, task_id: &str, open: bool, cx: &App) -> Option<MenuItem> {
+        if !open {
+            return None;
+        }
+        let key = settle::task_key(task_id);
+        if self.state.read(cx).thread_marks.settled(&key).is_some() {
+            Some(MenuItem::run("Move out of settled", move |this, _, cx| this.touch_thread_now(&key, cx)))
+        } else {
+            Some(MenuItem::run("Settle", move |this, _, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.thread_marks.settle(&key, now_ms(), false);
+                    cx.notify();
+                });
+            }))
+        }
     }
 
     fn touch_thread_now(&mut self, key: &str, cx: &mut Context<Self>) {

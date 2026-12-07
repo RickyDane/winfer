@@ -498,6 +498,12 @@ impl Root {
                 }
                 return;
             }
+            if let Some((peer, rpane)) = this.task(&tid).and_then(|t| {
+                (t.mode == TaskMode::Remote).then(|| t.machine.clone().zip(t.remote_pane.clone())).flatten()
+            }) {
+                this.remote_archive(&peer, &rpane, false, cx);
+                return;
+            }
             let live_ids: Vec<(String, String, String)> = {
                 let s = this.state.read(cx);
                 this.task(&tid)

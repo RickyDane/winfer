@@ -272,6 +272,10 @@ pub struct Pane {
     /// workspace and overview tile layouts unless popped out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+    /// Calling pane id when spawned as a sub-agent (used by `winferd` so connected desktops
+    /// adopt child panes into their parent's thread rather than as top-level threads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane: Option<String>,
     #[serde(skip)]
     pub workspace_id: String,
     #[serde(skip)]
@@ -561,13 +565,13 @@ pub struct AppState {
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 36] = [
+const OWNED_UI: [&str; 37] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
     "recentSessions", "paneTasks", "paneSetups", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
-    "headlessPanes", "poppedOutPanes", "paneModels", "diffTree", "autoSettle", "autoSettleHours", "threadMarks",
+    "headlessPanes", "parentPanes", "poppedOutPanes", "paneModels", "diffTree", "autoSettle", "autoSettleHours", "threadMarks",
 ];
 
 #[derive(Clone, Debug)]
@@ -643,6 +647,8 @@ pub struct AddPane {
     pub task_goal: Option<String>,
     /// Start as a headless sub-thread (in `Workspace.panes`, excluded from tile layouts).
     pub headless: bool,
+    /// Calling pane id when spawned as a sub-agent (recorded by `winferd`).
+    pub parent_pane: Option<String>,
 }
 
 impl AppState {
@@ -832,8 +838,10 @@ impl AppState {
             p.local_only |= local.contains(&p.id);
         }
         let mut models: HashMap<String, String> = ui.get("paneModels").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        let mut parents: HashMap<String, String> = ui.get("parentPanes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         for p in workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()) {
             p.current_model = models.remove(&p.id).or(p.current_model.take());
+            p.parent_pane = parents.remove(&p.id).or(p.parent_pane.take());
         }
         let popped_out: Vec<String> = ui.get("poppedOutPanes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         self.popped_out_panes = popped_out
@@ -880,6 +888,7 @@ impl AppState {
             "remoteTiles": self.all_panes().filter_map(|p| Some((p.id.clone(), p.remote.clone()?))).collect::<HashMap<_, _>>(),
             "localOnlyPanes": self.all_panes().filter(|p| p.local_only).map(|p| p.id.clone()).collect::<Vec<_>>(),
             "headlessPanes": self.all_panes().filter(|p| p.headless).map(|p| p.id.clone()).collect::<Vec<_>>(),
+            "parentPanes": self.all_panes().filter_map(|p| Some((p.id.clone(), p.parent_pane.clone()?))).collect::<HashMap<_, _>>(),
             "poppedOutPanes": self.popped_out_panes.iter().filter(|id| self.pane(id).is_some_and(|p| !p.headless && !p.archived)).cloned().collect::<Vec<_>>(),
             "paneModels": self.all_panes().filter_map(|p| Some((p.id.clone(), p.current_model.clone()?))).collect::<HashMap<_, _>>(),
             "remoteWorkspaces": self.workspaces.iter().filter_map(|w| Some((w.id.clone(), w.remote.clone()?))).collect::<HashMap<_, _>>(),
@@ -1235,6 +1244,7 @@ impl AppState {
                 effort: opts.effort,
                 local_only: self.adding_local_only,
                 headless,
+                parent_pane: opts.parent_pane,
                 ..Default::default()
             });
             if !headless {
