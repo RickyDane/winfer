@@ -91,6 +91,16 @@ fn mix_color(base: Hsla, over: Hsla, t: f32) -> Hsla {
     .into()
 }
 
+/// Uniform inset (px) on the top, left, and right edges of the scrollable sidebar list below the
+/// search/filter divider so the first card or section sits equidistant from all three edges.
+const SIDEBAR_LIST_INSET: f32 = 8.0;
+
+/// Extra top spacing above a collapsible section header (`0` for the first section in the list so
+/// the uniform [`SIDEBAR_LIST_INSET`] isn't doubled; `SIDEBAR_LIST_INSET` for subsequent sections).
+fn section_header_top_pad(is_first: bool) -> f32 {
+    if is_first { 0.0 } else { SIDEBAR_LIST_INSET }
+}
+
 /// Background of an opened (or active) card in the sidebar.
 pub(super) fn card_bg(c: Colors) -> Hsla {
     mix_color(c.panel, c.app, 0.68)
@@ -1315,6 +1325,7 @@ impl Root {
     }
 
     /// Collapsible section header (`Ready`, `Working`, `Settled`, `Archived`).
+    #[allow(clippy::too_many_arguments)]
     fn render_section_header(
         &self,
         id: &'static str,
@@ -1323,6 +1334,7 @@ impl Root {
         open: bool,
         persist_key: &'static str,
         default_open: bool,
+        first: bool,
         c: Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1332,7 +1344,7 @@ impl Root {
             .items_center()
             .justify_between()
             .px_1p5()
-            .pt_2()
+            .pt(px(section_header_top_pad(first)))
             .pb(px(3.0))
             .rounded(px(6.0))
             .text_size(px(11.0))
@@ -1588,7 +1600,8 @@ impl Root {
             .children(chips_row);
 
         // Main list: 100% threads in Lifecycle or Workspace mode.
-        let mut body = div().flex().flex_col().gap(px(2.0)).pt_1();
+        let mut body = div().flex().flex_col().gap(px(2.0));
+        let mut has_leading_content = false;
         let expanded_worktrees = expanded_list(s, EXPANDED_WORKTREES);
         let settled_open = searching || section_open(s, "settled", false);
 
@@ -1599,7 +1612,8 @@ impl Root {
                 let working_open = searching || section_open(s, "working", true);
 
                 if !sections.ready.is_empty() {
-                    body = body.child(self.render_section_header("sec-ready", "Ready", sections.ready.len(), ready_open, "ready", true, c, cx));
+                    body = body.child(self.render_section_header("sec-ready", "Ready", sections.ready.len(), ready_open, "ready", true, !has_leading_content, c, cx));
+                    has_leading_content = true;
                     if ready_open {
                         for item in &sections.ready {
                             body = body.child(self.render_thread_row(item, true, c, cx));
@@ -1607,7 +1621,8 @@ impl Root {
                     }
                 }
                 if !sections.working.is_empty() || sections.ready.is_empty() {
-                    body = body.child(self.render_section_header("sec-working", "Working", sections.working.len(), working_open, "working", true, c, cx));
+                    body = body.child(self.render_section_header("sec-working", "Working", sections.working.len(), working_open, "working", true, !has_leading_content, c, cx));
+                    has_leading_content = true;
                     if working_open {
                         if sections.working.is_empty() && sections.ready.is_empty() {
                             body = body.child(
@@ -1622,7 +1637,8 @@ impl Root {
                     }
                 }
                 if !sections.settled.is_empty() {
-                    body = body.child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), settled_open, "settled", false, c, cx));
+                    body = body.child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), settled_open, "settled", false, !has_leading_content, c, cx));
+                    has_leading_content = true;
                     if settled_open {
                         for item in &sections.settled {
                             body = body.child(self.render_thread_row(item, true, c, cx));
@@ -1816,12 +1832,15 @@ impl Root {
                 }
                 if any_live_section {
                     body = body.child(cards);
+                    has_leading_content = true;
                 }
                 if !any_live_section && searching {
                     body = body.child(div().px_2p5().py_3().text_size(px(11.5)).text_color(c.subtle).child("No matching threads"));
+                    has_leading_content = true;
                 }
                 if !settled.is_empty() {
-                    body = body.child(self.render_section_header("sec-settled", "Settled", settled.len(), settled_open, "settled", false, c, cx));
+                    body = body.child(self.render_section_header("sec-settled", "Settled", settled.len(), settled_open, "settled", false, !has_leading_content, c, cx));
+                    has_leading_content = true;
                     if settled_open {
                         for item in &settled {
                             body = body.child(self.render_thread_row(item, true, c, cx));
@@ -1842,7 +1861,7 @@ impl Root {
             (list, searching || section_open(s, "archived", false))
         };
         if !archived.is_empty() {
-            body = body.child(self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, c, cx));
+            body = body.child(self.render_section_header("sec-archived", "Archived", archived.len(), archived_open, "archived", false, !has_leading_content, c, cx));
             if archived_open {
                 for (ws_name, is_no_project, pane, task_number) in &archived {
                     body = body.child(self.render_archived_row(ws_name, *is_no_project, &ArchivedPane { pane, task_number: *task_number }, true, c, cx));
@@ -1865,7 +1884,18 @@ impl Root {
             .border_color(c.edge)
             .bg(c.panel)
             .child(top)
-            .child(div().id("sidebar-list").flex_1().min_h_0().overflow_y_scroll().px_2().pb_3().child(body).children(connected))
+            .child(
+                div()
+                    .id("sidebar-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(SIDEBAR_LIST_INSET))
+                    .pt(px(SIDEBAR_LIST_INSET))
+                    .pb_3()
+                    .child(body)
+                    .children(connected),
+            )
             .child(footer)
     }
 
@@ -2496,5 +2526,13 @@ mod tests {
         assert_eq!(checkout_branch("/Users/me", None), None);
         assert_eq!(thread_subtitle_branch(None, None), None);
         assert_eq!(thread_subtitle_branch(Some("  "), Some("")), None);
+    }
+
+    #[test]
+    fn sidebar_list_top_inset_matches_horizontal_padding_without_doubling_first_section() {
+        use super::{SIDEBAR_LIST_INSET, section_header_top_pad};
+        assert_eq!(SIDEBAR_LIST_INSET, 8.0);
+        assert_eq!(section_header_top_pad(true), 0.0);
+        assert_eq!(section_header_top_pad(false), SIDEBAR_LIST_INSET);
     }
 }
