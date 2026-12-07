@@ -412,7 +412,12 @@ impl Root {
                 Outcome::Later
             }
             // Only orchestrators answer for the user, and only here: it may redraw the dialog.
-            winfer_core::question::ANSWER_AGENT if home.is_some() => Outcome::Done(resolve_any(self.state.read(cx), &ws, &a["pane"]).and_then(|(_, p)| self.answer_pane(&p.id, &a["answers"], &who, window, cx))),
+            winfer_core::question::ANSWER_AGENT if home.is_some() => Outcome::Done(resolve_any(self.state.read(cx), &ws, &a["pane"]).and_then(|(_, p)| {
+                if home == Some(HomePane::Conductor) {
+                    self.conductor_takes_pane(&p.id, cx)?;
+                }
+                self.answer_pane(&p.id, &a["answers"], &who, window, cx)
+            })),
             "ask_user" => {
                 let questions = parse_questions(&a["questions"]);
                 if questions.is_empty() {
@@ -583,6 +588,9 @@ impl Root {
                 {
                     return Err(format!("Not sent: it's waiting on a question, which a message doesn't answer. Answer it with answer_agent (then send the rest), or ask the user.\n\n{}", q.describe()));
                 }
+                if me.id == crate::voice::CONDUCTOR {
+                    self.conductor_takes_pane(&pane.id, cx)?;
+                }
                 let sent = self.send_text(&pane.id, text, a["submit"] != false, cx)?;
                 let target = describe(self.state.read(cx), ws, &pane);
                 let line: String = text.lines().next().unwrap_or("").chars().take(80).collect();
@@ -631,6 +639,10 @@ impl Root {
                     let t = t.to_string();
                     self.home_owns(&me.id, &new_id, cx);
                     self.task_gets_pane(&t, &new_id, cx);
+                } else if self.is_users_pane(&me.id) {
+                    // What the user's own agents start is theirs too.
+                    self.note_direct_pane(&new_id);
+                    self.save_home(cx);
                 }
                 let s = self.state.read(cx);
                 let fresh = s.workspaces.iter().find(|w| w.id == ws.id).cloned().unwrap_or_default();

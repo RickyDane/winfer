@@ -202,6 +202,12 @@ impl Root {
             }
             return true;
         }
+        // A closed pane of the user's own thread: the user hears it, Home doesn't.
+        self.load_home(cx);
+        if self.is_users_pane(&d.owner) {
+            self.spoken_home_event(&d.text, cx);
+            return true;
+        }
         // Home: the owning task's orchestrator while it runs, else the conductor.
         let orchestrator = if home_pane(&d.owner).is_some() && self.home_model(&d.owner).is_some() { d.owner.clone() } else { CONDUCTOR.to_string() };
         if orchestrator == CONDUCTOR && self.conductor(cx).is_err() {

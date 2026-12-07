@@ -28,6 +28,8 @@ use winfer_core::proactive::Level;
 use winfer_core::quota::is_quota_stop;
 use serde::{Deserialize, Serialize};
 use crate::local_tier::{saved_session, set_session};
+#[path = "home_direct.rs"]
+mod direct;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -163,6 +165,10 @@ pub struct HomeTask {
     pub model_note: String,
     pub created: u64,
     pub updated: u64,
+    /// Whether Home's conductor follows it: false for threads the user started themselves; None
+    /// only in tasks saved before this (classified once they load).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_by_home: Option<bool>,
 }
 
 impl HomeTask {
@@ -495,6 +501,8 @@ pub(super) struct Home {
     poked: HashMap<String, Instant>,
     /// Forked tasks whose orchestrator stopped with an error, until it starts again.
     failed_forks: HashSet<String>,
+    /// Panes of threads the user started themselves, also closed ones (kept in `home.direct`).
+    direct: Vec<String>,
     /// Agents stopped at a quota: for how many ticks (told to their orchestrator once).
     stops: HashMap<String, u8>,
     /// What the cards showed at the last tick, to repaint when it changes.
@@ -826,6 +834,16 @@ impl Root {
         self.home.tasks = s.rest.get("home").and_then(|h| serde_json::from_value(h["tasks"].clone()).ok()).unwrap_or_default();
         self.home.models = s.rest.get("home").and_then(|h| serde_json::from_value(h["models"].clone()).ok()).unwrap_or_default();
         self.home.changes = s.rest.get("home").and_then(|h| serde_json::from_value(h["changes"].clone()).ok()).unwrap_or_default();
+        self.home.direct = s.rest.get("home").and_then(|h| serde_json::from_value(h["direct"].clone()).ok()).unwrap_or_default();
+        let mut classified = Vec::new();
+        for t in self.home.tasks.iter_mut().filter(|t| t.managed_by_home.is_none()) {
+            let briefed: Vec<bool> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| p.task_goal.is_some() || p.orchestrator_title.is_some()).collect();
+            let managed = direct::legacy_managed(t, &briefed);
+            t.managed_by_home = Some(managed);
+            if !managed {
+                classified.extend(t.panes.clone());
+            }
+        }
         // Panes that closed while winfer was off.
         let live: HashSet<String> = s.workspaces.iter().flat_map(|w| w.panes.iter().map(|p| p.id.clone())).collect();
         for t in &mut self.home.tasks {
@@ -834,6 +852,9 @@ impl Root {
         // The light tasks' agents: the conductor hears of them again (once it runs).
         if s.view() == View::Home || home_settings(s).open_on_launch {
             self.home.left_at = None;
+        }
+        for p in classified {
+            self.note_direct_pane(&p);
         }
         self.settle_home_tasks(cx);
         self.reconcile_orphan_headless(cx);
@@ -917,12 +938,14 @@ impl Root {
             return;
         }
         let tasks = serde_json::to_value(&self.home.tasks).unwrap_or_default();
+        let direct = serde_json::to_value(&self.home.direct).unwrap_or_default();
         self.update_state(cx, |s| {
             let entry = s.rest.entry("home".to_string()).or_insert_with(|| json!({}));
             if !entry.is_object() {
                 *entry = json!({});
             }
             entry["tasks"] = tasks;
+            entry["direct"] = direct;
         });
         self.mobile_home_status(cx);
     }
@@ -982,7 +1005,7 @@ impl Root {
                 _ => None,
             })
         });
-        let (Some(anchor), Some(t)) = (anchor, self.task(task_id)) else { return };
+        let (Some(anchor), Some(t)) = (anchor, self.task(task_id).filter(|t| t.managed())) else { return };
         let s = self.state.read(cx);
         let live: Vec<_> = t.panes.iter().filter_map(|p| s.pane(p)).filter(|p| p.remote.is_none()).filter_map(|p| p.worktree.as_ref()).collect();
         let mut worktrees: Vec<(String, Option<String>)> = Vec::new();
@@ -1057,7 +1080,7 @@ impl Root {
     /// Agent panes Home's orchestrators follow (they tell the user themselves, through the task).
     pub(super) fn orchestrated_panes(&self) -> HashSet<String> {
         let orchs = self.home.conductor.iter().chain(self.home.forks.values());
-        orchs.flat_map(|o| o.owned.keys().cloned()).chain(self.home.tasks.iter().flat_map(|t| t.panes.iter().cloned())).collect()
+        orchs.flat_map(|o| o.owned.keys().cloned()).chain(direct::reported_panes(&self.home.tasks)).collect()
     }
 
     fn orch_mut(&mut self, pane_id: &str) -> Option<&mut Orch> {
@@ -1142,8 +1165,7 @@ impl Root {
         let model = self.start_orch(CONDUCTOR, cwd, String::new(), chosen, CONDUCTOR_ROLE, resume, cx)?;
         self.sync_home_mentions(cx);
         // Its light tasks' agents: it hears of them again.
-        let panes: Vec<String> = self.home.tasks.iter().filter(|t| t.mode == TaskMode::Light && t.stage.open()).flat_map(|t| t.panes.clone()).collect();
-        for p in panes {
+        for p in direct::conductor_panes(&self.home.tasks) {
             self.home_owns(CONDUCTOR, &p, cx);
         }
         Ok(model)
@@ -1458,6 +1480,11 @@ impl Root {
         let stage = text.trim().strip_prefix("Stage:").and_then(|r| Stage::parse(r.split(['.', '\n', ',']).next().unwrap_or_default()));
         let first: String = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("Stage:")).unwrap_or_default().chars().take(200).collect();
         self.set_task(task_id, stage, (!first.is_empty()).then_some(first.as_str()), cx);
+        // The user's own thread: they hear of it, Home doesn't.
+        if !task.managed() {
+            self.spoken_task_report(&task, text, cx);
+            return;
+        }
         let note = HomeEvent::report(&task.title(), &task.workspace, &text.chars().take(MAX_SPOKEN).collect::<String>()).raw;
         // Home's conductor answers it (and that is spoken); the rewrite only when it can't.
         let home_answers = self.home.conductor.is_some() || self.conductor(cx).is_ok();
@@ -1544,6 +1571,9 @@ impl Root {
         let (status, hidden) = self.state.read(cx).pane(pane_id).map_or((AgentStatus::Idle, false), |p| (p.status, p.local_only));
         // Its answers would go into a cloud orchestrator's chat.
         if hidden && !self.orch(orch_pane).is_some_and(|o| o.local) {
+            return;
+        }
+        if orch_pane == CONDUCTOR && self.is_users_pane(pane_id) {
             return;
         }
         if let Some(o) = self.orch_mut(orch_pane) {
@@ -1795,7 +1825,9 @@ impl Root {
             units.extend(o.owned.keys().map(|id| (id.clone(), CONDUCTOR.to_string())));
         }
         for (task, o) in &self.home.forks {
-            units.push((task_pane(task), CONDUCTOR.to_string()));
+            if self.task(task).is_some_and(HomeTask::managed) {
+                units.push((task_pane(task), CONDUCTOR.to_string()));
+            }
             units.extend(o.owned.keys().map(|id| (id.clone(), task_pane(task))));
         }
         self.home.stops.retain(|id, _| units.iter().any(|(u, _)| u == id));
@@ -1836,22 +1868,26 @@ impl Root {
             let mine = HomeEvent::quota(None, &local, &what).raw;
             let home = HomeEvent::quota(task.as_deref(), &global, &format!("{what} {note}")).raw;
             self.queue_for(&task_pane(&fork), mine, cx);
-            self.queue_for(CONDUCTOR, home, cx);
+            if self.task(&fork).is_some_and(HomeTask::managed) {
+                self.queue_for(CONDUCTOR, home, cx);
+            }
         }
     }
 
     /// Light tasks' cards follow their agent: running while it works, needs-you when it asks.
-    /// (Checking and ready are the conductor's call, through update_task.)
+    /// (Checking and ready are the conductor's call, through update_task, except in the user's
+    /// own threads.)
     fn tick_light_stages(&mut self, cx: &mut Context<Self>) {
         let s = self.state.read(cx);
         let updates: Vec<(String, Stage)> = self
             .home
             .tasks
             .iter()
-            .filter(|t| t.mode == TaskMode::Light && t.stage.open() && t.stage != Stage::Ready)
+            .filter(|t| t.mode == TaskMode::Light && t.stage.open() && (t.stage != Stage::Ready || !t.managed()))
             .filter_map(|t| {
                 let statuses: Vec<AgentStatus> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| p.status).collect();
-                light_stage(t.stage, &statuses).map(|next| (t.id.clone(), next))
+                let next = if t.managed() { light_stage(t.stage, &statuses) } else { direct::direct_stage(t.stage, &statuses) };
+                next.map(|next| (t.id.clone(), next))
             })
             .collect();
         for (id, stage) in updates {
@@ -1895,6 +1931,10 @@ impl Root {
             let Some(what) = what else { continue };
             match what {
                 "finished" => {
+                    // Nobody checks the user's own thread: done is ready.
+                    if !task.managed() {
+                        self.set_task(&task.id, Some(Stage::Ready), None, cx);
+                    }
                     let report = pane.reply.clone().or(pane.message.clone()).unwrap_or_default();
                     if report.trim().is_empty() || report.trim().trim_end_matches('.').eq_ignore_ascii_case(SILENT) {
                         continue;
@@ -1907,7 +1947,9 @@ impl Root {
                     let name = crate::connect::peer_name(&peer).unwrap_or_else(|| "the other machine".into());
                     let detail = pane.request_text.clone().or(pane.message.clone());
                     let event = pane_event(Some(&task), &format!("its orchestrator on {name}"), "winfer", None, other, detail.as_deref());
-                    self.queue_for(CONDUCTOR, event, cx);
+                    if task.managed() {
+                        self.queue_for(CONDUCTOR, event, cx);
+                    }
                 }
             }
         }
@@ -2313,8 +2355,8 @@ impl Root {
         if away.is_some_and(|a| a.elapsed() < Duration::from_secs(20 * 60)) {
             return;
         }
-        let waiting = s.workspaces.iter().flat_map(|w| &w.panes).filter(|p| p.status == AgentStatus::NeedsInput).count();
-        let open_tasks = self.home.tasks.iter().filter(|t| t.stage.open()).count();
+        let waiting = s.workspaces.iter().flat_map(|w| &w.panes).filter(|p| p.status == AgentStatus::NeedsInput && !self.is_users_pane(&p.id)).count();
+        let open_tasks = self.home.tasks.iter().filter(|t| t.stage.open() && t.managed()).count();
         let reviews = self.review.reviews.len();
         if waiting + open_tasks + reviews == 0 {
             return;
@@ -2439,9 +2481,20 @@ impl Root {
             "start_task" if conductor => self.start_task(a, cx),
             "list_models" => Ok(self.models_text(pane_id, cx)),
             "failover_agent" => self.tool_failover(pane_id, a, cx),
-            "set_task_model" => pick(self).and_then(|t| self.set_task_model(&t, a, conductor, cx)),
-            "fork_task" if conductor => pick(self).and_then(|t| self.fork_task(&t.id, a["context"].as_str().unwrap_or_default(), cx)),
-            "task_say" if conductor => pick(self).and_then(|t| self.task_say(&t, a["text"].as_str().unwrap_or_default(), cx)),
+            "set_task_model" => pick(self).and_then(|t| {
+                if conductor {
+                    self.conductor_takes(&t.id, cx)?;
+                }
+                self.set_task_model(&t, a, conductor, cx)
+            }),
+            "fork_task" if conductor => pick(self).and_then(|t| {
+                self.conductor_takes(&t.id, cx)?;
+                self.fork_task(&t.id, a["context"].as_str().unwrap_or_default(), cx)
+            }),
+            "task_say" if conductor => pick(self).and_then(|t| {
+                self.conductor_takes(&t.id, cx)?;
+                self.task_say(&t, a["text"].as_str().unwrap_or_default(), cx)
+            }),
             "close_task" if conductor => pick(self).map(|t| {
                 let stage = if a["stage"] == "cancelled" { Stage::Cancelled } else { Stage::Merged };
                 self.close_task(&t.id, stage, cx);
@@ -2530,7 +2583,9 @@ impl Root {
                 if !agents.is_empty() {
                     line.push_str(&format!(" · agents: {}", agents.join(", ")));
                 }
-                if t.stage.open() {
+                if !t.managed() {
+                    line.push_str(" · the user's own thread: you don't follow it; act on it only if they ask");
+                } else if t.stage.open() {
                     let statuses: Vec<&str> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| super::agent_api::status_name(p.status)).collect();
                     if let Some(note) = reuse_note(&statuses) {
                         line.push_str(&format!(" · {note}"));
@@ -2566,7 +2621,7 @@ impl Root {
         {
             self.check_model(m, effort.as_deref(), cx)?;
         }
-        let mut task = HomeTask { id: new_task_id(number), number, goal: goal.clone(), agent: agent.clone(), model: model.clone(), effort: effort.clone(), model_note: text("reason").unwrap_or_default(), created: now_secs(), updated: now_secs(), ..Default::default() };
+        let mut task = HomeTask { id: new_task_id(number), number, goal: goal.clone(), agent: agent.clone(), model: model.clone(), effort: effort.clone(), model_note: text("reason").unwrap_or_default(), created: now_secs(), updated: now_secs(), managed_by_home: Some(true), ..Default::default() };
         let place = self.find_workspace(target, cx)?;
         if a["new"] != true {
             let ws_name = match &place {
@@ -2578,7 +2633,7 @@ impl Root {
                 .home
                 .tasks
                 .iter()
-                .filter(|t| t.stage.open() && t.workspace == ws_name && topics_overlap(&goal, &format!("{} {}", t.goal, t.summary)))
+                .filter(|t| t.managed() && t.stage.open() && t.workspace == ws_name && topics_overlap(&goal, &format!("{} {}", t.goal, t.summary)))
                 .map(|t| {
                     let idle = t
                         .panes
@@ -2656,8 +2711,8 @@ impl Root {
     }
 
     /// Registers a light task (one agent, in its own worktree unless `worktree` says otherwise) on
-    /// Home and starts that agent in `ws_id`; the pane's id. Home's start_task and the welcome
-    /// screen both start light tasks here.
+    /// Home and starts that agent in `ws_id`; the pane's id. Home's start_task and the user's own
+    /// threads both start here; the conductor follows only the former.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_light_task(&mut self, ws_id: &str, ws_name: &str, task: &mut HomeTask, provider: &str, prompt: &str, worktree: Option<bool>, name: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<String, String> {
         task.workspace = ws_name.to_string();
@@ -2667,6 +2722,9 @@ impl Root {
         let (model, effort) = (task.model.clone(), task.effort.clone());
         let pane = self.spawn_for_task(ws_id, provider, prompt, worktree, model.as_deref(), effort.as_deref(), name, first, task, cx)?;
         task.panes.push(pane.clone());
+        if !task.managed() {
+            self.note_direct_pane(&pane);
+        }
         self.add_task(task.clone(), cx);
         self.home_owns(CONDUCTOR, &pane, cx);
         Ok(pane)
@@ -2678,7 +2736,7 @@ impl Root {
     pub(super) fn start_direct_light_task(&mut self, ws_id: &str, ws_name: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<String>, effort: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
         self.load_home(cx);
         let number = free_number(&self.home.tasks);
-        let mut task = HomeTask { id: new_task_id(number), number, goal: goal_from_prompt(prompt), agent: Some(provider.to_string()), model, effort, created: now_secs(), updated: now_secs(), ..Default::default() };
+        let mut task = HomeTask { id: new_task_id(number), number, goal: goal_from_prompt(prompt), agent: Some(provider.to_string()), model, effort, created: now_secs(), updated: now_secs(), managed_by_home: Some(false), ..Default::default() };
         let pane = self.begin_light_task(ws_id, ws_name, &mut task, provider, prompt, worktree, None, first, cx)?;
         crate::telemetry::home_task_started("light", Some(provider), task.model.as_deref());
         Ok((task, pane))
@@ -2706,6 +2764,7 @@ impl Root {
             effort,
             created: now_secs(),
             updated: now_secs(),
+            managed_by_home: Some(false),
             ..Default::default()
         };
         let prefix = format!("{} ·", task.title());

@@ -1188,6 +1188,9 @@ impl Root {
                     // Refused there, so nothing of it is followed either.
                     && !target.local_only
                 {
+                    if let Err(e) = self.conductor_takes_remote(&peer, &target, cx) {
+                        return Some(ToolOutcome::Done(Err(e)));
+                    }
                     args["pane"] = json!(target.id);
                     self.home.follows.sending(call, &peer, &target);
                 }
