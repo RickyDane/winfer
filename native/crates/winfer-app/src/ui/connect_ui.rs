@@ -622,6 +622,11 @@ impl Root {
                     })
                     .collect();
                 winfer_core::connect_files::set_workspaces(&peer, meta);
+                self.state.update(cx, |s, cx| {
+                    if s.follow_remote_workspace_names(&peer, &workspaces) {
+                        cx.notify();
+                    }
+                });
                 let mirror = Mirror {
                     panes: msg["panes"].as_array().into_iter().flatten().filter_map(RemotePane::parse).collect(),
                     workspaces,

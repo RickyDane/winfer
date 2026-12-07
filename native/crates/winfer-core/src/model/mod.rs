@@ -1063,6 +1063,23 @@ impl AppState {
         id
     }
 
+    /// Follows a rename on the machine itself (`names`: its workspaces' ids and names): they're
+    /// called "name · machine" here. True when one changed.
+    pub fn follow_remote_workspace_names(&mut self, peer: &str, names: &[(String, String)]) -> bool {
+        let mut changed = false;
+        for w in &mut self.workspaces {
+            let Some(r) = w.remote.as_ref().filter(|r| r.peer == peer) else { continue };
+            let Some((_, name)) = names.iter().find(|(id, name)| *id == r.workspace && !name.is_empty()) else { continue };
+            if let Some((old, machine)) = w.name.rsplit_once(" · ")
+                && old != name
+            {
+                w.name = format!("{name} · {machine}");
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// A machine's workspace whose last tile closed goes away.
     fn drop_empty_remote_workspaces(&mut self) {
         let empty: Vec<String> = self.workspaces.iter().filter(|w| w.remote.is_some() && w.panes.iter().all(|p| p.archived)).map(|w| w.id.clone()).collect();

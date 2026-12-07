@@ -2927,7 +2927,41 @@ fn render_space_sky(c: Colors, now: u64) -> AnyElement {
         .into_any_element()
 }
 
+/// The workspace a pane's chat is about, by its name (never its worktree folder's); None
+/// without a project.
+fn pane_project(s: &AppState, pane_id: &str) -> Option<String> {
+    let pane = s.pane(pane_id)?;
+    let ws = s.workspaces.iter().find(|w| w.id == pane.workspace_id && !w.is_no_project())?;
+    // Another machine's workspace is called "name · machine" here.
+    let name = if ws.remote.is_some() { ws.name.rsplit_once(" · ").map_or(ws.name.as_str(), |n| n.0) } else { &ws.name };
+    Some(name.to_string())
+}
+
+/// What a fresh chat asks, and where in it the project's name is.
+fn fresh_question(project: Option<&str>) -> (String, Option<std::ops::Range<usize>>) {
+    const LEAD: &str = "What should we build";
+    match project {
+        Some(name) => (format!("{LEAD} in {name}?"), Some(LEAD.len() + 4..LEAD.len() + 4 + name.len())),
+        None => (format!("{LEAD}?"), None),
+    }
+}
+
 impl CodeView {
+    /// The heading above a fresh chat's composer, the project's name standing out.
+    fn fresh_heading(&self, c: Colors, cx: &App) -> Div {
+        let m = self.model.read(cx);
+        let (text, name) = fresh_question(pane_project(self.app.read(cx), &m.pane_id).as_deref());
+        let w = self.pane_size.width / px(1.0);
+        let lay = welcome_layout(w, self.pane_size.height / px(1.0));
+        let size = if w > 1.0 && w < 300.0 { 13.0 } else if lay.compact { 15.0 } else { 20.0 };
+        let rest = if name.is_some() { c.muted } else { c.fg };
+        let highlight = HighlightStyle { color: Some(c.fg), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+        // Clipped, never over the composer, in a pane with no room for it.
+        div().w_full().min_w_0().min_h_0().overflow_hidden().px_4().pb_3().text_center().text_size(px(size)).font_weight(FontWeight::SEMIBOLD).text_color(rest)
+            .debug_selector(|| "cw-fresh-heading".to_string())
+            .child(StyledText::new(text).with_highlights(name.map(|r| (r, highlight))))
+    }
+
     /// An empty chat: nothing, except that it's starting (why it stopped shows above the
     /// composer). Home's also offers what to ask it.
     fn welcome(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
@@ -4188,6 +4222,7 @@ impl Render for CodeView {
                     canvas(move |_, window, _| super::live_html::end_frame(pane, window.window_handle().window_id()), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
                 })
                 .children(jump))
+            .children(fresh.then(|| self.fresh_heading(c, cx)))
             // The composer and the strips attached to it share the transcript's column.
             .child(div().w_full().flex_shrink_0().flex().justify_center().child(
                 div().w_full().min_w_0().when_some(view_width.max_width(), |d, m| d.max_w(px(m + 16.0))).flex().flex_col()
@@ -4202,8 +4237,13 @@ impl Render for CodeView {
                     .children(dictating)
                     .child(composer),
             ))
-            // Fixed below, so what opens above the composer doesn't move it.
-            .when(fresh, |d| d.child(div().h(relative(0.4)).min_h_0()))
+            // Fixed below, so what opens above the composer doesn't move it. It gives way first
+            // when the pane is short.
+            .when(fresh, |d| {
+                let mut below = div().h(relative(0.4)).min_h_0();
+                below.style().flex_shrink = Some(1000.0);
+                d.child(below)
+            })
             .children(sheet_el)
             .children(preview)
     }
@@ -5028,6 +5068,33 @@ mod tests {
         assert!(list_y(vcx) > top_before, "transcript should scroll up past the group's start: {top_before:?} -> {:?}", list_y(vcx));
     }
 
+    #[test]
+    fn a_fresh_chats_question_names_the_workspace_not_the_worktree() {
+        use super::{fresh_question, pane_project};
+        use crate::model::{AddPane, AppState, WorktreeInfo};
+
+        let mut s = AppState::new();
+        let ws = s.workspace_for_folder("/r/quizzy", "quizzy");
+        let worktree = WorktreeInfo { repo: "/r/quizzy".into(), path: "/wt/quizzy-1".into(), branch: "agent/quizzy-1".into(), base: "main".into() };
+        let pane = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), existing_worktree: Some(worktree), ..Default::default() });
+        let ask = |s: &AppState, id: &str| fresh_question(pane_project(s, id).as_deref());
+        let (text, name) = ask(&s, &pane);
+        assert_eq!(text, "What should we build in quizzy?");
+        assert_eq!(&text[name.unwrap()], "quizzy");
+        s.rename_workspace(&ws, "Quiz App");
+        assert_eq!(ask(&s, &pane).0, "What should we build in Quiz App?");
+
+        let theirs = s.remote_workspace("peer", "w1", "api · box");
+        let remote = s.add_pane("winfer", AddPane { workspace_id: Some(theirs), ..Default::default() });
+        assert_eq!(ask(&s, &remote).0, "What should we build in api?");
+        assert!(s.follow_remote_workspace_names("peer", &[("w1".into(), "backend".into())]));
+        assert_eq!(ask(&s, &remote).0, "What should we build in backend?");
+
+        let none = s.ensure_no_project_workspace();
+        let chore = s.add_pane("winfer", AddPane { workspace_id: Some(none), ..Default::default() });
+        assert_eq!(ask(&s, &chore), ("What should we build?".to_string(), None));
+    }
+
     #[gpui_kit::test]
     fn a_fresh_chat_has_its_composer_in_the_middle_until_something_is_said(cx: &mut gpui_kit::TestAppContext) {
         use super::CodeView;
@@ -5054,6 +5121,8 @@ mod tests {
         let fresh = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
         let middle = fresh.top() + fresh.size.height / 2.0;
         assert!(middle > height * 0.3 && middle < height * 0.65, "centered: {fresh:?} in {height:?}");
+        let heading = vcx.debug_bounds("cw-fresh-heading").expect("heading rendered");
+        assert!(heading.size.height > gpui_kit::px(0.0) && heading.bottom() <= fresh.top(), "above the composer: {heading:?} / {fresh:?}");
 
         view.update(vcx, |v, cx| {
             v.model.update(cx, |m, cx| {
@@ -5065,6 +5134,7 @@ mod tests {
         draw(vcx);
         let docked = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
         assert!(docked.bottom() > height - gpui_kit::px(40.0), "docked: {docked:?} in {height:?}");
+        assert!(vcx.debug_bounds("cw-fresh-heading").is_none(), "gone once something is said");
     }
 
     #[gpui_kit::test]
