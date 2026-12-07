@@ -92,7 +92,7 @@ fn order(ws: &Workspace) -> Vec<&Pane> {
 /// Whether a `spawn_agent` call from `caller` for `provider` should start as a headless
 /// sub-thread instead of tiling into the workspace.
 /// True for task orchestrators (`HomePane::Task` or a pane-based remote task orchestrator titled
-/// `"Task N · …"`) spawning non-shell agents, unless `"Open sub-threads as panes"` is enabled.
+/// `"Task N · …"`) spawning non-shell agents, unless `"Open sub-agents as panes"` is enabled.
 pub(super) fn should_spawn_headless(caller: &Pane, provider: &str, open_sub_threads_as_panes: bool) -> bool {
     if open_sub_threads_as_panes || provider == "shell" {
         return false;
@@ -526,7 +526,7 @@ impl Root {
                                 parts.push(format!("branch {}", t.branch));
                             }
                             if p.headless && !p.archived {
-                                parts.push("sub-thread".to_string());
+                                parts.push("sub-agent".to_string());
                             }
                             if p.archived {
                                 parts.push("archived".to_string());

@@ -474,10 +474,10 @@ pub fn waiting_status_line(rows: &[SubThreadRow], main_busy: bool) -> Option<Str
                     return Some(format!("Waiting for your answer in {}", r.name));
                 }
             }
-            return Some(format!("Waiting for your input in {asks} sub-threads"));
+            return Some(format!("Waiting for your input in {asks} sub-agents"));
         }
         let active = working + asks;
-        let noun = if active == 1 { "sub-thread" } else { "sub-threads" };
+        let noun = if active == 1 { "sub-agent" } else { "sub-agents" };
         let mut parts = Vec::new();
         if working > 0 {
             parts.push(format!("{working} working"));
@@ -487,7 +487,7 @@ pub fn waiting_status_line(rows: &[SubThreadRow], main_busy: bool) -> Option<Str
         }
         return Some(format!("Waiting on {active} {noun} · {}", parts.join(" · ")));
     }
-    let noun = if rows.len() == 1 { "sub-thread" } else { "sub-threads" };
+    let noun = if rows.len() == 1 { "sub-agent" } else { "sub-agents" };
     let mut parts = Vec::new();
     if working > 0 {
         parts.push(format!("{working} working"));
@@ -636,7 +636,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
     let toggle_key = key.to_string();
     let families: Vec<Option<Family>> = card.rows.iter().map(|r| r.family).collect();
     let count = card.rows.len();
-    let count_label = format!("{count} sub-thread{}", if count == 1 { "" } else { "s" });
+    let count_label = format!("{count} sub-agent{}", if count == 1 { "" } else { "s" });
 
     let asks_count = card.rows.iter().filter(|r| r.asks || r.status == AgentStatus::NeedsInput).count();
     let working_count = card.rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
@@ -1042,7 +1042,7 @@ impl Root {
             return;
         };
         if current.id != approval_id || !current.questions.is_empty() {
-            self.toast("That request changed — open the sub-thread to review.", cx);
+            self.toast("That request changed — open the sub-agent to review.", cx);
             cx.notify();
             return;
         }
@@ -1071,7 +1071,7 @@ impl Root {
     pub(super) fn answer_sub_thread(&mut self, pane_id: &str, ask_key: &str, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
         let current_key = self.pane_asks(pane_id, cx).map(|a| pane_ask_key(&a));
         if current_key.as_deref() != Some(ask_key) {
-            self.toast("That question already changed — open the sub-thread to review.", cx);
+            self.toast("That question already changed — open the sub-agent to review.", cx);
             cx.notify();
             return;
         }
@@ -1330,7 +1330,7 @@ impl Root {
                         .items_center()
                         .gap_1p5()
                         .min_w_0()
-                        .child("Sub-thread ·")
+                        .child("Sub-agent ·")
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(model))
                         .when_some(diff, |d, stats| {
                             d.child("·")
@@ -1619,7 +1619,7 @@ mod tests {
         assert_eq!(waiting_status_line(&[r_done.clone()], false), None);
         assert_eq!(
             waiting_status_line(&[r_work.clone(), r_ask.clone(), r_done.clone()], false).as_deref(),
-            Some("Waiting on 2 sub-threads · 1 working · 1 asks")
+            Some("Waiting on 2 sub-agents · 1 working · 1 asks")
         );
         assert_eq!(
             waiting_status_line(&[r_ask.clone(), r_done.clone()], false).as_deref(),
@@ -1627,7 +1627,7 @@ mod tests {
         );
         assert_eq!(
             waiting_status_line(&[r_work.clone(), r_done.clone()], true).as_deref(),
-            Some("Coordinating 2 sub-threads · 1 working")
+            Some("Coordinating 2 sub-agents · 1 working")
         );
     }
 

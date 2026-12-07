@@ -174,7 +174,7 @@ impl Root {
         let n = order.iter().position(|x| x == id).map_or_else(|| "?".to_string(), |i| (i + 1).to_string());
         let mut label = format!("pane {n} ({})", s.provider_name(&pane.provider));
         if pane.headless && !pane.archived {
-            label.push_str(", sub-thread");
+            label.push_str(", sub-agent");
         }
         if pane.archived {
             label.push_str(", archived");

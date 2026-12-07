@@ -976,7 +976,7 @@ impl Root {
                                     .line_height(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.fg)
-                                    .child(format!("{count} sub-thread{}", if count == 1 { "" } else { "s" })),
+                                    .child(format!("{count} sub-agent{}", if count == 1 { "" } else { "s" })),
                             )
                             .child(
                                 div()

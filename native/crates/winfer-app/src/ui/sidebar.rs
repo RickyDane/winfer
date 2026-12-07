@@ -1147,7 +1147,7 @@ impl Root {
                     lines.push(super::home_nav::one_line(summary));
                 }
                 if item.summary.total > 0 {
-                    lines.push(format!("Sub-threads: {} ({})", item.summary.total, item.summary.text));
+                    lines.push(format!("Sub-agents: {} ({})", item.summary.total, item.summary.text));
                     for sub in &item.sub_threads {
                         let model = sub.model.badge.as_ref().map_or_else(|| s.provider_name(&sub.provider), |b| b.name.clone());
                         let place = if sub.headless { "" } else { " · popped out" };
@@ -1204,7 +1204,7 @@ impl Root {
                                 MenuChoice::new(s.pane_label(p), move |this, window, cx| this.pop_out_pane(&pid, window, cx))
                             })
                             .collect();
-                        items.push(MenuItem::choice("Pop out sub-thread", choices));
+                        items.push(MenuItem::choice("Pop out sub-agent", choices));
                     }
                     if !popped.is_empty() {
                         let choices: Vec<MenuChoice> = popped

@@ -88,7 +88,7 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
         ("browser", "Resolution", "scale retina hidpi dpi pixel density viewport browser"),
         ("browser", "Remote quality", "paired server connect relay lan stream quality adaptive browser"),
         ("browser", "Hardware acceleration", "gpu graphics disable-gpu software rendering chromium engine restart browser"),
-        ("theme", "Open sub-threads as panes", "headless sub-threads task agents tiles layout sidebar"),
+        ("theme", "Open sub-agents as panes", "headless sub-agents sub-threads task agents tiles layout sidebar"),
     ] {
         merged.push((page.into(), label.into(), words.into()));
     }
@@ -724,7 +724,7 @@ impl Root {
         let grouping_hint = "Lifecycle: Ready, Working and Settled sections with workspace filter chips. Workspace: threads grouped under each workspace, with Settled at the bottom.".to_string();
         let open_as_panes = self.state.read(cx).open_sub_threads_as_panes();
         let subthreads_mark = self.reset_mark("sidebar.subThreadsAsPanes", c, cx);
-        let subthreads_hint = "Off: task agents start as headless sub-threads inside their task instead of tiling into the workspace. On: open every task sub-thread as a workspace pane.".to_string();
+        let subthreads_hint = "Off: task agents start as headless sub-agents inside their task instead of tiling into the workspace. On: open every task sub-agent as a workspace pane.".to_string();
         let subthreads_toggle = self.toggle("sidebar-sub-threads-as-panes", open_as_panes, c, cx, |this, cx| {
             this.update_state(cx, |s| s.set_open_sub_threads_as_panes(!s.open_sub_threads_as_panes()));
         });
@@ -736,7 +736,7 @@ impl Root {
             .child(
                 card(c, "Sidebar", None)
                     .child(row_marked(c, "Group threads by", grouping_mark, Some(grouping_hint), grouping_picker))
-                    .child(row_marked(c, "Open sub-threads as panes", subthreads_mark, Some(subthreads_hint), subthreads_toggle)),
+                    .child(row_marked(c, "Open sub-agents as panes", subthreads_mark, Some(subthreads_hint), subthreads_toggle)),
             )
             // Only the themes of the selected mode; System shows both, one for each.
             .when(system || dark, |d| d.child(card(c, if system { "Dark theme" } else { "Dark themes" }, None).child(dark_grid)))

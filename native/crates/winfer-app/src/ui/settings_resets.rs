@@ -88,7 +88,7 @@ pub const RESETS: &[Reset] = &[
     Reset {
         id: "sidebar.subThreadsAsPanes",
         page: "theme",
-        label: "Open sub-threads as panes",
+        label: "Open sub-agents as panes",
         changed: |s| s.open_sub_threads_as_panes(),
         reset: |s| s.set_open_sub_threads_as_panes(false),
     },

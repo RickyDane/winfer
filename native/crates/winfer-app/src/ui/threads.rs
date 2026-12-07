@@ -1090,7 +1090,7 @@ mod tests {
         assert!(should_spawn_headless(&remote_orch_title, "codex", false));
         // Shells stay tiled even when spawned by a task orchestrator.
         assert!(!should_spawn_headless(&task_orch, "shell", false));
-        // Setting "Open sub-threads as panes" restores tiled behavior.
+        // Setting "Open sub-agents as panes" restores tiled behavior.
         assert!(!should_spawn_headless(&task_orch, "winfer", true));
         assert!(!should_spawn_headless(&remote_orch, "winfer", true));
         // Ordinary panes stay tiled.
@@ -1121,7 +1121,7 @@ mod tests {
         let without_merged: Vec<HomeTask> = tasks.iter().filter(|t| t.id != "t-merged").cloned().collect();
         assert_eq!(orphan_headless_panes(&[ws], &without_merged), vec!["p-merged", "p-dropped"]);
 
-        // Settings reset entry for "Open sub-threads as panes".
+        // Settings reset entry for "Open sub-agents as panes".
         let mut st = AppState::new();
         let reset = super::super::settings_resets::find("sidebar.subThreadsAsPanes").unwrap();
         assert!(!(reset.changed)(&st));

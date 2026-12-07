@@ -120,7 +120,7 @@ pub fn thread_header_capabilities(
 pub fn close_thread_confirm_detail(title: &str, sub_count: usize) -> String {
     if sub_count > 0 {
         format!(
-            "Close thread “{title}” and stop its running agents (including {sub_count} sub-thread{})? Worktrees stay on disk.",
+            "Close thread “{title}” and stop its running agents (including {sub_count} sub-agent{})? Worktrees stay on disk.",
             if sub_count == 1 { "" } else { "s" }
         )
     } else {
@@ -134,7 +134,7 @@ pub fn archive_thread_confirm_detail(title: &str, sub_count: usize, remote_machi
         format!("Archive “{title}” on {machine}? It keeps running in Archive there and can be restored anytime.")
     } else if sub_count > 0 {
         format!(
-            "Archive “{title}” and its {sub_count} sub-thread{}? Agents keep running in Archive and the thread won't be cancelled.",
+            "Archive “{title}” and its {sub_count} sub-agent{}? Agents keep running in Archive and the thread won't be cancelled.",
             if sub_count == 1 { "" } else { "s" }
         )
     } else {
@@ -719,7 +719,7 @@ impl Root {
                         ));
                     } else {
                         items.push(MenuItem::run(
-                            if drilled { "Archive sub-thread" } else { "Archive" },
+                            if drilled { "Archive sub-agent" } else { "Archive" },
                             move |this, window, cx| {
                                 this.execute(Command::Archive { target: PaneRef::Id(pid.clone()), restore: false }, window, cx);
                                 if drilled {
@@ -749,7 +749,7 @@ impl Root {
                     let pid = p.id.clone();
                     let back_tid = task_id.to_string();
                     items.push(
-                        MenuItem::run(if drilled { "Close sub-thread" } else { "Close" }, move |this, window, cx| {
+                        MenuItem::run(if drilled { "Close sub-agent" } else { "Close" }, move |this, window, cx| {
                             this.execute(Command::Close(PaneRef::Id(pid.clone())), window, cx);
                             if drilled {
                                 this.exit_overview_sub_thread(&back_tid, cx);
@@ -1379,7 +1379,7 @@ impl Root {
                 let close_id = active_pane.map(|p| p.id.clone()).unwrap_or_else(|| id.clone());
                 let drilled_tid = thread_ctx.as_ref().filter(|x| x.3).map(|x| x.0.clone());
                 let tip = if drilled_tid.is_some() {
-                    "Close sub-thread".to_string()
+                    "Close sub-agent".to_string()
                 } else {
                     format!("Close{close_keys}")
                 };
@@ -2193,9 +2193,9 @@ mod tests {
         );
         assert_eq!(
             close_thread_confirm_detail("Auth fix", 2),
-            "Close thread “Auth fix” and stop its running agents (including 2 sub-threads)? Worktrees stay on disk."
+            "Close thread “Auth fix” and stop its running agents (including 2 sub-agents)? Worktrees stay on disk."
         );
-        assert!(archive_thread_confirm_detail("Auth fix", 1, None).contains("1 sub-thread"));
+        assert!(archive_thread_confirm_detail("Auth fix", 1, None).contains("1 sub-agent"));
         assert!(archive_thread_confirm_detail("Auth fix", 0, Some("Studio")).contains("on Studio"));
     }
 
