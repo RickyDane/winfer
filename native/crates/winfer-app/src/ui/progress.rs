@@ -113,10 +113,71 @@ impl Root {
             }
             self.name_session(id, task, title, cx);
         }
+        // An empty thread started from `+ New thread` has no initial goal; once the user sends
+        // their first message, adopt it as the task's goal so smart naming and titles pick it up.
+        {
+            let updates: Vec<(String, String)> = {
+                let s = self.state.read(cx);
+                let first_user_in = |model: &Entity<crate::code::session::CodeModel>| -> Option<String> {
+                    model.read(cx).state.items.iter().find_map(|i| match i {
+                        crate::code::state::Item::User { text, .. } if !text.trim().is_empty() && !text.trim_start().starts_with("[winfer]") => Some(text.clone()),
+                        _ => None,
+                    })
+                };
+                self.home
+                    .tasks
+                    .iter()
+                    .filter(|t| t.stage.open() && t.goal.trim().is_empty())
+                    .filter_map(|t| {
+                        let msg = t
+                            .panes
+                            .iter()
+                            .find_map(|pid| {
+                                s.progress
+                                    .get(pid)
+                                    .and_then(|pr| pr.task.as_ref())
+                                    .filter(|m| !m.trim().is_empty())
+                                    .cloned()
+                                    .or_else(|| self.code_models.get(pid).and_then(first_user_in))
+                            })
+                            .or_else(|| {
+                                self.home_model(&crate::voice::task_pane(&t.id)).and_then(|m| first_user_in(&m))
+                            })
+                            .or_else(|| {
+                                let (peer, rp) = (t.machine.as_deref()?, t.remote_pane.as_deref()?);
+                                let tile = s.all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == rp))?;
+                                s.progress
+                                    .get(&tile.id)
+                                    .and_then(|pr| pr.task.as_ref())
+                                    .filter(|m| !m.trim().is_empty())
+                                    .cloned()
+                                    .or_else(|| self.code_models.get(&tile.id).and_then(first_user_in))
+                            })?;
+                        let goal = super::home::goal_from_prompt(&msg);
+                        (!goal.is_empty()).then(|| (t.id.clone(), goal))
+                    })
+                    .collect()
+            };
+            if !updates.is_empty() {
+                for (id, goal) in updates {
+                    if let Some(t) = self.home.tasks.iter_mut().find(|t| t.id == id && t.goal.trim().is_empty()) {
+                        t.goal = goal;
+                    }
+                }
+                self.save_home(cx);
+            }
+        }
         // Threads-first sidebar always lists Home's open tasks, so give each a short name regardless
         // of any legacy `ui.sidebar.grouping = "agents"` value left over from before upgrade.
+        // Empty threads wait until their first message populates `goal` (zero usage spent beforehand).
         {
-            let due: Vec<(String, String)> = self.home.tasks.iter().filter(|t| t.stage.open() && t.name.is_empty() && !self.progress_ui.named_tasks.contains(&t.id)).map(|t| (t.id.clone(), t.goal.clone())).collect();
+            let due: Vec<(String, String)> = self
+                .home
+                .tasks
+                .iter()
+                .filter(|t| t.stage.open() && t.name.is_empty() && !t.goal.trim().is_empty() && !self.progress_ui.named_tasks.contains(&t.id))
+                .map(|t| (t.id.clone(), t.goal.clone()))
+                .collect();
             for (id, goal) in due {
                 self.progress_ui.named_tasks.insert(id.clone());
                 self.name_task(id, goal, cx);

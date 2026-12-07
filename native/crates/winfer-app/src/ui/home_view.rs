@@ -167,7 +167,12 @@ impl Root {
         }
         let info = self.home.tasks.iter().map(|t| TaskInfo {
             number: t.number,
-            title: if t.name.is_empty() { t.goal.lines().map(home_nav::one_line).find(|l| !l.is_empty()).unwrap_or_default() } else { t.name.clone() },
+            title: if t.name.is_empty() {
+                let g = t.goal.lines().map(home_nav::one_line).find(|l| !l.is_empty()).unwrap_or_default();
+                if g.is_empty() { t.title() } else { g }
+            } else {
+                t.name.clone()
+            },
             workspace: t.workspace.clone(),
             provider: t.agent.clone(),
             model: t.model.clone(),
@@ -595,6 +600,12 @@ impl Root {
                         v.set_placeholder(&hint, window, cx);
                         v.set_sub_threads(sub_card, cx);
                     });
+                    if self.thread_ui.pending_code_focus.as_deref() == Some(id.as_str())
+                        || self.thread_ui.pending_code_focus.as_deref() == Some(t.id.as_str())
+                    {
+                        self.thread_ui.pending_code_focus = None;
+                        view.update(cx, |v, cx| v.focus_composer(window, cx));
+                    }
                     return div().flex_1().min_h_0().child(view).into_any_element();
                 }
                 // An agent CLI: its terminal, focused on drill-in and answered right here.

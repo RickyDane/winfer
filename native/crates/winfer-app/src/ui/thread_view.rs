@@ -851,7 +851,12 @@ impl Root {
         c: Colors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let name = if t.name.trim().is_empty() { home_nav::one_line(&t.goal) } else { t.name.trim().to_string() };
+        let name = if t.name.trim().is_empty() {
+            let g = home_nav::one_line(&t.goal);
+            if g.is_empty() { t.title() } else { g }
+        } else {
+            t.name.trim().to_string()
+        };
         let is_no_project_task = t.workspace_id.as_deref() == Some(crate::model::NO_PROJECT_WORKSPACE_ID)
             || (t.workspace_id.is_none() && t.workspace == crate::model::NO_PROJECT_LABEL);
         let ws_name = if is_no_project_task {

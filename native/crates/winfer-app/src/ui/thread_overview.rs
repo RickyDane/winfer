@@ -214,8 +214,10 @@ pub(super) struct ThreadUi {
     pub tile_code_views: HashMap<String, Entity<CodeView>>,
     /// Cached lazy-open failure per forked task so Overview never retries `open_fork` every frame.
     pub lazy_fork_errors: HashMap<String, String>,
-    /// Terminal sub-thread pane id waiting to receive keyboard focus on drill-in.
+    /// Terminal sub-thread or new terminal thread pane id waiting to receive keyboard focus.
     pub pending_terminal_focus: Option<String>,
+    /// WinferCode pane or task id waiting to focus its composer once rendered in Focused Thread View.
+    pub pending_code_focus: Option<String>,
     /// Last non-overview view (`Home` or `Workspace`) so `ViewTarget::Toggle` returns cleanly.
     pub prev_non_overview: Option<View>,
 }

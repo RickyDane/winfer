@@ -609,7 +609,7 @@ impl Root {
                     // The name the spawning agent gives it (its orchestrator's, for a task's agents).
                     orchestrator_title: a["title"].as_str().map(str::to_string),
                     workspace_id: Some(ws.id.clone()),
-                    prompt: a["prompt"].as_str().map(str::to_string),
+                    prompt: a["prompt"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string),
                     worktree: a["worktree"].as_bool(),
                     model: match a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "default") {
                         // A model as said ("haiku") becomes the spec or id the agent takes.

@@ -995,7 +995,12 @@ impl Root {
         if worktrees.is_empty() {
             return;
         }
-        let title = if t.name.is_empty() { super::home_nav::one_line(&t.goal) } else { t.name.clone() };
+        let title = if t.name.is_empty() {
+            let g = super::home_nav::one_line(&t.goal);
+            if g.is_empty() { t.title() } else { g }
+        } else {
+            t.name.clone()
+        };
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let mut card = ChangeCard { id: format!("{}-{ms}", t.id), anchor, task_id: t.id.clone(), task: t.number, title: title.chars().take(120).collect(), ..Default::default() };
         let dir = crate::backend::app().path().app_data_dir().ok().map(|d| d.join("change-diffs"));
@@ -2706,7 +2711,7 @@ impl Root {
         let prefix = format!("{} ·", task.title());
         task.earlier_panes = self.connect.mirrors.get(peer).map(|m| m.panes.iter().filter(|p| p.title.starts_with(&prefix)).map(|p| p.id.clone()).collect()).unwrap_or_default();
         let orch_model = home_settings(self.state.read(cx)).task_model;
-        let args = json!({ "provider": "winfer", "prompt": fork_brief(&task, prompt), "worktree": false, "workspace": workspace, "role": "task", "title": format!("{} · {goal}", task.title()), "model": orch_model });
+        let args = remote_spawn_args(&task, prompt, workspace, orch_model.as_deref());
         let me = crate::connect::get().map(|c| c.status().name).unwrap_or_default();
         let call = self.connect_request(peer, json!({"t": "tool.call", "name": "spawn_agent", "args": args, "caller": format!("Home on {me}")}), None);
         self.home.remote_calls.insert(call, task.id.clone());
@@ -2747,7 +2752,9 @@ impl Root {
             return Err(format!("Unknown or uninstalled provider “{provider}”. Available: {}.", available.join(", ")));
         };
         let headless = p.id != "shell" && !s.open_sub_threads_as_panes();
-        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal: Some(task.goal.clone()), orchestrator_title: name, attachments: first.attachments, mode: first.mode, headless, ..Default::default() };
+        let prompt = (!prompt.trim().is_empty()).then(|| prompt.to_string());
+        let task_goal = (!task.goal.trim().is_empty()).then(|| task.goal.clone());
+        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt, worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal, orchestrator_title: name, attachments: first.attachments, mode: first.mode, headless, ..Default::default() };
         let title = task.title();
         let id = self.state.update(cx, |s, cx| {
             let id = s.add_pane(&p.id, opts);
@@ -2921,10 +2928,38 @@ pub(super) enum Place {
     Remote { peer: String, machine: String, workspace: String },
 }
 
+/// Builds the `spawn_agent` args for a remote Home task.
+/// When `prompt` is empty (a direct new thread with no initial prompt), `"prompt"` is omitted
+/// so the remote orchestrator opens idle without starting a model turn or spending usage.
+pub(super) fn remote_spawn_args(task: &HomeTask, prompt: &str, workspace: &str, orch_model: Option<&str>) -> Value {
+    let trimmed = prompt.trim();
+    let title = if task.goal.trim().is_empty() {
+        format!("{} · New thread", task.title())
+    } else {
+        format!("{} · {}", task.title(), task.goal)
+    };
+    let mut args = json!({
+        "provider": "winfer",
+        "worktree": false,
+        "workspace": workspace,
+        "role": "task",
+        "title": title,
+        "model": orch_model,
+    });
+    if !trimmed.is_empty() {
+        args["prompt"] = json!(fork_brief(task, trimmed));
+    }
+    args
+}
+
 /// The first message a task's orchestrator gets.
 fn fork_brief(task: &HomeTask, context: &str) -> String {
     let context = context.trim();
-    let mut text = format!("[Home] {}: {}", task.title(), task.goal);
+    let mut text = if task.goal.trim().is_empty() {
+        format!("[Home] {}", task.title())
+    } else {
+        format!("[Home] {}: {}", task.title(), task.goal)
+    };
     if let Some(agent) = &task.agent {
         text.push_str(&format!("\n\nStart this task's agents with provider \"{agent}\" (the user's choice)."));
     }
@@ -3534,5 +3569,62 @@ mod tests {
             assert!(navigates(t, true), "{t}");
         }
         assert!(!navigates("switch_workspace", false));
+    }
+
+    #[test]
+    fn empty_thread_omits_remote_prompt_handles_fork_brief_and_survives_restart() {
+        use super::{RemotePane, fork_brief, goal_from_prompt, remote_spawn_args};
+
+        let empty = HomeTask {
+            id: "t5-empty".into(),
+            number: 5,
+            goal: goal_from_prompt(""),
+            workspace: "mac-studio/api".into(),
+            mode: TaskMode::Remote,
+            stage: Stage::Running,
+            ..Default::default()
+        };
+        assert_eq!(empty.goal, "");
+        assert_eq!(empty.title(), "Task 5");
+
+        // Remote spawn with no prompt omits "prompt" (never starts a model turn or spends usage)
+        // and titles the pane so `orchestrated_by` still discovers it.
+        let args = remote_spawn_args(&empty, "", "api", Some("claude/sonnet"));
+        assert!(args.get("prompt").is_none());
+        assert_eq!(args["title"], "Task 5 · New thread");
+        let rp = RemotePane {
+            id: "rp-1".into(),
+            title: args["title"].as_str().unwrap().into(),
+            workspace: "api".into(),
+            workspace_id: "rws-1".into(),
+            archived: false,
+            cwd: "/api".into(),
+            provider: "winfer".into(),
+            status: AgentStatus::Idle,
+            message: None,
+            request_kind: None,
+            request_text: None,
+            reply: None,
+            branch: None,
+            local_only: false,
+        };
+        assert!(empty.orchestrated_by(&rp));
+
+        // Non-empty prompt still includes the brief.
+        let non_empty = HomeTask { goal: "Add health check".into(), ..empty.clone() };
+        let args2 = remote_spawn_args(&non_empty, "Add health check", "api", None);
+        assert!(args2["prompt"].as_str().is_some_and(|p| p.contains("Add health check")));
+        assert_eq!(args2["title"], "Task 5 · Add health check");
+
+        // Fork brief with empty goal never emits a dangling colon.
+        assert_eq!(fork_brief(&empty, ""), "[Home] Task 5");
+        assert!(fork_brief(&non_empty, "extra").starts_with("[Home] Task 5: Add health check"));
+
+        // Empty HomeTask round-trips through JSON unchanged (restart persistence).
+        let round: HomeTask = serde_json::from_value(serde_json::to_value(&empty).unwrap()).unwrap();
+        assert_eq!(round.id, "t5-empty");
+        assert_eq!(round.goal, "");
+        assert_eq!(round.name, "");
+        assert_eq!(round.stage, Stage::Running);
     }
 }
