@@ -578,6 +578,23 @@ fn remote_machine_tag(name: &str, c: Colors) -> Div {
         .child(name.to_string())
 }
 
+/// What the remote icon of a row says.
+fn remote_tip(machine: &str) -> String {
+    let machine = machine.trim();
+    format!("On {}", if machine.is_empty() { "a paired machine" } else { machine })
+}
+
+/// Marks the row of a thread on a paired machine, with the server icon its chip has elsewhere.
+fn remote_icon(row: &str, machine: &str, c: Colors) -> Stateful<Div> {
+    let tip = remote_tip(machine);
+    div()
+        .id(SharedString::from(format!("remote-{row}")))
+        .debug_selector(|| "thread-remote".into())
+        .flex_shrink_0()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(Icon::new(IconName::Server).size(px(11.0)).text_color(c.muted))
+}
+
 /// "#123" on a row, colored by the pull request's state; opens it in the browser panel.
 fn pr_chip(row: &str, pr: super::pull_requests::Pr, c: Colors, cx: &mut Context<Root>) -> Stateful<Div> {
     use super::pull_requests::PrState;
@@ -1284,6 +1301,9 @@ impl Root {
         let foot = has_foot_line(&foot_left, branch_pending) || pr.is_some();
         let discs = div().debug_selector(|| "thread-discs".into()).flex_shrink_0().child(discs);
         let (title_discs, foot_discs) = if foot { (None, Some(discs)) } else { (Some(discs), None) };
+        let remote = item.remote_machine.as_deref().map(|machine| remote_icon(item.id.as_str(), machine, c));
+        // Next to the project's name, else (its section names the project) next to the title.
+        let (project_remote, title_remote) = if show_workspace { (remote, None) } else { (None, remote) };
 
         let title_key = match &item.kind {
             ThreadKind::Task { task_id, .. } => task_swap_key(task_id),
@@ -1376,7 +1396,7 @@ impl Root {
                             div().flex().items_center().gap_1().min_w_0()
                                 .child(project_badge(item, c))
                                 .child(div().truncate().child(item.workspace.clone()))
-                                .when_some(item.remote_machine.as_deref(), |d, rm| d.child(remote_machine_tag(rm, c))),
+                                .children(project_remote),
                         )
                         .child(status_pill),
                 )
@@ -1385,6 +1405,7 @@ impl Root {
             row = row.child(
                 div().flex().items_center().justify_between().gap_1p5().min_w_0()
                     .child(title_el)
+                    .children(title_remote)
                     .children(title_discs)
                     .child(status_pill),
             );
@@ -2622,6 +2643,13 @@ mod tests {
         assert!(has_foot_line("main", false));
         assert!(!has_foot_line("", false), "a non-git folder: the discs sit on the title row");
         assert!(has_foot_line("", true), "kept until the folder was read, so the row doesn't jump");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_remote_rows_icon_names_its_machine() {
+        use super::remote_tip;
+        assert_eq!(remote_tip("mac-studio"), "On mac-studio");
+        assert_eq!(remote_tip(" "), "On a paired machine");
     }
 
     #[::core::prelude::v1::test]
