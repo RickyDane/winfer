@@ -469,6 +469,9 @@ pub(super) struct Home {
     pub(super) loaded: bool,
     /// The thread the Home chat shows: None for the conductor, else the task drilled into.
     pub thread: Option<String>,
+    /// The focused thread as last seen: (task, still open then, its workspace), to tell it
+    /// closing from the user leaving it.
+    pub(super) watch: Option<(String, bool, Option<String>)>,
     /// The task card whose × turned into "Remove agents | Keep agents".
     pub closing_card: Option<String>,
     /// The open picker of a task's threads.

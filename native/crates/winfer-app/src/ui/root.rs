@@ -2136,6 +2136,7 @@ impl Render for Root {
         self.sync_branch_dialog(window, cx);
         self.sync_mobile(cx);
         self.sync_focus(window, cx);
+        self.leave_closed_thread(cx);
         self.load_home(cx);
         let threads = self.threads(cx);
         if self.state.read(cx).view() == View::Overview {
@@ -2146,6 +2147,7 @@ impl Render for Root {
             let s = self.state.read(cx);
             let (tree, zoomed) = match s.view() {
                 View::Overview => (s.overview.layout.clone(), s.overview.zoomed_pane_id.clone()),
+                View::Workspace if self.welcome.forced => (None, None),
                 _ => s.active().map_or((None, None), |w| (w.layout.clone(), w.zoomed_pane_id.clone())),
             };
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)

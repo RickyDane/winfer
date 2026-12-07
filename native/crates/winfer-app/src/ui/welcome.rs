@@ -46,6 +46,9 @@ pub(super) struct WelcomeUi {
     /// Selected effort level (`None` = model default).
     effort: Option<String>,
     open: Option<WelcomePicker>,
+    /// Shown even though the workspace has tiles: after the focused thread closed. Ends when
+    /// something is focused or the view changes.
+    pub(super) forced: bool,
     /// Cached `winfer code` / harness model catalog (with per-model `efforts`).
     pub(super) harness_models: Option<Vec<crate::code::protocol::ModelInfo>>,
     loading_harness: bool,
@@ -114,6 +117,43 @@ fn add_folder_keeping_view(state: &mut AppState, path: &str) -> String {
     state.active_workspace_id = shown;
     state.focused_pane_id = focused;
     id
+}
+
+/// What the focused-thread watch decided this frame.
+#[derive(Debug, PartialEq, Eq)]
+enum ThreadWatch {
+    /// Carry on watching this (None: nothing to watch).
+    Keep(Option<(String, bool, Option<String>)>),
+    /// The thread closed, in this workspace: show the welcome screen.
+    Closed(Option<String>),
+}
+
+/// `before`: the thread seen last frame (id, open then, workspace); `current`: the one Home's
+/// chat shows now; `left`: with none shown, whether the one seen before is still open.
+fn thread_watch(before: Option<(String, bool, Option<String>)>, current: Option<(String, bool, Option<String>)>, left: Option<bool>) -> ThreadWatch {
+    match (current, before) {
+        (Some((id, open, ws)), prev) => {
+            let ws = ws.or_else(|| prev.clone().filter(|p| p.0 == id).and_then(|p| p.2));
+            match prev {
+                Some((p_id, true, _)) if p_id == id && !open => ThreadWatch::Closed(ws),
+                _ => ThreadWatch::Keep(Some((id, open, ws))),
+            }
+        }
+        (None, Some((_, true, ws))) if left == Some(false) => ThreadWatch::Closed(ws),
+        (None, _) => ThreadWatch::Keep(None),
+    }
+}
+
+/// The workspace the welcome screen shows after a thread of `closed_ws` closed, and whether it
+/// is "No project": that workspace if it is still open, else the last used one, else none.
+fn welcome_workspace_after(s: &AppState, closed_ws: Option<String>) -> (Option<String>, bool) {
+    let user = |id: &str| s.workspaces.iter().any(|w| w.id == id && w.is_user_workspace());
+    match closed_ws {
+        Some(id) if id == crate::model::NO_PROJECT_WORKSPACE_ID => (None, true),
+        Some(id) if user(&id) => (Some(id), false),
+        _ if user(&s.active_workspace_id) => (Some(s.active_workspace_id.clone()), false),
+        _ => (None, true),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -335,11 +375,62 @@ impl Root {
         }
     }
 
+    /// Notices the focused thread (Home's chat on a task) closing, being removed, cancelled or
+    /// merged, and falls back to the welcome screen instead of Home's chat. Leaving it any other
+    /// way (back, Home, another thread, another view) is the user's own and isn't touched.
+    pub(super) fn leave_closed_thread(&mut self, cx: &mut Context<Self>) {
+        let (view, focused) = {
+            let s = self.state.read(cx);
+            (s.view(), s.focused_pane_id.is_some())
+        };
+        // The forced welcome ends when something else is focused or the view moves on.
+        if self.welcome.forced && (view != crate::model::View::Workspace || focused) {
+            self.welcome.forced = false;
+        }
+        if view != crate::model::View::Home {
+            self.home.watch = None;
+            return;
+        }
+        let now = |this: &Self, id: &str| {
+            let t = this.task(id);
+            (t.is_some_and(|t| t.stage.open()), t.and_then(|t| t.workspace_id.clone()))
+        };
+        let before = self.home.watch.take();
+        let current = self.home.thread.clone().map(|id| {
+            let (open, ws) = now(self, &id);
+            (id, open, ws)
+        });
+        // Home's chat again: the thread is gone or still open, and `now` of the one left says which.
+        let left = before.as_ref().filter(|_| current.is_none()).map(|b| now(self, &b.0).0);
+        match thread_watch(before, current, left) {
+            ThreadWatch::Keep(w) => self.home.watch = w,
+            ThreadWatch::Closed(ws) => self.show_welcome_after(ws, cx),
+        }
+    }
+
+    /// The welcome screen after a thread closed: for its workspace if that is still open, else the
+    /// last used one, else no project.
+    fn show_welcome_after(&mut self, closed_ws: Option<String>, cx: &mut Context<Self>) {
+        let (ws, no_project) = welcome_workspace_after(self.state.read(cx), closed_ws);
+        self.update_state(cx, |s| {
+            if let Some(id) = &ws {
+                s.set_active_workspace(id);
+            }
+            s.set_view(crate::model::View::Workspace);
+            s.focused_pane_id = None;
+        });
+        let shown = self.state.read(cx).active_workspace_id.clone();
+        self.welcome.target = no_project.then(|| (shown, TargetChoice::NoProject));
+        self.welcome.forced = true;
+        self.focused_view = None;
+        cx.notify();
+    }
+
     /// True while the empty-workspace welcome screen is what's showing (no dialog or panel on top).
     pub(super) fn welcome_showing(&self, cx: &App) -> bool {
         let s = self.state.read(cx);
         matches!(s.view(), crate::model::View::Workspace)
-            && s.active().is_some_and(|w| w.layout.is_none())
+            && (self.welcome.forced || s.active().is_none_or(|w| w.layout.is_none()))
             && !self.modal_layer_open(cx)
             && self.search.is_none()
             && self.history.is_none()
@@ -1045,6 +1136,39 @@ mod tests {
         assert_eq!(welcome_mode_for(&project, None, yolo), Mode::Yolo);
         assert_eq!(welcome_mode_for(&project, Some((Mode::Ask, true)), yolo), Mode::Yolo);
         assert_eq!(welcome_mode_for(&project, Some((Mode::Ask, false)), yolo), Mode::Ask);
+    }
+
+    #[test]
+    fn a_focused_thread_closing_shows_the_welcome_screen_and_leaving_it_does_not() {
+        use super::{ThreadWatch::*, thread_watch};
+        let w = |id: &str, open: bool, ws: Option<&str>| (id.to_string(), open, ws.map(str::to_string));
+        // Open, then closed (cancelled, merged) while focused: the welcome screen, for its workspace.
+        assert_eq!(thread_watch(Some(w("t1", true, Some("a"))), Some(w("t1", false, Some("a"))), None), Closed(Some("a".into())));
+        // Removed altogether: its workspace comes from the frame before.
+        assert_eq!(thread_watch(Some(w("t1", true, Some("a"))), Some(w("t1", false, None)), None), Closed(Some("a".into())));
+        // Thread cleared because it is gone (stop_fork, removed): the same.
+        assert_eq!(thread_watch(Some(w("t1", true, Some("a"))), None, Some(false)), Closed(Some("a".into())));
+        // Back to Home / another view with the task still open: the user's own.
+        assert_eq!(thread_watch(Some(w("t1", true, Some("a"))), None, Some(true)), Keep(None));
+        // A thread that was already closed when opened (from the settled list) stays.
+        assert_eq!(thread_watch(None, Some(w("t1", false, Some("a"))), None), Keep(Some(w("t1", false, Some("a")))));
+        assert_eq!(thread_watch(Some(w("t1", false, Some("a"))), Some(w("t1", false, Some("a"))), None), Keep(Some(w("t1", false, Some("a")))));
+        // Another thread opened: watched anew; closing a thread that isn't focused changes nothing.
+        assert_eq!(thread_watch(Some(w("t1", true, Some("a"))), Some(w("t2", true, Some("b"))), None), Keep(Some(w("t2", true, Some("b")))));
+        assert_eq!(thread_watch(None, None, None), Keep(None));
+    }
+
+    #[test]
+    fn the_welcome_after_a_close_preselects_its_workspace_else_the_last_used_else_no_project() {
+        use super::welcome_workspace_after;
+        let (mut s, a, b) = two_workspaces();
+        s.set_active_workspace(&a);
+        assert_eq!(welcome_workspace_after(&s, Some(b.clone())), (Some(b.clone()), false), "its own workspace, still open");
+        assert_eq!(welcome_workspace_after(&s, Some("gone".into())), (Some(a.clone()), false), "else the last used");
+        assert_eq!(welcome_workspace_after(&s, None), (Some(a), false));
+        assert_eq!(welcome_workspace_after(&s, Some(crate::model::NO_PROJECT_WORKSPACE_ID.into())), (None, true), "a No project thread");
+        let none = AppState::new();
+        assert_eq!(welcome_workspace_after(&none, Some("gone".into())), (None, true), "no workspace at all");
     }
 
     #[test]
