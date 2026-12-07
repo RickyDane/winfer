@@ -12,6 +12,8 @@ use super::sidebar::monogram_tile;
 use super::threads::{SubThread, ThreadItem};
 use super::*;
 use crate::code::protocol::{Approval, Cmd, Decision};
+use crate::code::state::{CodeState, CodeTask, Item};
+use crate::ui::code_view::elapsed;
 use crate::model::AgentStatus;
 use crate::ui::code_view::{Env, spinner};
 use gpui_kit::component::tooltip::Tooltip;
@@ -51,6 +53,19 @@ pub struct SubThreadRow {
     pub asks: bool,
     pub diff: Option<(u64, u64)>,
     pub action: Option<SubThreadActionKind>,
+    /// Set for a subagent of the chat itself, which has no pane (`pane_id` is empty).
+    pub sub: Option<SubagentRef>,
+}
+
+/// What a subagent's row has instead of a pane.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SubagentRef {
+    pub id: String,
+    /// How deep it is nested under the subagents that started it.
+    pub depth: usize,
+    pub running: bool,
+    /// "3 tools · 12s".
+    pub meta: String,
 }
 
 impl Hash for SubThreadRow {
@@ -64,6 +79,7 @@ impl Hash for SubThreadRow {
         self.asks.hash(state);
         self.diff.hash(state);
         self.action.hash(state);
+        self.sub.hash(state);
     }
 }
 
@@ -86,6 +102,97 @@ pub enum SubStateTone {
     Failed,
     Done,
     Idle,
+}
+
+/// One "N sub-threads" row of a chat: the turn (user message key) it closes, and what it shows.
+pub(crate) struct TurnCard {
+    pub turn: Option<String>,
+    pub key: String,
+    pub card: SubThreadsCard,
+}
+
+fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64) -> SubThreadRow {
+    let kind = t.ev.agent.clone().unwrap_or_default();
+    let name = t.ev.description.clone().or_else(|| t.ev.title.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| kind.clone());
+    let running = t.running() || t.ev.status.as_deref() == Some("pending");
+    let status = match t.ev.status.as_deref() {
+        _ if running => AgentStatus::Working,
+        Some("failed") => AgentStatus::Error,
+        Some("done" | "completed") => AgentStatus::Done,
+        _ => AgentStatus::Idle,
+    };
+    let mut meta = Vec::new();
+    if let Some(n) = t.ev.tools {
+        meta.push(format!("{n} tool{}", if n == 1 { "" } else { "s" }));
+    }
+    meta.push(elapsed(t.elapsed_ms(now)));
+    // An agent without its own model runs on the main one.
+    let family = model_badge::model_badge("winfer", t.ev.model.as_deref().or(Some(st.model.as_str())), None).map(|b| b.family);
+    SubThreadRow {
+        pane_id: String::new(),
+        model_name: if name == kind { String::new() } else { kind },
+        name,
+        family,
+        status,
+        detail: t.recent_lines.last().filter(|_| running).cloned().unwrap_or_default(),
+        asks: false,
+        diff: None,
+        action: None,
+        sub: Some(SubagentRef { id: t.ev.id.clone(), depth, running, meta: meta.join(" · ") }),
+    }
+}
+
+fn subagent_card(st: &CodeState, tasks: &[(&CodeTask, usize)], now: u64) -> SubThreadsCard {
+    let rows: Vec<SubThreadRow> = tasks.iter().map(|(t, depth)| subagent_row(st, t, *depth, now)).collect();
+    let working_count = rows.iter().filter(|r| r.status == AgentStatus::Working).count();
+    let first = tasks.iter().map(|(t, _)| t.started_at).min().unwrap_or(now);
+    let end = if working_count > 0 { now } else { tasks.iter().filter_map(|(t, _)| t.ended_at).max().unwrap_or(first) };
+    SubThreadsCard { task_id: String::new(), rows, elapsed: elapsed(end.saturating_sub(first)), waiting_line: None, has_asks: false, working_count }
+}
+
+/// The sub-threads rows of a chat, one per turn that has some: its subagents, and on the latest
+/// turn also the thread's own sub-thread panes (`panes`).
+pub(crate) fn turn_cards(st: &CodeState, panes: Option<&SubThreadsCard>, now: u64) -> Vec<TurnCard> {
+    let mut groups: Vec<(Option<String>, Vec<(&CodeTask, usize)>)> = Vec::new();
+    for (task, depth) in st.subagents() {
+        let turn = st.sub_turn(&task.ev.id).map(str::to_string);
+        match groups.iter_mut().find(|g| g.0 == turn) {
+            Some(g) => g.1.push((task, depth)),
+            None => groups.push((turn, vec![(task, depth)])),
+        }
+    }
+    let latest = st.items.iter().rev().find(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string());
+    let panes = panes.filter(|p| !p.rows.is_empty());
+    let mut merged = false;
+    let mut out: Vec<TurnCard> = groups
+        .into_iter()
+        .map(|(turn, tasks)| {
+            let mut card = subagent_card(st, &tasks, now);
+            let mut key = format!("sub-agents-{}", turn.as_deref().unwrap_or(""));
+            if let Some(p) = panes.filter(|_| turn == latest) {
+                merged = true;
+                key = format!("sub-threads-{}", p.task_id);
+                let mut all = p.clone();
+                all.rows.append(&mut card.rows);
+                all.working_count = all.rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
+                card = all;
+            }
+            TurnCard { turn, key, card }
+        })
+        .collect();
+    if let Some(p) = panes.filter(|_| !merged) {
+        out.push(TurnCard { turn: None, key: format!("sub-threads-{}", p.task_id), card: p.clone() });
+    }
+    out
+}
+
+/// Inside a subagent's own chat: the ones it started.
+pub(crate) fn nested_card(st: &CodeState, id: &str, now: u64) -> Option<TurnCard> {
+    let all = st.subagents();
+    let at = all.iter().position(|(t, _)| t.ev.id == id)?;
+    let depth = all[at].1;
+    let below: Vec<(&CodeTask, usize)> = all[at + 1..].iter().take_while(|(_, d)| *d > depth).map(|(t, d)| (*t, d - depth - 1)).collect();
+    (!below.is_empty()).then(|| TurnCard { turn: None, key: format!("sub-agents-of-{id}"), card: subagent_card(st, &below, now) })
 }
 
 /// Computes `(shown_discs, overflow_count)` for a stack capped at 3 discs + optional `+N` disc.
@@ -559,8 +666,32 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
             let dot = sub_dot_color(row.status, row.asks, c);
             let drill_view = env.view.clone();
             let (tid, pid) = (card.task_id.clone(), row.pane_id.clone());
+            let sub = row.sub.clone();
 
             let mut actions = div().flex().items_center().gap_1p5().flex_shrink_0();
+            if let Some(s) = &row.sub {
+                actions = actions.child(div().text_size(px(11.0 * env.scale)).text_color(c.subtle).child(s.meta.clone()));
+                if s.running {
+                    let (v, id) = (env.view.clone(), s.id.clone());
+                    actions = actions.child(
+                        div()
+                            .id(SharedString::from(format!("sub-stop-{}", s.id)))
+                            .debug_selector({ let sel = format!("sub-stop-{}", s.id); move || sel.clone() })
+                            .p_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .opacity(0.6)
+                            .hover(move |d| d.opacity(1.0).bg(Hsla { a: 0.14, ..c.danger }))
+                            .tooltip(|window, cx| Tooltip::new("Stop this subagent").build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = v.update(cx, |v, cx| v.send(Cmd::StopTask(id.clone()), cx));
+                            })
+                            .child(Icon::new(IconName::CircleStop).size(px(12.0)).text_color(c.danger)),
+                    );
+                }
+            }
             if let Some((adds, dels)) = row.diff.filter(|(a, d)| *a > 0 || *d > 0) {
                 actions = actions.child(
                     div()
@@ -720,7 +851,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
             rows_box = rows_box.child(
                 div()
                     .id(SharedString::from(format!("{key}-row-{i}")))
-                    .debug_selector({ let sel = format!("{key}-row-{i}"); move || sel.clone() })
+                    .debug_selector({ let sel = sub.as_ref().map_or_else(|| format!("{key}-row-{i}"), |s| format!("sub-row-{}", s.id)); move || sel.clone() })
                     .w_full()
                     .flex()
                     .items_center()
@@ -728,14 +859,17 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                     .gap_2()
                     .px_2()
                     .py_1p5()
+                    // After `px_2`, which would otherwise take the indent back.
+                    .when_some(row.sub.as_ref().filter(|s| s.depth > 0), |d, s| d.pl(px(8.0 + 16.0 * s.depth.min(4) as f32)))
                     .rounded_md()
                     .when(!is_last, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
                     .cursor_pointer()
                     .hover(move |d| d.bg(c.hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        let _ = drill_view.update(cx, |_, cx| {
-                            cx.emit(SubThreadEvent::Drill { task_id: tid.clone(), pane_id: pid.clone() });
+                    .on_click(move |_, window, cx| {
+                        let _ = drill_view.update(cx, |v, cx| match &sub {
+                            Some(s) => v.open_sub(Some(s.id.clone()), window, cx),
+                            None => cx.emit(SubThreadEvent::Drill { task_id: tid.clone(), pane_id: pid.clone() }),
                         });
                     })
                     .child(left)
@@ -830,6 +964,7 @@ impl Root {
                     asks,
                     diff,
                     action,
+                    sub: None,
                 }
             })
             .collect();
@@ -844,6 +979,13 @@ impl Root {
             has_asks,
             working_count,
         })
+    }
+
+    /// Esc or ⌘[ while a subagent's chat has the keyboard steps back there before the thread does.
+    pub(super) fn subagent_back_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let views = self.code_views.values().chain(self.home.views.values()).chain(self.thread_ui.tile_code_views.values());
+        let focused = views.into_iter().find(|v| v.read(cx).sub_focused(window, cx)).cloned();
+        focused.is_some_and(|v| v.update(cx, |v, cx| v.back_key(e, window, cx)))
     }
 
     /// Handles an event emitted by an inline sub-threads card inside `CodeView`.
@@ -1272,11 +1414,13 @@ mod tests {
             asks,
             diff: None,
             action: None,
+            sub: None,
         }
     }
 
     fn approval(tool: &str, title: &str, questions: Vec<Question>) -> Approval {
         Approval {
+            task: None,
             id: "a1".into(),
             tool: tool.into(),
             title: title.into(),

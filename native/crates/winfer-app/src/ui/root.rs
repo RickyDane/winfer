@@ -2317,7 +2317,7 @@ impl Render for Root {
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && (this.close_top_layer(window, cx) || this.voice_escape(cx)) {
                     cx.stop_propagation();
-                } else if this.home_back_key(event, cx) || this.overview_back_key(event, window, cx) {
+                } else if this.subagent_back_key(event, window, cx) || this.home_back_key(event, cx) || this.overview_back_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))

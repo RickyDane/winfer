@@ -95,6 +95,9 @@ pub struct Approval {
     /// The plan file a plan-mode hand-over asks to approve: shown in the file viewer.
     #[serde(default)]
     pub plan_file: Option<String>,
+    /// The subagent that asks; None: the conversation itself.
+    #[serde(default)]
+    pub task: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -136,6 +139,31 @@ pub struct TaskEv {
     pub exit_code: Option<i64>,
     #[serde(default)]
     pub model: Option<String>,
+    /// The subagent that started this one.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// What a subagent was asked to do.
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+/// A subagent of a saved conversation, as `restore` lists it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubRecord {
+    pub id: String,
+    pub parent: Option<String>,
+    pub tool_id: Option<String>,
+    pub title: String,
+    pub agent: String,
+    pub model: Option<String>,
+    pub status: String,
+    pub tools: u64,
+    /// Unix seconds.
+    pub started: u64,
+    pub ended: Option<u64>,
+    /// Which of the user's messages (1-based) it was started in.
+    pub turn: u32,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -282,7 +310,11 @@ pub enum Ev {
     TaskLog { id: String, #[serde(default)] text: Option<String>, #[serde(default)] file: Option<String> },
     Models { models: Vec<ModelInfo> },
     Files { files: Vec<String> },
-    Restore { transcript: Vec<Restored> },
+    Restore { transcript: Vec<Restored>, #[serde(default)] subagents: Vec<SubRecord> },
+    /// Something one subagent did: not part of the conversation itself.
+    Sub { task: String, event: Box<Ev> },
+    /// A subagent's saved transcript, asked for with [`Cmd::SubLog`].
+    SubLog { id: String, #[serde(default)] entries: Vec<Restored> },
     /// A message the user sent; `images` are data URLs.
     User { text: String, #[serde(default)] images: Vec<String> },
     Cleared,
@@ -356,6 +388,7 @@ pub enum Cmd {
     Sessions,
     ContextBreakdown { tokens: u64 },
     TaskLog(String),
+    SubLog(String),
     Resume(String),
     Files,
 }
@@ -410,6 +443,7 @@ impl Cmd {
             Cmd::Sessions => json!({ "type": "sessions" }),
             Cmd::ContextBreakdown { tokens } => json!({ "type": "context_breakdown", "tokens": tokens }),
             Cmd::TaskLog(id) => json!({ "type": "task_log", "id": id }),
+            Cmd::SubLog(id) => json!({ "type": "sub_log", "id": id }),
             Cmd::Resume(id) => json!({ "type": "resume", "id": id }),
             Cmd::Files => json!({ "type": "files" }),
         }

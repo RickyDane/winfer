@@ -149,8 +149,13 @@ pub struct CodeView {
     refs: Option<Rc<super::root::home_nav::Refs>>,
     /// Home's change cards, shown after the turns they belong to.
     changes: Vec<Rc<winfer_core::change_summary::ChangeCard>>,
-    /// Inline collapsible sub-threads card for a task's Main chat, shown inside the conversation.
+    /// The thread's sub-thread panes, shown inside the conversation with the latest turn's subagents.
     sub_threads: Option<Rc<super::root::thread_view::SubThreadsCard>>,
+    /// The subagent whose read-only chat is shown instead of the conversation.
+    sub: Option<String>,
+    /// Where the conversation was left for it (None: at the end), with the rows it showed.
+    main_place: Option<(Option<ListOffset>, usize, usize)>,
+    scroll_restore: Option<ListOffset>,
     /// The composer hint set by `set_placeholder` (None: the default one).
     hint: Option<String>,
     /// When hosted inside an Overview thread tile (`"thread:<task_id>"`), focusing the composer
@@ -172,7 +177,8 @@ impl EventEmitter<super::root::thread_view::SubThreadEvent> for CodeView {}
 
 impl Focusable for CodeView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.read(cx).focus_handle(cx)
+        // A subagent's chat has no composer to hold the keyboard.
+        if self.sub.is_some() { self.focus.clone() } else { self.input.read(cx).focus_handle(cx) }
     }
 }
 
@@ -263,6 +269,24 @@ fn is_chart(item: &Item) -> bool {
 
 /// Adds item `k` as a row of its own. A chart joins the report still `open` (one with only work
 /// since it); anything else closes that report.
+/// Puts each sub-threads row at the end of its turn; one whose turn isn't on screen goes last,
+/// above the working row.
+fn place_sub_rows(items: &[Item], mut rows: Vec<DisplayRow>, cards: Vec<super::root::thread_view::TurnCard>) -> Vec<DisplayRow> {
+    let user = |i: usize| items.get(i).filter(|it| matches!(it, Item::User { .. })).map(Item::key);
+    for card in cards {
+        let starts = |r: &DisplayRow, key: Option<&str>| match r {
+            DisplayRow::Item(i) => user(*i).is_some_and(|k| key.is_none_or(|want| want == k)),
+            DisplayRow::Events { events, .. } => events.iter().any(|e| user(e.0).is_some_and(|k| key.is_none_or(|want| want == k))),
+            _ => false,
+        };
+        let start = card.turn.as_deref().and_then(|k| rows.iter().position(|r| starts(r, Some(k))));
+        let next = start.and_then(|s| rows[s + 1..].iter().position(|r| starts(r, None)).map(|n| s + 1 + n));
+        let end = rows.len() - matches!(rows.last(), Some(DisplayRow::Working)) as usize;
+        rows.insert(next.unwrap_or(end), DisplayRow::SubThreads { key: card.key, card: Rc::new(card.card) });
+    }
+    rows
+}
+
 fn push_row(rows: &mut Vec<DisplayRow>, items: &[Item], k: usize, open: &mut Option<usize>) {
     if !is_chart(&items[k]) {
         *open = None;
@@ -819,7 +843,7 @@ impl CodeView {
         let sky = cx.new(|cx| SpaceSkyView::new(model.clone(), app.clone(), cx));
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, hint: None, host_tile_id: None }
+        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -851,7 +875,7 @@ impl CodeView {
     }
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
-        if self.has_blocking_modal(cx) {
+        if self.has_blocking_modal(cx) || self.sub.is_some() {
             self.focus.focus(window, cx);
             return;
         }
@@ -1071,6 +1095,119 @@ impl CodeView {
 
     /// PageUp/PageDown/Home/End scroll the transcript. Home/End only do so while the composer is
     /// empty, so they still move the caret in a draft (on macOS they always scroll, as in Cocoa).
+    /// Shows a subagent's read-only chat (None: back to the conversation, where it was left).
+    pub(super) fn open_sub(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if id == self.sub {
+            return;
+        }
+        if self.sub.is_none() {
+            let place = (!self.list.is_following_tail()).then(|| self.list.logical_scroll_top());
+            self.main_place = Some((place, self.visible, self.seen_items));
+        }
+        self.sub = id;
+        self.sigs.clear();
+        self.list.reset(0);
+        self.hidden = 0;
+        self.load_pending = false;
+        (self.visible, self.seen_items) = (PAGE_ROWS, 0);
+        self.scroll_end_pending = true;
+        match self.sub.clone() {
+            Some(id) => {
+                self.model.update(cx, |m, cx| {
+                    m.state.load_sub(&id);
+                    m.flush(cx);
+                });
+                self.popup = 0;
+                self.focus.focus(window, cx);
+            }
+            None => {
+                if let Some((place, visible, seen)) = self.main_place.take() {
+                    (self.visible, self.seen_items) = (visible, seen);
+                    self.scroll_end_pending = place.is_none();
+                    self.scroll_restore = place;
+                }
+                self.focus_composer(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// One step back from a subagent's chat: to the one that started it, else the conversation.
+    pub(super) fn sub_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.sub_parent(cx).map(|(id, _)| id);
+        self.open_sub(parent, window, cx);
+    }
+
+    /// The shown subagent's parent, with its name.
+    fn sub_parent(&self, cx: &App) -> Option<(String, String)> {
+        let st = &self.model.read(cx).state;
+        let id = self.sub.as_deref()?;
+        let parent = st.tasks.iter().find(|t| t.ev.id == id)?.ev.parent.as_deref()?;
+        st.tasks.iter().find(|t| t.ev.id == parent && t.ev.id != id).map(|t| (t.ev.id.clone(), t.ev.description.clone().or_else(|| t.ev.agent.clone()).unwrap_or_default()))
+    }
+
+    /// A subagent's chat is open here and has the keyboard.
+    pub(super) fn sub_focused(&self, window: &Window, cx: &App) -> bool {
+        self.sub.is_some() && self.focus.contains_focused(window, cx)
+    }
+
+    /// Esc or ⌘[ in a subagent's chat steps back; an open sheet or image closes first.
+    pub(super) fn back_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let k = &e.keystroke;
+        let cmd_bracket = k.key == "[" && k.modifiers.platform && !k.modifiers.shift && !k.modifiers.alt && !k.modifiers.control;
+        let esc = k.key == "escape" && !k.modifiers.modified();
+        if self.sub.is_none() || !(cmd_bracket || esc) || self.preview.is_some() || self.model.read(cx).state.sheet.is_some() {
+            return false;
+        }
+        self.sub_back(window, cx);
+        true
+    }
+
+    fn render_sub_header(&self, id: &str, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let st = &self.model.read(cx).state;
+        let task = st.tasks.iter().find(|t| t.ev.id == id);
+        let kind = task.and_then(|t| t.ev.agent.clone()).unwrap_or_default();
+        let name = task.and_then(|t| t.ev.description.clone().or_else(|| t.ev.title.clone())).filter(|n| !n.is_empty()).unwrap_or_else(|| kind.clone());
+        let running = task.is_some_and(|t| t.active());
+        let (state, color) = match task.and_then(|t| t.ev.status.as_deref()) {
+            _ if running => ("running", c.accent),
+            Some("failed") => ("failed", c.danger),
+            Some("stopped") => ("stopped", c.subtle),
+            _ => ("done", c.success),
+        };
+        let time = task.map(|t| elapsed(t.elapsed_ms(now_ms()))).unwrap_or_default();
+        let back = self.sub_parent(cx).map(|(_, name)| name).unwrap_or_else(|| "Main".to_string());
+        let stop_id = id.to_string();
+        div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().h(px(34.0)).border_b_1().border_color(c.border).text_size(px(12.0))
+            .child(
+                div().id("cw-sub-back").debug_selector(|| "cw-sub-back".to_string()).flex_shrink_0().max_w(relative(0.35)).flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().cursor_pointer().text_color(c.muted)
+                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .tooltip(tip("Back (⌘[ or Esc)"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| this.sub_back(window, cx)))
+                    .child(Icon::new(IconName::ArrowLeft).size(px(13.0)))
+                    .child(div().min_w_0().truncate().child(back)),
+            )
+            .child(div().text_color(c.subtle).child("/"))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone()))
+            .when(name != kind, |d| d.child(div().flex_shrink_0().text_color(c.subtle).child(kind)))
+            .child(div().flex_1())
+            .child(div().flex_shrink_0().text_color(color).child(state))
+            .child(div().flex_shrink_0().text_color(c.subtle).child(time))
+            .when(running, |d| {
+                d.child(
+                    div().id("cw-sub-stop").debug_selector(|| "cw-sub-stop".to_string()).flex_shrink_0().flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().border_1().border_color(alpha(c.danger, 0.4)).cursor_pointer().text_color(c.danger)
+                        .hover(move |d| d.bg(alpha(c.danger, 0.14)))
+                        .tooltip(tip("Stop this subagent"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| this.send(Cmd::StopTask(stop_id.clone()), cx)))
+                        .child(Icon::new(IconName::CircleStop).size(px(12.0)))
+                        .child("Stop"),
+                )
+            })
+            .into_any_element()
+    }
+
     /// Back to the end of the chat, where what it asks is.
     pub(super) fn show_latest(&mut self, cx: &mut Context<Self>) {
         self.list.scroll_to_end();
@@ -1386,7 +1523,7 @@ impl CodeView {
     /// Something on screen counts time: a running turn, a subagent still running in the background, or dictation.
     fn live(&self, cx: &App) -> bool {
         let st = &self.model.read(cx).state;
-        let tree = st.tree_agents(now_ms());
+        let tree = if st.swarm_board().is_some() { st.tree_agents(now_ms()) } else { Vec::new() };
         let tree_needs_tick = !tree.is_empty() && !tree.iter().all(|t| t.waiting());
         st.busy || st.tasks.iter().any(|t| t.ev.agent.is_some() && t.running()) || st.live_log_task().is_some() || self.dictation.is_some() || tree_needs_tick
     }
@@ -1444,7 +1581,8 @@ impl CodeView {
     }
 
     /// Splices what changed since the last frame into the list state.
-    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_ends: &HashMap<String, u64>) {
+    #[allow(clippy::too_many_arguments)]
+    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_ends: &HashMap<String, u64>, cards: Vec<super::root::thread_view::TurnCard>) {
         let mut rows = build_display_rows(items, busy, compact_tools);
         if home {
             rows = super::home_events::fold(items, rows);
@@ -1455,16 +1593,7 @@ impl CodeView {
         } else {
             rows = collapse_turns(items, rows, busy, turn_ends, &self.flipped);
         }
-        if let Some(card) = &self.sub_threads
-            && !card.rows.is_empty()
-        {
-            let row = DisplayRow::SubThreads { key: format!("sub-threads-{}", card.task_id), card: card.clone() };
-            if matches!(rows.last(), Some(DisplayRow::Working)) {
-                rows.insert(rows.len() - 1, row);
-            } else {
-                rows.push(row);
-            }
-        }
+        rows = place_sub_rows(items, rows, cards);
         if items.len() != self.seen_items {
             self.seen_items = items.len();
             self.visible = PAGE_ROWS;
@@ -3154,12 +3283,13 @@ impl CodeView {
         use crate::ui::root::thread_view::{agent_state_line, card_head, render_model_stack, sub_state_color};
         let st = &self.model.read(cx).state;
         let now = now_ms();
-        let agents = st.tree_agents(now);
+        // Subagents have their rows in the transcript; only a swarm keeps its tree up here.
         let board = st.swarm_board();
+        board?;
+        let agents = st.tree_agents(now);
         if agents.is_empty() {
             return None;
         }
-        let is_swarm = board.is_some();
         let scale = if self.pane_size.width / px(1.0) < 440.0 { 0.92 } else { 1.0 };
         let running = agents.iter().filter(|t| t.running()).count();
         let waiting = agents.iter().filter(|t| t.waiting()).count();
@@ -3169,12 +3299,11 @@ impl CodeView {
         // Collapsed until the user opens it (`flipped` holds the opened ones); a subagent's own
         // permission request or question is in the approval area above the composer either way.
         let open = self.flipped.contains("agent-tree");
-        let (state_text, tone) = agent_state_line(running, waiting, finished, stopped, failed, is_swarm);
+        let (state_text, tone) = agent_state_line(running, waiting, finished, stopped, failed, true);
         let n = agents.len();
         let title = match board.and_then(|b| b.ev.title.as_deref()).filter(|t| !t.is_empty() && *t != "Swarm") {
             Some(title) => format!("Swarm · {title}"),
-            None if is_swarm => format!("{n} worker{}", if n == 1 { "" } else { "s" }),
-            None => format!("{n} subagent{}", if n == 1 { "" } else { "s" }),
+            None => format!("{n} worker{}", if n == 1 { "" } else { "s" }),
         };
         // An agent without its own model runs on the main one.
         let family_of = |model: Option<&str>| model_badge("winfer", model.or(Some(st.model.as_str())), None).map(|b| b.family);
@@ -3264,15 +3393,8 @@ impl CodeView {
             meta.push(elapsed(t.elapsed_ms(now)));
             // The step it is on (or the last it took), also nested tool calls.
             let step = t.recent_lines.last().cloned();
-            let (id_log, id_stop) = (id.clone(), id.clone());
+            let id_log = id.clone();
             let family = family_of(t.ev.model.as_deref());
-            let stop = (live && !is_swarm).then(|| {
-                div().id(SharedString::from(format!("agt-stop-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-stop-{id}") }).flex_shrink_0().p_0p5().rounded_md().opacity(0.6).hover(move |d| d.opacity(1.0).bg(alpha(c.danger, 0.14)))
-                    .tooltip(tip("Stop this subagent"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.send(Cmd::StopTask(id_stop.clone()), cx); }))
-                    .child(Icon::new(IconName::CircleStop).size(px(12.0)).text_color(c.danger))
-            });
             list = list.child(
                 div().id(SharedString::from(format!("agt-row-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-row-{id}") }).w_full().flex().items_center().justify_between().gap_2().px_2().py_1p5().rounded_md()
                     .when(i + 1 < n, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
@@ -3299,7 +3421,6 @@ impl CodeView {
                     .child(
                         div().flex().items_center().gap_1p5().flex_shrink_0()
                             .child(div().font_family(mono.clone()).text_size(px(10.5 * scale)).text_color(c.subtle).child(meta.join(" · ")))
-                            .children(stop)
                             .child(Icon::new(IconName::ChevronRight).size(px(13.0)).text_color(c.subtle)),
                     ),
             );
@@ -3910,9 +4031,17 @@ impl Render for CodeView {
                 self.set_input(&draft, window, cx);
             }
         }
-        let (items, approvals, busy, exited, sheet) = {
-            let m = self.model.read(cx);
-            (m.state.items.clone(), m.state.approvals.clone(), m.state.busy, m.state.exited.clone(), m.state.sheet)
+        if self.sub.as_ref().is_some_and(|id| { let st = &self.model.read(cx).state; !st.subs.contains_key(id) && !st.tasks.iter().any(|t| t.ev.id == *id) }) {
+            self.open_sub(None, window, cx);
+        }
+        let shown_sub = self.sub.clone();
+        let (items, approvals, busy, exited, sheet, cards) = {
+            let st = &self.model.read(cx).state;
+            let (items, busy, cards) = match &shown_sub {
+                Some(id) => (st.sub_transcript(id), st.tasks.iter().any(|t| t.ev.id == *id && t.running()), super::root::thread_view::nested_card(st, id, now).into_iter().collect()),
+                None => (st.items.clone(), st.busy, super::root::thread_view::turn_cards(st, self.sub_threads.as_deref(), now)),
+            };
+            (items, st.approvals.clone(), busy, st.exited.clone(), st.sheet, cards)
         };
         if !self.picks.is_empty() {
             self.picks.retain(|id, _| approvals.iter().any(|a| a.id == *id));
@@ -3934,9 +4063,9 @@ impl Render for CodeView {
         let view_width = ViewWidth::from_settings(&self.app.read(cx).rest);
         // Rows index into this list, so the transcript draws from it too, not from the model's.
         let items = Rc::new(if self.prefs(cx).8 { items } else { items.into_iter().filter(|i| !matches!(i, Item::Notice { text, error: false, .. } if crate::code::bg_note::parse(text).is_some())).collect() });
-        let home = crate::voice::home_pane(&self.model.read(cx).pane_id).is_some();
-        let turn_ends = self.model.read(cx).state.turn_ends.clone();
-        self.sync_list(&items, busy, compact_tools, now, home, &turn_ends);
+        let home = shown_sub.is_none() && crate::voice::home_pane(&self.model.read(cx).pane_id).is_some();
+        let turn_ends = if shown_sub.is_none() { self.model.read(cx).state.turn_ends.clone() } else { HashMap::new() };
+        self.sync_list(&items, busy, compact_tools, now, home, &turn_ends, cards);
         // A newly sent message resumes following the bottom, even when scrolled up.
         let last_user = items.iter().rev().find(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string());
         if last_user != self.last_user {
@@ -3947,6 +4076,9 @@ impl Render for CodeView {
         }
         if std::mem::take(&mut self.scroll_end_pending) {
             self.list.scroll_to_end();
+        }
+        if let Some(at) = self.scroll_restore.take() {
+            self.list.scroll_to(at);
         }
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
         let pane_id = self.model.read(cx).pane_id.clone();
@@ -4038,7 +4170,10 @@ impl Render for CodeView {
         let more_approvals = approvals.len().saturating_sub(1);
         let status = self.render_status(c, cx);
         let dictating = self.render_dictation(c, cx);
-        let composer = self.render_composer(c, cx);
+        let composer = shown_sub.is_none().then(|| self.render_composer(c, cx));
+        // A subagent's chat is read only: what it asks stays answerable, nothing else sits below.
+        let sub_header = shown_sub.as_deref().map(|id| self.render_sub_header(id, c, cx));
+        let in_main = shown_sub.is_none();
         let preview = self.preview.clone().map(|image| {
             div()
                 .id("cw-lightbox")
@@ -4115,7 +4250,7 @@ impl Render for CodeView {
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 let m = e.keystroke.modifiers;
                 let primary = if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform };
-                if !this.has_blocking_modal(cx) && primary && !m.alt && !m.shift && e.keystroke.key.eq_ignore_ascii_case("v") && this.paste_attachments(cx) {
+                if !this.has_blocking_modal(cx) && this.sub.is_none() && primary && !m.alt && !m.shift && e.keystroke.key.eq_ignore_ascii_case("v") && this.paste_attachments(cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -4183,6 +4318,8 @@ impl Render for CodeView {
                     }
                 } else if k == "escape" && this.preview.take().is_some() {
                     cx.notify();
+                } else if this.back_key(e, window, cx) {
+                    cx.stop_propagation();
                 } else if k == "escape" {
                     if this.model.read(cx).state.sheet.is_some() {
                         this.set_sheet(None, cx);
@@ -4217,12 +4354,13 @@ impl Render for CodeView {
             }))
             .drag_over::<ExternalPaths>(move |d, _, _, _| d.border_2().border_color(alpha(c.accent, 0.55)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if this.has_blocking_modal(cx) {
+                if this.has_blocking_modal(cx) || this.sub.is_some() {
                     return;
                 }
                 this.attach_paths(paths.paths().to_vec(), cx);
                 this.focus_composer(window, cx);
             }))
+            .children(sub_header)
             .child(div().flex_1().min_h_0().relative().overflow_hidden().debug_selector(|| "cw-transcript".to_string()).child(transcript)
                 // After the rows: pages whose rows weren't laid out this frame (scrolled away) are hidden.
                 .child({
@@ -4234,16 +4372,16 @@ impl Render for CodeView {
             // The composer and the strips attached to it share the transcript's column.
             .child(div().w_full().flex_shrink_0().flex().justify_center().child(
                 div().w_full().min_w_0().when_some(view_width.composer_max_width(fresh), |d, m| d.max_w(px(m + 16.0))).flex().flex_col()
-                    .children(status)
-                    .children(plan)
-                    .children(agent_tree)
-                    .children(limit_wait)
+                    .children(status.filter(|_| in_main))
+                    .children(plan.filter(|_| in_main))
+                    .children(agent_tree.filter(|_| in_main))
+                    .children(limit_wait.filter(|_| in_main))
                     .children(approval_cards)
                     .when(more_approvals > 0, |d| d.child(col(div().pb_2().px_1().text_size(px(11.0)).text_color(c.subtle).child(format!("{more_approvals} more waiting")))))
                     .children(exited_note)
-                    .children(popup)
-                    .children(dictating)
-                    .child(composer),
+                    .children(popup.filter(|_| in_main))
+                    .children(dictating.filter(|_| in_main))
+                    .children(composer),
             ))
             // Fixed below, so what opens above the composer doesn't move it. It gives way first
             // when the pane is short.
@@ -5133,73 +5271,76 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_subagents_card_is_calm_rows_that_keep_stop_and_their_open_state(cx: &mut gpui_kit::TestAppContext) {
-        use super::{CodeView, now_ms};
-        use crate::code::protocol::TaskEv;
+    fn subagents_are_one_row_per_turn_that_opens_a_read_only_chat(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::protocol::parse_line;
         use crate::code::session::CodeModel;
-        use crate::code::state::{CodeTask, Item};
         use crate::model::AppState;
         use gpui_kit::AppContext;
+        use serde_json::json;
 
         cx.update(gpui_kit::init);
         let (view, vcx) = cx.add_window_view(|window, cx| {
             let app = cx.new(|_| AppState::new());
             let model = cx.new(|_| {
                 let mut m = CodeModel::for_test(app.clone());
-                m.state.items.push(Item::Text { key: "t".into(), text: "Go".into(), streaming: false });
-                let agent = |id: &str, status: &str| CodeTask {
-                    ev: TaskEv { id: id.into(), agent: Some("general-purpose".into()), description: Some("Map the repo".into()), status: Some(status.into()), tools: Some(3), ..Default::default() },
-                    started_at: now_ms(),
-                    ended_at: (status != "running").then(now_ms),
-                    recent_lines: vec!["Write a.rs".into()],
-                };
-                // Finished ones show while the turn that started them runs.
-                m.state.busy = true;
-                m.state.turn_started = Some(now_ms().saturating_sub(1000));
-                m.state.tasks = vec![agent("a1", "running"), agent("a2", "done"), agent("a3", "failed")];
+                for line in [
+                    json!({"type":"user","text":"one"}),
+                    json!({"type":"task","id":"a1","agent":"Explore","description":"Map the repo","prompt":"Map it","status":"running","tools":3}),
+                    json!({"type":"task","id":"a2","agent":"Explore","parent":"a1","description":"Read the docs","status":"done"}),
+                    json!({"type":"text","id":"m1","text":"Started them"}),
+                    json!({"type":"user","text":"two"}),
+                    json!({"type":"task","id":"b1","agent":"general","description":"Fix it","status":"done"}),
+                    json!({"type":"sub","task":"a1","event":{"type":"text","id":"s1","text":"Looking around"}}),
+                ] {
+                    m.state.apply(parse_line(&line.to_string()).expect("an event"));
+                }
                 m
             });
             CodeView::new(model, app, window, cx)
         });
         let draw = |vcx: &mut gpui_kit::VisualTestContext| {
-            vcx.run_until_parked();
-            vcx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
         };
         draw(vcx);
-        draw(vcx);
-        assert!(vcx.debug_bounds("cw-agents-head").is_some(), "header");
-        assert!(vcx.debug_bounds("agt-row-a1").is_none(), "collapsed until the user opens it, even with agents running");
-        view.update(vcx, |v, cx| v.toggle("agent-tree", false, cx));
-        draw(vcx);
-        for id in ["agt-row-a1", "agt-row-a2", "agt-row-a3"] {
-            assert!(vcx.debug_bounds(id).is_some(), "{id}");
-        }
-        assert!(vcx.debug_bounds("agt-stop-a1").is_some(), "stop for the running one, without hovering");
-        assert!(vcx.debug_bounds("agt-stop-a2").is_none() && vcx.debug_bounds("agt-stop-a3").is_none(), "only a running one stops");
+        let turns: Vec<String> = view.update(vcx, |v, _| v.rows.iter().filter_map(|r| match r {
+            super::DisplayRow::SubThreads { key, card } => Some(format!("{key}:{}", card.rows.len())),
+            _ => None,
+        }).collect());
+        assert_eq!(turns.len(), 2, "one row per turn that has subagents: {turns:?}");
+        assert!(turns[0].ends_with(":2") && turns[1].ends_with(":1"), "{turns:?}");
+        let rows = view.update(vcx, |v, _| v.rows.iter().map(|r| matches!(r, super::DisplayRow::SubThreads { .. })).collect::<Vec<_>>());
+        assert!(rows.iter().position(|sub| *sub).unwrap() < rows.len() - 2, "the first turn's row stays with its turn: {rows:?}");
+        assert!(vcx.debug_bounds("cw-agents-head").is_none(), "no second card above the composer");
+        assert!(vcx.debug_bounds("sub-row-a1").is_none(), "collapsed until the user opens it");
 
-        // Opened it stays open while the agents stream on and a new one starts.
-        view.update(vcx, |v, cx| {
-            v.model.update(cx, |m, cx| {
-                m.state.tasks[0].recent_lines.push("Bash ls".into());
-                m.state.tasks.push(CodeTask { ev: TaskEv { id: "a4".into(), agent: Some("Explore".into()), status: Some("running".into()), ..Default::default() }, started_at: now_ms(), ended_at: None, recent_lines: Vec::new() });
-                cx.notify();
-            })
-        });
+        let first = turns[0].rsplit_once(':').unwrap().0.to_string();
+        view.update(vcx, |v, cx| v.toggle(&first, false, cx));
         draw(vcx);
-        assert!(vcx.debug_bounds("agt-row-a1").is_some() && vcx.debug_bounds("agt-row-a4").is_some(), "still open after updates");
-        view.update(vcx, |v, cx| v.toggle("agent-tree", true, cx));
+        assert!(vcx.debug_bounds("sub-row-a1").is_some() && vcx.debug_bounds("sub-row-a2").is_some());
+        assert!(vcx.debug_bounds("sub-stop-a1").is_some() && vcx.debug_bounds("sub-stop-a2").is_none(), "only a running one stops");
+
+        view.update_in(vcx, |v, window, cx| v.open_sub(Some("a1".into()), window, cx));
         draw(vcx);
-        assert!(vcx.debug_bounds("agt-row-a1").is_none() && vcx.debug_bounds("cw-agents-head").is_some(), "closed again");
-        view.update(vcx, |v, cx| {
-            v.model.update(cx, |m, cx| {
-                m.state.tasks.push(CodeTask { ev: TaskEv { id: "a5".into(), agent: Some("Explore".into()), status: Some("running".into()), ..Default::default() }, started_at: now_ms(), ended_at: None, recent_lines: Vec::new() });
-                cx.notify();
-            })
-        });
+        assert!(vcx.debug_bounds("cw-sub-back").is_some() && vcx.debug_bounds("cw-sub-stop").is_some());
+        assert!(view.update_in(vcx, |v, window, cx| v.sub_focused(window, cx)), "keys go to the subagent's chat");
+        let nested = view.update(vcx, |v, _| v.rows.iter().any(|r| matches!(r, super::DisplayRow::SubThreads { card, .. } if card.rows.len() == 1)));
+        assert!(nested, "the ones it started are listed inside it");
+
+        view.update_in(vcx, |v, window, cx| v.open_sub(Some("a2".into()), window, cx));
         draw(vcx);
-        assert!(vcx.debug_bounds("agt-row-a5").is_none(), "a new subagent doesn't open it");
+        assert!(vcx.debug_bounds("cw-sub-stop").is_none(), "a finished one has nothing to stop");
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(view.update(vcx, |v, _| v.sub.clone()), Some("a1".to_string()), "back to its parent first");
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+        assert_eq!(view.update(vcx, |v, _| v.sub.clone()), None);
+        assert!(vcx.debug_bounds("cw-sub-back").is_none());
     }
 
     #[gpui_kit::test]
@@ -5216,7 +5357,7 @@ mod tests {
             let model = cx.new(|_| CodeModel::for_test(app.clone()));
             CodeView::new(model, app, window, cx)
         });
-        let row = |id: &str, status: AgentStatus, asks: bool| SubThreadRow { pane_id: id.into(), name: id.into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None };
+        let row = |id: &str, status: AgentStatus, asks: bool| SubThreadRow { pane_id: id.into(), name: id.into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None };
         let card = |rows: Vec<SubThreadRow>| SubThreadsCard { task_id: "t1".into(), rows, elapsed: "5s".into(), waiting_line: None, has_asks: false, working_count: 1 };
         let draw = |vcx: &mut gpui_kit::VisualTestContext| {
             vcx.run_until_parked();

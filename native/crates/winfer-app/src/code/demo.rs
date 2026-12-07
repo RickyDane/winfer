@@ -72,7 +72,15 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps.push((300, Type("Find why the login test is flaky\r")));
             steps.push((300, Ev(json!({ "type": "turn_start" }))));
             steps.push((300, Ev(json!({ "type": "tool_start", "id": "ag1", "name": "Agent", "title": "Map the auth flow", "input": { "subagent_type": "Explore" } }))));
-            steps.push((100, Ev(json!({ "type": "task", "id": "s1", "tool_id": "ag1", "agent": "Explore", "description": "Map the auth flow", "model": "claude/haiku", "status": "running", "tools": 3, "last": "Grep \"session_token\" src/" }))));
+            steps.push((100, Ev(json!({ "type": "task", "id": "s1", "tool_id": "ag1", "agent": "Explore", "description": "Map the auth flow", "prompt": "Find where the session token is refreshed and whether the login test can race it.", "model": "claude/haiku", "status": "running", "tools": 3, "last": "Grep \"session_token\" src/" }))));
+            let sub = |event: serde_json::Value| Ev(json!({ "type": "sub", "task": "s1", "event": event }));
+            steps.push((100, sub(json!({ "type": "text", "id": "s1-a", "text": "I'll search for the token handling first." }))));
+            steps.push((100, sub(json!({ "type": "tool_start", "id": "s1-g", "name": "Grep", "title": "session_token src/" }))));
+            steps.push((100, sub(json!({ "type": "tool_end", "id": "s1-g", "ok": true, "output": "src/auth/session.ts:14\nsrc/auth/refresh.ts:9" }))));
+            steps.push((100, sub(json!({ "type": "tool_start", "id": "s1-r", "name": "Read", "title": "src/auth/refresh.ts" }))));
+            steps.push((100, sub(json!({ "type": "tool_end", "id": "s1-r", "ok": true, "output": "setInterval(refresh, 30_000)" }))));
+            steps.push((100, sub(json!({ "type": "text", "id": "s1-b", "text": "The token is refreshed on a **30 s timer**; a refresh between sign-in and the check makes the test flaky." }))));
+            steps.push((100, Ev(json!({ "type": "task", "id": "s4", "parent": "s1", "agent": "Explore", "description": "Read the auth docs", "status": "done", "tools": 2 }))));
             steps.push((300, Ev(json!({ "type": "task", "id": "s2", "agent": "general", "description": "Rerun the login test 20 times", "model": "claude/sonnet", "status": "running", "tools": 1, "last": "Bash npm test -- login --repeat 20" }))));
             steps.push((300, Ev(json!({ "type": "task", "id": "s3", "agent": "Explore", "description": "Check CI logs for timeouts", "model": "claude/haiku", "status": "running", "tools": 2, "last": "Read .github/workflows/ci.yml" }))));
             steps.push((900, Ev(json!({ "type": "task", "id": "s1", "tools": 5, "last": "Read src/auth/session.ts" }))));

@@ -43,7 +43,22 @@ pub struct CodeTask {
     pub recent_lines: Vec<String>,
 }
 
+/// What one subagent did, shown when it's opened.
+#[derive(Clone, Debug, Default)]
+pub struct Sub {
+    pub items: Vec<Item>,
+    /// The user message (by item key) it was started under.
+    pub turn: Option<String>,
+    /// Known from a saved conversation only: its transcript is still to be asked for.
+    pub unloaded: bool,
+}
+
 impl CodeTask {
+    /// A subagent's task: not a background shell, workflow, monitor or the board of a swarm.
+    pub fn is_subagent(&self) -> bool {
+        self.ev.agent.as_deref().is_some_and(|a| !matches!(a, "workflow" | "monitor" | "swarm-board"))
+    }
+
     pub fn running(&self) -> bool {
         self.ev.status.as_deref().is_none_or(|s| s == "running")
     }
@@ -207,6 +222,8 @@ pub struct CodeState {
     pub items: Vec<Item>,
     pub approvals: Vec<Approval>,
     pub tasks: Vec<CodeTask>,
+    /// Subagent transcripts by task id.
+    pub subs: std::collections::HashMap<String, Sub>,
     pub todos: Vec<Todo>,
     pub plan_done_at: Option<u64>,
     pub skills: Vec<String>,
@@ -244,12 +261,121 @@ impl Default for CodeState {
             session: None, model: String::new(), actual_model: None, models: Vec::new(), files: None, cwd: None, backend_session: None,
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
             sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
-            items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
+            items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), subs: Default::default(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
             usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, turn_ends: Default::default(), exited: None, paused_until: None, queued: 0,
             account: None,
             account_label: String::new(), outbox: Vec::new(),
             show_plan: None, surface: Default::default(), speed_armed: false, speed: None, turn_errored: false,
         }
+    }
+}
+
+/// One event that adds to or changes a transcript: the conversation's or a subagent's.
+fn apply_item(items: &mut Vec<Item>, ev: Ev) {
+    match ev {
+        Ev::TextDelta { id, text } => match find_last(items, |i| matches!(i, Item::Text { key, .. } if *key == id)) {
+            Some(i) => {
+                if let Item::Text { text: t, .. } = &mut items[i] {
+                    t.push_str(&text);
+                }
+            }
+            None => {
+                close_reasoning(items);
+                items.push(Item::Text { key: id, text, streaming: true });
+            }
+        },
+        Ev::Text { id, text } => match find_last(items, |i| matches!(i, Item::Text { key, .. } if *key == id)) {
+            Some(i) => items[i] = Item::Text { key: id, text, streaming: false },
+            None => {
+                close_reasoning(items);
+                items.push(Item::Text { key: id, text, streaming: false });
+            }
+        },
+        Ev::ReasoningDelta { id, text } => match find_last(items, |i| matches!(i, Item::Reasoning { key, .. } if *key == id)) {
+            Some(i) => {
+                if let Item::Reasoning { text: t, .. } = &mut items[i] {
+                    t.push_str(&text);
+                }
+            }
+            None => items.push(Item::Reasoning { key: id, text, streaming: true, started: now_ms(), ended: None }),
+        },
+        Ev::ReasoningEnd { id } => {
+            if !id.is_empty() {
+                if let Some(i) = find_last(items, |i| matches!(i, Item::Reasoning { key, .. } if *key == id)) {
+                    if let Item::Reasoning { text, streaming, ended, .. } = &mut items[i] {
+                        // Nothing to show (thinking the provider left out): no empty "Thought" row.
+                        if text.trim().is_empty() {
+                            items.remove(i);
+                            return;
+                        }
+                        *streaming = false;
+                        if ended.is_none() {
+                            *ended = Some(now_ms());
+                        }
+                    }
+                    return;
+                }
+            }
+            close_reasoning(items);
+        }
+        Ev::ToolStart { id, name, title, input } => {
+            // Upsert so early streaming tool starts refine their name/title/input in place
+            // without duplicating the card when a second reporting path or final payload arrives.
+            if let Some(i) = find_last(items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
+                if let Item::Tool { name: n, title: t, input: inp, .. } = &mut items[i] {
+                    if !name.is_empty() {
+                        *n = name;
+                    }
+                    if !title.is_empty() {
+                        *t = title;
+                    }
+                    let has_input = !input.is_null() && !input.as_object().is_some_and(serde_json::Map::is_empty);
+                    if has_input {
+                        *inp = input;
+                    }
+                }
+                return;
+            }
+            close_reasoning(items);
+            items.push(Item::Tool { key: id, name, title, input, output: String::new(), ok: None, diff: None, started: now_ms(), ended: None });
+        }
+        Ev::ToolOutput { id, chunk } => {
+            if let Some(i) = find_last(items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
+                if let Item::Tool { output, .. } = &mut items[i] {
+                    output.push_str(&chunk);
+                }
+            }
+        }
+        Ev::ToolEnd { id, ok, output, diff } => {
+            if let Some(i) = find_last(items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
+                if let Item::Tool { output: o, ok: k, diff: d, ended, .. } = &mut items[i] {
+                    *k = Some(ok);
+                    if !output.is_empty() {
+                        *o = output;
+                    }
+                    *d = diff;
+                    *ended = Some(now_ms());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A saved transcript entry as the item it was.
+fn restored_item(e: Restored) -> Item {
+    match e.role.as_str() {
+        "user" => Item::User { key: key(), text: without_note(e.text), at: 0, images: Vec::new() },
+        "assistant" => Item::Text { key: key(), text: e.text, streaming: false },
+        "tool" => {
+            let (name, title) = e.text.split_once('\t').unwrap_or((&e.text, ""));
+            Item::Tool { key: key(), name: name.to_string(), title: title.to_string(), input: Value::Null, output: String::new(), ok: Some(e.state.as_deref() != Some("failed")), diff: None, started: 0, ended: Some(0) }
+        }
+        "handoff" => match (e.from_model, e.to_model) {
+            (Some(from_model), Some(to_model)) => Item::Handoff { key: key(), from_model, from_actual: e.from_actual, to_model },
+            _ => Item::Notice { key: key(), text: e.text, error: false },
+        },
+        _ => Item::Notice { key: key(), text: e.text, error: false },
     }
 }
 
@@ -306,6 +432,68 @@ impl CodeState {
     /// A notice shown as an error.
     pub fn error(&mut self, text: impl Into<String>) {
         self.items.push(Item::Notice { key: key(), text: text.into(), error: true });
+    }
+
+    fn last_user_key(&self) -> Option<String> {
+        self.items.iter().rev().find(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string())
+    }
+
+    /// The subagents in the order they started, each after the one that started it, with how deep
+    /// it is nested. None while a swarm runs: its board and tree show those.
+    pub fn subagents(&self) -> Vec<(&CodeTask, usize)> {
+        if self.swarm_board().is_some() {
+            return Vec::new();
+        }
+        let mut all: Vec<&CodeTask> = self.tasks.iter().filter(|t| t.is_subagent()).collect();
+        all.sort_by_key(|t| t.started_at);
+        let known: std::collections::HashSet<&str> = all.iter().map(|t| t.ev.id.as_str()).collect();
+        let parent = |t: &CodeTask| t.ev.parent.as_deref().filter(|p| *p != t.ev.id && known.contains(p)).map(str::to_string);
+        let mut out = Vec::with_capacity(all.len());
+        let mut stack: Vec<(&CodeTask, usize)> = all.iter().rev().filter(|t| parent(t).is_none()).map(|t| (*t, 0)).collect();
+        while let Some((task, depth)) = stack.pop() {
+            out.push((task, depth));
+            stack.extend(all.iter().rev().filter(|t| parent(t).as_deref() == Some(task.ev.id.as_str())).map(|t| (*t, depth + 1)));
+        }
+        out
+    }
+
+    /// The user message (by item key) whose turn a subagent belongs to: its outermost parent's.
+    pub fn sub_turn(&self, id: &str) -> Option<&str> {
+        let mut id = id;
+        for _ in 0..self.tasks.len() {
+            match self.tasks.iter().find(|t| t.ev.id == id).and_then(|t| t.ev.parent.as_deref()) {
+                Some(p) if p != id && self.subs.contains_key(p) => id = p,
+                _ => break,
+            }
+        }
+        self.subs.get(id)?.turn.as_deref()
+    }
+
+    /// A subagent's transcript as its read-only chat shows it. One that sent nothing of its own
+    /// (an agent winfer only hears about) shows what the call that started it returned.
+    pub fn sub_transcript(&self, id: &str) -> Vec<Item> {
+        let mut items = self.subs.get(id).map(|s| s.items.clone()).unwrap_or_default();
+        if items.iter().any(|i| !matches!(i, Item::User { .. })) {
+            return items;
+        }
+        let note = |text: &str| Item::Notice { key: format!("sub-note-{id}"), text: text.to_string(), error: false };
+        if self.tasks.iter().any(|t| t.ev.id == id && t.active()) {
+            items.push(note("Nothing from it yet."));
+        } else if let Some(text) = self.task_output(id).filter(|t| !t.trim().is_empty()) {
+            items.push(Item::Text { key: format!("sub-out-{id}"), text, streaming: false });
+        } else {
+            items.push(note("No transcript of this subagent was kept."));
+        }
+        items
+    }
+
+    /// Asks for a restored subagent's transcript, once.
+    pub fn load_sub(&mut self, id: &str) {
+        if let Some(sub) = self.subs.get_mut(id)
+            && std::mem::take(&mut sub.unloaded)
+        {
+            self.outbox.push(Cmd::SubLog(id.to_string()));
+        }
     }
 
     pub fn set_sheet(&mut self, sheet: Option<Sheet>) {
@@ -477,89 +665,19 @@ impl CodeState {
                 }
             }
             Ev::Mode { mode } => self.mode = mode,
-            Ev::TextDelta { id, text } => match find_last(&self.items, |i| matches!(i, Item::Text { key, .. } if *key == id)) {
-                Some(i) => {
-                    if let Item::Text { text: t, .. } = &mut self.items[i] {
-                        t.push_str(&text);
-                    }
-                }
-                None => {
-                    close_reasoning(&mut self.items);
-                    self.items.push(Item::Text { key: id, text, streaming: true });
-                }
-            },
-            Ev::Text { id, text } => match find_last(&self.items, |i| matches!(i, Item::Text { key, .. } if *key == id)) {
-                Some(i) => self.items[i] = Item::Text { key: id, text, streaming: false },
-                None => {
-                    close_reasoning(&mut self.items);
-                    self.items.push(Item::Text { key: id, text, streaming: false });
-                }
-            },
-            Ev::ReasoningDelta { id, text } => match find_last(&self.items, |i| matches!(i, Item::Reasoning { key, .. } if *key == id)) {
-                Some(i) => {
-                    if let Item::Reasoning { text: t, .. } = &mut self.items[i] {
-                        t.push_str(&text);
-                    }
-                }
-                None => self.items.push(Item::Reasoning { key: id, text, streaming: true, started: now_ms(), ended: None }),
-            },
-            Ev::ReasoningEnd { id } => {
-                if !id.is_empty() {
-                    if let Some(i) = find_last(&self.items, |i| matches!(i, Item::Reasoning { key, .. } if *key == id)) {
-                        if let Item::Reasoning { text, streaming, ended, .. } = &mut self.items[i] {
-                            // Nothing to show (thinking the provider left out): no empty "Thought" row.
-                            if text.trim().is_empty() {
-                                self.items.remove(i);
-                                return;
-                            }
-                            *streaming = false;
-                            if ended.is_none() {
-                                *ended = Some(now_ms());
-                            }
-                        }
-                        return;
-                    }
-                }
-                close_reasoning(&mut self.items);
-            }
-            Ev::ToolStart { id, name, title, input } => {
-                // Upsert so early streaming tool starts refine their name/title/input in place
-                // without duplicating the card when a second reporting path or final payload arrives.
-                if let Some(i) = find_last(&self.items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
-                    if let Item::Tool { name: n, title: t, input: inp, .. } = &mut self.items[i] {
-                        if !name.is_empty() {
-                            *n = name;
-                        }
-                        if !title.is_empty() {
-                            *t = title;
-                        }
-                        let has_input = !input.is_null() && !input.as_object().is_some_and(serde_json::Map::is_empty);
-                        if has_input {
-                            *inp = input;
-                        }
-                    }
-                    return;
-                }
-                close_reasoning(&mut self.items);
-                self.items.push(Item::Tool { key: id, name, title, input, output: String::new(), ok: None, diff: None, started: now_ms(), ended: None });
-            }
-            Ev::ToolOutput { id, chunk } => {
-                if let Some(i) = find_last(&self.items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
-                    if let Item::Tool { output, .. } = &mut self.items[i] {
-                        output.push_str(&chunk);
-                    }
+            ev @ (Ev::TextDelta { .. } | Ev::Text { .. } | Ev::ReasoningDelta { .. } | Ev::ReasoningEnd { .. } | Ev::ToolStart { .. } | Ev::ToolOutput { .. } | Ev::ToolEnd { .. }) => apply_item(&mut self.items, ev),
+            Ev::Sub { task, event } => {
+                let turn = self.last_user_key();
+                let sub = self.subs.entry(task).or_insert_with(|| Sub { turn, ..Default::default() });
+                match *event {
+                    Ev::Notice { text } => sub.items.push(Item::Notice { key: key(), text, error: false }),
+                    event => apply_item(&mut sub.items, event),
                 }
             }
-            Ev::ToolEnd { id, ok, output, diff } => {
-                if let Some(i) = find_last(&self.items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
-                    if let Item::Tool { output: o, ok: k, diff: d, ended, .. } = &mut self.items[i] {
-                        *k = Some(ok);
-                        if !output.is_empty() {
-                            *o = output;
-                        }
-                        *d = diff;
-                        *ended = Some(now_ms());
-                    }
+            Ev::SubLog { id, entries } => {
+                if let Some(sub) = self.subs.get_mut(&id) {
+                    sub.unloaded = false;
+                    sub.items = entries.into_iter().map(restored_item).collect();
                 }
             }
             Ev::Approval(a) => {
@@ -581,7 +699,8 @@ impl CodeState {
                 macro_rules! merge {
                     ($($f:ident),*) => { $( if t.$f.is_some() { task.ev.$f = t.$f.clone(); } )* };
                 }
-                merge!(tool_id, title, description, agent, tools, last, status, output_file, exit_code, model);
+                merge!(tool_id, title, description, agent, tools, last, status, output_file, exit_code, model, parent);
+                let subagent = task.is_subagent();
                 if task.running() {
                     task.ended_at = None;
                 } else if task.ended_at.is_none() {
@@ -594,6 +713,15 @@ impl CodeState {
                         if n > 8 {
                             task.recent_lines.drain(..n - 8);
                         }
+                    }
+                }
+                if subagent {
+                    let turn = self.last_user_key();
+                    let sub = self.subs.entry(t.id).or_insert_with(|| Sub { turn, ..Default::default() });
+                    if let Some(prompt) = t.prompt
+                        && !sub.items.iter().any(|i| matches!(i, Item::User { .. }))
+                    {
+                        sub.items.insert(0, Item::User { key: key(), text: prompt, at: now, images: Vec::new() });
                     }
                 }
             }
@@ -727,6 +855,7 @@ impl CodeState {
                 self.turn_ends.clear();
                 self.approvals.clear();
                 self.tasks.clear();
+                self.subs.clear();
                 self.todos.clear();
                 self.plan_done_at = None;
                 self.busy = false;
@@ -738,21 +867,21 @@ impl CodeState {
                 (self.speed, self.speed_armed) = (None, false);
                 self.turn_errored = false;
             }
-            Ev::Restore { transcript } => {
+            Ev::Restore { transcript, subagents } => {
+                let mut turns = Vec::new();
                 for e in transcript {
-                    self.items.push(match e.role.as_str() {
-                        "user" => Item::User { key: key(), text: without_note(e.text), at: 0, images: Vec::new() },
-                        "assistant" => Item::Text { key: key(), text: e.text, streaming: false },
-                        "tool" => {
-                            let (name, title) = e.text.split_once('\t').unwrap_or((&e.text, ""));
-                            Item::Tool { key: key(), name: name.to_string(), title: title.to_string(), input: Value::Null, output: String::new(), ok: Some(e.state.as_deref() != Some("failed")), diff: None, started: 0, ended: Some(0) }
-                        }
-                        "handoff" => match (e.from_model, e.to_model) {
-                            (Some(from_model), Some(to_model)) => Item::Handoff { key: key(), from_model, from_actual: e.from_actual, to_model },
-                            _ => Item::Notice { key: key(), text: e.text, error: false },
-                        },
-                        _ => Item::Notice { key: key(), text: e.text, error: false },
-                    });
+                    let item = restored_item(e);
+                    if matches!(item, Item::User { .. }) {
+                        turns.push(item.key().to_string());
+                    }
+                    self.items.push(item);
+                }
+                for r in subagents {
+                    let turn = (r.turn as usize).checked_sub(1).and_then(|i| turns.get(i)).cloned();
+                    self.subs.insert(r.id.clone(), Sub { turn, unloaded: true, ..Default::default() });
+                    self.tasks.retain(|t| t.ev.id != r.id);
+                    let ev = TaskEv { id: r.id, parent: r.parent, tool_id: r.tool_id, description: Some(r.title.clone()), title: Some(r.title), agent: Some(r.agent), model: r.model, status: Some(r.status), tools: Some(r.tools), ..Default::default() };
+                    self.tasks.push(CodeTask { ev, started_at: r.started * 1000, ended_at: Some(r.ended.unwrap_or(r.started) * 1000), recent_lines: Vec::new() });
                 }
                 self.notice("Resumed session");
             }
@@ -787,6 +916,13 @@ impl CodeState {
             Ev::Undone { files, error } => {
                 if let Some(i) = find_last(&self.items, |i| matches!(i, Item::User { .. })) {
                     self.items.truncate(i);
+                    // That turn's subagents go with it.
+                    let kept: std::collections::HashSet<&str> = self.items.iter().map(Item::key).collect();
+                    let gone: Vec<String> = self.subs.iter().filter(|(_, s)| s.turn.as_deref().is_some_and(|t| !kept.contains(t))).map(|(id, _)| id.clone()).collect();
+                    for id in gone {
+                        self.subs.remove(&id);
+                        self.tasks.retain(|t| t.ev.id != id);
+                    }
                 }
                 let files = files.unwrap_or_default();
                 match error {
@@ -914,6 +1050,60 @@ mod tests {
 
     fn ev(v: Value) -> Ev {
         serde_json::from_value(v).unwrap()
+    }
+
+    fn feed(s: &mut CodeState, line: Value) {
+        s.apply(parse_line(&line.to_string()).expect("an event"));
+    }
+
+    #[test]
+    fn subagents_keep_their_own_transcript_under_their_turn() {
+        use serde_json::json;
+        let mut s = CodeState::default();
+        feed(&mut s, json!({"type":"user","text":"go"}));
+        let turn = s.items[0].key().to_string();
+        feed(&mut s, json!({"type":"task","id":"a","agent":"Explore","title":"Find it","prompt":"Find the bug","status":"running"}));
+        feed(&mut s, json!({"type":"task","id":"sh","title":"npm run dev","status":"running"}));
+        feed(&mut s, json!({"type":"sub","task":"a","event":{"type":"text","id":"m1","text":"Looking"}}));
+        feed(&mut s, json!({"type":"sub","task":"a","event":{"type":"tool_start","id":"t1","name":"Read","title":"a.rs"}}));
+        feed(&mut s, json!({"type":"sub","task":"a","event":{"type":"tool_end","id":"t1","ok":true}}));
+        assert_eq!(s.items.len(), 1, "the conversation itself is untouched");
+        let items = &s.subs["a"].items;
+        assert!(matches!(&items[..], [Item::User { text, .. }, Item::Text { .. }, Item::Tool { ok: Some(true), .. }] if text == "Find the bug"), "{items:?}");
+        assert!(!s.subs.contains_key("sh"), "a background shell is not a subagent");
+
+        feed(&mut s, json!({"type":"user","text":"again"}));
+        feed(&mut s, json!({"type":"task","id":"b","agent":"general","status":"running"}));
+        feed(&mut s, json!({"type":"task","id":"c","agent":"general","parent":"a","status":"running"}));
+        let order: Vec<(&str, usize)> = s.subagents().iter().map(|(t, d)| (t.ev.id.as_str(), *d)).collect();
+        assert_eq!(order, [("a", 0), ("c", 1), ("b", 0)]);
+        assert_eq!(s.sub_turn("c"), Some(turn.as_str()), "a nested one belongs to its parent's turn");
+        assert_ne!(s.sub_turn("b"), Some(turn.as_str()));
+
+        feed(&mut s, json!({"type":"undone"}));
+        assert!(s.subs.contains_key("a") && !s.subs.contains_key("b"), "the undone turn's subagents go");
+        assert!(!s.tasks.iter().any(|t| t.ev.id == "b"));
+        feed(&mut s, json!({"type":"cleared"}));
+        assert!(s.subs.is_empty() && s.subagents().is_empty());
+    }
+
+    #[test]
+    fn restored_subagents_ask_for_their_transcript_once() {
+        use serde_json::json;
+        let mut s = CodeState::default();
+        feed(&mut s, json!({"type":"restore",
+            "transcript":[{"role":"user","text":"one"},{"role":"assistant","text":"ok"},{"role":"user","text":"two"}],
+            "subagents":[{"id":"a","title":"Find it","agent":"Explore","status":"done","tools":3,"started":100,"ended":160,"turn":2,"toolId":"tu1","parent":null,"model":null}]}));
+        let second = s.items[2].key().to_string();
+        assert_eq!(s.sub_turn("a"), Some(second.as_str()));
+        let (task, depth) = s.subagents()[0];
+        assert_eq!((task.elapsed_ms(now_ms()), depth, task.running()), (60_000, 0, false));
+        s.outbox.clear();
+        s.load_sub("a");
+        s.load_sub("a");
+        assert!(matches!(&s.outbox[..], [Cmd::SubLog(id)] if id == "a"));
+        feed(&mut s, json!({"type":"sub_log","id":"a","entries":[{"role":"user","text":"Find the bug"},{"role":"tool","text":"Read\ta.rs","state":"done"}]}));
+        assert!(matches!(&s.subs["a"].items[..], [Item::User { .. }, Item::Tool { name, .. }] if name == "Read"));
     }
 
     #[test]
