@@ -2149,7 +2149,6 @@ impl Render for Root {
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)
         };
         let c = theme::colors(&theme_id);
-        let overview_header = (view == View::Overview).then(|| self.render_overview_header(&c, cx));
         // Home's opening brief: when the user comes to Home after a while away.
         let home_on = view == View::Home;
         if home_on != self.home.shown {
@@ -2288,7 +2287,7 @@ impl Render for Root {
                     .pb_2()
                     .child(sidebar)
                     .child(
-                        div().flex_1().min_w_0().min_h_0().flex().flex_col().children(overview_header).children(agent_bar).child(div()
+                        div().flex_1().min_w_0().min_h_0().flex().flex_col().children(agent_bar).child(div()
                             .relative()
                             .flex_1()
                             .min_w_0()
