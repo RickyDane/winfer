@@ -1049,7 +1049,7 @@ impl Root {
                     items.splice(0..1, first);
                     items.push(MenuItem::Separator);
                     items.extend(self.task_menu(&task, None, cx).into_iter().filter(|i| {
-                        !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree") || label == "Show in its workspace")
+                        !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree") || label.starts_with("Merge ") || label == "Show in its workspace")
                     }));
                     items
                 } else {

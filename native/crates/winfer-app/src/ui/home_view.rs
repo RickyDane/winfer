@@ -651,6 +651,9 @@ impl Root {
         if let Some(p) = pane.filter(|p| p.worktree.is_some()) {
             items.push(MenuItem::command("Show changes", Command::ShowChanges(PaneRef::Id(p.id.clone()))));
         }
+        for (id, label) in super::thread_overview::thread_merge_targets(s, t, shown) {
+            items.push(MenuItem::command(label, Command::MergeWorktree(PaneRef::Id(id))));
+        }
         if let Some(path) = worktree {
             items.push(MenuItem::run(if cfg!(target_os = "macos") { "Open worktree in Finder" } else { "Open worktree in Explorer" }, move |_, _, _| super::sidebar::reveal_path(&path)));
         }

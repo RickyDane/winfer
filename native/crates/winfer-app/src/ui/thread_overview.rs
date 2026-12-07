@@ -13,7 +13,7 @@ use super::thread_view::{
     SubThreadActionKind, compact_option_label, render_model_stack, sub_dot_color, sub_state_color,
     sub_threads_state_line, visible_sub_threads,
 };
-use super::threads::{LifecycleBucket, SubThread, ThreadId, ThreadList, ThreadStatus};
+use super::threads::{SubThread, ThreadId, ThreadList, ThreadStatus};
 use super::*;
 use crate::code::protocol::Cmd;
 use crate::model::{AgentStatus, AppState, THREAD_TILE_PREFIX, View, WorktreeInfo, is_thread_tile_id};
@@ -162,13 +162,25 @@ pub(super) fn aggregate_diff_stats_with<'a, 'b>(
     any.then_some(total)
 }
 
-/// Finds the mergeable local worktree pane for a Ready task (if any).
-pub fn ready_merge_pane(state: &AppState, task: &HomeTask) -> Option<String> {
-    task.panes.iter().find_map(|pid| {
-        let p = state.pane(pid)?;
-        let wt = p.worktree.as_ref()?;
-        (!p.archived && p.remote.is_none() && !task.merged.contains(&wt.path)).then(|| p.id.clone())
-    })
+/// What a thread's "…" menu can merge while `shown` is on screen, as (pane, label): the shown
+/// agent's worktree, and on Main also every other agent's (a fork's Main has none of its own).
+pub fn thread_merge_targets(state: &AppState, task: &HomeTask, shown: Option<&str>) -> Vec<(String, String)> {
+    let main = shown.is_none_or(|id| task.panes.first().is_some_and(|p| p == id));
+    let worktree = |id: &str| state.pane(id).filter(|p| p.remote.is_none()).and_then(|p| p.worktree.as_ref());
+    let mut paths = HashSet::new();
+    let mut out = Vec::new();
+    if let Some((id, wt)) = shown.and_then(|id| worktree(id).map(|wt| (id, wt))) {
+        paths.insert(wt.path.as_str());
+        out.push((id.to_string(), format!("Merge into {}", wt.base)));
+    }
+    for id in task.panes.iter().filter(|_| main) {
+        if let Some(wt) = worktree(id)
+            && paths.insert(wt.path.as_str())
+        {
+            out.push((id.clone(), format!("Merge {} into {}", wt.branch, wt.base)));
+        }
+    }
+    out
 }
 
 /// Which underlying session an Overview thread tile renders in its body.
@@ -723,8 +735,8 @@ impl Root {
     }
 
     /// Renders a single Overview tile for a thread (`"thread:<task_id>"`) with the real live
-    /// WinferCode (`CodeView`) or terminal (`TerminalView`) surface, a slim Ready/Merge bar when
-    /// mergeable, and a compact collapsible sub-threads strip with in-tile drill-in.
+    /// WinferCode (`CodeView`) or terminal (`TerminalView`) surface and a compact collapsible
+    /// sub-threads strip with in-tile drill-in.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_thread_tile(
         &mut self,
@@ -839,16 +851,8 @@ impl Root {
             cx,
         );
 
-        // ---- Optional top strips (drill breadcrumb, Ready/Merge bar, collapsible sub-threads strip) ----
+        // ---- Optional top strips (drill breadcrumb, collapsible sub-threads strip) ----
         let drill_bar = drilled_sub.as_ref().map(|sub| self.render_tile_drill_bar(task_id, sub, c, cx));
-        let merge_bar = if drilled_sub.is_none() && item.bucket == LifecycleBucket::Ready {
-            ready_merge_pane(self.state.read(cx), &task).map(|merge_pid| {
-                let branch_text = item.branch.clone().unwrap_or_else(|| "ready".to_string());
-                self.render_tile_merge_bar(task_id, &branch_text, merge_pid, c, mono.clone(), cx)
-            })
-        } else {
-            None
-        };
         let sub_strip = (drilled_sub.is_none() && !subs.is_empty())
             .then(|| self.render_tile_sub_threads_strip(&task, &subs, &item.summary.elapsed, c, mono.clone(), cx));
 
@@ -870,7 +874,6 @@ impl Root {
                 }
             }))
             .children(drill_bar)
-            .children(merge_bar)
             .children(sub_strip)
             .child(live_body);
 
@@ -908,66 +911,6 @@ impl Root {
                 .child(div().absolute().top_0().left_0().size_full().rounded_2xl().border_1().border_color(border_color))
                 .into_any_element(),
         )
-    }
-
-    /// Slim branch + Merge bar shown below the header on Ready threads while preserving the real composer.
-    fn render_tile_merge_bar(
-        &self,
-        task_id: &str,
-        branch_text: &str,
-        merge_pid: String,
-        c: Colors,
-        mono: SharedString,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        div()
-            .h(px(30.0))
-            .flex_shrink_0()
-            .mx_2()
-            .mt_1p5()
-            .px_2p5()
-            .rounded_lg()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .border_1()
-            .border_color(Hsla { a: 0.35, ..c.success })
-            .bg(Hsla { a: 0.08, ..c.success })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w_0()
-                    .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0().text_color(c.success))
-                    .child(div().min_w_0().truncate().font_family(mono).text_size(px(11.0)).text_color(c.muted).child(branch_text.to_string())),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("ov-tile-merge-{task_id}")))
-                    .h(px(21.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(Hsla { a: 0.45, ..c.success })
-                    .bg(Hsla { a: 0.15, ..c.success })
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c.success)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(Hsla { a: 0.25, ..c.success }))
-                    .tooltip(|window, cx| Tooltip::new("Review and merge worktree branch").build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.execute(Command::MergeWorktree(PaneRef::Id(merge_pid.clone())), window, cx);
-                    }))
-                    .child("Merge"),
-            )
     }
 
     /// Calm "T3 Code" style collapsible sub-threads strip compactly scaled for Overview tiles,
@@ -1679,24 +1622,25 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn ready_merge_pane_skips_merged_worktrees_and_tile_defaults_expand_on_asks() {
+    fn a_threads_menu_merges_every_agents_worktree_and_tile_defaults_expand_on_asks() {
         let (mut s, ws) = make_state();
-        let p1 = s.add_pane("winfer", AddPane {
-            workspace_id: Some(ws.clone()),
-            headless: true,
-            existing_worktree: Some(WorktreeInfo { repo: "/r".into(), path: "/wt/1".into(), branch: "feat/a".into(), base: "main".into() }),
-            ..Default::default()
-        });
-        let p2 = s.add_pane("winfer", AddPane {
-            workspace_id: Some(ws.clone()),
-            headless: true,
-            existing_worktree: Some(WorktreeInfo { repo: "/r".into(), path: "/wt/2".into(), branch: "feat/b".into(), base: "main".into() }),
-            ..Default::default()
-        });
-        let mut t = task("t1", 1, Some(&ws), TaskMode::Fork, Stage::Ready, vec![p1.clone(), p2.clone()]);
-        assert_eq!(ready_merge_pane(&s, &t), Some(p1.clone()));
-        t.merged.push("/wt/1".into());
-        assert_eq!(ready_merge_pane(&s, &t), Some(p2));
+        let mut add = |n: u32| {
+            s.add_pane("winfer", AddPane {
+                workspace_id: Some(ws.clone()),
+                headless: true,
+                existing_worktree: Some(WorktreeInfo { repo: "/r".into(), path: format!("/wt/{n}"), branch: format!("feat/{n}"), base: "main".into() }),
+                ..Default::default()
+            })
+        };
+        let (p1, p2) = (add(1), add(2));
+        let t = task("t1", 1, Some(&ws), TaskMode::Fork, Stage::Ready, vec![p1.clone(), p2.clone()]);
+        // A fork's Main has no worktree: every agent's branch is offered.
+        let all = vec![(p1.clone(), "Merge feat/1 into main".to_string()), (p2.clone(), "Merge feat/2 into main".to_string())];
+        assert_eq!(thread_merge_targets(&s, &t, None), all);
+        assert_eq!(thread_merge_targets(&s, &t, Some(&p1))[0], (p1.clone(), "Merge into main".to_string()));
+        assert_eq!(thread_merge_targets(&s, &t, Some(&p1)).len(), 2);
+        // Drilled into a sub-thread: only its own.
+        assert_eq!(thread_merge_targets(&s, &t, Some(&p2)), vec![(p2, "Merge into main".to_string())]);
 
         let mut overrides = HashMap::new();
         assert!(tile_expanded_state(&overrides, "t1", true));

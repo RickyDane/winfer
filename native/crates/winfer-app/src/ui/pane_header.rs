@@ -9,6 +9,7 @@ use super::home_view::machine_chip;
 use super::menu::MenuItem;
 use super::orchestration::{format_cost, format_tokens};
 use super::review::DiffStats;
+use super::thread_overview::thread_merge_targets;
 use super::threads::ThreadItem;
 use super::*;
 use crate::model::Overlay;
@@ -596,6 +597,7 @@ impl Root {
         remote_machine: Option<&str>,
         caps: ThreadHeaderCapabilities,
         zoomed: bool,
+        cx: &App,
     ) -> Vec<MenuItem> {
         let mut items = Vec::new();
         let focus_tid = task_id.to_string();
@@ -626,13 +628,19 @@ impl Root {
             }
         }
 
+        // The shown agent's worktree, and on Main the other agents' too.
+        if let Some(task) = self.task(task_id) {
+            let shown = active_pane.map(|p| p.id.as_str());
+            for (id, label) in thread_merge_targets(self.state.read(cx), task, shown) {
+                items.push(MenuItem::command(label, Command::MergeWorktree(PaneRef::Id(id))));
+            }
+        }
         if let Some(p) = active_pane.filter(|p| p.remote.is_none())
             && let Some(wt) = &p.worktree
         {
             let target = PaneRef::Id(p.id.clone());
             let path = wt.path.clone();
             items.push(MenuItem::command("Show changes", Command::ShowChanges(target.clone())));
-            items.push(MenuItem::command(format!("Merge into {}", wt.base), Command::MergeWorktree(target.clone())));
             items.push(MenuItem::run(
                 if cfg!(target_os = "macos") { "Reveal worktree in Finder" } else { "Show worktree in Explorer" },
                 move |_, _, _| sidebar::reveal_path(&path),
@@ -1229,6 +1237,7 @@ impl Root {
                         m_remote.as_deref(),
                         caps,
                         zoomed,
+                        cx,
                     );
                     let at = point(e.position().x - px(240.0), e.position().y + px(10.0));
                     this.open_menu(at, None, items, cx);
