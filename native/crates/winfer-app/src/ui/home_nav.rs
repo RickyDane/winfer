@@ -65,6 +65,7 @@ pub fn who(mode: TaskMode, picked: Option<&str>, panes: &[String], open: impl Fn
 }
 
 /// Home's replies after the first `seen` items: the "n new" on the way back.
+#[allow(dead_code)]
 pub fn new_replies(items: &[Item], seen: usize) -> usize {
     items.iter().skip(seen).filter(|i| matches!(i, Item::Text { text, .. } if !text.trim().is_empty())).count()
 }

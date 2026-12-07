@@ -142,6 +142,10 @@ mod home_view;
 // Threads-first model & API consumed by sidebar (Phase 2) and focused thread / overview (Phase 3).
 #[path = "threads.rs"]
 pub mod threads;
+#[path = "thread_view.rs"]
+pub(super) mod thread_view;
+#[path = "thread_overview.rs"]
+pub(super) mod thread_overview;
 #[path = "desktop/mod.rs"]
 mod desktop_ui;
 #[path = "jarvis_ui.rs"]
@@ -497,6 +501,7 @@ pub struct Root {
     new_menu: new_menu::NewMenu,
     pane_note: Option<pane_note::NoteUi>,
     welcome: welcome::WelcomeUi,
+    thread_ui: thread_overview::ThreadUi,
 }
 
 /// Writes state snapshot number `seq` unless a newer one was already written: a save still on its
@@ -583,6 +588,7 @@ impl Root {
                     this.tick_failover(cx);
                     this.deliver_bg_notes(cx);
                     this.tick_home(cx);
+                    this.tick_thread_diffs(cx);
                     this.tick_memory(cx);
                     this.tick_observe(cx);
                     this.mark_local_chats(cx);
@@ -681,7 +687,7 @@ impl Root {
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -947,6 +953,10 @@ impl Root {
                 terminal::Link::File { path, line }
             };
             this.open_link(pane.clone(), link, false, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, ev: &thread_view::SubThreadEvent, window, cx| {
+            this.handle_sub_thread_event(ev.clone(), window, cx);
         })
         .detach();
         self.code_views.insert(id.to_string(), view.clone());
@@ -1345,8 +1355,8 @@ impl Root {
             return;
         }
         self.focused_view = focused.clone();
-        // Not a pane: Home's chats focus their own composer.
-        if let Some(id) = focused.filter(|id| !crate::voice::is_orchestrator(id)) {
+        // Not a pane: Home's chats focus their own composer; thread tiles in Overview aren't terminal panes.
+        if let Some(id) = focused.filter(|id| !crate::voice::is_orchestrator(id) && !thread_overview::is_thread_tile(id)) {
             let provider = self.state.read(cx).pane(&id).map(|p| p.provider.clone()).unwrap_or_default();
             if self.uses_code(&provider, &id, cx) {
                 if let Some(view) = self.code_view(&id, window, cx) {
@@ -1515,7 +1525,7 @@ impl Root {
         let view = s.view();
         let live_on = self.voice_on();
         let all: Vec<&Pane> = s.all_panes().collect();
-        let sessions = all.iter().filter(|p| !p.archived).count();
+        let sessions = if self.home.loaded { self.overview_tile_count(cx) } else { all.iter().filter(|p| !p.archived).count() };
         let archived = all.iter().filter(|p| p.archived).count();
         let waiting = all.iter().any(|p| !p.archived && p.status == AgentStatus::NeedsInput);
         let c = *c;
@@ -1699,8 +1709,14 @@ impl Root {
             _ => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut gutters),
         }
         for rect in rects {
-            let Some(pane) = self.state.read(cx).pane(&rect.id).cloned() else { continue };
             let index = order.iter().position(|id| *id == rect.id).unwrap_or(0) + 1;
+            if let Some(task_id) = thread_overview::parse_thread_tile_id(&rect.id) {
+                if let Some(element) = self.render_thread_tile(&rect.id, task_id, index, zoomed.as_ref() == Some(&rect.id), rect.bounds, origin, c, window, cx) {
+                    area = area.child(element);
+                }
+                continue;
+            }
+            let Some(pane) = self.state.read(cx).pane(&rect.id).cloned() else { continue };
             let element = self.render_pane(&pane, index, zoomed.as_ref() == Some(&rect.id), rect.bounds, origin, c, window, cx);
             area = area.child(element);
         }
@@ -2074,6 +2090,10 @@ impl Render for Root {
         self.sync_branch_dialog(window, cx);
         self.sync_mobile(cx);
         self.sync_focus(window, cx);
+        if self.state.read(cx).view() == View::Overview {
+            self.load_home(cx);
+            self.sync_thread_overview(cx);
+        }
         let (theme_id, view, sidebar_open, side_open, side_width, tree, zoomed) = {
             let s = self.state.read(cx);
             let (tree, zoomed) = match s.view() {
@@ -2083,6 +2103,7 @@ impl Render for Root {
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)
         };
         let c = theme::colors(&theme_id);
+        let overview_header = (view == View::Overview).then(|| self.render_overview_header(&c, cx));
         // Home's opening brief: when the user comes to Home after a while away.
         let home_on = view == View::Home;
         if home_on != self.home.shown {
@@ -2221,7 +2242,7 @@ impl Render for Root {
                     .pb_2()
                     .child(sidebar)
                     .child(
-                        div().flex_1().min_w_0().min_h_0().flex().flex_col().children(agent_bar).child(div()
+                        div().flex_1().min_w_0().min_h_0().flex().flex_col().children(overview_header).children(agent_bar).child(div()
                             .relative()
                             .flex_1()
                             .min_w_0()

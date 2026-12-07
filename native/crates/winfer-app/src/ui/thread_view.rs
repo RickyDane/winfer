@@ -1,0 +1,1190 @@
+//! Focused thread view: inline collapsible sub-threads card inside the Main conversation,
+//! breadcrumb navigation ("workspace / Thread title / Sub-thread name" + "← Back to Main"),
+//! inline quick-answer / Approve routing, and the Home header `Chat | Overview` switch.
+
+use super::answer::Via;
+use super::commands::{Command, PaneRef, ViewTarget};
+use super::home::{HomeTask, TaskMode};
+use super::home_nav::{self, Who};
+use super::home_view::machine_chip;
+use super::model_badge::{self, Family};
+use super::sidebar::monogram_tile;
+use super::threads::{SubThread, ThreadItem, sub_thread_summary};
+use super::*;
+use crate::code::protocol::Approval;
+use crate::model::{AgentStatus, View};
+use crate::ui::code_view::{Env, spinner};
+use gpui_kit::component::tooltip::Tooltip;
+use std::hash::{Hash, Hasher};
+use winfer_core::jarvis_policy::{ActionClass, shell::classify_shell};
+use winfer_core::question::Asked;
+
+/// Events emitted by the inline sub-threads card rendered inside `CodeView`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubThreadEvent {
+    Drill { task_id: String, pane_id: String },
+    Approve { pane_id: String },
+    Answer { pane_id: String, answer: String },
+}
+
+/// Inline action offered on a sub-thread row when it is waiting for the user.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SubThreadActionKind {
+    /// Single-select question with short option buttons answered in place.
+    QuickAnswer { options: Vec<String> },
+    /// Non-destructive permission request approved in place on explicit click.
+    Approve,
+    /// Destructive request, multi-question, multi-select, or free-text prompt: drill in for normal confirmation.
+    ReviewInSubThread { label: &'static str },
+}
+
+/// Snapshot of one sub-thread row for rendering inside the Main chat's inline card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubThreadRow {
+    pub pane_id: String,
+    pub name: String,
+    pub model_name: String,
+    pub family: Option<Family>,
+    pub status: AgentStatus,
+    pub detail: String,
+    pub asks: bool,
+    pub diff: Option<(u64, u64)>,
+    pub action: Option<SubThreadActionKind>,
+}
+
+impl Hash for SubThreadRow {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.pane_id.hash(state);
+        self.name.hash(state);
+        self.model_name.hash(state);
+        self.family.map(|f| f as u8).hash(state);
+        (self.status as u8).hash(state);
+        self.detail.hash(state);
+        self.asks.hash(state);
+        self.diff.hash(state);
+        self.action.hash(state);
+    }
+}
+
+/// Snapshot of the inline collapsible "Sub-threads" card shown inside a Main chat.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SubThreadsCard {
+    pub task_id: String,
+    pub rows: Vec<SubThreadRow>,
+    pub summary_text: String,
+    pub elapsed: String,
+    pub waiting_line: Option<String>,
+    pub has_asks: bool,
+    pub working_count: usize,
+}
+
+/// Step-by-step back navigation result for Esc / `⌘[` inside a focused thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackAction {
+    /// Do not intercept (leave key to chat/terminal or not in a thread).
+    None,
+    /// Step back from a drilled-in sub-thread to the thread's Main chat.
+    ToMain,
+    /// Step back from a thread's Main chat to Home.
+    ToHome,
+}
+
+/// Breadcrumb segments for the focused thread header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadBreadcrumb {
+    pub workspace: String,
+    pub thread_title: String,
+    pub sub_thread: Option<(String, AgentStatus)>,
+}
+
+/// Resolves what Esc or `⌘[` does in a focused thread.
+/// Respects existing rules: Esc is left to the chat/terminal whenever `!chat_idle`.
+pub fn resolve_back_step(in_thread: bool, drilled_in_sub: bool, is_esc: bool, chat_idle: bool) -> BackAction {
+    if !in_thread {
+        return BackAction::None;
+    }
+    if is_esc && !chat_idle {
+        return BackAction::None;
+    }
+    if drilled_in_sub { BackAction::ToMain } else { BackAction::ToHome }
+}
+
+/// Builds the focused thread breadcrumb data (`workspace / Thread title [/ Sub-thread name]`).
+pub fn thread_breadcrumb(workspace: &str, thread_title: &str, drilled_sub: Option<(&str, AgentStatus)>) -> ThreadBreadcrumb {
+    let ws = workspace.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(workspace);
+    ThreadBreadcrumb {
+        workspace: ws.to_string(),
+        thread_title: thread_title.to_string(),
+        sub_thread: drilled_sub.map(|(n, s)| (n.to_string(), s)),
+    }
+}
+
+/// Which sub-threads of a task belong in the inline "Sub-threads" card (never listing Main itself).
+pub fn visible_sub_threads<'a>(mode: TaskMode, sub_threads: &'a [SubThread], main_pane_id: Option<&str>) -> Vec<&'a SubThread> {
+    match mode {
+        TaskMode::Fork => sub_threads.iter().collect(),
+        TaskMode::Light => {
+            if sub_threads.len() <= 1 {
+                Vec::new()
+            } else {
+                sub_threads.iter().filter(|s| Some(s.pane_id.as_str()) != main_pane_id).collect()
+            }
+        }
+        TaskMode::Remote => sub_threads.iter().filter(|s| Some(s.pane_id.as_str()) != main_pane_id).collect(),
+    }
+}
+
+/// Whether a permission approval is destructive/disruptive and must keep its normal full confirmation.
+pub fn is_destructive_approval(approval: &Approval) -> bool {
+    if !approval.questions.is_empty() {
+        return false;
+    }
+    let tool = approval.tool.to_lowercase();
+    const DESTRUCTIVE_TOOLS: &[&str] = &[
+        "merge_worktree",
+        "discard_worktree",
+        "close_pane",
+        "close_all_panes",
+        "interrupt_all",
+        "update_app",
+        "delete_file",
+        "remove_file",
+        "rm",
+    ];
+    if DESTRUCTIVE_TOOLS.iter().any(|t| tool == *t || tool.ends_with(&format!("_{t}")) || tool.ends_with(&format!("/{t}"))) {
+        return true;
+    }
+    let is_shell_tool = ["bash", "shell", "command", "exec", "terminal", "run_command"]
+        .iter()
+        .any(|k| tool.contains(k));
+    if is_shell_tool {
+        for text in [&approval.title, &approval.detail] {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && classify_shell(trimmed).0.rank() >= ActionClass::Disruptive.rank() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Decides what inline action (if any) a sub-thread row offers when waiting for the user.
+/// Never auto-approves; destructive requests always route to drill-in confirmation.
+pub fn inline_ask_plan(
+    approval: Option<&Approval>,
+    asked: Option<&[Asked]>,
+    unsupported_picker: bool,
+    pane_needs_input: bool,
+) -> Option<SubThreadActionKind> {
+    if unsupported_picker {
+        return Some(SubThreadActionKind::ReviewInSubThread { label: "Answer" });
+    }
+    if let Some(questions) = asked
+        && !questions.is_empty()
+    {
+        if questions.len() == 1 && !questions[0].multi && !questions[0].options.is_empty() {
+            let options = questions[0].options.iter().take(2).map(|(label, _)| label.clone()).collect();
+            return Some(SubThreadActionKind::QuickAnswer { options });
+        }
+        return Some(SubThreadActionKind::ReviewInSubThread { label: "Answer" });
+    }
+    if let Some(a) = approval {
+        if !a.questions.is_empty() {
+            if a.questions.len() == 1 && !a.questions[0].multi && !a.questions[0].options.is_empty() {
+                let options = a.questions[0].options.iter().take(2).map(|o| o.label.clone()).collect();
+                return Some(SubThreadActionKind::QuickAnswer { options });
+            }
+            return Some(SubThreadActionKind::ReviewInSubThread { label: "Answer" });
+        }
+        if is_destructive_approval(a) {
+            return Some(SubThreadActionKind::ReviewInSubThread { label: "Review" });
+        }
+        return Some(SubThreadActionKind::Approve);
+    }
+    if pane_needs_input {
+        return Some(SubThreadActionKind::Approve);
+    }
+    None
+}
+
+/// Live status line shown while Main waits on active/asking sub-threads.
+pub fn waiting_status_line(rows: &[SubThreadRow], main_busy: bool) -> Option<String> {
+    let working = rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
+    let asks = rows.iter().filter(|r| r.asks || r.status == AgentStatus::NeedsInput).count();
+    if working == 0 && asks == 0 {
+        return None;
+    }
+    if !main_busy {
+        if asks > 0 && working == 0 {
+            if asks == 1 {
+                if let Some(r) = rows.iter().find(|r| r.asks || r.status == AgentStatus::NeedsInput) {
+                    return Some(format!("Waiting for your answer in {}", r.name));
+                }
+            }
+            return Some(format!("Waiting for your input in {asks} sub-threads"));
+        }
+        let active = working + asks;
+        let noun = if active == 1 { "sub-thread" } else { "sub-threads" };
+        let mut parts = Vec::new();
+        if working > 0 {
+            parts.push(format!("{working} working"));
+        }
+        if asks > 0 {
+            parts.push(format!("{asks} asks"));
+        }
+        return Some(format!("Waiting on {active} {noun} · {}", parts.join(" · ")));
+    }
+    let noun = if rows.len() == 1 { "sub-thread" } else { "sub-threads" };
+    let mut parts = Vec::new();
+    if working > 0 {
+        parts.push(format!("{working} working"));
+    }
+    if asks > 0 {
+        parts.push(format!("{asks} asks"));
+    }
+    Some(format!("Coordinating {} {noun} · {}", rows.len(), parts.join(" · ")))
+}
+
+/// Shortens an option button label so inline quick-answer pills stay compact.
+pub fn compact_option_label(label: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.chars().count() <= 22 {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(21).collect();
+    format!("{}…", head.trim_end())
+}
+
+pub(super) fn sub_dot_color(status: AgentStatus, asks: bool, c: Colors) -> Hsla {
+    if asks || status == AgentStatus::NeedsInput {
+        c.warning
+    } else {
+        match status {
+            AgentStatus::Working => c.accent,
+            AgentStatus::Done => c.success,
+            AgentStatus::Error => c.danger,
+            AgentStatus::NeedsInput => c.warning,
+            AgentStatus::Idle => c.subtle,
+        }
+    }
+}
+
+/// Renders up to 3 overlapping model maker discs (matching the approved mockup `.stack` / `.disc`).
+pub(super) fn render_model_stack(families: &[Option<Family>], size: f32, ring: Hsla, c: Colors) -> Div {
+    let mut stack = div().flex().items_center().flex_shrink_0();
+    let list: Vec<Family> = families
+        .iter()
+        .map(|f| f.unwrap_or(Family::Other))
+        .take(3)
+        .collect();
+    let list = if list.is_empty() { vec![Family::Claude] } else { list };
+    for (i, fam) in list.into_iter().enumerate() {
+        let mut item = div().flex_shrink_0();
+        if i > 0 {
+            item = item.ml(px(-5.0));
+        }
+        stack = stack.child(item.child(model_badge::sized_disc(c, fam, ring, size)));
+    }
+    stack
+}
+
+/// Renders the inline collapsible "Sub-threads" card INSIDE a `CodeView` conversation row.
+pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThreadsCard) -> AnyElement {
+    let c = env.c;
+    let open = env.open(key, true);
+    let view = env.view.clone();
+    let toggle_key = key.to_string();
+    let families: Vec<Option<Family>> = card.rows.iter().map(|r| r.family).collect();
+    let count = card.rows.len();
+    let count_label = format!("{count} sub-thread{}", if count == 1 { "" } else { "s" });
+    let sum_color = if card.has_asks {
+        c.warning
+    } else if card.working_count > 0 {
+        c.accent
+    } else if card.rows.iter().any(|r| r.status == AgentStatus::Error) {
+        c.danger
+    } else {
+        c.success
+    };
+
+    let head = div()
+        .id(SharedString::from(format!("{key}-head")))
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .cursor_pointer()
+        .hover(move |d| d.bg(c.hover))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            let _ = view.update(cx, |v, cx| v.toggle(&toggle_key, open, cx));
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(render_model_stack(&families, 16.0, c.raised, c))
+                .child(div().flex_shrink_0().text_size(px(12.5 * env.scale)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(count_label))
+                .when(!card.summary_text.is_empty(), |d| {
+                    d.child(div().min_w_0().truncate().text_size(px(11.5 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(sum_color).child(card.summary_text.clone()))
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .when(!card.elapsed.is_empty(), |d| d.child(div().text_size(px(11.0 * env.scale)).text_color(c.subtle).child(card.elapsed.clone())))
+                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.0)).text_color(c.subtle)),
+        );
+
+    let mut wrap = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded_xl()
+        .border_1()
+        .border_color(if card.has_asks { Hsla { a: 0.42, ..c.warning } } else { c.edge })
+        .bg(c.raised)
+        .overflow_hidden()
+        .child(head);
+
+    if open {
+        let mut rows_box = div().w_full().flex().flex_col().border_t_1().border_color(c.edge);
+        let total = card.rows.len();
+        for (i, row) in card.rows.iter().enumerate() {
+            let is_last = i + 1 == total;
+            let dot = sub_dot_color(row.status, row.asks, c);
+            let drill_view = env.view.clone();
+            let (tid, pid) = (card.task_id.clone(), row.pane_id.clone());
+
+            let mut actions = div().flex().items_center().gap_1p5().flex_shrink_0();
+            if let Some((adds, dels)) = row.diff.filter(|(a, d)| *a > 0 || *d > 0) {
+                actions = actions.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .font_family(env.mono.clone())
+                        .text_size(px(10.5 * env.scale))
+                        .child(div().text_color(c.success).child(format!("+{adds}")))
+                        .child(div().text_color(c.danger).child(format!("-{dels}"))),
+                );
+            }
+
+            if let Some(act) = &row.action {
+                match act {
+                    SubThreadActionKind::QuickAnswer { options } => {
+                        for (oi, opt) in options.iter().enumerate() {
+                            let v = env.view.clone();
+                            let pane = row.pane_id.clone();
+                            let ans = opt.clone();
+                            let primary = oi == 0;
+                            actions = actions.child(
+                                div()
+                                    .id(SharedString::from(format!("{key}-ans-{i}-{oi}")))
+                                    .h(px(22.0))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .text_size(px(11.0))
+                                    .font_weight(if primary { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                    .cursor_pointer()
+                                    .when(primary, |d| d.bg(c.warning).text_color(crate::theme::hex("#151008")).hover(|d| d.opacity(0.9)))
+                                    .when(!primary, |d| d.border_1().border_color(c.edge).bg(c.panel).text_color(c.fg).hover(move |d| d.bg(c.hover)))
+                                    .tooltip({
+                                        let full = opt.clone();
+                                        move |window, cx| Tooltip::new(format!("Answer: {full}")).build(window, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = v.update(cx, |_, cx| {
+                                            cx.emit(SubThreadEvent::Answer { pane_id: pane.clone(), answer: ans.clone() });
+                                        });
+                                    })
+                                    .child(compact_option_label(opt)),
+                            );
+                        }
+                    }
+                    SubThreadActionKind::Approve => {
+                        let v = env.view.clone();
+                        let pane = row.pane_id.clone();
+                        actions = actions.child(
+                            div()
+                                .id(SharedString::from(format!("{key}-appr-{i}")))
+                                .h(px(22.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .bg(c.warning)
+                                .text_color(crate::theme::hex("#151008"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(|d| d.opacity(0.9))
+                                .tooltip(|window, cx| Tooltip::new("Approve this request").build(window, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = v.update(cx, |_, cx| {
+                                        cx.emit(SubThreadEvent::Approve { pane_id: pane.clone() });
+                                    });
+                                })
+                                .child("Approve"),
+                        );
+                    }
+                    SubThreadActionKind::ReviewInSubThread { label } => {
+                        let v = env.view.clone();
+                        let (t, p) = (card.task_id.clone(), row.pane_id.clone());
+                        actions = actions.child(
+                            div()
+                                .id(SharedString::from(format!("{key}-rev-{i}")))
+                                .h(px(22.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .bg(Hsla { a: 0.16, ..c.warning })
+                                .border_1()
+                                .border_color(Hsla { a: 0.45, ..c.warning })
+                                .text_color(c.warning)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(move |d| d.bg(Hsla { a: 0.25, ..c.warning }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = v.update(cx, |_, cx| {
+                                        cx.emit(SubThreadEvent::Drill { task_id: t.clone(), pane_id: p.clone() });
+                                    });
+                                })
+                                .child(format!("{label} →")),
+                        );
+                    }
+                }
+            }
+
+            actions = actions.child(div().text_size(px(11.0)).text_color(c.subtle).child("Open →"));
+
+            let left = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(div().size(px(6.5)).flex_shrink_0().rounded_full().bg(dot))
+                        .child(div().min_w_0().truncate().text_size(px(12.5 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(row.name.clone()))
+                        .when(!row.model_name.is_empty(), |d| {
+                            d.child(div().flex_shrink_0().text_size(px(11.0 * env.scale)).text_color(c.subtle).child(format!("· {}", row.model_name)))
+                        }),
+                )
+                .when(!row.detail.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .pl(px(12.5))
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5 * env.scale))
+                            .text_color(if row.asks { c.warning } else { c.muted })
+                            .child(row.detail.clone()),
+                    )
+                });
+
+            rows_box = rows_box.child(
+                div()
+                    .id(SharedString::from(format!("{key}-row-{i}")))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .when(!is_last, |d| d.border_b_1().border_color(Hsla { a: 0.45, ..c.edge }))
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(c.hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        let _ = drill_view.update(cx, |_, cx| {
+                            cx.emit(SubThreadEvent::Drill { task_id: tid.clone(), pane_id: pid.clone() });
+                        });
+                    })
+                    .child(left)
+                    .child(actions),
+            );
+        }
+        wrap = wrap.child(rows_box);
+    }
+
+    if let Some(wait) = &card.waiting_line {
+        let wait_color = if card.has_asks { c.warning } else { c.accent };
+        let lead: AnyElement = if card.working_count > 0 {
+            spinner(c.accent, 11.0, SharedString::from(format!("{key}-wait-sp"))).into_any_element()
+        } else {
+            div().size(px(6.0)).flex_shrink_0().rounded_full().bg(wait_color).into_any_element()
+        };
+        wrap = wrap.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .border_t_1()
+                .border_color(c.edge)
+                .bg(Hsla { a: 0.06, ..wait_color })
+                .text_size(px(11.5 * env.scale))
+                .text_color(c.muted)
+                .child(lead)
+                .child(div().min_w_0().truncate().child(wait.clone())),
+        );
+    }
+
+    div().w_full().py_1p5().child(wrap).into_any_element()
+}
+
+impl Root {
+    /// Segmented `Chat | Overview · N` switch shared by the Home header and the Overview header.
+    pub(super) fn render_home_mode_switch(&self, live_count: usize, c: Colors, cx: &mut Context<Self>) -> Div {
+        let view = self.state.read(cx).view();
+        let is_ov = view == View::Overview;
+        let ov_label = if live_count > 0 { format!("Overview · {live_count}") } else { "Overview".to_string() };
+        let seg_btn = |id: &'static str, label: String, active: bool| {
+            div()
+                .id(id)
+                .h(px(22.0))
+                .px_2p5()
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .when(active, |d| d.bg(c.raised).text_color(c.fg))
+                .when(!active, |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
+                .child(label)
+        };
+        let chat_btn = seg_btn("home-mode-chat", "Chat".to_string(), !is_ov).on_click(cx.listener(|this, _, window, cx| {
+            this.home.thread = None;
+            this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
+        }));
+        let ov_btn = seg_btn("home-mode-overview", ov_label, is_ov).on_click(cx.listener(|this, _, window, cx| {
+            this.execute(Command::View(ViewTarget::Set(View::Overview)), window, cx);
+        }));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(c.app)
+            .border_1()
+            .border_color(c.edge)
+            .child(chat_btn)
+            .child(ov_btn)
+    }
+
+    /// Computes the inline action for a sub-thread pane using the live approval and ask state.
+    pub(super) fn sub_thread_ask_action(&self, pane_id: &str, cx: &App) -> Option<SubThreadActionKind> {
+        let approval = self
+            .code_models
+            .get(pane_id)
+            .and_then(|m| m.read(cx).state.approvals.first().cloned());
+        let ask = self.pane_asks(pane_id, cx);
+        let unsupported = ask.as_ref().is_some_and(|a| matches!(a.via, Via::Unsupported));
+        let asked_slice = ask.as_ref().map(|a| a.asked.as_slice());
+        let needs_input = self.state.read(cx).pane(pane_id).is_some_and(|p| p.status == AgentStatus::NeedsInput);
+        inline_ask_plan(approval.as_ref(), asked_slice, unsupported, needs_input)
+    }
+
+    /// Builds the `SubThreadsCard` for a task's Main chat (returns `None` when it has 0 visible sub-threads).
+    pub(super) fn build_sub_threads_card(&self, t: &HomeTask, item: &ThreadItem, main_pane_id: Option<&str>, main_busy: bool, cx: &App) -> Option<SubThreadsCard> {
+        let subs = visible_sub_threads(t.mode, &item.sub_threads, main_pane_id);
+        if subs.is_empty() {
+            return None;
+        }
+        let rows: Vec<SubThreadRow> = subs
+            .iter()
+            .map(|s| {
+                let model_name = s
+                    .model
+                    .badge
+                    .as_ref()
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| self.state.read(cx).provider_name(&s.provider));
+                let diff = self.cached_pane_diff(&s.pane_id, cx).map(|d| (d.adds, d.dels));
+                let action = self.sub_thread_ask_action(&s.pane_id, cx);
+                let asks = s.asks || action.is_some();
+                SubThreadRow {
+                    pane_id: s.pane_id.clone(),
+                    name: s.name.clone(),
+                    model_name,
+                    family: s.model.badge.as_ref().map(|b| b.family),
+                    status: s.status,
+                    detail: s.detail.clone(),
+                    asks,
+                    diff,
+                    action,
+                }
+            })
+            .collect();
+        let sub_refs: Vec<SubThread> = subs.into_iter().cloned().collect();
+        let summary_text = sub_thread_summary(&sub_refs);
+        let has_asks = rows.iter().any(|r| r.asks);
+        let working_count = rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
+        let waiting_line = waiting_status_line(&rows, main_busy);
+        Some(SubThreadsCard {
+            task_id: t.id.clone(),
+            rows,
+            summary_text,
+            elapsed: item.summary.elapsed.clone(),
+            waiting_line,
+            has_asks,
+            working_count,
+        })
+    }
+
+    /// Handles an event emitted by an inline sub-threads card inside `CodeView`.
+    pub(super) fn handle_sub_thread_event(&mut self, event: SubThreadEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            SubThreadEvent::Drill { task_id, pane_id } => {
+                self.drill_into_sub_thread(&task_id, &pane_id, cx);
+            }
+            SubThreadEvent::Approve { pane_id } => {
+                self.approve_sub_thread(&pane_id, window, cx);
+            }
+            SubThreadEvent::Answer { pane_id, answer } => {
+                self.answer_sub_thread(&pane_id, &answer, window, cx);
+            }
+        }
+    }
+
+    /// Drills into a sub-thread of `task_id` in place and queues terminal focus when it's a CLI pane.
+    pub(super) fn drill_into_sub_thread(&mut self, task_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+        let is_terminal = self.state.read(cx).pane(pane_id).is_some_and(|p| !self.uses_code(&p.provider, &p.id, cx));
+        if is_terminal {
+            self.thread_ui.pending_terminal_focus = Some(pane_id.to_string());
+        }
+        self.home_drill(task_id, Some(Some(pane_id.to_string())), cx);
+        if let Some(v) = self.code_views.get(pane_id).cloned() {
+            v.update(cx, |v, cx| v.show_latest(cx));
+        }
+    }
+
+    /// Approves a sub-thread's non-destructive permission request through the standard `Command::Approve` path.
+    pub(super) fn approve_sub_thread(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Double-check destructive guard right at execution time too.
+        if let Some(a) = self.code_models.get(pane_id).and_then(|m| m.read(cx).state.approvals.first().cloned())
+            && is_destructive_approval(&a)
+        {
+            if let Some(tid) = self.home.tasks.iter().find(|t| t.panes.iter().any(|p| p == pane_id)).map(|t| t.id.clone()) {
+                self.drill_into_sub_thread(&tid, pane_id, cx);
+            }
+            return;
+        }
+        self.execute(Command::Approve(PaneRef::Id(pane_id.to_string())), window, cx);
+    }
+
+    /// Answers a sub-thread's single-choice question directly on behalf of the user.
+    pub(super) fn answer_sub_thread(&mut self, pane_id: &str, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let payload = serde_json::json!([answer]);
+        if let Err(e) = self.answer_pane_by_user(pane_id, &payload, window, cx) {
+            self.toast(e, cx);
+        }
+        cx.notify();
+    }
+
+    /// Renders the focused thread header with clickable `workspace / Thread title [/ Sub-thread]`
+    /// breadcrumb, `← Back to Main` button when drilled in, cached `+/-` diff stat, and `Overview`.
+    pub(super) fn render_focused_thread_header(
+        &mut self,
+        t: &HomeTask,
+        who: &Who,
+        drilled_sub: Option<(&str, AgentStatus)>,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let name = if t.name.trim().is_empty() { home_nav::one_line(&t.goal) } else { t.name.trim().to_string() };
+        let ws_name = t
+            .workspace_id
+            .as_deref()
+            .and_then(|wid| self.state.read(cx).workspaces.iter().find(|w| w.id == wid).map(|w| w.name.clone()))
+            .unwrap_or_else(|| t.workspace.clone());
+        let crumb_data = thread_breadcrumb(&ws_name, &name, drilled_sub);
+        let picked = crumb_data.sub_thread.is_some();
+
+        let crumb_btn = |id: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(24.0))
+                .px_1p5()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .hover(move |d| d.bg(c.hover))
+        };
+        let sep = || div().flex_shrink_0().px_0p5().text_color(c.subtle).child("/");
+
+        let badge = monogram_tile(&crumb_data.workspace).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5));
+        let task_id_for_crumb = t.id.clone();
+        let ws_and_title = if picked {
+            crumb_btn("thread-crumb-main")
+                .min_w_0()
+                .gap_1p5()
+                .text_color(c.muted)
+                .tooltip(|window, cx| Tooltip::new("Back to Main (Esc, ⌘[)").build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id_for_crumb, Some(None), cx)))
+                .child(badge)
+                .child(div().flex_shrink_0().child(crumb_data.workspace.clone()))
+                .child(sep())
+                .child(div().min_w_0().truncate().child(crumb_data.thread_title.clone()))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .px_1p5()
+                .child(badge)
+                .child(div().flex_shrink_0().text_color(c.muted).child(crumb_data.workspace.clone()))
+                .child(sep())
+                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(crumb_data.thread_title.clone()))
+                .into_any_element()
+        };
+
+        let crumbs = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .text_size(px(13.0))
+            .child(ws_and_title)
+            .when_some(crumb_data.sub_thread, |d, (sub_name, sub_status)| {
+                d.child(sep()).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_1p5()
+                        .flex_shrink_0()
+                        .text_color(c.fg)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(div().size(px(6.5)).rounded_full().bg(sub_dot_color(sub_status, sub_status == AgentStatus::NeedsInput, c)))
+                        .child(sub_name),
+                )
+            });
+
+        let shown = match who {
+            Who::Pane(id) => Some(id.clone()),
+            _ => None,
+        };
+        let step = match who {
+            Who::Orchestrator => self.fork_step(&t.id, cx),
+            _ => None,
+        };
+        let bg_chip = self.render_bg_chip(shown.as_deref().map_or_else(|| crate::voice::task_pane(&t.id), str::to_string).as_str(), c, cx);
+        let diff_stat = self.cached_thread_diff(t, cx);
+        let diff_pane_id = shown
+            .clone()
+            .filter(|id| self.state.read(cx).pane(id).is_some_and(|p| p.worktree.is_some()))
+            .or_else(|| t.panes.iter().find(|p| self.state.read(cx).pane(p).is_some_and(|p| p.worktree.is_some())).cloned());
+
+        let ghost = |id: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(24.0))
+                .px_2()
+                .rounded_md()
+                .text_size(px(11.5))
+                .text_color(c.muted)
+                .cursor_pointer()
+                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+        };
+
+        let task_id_back = t.id.clone();
+        let (t_more, shown_more) = (t.clone(), shown.clone());
+        let mono = crate::fonts::mono(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(40.0))
+            .flex_shrink_0()
+            .px_2()
+            .border_b_1()
+            .border_color(c.edge)
+            .child(crumbs)
+            .child(div().flex_1())
+            .children(step.map(|s| div().max_w(px(200.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
+            .children(bg_chip)
+            .children(t.machine.as_deref().and_then(super::home_view::machine_name).map(|m| machine_chip(&m, c)))
+            .when_some(diff_stat.filter(|d| d.adds > 0 || d.dels > 0), |d, stats| {
+                let target = diff_pane_id.clone();
+                d.child(
+                    div()
+                        .id("thread-hdr-diff")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(c.edge)
+                        .bg(c.raised)
+                        .font_family(mono.clone())
+                        .text_size(px(11.0))
+                        .when(target.is_some(), |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
+                        .tooltip(|window, cx| Tooltip::new("Show worktree changes").build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(pid) = target.clone() {
+                                this.execute(Command::ShowChanges(PaneRef::Id(pid)), window, cx);
+                            }
+                        }))
+                        .child(div().text_color(c.success).child(format!("+{}", stats.adds)))
+                        .child(div().text_color(c.danger).child(format!("-{}", stats.dels))),
+                )
+            })
+            .when(picked, |d| {
+                d.child(
+                    div()
+                        .id("thread-back-main")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(Hsla { a: 0.42, ..c.accent })
+                        .bg(Hsla { a: 0.14, ..c.accent })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c.accent)
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(Hsla { a: 0.22, ..c.accent }))
+                        .tooltip(|window, cx| Tooltip::new("Back to Main (Esc, ⌘[)").build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id_back, Some(None), cx)))
+                        .child("← Back to Main"),
+                )
+            })
+            .child(
+                ghost("thread-hdr-overview")
+                    .border_1()
+                    .border_color(c.edge)
+                    .tooltip(|window, cx| Tooltip::new("Show all active threads and shells in Overview").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.execute(Command::View(ViewTarget::Set(View::Overview)), window, cx)))
+                    .child("Overview"),
+            )
+            .child(
+                ghost("home-task-more")
+                    .px_1()
+                    .tooltip(|window, cx| Tooltip::new("More").build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let items = this.task_menu(&t_more, shown_more.as_deref(), cx);
+                        let at = window.mouse_position();
+                        this.open_menu(at, None, items, cx);
+                    }))
+                    .child(Icon::new(IconName::Ellipsis).size(px(14.0))),
+            )
+    }
+
+    /// Subtle banner at the top of a drilled-in sub-thread showing its model, diff, and pop-out action.
+    pub(super) fn render_sub_thread_banner(&self, pane_id: &str, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
+        let pane = self.state.read(cx).pane(pane_id)?.clone();
+        let model = model_badge::model_badge(&pane.provider, pane.current_model.as_deref(), pane.model.as_deref())
+            .map(|b| b.name)
+            .unwrap_or_else(|| self.state.read(cx).provider_name(&pane.provider));
+        let diff = self.cached_pane_diff(pane_id, cx).filter(|d| d.adds > 0 || d.dels > 0);
+        let mono = crate::fonts::mono(cx);
+        let pop_id = pane.id.clone();
+        let fold_id = pane.id.clone();
+        let can_fold = self.can_fold_back(&pane);
+        Some(
+            div()
+                .flex_shrink_0()
+                .mx_3()
+                .mt_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(Hsla { a: 0.30, ..c.accent })
+                .bg(Hsla { a: 0.08, ..c.accent })
+                .text_size(px(12.0))
+                .text_color(c.muted)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child("Sub-thread ·")
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(model))
+                        .when_some(diff, |d, stats| {
+                            d.child("·")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.0))
+                                        .child(div().text_color(c.success).child(format!("+{}", stats.adds)))
+                                        .child(div().text_color(c.danger).child(format!("-{}", stats.dels))),
+                                )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .when(pane.headless && !pane.archived, |d| {
+                            d.child(
+                                div()
+                                    .id("sub-banner-popout")
+                                    .h(px(22.0))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(c.edge)
+                                    .bg(c.panel)
+                                    .text_size(px(11.0))
+                                    .text_color(c.muted)
+                                    .cursor_pointer()
+                                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.pop_out_pane(&pop_id, window, cx)))
+                                    .child("Pop out"),
+                            )
+                        })
+                        .when(can_fold, |d| {
+                            d.child(
+                                div()
+                                    .id("sub-banner-fold")
+                                    .h(px(22.0))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(c.edge)
+                                    .bg(c.panel)
+                                    .text_size(px(11.0))
+                                    .text_color(c.muted)
+                                    .cursor_pointer()
+                                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.fold_back_pane(&fold_id, cx)))
+                                    .child("Fold back"),
+                            )
+                        }),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code::protocol::Question;
+    use super::super::threads::ThreadModel;
+
+    fn sub(id: &str, name: &str, status: AgentStatus, asks: bool) -> SubThread {
+        SubThread {
+            pane_id: id.into(),
+            name: name.into(),
+            provider: "winfer".into(),
+            model: ThreadModel::from_spec("winfer", Some("claude/sonnet")),
+            status,
+            detail: String::new(),
+            asks,
+            headless: true,
+            branch: None,
+        }
+    }
+
+    fn row(id: &str, name: &str, status: AgentStatus, asks: bool) -> SubThreadRow {
+        SubThreadRow {
+            pane_id: id.into(),
+            name: name.into(),
+            model_name: "Claude Sonnet".into(),
+            family: Some(Family::Claude),
+            status,
+            detail: String::new(),
+            asks,
+            diff: None,
+            action: None,
+        }
+    }
+
+    fn approval(tool: &str, title: &str, questions: Vec<Question>) -> Approval {
+        Approval {
+            id: "a1".into(),
+            tool: tool.into(),
+            title: title.into(),
+            detail: String::new(),
+            input: None,
+            diff: None,
+            plan_file: None,
+            questions,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn breadcrumb_and_esc_navigation_respect_depth_and_chat_idle() {
+        // Not in a thread: never intercepts.
+        assert_eq!(resolve_back_step(false, false, true, true), BackAction::None);
+        assert_eq!(resolve_back_step(false, false, false, false), BackAction::None);
+
+        // Esc when chat/terminal is NOT idle (typing, busy, approval open, or terminal pane): leave Esc alone!
+        assert_eq!(resolve_back_step(true, true, true, false), BackAction::None);
+        assert_eq!(resolve_back_step(true, false, true, false), BackAction::None);
+
+        // Esc when idle in drilled sub-thread -> steps back to Main (not straight to Home).
+        assert_eq!(resolve_back_step(true, true, true, true), BackAction::ToMain);
+        // Esc when idle in Main -> steps back to Home.
+        assert_eq!(resolve_back_step(true, false, true, true), BackAction::ToHome);
+
+        // Cmd+[ (is_esc = false) steps back even when chat/terminal is active.
+        assert_eq!(resolve_back_step(true, true, false, false), BackAction::ToMain);
+        assert_eq!(resolve_back_step(true, false, false, false), BackAction::ToHome);
+
+        // Breadcrumb formatting strips machine prefix when showing workspace basename.
+        let bc = thread_breadcrumb("mac-studio/MARGO", "Integrate Lighthouse", Some(("Roster parser", AgentStatus::Working)));
+        assert_eq!(bc.workspace, "MARGO");
+        assert_eq!(bc.thread_title, "Integrate Lighthouse");
+        assert_eq!(bc.sub_thread, Some(("Roster parser".into(), AgentStatus::Working)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn visible_sub_threads_handles_fork_light_and_remote() {
+        let s1 = sub("p1", "Parser", AgentStatus::Working, false);
+        let s2 = sub("p2", "Tests", AgentStatus::Done, false);
+
+        // Fork: Main is Orchestrator, so all task panes are sub-threads.
+        assert_eq!(visible_sub_threads(TaskMode::Fork, &[s1.clone()], None).len(), 1);
+        assert_eq!(visible_sub_threads(TaskMode::Fork, &[s1.clone(), s2.clone()], None).len(), 2);
+
+        // Light with 1 pane: that pane IS Main, so 0 sub-threads.
+        assert!(visible_sub_threads(TaskMode::Light, &[s1.clone()], Some("p1")).is_empty());
+        // Light with 2 panes: excludes Main pane p1, exposes p2.
+        let both = [s1.clone(), s2.clone()];
+        let light2 = visible_sub_threads(TaskMode::Light, &both, Some("p1"));
+        assert_eq!(light2.len(), 1);
+        assert_eq!(light2[0].pane_id, "p2");
+
+        // Remote: excludes remote orchestrator tile itself.
+        let rem = visible_sub_threads(TaskMode::Remote, &both, Some("p1"));
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].pane_id, "p2");
+    }
+
+    #[::core::prelude::v1::test]
+    fn inline_ask_routing_preserves_destructive_confirmations_and_quick_answers() {
+        // Non-destructive read/test tool approval -> inline Approve.
+        let safe_shell = approval("bash", "cargo test -p winfer-core", vec![]);
+        assert!(!is_destructive_approval(&safe_shell));
+        assert_eq!(inline_ask_plan(Some(&safe_shell), None, false, false), Some(SubThreadActionKind::Approve));
+
+        // Destructive shell command -> MUST keep full confirmation (ReviewInSubThread, never inline Approve).
+        let rm_rf = approval("bash", "rm -rf ./target", vec![]);
+        assert!(is_destructive_approval(&rm_rf));
+        assert_eq!(
+            inline_ask_plan(Some(&rm_rf), None, false, false),
+            Some(SubThreadActionKind::ReviewInSubThread { label: "Review" })
+        );
+
+        let force_push = approval("bash", "git push --force origin main", vec![]);
+        assert!(is_destructive_approval(&force_push));
+
+        // Destructive winfer tool -> ReviewInSubThread.
+        let merge = approval("merge_worktree", "Merge feat/x", vec![]);
+        assert!(is_destructive_approval(&merge));
+        assert_eq!(
+            inline_ask_plan(Some(&merge), None, false, false),
+            Some(SubThreadActionKind::ReviewInSubThread { label: "Review" })
+        );
+
+        // Single-select question with options -> QuickAnswer with up to 2 options.
+        let asked = vec![Asked {
+            header: "Models".into(),
+            question: "Include local?".into(),
+            options: vec![
+                ("Signed-in only".into(), "Default".into()),
+                ("Include local".into(), "All".into()),
+                ("Third".into(), "Extra".into()),
+            ],
+            multi: false,
+        }];
+        assert_eq!(
+            inline_ask_plan(None, Some(&asked), false, true),
+            Some(SubThreadActionKind::QuickAnswer { options: vec!["Signed-in only".into(), "Include local".into()] })
+        );
+
+        // Multi-select question -> drill in to answer.
+        let multi = vec![Asked { header: "H".into(), question: "Pick".into(), options: vec![("A".into(), "".into())], multi: true }];
+        assert_eq!(
+            inline_ask_plan(None, Some(&multi), false, true),
+            Some(SubThreadActionKind::ReviewInSubThread { label: "Answer" })
+        );
+
+        // Unsupported terminal picker -> drill in to answer.
+        assert_eq!(
+            inline_ask_plan(None, None, true, true),
+            Some(SubThreadActionKind::ReviewInSubThread { label: "Answer" })
+        );
+
+        // Idle pane -> no inline action.
+        assert_eq!(inline_ask_plan(None, None, false, false), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn waiting_status_line_summarizes_live_sub_threads() {
+        let r_work = row("p1", "Parser", AgentStatus::Working, false);
+        let r_ask = row("p2", "Picker", AgentStatus::NeedsInput, true);
+        let r_done = row("p3", "Tests", AgentStatus::Done, false);
+
+        assert_eq!(waiting_status_line(&[r_done.clone()], false), None);
+        assert_eq!(
+            waiting_status_line(&[r_work.clone(), r_ask.clone(), r_done.clone()], false).as_deref(),
+            Some("Waiting on 2 sub-threads · 1 working · 1 asks")
+        );
+        assert_eq!(
+            waiting_status_line(&[r_ask.clone(), r_done.clone()], false).as_deref(),
+            Some("Waiting for your answer in Picker")
+        );
+        assert_eq!(
+            waiting_status_line(&[r_work.clone(), r_done.clone()], true).as_deref(),
+            Some("Coordinating 2 sub-threads · 1 working")
+        );
+    }
+}

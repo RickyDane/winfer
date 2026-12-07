@@ -558,7 +558,7 @@ impl Root {
         };
         match target {
             PaneRef::Focused => s.focused_pane_id.clone().filter(|id| ids.contains(id)),
-            PaneRef::Id(id) => s.pane(id).map(|_| id.clone()),
+            PaneRef::Id(id) => (s.pane(id).is_some() || (view == View::Overview && super::thread_overview::is_thread_tile(id) && ids.contains(id))).then(|| id.clone()),
             PaneRef::Index(n) => ids.get(n.wrapping_sub(1)).cloned(),
         }
     }
@@ -809,7 +809,13 @@ impl Root {
                 }
             }
             C::Focus(target) => {
-                let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| self.state.read(cx).pane(&id).cloned()) else { return };
+                let Some(id) = self.resolve_pane(&target, cx) else { return };
+                if super::thread_overview::is_thread_tile(&id) {
+                    self.update_state(cx, |s| s.focus_pane(&id));
+                    self.focused_view = None;
+                    return;
+                }
+                let Some(pane) = self.state.read(cx).pane(&id).cloned() else { return };
                 if pane.headless && !pane.archived {
                     if self.show_in_home(&pane.id, cx) {
                         self.update_state(cx, |s| {
@@ -847,11 +853,7 @@ impl Root {
             C::SwapDir(dir) => {
                 let Some(from) = self.resolve_pane(&PaneRef::Focused, cx) else { return };
                 if let Some(to) = self.pane_in_direction(&from, dir, cx) {
-                    self.update_state(cx, |s| {
-                        if let Some(w) = s.active_mut() {
-                            w.layout = w.layout.as_ref().map(|l| swap_leaves(l, &from, &to));
-                        }
-                    });
+                    self.update_layout(cx, |layout, _, _| *layout = layout.as_ref().map(|l| swap_leaves(l, &from, &to)));
                 }
             }
             C::Resize { target, axis, delta } => {
@@ -860,8 +862,14 @@ impl Root {
                 }
             }
             C::Zoom(target) => {
-                let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| self.state.read(cx).pane(&id).cloned()).filter(|p| !p.archived) else { return };
-                let id = pane.id.clone();
+                let Some(id) = self.resolve_pane(&target, cx) else { return };
+                if super::thread_overview::is_thread_tile(&id) {
+                    self.update_state(cx, |s| s.focus_pane(&id));
+                    self.focused_view = None;
+                    self.update_layout(cx, |_, zoomed, _| *zoomed = if zoomed.as_ref() == Some(&id) { None } else { Some(id.clone()) });
+                    return;
+                }
+                let Some(pane) = self.state.read(cx).pane(&id).cloned().filter(|p| !p.archived) else { return };
                 if pane.headless {
                     if self.show_in_home(&id, cx) {
                         self.update_state(cx, |s| {
@@ -1166,14 +1174,18 @@ impl Root {
                 let size = if delta == 0 { crate::model::DEFAULT_TERMINAL_FONT_SIZE } else { s.terminal_font_size + delta as f64 };
                 s.set_terminal_font_size(size);
             }),
-            C::View(target) => self.update_state(cx, |s| {
+            C::View(target) => {
+                let cur = self.state.read(cx).view();
                 let next = match target {
                     ViewTarget::Set(v) => v,
-                    ViewTarget::Toggle if s.view() == View::Overview => View::Workspace,
+                    ViewTarget::Toggle if cur == View::Overview => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Workspace),
                     ViewTarget::Toggle => View::Overview,
                 };
-                s.set_view(next);
-            }),
+                if next == View::Overview && cur != View::Overview {
+                    self.thread_ui.prev_non_overview = Some(cur);
+                }
+                self.update_state(cx, |s| s.set_view(next));
+            }
             C::RaceResults(race) => self.open_race_results(race, cx),
             C::HandOff { pane, to } => self.continue_in(&pane, &to, cx),
             C::RedeemReset { key, credit } => self.confirm_reset(key, credit, window, cx),

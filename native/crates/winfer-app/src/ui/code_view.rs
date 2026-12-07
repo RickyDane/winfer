@@ -149,6 +149,8 @@ pub struct CodeView {
     refs: Option<Rc<super::root::home_nav::Refs>>,
     /// Home's change cards, shown after the turns they belong to.
     changes: Vec<Rc<winfer_core::change_summary::ChangeCard>>,
+    /// Inline collapsible sub-threads card for a task's Main chat, shown inside the conversation.
+    sub_threads: Option<Rc<super::root::thread_view::SubThreadsCard>>,
     /// The composer hint set by `set_placeholder` (None: the default one).
     hint: Option<String>,
 }
@@ -163,6 +165,7 @@ const PAGE_ROWS: usize = 30;
 pub struct OpenLink(pub String);
 
 impl EventEmitter<OpenLink> for CodeView {}
+impl EventEmitter<super::root::thread_view::SubThreadEvent> for CodeView {}
 
 impl Focusable for CodeView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -228,6 +231,8 @@ pub(super) enum DisplayRow {
     Report { key: String, items: Vec<usize> },
     /// Home's "what changed" card for a task, placed by `home_events`.
     Changes { key: String, card: Rc<winfer_core::change_summary::ChangeCard> },
+    /// Inline collapsible sub-threads card inside a focused thread's Main conversation.
+    SubThreads { key: String, card: Rc<super::root::thread_view::SubThreadsCard> },
     Working,
     /// Everything between a user message and the final answer of a finished turn, folded into one
     /// header row; its rows follow it when expanded.
@@ -238,7 +243,7 @@ impl DisplayRow {
     fn key<'a>(&'a self, items: &'a [Item]) -> &'a str {
         match self {
             DisplayRow::Item(ix) => items.get(*ix).map_or("", Item::key),
-            DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } | DisplayRow::Changes { key, .. } | DisplayRow::Turn { key, .. } => key.as_str(),
+            DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } | DisplayRow::Changes { key, .. } | DisplayRow::SubThreads { key, .. } | DisplayRow::Turn { key, .. } => key.as_str(),
             DisplayRow::Working => "cw-working",
         }
     }
@@ -585,6 +590,11 @@ fn row_signature(row: &DisplayRow, items: &[Item], env_flipped: &HashSet<String>
             (key, &card.title, card.summary.files(), card.summary.insertions, card.summary.deletions, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
             h.finish()
         }
+        DisplayRow::SubThreads { key, card } => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (key, card.as_ref(), env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
+            h.finish()
+        }
         DisplayRow::Events { key, events } => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (key, events, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
@@ -791,7 +801,7 @@ impl CodeView {
         let sky = cx.new(|cx| SpaceSkyView::new(model.clone(), app.clone(), cx));
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: 0, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), hint: None }
+        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: 0, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, hint: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -858,6 +868,13 @@ impl CodeView {
     pub(super) fn set_changes(&mut self, changes: &[winfer_core::change_summary::ChangeCard], cx: &mut Context<Self>) {
         if !self.changes.iter().map(|c| &**c).eq(changes) {
             self.changes = changes.iter().cloned().map(Rc::new).collect();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_sub_threads(&mut self, card: Option<super::root::thread_view::SubThreadsCard>, cx: &mut Context<Self>) {
+        if self.sub_threads.as_deref() != card.as_ref() {
+            self.sub_threads = card.map(Rc::new);
             cx.notify();
         }
     }
@@ -1403,6 +1420,16 @@ impl CodeView {
             }
         } else {
             rows = collapse_turns(items, rows, busy, turn_ends, &self.flipped);
+        }
+        if let Some(card) = &self.sub_threads
+            && !card.rows.is_empty()
+        {
+            let row = DisplayRow::SubThreads { key: format!("sub-threads-{}", card.task_id), card: card.clone() };
+            if matches!(rows.last(), Some(DisplayRow::Working)) {
+                rows.insert(rows.len() - 1, row);
+            } else {
+                rows.push(row);
+            }
         }
         if items.len() != self.seen_items {
             self.seen_items = items.len();
@@ -3891,7 +3918,7 @@ impl Render for CodeView {
         let covered = self.has_blocking_modal(cx) || self.popup != 0;
         super::live_html::set_state(cx.entity_id(), covered, self.list.viewport_bounds());
         let rows = self.rows.clone();
-        let transcript: AnyElement = if items.is_empty() {
+        let transcript: AnyElement = if items.is_empty() && rows.is_empty() {
             self.welcome(c, cx)
         } else {
             let list_env = env.clone();
@@ -3921,6 +3948,7 @@ impl Render for CodeView {
                     DisplayRow::Turn { key, ms, steps } => turn_row(&list_env, key, *ms, *steps),
                     DisplayRow::Events { key, events } => super::home_events::events_row(&list_env, items, key, events),
                     DisplayRow::Changes { key, card } => super::home_events::changes_card(&list_env, key, card),
+                    DisplayRow::SubThreads { key, card } => super::root::thread_view::render_inline_sub_threads_card(&list_env, key, card),
                     DisplayRow::Report { key, items: charts } => report_row(&list_env, key, charts.iter().filter_map(|ix| items.get(*ix))),
                     DisplayRow::WorkGroup { key, start, end, active } => {
                         work_group_row(&list_env, items, key, *start, *end, *active)

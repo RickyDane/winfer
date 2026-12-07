@@ -473,6 +473,14 @@ pub struct ViewerDocs {
 }
 
 /// Saved settings. Settings this build doesn't use yet stay in `rest`, so saving never drops them.
+/// Prefix for thread-level tile leaves stored in `AppState::overview.layout`.
+pub const THREAD_TILE_PREFIX: &str = "thread:";
+
+/// Whether a layout leaf id represents a thread tile (rather than a raw pane id).
+pub fn is_thread_tile_id(id: &str) -> bool {
+    id.starts_with(THREAD_TILE_PREFIX)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AppState {
     /// Set while a call of "Alles lokal" runs: the panes it adds are local-only.
@@ -530,17 +538,19 @@ pub struct AppState {
     pub status_messages: HashMap<String, String>,
     /// Race and A/B agents' working time, in memory only.
     pub run_times: HashMap<String, progress::RunTime>,
+    /// Panes explicitly promoted from headless sub-threads into tiled panes (`pop_out`).
+    pub popped_out_panes: Vec<String>,
     pub rest: serde_json::Map<String, Value>,
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 30] = [
+const OWNED_UI: [&str; 31] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
     "recentSessions", "paneTasks", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
-    "headlessPanes", "paneModels",
+    "headlessPanes", "poppedOutPanes", "paneModels",
 ];
 
 #[derive(Clone, Debug)]
@@ -764,6 +774,11 @@ impl AppState {
                 w.remote = Some(r.clone());
             }
         }
+        let popped_out: Vec<String> = ui.get("poppedOutPanes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        self.popped_out_panes = popped_out
+            .into_iter()
+            .filter(|id| workspaces.iter().flat_map(|w| &w.panes).any(|p| p.id == *id && !p.headless && !p.archived))
+            .collect();
         self.rest = ui.into_iter().filter(|(k, _)| !OWNED_UI.contains(&k.as_str())).collect();
         // "Alles lokal" holds before anything asks the network.
         winfer_backend::net_lock::set_locked(self.rest.get("voice").is_some_and(|v| v["allesLokal"] == true));
@@ -802,6 +817,7 @@ impl AppState {
             "remoteTiles": self.all_panes().filter_map(|p| Some((p.id.clone(), p.remote.clone()?))).collect::<HashMap<_, _>>(),
             "localOnlyPanes": self.all_panes().filter(|p| p.local_only).map(|p| p.id.clone()).collect::<Vec<_>>(),
             "headlessPanes": self.all_panes().filter(|p| p.headless).map(|p| p.id.clone()).collect::<Vec<_>>(),
+            "poppedOutPanes": self.popped_out_panes.iter().filter(|id| self.pane(id).is_some_and(|p| !p.headless && !p.archived)).cloned().collect::<Vec<_>>(),
             "paneModels": self.all_panes().filter_map(|p| Some((p.id.clone(), p.current_model.clone()?))).collect::<HashMap<_, _>>(),
             "remoteWorkspaces": self.workspaces.iter().filter_map(|w| Some((w.id.clone(), w.remote.clone()?))).collect::<HashMap<_, _>>(),
         });
@@ -1156,6 +1172,9 @@ impl AppState {
             }
         }
         if changed {
+            if !self.popped_out_panes.iter().any(|p| p == id) {
+                self.popped_out_panes.push(id.to_string());
+            }
             self.sync_overview();
         }
         changed
@@ -1177,6 +1196,7 @@ impl AppState {
             }
         }
         if changed {
+            self.popped_out_panes.retain(|p| p != id);
             self.after_leaving_tiles(id);
             self.sync_overview();
         }
@@ -1199,6 +1219,7 @@ impl AppState {
                 }
             }
         }
+        self.popped_out_panes.retain(|p| p != id);
         self.after_leaving_tiles(id);
         self.drop_empty_remote_workspaces();
         self.sync_overview();
@@ -1214,6 +1235,7 @@ impl AppState {
                 }
             }
         }
+        self.popped_out_panes.retain(|p| p != id);
         if self.view() != View::Archive {
             self.after_leaving_tiles(id);
         }
@@ -1330,15 +1352,35 @@ impl AppState {
 
     /// Keeps the overview's tiles in step with the sessions: closed ones leave (others keep their
     /// sizes); when sessions are added it re-tiles with its preset.
+    /// When the layout already holds thread tiles (`"thread:*"`), pane-only sync only prunes gone
+    /// pane leaves and leaves additions to thread-aware `sync_overview_ids` so custom thread
+    /// splits survive restart intact before tasks load.
     pub fn sync_overview(&mut self) {
-        let ids = self.overview_order();
+        let pane_ids = self.overview_order();
+        if let Some(tree) = &self.overview.layout {
+            let current = leaves(tree);
+            if current.iter().any(|id| is_thread_tile_id(id)) {
+                let keep: Vec<String> = current
+                    .into_iter()
+                    .filter(|id| is_thread_tile_id(id) || pane_ids.contains(id))
+                    .collect();
+                self.sync_overview_ids(&keep);
+                return;
+            }
+        }
+        self.sync_overview_ids(&pane_ids);
+    }
+
+    /// Reconciles `overview.layout` and `overview.zoomed_pane_id` against an explicit ordered set
+    /// of tile ids (thread tile ids and/or standalone pane ids).
+    pub fn sync_overview_ids(&mut self, ids: &[String]) {
         let current = self.overview.layout.as_ref().map(leaves).unwrap_or_default();
         if ids.len() == current.len() && ids.iter().all(|id| current.contains(id)) {
             return;
         }
         let added = ids.iter().any(|id| !current.contains(id));
         self.overview.layout = if added {
-            build_preset(PRESETS[self.overview.preset_index], &ids)
+            build_preset(PRESETS[self.overview.preset_index], ids)
         } else {
             current.iter().filter(|id| !ids.contains(id)).fold(self.overview.layout.clone(), |tree, id| remove_leaf(tree.as_ref(), id))
         };
@@ -1733,6 +1775,90 @@ mod tests {
         s.remove_workspace(&main_id);
         assert_ne!(s.active_workspace_id, NO_PROJECT_WORKSPACE_ID);
         assert!(s.active().unwrap().is_user_workspace());
+    }
+
+    #[test]
+    fn old_and_thread_overview_layouts_load_and_sync_cleanly() {
+        // 1. Old persisted pane-only overviewLayout loads without breaking and keeps custom split sizes.
+        let mut old = AppState::new();
+        old.hydrate(serde_json::json!({
+            "workspaces": [{
+                "id": "w1",
+                "name": "winfer",
+                "rootDir": "/tmp",
+                "presetIndex": 0,
+                "useWorktrees": true,
+                "panes": [
+                    { "id": "p1", "provider": "shell", "title": "shell", "cwd": "/tmp" },
+                    { "id": "p2", "provider": "claude", "title": "claude", "cwd": "/tmp" }
+                ],
+                "layout": {
+                    "kind": "split", "dir": "row", "sizes": [0.5, 0.5],
+                    "children": [{ "kind": "leaf", "paneId": "p1" }, { "kind": "leaf", "paneId": "p2" }]
+                }
+            }],
+            "ui": {
+                "view": "overview",
+                "overviewLayout": {
+                    "kind": "split", "dir": "row", "sizes": [0.3, 0.7],
+                    "children": [
+                        { "kind": "leaf", "paneId": "p1" },
+                        { "kind": "leaf", "paneId": "p2" }
+                    ]
+                }
+            }
+        }));
+        assert_eq!(old.view(), View::Overview);
+        match old.overview.layout.as_ref().unwrap() {
+            LayoutNode::Split { sizes, .. } => assert_eq!(sizes, &[0.3, 0.7]),
+            other => panic!("expected preserved split, got {other:?}"),
+        }
+
+        // 2. When thread-aware sync replaces pane p2 with thread:t1, stale pane leaves are replaced cleanly.
+        old.sync_overview_ids(&["thread:t1".into(), "p1".into()]);
+        assert_eq!(leaves(old.overview.layout.as_ref().unwrap()), vec!["thread:t1", "p1"]);
+
+        // 3. Thread-tile splits survive snapshot -> hydrate intact before tasks load.
+        old.overview.layout = Some(LayoutNode::Split {
+            dir: crate::layout::SplitDir::Row,
+            children: vec![
+                LayoutNode::Leaf { pane_id: "thread:t1".into() },
+                LayoutNode::Leaf { pane_id: "p1".into() },
+            ],
+            sizes: vec![0.65, 0.35],
+        });
+        let snap = old.snapshot();
+        let mut restored = AppState::new();
+        restored.hydrate(snap);
+        match restored.overview.layout.as_ref().unwrap() {
+            LayoutNode::Split { sizes, .. } => assert_eq!(sizes, &[0.65, 0.35]),
+            other => panic!("expected preserved thread split across hydrate, got {other:?}"),
+        }
+
+        // 4. Closing a thread removes only its leaf and clears stale zoom.
+        restored.overview.zoomed_pane_id = Some("thread:t1".into());
+        restored.sync_overview_ids(&["p1".into()]);
+        assert_eq!(leaves(restored.overview.layout.as_ref().unwrap()), vec!["p1"]);
+        assert_eq!(restored.overview.zoomed_pane_id, None);
+    }
+
+    #[test]
+    fn popped_out_panes_track_pop_out_and_fold_back() {
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        let sub = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
+        assert!(s.popped_out_panes.is_empty());
+
+        assert!(s.pop_out(&sub));
+        assert_eq!(s.popped_out_panes, vec![sub.clone()]);
+
+        let snap = s.snapshot();
+        let mut back = AppState::new();
+        back.hydrate(snap);
+        assert_eq!(back.popped_out_panes, vec![sub.clone()]);
+
+        assert!(back.fold_back(&sub));
+        assert!(back.popped_out_panes.is_empty());
     }
 }
 
