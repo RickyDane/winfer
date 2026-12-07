@@ -125,7 +125,10 @@ pub(crate) fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64)
     if let Some(n) = t.ev.tools {
         meta.push(format!("{n} tool{}", if n == 1 { "" } else { "s" }));
     }
-    meta.push(elapsed(t.elapsed_ms(now)));
+    // A time that isn't known (or under a second) is left out rather than shown as 0s.
+    if running || t.elapsed_ms(now) >= 1000 {
+        meta.push(elapsed(t.elapsed_ms(now)));
+    }
     // What it asks is answered with the same guards as a sub-thread pane's.
     let approval = st.sub_approval(&t.ev.id);
     let action = inline_ask_plan(approval, None, false, false);
@@ -153,7 +156,7 @@ fn subagent_card(st: &CodeState, tasks: &[(&CodeTask, usize)], now: u64) -> SubT
     let has_asks = rows.iter().any(|r| r.asks);
     let first = tasks.iter().map(|(t, _)| t.started_at).min().unwrap_or(now);
     let end = if working_count > 0 { now } else { tasks.iter().filter_map(|(t, _)| t.ended_at).max().unwrap_or(first) };
-    SubThreadsCard { task_id: String::new(), rows, elapsed: elapsed(end.saturating_sub(first)), waiting_line: None, has_asks, working_count }
+    SubThreadsCard { task_id: String::new(), rows, elapsed: Some(end.saturating_sub(first)).filter(|ms| *ms >= 1000).map(elapsed).unwrap_or_default(), waiting_line: None, has_asks, working_count }
 }
 
 /// The sub-threads rows of a chat, one per turn that has some: its subagents, and on the latest

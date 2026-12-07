@@ -230,8 +230,11 @@ pub struct CodeState {
     pub usage: Usage,
     pub busy: bool,
     pub turn_started: Option<u64>,
-    /// When the turn answering a user message (by item key) ended.
-    pub turn_ends: std::collections::HashMap<String, u64>,
+    /// Finished turns by their user message's item key: how long each worked (ms), if known.
+    pub turn_times: std::collections::HashMap<String, Option<u64>>,
+    /// Since when the running turn's time counts, and what each user message's turn has so far.
+    turn_from: Option<u64>,
+    spent: std::collections::HashMap<String, u64>,
     pub exited: Option<String>,
     /// Out of usage: when the session continues by itself (unix ms).
     pub paused_until: Option<u64>,
@@ -262,7 +265,7 @@ impl Default for CodeState {
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
             sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
             items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), subs: Default::default(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
-            usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, turn_ends: Default::default(), exited: None, paused_until: None, queued: 0,
+            usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, turn_times: Default::default(), turn_from: None, spent: Default::default(), exited: None, paused_until: None, queued: 0,
             account: None,
             account_label: String::new(), outbox: Vec::new(),
             show_plan: None, surface: Default::default(), speed_armed: false, speed: None, turn_errored: false,
@@ -505,6 +508,13 @@ impl CodeState {
         self.subagents().into_iter().filter(|(t, _)| t.active() || self.sub_approval(&t.ev.id).is_some() || self.sub_turn(&t.ev.id) == latest.as_deref()).collect()
     }
 
+    /// How long a subagent worked, for the fold of its own chat: its prompt's turn.
+    pub fn sub_turn_times(&self, id: &str) -> std::collections::HashMap<String, Option<u64>> {
+        let prompt = self.subs.get(id).and_then(|s| s.items.iter().find(|i| matches!(i, Item::User { .. })));
+        let ms = self.tasks.iter().find(|t| t.ev.id == id && !t.active()).and_then(|t| Some(t.ended_at?.saturating_sub(t.started_at))).filter(|ms| *ms >= 1000);
+        prompt.map(|p| (p.key().to_string(), ms)).into_iter().collect()
+    }
+
     /// Asks for a restored subagent's transcript, once.
     pub fn load_sub(&mut self, id: &str) {
         if let Some(sub) = self.subs.get_mut(id)
@@ -633,7 +643,7 @@ impl CodeState {
         let files: Vec<FileData> = attachments.iter().filter(|a| !is_image(a)).map(|a| FileData { name: a.name.clone(), data: a.path.is_none().then(|| a.data.clone()), path: a.path.clone() }).collect();
         let shown = shown_text(t, skill, files.iter().map(|f| f.name.as_str()));
         let urls: Vec<String> = images.iter().map(|i| format!("data:{};base64,{}", i.mime, i.data)).collect();
-        self.items.push(Item::User { key: key(), text: shown, at: now_ms(), images: urls });
+        self.push_user(shown, urls);
         let steer = self.busy;
         let sent = match note.map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) => format!("{t}\n\n{n}"),
@@ -642,18 +652,39 @@ impl CodeState {
         self.send(Cmd::Send { text: sent, images, files, skill: skill.map(str::to_string), steer });
     }
 
-    /// Records when each not yet settled user message's turn ended: a message steered into the
-    /// turn closes the one before it, the last one ends now (again after a follow-up turn).
+    /// Adds the time since the turn last started counting to the newest user message's turn.
+    fn clock(&mut self) {
+        if let Some(from) = self.turn_from.take()
+            && let Some(key) = self.last_user_key()
+        {
+            *self.spent.entry(key).or_default() += now_ms().saturating_sub(from);
+        }
+    }
+
+    /// A user message joins the chat; steered into a running turn, it takes the clock over.
+    fn push_user(&mut self, text: String, images: Vec<String>) {
+        if self.busy {
+            self.clock();
+        }
+        self.items.push(Item::User { key: key(), text, at: now_ms(), images });
+        if self.busy {
+            self.turn_from = Some(now_ms());
+        }
+    }
+
+    /// Records how long each not yet settled user message's turn worked (again after a follow-up
+    /// turn). Only the time it was running counts, never the pauses between turns.
     fn settle_turns(&mut self) {
-        let mut next = now_ms();
+        self.clock();
         let mut last = true;
         for item in self.items.iter().rev() {
             if let Item::User { key, at, .. } = item {
-                if *at == 0 || (!last && self.turn_ends.contains_key(key)) {
+                if *at == 0 || (!last && self.turn_times.contains_key(key)) {
                     break;
                 }
-                self.turn_ends.insert(key.clone(), next);
-                (next, last) = (*at, false);
+                // Replayed history arrives all at once: no time is better than a wrong one.
+                self.turn_times.insert(key.clone(), self.spent.get(key).copied().filter(|ms| *ms >= 1000));
+                last = false;
             }
         }
     }
@@ -784,6 +815,7 @@ impl CodeState {
             Ev::TurnStart => {
                 self.busy = true;
                 self.turn_started = Some(now_ms());
+                self.turn_from.get_or_insert_with(now_ms);
                 self.speed = std::mem::take(&mut self.speed_armed).then(|| (now_ms(), None));
                 self.turn_errored = false;
                 self.rate = None;
@@ -796,7 +828,7 @@ impl CodeState {
                 self.usage.turn_streamed = Some(0);
                 self.usage.turn_active_ms = Some(0);
             }
-            Ev::TurnDone => {
+            Ev::TurnDone { ms } => {
                 self.last_rate = self.tokens_per_second();
                 if let Some(speed) = self.take_turn_speed()
                     && let Some(h) = crate::hooks::get()
@@ -810,6 +842,11 @@ impl CodeState {
                     }
                 }
                 self.settle_turns();
+                if let Some(ms) = ms.filter(|ms| *ms >= 1000)
+                    && let Some(key) = self.last_user_key()
+                {
+                    self.turn_times.insert(key, Some(ms));
+                }
                 self.busy = false;
                 self.approvals.clear();
             }
@@ -826,6 +863,9 @@ impl CodeState {
                 // Waiting for the usage limit isn't the model's speed.
                 if until.is_some() {
                     (self.speed, self.speed_armed) = (None, false);
+                    self.clock();
+                } else if self.busy {
+                    self.turn_from.get_or_insert_with(now_ms);
                 }
                 (self.paused_until, self.queued) = (until, queued);
             }
@@ -866,11 +906,13 @@ impl CodeState {
             }
             Ev::Models { models } => self.models = models,
             Ev::Files { files } => self.files = Some(files),
-            Ev::User { text, images } => self.items.push(Item::User { key: key(), text: without_note(text), at: now_ms(), images }),
+            Ev::User { text, images } => self.push_user(without_note(text), images),
             Ev::Answered { id } => self.approvals.retain(|a| a.id != id),
             Ev::Cleared => {
                 self.items.clear();
-                self.turn_ends.clear();
+                self.turn_times.clear();
+                self.spent.clear();
+                self.turn_from = None;
                 self.approvals.clear();
                 self.tasks.clear();
                 self.subs.clear();
@@ -888,9 +930,13 @@ impl CodeState {
             Ev::Restore { transcript, subagents } => {
                 let mut turns = Vec::new();
                 for e in transcript {
+                    let ms = e.ms.filter(|ms| *ms >= 1000);
                     let item = restored_item(e);
                     if matches!(item, Item::User { .. }) {
                         turns.push(item.key().to_string());
+                        if let Some(ms) = ms {
+                            self.turn_times.insert(item.key().to_string(), Some(ms));
+                        }
                     }
                     self.items.push(item);
                 }
@@ -1267,19 +1313,47 @@ mod tests {
     }
 
     #[test]
-    fn turn_ends_are_recorded_per_user_message() {
+    fn turn_times_count_only_the_time_spent_working() {
         let mut s = CodeState::default();
+        let users = |s: &CodeState| s.items.iter().filter(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string()).collect::<Vec<_>>();
+        // `ago` stands in for time passing since the clock last started.
+        let ago = |s: &mut CodeState, ms: u64| s.turn_from = s.turn_from.map(|_| now_ms() - ms);
+        let about = |ms: Option<u64>, want: u64| ms.is_some_and(|ms| (want..want + 500).contains(&ms));
         s.submit("one", &[], None);
         s.apply(Ev::TurnStart);
+        ago(&mut s, 5_000);
         s.submit("steer", &[], None);
-        assert!(s.turn_ends.is_empty());
-        s.apply(Ev::TurnDone);
-        let users: Vec<(&str, u64)> = s.items.iter().filter_map(|i| match i {
-            Item::User { key, at, .. } => Some((key.as_str(), *at)),
-            _ => None,
-        }).collect();
-        assert_eq!(s.turn_ends[users[0].0], users[1].1);
-        assert!(s.turn_ends[users[1].0] >= users[1].1);
+        assert!(s.turn_times.is_empty(), "a running turn has no time yet");
+        ago(&mut s, 2_000);
+        s.apply(Ev::TurnDone { ms: None });
+        let u = users(&s);
+        assert!(about(s.turn_times[&u[0]], 5_000) && about(s.turn_times[&u[1]], 2_000), "{:?}", s.turn_times);
+
+        // A follow-up turn long after adds what it worked, not the pause before it.
+        s.apply(Ev::TurnStart);
+        ago(&mut s, 3_000);
+        s.apply(Ev::TurnDone { ms: None });
+        assert!(about(s.turn_times[&u[1]], 5_000), "{:?}", s.turn_times);
+
+        // What winfer code counted wins; history replayed at once has no time rather than zero.
+        s.submit("replayed", &[], None);
+        s.apply(Ev::TurnStart);
+        s.apply(Ev::TurnDone { ms: None });
+        assert_eq!(s.turn_times[&users(&s)[2]], None);
+        s.apply(parse_line(r#"{"type":"turn_done","ms":252000}"#).expect("an event"));
+        assert_eq!(s.turn_times[&users(&s)[2]], Some(252_000));
+    }
+
+    #[test]
+    fn restored_turns_keep_a_recorded_time_and_never_invent_one() {
+        let mut s = CodeState::default();
+        s.apply(parse_line(r#"{"type":"restore","transcript":[{"role":"user","text":"a","ms":8000},{"role":"assistant","text":"x"},{"role":"user","text":"b"},{"role":"user","text":"c","ms":0}]}"#).expect("an event"));
+        assert_eq!(s.turn_times.values().collect::<Vec<_>>(), [&Some(8_000)]);
+        assert_eq!(s.turn_times.get(s.items[0].key()), Some(&Some(8_000)));
+
+        s.apply(parse_line(r#"{"type":"restore","transcript":[],"subagents":[{"id":"cut","agent":"Explore","status":"stopped","started":100,"turn":0}]}"#).expect("an event"));
+        s.apply(parse_line(r#"{"type":"sub_log","id":"cut","entries":[{"role":"user","text":"p"}]}"#).expect("an event"));
+        assert_eq!(s.sub_turn_times("cut").values().collect::<Vec<_>>(), [&None], "one cut off by a restart has no known end");
     }
 
     #[test]
@@ -1454,7 +1528,7 @@ mod tests {
         assert_eq!(s.turn_output(), 600);
         let rate = s.tokens_per_second().expect("rate from turn_active_ms");
         assert!((rate - 60.0).abs() < 0.01, "expected ~60 tok/s, got {rate}");
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
         assert!((s.last_rate.expect("preserved after turn") - 60.0).abs() < 0.01);
         s.apply(Ev::Cleared);
         assert_eq!(s.last_rate, None);
@@ -1549,7 +1623,7 @@ mod tests {
         s.apply(Ev::TextDelta { id: "a".into(), text: "hi".into() });
         // Typed while it works: counted, and the running turn is still timed once.
         s.submit("and this", &[], None);
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
         assert_eq!(SENT.take(), [(Surface::Home, false), (Surface::Home, true)]);
         let timed = TIMED.take();
         assert_eq!(timed.len(), 1);
@@ -1564,7 +1638,7 @@ mod tests {
         s.apply(Ev::TurnStart);
         s.apply(Ev::TextDelta { id: "a".into(), text: "hi".into() });
         assert!(s.speed.is_none());
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
 
         s.submit("hello", &[], None);
         s.apply(Ev::TurnStart);
@@ -1596,7 +1670,7 @@ mod tests {
         s.apply(Ev::Error { text: "Third-party quota reached".into() });
         s.apply(Ev::ReasoningEnd { id: "r1".into() });
         assert!(s.take_turn_speed().is_none());
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
 
         // Error turn even after partial text must not emit turn_speed.
         s.submit("retry", &[], None);
@@ -1604,7 +1678,7 @@ mod tests {
         s.apply(Ev::TextDelta { id: "t1".into(), text: "partial".into() });
         s.apply(Ev::Error { text: "stream interrupted".into() });
         assert!(s.take_turn_speed().is_none());
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
 
         // A turn reporting an implausible tok/s (> 1000) drops the rate from both UI and telemetry.
         s.submit("ok", &[], None);
@@ -1629,7 +1703,7 @@ mod tests {
             "type": "usage", "context": 1000, "window": 200000, "input": 1000, "cached": 0, "output": 200,
             "turn": 200, "turn_streamed": 200, "turn_active_ms": 2000
         })));
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
         assert!((s.last_rate.unwrap() - 100.0).abs() < 0.01);
 
         // Turn 2 clears `last_rate` immediately and a short (<500ms) turn does not keep Turn 1's rate.
@@ -1641,7 +1715,7 @@ mod tests {
         })));
         assert_eq!(s.tokens_per_second(), None);
         assert_eq!(s.last_rate, None);
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
         assert_eq!(s.last_rate, None);
 
         // Mid-turn correction overwrites an earlier spike cleanly (and dropping below 500ms clears it).

@@ -369,9 +369,9 @@ pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool
 
 /// Folds each finished turn: of the rows after a user message, only the final assistant text,
 /// errors and any notices after that text stay; the rest goes under one `Turn` row, which is
-/// followed by all of them again when its key is in `expanded`. `ends` holds when turns ended; a
+/// followed by all of them again when its key is in `expanded`. `times` holds the finished turns; a
 /// running turn (including what was steered into it) is left as it is.
-pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, ends: &HashMap<String, u64>, expanded: &HashSet<String>) -> Vec<DisplayRow> {
+pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, times: &HashMap<String, Option<u64>>, expanded: &HashSet<String>) -> Vec<DisplayRow> {
     // A turn starts at a user message, or at Home's `Events` row standing in for app messages.
     let is_user = |r: &DisplayRow| match r {
         DisplayRow::Item(i) => matches!(items.get(*i), Some(Item::User { .. })),
@@ -399,8 +399,8 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
         while let Some(r) = rows.next_if(|r| !is_user(r)) {
             body.push(r);
         }
-        let end = ends.get(key).copied();
-        if busy && (Some(ix) == last_user || (end.is_none() && at > 0)) {
+        let settled = times.get(key);
+        if busy && (Some(ix) == last_user || (settled.is_none() && at > 0)) {
             out.extend(body);
             continue;
         }
@@ -438,7 +438,7 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
         }
         let turn = format!("turn-{key}");
         let open = expanded.contains(&turn);
-        let ms = end.filter(|_| at > 0).map(|end| end.saturating_sub(at));
+        let ms = settled.copied().flatten();
         out.push(DisplayRow::Turn { key: turn, ms, steps: if steps > 0 { steps } else { folded } });
         out.extend(body.into_iter().zip(stays).filter(|(_, stays)| open || *stays).map(|(r, _)| r));
     }
@@ -1202,7 +1202,7 @@ impl CodeView {
             Some("stopped") => ("stopped", c.subtle),
             _ => ("done", c.success),
         };
-        let time = task.map(|t| elapsed(t.elapsed_ms(now_ms()))).unwrap_or_default();
+        let time = task.map(|t| t.elapsed_ms(now_ms())).filter(|ms| running || *ms >= 1000).map(elapsed).unwrap_or_default();
         let back = self.sub_parent(cx).map(|(_, name)| name).unwrap_or_else(|| "Main".to_string());
         let stop_id = id.to_string();
         div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().h(px(34.0)).border_b_1().border_color(c.border).text_size(px(12.0))
@@ -1609,16 +1609,16 @@ impl CodeView {
 
     /// Splices what changed since the last frame into the list state.
     #[allow(clippy::too_many_arguments)]
-    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_ends: &HashMap<String, u64>, cards: Vec<super::root::thread_view::TurnCard>) {
+    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_times: &HashMap<String, Option<u64>>, cards: Vec<super::root::thread_view::TurnCard>) {
         let mut rows = build_display_rows(items, busy, compact_tools);
         if home {
             rows = super::home_events::fold(items, rows);
             rows = super::home_events::place_changes(items, rows, &self.changes);
             if compact_tools {
-                rows = collapse_turns(items, rows, busy, turn_ends, &self.flipped);
+                rows = collapse_turns(items, rows, busy, turn_times, &self.flipped);
             }
         } else {
-            rows = collapse_turns(items, rows, busy, turn_ends, &self.flipped);
+            rows = collapse_turns(items, rows, busy, turn_times, &self.flipped);
         }
         rows = place_sub_rows(items, rows, cards);
         if items.len() != self.seen_items {
@@ -4091,8 +4091,12 @@ impl Render for CodeView {
         // Rows index into this list, so the transcript draws from it too, not from the model's.
         let items = Rc::new(if self.prefs(cx).8 { items } else { items.into_iter().filter(|i| !matches!(i, Item::Notice { text, error: false, .. } if crate::code::bg_note::parse(text).is_some())).collect() });
         let home = shown_sub.is_none() && crate::voice::home_pane(&self.model.read(cx).pane_id).is_some();
-        let turn_ends = if shown_sub.is_none() { self.model.read(cx).state.turn_ends.clone() } else { HashMap::new() };
-        self.sync_list(&items, busy, compact_tools, now, home, &turn_ends, cards);
+        let st = &self.model.read(cx).state;
+        let turn_times = match &shown_sub {
+            Some(id) => st.sub_turn_times(id),
+            None => st.turn_times.clone(),
+        };
+        self.sync_list(&items, busy, compact_tools, now, home, &turn_times, cards);
         // A newly sent message resumes following the bottom, even when scrolled up.
         let last_user = items.iter().rev().find(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string());
         if last_user != self.last_user {
@@ -4618,7 +4622,7 @@ mod tests {
         let text = |k: &str| Item::Text { key: k.into(), text: "hello".into(), streaming: false };
         let tool = |k: &str| Item::Tool { key: k.into(), name: "Bash".into(), title: "ls".into(), input: Value::Null, output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
         let notice = |k: &str, error: bool| Item::Notice { key: k.into(), text: "note".into(), error };
-        let ends: HashMap<String, u64> = [("u1".to_string(), 135_000)].into();
+        let ends: HashMap<String, Option<u64>> = [("u1".to_string(), Some(134_000))].into();
         let rows = |items: &[Item], busy: bool, open: &[&str]| {
             let open: HashSet<String> = open.iter().map(|k| k.to_string()).collect();
             collapse_turns(items, build_display_rows(items, busy, true), busy, &ends, &open)
@@ -4643,9 +4647,9 @@ mod tests {
         // Errors stay visible; other notices fold unless they follow the answer.
         let noted = [user("u1"), tool("t1"), notice("n1", false), notice("e1", true), text("a1"), notice("n2", false)];
         assert_eq!(rows(&noted, false, &[]), vec![Row(0), turn("u1", Some(134_000), 1), Row(3), Row(4), Row(5)]);
-        // Older turns stay folded while a new one runs; without an end there's no duration.
+        // Older turns stay folded while a new one runs; each shows its own recorded time.
         let two = [user("u0"), tool("t0"), text("a0"), user("u1"), tool("t1"), text("a1"), user("u2"), tool("t2")];
-        let ends: HashMap<String, u64> = [("u0".to_string(), 3000), ("u1".to_string(), 4000)].into();
+        let ends: HashMap<String, Option<u64>> = [("u0".to_string(), Some(2000)), ("u1".to_string(), Some(3000))].into();
         let live = collapse_turns(&two, build_display_rows(&two, true, true), true, &ends, &HashSet::new());
         assert_eq!(live[..6], [Row(0), turn("u0", Some(2000), 1), Row(2), Row(3), turn("u1", Some(3000), 1), Row(5)]);
         assert!(!live[6..].iter().any(|r| matches!(r, DisplayRow::Turn { .. })));
@@ -4653,6 +4657,11 @@ mod tests {
         let steered = [user("u8"), tool("t1"), text("a1"), user("u9"), tool("t2")];
         assert_eq!(rows(&steered, true, &[]), build_display_rows(&steered, true, true));
         assert_eq!(turn_label(None, 1), "Worked · 1 step");
+        // Finished without a recorded time (or restored): folded, and no time is made up.
+        for times in [HashMap::from([("u1".to_string(), None)]), HashMap::new()] {
+            let out = collapse_turns(&done, build_display_rows(&done, false, true), false, &times, &HashSet::new());
+            assert_eq!(out[1], turn("u1", None, 3));
+        }
 
         // Charts and images stay visible after the row, in order; a turn of only those has no row.
         let viz = Item::Tool { key: "v1".into(), name: "mcp__winfer__visualize".into(), title: "T".into(), input: serde_json::json!({"blocks": [{"type": "text", "markdown": "x"}]}), output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
@@ -4666,7 +4675,7 @@ mod tests {
 
         // Home: an app-event turn starts at its `Events` row, which stays; its work folds.
         let home = [user("u0"), tool("t0"), text("a0"), user("e1"), tool("t1"), text("a1")];
-        let ends: HashMap<String, u64> = [("u0".to_string(), 3000), ("e1".to_string(), 5000)].into();
+        let ends: HashMap<String, Option<u64>> = [("u0".to_string(), Some(2000)), ("e1".to_string(), Some(4000))].into();
         let mut hr = build_display_rows(&home, false, true);
         hr[3] = DisplayRow::Events { key: "ev-e1".into(), events: vec![(3, false)] };
         let out = collapse_turns(&home, hr, false, &ends, &HashSet::new());

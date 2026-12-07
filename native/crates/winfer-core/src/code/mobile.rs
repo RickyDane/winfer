@@ -35,8 +35,8 @@ pub fn live_thread(state: &CodeState, limit: usize) -> Vec<Value> {
                 None => {
                     let mut row = json!({ "id": key, "role": "user", "text": text, "ts": (*at > 0).then_some(*at) });
                     // When its turn ended, or that it's part of the running one.
-                    if let Some(end) = state.turn_ends.get(key) {
-                        row["ended"] = json!(end);
+                    if let Some(ms) = state.turn_times.get(key) {
+                        row["ended"] = json!(ms.filter(|_| *at > 0).map(|ms| *at + ms));
                     } else if state.busy && *at > 0 {
                         row["live"] = json!(true);
                     }

@@ -218,7 +218,7 @@ impl CodeModel {
     fn on_event(&mut self, ev: Ev, cx: &mut Context<Self>) {
         let user = matches!(ev, Ev::User { .. });
         let items = self.state.items.len();
-        let ended = matches!(ev, Ev::TurnDone);
+        let ended = matches!(ev, Ev::TurnDone { .. });
         let switched = match &ev {
             Ev::Account { label, from: Some(from), .. } => Some(CodeEvent::Switched { from: from.clone(), to: label.clone() }),
             _ => None,

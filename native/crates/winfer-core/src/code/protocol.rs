@@ -250,6 +250,9 @@ pub struct Restored {
     pub from_actual: Option<String>,
     #[serde(default)]
     pub to_model: Option<String>,
+    /// A user message: how long its turn worked, if that was recorded.
+    #[serde(default)]
+    pub ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -273,7 +276,8 @@ pub enum Ev {
     Notice { text: String },
     Error { text: String },
     TurnStart,
-    TurnDone,
+    /// `ms`: how long winfer code counted the turn working, when it says.
+    TurnDone { #[serde(default)] ms: Option<u64> },
     Exited { text: String },
     Undone { #[serde(default)] files: Option<Vec<String>>, #[serde(default)] error: Option<String> },
     BgNote { text: String },

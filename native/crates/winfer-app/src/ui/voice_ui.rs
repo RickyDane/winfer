@@ -981,7 +981,7 @@ mod tests {
         // Actively speaking after TurnDone (follow armed / audible) -> starts listening to steer.
         state.apply(Ev::TurnStart);
         state.apply(Ev::Text { id: "t1".into(), text: "Simulation is ready.".into() });
-        state.apply(Ev::TurnDone);
+        state.apply(Ev::TurnDone { ms: None });
         voice.talk.turn_ended(&state.items, false);
         voice.follow.arm();
         assert!(voice.active_turn(true));
@@ -1045,7 +1045,7 @@ mod tests {
         // 4. Steered turn finishes with the calendar answer.
         state.apply(Ev::TextDelta { id: "t2".into(), text: "Next on your calendar is Standup at 3.".into() });
         said.extend(voice.talk.changed(&state.items, false));
-        state.apply(Ev::TurnDone);
+        state.apply(Ev::TurnDone { ms: None });
         let end = voice.talk.turn_ended(&state.items, false);
         said.extend(end.pieces);
         assert_eq!(end.origin, Some(Origin::Voice));
@@ -1073,7 +1073,7 @@ mod tests {
 
         state.apply(Ev::TextDelta { id: "t1".into(), text: " item and third item.".into() });
         assert!(voice.talk.changed(&state.items, false).is_empty());
-        state.apply(Ev::TurnDone);
+        state.apply(Ev::TurnDone { ms: None });
         let end = voice.talk.turn_ended(&state.items, false);
         assert!(end.cut && end.pieces.is_empty());
     }

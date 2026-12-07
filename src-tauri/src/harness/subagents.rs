@@ -71,11 +71,11 @@ pub fn on_task(records: &mut Vec<Record>, t: &TaskEv, turn: u32, now: u64) -> bo
     known.is_none() || before != (r.title.clone(), r.status.clone(), r.model.clone(), r.parent.clone())
 }
 
-/// A saved session's subagents ran in a process that is gone: none of them still runs.
-pub fn settle(records: &mut [Record], now: u64) {
+/// A saved session's subagents ran in a process that is gone: none of them still runs. When it
+/// stopped isn't known, so it gets no end time.
+pub fn settle(records: &mut [Record]) {
     for r in records.iter_mut().filter(|r| running(&r.status)) {
         r.status = "stopped".into();
-        r.ended = Some(now);
     }
 }
 
@@ -248,8 +248,8 @@ mod tests {
         assert!(on_task(&mut records, &update("a", None, Some("completed")), 3, 20));
         assert_eq!((records[0].title.as_str(), records[0].tools, records[0].turn, records[0].ended), ("Find auth", 3, 2, Some(20)));
         assert_eq!(records[1].parent.as_deref(), Some("a"));
-        settle(&mut records, 30);
-        assert_eq!((records[1].status.as_str(), records[1].ended), ("stopped", Some(30)));
+        settle(&mut records);
+        assert_eq!((records[1].status.as_str(), records[1].ended), ("stopped", None));
         assert_eq!(records[0].status, "completed");
     }
 

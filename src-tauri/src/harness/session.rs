@@ -142,6 +142,9 @@ pub struct Entry {
     /// Handoff: destination `backend/model` spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_model: Option<String>,
+    /// User messages: how long the turn worked, not counting pauses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
 }
 
 pub(super) fn dir() -> PathBuf {
