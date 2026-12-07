@@ -96,6 +96,11 @@ pub(super) fn card_bg(c: Colors) -> Hsla {
     mix_color(c.panel, c.app, 0.68)
 }
 
+/// Whether a "By Workspace" sidebar card renders its framed card surface (`border` + `card_bg`).
+fn workspace_card_framed(expanded: bool, active: bool) -> bool {
+    expanded || active
+}
+
 /// A workspace's letter on a tile in its own color.
 pub(super) fn monogram_tile(name: &str) -> Div {
     let color = hsla(name_hue(name) / 360.0, 0.65, 0.62, 1.0);
@@ -1561,6 +1566,8 @@ impl Root {
             ThreadGrouping::Workspace => {
                 let (ws_sections, settled) = threads::workspace_sections(self.state.read(cx), threads, &query);
                 let user_ws_positions: Vec<String> = self.state.read(cx).workspaces.iter().map(|w| w.id.clone()).collect();
+                let card_fill = card_bg(c);
+                let mut cards = div().flex().flex_col().gap_1p5();
                 let mut any_live_section = false;
                 for (idx, sec) in ws_sections.iter().enumerate() {
                     any_live_section = true;
@@ -1572,6 +1579,7 @@ impl Root {
                         )
                     };
                     let is_active_ws = sec.workspace_id.as_deref() == Some(active_ws.as_str());
+                    let framed = workspace_card_framed(open, is_active_ws);
                     let renaming_ws = sec
                         .workspace_id
                         .as_deref()
@@ -1606,14 +1614,14 @@ impl Root {
                         .items_center()
                         .justify_between()
                         .gap_1p5()
-                        .px_1p5()
-                        .pt_2()
-                        .pb(px(3.0))
-                        .rounded(px(6.0))
+                        .px_2()
+                        .py(px(6.0))
+                        .when(open, |d| d.rounded_t(px(10.0)))
+                        .when(!open, |d| d.rounded(px(10.0)))
                         .cursor_pointer()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_active_ws { c.fg } else { c.muted })
+                        .text_size(px(12.0))
+                        .when(framed, |d| d.text_color(c.fg).font_weight(FontWeight::SEMIBOLD))
+                        .when(!framed, |d| d.text_color(c.muted).font_weight(FontWeight::MEDIUM))
                         .hover(move |d| d.bg(c.hover).text_color(c.fg))
                         .when_some(tip, |d, t| d.tooltip(move |window, cx| Tooltip::new(t.clone()).build(window, cx)))
                         .when_some(hover_dir, |d, dir| {
@@ -1643,7 +1651,7 @@ impl Root {
                             div().flex().items_center().gap_1p5().min_w_0()
                                 .child(badge)
                                 .child(match renaming_ws {
-                                    Some(input) => div().flex_1().min_w_0().child(Input::new(&input).appearance(false).text_size(px(11.5))).into_any_element(),
+                                    Some(input) => div().flex_1().min_w_0().child(Input::new(&input).appearance(false).text_size(px(12.0))).into_any_element(),
                                     None => div().truncate().child(sec.name.clone()).into_any_element(),
                                 })
                                 .when(is_active_ws, |d| {
@@ -1675,11 +1683,19 @@ impl Root {
                             }));
                     }
 
-                    body = body.child(hdr);
+                    let mut card = div()
+                        .relative()
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(if framed { c.edge } else { gpui_kit::transparent_black() })
+                        .when(framed, |d| d.bg(card_fill))
+                        .child(hdr);
+
                     if open {
+                        let mut inner = div().flex().flex_col().gap_0p5().p_1();
                         if sec.threads.is_empty() && !searching {
                             if let Some(wid) = sec.workspace_id.clone() {
-                                body = body.child(
+                                inner = inner.child(
                                     div()
                                         .id(SharedString::from(format!("ws-empty-{wid}")))
                                         .flex()
@@ -1701,7 +1717,7 @@ impl Root {
                             }
                         } else {
                             for item in &sec.threads {
-                                body = body.child(self.render_thread_row(item, false, c, cx));
+                                inner = inner.child(self.render_thread_row(item, false, c, cx));
                             }
                         }
                         if !searching
@@ -1709,9 +1725,14 @@ impl Root {
                             && expanded_worktrees.contains(&ws.id)
                             && let Some(wt_list) = self.render_worktree_list(ws, c, cx)
                         {
-                            body = body.child(div().px_1().child(wt_list));
+                            inner = inner.child(wt_list);
                         }
+                        card = card.child(inner);
                     }
+                    cards = cards.child(card);
+                }
+                if any_live_section {
+                    body = body.child(cards);
                 }
                 if !any_live_section && searching {
                     body = body.child(div().px_2p5().py_3().text_size(px(11.5)).text_color(c.subtle).child("No matching threads"));
@@ -2357,5 +2378,14 @@ mod tests {
         let expanded = workspace_tooltip(&ws, None, true, &statuses, "Click to collapse · double-click to open");
         assert!(!expanded.contains("Agents: 4"));
         assert!(expanded.contains("Click to collapse · double-click to open"));
+    }
+
+    #[test]
+    fn workspace_card_is_framed_when_expanded_or_active() {
+        use super::workspace_card_framed;
+        assert!(workspace_card_framed(true, false));
+        assert!(workspace_card_framed(false, true));
+        assert!(workspace_card_framed(true, true));
+        assert!(!workspace_card_framed(false, false));
     }
 }
