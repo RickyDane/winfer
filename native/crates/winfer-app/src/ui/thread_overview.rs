@@ -298,6 +298,8 @@ pub(super) struct ThreadUi {
     pub pending_code_focus: Option<String>,
     /// Last non-overview view (`Home` or `Workspace`) so `ViewTarget::Toggle` returns cleanly.
     pub prev_non_overview: Option<View>,
+    /// Deferred setup-cancel confirmation triggered from a view without a `&mut Window` (e.g. `TerminalView`).
+    pub pending_setup_cancel: Option<String>,
 }
 
 impl Root {

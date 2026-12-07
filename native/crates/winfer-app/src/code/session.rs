@@ -171,7 +171,12 @@ impl CodeModel {
             return model;
         }
         let first = (!pane.attachments.is_empty()).then(|| (pane.prompt.clone().unwrap_or_default(), pane.attachments.clone()));
-        terminal::spawn(session, pane, settings, events);
+        let blocked = model.app.read(cx).pane_setups.get(&pane.id).is_some_and(|s| s.blocks_auto_spawn());
+        if blocked {
+            session.spawned.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            terminal::spawn(session, pane, settings, events);
+        }
         let mut model = model;
         if let Some((text, attachments)) = first {
             // `flush` holds this until the process is up.

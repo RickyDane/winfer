@@ -10,6 +10,7 @@ pub mod nebula;
 pub mod code_sheets;
 pub mod code_usage_sheet;
 pub mod code_view;
+pub mod setup_view;
 mod diff_view;
 mod home_events;
 pub mod viz;

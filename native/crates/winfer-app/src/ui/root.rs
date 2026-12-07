@@ -43,6 +43,8 @@ mod workspace_tab;
 mod dialogs;
 #[path = "settle_ui.rs"]
 mod settle_ui;
+#[path = "setup_ui.rs"]
+mod setup_ui;
 #[path = "settings.rs"]
 mod settings;
 #[path = "review.rs"]
@@ -795,6 +797,8 @@ impl Root {
                 }
                 cx.notify();
             }),
+            SessionEvent::Setup { pane_id, setup } => self.on_setup_event(pane_id, setup, cx),
+            SessionEvent::SetupClearedWorktree { pane_id, cwd } => self.on_setup_cleared_worktree(pane_id, cwd, cx),
             SessionEvent::Spawned { pane_id, busy, task } => {
                 let status = if busy { AgentStatus::Working } else { AgentStatus::Idle };
                 if self.state.read(cx).pane(&pane_id).is_some_and(|p| p.status == AgentStatus::Idle) {
@@ -888,6 +892,10 @@ impl Root {
             v.start_account = account;
             v
         });
+        cx.subscribe(&view, |this, _, ev: &crate::ui::setup_view::SetupActionEvent, cx| {
+            this.handle_setup_action_deferred(ev.clone(), cx);
+        })
+        .detach();
         self.terminals.insert(id.to_string(), view.clone());
         view
     }
@@ -971,6 +979,10 @@ impl Root {
         .detach();
         cx.subscribe_in(&view, window, |this, _, ev: &thread_view::SubThreadEvent, window, cx| {
             this.handle_sub_thread_event(ev.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, ev: &crate::ui::setup_view::SetupActionEvent, window, cx| {
+            this.handle_setup_action(ev.clone(), window, cx);
         })
         .detach();
         view
@@ -2193,6 +2205,9 @@ impl Render for Root {
         self.sync_plugins(window, cx);
         self.sync_search(window, cx);
         self.sync_branch_dialog(window, cx);
+        if let Some(pane_id) = self.thread_ui.pending_setup_cancel.take() {
+            self.handle_setup_action(crate::ui::setup_view::SetupActionEvent::Cancel(pane_id), window, cx);
+        }
         self.sync_mobile(cx);
         self.sync_focus(window, cx);
         self.leave_closed_thread(cx);

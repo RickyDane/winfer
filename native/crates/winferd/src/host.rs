@@ -46,7 +46,8 @@ enum PaneAsk {
 
 /// The abilities winferd tells its clients about in the mirror's `server.caps`.
 /// `transcript`: `read_pane` returns a WinferCode pane's chat.
-pub const SERVER_CAPS: [&str; 1] = ["transcript"];
+/// `setup`: reports per-pane worktree/agent setup steps and accepts `pane.setup.cancel` / `pane.setup.retry`.
+pub const SERVER_CAPS: [&str; 2] = ["transcript", "setup"];
 
 impl PaneAsk {
     fn describe(&self) -> String {
@@ -169,6 +170,26 @@ impl Host {
                         p.worktree = Some(info);
                     }
                 }
+            }
+            Event::Setup { pane_id, setup } => {
+                let mut s = self.state.lock();
+                if setup.phase == winfer_core::setup::SetupPhase::Running {
+                    s.starting.insert(pane_id.clone(), "worktree");
+                } else {
+                    s.starting.remove(&pane_id);
+                }
+                s.pane_setups.insert(pane_id, setup);
+                drop(s);
+                self.save();
+            }
+            Event::SetupClearedWorktree { pane_id, cwd } => {
+                let mut s = self.state.lock();
+                if let Some(p) = s.pane_mut(&pane_id) {
+                    p.worktree = None;
+                    p.cwd = cwd;
+                }
+                drop(s);
+                self.save();
             }
             Event::Spawned { pane_id, busy, task } => {
                 let mut s = self.state.lock();
@@ -309,6 +330,7 @@ impl Host {
             // Its own worktree's branch (none: it works in the project folder).
             "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
             "head": pane.worktree.is_none().then(|| winfer_core::folders::head_branch(&pane.cwd)).flatten(),
+            "setup": s.pane_setups.get(&pane.id),
         })
     }
 
@@ -536,6 +558,49 @@ impl Host {
                 }
             }
             "connect.presence" => {}
+            "pane.setup.cancel" => {
+                let id = msg["paneId"].as_str().unwrap_or_default().to_string();
+                let setup = self.state.lock().pane_setups.get(&id).cloned();
+                match setup {
+                    Some(s) => {
+                        terminal::cancel_and_cleanup_setup(id, s, self.events.clone());
+                        reply(ok());
+                    }
+                    None => reply(no("No setup in progress for that pane.")),
+                }
+            }
+            "pane.setup.retry" => {
+                let id = msg["paneId"].as_str().unwrap_or_default().to_string();
+                let start_anyway = msg["startAnyway"] == true;
+                let info = {
+                    let s = self.state.lock();
+                    let pane = s.pane(&id).cloned();
+                    let setup = s.pane_setups.get(&id).cloned();
+                    match (pane, setup) {
+                        (Some(pane), Some(setup)) => Some((pane.clone(), SpawnSettings::of(&s, &pane), setup)),
+                        _ => None,
+                    }
+                };
+                match info {
+                    Some((pane, mut settings, setup)) => {
+                        if start_anyway && setup.can_start_anyway().is_none() {
+                            return reply(no("Can't start anyway from this failed step."));
+                        }
+                        if pane.provider == "winfer" && pane.custom_title.as_deref().is_some_and(is_task_title) {
+                            settings.auto_approve = true;
+                            settings.system_prompt = [TASK_ROLE.trim(), ROUTING.trim(), settings.system_prompt.trim()]
+                                .into_iter()
+                                .filter(|p| !p.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                        }
+                        let session = SESSIONS.get_or_create(&id, &self.events);
+                        terminal::retry_setup(session, pane, settings, setup, start_anyway, self.events.clone());
+                        reply(ok());
+                    }
+                    None => reply(no("No setup record for that pane.")),
+                }
+            }
             "thread.get" => {
                 let Some(pane) = msg["paneId"].as_str().and_then(|id| self.state.lock().pane(id).cloned()) else {
                     return reply(json!({"t": "error", "error": "That agent is gone."}));
@@ -866,6 +931,9 @@ impl Host {
     fn start_pane(&self, id: &str) {
         let (pane, settings) = {
             let s = self.state.lock();
+            if s.pane_setups.get(id).is_some_and(|st| st.blocks_auto_spawn()) {
+                return;
+            }
             let Some(pane) = s.pane(id).cloned() else { return };
             let mut settings = SpawnSettings::of(&s, &pane);
             // A task orchestrator for a desktop's Home: autonomous, with its role.

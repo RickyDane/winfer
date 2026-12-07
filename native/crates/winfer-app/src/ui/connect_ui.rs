@@ -19,7 +19,7 @@ const NOTIFY_THROTTLE: Duration = Duration::from_secs(5);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const TERM_REQUESTS: [&str; 4] = ["term.attach", "term.in", "term.resize", "term.detach"];
 const TOOL_REQUESTS: [&str; 1] = ["tool.call"];
-const REQUESTS: [&str; 14] = ["panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get"];
+const REQUESTS: [&str; 16] = ["panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry"];
 
 #[derive(Clone, Debug)]
 pub struct RemotePane {
@@ -41,6 +41,8 @@ pub struct RemotePane {
     pub local_only: bool,
     /// The branch checked out in its folder there, when it works without a worktree.
     pub head: Option<String>,
+    /// Live worktree/agent setup steps reported by winferd (None on older servers).
+    pub setup: Option<winfer_core::setup::ThreadSetup>,
 }
 
 impl Mirror {
@@ -68,6 +70,7 @@ impl RemotePane {
             branch: v["branch"].as_str().map(str::to_string),
             local_only: v["localOnly"] == true,
             head: v["head"].as_str().map(str::to_string),
+            setup: serde_json::from_value(v["setup"].clone()).ok(),
         })
     }
 }
@@ -80,6 +83,20 @@ pub fn parse_status(s: &str) -> AgentStatus {
         "error" => AgentStatus::Error,
         _ => AgentStatus::Idle,
     }
+}
+
+/// Syncs a remote pane's setup progress into the local mirror tile's `AppState::pane_setups`,
+/// preserving the local user's UI toggles (`details_open` and manual expand of a finished setup).
+pub(super) fn sync_remote_setup(s: &mut AppState, local_id: &str, remote_setup: Option<&winfer_core::setup::ThreadSetup>) {
+    let Some(incoming) = remote_setup else { return };
+    let mut next = incoming.clone();
+    if let Some(prev) = s.pane_setups.get(local_id) {
+        next.details_open = prev.details_open;
+        if prev.phase == winfer_core::setup::SetupPhase::Done && next.phase == winfer_core::setup::SetupPhase::Done {
+            next.collapsed = prev.collapsed;
+        }
+    }
+    s.pane_setups.insert(local_id.to_string(), next);
 }
 
 /// A remote tile's `term.snapshot`: its past, replayed from the start. The process is there to
@@ -429,7 +446,12 @@ impl Root {
 
     /// A remote pane's status, shown on the tiles that show it here.
     fn sync_remote_tiles(&mut self, peer: &str, pane: &RemotePane, cx: &mut Context<Self>) {
-        let locals = crate::connect_term::locals_of(peer, &pane.id);
+        let mut locals = crate::connect_term::locals_of(peer, &pane.id);
+        for p in self.state.read(cx).all_panes() {
+            if p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane.id) && !locals.contains(&p.id) {
+                locals.push(p.id.clone());
+            }
+        }
         if locals.is_empty() {
             return;
         }
@@ -439,9 +461,18 @@ impl Root {
                 if s.pane(local).is_some_and(|p| p.status != pane.status) {
                     s.set_pane_status(local, pane.status, focused);
                 }
+                sync_remote_setup(s, local, pane.setup.as_ref());
             }
             cx.notify();
         });
+    }
+
+    pub(super) fn peer_supports_setup(&self, peer: &str) -> bool {
+        self.connect
+            .mirrors
+            .get(peer)
+            .and_then(|m| m.server.as_ref())
+            .is_some_and(|s| s.caps.iter().any(|c| c == "setup"))
     }
 
     /// Opens a paired machine's pane as a tile here (or focuses the one already open).
@@ -496,6 +527,7 @@ impl Root {
                 p.status = remote.status;
                 p.model = None;
             }
+            sync_remote_setup(s, &id, remote.setup.as_ref());
             cx.notify();
             id
         }))
@@ -658,7 +690,11 @@ impl Root {
                     loaded: true,
                     server: ServerInfo::parse(&msg["server"]),
                 };
+                let panes_snapshot = mirror.panes.clone();
                 self.connect.mirrors.insert(peer.clone(), mirror);
+                for rp in &panes_snapshot {
+                    self.sync_remote_tiles(&peer, rp, cx);
+                }
                 self.sync_remote_threads(&peer, cx);
                 self.open_new_terminals(&peer, window, cx);
                 cx.notify();
@@ -2341,7 +2377,7 @@ mod tests {
         let mut pane = state.pane(&id).unwrap().clone();
         pane.id = local.to_string();
         pane.remote = Some(crate::model::RemoteRef { peer: "peer".into(), pane: "p1".into(), machine: "server".into(), parent: None, told: None });
-        let settings = terminal::SpawnSettings { auto_approve: false, system_prompt: String::new(), hidden_tools: Vec::new() };
+        let settings = terminal::SpawnSettings { auto_approve: false, system_prompt: String::new(), hidden_tools: Vec::new(), setup_script: None };
         terminal::spawn(session.clone(), pane, settings, events);
 
         cx.update(|cx| show_exit(&session, None, 0, false, cx));
@@ -2462,6 +2498,44 @@ mod tests {
         assert!(reads_chats(Some(&Mirror::default()), &chat));
         let parsed = ServerInfo::parse(&serde_json::json!({"version": "1.2", "caps": ["transcript"]})).unwrap();
         assert_eq!(parsed.caps, ["transcript"]);
+    }
+
+    #[test]
+    fn remote_pane_setup_parses_gracefully_and_preserves_local_toggles() {
+        use super::{RemotePane, sync_remote_setup};
+        use crate::model::AppState;
+        use winfer_core::setup::{SetupPhase, SetupStepId, ThreadSetup};
+
+        // Older winferd: no `setup` field -> parses cleanly with `setup: None`.
+        let old = RemotePane::parse(&serde_json::json!({
+            "id": "p1", "title": "web", "workspaceId": "w", "workspace": "web", "provider": "winfer", "status": "idle"
+        })).unwrap();
+        assert!(old.setup.is_none());
+
+        // Newer winferd: sends `setup` -> parsed and synced while preserving local UI expand/details toggles.
+        let mut setup = ThreadSetup::new_worktree("/srv/web", 100);
+        setup.skip_step(SetupStepId::FetchBase, "skipped", None);
+        setup.complete_step(SetupStepId::CheckoutFiles, 350, None);
+        setup.skip_step(SetupStepId::InitSubmodules, "none", None);
+        setup.skip_step(SetupStepId::RunSetupScript, "skipped", None);
+        setup.start_step(SetupStepId::StartAgent, 350);
+        setup.complete_step(SetupStepId::StartAgent, 450, None);
+
+        let new = RemotePane::parse(&serde_json::json!({
+            "id": "p1", "title": "web", "workspaceId": "w", "workspace": "web", "provider": "winfer", "status": "idle",
+            "setup": setup,
+        })).unwrap();
+        assert_eq!(new.setup.as_ref().unwrap().phase, SetupPhase::Done);
+
+        let mut app = AppState::new();
+        sync_remote_setup(&mut app, "local-1", new.setup.as_ref());
+        app.pane_setups.get_mut("local-1").unwrap().collapsed = false;
+        app.pane_setups.get_mut("local-1").unwrap().details_open = true;
+
+        sync_remote_setup(&mut app, "local-1", new.setup.as_ref());
+        let after = app.pane_setups.get("local-1").unwrap();
+        assert!(!after.collapsed);
+        assert!(after.details_open);
     }
 }
 

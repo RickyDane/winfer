@@ -176,6 +176,7 @@ pub struct OpenLink(pub String);
 
 impl EventEmitter<OpenLink> for CodeView {}
 impl EventEmitter<super::root::thread_view::SubThreadEvent> for CodeView {}
+impl EventEmitter<super::setup_view::SetupActionEvent> for CodeView {}
 
 impl Focusable for CodeView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -3210,7 +3211,8 @@ impl CodeView {
         let home = crate::voice::home_pane(&m.pane_id) == Some(crate::voice::HomePane::Conductor);
         let st = &m.state;
         let ready = st.session.is_some() && st.exited.is_none();
-        let starting = (st.session.is_none() && st.exited.is_none()).then(|| "Starting…".to_string());
+        let has_setup = self.app.read(cx).pane_setups.get(&m.pane_id).is_some_and(|s| s.should_display());
+        let starting = (st.session.is_none() && st.exited.is_none() && !has_setup).then(|| "Starting…".to_string());
         let note_line = |text: String| div().w_full().min_w_0().text_center().truncate().text_size(px(if lay.compact { 11.5 } else { 12.5 })).child(text);
         if !home {
             return div().size_full().overflow_hidden().flex().items_end().justify_center().px_4().pb_3().text_color(c.subtle).children(starting.map(note_line)).into_any_element();
@@ -4274,6 +4276,12 @@ impl Render for CodeView {
         // A subagent's chat is read only: what it asks stays answerable, nothing else sits below.
         let this = cx.entity();
         let sub_header = self.sub_crumb(c, cx).filter(|_| !self.host_header).map(|crumb| Self::render_sub_header(&this, crumb, c));
+        let setup_block = shown_sub.is_none().then(|| {
+            let setup = self.app.read(cx).pane_setups.get(&pane_id).cloned()?;
+            let max_w = if fresh { Some(FRESH_COLUMN) } else { view_width.max_width() };
+            let compact_setup = self.host_tile_id.is_some() || (self.pane_size.width > px(1.0) && self.pane_size.width < px(520.0));
+            super::setup_view::render_setup_block(&pane_id, &setup, c, mono.clone(), max_w, compact_setup, cx)
+        }).flatten();
         let in_main = shown_sub.is_none();
         let preview = self.preview.clone().map(|image| {
             div()
@@ -4462,6 +4470,7 @@ impl Render for CodeView {
                 this.focus_composer(window, cx);
             }))
             .children(sub_header)
+            .children(setup_block)
             .child(div().flex_1().min_h_0().relative().overflow_hidden().debug_selector(|| "cw-transcript".to_string()).child(transcript)
                 // After the rows: pages whose rows weren't laid out this frame (scrolled away) are hidden.
                 .child({

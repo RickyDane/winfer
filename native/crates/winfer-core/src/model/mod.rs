@@ -540,6 +540,9 @@ pub struct AppState {
     pub search_pane_id: Option<String>,
     pub recent_sessions: Vec<(String, String)>,
     pub pane_tasks: HashMap<String, PaneTask>,
+    /// Per-pane initial worktree / agent setup progress, persisted so it survives view switches
+    /// and shows as interrupted (never spinning forever) after a restart mid-setup.
+    pub pane_setups: HashMap<String, crate::setup::ThreadSetup>,
     pub session_titles: HashMap<String, String>,
     /// Panes still starting: "worktree" or "process".
     pub starting: HashMap<String, &'static str>,
@@ -558,12 +561,12 @@ pub struct AppState {
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 35] = [
+const OWNED_UI: [&str; 36] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
-    "recentSessions", "paneTasks", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
+    "recentSessions", "paneTasks", "paneSetups", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
     "headlessPanes", "poppedOutPanes", "paneModels", "diffTree", "autoSettle", "autoSettleHours", "threadMarks",
 ];
 
@@ -676,6 +679,18 @@ impl AppState {
         BrowserSettings::read(&self.rest)
     }
 
+    /// Optional per-workspace worktree setup script configured under `ui.worktrees.setupScripts[ws_id]`.
+    pub fn workspace_setup_script(&self, ws_id: &str) -> Option<String> {
+        self.rest
+            .get("worktrees")
+            .and_then(|w| w.get("setupScripts"))
+            .and_then(|m| m.get(ws_id))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
     pub fn hydrate(&mut self, snapshot: Value) {
         let mut workspaces: Vec<Workspace> = snapshot["workspaces"]
             .as_array()
@@ -782,6 +797,26 @@ impl AppState {
             .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
             .unwrap_or_default();
         self.pane_tasks = ui.get("paneTasks").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        let mut pane_setups: HashMap<String, crate::setup::ThreadSetup> = ui
+            .get("paneSetups")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let open_ids: std::collections::HashSet<&str> = workspaces.iter().flat_map(|w| w.panes.iter().map(|p| p.id.as_str())).collect();
+        pane_setups.retain(|id, _| open_ids.contains(id.as_str()));
+        for setup in pane_setups.values_mut() {
+            setup.mark_interrupted_on_restart();
+        }
+        for p in workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()) {
+            if let Some(setup) = pane_setups.get(&p.id)
+                && setup.blocks_auto_spawn()
+            {
+                p.resume = false;
+                if setup.kind == crate::setup::SetupKind::Worktree && p.worktree.is_none() {
+                    p.wants_worktree = true;
+                }
+            }
+        }
+        self.pane_setups = pane_setups;
         self.session_titles = map_of("sessionTitles");
         // Tiles of another machine's panes: the panes table has no column for that, and without
         // it a tile would come back as an agent of this machine's own.
@@ -826,6 +861,7 @@ impl AppState {
     pub fn snapshot(&self) -> Value {
         let open: Vec<&str> = self.all_panes().map(|p| p.id.as_str()).collect();
         let tasks: HashMap<_, _> = self.pane_tasks.iter().filter(|(id, _)| open.contains(&id.as_str())).collect();
+        let setups: HashMap<_, _> = self.pane_setups.iter().filter(|(id, _)| open.contains(&id.as_str())).collect();
         let recent: serde_json::Map<String, Value> = self.recent_sessions.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
         let mut ui = self.rest.clone();
         let owned = serde_json::json!({
@@ -839,6 +875,7 @@ impl AppState {
             "terminalFontSize": self.terminal_font_size, "overviewLayout": self.overview.layout,
             "showPaneCost": self.show_pane_cost,
             "pageTabIconsOnly": self.page_tab_icons_only, "recentSessions": recent, "paneTasks": tasks,
+            "paneSetups": setups,
             "sessionTitles": self.session_titles,
             "remoteTiles": self.all_panes().filter_map(|p| Some((p.id.clone(), p.remote.clone()?))).collect::<HashMap<_, _>>(),
             "localOnlyPanes": self.all_panes().filter(|p| p.local_only).map(|p| p.id.clone()).collect::<Vec<_>>(),
@@ -1279,6 +1316,7 @@ impl AppState {
             }
         }
         self.popped_out_panes.retain(|p| p != id);
+        self.pane_setups.remove(id);
         self.after_leaving_tiles(id);
         self.drop_empty_remote_workspaces();
         self.sync_overview();
@@ -2032,6 +2070,32 @@ mod tests {
 
         assert!(back.fold_back(&sub));
         assert!(back.popped_out_panes.is_empty());
+    }
+
+    #[test]
+    fn pane_setups_persist_and_mark_interrupted_on_restart() {
+        use crate::setup::{SetupPhase, SetupStepId, ThreadSetup};
+
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let pid = s.add_pane("winfer", AddPane { worktree: Some(true), ..Default::default() });
+        let mut setup = ThreadSetup::new_worktree("/repo", 100);
+        setup.start_step(SetupStepId::CheckoutFiles, 150);
+        s.pane_setups.insert(pid.clone(), setup);
+
+        let snap = s.snapshot();
+        let mut restored = AppState::new();
+        restored.hydrate(snap);
+
+        let rsetup = restored.pane_setups.get(&pid).expect("setup persisted");
+        assert_eq!(rsetup.phase, SetupPhase::Interrupted);
+        assert!(rsetup.blocks_auto_spawn());
+        let pane = restored.pane(&pid).unwrap();
+        assert!(!pane.resume, "interrupted setup must not pretend to resume a session");
+        assert!(pane.wants_worktree, "worktree setup without a worktree preserves wants_worktree");
+
+        restored.remove_pane(&pid);
+        assert!(!restored.pane_setups.contains_key(&pid));
     }
 }
 

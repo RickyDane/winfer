@@ -149,6 +149,10 @@ impl Root {
             this.handle_sub_thread_event(ev.clone(), window, cx);
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, ev: &crate::ui::setup_view::SetupActionEvent, window, cx| {
+            this.handle_setup_action(ev.clone(), window, cx);
+        })
+        .detach();
         if pane_id == CONDUCTOR {
             view.update(cx, |v, cx| v.set_changes(&self.home.changes, cx));
         }
