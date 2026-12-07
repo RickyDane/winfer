@@ -1758,8 +1758,6 @@ fn composer_layout(w: f32, h: f32) -> ComposerLayout {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct WelcomeLayout {
     compact: bool,
-    show_cwd: bool,
-    short_cwd: bool,
     suggestions: usize,
     two_col: bool,
     compact_cards: bool,
@@ -1785,8 +1783,6 @@ fn welcome_layout(w: f32, h: f32) -> WelcomeLayout {
     };
     WelcomeLayout {
         compact,
-        show_cwd: h >= 260.0,
-        short_cwd: w < 460.0 || h < 440.0,
         suggestions,
         two_col,
         compact_cards,
@@ -2691,13 +2687,6 @@ const HOME_SUGGESTIONS: [(IconName, &str, &str); 4] = [
     (IconName::ListTodo, "Status of my tasks", "Give me the status of every open task and what's next for each."),
 ];
 
-const SUGGESTIONS: [(IconName, &str, &str); 4] = [
-    (IconName::Compass, "Explore this codebase", "Give me a tour of this project: structure, entry points and how it fits together."),
-    (IconName::Bug, "Find and fix a bug", "Look for a likely bug in this project and fix it, explaining what was wrong."),
-    (IconName::FlaskConical, "Write tests", "Find the least-tested important code here and add good tests for it."),
-    (IconName::Lightbulb, "Suggest improvements", "Review this project and suggest the three most valuable improvements."),
-];
-
 /// Deterministic scatter matching `Welcome.tsx` so stars never jump between frames.
 fn sky_rand(i: u32, n: u32) -> f32 {
     let v = ((i as f64 * 12.9898 + n as f64 * 78.233).sin() * 43758.5453).fract();
@@ -2939,37 +2928,29 @@ fn render_space_sky(c: Colors, now: u64) -> AnyElement {
 }
 
 impl CodeView {
+    /// An empty chat: nothing, except that it's starting or why it stopped. Home's also offers
+    /// what to ask it.
     fn welcome(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let lay = welcome_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
         let m = self.model.read(cx);
         let home = crate::voice::home_pane(&m.pane_id) == Some(crate::voice::HomePane::Conductor);
         let st = &m.state;
+        let ready = st.session.is_some() && st.exited.is_none();
+        let note = st.exited.clone().or_else(|| st.session.is_none().then(|| "Starting…".to_string()));
+        let note_line = |text: String| div().w_full().min_w_0().text_center().truncate().text_size(px(if lay.compact { 11.5 } else { 12.5 })).child(text);
+        if !home {
+            return div().size_full().overflow_hidden().flex().items_center().justify_center().px_4().text_color(c.subtle).children(note.map(note_line)).into_any_element();
+        }
         let spec = &st.model;
         let name = if spec.is_empty() { "…".to_string() } else { model_name(spec, st.actual_model.as_deref()) };
         let backend = backend_of(spec).map_or("", |b| b.1);
-        let ready = st.session.is_some() && st.exited.is_none();
-        let status = if let Some(e) = st.exited.clone() {
-            e
-        } else if st.session.is_none() {
-            "Starting…".to_string()
-        } else if lay.compact || backend.is_empty() {
-            format!("{name} · {}", st.mode.label())
-        } else {
-            format!("{name} · {backend} · {}", st.mode.label())
-        };
-        let cwd_full = st.cwd.clone().filter(|_| st.session.is_some());
-        let cwd_label = cwd_full.as_deref().map(|dir| {
-            let shown = if lay.short_cwd {
-                std::path::Path::new(dir).file_name().and_then(|n| n.to_str()).unwrap_or(dir)
+        let status = note.unwrap_or_else(|| {
+            if lay.compact || backend.is_empty() {
+                format!("{name} · {}", st.mode.label())
             } else {
-                dir
-            };
-            match &st.branch {
-                Some(b) => format!("{shown}  ⎇ {b}"),
-                None => shown.to_string(),
+                format!("{name} · {backend} · {}", st.mode.label())
             }
         });
-        let mono = fonts::mono(cx);
 
         let suggestions = (lay.suggestions > 0).then(|| {
             let mut grid = div()
@@ -2978,7 +2959,7 @@ impl CodeView {
                 .flex()
                 .when(lay.two_col, |d| d.flex_wrap().justify_center().gap_2())
                 .when(!lay.two_col, |d| d.flex_col().items_center().gap_1p5());
-            for (i, (icon, title, prompt)) in (if home { HOME_SUGGESTIONS } else { SUGGESTIONS }).into_iter().take(lay.suggestions).enumerate() {
+            for (i, (icon, title, prompt)) in HOME_SUGGESTIONS.into_iter().take(lay.suggestions).enumerate() {
                 let icon_box = if lay.compact_cards { 20.0 } else { 24.0 };
                 let icon_sz = if lay.compact_cards { 11.5 } else { 13.0 };
                 let card = div()
@@ -3014,27 +2995,6 @@ impl CodeView {
             grid
         });
 
-        let cwd_pill = if lay.show_cwd && !home {
-            cwd_label.map(|label| {
-                let full_tip = cwd_full.clone().unwrap_or_else(|| label.clone());
-                div()
-                    .id("wl-cwd")
-                    .mt_1()
-                    .max_w_full()
-                    .overflow_hidden()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(c.raised)
-                    .text_size(px(if lay.compact { 10.5 } else { 11.0 }))
-                    .font_family(mono)
-                    .tooltip(tip(full_tip))
-                    .child(div().truncate().child(label))
-            })
-        } else {
-            None
-        };
-
         let header_block = rise(
             div()
                 .w_full()
@@ -3043,9 +3003,8 @@ impl CodeView {
                 .flex_col()
                 .items_center()
                 .gap_1()
-                .child(div().w_full().text_center().text_size(px(if lay.compact { 16.0 } else { 22.0 })).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(if home { "What's next?" } else { "What should we build?" }))
-                .child(div().w_full().min_w_0().text_center().truncate().text_size(px(if lay.compact { 11.5 } else { 12.5 })).child(status))
-                .children(cwd_pill),
+                .child(div().w_full().text_center().text_size(px(if lay.compact { 16.0 } else { 22.0 })).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("What's next?"))
+                .child(note_line(status)),
             "wl-title",
             80,
             8.0,
@@ -4348,19 +4307,19 @@ mod tests {
     #[::core::prelude::v1::test]
     fn welcome_compacts_when_narrow_or_short() {
         let wide = welcome_layout(720.0, 640.0);
-        assert!(!wide.compact && wide.show_cwd && !wide.short_cwd && wide.two_col && wide.suggestions == 4 && !wide.compact_cards && wide.show_hint);
+        assert!(!wide.compact && wide.two_col && wide.suggestions == 4 && !wide.compact_cards && wide.show_hint);
 
         let narrow_tall = welcome_layout(250.0, 640.0);
-        assert!(narrow_tall.compact && narrow_tall.short_cwd && !narrow_tall.two_col && narrow_tall.compact_cards && narrow_tall.suggestions == 4 && !narrow_tall.show_hint);
+        assert!(narrow_tall.compact && !narrow_tall.two_col && narrow_tall.compact_cards && narrow_tall.suggestions == 4 && !narrow_tall.show_hint);
 
         let narrow_mid = welcome_layout(250.0, 440.0);
         assert!(narrow_mid.compact && narrow_mid.suggestions == 2 && narrow_mid.compact_cards);
 
         let short = welcome_layout(500.0, 320.0);
-        assert!(short.compact && short.show_cwd && short.suggestions == 0 && !short.show_hint);
+        assert!(short.compact && short.suggestions == 0 && !short.show_hint);
 
         let tiny = welcome_layout(240.0, 220.0);
-        assert!(tiny.compact && !tiny.show_cwd && tiny.suggestions == 0 && !tiny.show_hint);
+        assert!(tiny.compact && tiny.suggestions == 0 && !tiny.show_hint);
     }
 
     #[test]
