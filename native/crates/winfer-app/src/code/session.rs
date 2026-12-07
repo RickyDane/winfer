@@ -29,6 +29,8 @@ pub struct CodeModel {
     /// The composer's text. The view mirrors it into its input whenever `draft_rev` moves.
     pub draft: String,
     pub draft_rev: u64,
+    /// Which `CodeView` last edited `draft`, so that view keeps its cursor while peer views sync.
+    pub draft_source: Option<gpui_kit::EntityId>,
     pub attachments: Vec<Attachment>,
     pub plan_sidebar: bool,
     screen_at: u64,
@@ -98,6 +100,7 @@ impl CodeModel {
             flushing: false,
             draft: String::new(),
             draft_rev: 0,
+            draft_source: None,
             attachments: Vec::new(),
             plan_sidebar: false,
             screen_at: 0,
@@ -123,7 +126,7 @@ impl CodeModel {
         let plan_sidebar = false;
         let mut state = CodeState::default();
         state.surface = crate::voice::surface(&pane_id);
-        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new(), context_note: None, remote_peer: pane.remote.as_ref().map(|r| r.peer.clone()), uploading: None };
+        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, draft_source: None, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new(), context_note: None, remote_peer: pane.remote.as_ref().map(|r| r.peer.clone()), uploading: None };
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -358,6 +361,7 @@ impl CodeModel {
         };
         if !text.trim().is_empty() {
             self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+            self.draft_source = None;
             self.draft_rev += 1;
         }
         cx.notify();
@@ -387,6 +391,7 @@ impl CodeModel {
         type_into(&mut self.state, &mut draft, data);
         self.note_new_user_messages(items, cx);
         if draft != before {
+            self.draft_source = None;
             self.draft_rev += 1;
         }
         self.draft = draft;
@@ -405,6 +410,7 @@ impl CodeModel {
                 self.draft.push(' ');
             }
             self.draft.push_str(text);
+            self.draft_source = None;
             self.draft_rev += 1;
             cx.notify();
             return true;
@@ -419,8 +425,16 @@ impl CodeModel {
         self.state.items.len() > items
     }
 
-    pub fn set_draft(&mut self, text: String) {
+    /// Updates the shared draft from a specific `CodeView` so any sibling `CodeView` mounted on
+    /// the same `CodeModel` mirrors it while the editing view keeps its cursor intact.
+    pub fn set_draft_from(&mut self, text: String, source: Option<gpui_kit::EntityId>, cx: &mut Context<Self>) {
+        if self.draft == text {
+            return;
+        }
         self.draft = text;
+        self.draft_source = source;
+        self.draft_rev += 1;
+        cx.notify();
     }
 
     /// Runs the composer's text: a slash command, or a message (a known skill's `/name` is sent

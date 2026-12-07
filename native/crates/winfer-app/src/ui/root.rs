@@ -928,11 +928,14 @@ impl Root {
         Some(model)
     }
 
-    fn code_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<CodeView>> {
-        if let Some(v) = self.code_views.get(id) {
-            return Some(v.clone());
-        }
-        let model = self.code_model(id, cx)?;
+    /// Constructs a `CodeView` wired with pane link and sub-thread event subscriptions.
+    pub(super) fn new_pane_code_view(
+        &mut self,
+        id: &str,
+        model: Entity<CodeModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CodeView> {
         let app = self.state.clone();
         let view = cx.new(|cx| CodeView::new(model, app, window, cx));
         let pane = id.to_string();
@@ -959,6 +962,15 @@ impl Root {
             this.handle_sub_thread_event(ev.clone(), window, cx);
         })
         .detach();
+        view
+    }
+
+    fn code_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<CodeView>> {
+        if let Some(v) = self.code_views.get(id) {
+            return Some(v.clone());
+        }
+        let model = self.code_model(id, cx)?;
+        let view = self.new_pane_code_view(id, model, window, cx);
         self.code_views.insert(id.to_string(), view.clone());
         Some(view)
     }
@@ -1040,6 +1052,7 @@ impl Root {
     fn forget_code(&mut self, id: &str) {
         self.code_models.remove(id);
         self.code_views.remove(id);
+        self.thread_ui.tile_code_views.remove(id);
     }
 
     fn add_pane(&mut self, provider: Option<String>, opts: AddPane, cx: &mut Context<Self>) {
@@ -1355,8 +1368,13 @@ impl Root {
             return;
         }
         self.focused_view = focused.clone();
-        // Not a pane: Home's chats focus their own composer; thread tiles in Overview aren't terminal panes.
-        if let Some(id) = focused.filter(|id| !crate::voice::is_orchestrator(id) && !thread_overview::is_thread_tile(id)) {
+        // Not a pane: Home's chats focus their own composer; thread tiles in Overview focus
+        // their active CodeView composer or TerminalView.
+        if let Some(id) = focused.filter(|id| !crate::voice::is_orchestrator(id)) {
+            if let Some(task_id) = thread_overview::parse_thread_tile_id(&id) {
+                self.focus_overview_thread_tile(task_id, window, cx);
+                return;
+            }
             let provider = self.state.read(cx).pane(&id).map(|p| p.provider.clone()).unwrap_or_default();
             if self.uses_code(&provider, &id, cx) {
                 if let Some(view) = self.code_view(&id, window, cx) {
@@ -1631,8 +1649,19 @@ impl Root {
                 .child(view.read(cx).sky_view())
         });
         let body: AnyElement = match code {
-            Some(view) => view.into_any_element(),
-            None => self.terminal(&pane.id, cx).into_any_element(),
+            Some(view) => {
+                view.update(cx, |v, cx| {
+                    v.set_host_tile(None);
+                    v.set_sub_threads(None, cx);
+                    v.reset_placeholder(window, cx);
+                });
+                view.into_any_element()
+            }
+            None => {
+                let term = self.terminal(&pane.id, cx);
+                term.update(cx, |t, _| t.host_tile_id = None);
+                term.into_any_element()
+            }
         };
         let header = self.render_header(pane, bounds.size.width / px(1.0), zoomed, c, cx);
         let search = if is_code { None } else { self.render_search(&pane.id, *c, cx) };
@@ -1710,10 +1739,15 @@ impl Root {
             Some(id) if order.contains(id) => rects.push(Rect { id: id.clone(), bounds }),
             _ => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut gutters),
         }
+        let pane_tile_ids: std::collections::HashSet<String> = rects
+            .iter()
+            .filter(|r| !thread_overview::is_thread_tile(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
         for rect in rects {
             let index = order.iter().position(|id| *id == rect.id).unwrap_or(0) + 1;
             if let Some(task_id) = thread_overview::parse_thread_tile_id(&rect.id) {
-                if let Some(element) = self.render_thread_tile(&rect.id, task_id, threads, index, zoomed.as_ref() == Some(&rect.id), rect.bounds, origin, c, window, cx) {
+                if let Some(element) = self.render_thread_tile(&rect.id, task_id, threads, &pane_tile_ids, index, zoomed.as_ref() == Some(&rect.id), rect.bounds, origin, c, window, cx) {
                     area = area.child(element);
                 }
                 continue;
@@ -1975,6 +2009,7 @@ impl Render for Root {
                 Ok("broadcast") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Broadcast),
                 Ok("recipes") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Recipes),
                 Ok("sessions") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Progress),
+                Ok("overview") => self.execute(Command::View(commands::ViewTarget::Set(View::Overview)), window, cx),
                 // Development aid: some settings changed from their defaults, to see the reset marks.
                 Ok("changed") => {
                     self.update_state(cx, |s| {
@@ -2223,7 +2258,7 @@ impl Render for Root {
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && (this.close_top_layer(window, cx) || this.voice_escape(cx)) {
                     cx.stop_propagation();
-                } else if this.home_back_key(event, cx) {
+                } else if this.home_back_key(event, cx) || this.overview_back_key(event, cx) {
                     cx.stop_propagation();
                 }
             }))

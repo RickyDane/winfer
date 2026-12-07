@@ -57,16 +57,6 @@ impl ThreadStatus {
     pub fn needs_you(self) -> bool {
         self == Self::NeedsYou
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::NeedsYou => "Needs you",
-            Self::Working => "Working",
-            Self::Ready => "Ready",
-            Self::Failed => "Failed",
-            Self::Idle => "Idle",
-        }
-    }
 }
 
 /// Sidebar lifecycle bucket (`Ready` / `Working` / `Settled`).

@@ -153,6 +153,9 @@ pub struct CodeView {
     sub_threads: Option<Rc<super::root::thread_view::SubThreadsCard>>,
     /// The composer hint set by `set_placeholder` (None: the default one).
     hint: Option<String>,
+    /// When hosted inside an Overview thread tile (`"thread:<task_id>"`), focusing the composer
+    /// focuses that tile instead of the underlying (possibly headless) pane id.
+    host_tile_id: Option<String>,
 }
 
 /// How long a fully completed plan stays docked above the composer.
@@ -753,11 +756,27 @@ pub(super) fn attachment_from_clipboard_image(img: &Image, existing: usize) -> O
 
 impl CodeView {
     pub fn new(model: Entity<CodeModel>, app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let home = crate::voice::home_pane(&model.read(cx).pane_id) == Some(crate::voice::HomePane::Conductor);
+        let (home, initial_draft, initial_rev) = {
+            let m = model.read(cx);
+            (crate::voice::home_pane(&m.pane_id) == Some(crate::voice::HomePane::Conductor), m.draft.clone(), m.draft_rev)
+        };
         let placeholder = if home { "Ask Home…  (@ for workspaces, / for commands)" } else { "Message WinferCode…  (/ for commands, @ for files)" };
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 3).soft_wrap(true).submit_on_enter(true).placeholder(placeholder));
-        cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
+        if !initial_draft.is_empty() {
+            input.update(cx, |s, cx| s.set_value(initial_draft, window, cx));
+        }
+        let view_id = cx.entity_id();
+        cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| match event {
             InputEvent::Focus => {
+                if let Some(tile_id) = this.host_tile_id.clone() {
+                    this.app.update(cx, |s, cx| {
+                        if s.focused_pane_id.as_deref() != Some(tile_id.as_str()) {
+                            s.focus_pane(&tile_id);
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
                 let pane_id = this.model.read(cx).pane_id.clone();
                 // Home's chats run under ids no workspace lists: claiming the pane focus for one
                 // would make Root's focus sync hand the keyboard to a terminal for that id.
@@ -765,9 +784,8 @@ impl CodeView {
                     return;
                 }
                 this.app.update(cx, |s, cx| {
-                    if s.focused_pane_id.as_deref() != Some(pane_id.as_str())
-                        || s.pane(&pane_id).is_some_and(|p| p.workspace_id != s.active_workspace_id)
-                    {
+                    let switch_ws = s.pane(&pane_id).is_some_and(|p| p.workspace_id != crate::model::NO_PROJECT_WORKSPACE_ID && p.workspace_id != s.active_workspace_id);
+                    if s.focused_pane_id.as_deref() != Some(pane_id.as_str()) || switch_ws {
                         s.focus_pane(&pane_id);
                         cx.notify();
                     }
@@ -776,7 +794,7 @@ impl CodeView {
             InputEvent::PressEnter { shift: false, secondary: false } => this.enter(window, cx),
             InputEvent::Change => {
                 let text = input.read(cx).value().to_string();
-                this.model.update(cx, |m, _| m.set_draft(text.clone()));
+                this.model.update(cx, |m, cx| m.set_draft_from(text.clone(), Some(view_id), cx));
                 this.popup = 0;
                 this.popup_closed_at = None;
                 this.popup_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -801,7 +819,7 @@ impl CodeView {
         let sky = cx.new(|cx| SpaceSkyView::new(model.clone(), app.clone(), cx));
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: 0, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, hint: None }
+        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, hint: None, host_tile_id: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -888,6 +906,21 @@ impl CodeView {
         }
     }
 
+    /// Restores the default composer hint when a view returns to a standalone pane tile.
+    pub(super) fn reset_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hint.take().is_some() {
+            let home = crate::voice::home_pane(&self.model.read(cx).pane_id) == Some(crate::voice::HomePane::Conductor);
+            let placeholder = if home { "Ask Home…  (@ for workspaces, / for commands)" } else { "Message WinferCode…  (/ for commands, @ for files)" };
+            self.input.update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
+        }
+    }
+
+    /// Associates this view with a host Overview thread tile (`"thread:<task_id>"`) so focusing
+    /// the composer keeps tile focus on the thread tile rather than a headless pane id.
+    pub(super) fn set_host_tile(&mut self, tile_id: Option<String>) {
+        self.host_tile_id = tile_id;
+    }
+
     fn set_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.to_string();
         let line = text.matches('\n').count() as u32;
@@ -936,7 +969,8 @@ impl CodeView {
         }
         // Cleared first: a message that can't go yet (its files still uploading) comes back into it.
         self.set_input("", window, cx);
-        self.model.update(cx, |m, _| m.set_draft(String::new()));
+        let view_id = cx.entity_id();
+        self.model.update(cx, |m, cx| m.set_draft_from(String::new(), Some(view_id), cx));
         let effect = model.update(cx, |m, cx| m.run(&t, cx));
         if let Some(Effect::Copy(text)) = effect {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -3866,11 +3900,14 @@ impl Render for CodeView {
         let mono = fonts::mono(cx);
         let (scale, compact, expand_thinking, expand_shell, _, _, _, show_plan, _) = self.prefs(cx);
         let now = now_ms();
-        // Text typed from outside (send_to_pane, broadcast) shows up in the composer.
-        let (rev, draft) = { let m = self.model.read(cx); (m.draft_rev, m.draft.clone()) };
+        // Text typed from outside (send_to_pane, broadcast, or a sibling CodeView on the same model)
+        // shows up in the composer without disturbing the view that initiated the edit.
+        let (rev, draft, source) = { let m = self.model.read(cx); (m.draft_rev, m.draft.clone(), m.draft_source) };
         if rev != self.seen_rev {
             self.seen_rev = rev;
-            self.set_input(&draft, window, cx);
+            if source != Some(cx.entity_id()) {
+                self.set_input(&draft, window, cx);
+            }
         }
         let (items, approvals, busy, exited, sheet) = {
             let m = self.model.read(cx);

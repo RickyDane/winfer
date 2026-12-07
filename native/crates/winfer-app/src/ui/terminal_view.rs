@@ -31,6 +31,8 @@ pub struct TerminalView {
     press: Option<(usize, usize)>,
     /// The account a new Claude Code or Codex process starts on.
     pub start_account: Option<String>,
+    /// When hosted inside an Overview thread tile (`"thread:<task_id>"`), clicking focuses that tile.
+    pub host_tile_id: Option<String>,
 }
 
 struct Segment {
@@ -354,6 +356,7 @@ impl TerminalView {
             own_pane: None,
             press: None,
             start_account: None,
+            host_tile_id: None,
         }
     }
 
@@ -409,8 +412,9 @@ impl TerminalView {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         if self.own_pane.is_none() {
+            let target = self.host_tile_id.clone().unwrap_or_else(|| self.session.pane_id.clone());
             self.state.update(cx, |s, cx| {
-                s.focus_pane(&self.session.pane_id);
+                s.focus_pane(&target);
                 cx.notify();
             });
         }

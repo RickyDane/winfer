@@ -939,7 +939,11 @@ impl Root {
             }
             C::Interrupt(target) => {
                 if let Some(id) = self.resolve_pane(&target, cx) {
-                    let _ = self.interrupt_pane(&id, cx);
+                    if let Some(task_id) = super::thread_overview::parse_thread_tile_id(&id) {
+                        self.interrupt_overview_thread_tile(task_id, cx);
+                    } else {
+                        let _ = self.interrupt_pane(&id, cx);
+                    }
                 }
             }
             C::Approve(target) => {
@@ -1273,10 +1277,29 @@ impl Root {
         }
         let Some(chord) = event_chord(&event.keystroke) else { return false };
         let s = self.state.read(cx);
-        // ⌘1–9 pick a model while a chat pane's model picker is open.
+        // ⌘1–9 pick a model while a chat pane's or Overview thread tile's model picker is open.
         if chord.len() == 6 && chord.starts_with("Meta+") && chord.ends_with(|c: char| c.is_ascii_digit()) {
-            let picker_open = s.focused_pane_id.as_ref().and_then(|id| self.code_models.get(id)).is_some_and(|m| m.read(cx).state.sheet == Some(crate::code::state::Sheet::Model));
-            if picker_open {
+            let active_model = match s.view() {
+                View::Home => match self.home.thread.as_deref() {
+                    None => self.home_model(crate::voice::CONDUCTOR),
+                    Some(tid) => self
+                        .home
+                        .agent
+                        .get(tid)
+                        .and_then(|pid| self.code_models.get(pid).cloned())
+                        .or_else(|| self.home_model(&crate::voice::task_pane(tid)))
+                        .or_else(|| {
+                            self.task(tid)
+                                .and_then(|t| t.panes.iter().find_map(|p| self.code_models.get(p).cloned()))
+                        }),
+                },
+                _ => s.focused_pane_id.as_deref().and_then(|id| {
+                    super::thread_overview::parse_thread_tile_id(id)
+                        .and_then(|tid| self.overview_tile_code_model(tid, cx))
+                        .or_else(|| self.code_models.get(id).cloned())
+                }),
+            };
+            if active_model.is_some_and(|m| m.read(cx).state.sheet == Some(crate::code::state::Sheet::Model)) {
                 return false;
             }
         }

@@ -93,7 +93,7 @@ pub(super) fn machine_name(peer: &str) -> Option<String> {
 }
 
 /// The machine a remote task of the Home demo runs on (`WINFER_NATIVE_HOME_DEMO`).
-const DEMO_PEER: &str = "demo-peer";
+pub(super) const DEMO_PEER: &str = "demo-peer";
 
 /// A paired machine's name with a server icon (task cards, a remote task's chat).
 pub(super) fn machine_chip(name: &str, c: Colors) -> Div {
@@ -121,7 +121,7 @@ impl Root {
     }
 
     /// The thread's chat view, made on first use.
-    fn home_view_for(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<CodeView>> {
+    pub(super) fn home_view_for(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<CodeView>> {
         if let Some(v) = self.home.views.get(pane_id) {
             return Some(v.clone());
         }
@@ -576,6 +576,7 @@ impl Root {
                 match self.home_fork_model(&t.id, cx).and_then(|_| self.home_view_for(&pane, window, cx).ok_or_else(|| "Couldn't open the chat.".to_string())) {
                     Ok(view) => {
                         view.update(cx, |v, cx| {
+                            v.set_host_tile(None);
                             v.set_placeholder(&hint, window, cx);
                             v.set_sub_threads(sub_card, cx);
                         });
@@ -590,6 +591,7 @@ impl Root {
                     && let Some(view) = self.code_view(id, window, cx)
                 {
                     view.update(cx, |v, cx| {
+                        v.set_host_tile(None);
                         v.set_placeholder(&hint, window, cx);
                         v.set_sub_threads(sub_card, cx);
                     });
@@ -597,6 +599,7 @@ impl Root {
                 }
                 // An agent CLI: its terminal, focused on drill-in and answered right here.
                 let term = self.terminal(id, cx);
+                term.update(cx, |t, _| t.host_tile_id = None);
                 if self.thread_ui.pending_terminal_focus.as_deref() == Some(id.as_str()) {
                     self.thread_ui.pending_terminal_focus = None;
                     term.read(cx).focus.clone().focus(window, cx);

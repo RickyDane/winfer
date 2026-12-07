@@ -71,6 +71,7 @@ pub fn new_replies(items: &[Item], seen: usize) -> usize {
 }
 
 /// Home's latest reply as one short line, for the strip above a task's chat.
+#[cfg(test)]
 pub fn latest_reply(items: &[Item]) -> Option<String> {
     let text = items.iter().rev().find_map(|i| match i {
         Item::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),

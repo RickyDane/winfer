@@ -1187,6 +1187,7 @@ impl Root {
         for task in forks {
             self.stop_fork(&task, cx);
         }
+        self.thread_ui.lazy_fork_errors.clear();
     }
 
     fn close_conductor(&mut self, cx: &mut Context<Self>) {
@@ -1276,9 +1277,21 @@ impl Root {
         o.model.read(cx).state.busy.then(|| o.step.clone().unwrap_or_else(|| "thinking".into()))
     }
 
-    /// Whether the user sees `pane_id`'s chat right now.
+    /// Whether the user sees `pane_id`'s chat right now (in Home or in an Overview thread tile).
     fn home_thread_on_screen(&self, pane_id: &str, cx: &App) -> bool {
-        !self.main_window_hidden() && self.state.read(cx).view() == View::Home && status::window_focused() && self.home_thread_pane() == pane_id
+        if self.main_window_hidden() || !status::window_focused() {
+            return false;
+        }
+        match self.state.read(cx).view() {
+            View::Home => self.home_thread_pane() == pane_id,
+            View::Overview => match home_pane(pane_id) {
+                Some(HomePane::Task(tid)) => {
+                    self.task(tid).is_some_and(|t| t.stage.open()) && !self.thread_ui.tile_drill.contains_key(tid)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// The Home session on screen: the conductor or a fork's orchestrator (a task's agent pane
