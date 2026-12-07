@@ -193,20 +193,29 @@ fn normalize(path: &str) -> String {
     if bytes.len() > 2 && bytes[1] == b':' && bytes[2] == b'/' { value.to_lowercase() } else { value }
 }
 
+fn matching_checkout<'a>(dir: &str, list: &'a [Value]) -> Option<&'a Value> {
+    let path = normalize(dir);
+    list.iter()
+        .filter(|wt| wt["prunable"] != true)
+        .filter(|wt| {
+            let p = normalize(wt["info"]["path"].as_str().unwrap_or_default());
+            !p.is_empty() && (path == p || path.starts_with(&format!("{p}/")))
+        })
+        .max_by_key(|wt| wt["info"]["path"].as_str().map_or(0, str::len))
+}
+
+/// Cached git branch for `dir` from `self.sidebar.listings` (pure memory read, never runs git).
+pub(super) fn checkout_branch(dir: &str, listing: Option<&Option<Vec<Value>>>) -> Option<String> {
+    let list = listing?.as_ref()?;
+    let wt = matching_checkout(dir, list)?;
+    format_branch(wt["info"]["branch"].as_str())
+}
+
 /// Branch and checkout lines for a tooltip. Matches the directory, never a saved branch.
 pub fn checkout_details(dir: &str, listing: Option<&Option<Vec<Value>>>) -> Vec<String> {
     let Some(listing) = listing else { return vec!["Branch: checking…".into()] };
     let Some(list) = listing else { return vec!["Branch / worktree: unavailable".into()] };
-    let path = normalize(dir);
-    let checkout = list
-        .iter()
-        .filter(|wt| wt["prunable"] != true)
-        .filter(|wt| {
-            let p = normalize(wt["info"]["path"].as_str().unwrap_or_default());
-            path == p || path.starts_with(&format!("{p}/"))
-        })
-        .max_by_key(|wt| wt["info"]["path"].as_str().map_or(0, str::len));
-    let Some(wt) = checkout else {
+    let Some(wt) = matching_checkout(dir, list) else {
         return vec![if list.is_empty() { "Git: not a repository".into() } else { "Branch / worktree: unavailable for this directory".into() }];
     };
     let main = wt["isMain"] == true;
@@ -458,6 +467,13 @@ pub(super) fn format_branch(branch: Option<&str>) -> Option<String> {
         return None;
     }
     Some(b.strip_prefix("winfer/").unwrap_or(b).to_string())
+}
+
+/// Subtitle branch for a thread row: prefers the thread's own worktree branch, else the
+/// workspace's cached git checkout branch. Never falls back to `"N sub-threads"`; returns `None`
+/// when no branch applies (e.g. `~` / non-git directories).
+pub(super) fn thread_subtitle_branch(thread_branch: Option<&str>, workspace_branch: Option<&str>) -> Option<String> {
+    format_branch(thread_branch).or_else(|| format_branch(workspace_branch))
 }
 
 /// Collects archived panes across local workspaces, filtered by optional search query and
@@ -1043,7 +1059,6 @@ impl Root {
         let active = thread_row_active(item, s.view(), self.home.thread.as_deref(), s.focused_pane_id.as_deref());
         let ring = if active { c.active } else { c.panel };
         let mono = crate::fonts::mono(cx);
-        let branch = format_branch(item.branch.as_deref());
         let tip = self.thread_tooltip(item, cx);
         let status_pill = thread_status_pill(item, c);
         let discs = thread_model_discs(item, ring, c);
@@ -1057,13 +1072,29 @@ impl Root {
                 .map(|(_, input)| input.clone())
         });
         let hover_dir = match &item.kind {
-            ThreadKind::Pane { pane_id, .. } => s.pane(pane_id).map(|p| p.cwd.clone()),
+            ThreadKind::Pane { pane_id, .. } => s.pane(pane_id).filter(|p| p.remote.is_none()).map(|p| p.cwd.clone()),
             ThreadKind::Task { .. } => item
                 .workspace_id
                 .as_deref()
                 .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid && w.is_user_workspace()))
                 .map(|w| w.root_dir.clone()),
         };
+        let fallback_branch = if item.branch.is_some() || item.is_no_project() {
+            None
+        } else if let ThreadKind::Pane { pane_id, .. } = &item.kind
+            && let Some(rem) = s.pane(pane_id).and_then(|p| p.remote.as_ref())
+        {
+            self.connect
+                .mirrors
+                .get(&rem.peer)
+                .and_then(|m| m.panes.iter().find(|p| p.id == rem.pane))
+                .and_then(|p| p.branch.clone())
+        } else {
+            hover_dir
+                .as_deref()
+                .and_then(|dir| checkout_branch(dir, self.sidebar.listings.get(dir)))
+        };
+        let foot_left = thread_subtitle_branch(item.branch.as_deref(), fallback_branch.as_deref()).unwrap_or_default();
 
         let title_key = match &item.kind {
             ThreadKind::Task { task_id, .. } => task_swap_key(task_id),
@@ -1169,13 +1200,6 @@ impl Root {
             );
         }
 
-        let foot_left = branch.unwrap_or_else(|| {
-            if item.sub_threads.len() > 1 {
-                format!("{} sub-threads", item.sub_threads.len())
-            } else {
-                String::new()
-            }
-        });
         row = row.child(
             div().flex().items_center().justify_between().gap_1p5().min_w_0().text_size(px(10.5)).text_color(c.subtle)
                 .child(div().flex_1().min_w_0().truncate().font_family(mono).child(foot_left))
@@ -1301,6 +1325,20 @@ impl Root {
     pub(super) fn render_sidebar(&mut self, threads: &threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = *c;
         let search_input = self.ensure_sidebar_search(window, cx);
+        // Kick off one background git checkout probe per uncached local workspace so thread rows
+        // can show the workspace's current branch (e.g. `main`) without running git in render.
+        let uncached_dirs: Vec<String> = self
+            .state
+            .read(cx)
+            .workspaces
+            .iter()
+            .filter(|w| w.is_user_workspace() && !w.root_dir.is_empty())
+            .map(|w| w.root_dir.clone())
+            .filter(|dir| !self.sidebar.listings.contains_key(dir) && !self.sidebar.pending.contains(dir))
+            .collect();
+        for dir in uncached_dirs {
+            self.refresh_listing(dir, cx);
+        }
         let query = search_input.read(cx).value().to_string();
         let searching = !query.trim().is_empty();
         let needs_you = threads.needs_you_count();
@@ -2387,5 +2425,31 @@ mod tests {
         assert!(workspace_card_framed(false, true));
         assert!(workspace_card_framed(true, true));
         assert!(!workspace_card_framed(false, false));
+    }
+
+    #[test]
+    fn thread_subtitle_shows_worktree_branch_else_cached_workspace_branch_never_subthread_count() {
+        use super::{checkout_branch, thread_subtitle_branch};
+        let listing = Some(vec![
+            json!({ "info": { "path": "/repo", "branch": "main", "base": "main" }, "isMain": true, "dirty": false }),
+            json!({ "info": { "path": "/repo/.wt/auth", "branch": "winfer/auth-fix", "base": "main" }, "isMain": false, "dirty": true }),
+        ]);
+
+        // Worktree branch wins over workspace checkout branch and strips `winfer/`.
+        assert_eq!(thread_subtitle_branch(Some("winfer/feat-login"), Some("main")).as_deref(), Some("feat-login"));
+        assert_eq!(thread_subtitle_branch(Some("feat/shifts"), Some("main")).as_deref(), Some("feat/shifts"));
+
+        // No worktree branch -> falls back to cached git repo branch (e.g. `main`).
+        let repo_branch = checkout_branch("/repo", Some(&listing));
+        assert_eq!(repo_branch.as_deref(), Some("main"));
+        assert_eq!(thread_subtitle_branch(None, repo_branch.as_deref()).as_deref(), Some("main"));
+        assert_eq!(checkout_branch("/repo/.wt/auth/src", Some(&listing)).as_deref(), Some("auth-fix"));
+
+        // Non-git directory (`~` / empty listing) or uncached -> None (cleanly omitted).
+        assert_eq!(checkout_branch("/Users/me", Some(&Some(vec![]))), None);
+        assert_eq!(checkout_branch("/Users/me", Some(&None)), None);
+        assert_eq!(checkout_branch("/Users/me", None), None);
+        assert_eq!(thread_subtitle_branch(None, None), None);
+        assert_eq!(thread_subtitle_branch(Some("  "), Some("")), None);
     }
 }

@@ -196,6 +196,8 @@ pub struct TaskRuntime {
     pub orchestrator_model: Option<String>,
     /// Resolved remote machine display name, if remote.
     pub remote_machine: Option<String>,
+    /// Cached branch reported by a remote task's pane on the paired machine, if any.
+    pub remote_branch: Option<String>,
     /// Per-pane thread snapshot from `Root::task_threads`: `(pane_id, name, status, detail, asks)`.
     pub pane_threads: HashMap<String, PaneThreadInfo>,
 }
@@ -415,6 +417,7 @@ fn build_task_item(
     let branch = sub_threads
         .iter()
         .find_map(|s| s.branch.clone())
+        .or_else(|| rt.and_then(|r| r.remote_branch.clone()))
         .or_else(|| (task.stage == Stage::Merged).then(|| "merged · main".to_string()));
 
     let summary_text = sub_thread_summary(&sub_threads);
@@ -792,6 +795,15 @@ impl Root {
                     (!st.model.is_empty()).then(|| st.model.clone())
                 });
             let remote_machine = t.machine.as_deref().and_then(super::home_view::machine_name);
+            let remote_branch = t.machine.as_deref().and_then(|peer| {
+                self.connect
+                    .mirrors
+                    .get(peer)?
+                    .panes
+                    .iter()
+                    .find(|p| t.orchestrated_by(p))
+                    .and_then(|p| p.branch.clone())
+            });
             runtime.insert(
                 t.id.clone(),
                 TaskRuntime {
@@ -799,6 +811,7 @@ impl Root {
                     asks: waiting.contains(&t.id),
                     orchestrator_model,
                     remote_machine,
+                    remote_branch,
                     pane_threads,
                 },
             );
@@ -947,13 +960,22 @@ mod tests {
         remote.machine = Some("peer-1".into());
         remote.model = Some("claude/sonnet".into());
         let mut rt = HashMap::new();
-        rt.insert("tr".into(), TaskRuntime { asks: true, remote_machine: Some("windows-pc".into()), ..Default::default() });
+        rt.insert(
+            "tr".into(),
+            TaskRuntime {
+                asks: true,
+                remote_machine: Some("windows-pc".into()),
+                remote_branch: Some("winfer/remote-branch".into()),
+                ..Default::default()
+            },
+        );
 
         let list = build_threads(&s, &[remote], &rt, 2000);
         assert_eq!(list.needs_you_count(), 1);
         let item = list.find(&ThreadId::Task("tr".into())).unwrap();
         assert_eq!(item.workspace, "MARGO");
         assert_eq!(item.remote_machine.as_deref(), Some("windows-pc"));
+        assert_eq!(item.branch.as_deref(), Some("winfer/remote-branch"));
         assert_eq!(item.status, ThreadStatus::NeedsYou);
         assert_eq!(item.bucket, LifecycleBucket::Working);
         assert_eq!(item.models[0].badge.as_ref().unwrap().family, Family::Claude);
