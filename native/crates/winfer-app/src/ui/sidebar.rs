@@ -65,6 +65,8 @@ pub(super) struct SidebarUi {
     pub heads: HashMap<String, Option<String>>,
     heads_age: u32,
     reading_heads: bool,
+    /// Pull requests of the threads' branches.
+    pub(super) prs: super::pull_requests::PrCache,
 }
 
 /// Seconds between looks at those folders for a branch switch.
@@ -574,6 +576,38 @@ fn remote_machine_tag(name: &str, c: Colors) -> Div {
         .bg(Hsla { a: 0.16, ..purple })
         .text_size(px(9.5)).line_height(px(11.0)).text_color(purple)
         .child(name.to_string())
+}
+
+/// "#123" on a row, colored by the pull request's state; opens it in the browser panel.
+fn pr_chip(row: &str, pr: super::pull_requests::Pr, c: Colors, cx: &mut Context<Root>) -> Stateful<Div> {
+    use super::pull_requests::PrState;
+    let (icon, color) = match pr.state {
+        PrState::Draft => (IconName::GitPullRequestDraft, c.muted),
+        PrState::Open => (IconName::GitPullRequest, c.success),
+        PrState::Merged => (IconName::GitMerge, crate::theme::hex(if c.light { "#6d48d6" } else { "#c4b5fd" })),
+        PrState::Closed => (IconName::GitPullRequestClosed, c.danger),
+    };
+    let tip = format!("Open pull request #{} ({}): {}", pr.number, pr.state.word(), pr.title);
+    let url = pr.url;
+    div()
+        .id(SharedString::from(format!("pr-{row}")))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(2.5))
+        .px_1()
+        .rounded(px(4.0))
+        .text_color(color)
+        .cursor_pointer()
+        .hover(move |d| d.bg(Hsla { a: 0.16, ..color }))
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            // The link, not the row.
+            cx.stop_propagation();
+            this.execute(Command::BrowserOpen { url: url.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
+        }))
+        .child(Icon::new(icon).size(px(10.5)).text_color(color))
+        .child(format!("#{}", pr.number))
 }
 
 /// Overlapping model discs (up to 3 + "+N") or a shell disc for a calm thread row.
@@ -1243,7 +1277,11 @@ impl Root {
             && !item.is_no_project()
             && item.remote_machine.is_none()
             && hover_dir.as_deref().is_some_and(|dir| !dir.is_empty() && !self.sidebar.heads.contains_key(dir));
-        let foot = has_foot_line(&foot_left, branch_pending);
+        let pr = super::pull_requests::pr_targets(s, item, &self.sidebar.heads)
+            .iter()
+            .find_map(|(dir, branch)| self.sidebar.prs.get(dir, branch))
+            .cloned();
+        let foot = has_foot_line(&foot_left, branch_pending) || pr.is_some();
         let discs = div().debug_selector(|| "thread-discs".into()).flex_shrink_0().child(discs);
         let (title_discs, foot_discs) = if foot { (None, Some(discs)) } else { (Some(discs), None) };
 
@@ -1352,10 +1390,12 @@ impl Root {
             );
         }
 
+        let pr_chip = pr.map(|pr| pr_chip(item.id.as_str(), pr, c, cx));
         if let Some(discs) = foot_discs {
             row = row.child(
                 div().flex().items_center().justify_between().gap_1p5().min_w_0().text_size(px(10.5)).text_color(c.subtle)
                     .child(div().flex_1().min_w_0().truncate().font_family(mono).child(foot_left))
+                    .children(pr_chip)
                     .child(discs),
             );
         }

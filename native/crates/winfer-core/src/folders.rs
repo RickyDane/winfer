@@ -34,14 +34,19 @@ pub fn expand(path: &str) -> PathBuf {
     if p.is_absolute() { p } else { home().join(p) }
 }
 
-/// The branch checked out in `dir` or in the repository above it, a short commit when HEAD is
-/// detached; None outside a repository. Only reads `.git`, so it's cheap to ask again and again.
-pub fn head_branch(dir: &str) -> Option<String> {
+/// The checkout `dir` is in: the nearest folder at or above it with a `.git`.
+pub fn repo_root(dir: &str) -> Option<PathBuf> {
     if dir.trim().is_empty() {
         return None;
     }
-    let dir = expand(dir);
-    let (at, dot) = dir.ancestors().map(|a| (a, a.join(".git"))).find(|(_, d)| d.exists())?;
+    expand(dir).ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
+}
+
+/// The branch checked out in `dir` or in the repository above it, a short commit when HEAD is
+/// detached; None outside a repository. Only reads `.git`, so it's cheap to ask again and again.
+pub fn head_branch(dir: &str) -> Option<String> {
+    let at = repo_root(dir)?;
+    let dot = at.join(".git");
     // A linked worktree's or submodule's `.git` is a file pointing at its git dir.
     let git_dir = if dot.is_dir() { dot } else { at.join(std::fs::read_to_string(&dot).ok()?.trim().strip_prefix("gitdir:")?.trim()) };
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;

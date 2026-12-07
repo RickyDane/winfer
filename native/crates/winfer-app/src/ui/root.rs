@@ -35,6 +35,8 @@ mod schedule;
 mod overlays;
 #[path = "welcome.rs"]
 mod welcome;
+#[path = "pull_requests.rs"]
+mod pull_requests;
 #[path = "workspace_tab.rs"]
 mod workspace_tab;
 #[path = "dialogs.rs"]
@@ -592,6 +594,7 @@ impl Root {
                     this.tick_home(cx);
                     this.tick_thread_diffs(cx);
                     this.tick_heads(cx);
+                    this.tick_prs(cx);
                     this.tick_memory(cx);
                     this.tick_observe(cx);
                     this.mark_local_chats(cx);
