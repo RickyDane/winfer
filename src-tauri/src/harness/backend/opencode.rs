@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{In, LineProcess, Opts};
 use crate::harness::diff;
-use crate::harness::event::{Approval, Cmd, Decision, Ev, Events, Mode, ModelInfo, Skill, Todo, TurnTokens, Usage, UserMsg};
+use crate::harness::event::{Approval, Cmd, Decision, Ev, Events, Mode, ModelInfo, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
 use crate::harness::tools::short_path;
 
 /// The models `opencode` offers, as `opencode/<provider>/<model>` specs; empty when it isn't installed.
@@ -147,6 +147,8 @@ struct Call {
     before: Option<String>,
     /// The diff its permission prompt showed.
     diff: Option<String>,
+    /// A `task` call announced as a subagent.
+    subagent: bool,
 }
 
 /// A permission prompt waiting on the user: OpenCode's request id and its options.
@@ -570,7 +572,11 @@ impl Bridge {
                 for (_, ask) in std::mem::take(&mut self.asks) {
                     self.respond(ask.rpc, json!({ "outcome": { "outcome": "cancelled" } }));
                 }
-                self.calls.clear();
+                for (id, call) in std::mem::take(&mut self.calls) {
+                    if call.subagent {
+                        self.emit(Ev::Task(TaskEv { id, status: Some("stopped".into()), ..Default::default() }));
+                    }
+                }
                 self.busy = false;
                 self.emit(Ev::TurnDone);
             }
@@ -667,6 +673,25 @@ impl Bridge {
             let ev = Ev::ToolStart { id: id.to_string(), name: call.name.clone(), title, input: call.input.clone() };
             let _ = self.events.send(ev);
         }
+        // The `task` tool is a subagent. OpenCode sends nothing from its session, so what's known
+        // of it is what it was asked and, at the end, its report.
+        if call.name == "task"
+            && !call.subagent
+            && let Some(agent) = call.input["subagent_type"].as_str()
+        {
+            call.subagent = true;
+            let text = |key: &str| call.input[key].as_str().map(str::to_string);
+            let _ = self.events.send(Ev::Task(TaskEv {
+                id: id.to_string(),
+                tool_id: Some(id.to_string()),
+                title: text("description"),
+                description: text("description"),
+                agent: Some(agent.to_string()),
+                prompt: text("prompt"),
+                status: Some("running".into()),
+                ..Default::default()
+            }));
+        }
     }
 
     fn on_update(&mut self, p: &Value) {
@@ -758,11 +783,25 @@ impl Bridge {
         let ok = status == "completed";
         let output = if output.is_empty() { u["rawOutput"]["error"].as_str().unwrap_or("").to_string() } else { output };
         let diff = if ok { edit_diff(&call, u) } else { None };
+        if call.subagent {
+            let report = task_report(&output);
+            if !report.is_empty() {
+                self.emit(Ev::Sub { task: id.to_string(), ev: Box::new(Ev::Text { id: format!("{id}-report"), text: report.to_string() }) });
+            }
+            let model = &u["rawOutput"]["metadata"]["model"];
+            let model = model["providerID"].as_str().zip(model["modelID"].as_str()).map(|(p, m)| format!("{p}/{m}"));
+            self.emit(Ev::Task(TaskEv { id: id.to_string(), status: Some(if ok { "done" } else { "failed" }.into()), model, ..Default::default() }));
+        }
         self.emit(Ev::ToolEnd { id: id.to_string(), ok, output, diff });
         if self.prompt.is_some() && self.calls.is_empty() && self.asks.is_empty() {
             self.turn_tokens.window_start(std::time::Instant::now());
         }
     }
+}
+
+/// A `task` result without the wrapping OpenCode puts around the subagent's report.
+fn task_report(output: &str) -> &str {
+    output.split_once("<task_result>").map_or(output, |(_, rest)| rest.rsplit_once("</task_result>").map_or(rest, |(report, _)| report)).trim()
 }
 
 /// The text parts of a tool call's ACP `content`.
@@ -866,6 +905,24 @@ mod tests {
 
     fn update(update: Value) -> Value {
         json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "ses_1", "update": update } })
+    }
+
+    #[test]
+    fn a_task_call_is_a_subagent_with_its_prompt_and_report() {
+        let (mut b, rx) = bridge(Mode::Yolo);
+        b.on_message(&update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "task", "kind": "think", "status": "pending", "rawInput": {} })));
+        assert!(!rx.try_iter().any(|e| matches!(e, Ev::Task(_))), "not before it says which agent");
+        let input = json!({ "description": "Read notes", "prompt": "Read notes.txt", "subagent_type": "general" });
+        b.on_message(&update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "in_progress", "rawInput": input })));
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Task(t) if t.agent.as_deref() == Some("general") && t.prompt.as_deref() == Some("Read notes.txt") && t.status.as_deref() == Some("running"))), "{evs:?}");
+        let result = "<task id=\"ses_2\" state=\"completed\">\n<task_result>\nhello\n</task_result>\n</task>";
+        b.on_message(&update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+            "content": [{ "type": "content", "content": { "type": "text", "text": result } }],
+            "rawOutput": { "metadata": { "model": { "providerID": "opencode", "modelID": "big-pickle" } } } })));
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Sub { task, ev } if task == "t1" && matches!(&**ev, Ev::Text { text, .. } if text == "hello"))), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, Ev::Task(t) if t.status.as_deref() == Some("done") && t.model.as_deref() == Some("opencode/big-pickle"))), "{evs:?}");
     }
 
     #[test]

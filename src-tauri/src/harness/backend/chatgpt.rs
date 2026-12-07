@@ -1375,11 +1375,8 @@ fn consume_stream(
             let _ = shared.events.send(e);
         };
         // A subagent's text and reasoning stay out of the transcript.
-        let stream = |e: Ev| {
-            if sub.is_none() {
-                emit(e);
-            }
-        };
+        // A subagent's text and thinking go to its own transcript.
+        let stream = |e: Ev| emit(of_agent(sub, e));
         // The turn's output so far, estimated from the text until the response reports its count
         // (a subagent's counts too: its tokens add to the totals). `pace = false` updates the
         // displayed token count without advancing tok/s pacing (used for reasoning summaries,
@@ -1720,11 +1717,7 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
     let emit = |e: Ev| {
         let _ = shared.events.send(e);
     };
-    let card = |e: Ev| {
-        if sub.is_none() {
-            emit(e);
-        }
-    };
+    let card = |e: Ev| emit(of_agent(sub, e));
     let id = call["call_id"].as_str().unwrap_or("").to_string();
     let args: Value = parse_call_args(&call["arguments"]);
     let name = recover_tool_name(call["name"].as_str().unwrap_or(""), &args);
@@ -1751,13 +1744,11 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
         Some((server, tool, mcp_args)) => (format!("{server} · {tool}"), tools::title("", mcp_args)),
         None => (display_name(name).to_string(), tools::title(name, &args)),
     };
-    match sub {
-        Some(s) => {
-            let n = s.tools.fetch_add(1, Ordering::Relaxed) + 1;
-            emit(Ev::Task(TaskEv { id: s.id.clone(), tools: Some(n), last: Some(display.clone()), ..Default::default() }));
-        }
-        None => emit(Ev::ToolStart { id: id.clone(), name: display.clone(), title: title.clone(), input: args.clone() }),
+    if let Some(s) = sub {
+        let n = s.tools.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(Ev::Task(TaskEv { id: s.id.clone(), tools: Some(n), last: Some(display.clone()), ..Default::default() }));
     }
+    card(Ev::ToolStart { id: id.clone(), name: display.clone(), title: title.clone(), input: args.clone() });
 
     let risk = match &mcp {
         Some((_, tool, _)) if tool.is_empty() => Risk::Read,
@@ -1801,6 +1792,7 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
             title,
             detail: sub.map(|s| format!("Asked by subagent “{}”.", s.title)).unwrap_or_default(),
             diff: tools::preview(&shared.cwd, name, &args),
+            task: sub.map(|s| s.id.clone()),
             input: Some(match &mcp {
                 Some((_, _, mcp_args)) => mcp_args.clone(),
                 None => args.clone(),
@@ -1916,6 +1908,14 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
     outcome.output
 }
 
+/// `event` as the conversation's own, or as a subagent's.
+fn of_agent(sub: Option<&Sub>, event: Ev) -> Ev {
+    match sub {
+        Some(s) => Ev::Sub { task: s.id.clone(), ev: Box::new(event) },
+        None => event,
+    }
+}
+
 /// The `ask_user` tool: the questions show as the TUI's picker; the call waits for the answers.
 fn ask_user(shared: &Arc<Shared>, call_id: &str, args: &Value) -> String {
     let emit = |e: Ev| {
@@ -1982,7 +1982,7 @@ fn run_agent(shared: &Arc<Shared>, call_id: &str, args: &Value) -> String {
     let sub = Sub {
         id: id.clone(),
         title: title.clone(),
-        items: Mutex::new(vec![json!({ "role": "user", "content": [{ "type": "input_text", "text": prompt }] })]),
+        items: Mutex::new(vec![json!({ "role": "user", "content": [{ "type": "input_text", "text": &prompt }] })]),
         stop,
         background,
         reads: Default::default(),
@@ -1998,6 +1998,7 @@ fn run_agent(shared: &Arc<Shared>, call_id: &str, args: &Value) -> String {
         agent: Some("general".into()),
         status: Some("running".into()),
         model: Some(model),
+        prompt: Some(prompt.clone()),
         ..Default::default()
     }));
     if background {
@@ -2585,6 +2586,8 @@ mod tests {
         run_calls(&shared, &[call("c1", "read", json!({ "path": "a.txt" })), call("c2", "glob", json!({ "pattern": "*.txt" }))], Some(&s));
         let evs: Vec<Ev> = rx.try_iter().collect();
         assert!(!evs.iter().any(|e| matches!(e, Ev::ToolStart { .. } | Ev::ToolEnd { .. } | Ev::ToolOutput { .. })), "{evs:?}");
+        let own = |want: fn(&Ev) -> bool| evs.iter().any(|e| matches!(e, Ev::Sub { task, ev } if *task == s.id && want(ev)));
+        assert!(own(|e| matches!(e, Ev::ToolStart { .. })) && own(|e| matches!(e, Ev::ToolEnd { ok: true, .. })), "its own transcript gets the calls: {evs:?}");
         assert!(evs.iter().any(|e| matches!(e, Ev::Task(t) if t.id == "agent-1" && t.tools == Some(2))));
         // The outputs land in the subagent's conversation, not the main one.
         let items = s.items.lock().unwrap();
@@ -2641,6 +2644,7 @@ mod tests {
                     }
                 };
                 assert!(approval.detail.contains("Probe"));
+                assert!(approval.task.is_some(), "the request names its subagent");
                 // Another request's answer doesn't wake it.
                 shared.decisions.lock().unwrap().insert("a-other".into(), Decision::Allow);
                 shared.decisions.lock().unwrap().insert(approval.id, Decision::Allow);

@@ -398,6 +398,8 @@ struct Bridge {
     ended: HashMap<String, bool>,
     /// Calls shown as tasks (subagents, workflows, monitors): call id → agent label.
     task_calls: HashMap<String, Option<String>>,
+    /// Those of them that are subagents and still owe their transcript a report.
+    reporting: std::collections::HashSet<String>,
     /// The compaction thresholds (percent; 0 = off).
     trim_at: u8,
     compact_at: u8,
@@ -438,6 +440,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         results: HashMap::new(),
         ended: HashMap::new(),
         task_calls: HashMap::new(),
+        reporting: Default::default(),
         trim_at: opts.trim_at,
         compact_at: opts.compact_at,
         explained_subagent: false,
@@ -787,12 +790,18 @@ impl Bridge {
         let agent = ["subagent_type", "role", "agent"].iter().find_map(|k| input[*k].as_str()).map(str::to_string);
         if raw.contains("subagent") || raw == "workflow" || raw == "monitor" || agent.is_some() {
             self.task_calls.insert(id.clone(), agent.clone());
+            // Muse sends nothing from a subagent but what it was asked and what it returned.
+            if agent.as_deref().is_some_and(|a| !matches!(a, "workflow" | "monitor")) {
+                self.reporting.insert(id.clone());
+            }
+            let prompt = ["prompt", "task", "instructions"].iter().find_map(|k| input[*k].as_str()).map(str::to_string);
             self.emit(Ev::Task(TaskEv {
                 id: id.clone(),
                 tool_id: Some(id.clone()),
                 title: Some(title),
                 description: input["description"].as_str().map(str::to_string),
                 agent,
+                prompt,
                 status: Some("running".into()),
                 ..Default::default()
             }));
@@ -816,6 +825,7 @@ impl Bridge {
         let diff = if ok { self.diff_for(id) } else { None };
         if let Some(output) = self.results.remove(id) {
             self.inputs.remove(id);
+            self.report(id, &output);
             self.emit(Ev::ToolEnd { id: id.to_string(), ok, output, diff });
         } else {
             self.ended.insert(id.to_string(), ok);
@@ -832,9 +842,17 @@ impl Bridge {
         } else if let Some(ok) = self.ended.remove(id) {
             let diff = if ok { self.diff_for(id) } else { None };
             self.inputs.remove(id);
+            self.report(id, &output);
             self.emit(Ev::ToolEnd { id: id.to_string(), ok, output, diff });
         } else {
             self.results.insert(id.to_string(), output);
+        }
+    }
+
+    /// A subagent's result, into its own transcript.
+    fn report(&mut self, id: &str, output: &str) {
+        if self.reporting.remove(id) && !output.trim().is_empty() {
+            self.emit(Ev::Sub { task: id.to_string(), ev: Box::new(Ev::Text { id: format!("{id}-report"), text: output.trim().to_string() }) });
         }
     }
 
@@ -973,6 +991,7 @@ mod tests {
             results: HashMap::new(),
             ended: HashMap::new(),
             task_calls: HashMap::new(),
+            reporting: Default::default(),
             trim_at: 0,
             compact_at: 0,
             explained_subagent: false,

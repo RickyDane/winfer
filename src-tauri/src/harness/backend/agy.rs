@@ -644,6 +644,8 @@ struct Subagent {
     status: String,
     /// Last emitted task summary (from `plan.json` or brief).
     description: Option<String>,
+    /// Calls shown in its transcript that have no result yet, oldest first.
+    open: Vec<String>,
 }
 
 /// Live on-disk state for an Antigravity `/swarm` session (`brain/<id>/.system_generated/swarm/`).
@@ -1212,6 +1214,7 @@ impl Bridge {
                     agent: name.clone(),
                     log_path,
                     offset: 0,
+                    open: Vec::new(),
                     tools: 0,
                     model: model.clone(),
                     last: None,
@@ -1406,6 +1409,7 @@ impl Bridge {
                                             agent: name.clone(),
                                             log_path,
                                             offset: 0,
+                                            open: Vec::new(),
                                             tools: 0,
                                             model: model.clone(),
                                             last: None,
@@ -1494,10 +1498,13 @@ impl Bridge {
     /// `Ev::Task` progress or completion updates.
     fn poll_subagents(&mut self) {
         let mut updates: Vec<TaskEv> = Vec::new();
+        // What each wrote, for its own transcript.
+        let mut said: Vec<Ev> = Vec::new();
         for (id, sub) in &mut self.subagents {
             if sub.done {
                 continue;
             }
+            let mut say = |ev: Ev| said.push(Ev::Sub { task: id.clone(), ev: Box::new(ev) });
             let Some(path) = sub.log_path.as_deref() else { continue };
             let Ok(mut file) = std::fs::File::open(path) else { continue };
             let Ok(len) = file.metadata().map(|m| m.len()) else { continue };
@@ -1534,6 +1541,23 @@ impl Bridge {
                 match step_type {
                     "PLANNER_RESPONSE" => {
                         let calls = v["tool_calls"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                        let step = sub.offset;
+                        if let Some(text) = v["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            say(Ev::Text { id: format!("{id}-{step}"), text: text.to_string() });
+                        }
+                        for (n, tc) in calls.iter().enumerate() {
+                            let name = tc["name"].as_str().unwrap_or("");
+                            let args = decode_transcript_args(&tc["args"]);
+                            if name == "send_message" {
+                                if let Some(text) = args["Message"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    say(Ev::Text { id: format!("{id}-{step}-{n}"), text: text.to_string() });
+                                }
+                            } else if !name.is_empty() {
+                                let call = format!("{id}-{step}-{n}");
+                                say(Ev::ToolStart { id: call.clone(), name: display_name(name, &args), title: title(name, &args), input: Value::Null });
+                                sub.open.push(call);
+                            }
+                        }
                         if !calls.is_empty() {
                             sub.saw_error = false;
                             for tc in calls {
@@ -1564,6 +1588,10 @@ impl Bridge {
                         }
                     }
                     "GENERIC" => {
+                        if matches!(status, "DONE" | "ERROR") && !sub.open.is_empty() {
+                            let output = v["error"].as_str().unwrap_or("").to_string();
+                            say(Ev::ToolEnd { id: sub.open.remove(0), ok: status == "DONE", output, diff: None });
+                        }
                         if status == "ERROR" {
                             sub.saw_error = true;
                             let err = v["error"].as_str().unwrap_or("");
@@ -1584,6 +1612,11 @@ impl Bridge {
                     _ => {}
                 }
             }
+            if let Some(end) = terminal {
+                for call in sub.open.drain(..) {
+                    say(Ev::ToolEnd { id: call, ok: end == "completed", output: String::new(), diff: None });
+                }
+            }
             if changed {
                 if terminal.is_some() {
                     sub.done = true;
@@ -1601,6 +1634,9 @@ impl Bridge {
         }
         for t in updates {
             self.emit(Ev::Task(t));
+        }
+        for ev in said {
+            self.emit(ev);
         }
     }
 
@@ -1729,6 +1765,7 @@ impl Bridge {
                                     agent: agent.clone(),
                                     log_path,
                                     offset: 0,
+                                    open: Vec::new(),
                                     tools: 0,
                                     model: model.clone(),
                                     last: None,
@@ -1752,6 +1789,7 @@ impl Bridge {
                                 output_file,
                                 exit_code: None,
                                 model,
+                                prompt: prompt.map(str::to_string),
                                 ..Default::default()
                             }));
                             spawned = true;
@@ -2786,6 +2824,7 @@ mod tests {
 
         let initial: Vec<Ev> = rx.try_iter().collect();
         assert!(matches!(&initial[0], Ev::ToolStart { id, name, title, .. } if id == "s12" && name == "Agent" && title == "Frontend Explorer"));
+        assert!(matches!(&initial[1], Ev::Task(t) if t.prompt.as_deref() == Some("Explore src/ for markdown rendering.")));
         assert!(matches!(&initial[1], Ev::Task(t) if t.id == "sub-123" && t.tool_id.as_deref() == Some("s12") && t.agent.as_deref() == Some("research") && t.status.as_deref() == Some("running")));
         assert!(matches!(&initial[2], Ev::ToolEnd { id, ok: true, .. } if id == "s12"));
 
@@ -2799,6 +2838,7 @@ mod tests {
         ).unwrap();
         b.poll_subagents();
         let prog: Vec<Ev> = rx.try_iter().collect();
+        assert!(matches!(&prog[1], Ev::Sub { task, ev } if task == "sub-123" && matches!(&**ev, Ev::ToolStart { name, title, .. } if name == "Read" && title == "/repo/package.json")), "{prog:?}");
         assert!(matches!(&prog[0], Ev::Task(t) if t.id == "sub-123" && t.tools == Some(1) && t.last.as_deref() == Some("Read /repo/package.json") && t.model.as_deref() == Some("gemini-4-argon") && t.status.is_none()), "{prog:?}");
 
         // Subagent reports back and finishes its turn.
@@ -2811,6 +2851,8 @@ mod tests {
         assert!(!b.has_running_subagents());
         let done_evs: Vec<Ev> = rx.try_iter().collect();
         assert!(matches!(&done_evs[0], Ev::Task(t) if t.id == "sub-123" && t.status.as_deref() == Some("completed")), "{done_evs:?}");
+        let own: Vec<&Ev> = done_evs.iter().filter_map(|e| match e { Ev::Sub { ev, .. } => Some(&**ev), _ => None }).collect();
+        assert!(matches!(&own[..], [Ev::Text { text: a, .. }, Ev::Text { text: b, .. }, Ev::ToolEnd { ok: true, .. }] if a == "done" && b == "Reported back."), "its report, and the open call closed: {own:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3151,6 +3193,7 @@ mod sleep_tests {
             agent: "worker".into(),
             log_path: None,
             offset: 0,
+            open: Vec::new(),
             tools: 0,
             model: None,
             last: None,
