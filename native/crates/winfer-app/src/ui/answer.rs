@@ -68,6 +68,16 @@ impl Root {
 
     /// `answer_agent` on a pane of this machine. `who`: the orchestrator answering.
     pub(super) fn answer_pane(&mut self, id: &str, answers: &Value, who: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
+        self.answer_pane_inner(id, answers, Some(who), window, cx)
+    }
+
+    /// Direct user click on an inline quick-answer button: uses the exact same answer paths as
+    /// `answer_pane`, keeping user attribution for `ask_user` tool responses.
+    pub(super) fn answer_pane_by_user(&mut self, id: &str, answers: &Value, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
+        self.answer_pane_inner(id, answers, None, window, cx)
+    }
+
+    fn answer_pane_inner(&mut self, id: &str, answers: &Value, who: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
         let pane = self.state.read(cx).pane(id).cloned().ok_or_else(|| format!("No pane with id “{id}”."))?;
         let label = self.pane_label(id, cx);
         if pane.remote.is_some() {
@@ -95,7 +105,11 @@ impl Root {
                 let i = self.questions.iter().position(|q| q.call == call).ok_or("That question is gone.")?;
                 let mut done = self.questions.remove(i).ok_or("That question is gone.")?;
                 done.answers.extend(resolved);
-                let text = agent_api::answers_text(&done.questions, &done.answers).replacen("The user answered:", &format!("{who} (winfer's orchestrator) answered for the user:"), 1);
+                let raw = agent_api::answers_text(&done.questions, &done.answers);
+                let text = match who {
+                    Some(w) => raw.replacen("The user answered:", &format!("{w} (winfer's orchestrator) answered for the user:"), 1),
+                    None => raw,
+                };
                 agent_api::respond(&done.call, true, text);
                 // Only the shown question's dialog starts over: the user may be typing into another.
                 self.finish_question(&done.pane_id, i == 0, window, cx);
@@ -116,7 +130,8 @@ impl Root {
             }
             Via::Unsupported => {}
         }
-        let line: String = format!("{who} answered {label}: {said}").chars().take(160).collect();
+        let actor = who.unwrap_or("You");
+        let line: String = format!("{actor} answered {label}: {said}").chars().take(160).collect();
         self.update_state(cx, |s| s.log_activity(&pane.workspace_id, line, Some(pane.provider.clone())));
         Ok(format!("Answered {label}: {said}"))
     }

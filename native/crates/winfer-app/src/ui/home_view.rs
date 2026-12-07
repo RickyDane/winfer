@@ -105,7 +105,7 @@ fn pill(text: &str, color: Hsla) -> Div {
 }
 
 /// Home's monogram in the header, before its name.
-fn home_mark(c: Colors) -> Div {
+pub(super) fn home_mark(c: Colors) -> Div {
     div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).bg(Hsla { a: 0.16, ..c.accent })
         .text_size(px(8.5)).font_weight(FontWeight::BOLD).text_color(c.accent).child("HM")
 }
@@ -143,6 +143,10 @@ impl Root {
             let path = crate::ui::viewer::percent_decode(name.trim_start_matches("file://"));
             let path = winfer_core::folders::strip_drive_slash(&path).into_owned();
             this.viewer.update(cx, |v, cx| v.open(path, line, false, cx));
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, ev: &super::thread_view::SubThreadEvent, window, cx| {
+            this.handle_sub_thread_event(ev.clone(), window, cx);
         })
         .detach();
         if pane_id == CONDUCTOR {
@@ -209,6 +213,7 @@ impl Root {
         let step = self.orchestrator_step(cx);
         // The conductor's running subagents and background shells (e.g. a release it watches), as on agent panes.
         let bg_chip = self.render_bg_chip(CONDUCTOR, c, cx);
+        let live_count = self.overview_tile_count(cx);
         let title = div().flex().items_center().gap_2().px_1p5().flex_shrink_0().text_size(px(13.0)).text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child(home_mark(c)).child("Home");
         let header = div()
             .flex()
@@ -220,6 +225,7 @@ impl Root {
             .border_b_1()
             .border_color(c.edge)
             .child(title)
+            .child(self.render_home_mode_switch(live_count, c, cx))
             .children(self.local_badge(c))
             .child(div().flex_1())
             .children(step.map(|s| div().max_w(px(260.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
@@ -247,7 +253,7 @@ impl Root {
 
     /// What a task's chat shows: its picked agent, else its main chat. A remote task's
     /// orchestrator gets a tile here (as the sidebar opens one), streamed like any.
-    fn home_who(&mut self, t: &HomeTask, cx: &mut Context<Self>) -> Who {
+    pub(super) fn home_who(&mut self, t: &HomeTask, cx: &mut Context<Self>) -> Who {
         let who = {
             let s = self.state.read(cx);
             let remote = t.machine.clone().and_then(|peer| {
@@ -281,132 +287,74 @@ impl Root {
         }
     }
 
-    /// A task's chat inside Home: breadcrumb, its agents (a fork), Home's latest reply, the chat.
+    /// Whether the currently shown chat in `t` is a drilled-in sub-thread (rather than Main).
+    pub(super) fn is_drilled_sub_thread(&self, t: &HomeTask, who: &Who, cx: &App) -> Option<String> {
+        let Who::Pane(id) = who else { return None };
+        match t.mode {
+            TaskMode::Fork => Some(id.clone()),
+            TaskMode::Light => {
+                let s = self.state.read(cx);
+                let main = t.panes.iter().find(|p| s.pane(p).is_some());
+                (main.map(String::as_str) != Some(id.as_str())).then(|| id.clone())
+            }
+            TaskMode::Remote => t.panes.iter().any(|p| p == id).then(|| id.clone()),
+        }
+    }
+
+    /// A task's chat inside Home: breadcrumb, inline sub-threads card in Main chat, drill-in banner,
+    /// and the chat/terminal body.
     fn render_task_chat(&mut self, t: &HomeTask, waiting: &[Waiting], c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let who = self.home_who(t, cx);
         let label = self.agent_label(t, &who, cx);
-        let conductor_items = self.home_model(CONDUCTOR).map(|m| m.read(cx).state.items.clone()).unwrap_or_default();
-        let new = home_nav::new_replies(&conductor_items, self.home.seen);
-        let latest = home_nav::latest_reply(&conductor_items);
-        let picked = matches!(who, Who::Pane(_)) && t.mode == TaskMode::Fork;
-        // "[HM] Home / Task 1 · Title", then "/ agent" in a fork's agent chat. What's on screen is
-        // semibold, the way back to it muted.
-        let crumb = |id: &'static str| div().id(id).flex().items_center().h(px(24.0)).px_1p5().rounded(px(6.0)).cursor_pointer().hover(move |d| d.bg(c.hover));
-        let sep = || div().flex_shrink_0().px_0p5().text_color(c.subtle).child("/");
-        let tip = super::commands::keys_for(&Command::View(ViewTarget::Set(View::Home)), self.state.read(cx)).map_or("Back to Home (Esc, ⌘[)".to_string(), |k| format!("Back to Home (Esc, ⌘[, {k})"));
-        let home_crumb = crumb("home-crumb-home")
-            .flex_shrink_0()
-            .gap_2()
-            .text_color(c.muted)
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(|this, _, _, cx| this.home_back(cx)))
-            .child(home_mark(c))
-            .child("Home");
-        let name = if t.name.trim().is_empty() { home_nav::one_line(&t.goal) } else { t.name.trim().to_string() };
-        let task_text = div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .min_w_0()
-            .child(div().flex_shrink_0().text_color(c.muted).child(format!("{} ·", t.title())))
-            .child(div().min_w_0().truncate().text_color(if picked { c.muted } else { c.fg }).when(!picked, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name));
-        let task_id = t.id.clone();
-        // Clickable only when an agent's chat is open over the task's.
-        let task_crumb = if picked {
-            crumb("home-crumb-task").min_w_0().on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(None), cx))).child(task_text).into_any_element()
-        } else {
-            task_text.px_1p5().into_any_element()
-        };
-        let crumbs = div().flex().items_center().min_w_0().overflow_hidden().text_size(px(13.0)).child(home_crumb).child(sep()).child(task_crumb).when(picked, |d| {
-            let status = match &who {
-                Who::Pane(id) => self.state.read(cx).pane(id).map(|p| p.status).unwrap_or_default(),
-                _ => AgentStatus::Idle,
-            };
-            d.child(sep()).child(div().flex().items_center().gap_1p5().px_1p5().flex_shrink_0().text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child(div().size(px(6.0)).rounded_full().bg(status_color(status, &c))).child(label.clone()))
+        let drilled_pane = self.is_drilled_sub_thread(t, &who, cx);
+        let drilled_sub = drilled_pane.as_ref().map(|pid| {
+            let status = self.state.read(cx).pane(pid).map(|p| p.status).unwrap_or_default();
+            (label.as_str(), status)
         });
+        let header = self.render_focused_thread_header(t, &who, drilled_sub, c, cx);
 
-        let shown = match &who {
-            Who::Pane(id) => Some(id.clone()),
-            _ => None,
+        // Build inline sub-threads card for Main chat (only when viewing Main, not when drilled into a sub-thread).
+        let sub_card = if drilled_pane.is_none() {
+            let main_pane_id = match &who {
+                Who::Pane(id) => Some(id.as_str()),
+                _ => None,
+            };
+            let main_busy = match &who {
+                Who::Orchestrator => self.home_model(&task_pane(&t.id)).is_some_and(|m| m.read(cx).state.busy),
+                Who::Pane(id) => self.code_models.get(id).is_some_and(|m| m.read(cx).state.busy),
+                _ => false,
+            };
+            let list = self.threads(cx);
+            list.find(&super::threads::ThreadId::Task(t.id.clone()))
+                .and_then(|item| self.build_sub_threads_card(t, item, main_pane_id, main_busy, cx))
+        } else {
+            None
         };
-        let step = match &who {
-            Who::Orchestrator => self.fork_step(&t.id, cx),
-            _ => None,
-        };
-        let bg_chip = self.render_bg_chip(shown.as_deref().map_or_else(|| task_pane(&t.id), str::to_string).as_str(), c, cx);
-        let (pane_btn, menu_btn) = (shown.clone(), t.clone());
-        let ghost = |id: &'static str| div().id(id).flex().items_center().gap_1().h(px(24.0)).px_2().rounded_md().text_size(px(11.5)).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(px(40.0))
-            .flex_shrink_0()
-            .px_2()
-            .border_b_1()
-            .border_color(c.edge)
-            .child(crumbs)
-            .child(div().flex_1())
-            .children(step.map(|s| div().max_w(px(220.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
-            .children(bg_chip)
-            .child({
-                let status = self.task_status(t, cx);
-                pill(status.label(), shown_color(status, &c))
-            })
-            .children(t.machine.as_deref().and_then(machine_name).map(|m| machine_chip(&m, c)))
-            .child(
-                ghost("home-task-pane")
-                    .tooltip(|window, cx| Tooltip::new("Leave Home and show this agent's pane").build(window, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| match &pane_btn {
-                        Some(p) => this.home_focus_pane(p, window, cx),
-                        None => this.home_show_panes(&menu_btn.clone(), window, cx),
-                    }))
-                    .child(Icon::new(IconName::ExternalLink).size(px(12.0)))
-                    .child("Pane"),
-            )
-            .child({
-                let (t2, shown2) = (t.clone(), shown.clone());
-                ghost("home-task-more").px_1().tooltip(|window, cx| Tooltip::new("More").build(window, cx)).on_click(cx.listener(move |this, _, window, cx| {
-                    let items = this.task_menu(&t2, shown2.as_deref(), cx);
-                    let at = window.mouse_position();
-                    this.open_menu(at, None, items, cx);
-                }))
-                .child(Icon::new(IconName::Ellipsis).size(px(14.0)))
-            });
 
-        let threads = self.render_thread_combo(t, &who, c, cx);
+        // Only show the fallback thread combo if Main isn't rendering the inline CodeView card (e.g. terminal Main).
+        let inline_hosted = match &who {
+            Who::Orchestrator => true,
+            Who::Pane(id) => {
+                let provider = self.state.read(cx).pane(id).map(|p| p.provider.clone()).unwrap_or_default();
+                self.uses_code(&provider, id, cx)
+            }
+            _ => false,
+        };
+        let threads_combo = if drilled_pane.is_none() && (!inline_hosted || sub_card.is_none()) {
+            self.render_thread_combo(t, &who, c, cx)
+        } else {
+            None
+        };
+
         let mut out: Vec<AnyElement> = vec![header.into_any_element()];
-        out.extend(threads.map(IntoElement::into_any_element));
-        if let Some(text) = latest {
-            out.push(
-                div()
-                    .id("home-strip")
-                    .flex_shrink_0()
-                    .mx_3()
-                    .mt_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(c.edge)
-                    .text_size(px(12.0))
-                    .text_color(c.muted)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(c.hover))
-                    .on_click(cx.listener(|this, _, _, cx| this.home_back(cx)))
-                    .child(Icon::new(IconName::LayoutDashboard).size(px(12.0)).text_color(c.subtle))
-                    .child(div().flex_shrink_0().text_color(c.fg).font_weight(FontWeight::MEDIUM).child("Home:"))
-                    .when(new > 0, |d| d.child(div().flex_shrink_0().px_1p5().rounded(px(5.0)).bg(Hsla { a: 0.16, ..c.accent }).text_color(c.accent).text_size(px(10.5)).child(format!("{new} new"))))
-                    .child(div().flex_1().min_w_0().truncate().child(text))
-                    .child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child("Esc to go back"))
-                    .into_any_element(),
-            );
+        if let Some(pid) = &drilled_pane {
+            if let Some(banner) = self.render_sub_thread_banner(pid, c, cx) {
+                out.push(banner.into_any_element());
+            }
         }
+        out.extend(threads_combo.map(IntoElement::into_any_element));
         out.extend(self.render_waiting(waiting, c, cx).map(IntoElement::into_any_element));
-        out.push(self.render_task_body(t, &who, &label, c, window, cx));
+        out.push(self.render_task_body(t, &who, &label, sub_card, c, window, cx));
         out
     }
 
@@ -596,8 +544,18 @@ impl Root {
         Some(row.child(combo.child(deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1().child(panel))).with_priority(10))))
     }
 
-    fn render_task_body(&mut self, t: &HomeTask, who: &Who, label: &str, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let hint = format!("Message {label} ({})…", t.title());
+    fn render_task_body(
+        &mut self,
+        t: &HomeTask,
+        who: &Who,
+        label: &str,
+        sub_card: Option<super::thread_view::SubThreadsCard>,
+        c: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let drilled = self.is_drilled_sub_thread(t, who, cx).is_some();
+        let hint = if drilled { format!("Steer {label}…") } else { format!("Message {label} ({})…", t.title()) };
         let note = |text: String| div().flex_1().flex().flex_col().items_center().justify_center().gap_3().p_6().text_size(px(13.0)).text_color(c.muted).child(text);
         match who {
             Who::Orchestrator => {
@@ -618,7 +576,10 @@ impl Root {
                 let pane = task_pane(&t.id);
                 match self.home_fork_model(&t.id, cx).and_then(|_| self.home_view_for(&pane, window, cx).ok_or_else(|| "Couldn't open the chat.".to_string())) {
                     Ok(view) => {
-                        view.update(cx, |v, cx| v.set_placeholder(&hint, window, cx));
+                        view.update(cx, |v, cx| {
+                            v.set_placeholder(&hint, window, cx);
+                            v.set_sub_threads(sub_card, cx);
+                        });
                         div().flex_1().min_h_0().child(view).into_any_element()
                     }
                     Err(e) => note(e).into_any_element(),
@@ -629,11 +590,19 @@ impl Root {
                 if self.uses_code(&provider, id, cx)
                     && let Some(view) = self.code_view(id, window, cx)
                 {
-                    view.update(cx, |v, cx| v.set_placeholder(&hint, window, cx));
+                    view.update(cx, |v, cx| {
+                        v.set_placeholder(&hint, window, cx);
+                        v.set_sub_threads(sub_card, cx);
+                    });
                     return div().flex_1().min_h_0().child(view).into_any_element();
                 }
-                // An agent CLI: its terminal, answered right here.
-                div().flex_1().min_h_0().p_2().child(self.terminal(id, cx)).into_any_element()
+                // An agent CLI: its terminal, focused on drill-in and answered right here.
+                let term = self.terminal(id, cx);
+                if self.thread_ui.pending_terminal_focus.as_deref() == Some(id.as_str()) {
+                    self.thread_ui.pending_terminal_focus = None;
+                    term.read(cx).focus.clone().focus(window, cx);
+                }
+                div().flex_1().min_h_0().p_2().child(term).into_any_element()
             }
             Who::Remote(..) | Who::Nothing => {
                 let why = match t.mode {
@@ -743,11 +712,13 @@ impl Root {
         }
     }
 
-    /// Esc or ⌘[ in a task's chat: back to Home's. Esc only when the chat wouldn't use it (nothing
-    /// typed, not working, nothing asked; a terminal agent keeps Esc).
+    /// Esc or ⌘[ in a task's chat: drilled sub-thread -> Main -> Home.
+    /// Esc only when the chat wouldn't use it (nothing typed, not working, nothing asked; a
+    /// terminal agent keeps Esc).
     pub(super) fn home_back_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let k = &e.keystroke;
-        if self.home.thread.is_none() || self.state.read(cx).view() != View::Home || self.menu.is_some() {
+        let Some(task_id) = self.home.thread.clone() else { return false };
+        if self.state.read(cx).view() != View::Home || self.menu.is_some() {
             return false;
         }
         let cmd_bracket = k.key == "[" && k.modifiers.platform && !k.modifiers.shift && !k.modifiers.alt && !k.modifiers.control;
@@ -755,11 +726,25 @@ impl Root {
         if !cmd_bracket && !esc {
             return false;
         }
-        if esc && !self.home_chat_idle(cx) {
-            return false;
+        let drilled = self
+            .task(&task_id)
+            .cloned()
+            .is_some_and(|t| {
+                let who = self.home_who(&t, cx);
+                self.is_drilled_sub_thread(&t, &who, cx).is_some()
+            });
+        let idle = !esc || self.home_chat_idle(cx);
+        match super::thread_view::resolve_back_step(true, drilled, esc, idle) {
+            super::thread_view::BackAction::None => false,
+            super::thread_view::BackAction::ToMain => {
+                self.home_drill(&task_id, Some(None), cx);
+                true
+            }
+            super::thread_view::BackAction::ToHome => {
+                self.home_back(cx);
+                true
+            }
         }
-        self.home_back(cx);
-        true
     }
 
     /// The task chat on screen is idle: a chat with nothing typed, working or asked.
