@@ -1577,9 +1577,9 @@ mod tests {
         let (mut s, _ws) = make_state();
         let rws = s.remote_workspace("peer-1", "w-rem", "MARGO · win");
         let rpane = s.add_pane("winfer", AddPane { workspace_id: Some(rws.clone()), ..Default::default() });
-        s.pane_mut(&rpane).unwrap().remote = Some(RemoteRef { peer: "peer-1".into(), pane: "rp-1".into(), machine: "win".into() });
+        s.pane_mut(&rpane).unwrap().remote = Some(RemoteRef { peer: "peer-1".into(), pane: "rp-1".into(), machine: "win".into(), parent: None, told: None });
         let rshell = s.add_pane("shell", AddPane { workspace_id: Some(rws), ..Default::default() });
-        s.pane_mut(&rshell).unwrap().remote = Some(RemoteRef { peer: "peer-1".into(), pane: "rp-sh".into(), machine: "win".into() });
+        s.pane_mut(&rshell).unwrap().remote = Some(RemoteRef { peer: "peer-1".into(), pane: "rp-sh".into(), machine: "win".into(), parent: None, told: None });
 
         let mut rt = task("t-rem", 1, None, TaskMode::Remote, Stage::Ready, vec![]);
         rt.machine = Some("peer-1".into());

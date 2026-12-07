@@ -55,6 +55,8 @@ pub struct SubThreadRow {
     pub action: Option<SubThreadActionKind>,
     /// Set for a subagent of the chat itself, which has no pane (`pane_id` is empty).
     pub sub: Option<SubagentRef>,
+    /// The paired machine it runs on, for an agent started there.
+    pub machine: Option<String>,
 }
 
 /// What a subagent's row has instead of a pane.
@@ -80,6 +82,7 @@ impl Hash for SubThreadRow {
         self.diff.hash(state);
         self.action.hash(state);
         self.sub.hash(state);
+        self.machine.hash(state);
     }
 }
 
@@ -147,6 +150,7 @@ pub(crate) fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64)
         diff: None,
         action,
         sub: Some(SubagentRef { id: t.ev.id.clone(), depth, running, meta: meta.join(" · ") }),
+        machine: None,
     }
 }
 
@@ -851,7 +855,8 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                 .child(div().min_w_0().truncate().text_size(px(12.5 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(row.name.clone()))
                                 .when(!row.model_name.is_empty(), |d| {
                                     d.child(div().flex_shrink_0().text_size(px(11.0 * env.scale)).text_color(c.subtle).child(row.model_name.clone()))
-                                }),
+                                })
+                                .children(row.machine.as_deref().map(|m| super::home_view::machine_chip(m, c))),
                         )
                         .when(!row.detail.is_empty(), |d| {
                             d.child(
@@ -969,7 +974,8 @@ impl Root {
                     .map(|b| b.name.clone())
                     .unwrap_or_else(|| self.state.read(cx).provider_name(&s.provider));
                 let diff = self.cached_pane_diff(&s.pane_id, cx).map(|d| (d.adds, d.dels));
-                let action = self.sub_thread_ask_action(&s.pane_id, cx);
+                // Nothing is asked of the user by a machine that's away.
+                let action = if s.detail == super::home_nav::OFFLINE { None } else { self.sub_thread_ask_action(&s.pane_id, cx) };
                 let asks = s.asks || action.is_some();
                 SubThreadRow {
                     pane_id: s.pane_id.clone(),
@@ -982,6 +988,7 @@ impl Root {
                     diff,
                     action,
                     sub: None,
+                    machine: s.remote.clone(),
                 }
             })
             .collect();
@@ -1423,6 +1430,7 @@ mod tests {
             asks,
             headless: true,
             branch: None,
+            remote: None,
         }
     }
 
@@ -1438,6 +1446,7 @@ mod tests {
             diff: None,
             action: None,
             sub: None,
+            machine: None,
         }
     }
 

@@ -118,6 +118,18 @@ pub fn thread_sub(ask: Option<&str>, step: Option<&str>, status: crate::model::A
     (what.into(), false)
 }
 
+/// A sub-agent on another machine as the thread shows it: while that machine is offline its
+/// state is unknown (never done, never asking), not the last one seen.
+pub const OFFLINE: &str = "offline · status unknown";
+
+pub fn remote_sub_state(online: bool, status: crate::model::AgentStatus, sub: String, asks: bool) -> (crate::model::AgentStatus, String, bool) {
+    if online {
+        (status, sub, asks)
+    } else {
+        (crate::model::AgentStatus::Idle, OFFLINE.into(), false)
+    }
+}
+
 pub struct Asker<'a> {
     pub pane: Option<String>,
     pub name: String,
@@ -476,6 +488,14 @@ fn strip_italics(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_remote_sub_agent_of_an_offline_machine_is_unknown_not_done() {
+        use crate::model::AgentStatus::*;
+        assert_eq!(super::remote_sub_state(true, Done, "done".into(), false), (Done, "done".into(), false));
+        assert_eq!(super::remote_sub_state(false, Done, "done".into(), false), (Idle, super::OFFLINE.into(), false));
+        assert_eq!(super::remote_sub_state(false, NeedsInput, "Run it?".into(), true), (Idle, super::OFFLINE.into(), false));
+    }
+
     use super::*;
     use core::prelude::v1::test;
     use gpui_kit::component::text::TextView;

@@ -461,19 +461,30 @@ impl Root {
     /// The tile showing another machine's pane here, added (without leaving the current view)
     /// when there's none yet: Home shows a remote task's orchestrator through it.
     pub(super) fn remote_tile(&mut self, peer: &str, pane_id: &str, cx: &mut Context<Self>) -> Option<String> {
+        self.remote_tile_for(peer, pane_id, None, false, cx)
+    }
+
+    /// `remote_tile`; with a `parent` (the chat of the thread that started the pane) it's that
+    /// thread's sub-agent. `hidden`: not tiled (a sub-thread of a task), and the open workspace
+    /// and focus stay as they are.
+    pub(super) fn remote_tile_for(&mut self, peer: &str, pane_id: &str, parent: Option<&str>, hidden: bool, cx: &mut Context<Self>) -> Option<String> {
         let existing = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane_id)).map(|p| p.id.clone());
         if existing.is_some() {
             return existing;
         }
         let remote = self.connect.mirrors.get(peer).and_then(|m| m.panes.iter().find(|p| p.id == pane_id)).cloned()?;
         let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into());
-        let reference = crate::model::RemoteRef { peer: peer.to_string(), pane: pane_id.to_string(), machine: machine.clone() };
+        let reference = crate::model::RemoteRef { peer: peer.to_string(), pane: pane_id.to_string(), machine: machine.clone(), parent: parent.map(str::to_string), told: None };
         let title = format!("{} · {machine}", remote.title);
         Some(self.state.update(cx, |s, cx| {
+            let (active, focus) = (s.active_workspace_id.clone(), s.focused_pane_id.clone());
             // In a workspace of that machine's workspace (listed under the machine), not the one
             // open here.
             let ws = s.remote_workspace(peer, &remote.workspace_id, &format!("{} · {machine}", remote.workspace));
-            let id = s.add_pane(&remote.provider, crate::model::AddPane { workspace_id: Some(ws), worktree: Some(false), custom_title: Some(title), cwd: Some(String::new()), ..Default::default() });
+            let id = s.add_pane(&remote.provider, crate::model::AddPane { workspace_id: Some(ws), worktree: Some(false), custom_title: Some(title), cwd: Some(String::new()), headless: hidden, ..Default::default() });
+            if hidden {
+                (s.active_workspace_id, s.focused_pane_id) = (active, focus);
+            }
             if let Some(p) = s.workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()).find(|p| p.id == id) {
                 p.remote = Some(reference);
                 p.local_only = remote.local_only;
@@ -1174,8 +1185,17 @@ impl Root {
                 if let Some(ws) = a["workspace"].as_str() {
                     args["workspace"] = json!(ws);
                 }
-                if pane == crate::voice::CONDUCTOR {
-                    self.home.follows.spawning(call, &peer, a["provider"].as_str().unwrap_or_default(), self.connect.mirrors.get(&peer));
+                // The conductor hears about it (it has no thread); a thread's chat gets it as a
+                // sub-agent. Anyone else's agents are not followed.
+                let parent = if pane == crate::voice::CONDUCTOR {
+                    Some(None)
+                } else if self.state.read(cx).pane(pane).is_some() || crate::voice::is_orchestrator(pane) {
+                    Some(Some(pane))
+                } else {
+                    None
+                };
+                if let Some(parent) = parent {
+                    self.home.follows.spawning(call, &peer, a["provider"].as_str().unwrap_or_default(), self.connect.mirrors.get(&peer), parent);
                 }
                 Some(self.remote_tool(call, &peer, &name, "spawn_agent", args, &caller, cx))
             }
@@ -2351,7 +2371,7 @@ mod tests {
         let id = state.add_pane("shell", AddPane { workspace_id: Some(ws), worktree: Some(false), ..Default::default() });
         let mut pane = state.pane(&id).unwrap().clone();
         pane.id = local.to_string();
-        pane.remote = Some(crate::model::RemoteRef { peer: "peer".into(), pane: "p1".into(), machine: "server".into() });
+        pane.remote = Some(crate::model::RemoteRef { peer: "peer".into(), pane: "p1".into(), machine: "server".into(), parent: None, told: None });
         let settings = terminal::SpawnSettings { auto_approve: false, system_prompt: String::new(), hidden_tools: Vec::new() };
         terminal::spawn(session.clone(), pane, settings, events);
 

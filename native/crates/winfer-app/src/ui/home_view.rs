@@ -394,6 +394,10 @@ impl Root {
             let status = if asked.is_some() { AgentStatus::NeedsInput } else { p.status };
             let step = s.progress.get(&p.id).and_then(|e| e.step.clone());
             let (sub, asks) = home_nav::thread_sub(asked.as_deref(), step.as_deref(), status);
+            let (status, sub, asks) = match &p.remote {
+                Some(r) => home_nav::remote_sub_state(crate::connect::get().is_some_and(|c| c.is_up(&r.peer)), status, sub, asks),
+                None => (status, sub, asks),
+            };
             threads.push(Thread { pick: Some(p.id.clone()), name: s.pane_label(p), status, sub, asks, on: who == Some(&Who::Pane(p.id.clone())) });
         }
         threads

@@ -109,6 +109,8 @@ pub struct SubThread {
     /// True while running headless inside the thread; false when popped out into a workspace tile.
     pub headless: bool,
     pub branch: Option<String>,
+    /// The paired machine it runs on (a sub-agent started there), by name.
+    pub remote: Option<String>,
 }
 
 /// One subagent of a chat in a thread: the chat's pane and the row it shows as.
@@ -431,6 +433,7 @@ fn build_task_item(
             asks,
             headless: pane.headless,
             branch: pane.worktree.as_ref().map(|w| w.branch.clone()),
+            remote: pane.remote.as_ref().map(|r| r.machine.clone()),
         });
     }
 
@@ -931,7 +934,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn subagents_count_with_the_sub_threads_without_becoming_panes() {
-        let row = |status, asks| super::super::thread_view::SubThreadRow { pane_id: String::new(), name: "a".into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None };
+        let row = |status, asks| super::super::thread_view::SubThreadRow { pane_id: String::new(), name: "a".into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None, machine: None };
         let mut item = ThreadItem {
             id: ThreadId::Pane("p1".into()),
             kind: ThreadKind::Pane { pane_id: "p1".into(), provider: "winfer".into(), is_shell: false },
@@ -1101,6 +1104,7 @@ mod tests {
             asks,
             headless: true,
             branch: None,
+            remote: None,
         };
         assert_eq!(sub_thread_summary(&[]), "");
         assert_eq!(sub_thread_summary(&[sub(AgentStatus::Working, false), sub(AgentStatus::Working, false), sub(AgentStatus::NeedsInput, true)]), "2 working · 1 asks");
@@ -1210,6 +1214,22 @@ mod tests {
         let full = build_threads(&s, &tasks, &HashMap::new(), 700);
         assert_eq!(full.find_for_pane(&p_old_settled).map(|t| &t.id), Some(&ThreadId::Task("t-old-settled".into())));
         assert!(super::super::home::orphan_headless_panes(&s.workspaces, &tasks).is_empty());
+    }
+
+    #[test]
+    fn a_remote_sub_agent_lists_in_its_threads_row_with_its_machine_and_stays_hidden() {
+        let (mut s, ws1, _) = make_state();
+        let rws = s.remote_workspace("peer-1", "w", "web · mac");
+        let stub = s.add_pane("winfer", AddPane { workspace_id: Some(rws), headless: true, worktree: Some(false), ..Default::default() });
+        s.pane_mut(&stub).unwrap().remote = Some(crate::model::RemoteRef { peer: "peer-1".into(), pane: "rp".into(), machine: "mac".into(), parent: Some("chat".into()), told: None });
+        let local = s.add_pane("winfer", AddPane { workspace_id: Some(ws1.clone()), headless: true, ..Default::default() });
+        let tasks = vec![task("t1", 1, Some(&ws1), "winfer", TaskMode::Fork, Stage::Running, vec![local.clone(), stub.clone()], 100)];
+        let list = build_threads(&s, &tasks, &HashMap::new(), 200);
+        // One thread (the task); no thread of the stub's own.
+        assert_eq!(list.items.len(), 1);
+        let subs = &list.items[0].sub_threads;
+        assert_eq!(subs.iter().map(|t| (t.pane_id.as_str(), t.remote.as_deref())).collect::<Vec<_>>(), [(local.as_str(), None), (stub.as_str(), Some("mac"))]);
+        assert!(subs.iter().all(|t| t.headless));
     }
 
     #[test]

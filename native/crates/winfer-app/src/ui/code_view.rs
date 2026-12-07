@@ -5493,7 +5493,7 @@ mod tests {
             let model = cx.new(|_| CodeModel::for_test(app.clone()));
             CodeView::new(model, app, window, cx)
         });
-        let row = |id: &str, status: AgentStatus, asks: bool| SubThreadRow { pane_id: id.into(), name: id.into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None };
+        let row = |id: &str, status: AgentStatus, asks: bool| SubThreadRow { pane_id: id.into(), name: id.into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None, machine: None };
         let card = |rows: Vec<SubThreadRow>| SubThreadsCard { task_id: "t1".into(), rows, elapsed: "5s".into(), waiting_line: None, has_asks: false, working_count: 1 };
         let draw = |vcx: &mut gpui_kit::VisualTestContext| {
             vcx.run_until_parked();

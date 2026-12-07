@@ -445,6 +445,13 @@ pub struct RemoteRef {
     pub pane: String,
     /// The machine's name when the tile was opened (shown while it's offline).
     pub machine: String,
+    /// The thread's chat that started it there: this is its sub-agent, which reports back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The last news told to the parent ("finished", ...), kept until the pane works again, so a
+    /// restart doesn't tell it twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1507,7 +1514,7 @@ mod tests {
         let mut s = AppState::new();
         s.seed_home_workspace();
         let id = s.add_pane("claude", AddPane { cwd: Some(String::new()), ..Default::default() });
-        s.pane_mut(&id).unwrap().remote = Some(RemoteRef { peer: "srv".into(), pane: "p-1".into(), machine: "box".into() });
+        s.pane_mut(&id).unwrap().remote = Some(RemoteRef { peer: "srv".into(), pane: "p-1".into(), machine: "box".into(), parent: None, told: None });
         let mut out = s.snapshot();
         // The store's panes table keeps no `remote`.
         for p in out["workspaces"][0]["panes"].as_array_mut().unwrap() {

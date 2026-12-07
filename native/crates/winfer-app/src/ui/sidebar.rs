@@ -2566,6 +2566,7 @@ mod tests {
                 asks: false,
                 headless: true,
                 branch: None,
+                remote: None,
             }],
             subagents: Vec::new(),
             summary: ThreadSummary::default(),
