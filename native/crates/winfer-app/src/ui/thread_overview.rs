@@ -13,7 +13,7 @@ use super::thread_view::{
     SubThreadActionKind, compact_option_label, render_model_stack, sub_dot_color, sub_state_color,
     sub_threads_state_line, visible_sub_threads,
 };
-use super::threads::{SubThread, ThreadId, ThreadList, ThreadStatus};
+use super::threads::{SubThread, ThreadId, ThreadList, ThreadStatus, ThreadSubagent};
 use super::*;
 use crate::code::protocol::Cmd;
 use crate::model::{AgentStatus, AppState, THREAD_TILE_PREFIX, View, WorktreeInfo, is_thread_tile_id};
@@ -854,7 +854,7 @@ impl Root {
         // ---- Optional top strips (drill breadcrumb, collapsible sub-threads strip) ----
         let drill_bar = drilled_sub.as_ref().map(|sub| self.render_tile_drill_bar(task_id, sub, c, cx));
         let sub_strip = (drilled_sub.is_none() && !subs.is_empty())
-            .then(|| self.render_tile_sub_threads_strip(&task, &subs, &item.summary.elapsed, c, mono.clone(), cx));
+            .then(|| self.render_tile_sub_threads_strip(&task, &subs, &item.subagents, &item.summary.elapsed, c, mono.clone(), cx));
 
         // ---- Live body (real CodeView / TerminalView / Resume or Remote state) ----
         let (sky, live_body) = self.render_tile_live_body(tile_id, &task, &surface, drilled_sub.as_ref(), pane_tile_ids, c, window, cx);
@@ -919,20 +919,23 @@ impl Root {
         &self,
         task: &HomeTask,
         subs: &[SubThread],
+        subagents: &[ThreadSubagent],
         elapsed: &str,
         c: Colors,
         mono: SharedString,
         cx: &mut Context<Self>,
     ) -> Div {
-        let asks_count = subs.iter().filter(|s| s.asks || s.status == AgentStatus::NeedsInput).count();
+        let states: Vec<(AgentStatus, bool)> = subs.iter().map(|s| (s.status, s.asks)).chain(subagents.iter().map(|s| (s.row.status, s.row.asks))).collect();
+        let count = states.len();
+        let asks_count = states.iter().filter(|(s, a)| *a || *s == AgentStatus::NeedsInput).count();
         let has_asks = asks_count > 0;
-        let working_count = subs.iter().filter(|s| !s.asks && s.status == AgentStatus::Working).count();
-        let failed_count = subs.iter().filter(|s| !s.asks && s.status == AgentStatus::Error).count();
-        let done_count = subs.iter().filter(|s| !s.asks && s.status == AgentStatus::Done).count();
+        let working_count = states.iter().filter(|(s, a)| !a && *s == AgentStatus::Working).count();
+        let failed_count = states.iter().filter(|(s, a)| !a && *s == AgentStatus::Error).count();
+        let done_count = states.iter().filter(|(s, a)| !a && *s == AgentStatus::Done).count();
         let expanded = tile_expanded_state(&self.thread_ui.tile_expanded, &task.id, has_asks);
-        let (state_text, state_tone) = sub_threads_state_line(working_count, asks_count, failed_count, done_count, subs.len());
+        let (state_text, state_tone) = sub_threads_state_line(working_count, asks_count, failed_count, done_count, count);
         let state_color = sub_state_color(state_tone, c);
-        let families: Vec<Option<Family>> = subs.iter().map(|s| s.model.badge.as_ref().map(|b| b.family)).collect();
+        let families: Vec<Option<Family>> = subs.iter().map(|s| s.model.badge.as_ref().map(|b| b.family)).chain(subagents.iter().map(|s| s.row.family)).collect();
         let toggle_tid = task.id.clone();
 
         let head = div()
@@ -973,7 +976,7 @@ impl Root {
                                     .line_height(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.fg)
-                                    .child(format!("{} sub-thread{}", subs.len(), if subs.len() == 1 { "" } else { "s" })),
+                                    .child(format!("{count} sub-thread{}", if count == 1 { "" } else { "s" })),
                             )
                             .child(
                                 div()
@@ -1014,7 +1017,7 @@ impl Root {
                 .pr_1()
                 .flex()
                 .flex_col();
-            let total = subs.len();
+            let total = count;
             for (i, s) in subs.iter().enumerate() {
                 let is_last = i + 1 == total;
                 let action = self.sub_thread_ask_action(&s.pane_id, cx);
@@ -1079,6 +1082,51 @@ impl Root {
                                 ),
                         )
                         .child(right),
+                );
+            }
+            // Subagents have no pane: their row opens them inside the chat that started them,
+            // which also holds what they ask.
+            for (i, s) in subagents.iter().enumerate() {
+                let (tid, pane, sub) = (task.id.clone(), s.pane_id.clone(), s.row.sub.as_ref().map(|r| r.id.clone()).unwrap_or_default());
+                let depth = s.row.sub.as_ref().map_or(0, |r| r.depth.min(4));
+                let dot = sub_dot_color(s.row.status, s.row.asks, c);
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("ov-agent-{}-{i}", task.id)))
+                        .px_2()
+                        .py_1()
+                        .pl(px(8.0 + 14.0 * depth as f32))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(subs.len() + i + 1 < total, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(c.hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let main = this.task(&tid).cloned().and_then(|t| this.overview_main_pane_id(&t, cx));
+                            let fork = pane == task_pane(&tid);
+                            if !fork && main.as_deref() != Some(pane.as_str()) {
+                                this.drill_overview_sub_thread(&tid, &pane, cx);
+                            }
+                            let view = this.overview_tile_active_code_view(&tid, cx).or_else(|| (!fork).then(|| this.code_view(&pane, window, cx)).flatten());
+                            if let Some(view) = view {
+                                view.update(cx, |v, cx| v.open_sub(Some(sub.clone()), window, cx));
+                            }
+                        }))
+                        .child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(dot))
+                        .child(super::model_badge::calm_disc(c, s.row.family.unwrap_or(Family::Other), c.panel, 14.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().min_w_0().truncate().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(s.row.name.clone()))
+                                .when(!s.row.detail.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(10.5)).text_color(if s.row.asks { c.warning } else { c.muted }).child(s.row.detail.clone()))),
+                        ),
                 );
             }
             col = col.child(rows);

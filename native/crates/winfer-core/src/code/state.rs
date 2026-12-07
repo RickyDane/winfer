@@ -487,6 +487,24 @@ impl CodeState {
         items
     }
 
+    /// What a subagent waits for the user to answer.
+    pub fn sub_approval(&self, id: &str) -> Option<&Approval> {
+        self.approvals.iter().find(|a| a.task.as_deref() == Some(id))
+    }
+
+    /// The request the chat on screen shows and its y / a / n keys answer: in a subagent's chat
+    /// its own first, else the oldest.
+    pub fn shown_approval(&self, sub: Option<&str>) -> Option<&Approval> {
+        sub.and_then(|id| self.sub_approval(id)).or_else(|| self.approvals.first())
+    }
+
+    /// The subagents a thread's counts include: those of the latest turn, and earlier ones still
+    /// running or asking.
+    pub fn current_subagents(&self) -> Vec<(&CodeTask, usize)> {
+        let latest = self.last_user_key();
+        self.subagents().into_iter().filter(|(t, _)| t.active() || self.sub_approval(&t.ev.id).is_some() || self.sub_turn(&t.ev.id) == latest.as_deref()).collect()
+    }
+
     /// Asks for a restored subagent's transcript, once.
     pub fn load_sub(&mut self, id: &str) {
         if let Some(sub) = self.subs.get_mut(id)
@@ -1085,6 +1103,26 @@ mod tests {
         assert!(!s.tasks.iter().any(|t| t.ev.id == "b"));
         feed(&mut s, json!({"type":"cleared"}));
         assert!(s.subs.is_empty() && s.subagents().is_empty());
+    }
+
+    #[test]
+    fn subagent_requests_show_in_their_own_chat_and_counts_stay_current() {
+        use serde_json::json;
+        let mut s = CodeState::default();
+        feed(&mut s, json!({"type":"user","text":"one"}));
+        feed(&mut s, json!({"type":"task","id":"old","agent":"Explore","status":"done"}));
+        feed(&mut s, json!({"type":"task","id":"bg","agent":"Explore","status":"running"}));
+        feed(&mut s, json!({"type":"user","text":"two"}));
+        feed(&mut s, json!({"type":"task","id":"new","agent":"Explore","status":"done"}));
+        let ids = |s: &CodeState| s.current_subagents().iter().map(|(t, _)| t.ev.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&s), ["bg", "new"], "finished ones of earlier turns drop out");
+
+        feed(&mut s, json!({"type":"approval","id":"p1","tool":"Bash","title":"ls"}));
+        feed(&mut s, json!({"type":"approval","id":"p2","tool":"Bash","title":"pwd","task":"old"}));
+        assert_eq!(s.shown_approval(None).map(|a| a.id.as_str()), Some("p1"));
+        assert_eq!(s.shown_approval(Some("old")).map(|a| a.id.as_str()), Some("p2"));
+        assert_eq!(s.shown_approval(Some("bg")).map(|a| a.id.as_str()), Some("p1"), "one that asks nothing still shows what waits");
+        assert_eq!(ids(&s), ["old", "bg", "new"], "one that asks counts again");
     }
 
     #[test]

@@ -111,7 +111,7 @@ pub(crate) struct TurnCard {
     pub card: SubThreadsCard,
 }
 
-fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64) -> SubThreadRow {
+pub(crate) fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64) -> SubThreadRow {
     let kind = t.ev.agent.clone().unwrap_or_default();
     let name = t.ev.description.clone().or_else(|| t.ev.title.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| kind.clone());
     let running = t.running() || t.ev.status.as_deref() == Some("pending");
@@ -126,6 +126,11 @@ fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64) -> SubThre
         meta.push(format!("{n} tool{}", if n == 1 { "" } else { "s" }));
     }
     meta.push(elapsed(t.elapsed_ms(now)));
+    // What it asks is answered with the same guards as a sub-thread pane's.
+    let approval = st.sub_approval(&t.ev.id);
+    let action = inline_ask_plan(approval, None, false, false);
+    let ask = approval.map(|a| a.questions.first().map_or_else(|| if a.title.is_empty() { a.tool.clone() } else { a.title.clone() }, |q| q.question.clone()));
+    let status = if approval.is_some() { AgentStatus::NeedsInput } else { status };
     // An agent without its own model runs on the main one.
     let family = model_badge::model_badge("winfer", t.ev.model.as_deref().or(Some(st.model.as_str())), None).map(|b| b.family);
     SubThreadRow {
@@ -134,10 +139,10 @@ fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64) -> SubThre
         name,
         family,
         status,
-        detail: t.recent_lines.last().filter(|_| running).cloned().unwrap_or_default(),
-        asks: false,
+        asks: ask.is_some(),
+        detail: ask.or_else(|| t.recent_lines.last().filter(|_| running).cloned()).unwrap_or_default(),
         diff: None,
-        action: None,
+        action,
         sub: Some(SubagentRef { id: t.ev.id.clone(), depth, running, meta: meta.join(" · ") }),
     }
 }
@@ -145,9 +150,10 @@ fn subagent_row(st: &CodeState, t: &CodeTask, depth: usize, now: u64) -> SubThre
 fn subagent_card(st: &CodeState, tasks: &[(&CodeTask, usize)], now: u64) -> SubThreadsCard {
     let rows: Vec<SubThreadRow> = tasks.iter().map(|(t, depth)| subagent_row(st, t, *depth, now)).collect();
     let working_count = rows.iter().filter(|r| r.status == AgentStatus::Working).count();
+    let has_asks = rows.iter().any(|r| r.asks);
     let first = tasks.iter().map(|(t, _)| t.started_at).min().unwrap_or(now);
     let end = if working_count > 0 { now } else { tasks.iter().filter_map(|(t, _)| t.ended_at).max().unwrap_or(first) };
-    SubThreadsCard { task_id: String::new(), rows, elapsed: elapsed(end.saturating_sub(first)), waiting_line: None, has_asks: false, working_count }
+    SubThreadsCard { task_id: String::new(), rows, elapsed: elapsed(end.saturating_sub(first)), waiting_line: None, has_asks, working_count }
 }
 
 /// The sub-threads rows of a chat, one per turn that has some: its subagents, and on the latest
@@ -174,6 +180,7 @@ pub(crate) fn turn_cards(st: &CodeState, panes: Option<&SubThreadsCard>, now: u6
                 key = format!("sub-threads-{}", p.task_id);
                 let mut all = p.clone();
                 all.rows.append(&mut card.rows);
+                all.has_asks |= card.has_asks;
                 all.working_count = all.rows.iter().filter(|r| !r.asks && r.status == AgentStatus::Working).count();
                 card = all;
             }
@@ -713,6 +720,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                             let pane = row.pane_id.clone();
                             let expected_key = ask_key.clone();
                             let ans = opt.clone();
+                            let asker = row.sub.as_ref().map(|s| s.id.clone());
                             let primary = oi == 0;
                             actions = actions.child(
                                 div()
@@ -732,14 +740,15 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                         move |window, cx| Tooltip::new(format!("Answer: {full}")).build(window, cx)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
-                                        let _ = v.update(cx, |_, cx| {
-                                            cx.emit(SubThreadEvent::Answer {
+                                        let _ = v.update(cx, |v, cx| match &asker {
+                                            Some(id) => v.answer_sub(id, &expected_key, &ans, window, cx),
+                                            None => cx.emit(SubThreadEvent::Answer {
                                                 pane_id: pane.clone(),
                                                 ask_key: expected_key.clone(),
                                                 answer: ans.clone(),
-                                            });
+                                            }),
                                         });
                                     })
                                     .child(compact_option_label(opt)),
@@ -750,6 +759,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                         let v = env.view.clone();
                         let pane = row.pane_id.clone();
                         let expected_id = approval_id.clone();
+                        let asker = row.sub.as_ref().map(|s| s.id.clone());
                         actions = actions.child(
                             div()
                                 .id(SharedString::from(format!("{key}-appr-{i}")))
@@ -766,13 +776,15 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                 .hover(|d| d.opacity(0.9))
                                 .tooltip(|window, cx| Tooltip::new("Approve this request").build(window, cx))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, _, cx| {
+                                .debug_selector({ let sel = asker.as_ref().map(|id| format!("sub-approve-{id}")).unwrap_or_default(); move || sel.clone() })
+                                .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
-                                    let _ = v.update(cx, |_, cx| {
-                                        cx.emit(SubThreadEvent::Approve {
+                                    let _ = v.update(cx, |v, cx| match &asker {
+                                        Some(id) => v.approve_sub(id, &expected_id, window, cx),
+                                        None => cx.emit(SubThreadEvent::Approve {
                                             pane_id: pane.clone(),
                                             approval_id: expected_id.clone(),
-                                        });
+                                        }),
                                     });
                                 })
                                 .child("Approve"),
@@ -781,6 +793,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                     SubThreadActionKind::ReviewInSubThread { label } => {
                         let v = env.view.clone();
                         let (t, p) = (card.task_id.clone(), row.pane_id.clone());
+                        let asker = row.sub.as_ref().map(|s| s.id.clone());
                         actions = actions.child(
                             div()
                                 .id(SharedString::from(format!("{key}-rev-{i}")))
@@ -798,10 +811,11 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                 .cursor_pointer()
                                 .hover(move |d| d.bg(Hsla { a: 0.25, ..c.warning }))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
-                                    let _ = v.update(cx, |_, cx| {
-                                        cx.emit(SubThreadEvent::Drill { task_id: t.clone(), pane_id: p.clone() });
+                                    let _ = v.update(cx, |v, cx| match &asker {
+                                        Some(id) => v.open_sub(Some(id.clone()), window, cx),
+                                        None => cx.emit(SubThreadEvent::Drill { task_id: t.clone(), pane_id: p.clone() }),
                                     });
                                 })
                                 .child(format!("{label} →")),

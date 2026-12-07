@@ -1138,6 +1138,32 @@ impl CodeView {
         self.open_sub(parent, window, cx);
     }
 
+    /// Approves a subagent's request from its row: only the very request the row showed, and only
+    /// one that needs no closer look. Anything else opens the subagent to show it.
+    pub(super) fn approve_sub(&mut self, task: &str, approval_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let safe = self.model.read(cx).state.sub_approval(task).is_some_and(|a| a.id == approval_id && a.questions.is_empty() && !super::root::thread_view::is_destructive_approval(a));
+        if safe {
+            self.send(Cmd::Approve { id: approval_id.to_string(), decision: Decision::Allow }, cx);
+        } else {
+            self.open_sub(Some(task.to_string()), window, cx);
+        }
+    }
+
+    /// Answers a subagent's one-choice question from its row, if it still asks that question.
+    pub(super) fn answer_sub(&mut self, task: &str, ask_key: &str, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self
+            .model
+            .read(cx)
+            .state
+            .sub_approval(task)
+            .filter(|a| format!("chat:{}:0", a.id) == ask_key && matches!(&a.questions[..], [q] if !q.multi && q.options.iter().any(|o| o.label == answer)))
+            .map(|a| a.id.clone());
+        match id {
+            Some(id) => self.send(Cmd::Answer { id, answers: vec![answer.to_string()] }, cx),
+            None => self.open_sub(Some(task.to_string()), window, cx),
+        }
+    }
+
     /// The shown subagent's parent, with its name.
     fn sub_parent(&self, cx: &App) -> Option<(String, String)> {
         let st = &self.model.read(cx).state;
@@ -1170,6 +1196,7 @@ impl CodeView {
         let name = task.and_then(|t| t.ev.description.clone().or_else(|| t.ev.title.clone())).filter(|n| !n.is_empty()).unwrap_or_else(|| kind.clone());
         let running = task.is_some_and(|t| t.active());
         let (state, color) = match task.and_then(|t| t.ev.status.as_deref()) {
+            _ if st.sub_approval(id).is_some() => ("asks", c.warning),
             _ if running => ("running", c.accent),
             Some("failed") => ("failed", c.danger),
             Some("stopped") => ("stopped", c.subtle),
@@ -4166,7 +4193,8 @@ impl Render for CodeView {
         let plan = if show_plan { self.render_plan(c, cx) } else { None };
         let agent_tree = self.render_agent_tree(c, mono.clone(), cx);
         let limit_wait = self.render_limit_wait(c, cx);
-        let approval_cards: Vec<AnyElement> = approvals.iter().take(1).map(|a| self.render_approval(a, c, mono.clone(), cx)).collect();
+        let shown = self.model.read(cx).state.shown_approval(shown_sub.as_deref()).cloned();
+        let approval_cards: Vec<AnyElement> = shown.iter().map(|a| self.render_approval(a, c, mono.clone(), cx)).collect();
         let more_approvals = approvals.len().saturating_sub(1);
         let status = self.render_status(c, cx);
         let dictating = self.render_dictation(c, cx);
@@ -4342,7 +4370,7 @@ impl Render for CodeView {
                     this.toggle_ultracode(cx);
                     cx.stop_propagation();
                 } else if this.model.read(cx).state.sheet.is_none() && this.preview.is_none() && this.draft(cx).is_empty() {
-                    let first = this.model.read(cx).state.approvals.first().filter(|a| a.questions.is_empty()).map(|a| a.id.clone());
+                    let first = this.model.read(cx).state.shown_approval(this.sub.as_deref()).filter(|a| a.questions.is_empty()).map(|a| a.id.clone());
                     if let Some(id) = first {
                         let decision = match k { "y" => Some(Decision::Allow), "a" => Some(Decision::Always), "n" => Some(Decision::Deny), _ => None };
                         if let Some(decision) = decision {
@@ -5324,6 +5352,26 @@ mod tests {
         draw(vcx);
         assert!(vcx.debug_bounds("sub-row-a1").is_some() && vcx.debug_bounds("sub-row-a2").is_some());
         assert!(vcx.debug_bounds("sub-stop-a1").is_some() && vcx.debug_bounds("sub-stop-a2").is_none(), "only a running one stops");
+
+        // What a subagent asks shows on its row; only the very request it showed is approved there.
+        let ask = |vcx: &mut gpui_kit::VisualTestContext, id: &str, tool: &str, title: &str| {
+            let line = json!({"type":"approval","id":id,"tool":tool,"title":title,"detail":title,"task":"a1"}).to_string();
+            view.update(vcx, |v, cx| v.model.update(cx, |m, cx| { m.state.apply(parse_line(&line).expect("an event")); cx.notify(); }));
+        };
+        let pending = |vcx: &mut gpui_kit::VisualTestContext| view.update(vcx, |v, cx| v.model.read(cx).state.approvals.len());
+        ask(vcx, "p1", "Read", "a.rs");
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-approve-a1").is_some());
+        view.update_in(vcx, |v, window, cx| v.approve_sub("a1", "gone", window, cx));
+        assert_eq!((pending(vcx), view.update(vcx, |v, _| v.sub.clone())), (1, Some("a1".to_string())), "a stale click approves nothing, it shows what is asked");
+        view.update_in(vcx, |v, window, cx| v.open_sub(None, window, cx));
+        view.update_in(vcx, |v, window, cx| v.approve_sub("a1", "p1", window, cx));
+        assert_eq!(pending(vcx), 0);
+        ask(vcx, "p2", "Bash", "rm -rf build");
+        view.update_in(vcx, |v, window, cx| v.approve_sub("a1", "p2", window, cx));
+        assert_eq!((pending(vcx), view.update(vcx, |v, _| v.sub.clone())), (1, Some("a1".to_string())), "a destructive one needs the full card");
+        view.update(vcx, |v, cx| v.model.update(cx, |m, cx| { m.state.approvals.clear(); cx.notify(); }));
+        view.update_in(vcx, |v, window, cx| v.open_sub(None, window, cx));
 
         view.update_in(vcx, |v, window, cx| v.open_sub(Some("a1".into()), window, cx));
         draw(vcx);

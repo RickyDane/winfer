@@ -111,6 +111,13 @@ pub struct SubThread {
     pub branch: Option<String>,
 }
 
+/// One subagent of a chat in a thread: the chat's pane and the row it shows as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadSubagent {
+    pub pane_id: String,
+    pub row: super::thread_view::SubThreadRow,
+}
+
 /// Roll-up summary of a thread's sub-threads and recency.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadSummary {
@@ -162,12 +169,25 @@ pub struct ThreadItem {
     pub bucket: LifecycleBucket,
     /// Sub-threads of a task (empty for standalone panes).
     pub sub_threads: Vec<SubThread>,
+    /// Current subagents of the thread's chats: counted with the sub-threads, but they have no
+    /// pane, so they're never rows or tiles of their own.
+    pub subagents: Vec<ThreadSubagent>,
     pub summary: ThreadSummary,
     /// Unix timestamp (seconds) of last update (`0` for standalone panes).
     pub updated: u64,
 }
 
 impl ThreadItem {
+    /// Counts `subagents` with the sub-thread panes.
+    pub fn add_subagents(&mut self, subagents: Vec<ThreadSubagent>) {
+        if subagents.is_empty() {
+            return;
+        }
+        self.subagents = subagents;
+        let states: Vec<(AgentStatus, bool)> = self.sub_threads.iter().map(|s| (s.status, s.asks)).chain(self.subagents.iter().map(|s| (s.row.status, s.row.asks))).collect();
+        self.summary = ThreadSummary { elapsed: std::mem::take(&mut self.summary.elapsed), ..summary_of(&states) };
+    }
+
     pub fn is_live(&self) -> bool {
         self.bucket != LifecycleBucket::Settled
     }
@@ -308,14 +328,26 @@ pub fn lifecycle_bucket(stage: Option<Stage>, status: ThreadStatus) -> Lifecycle
 }
 
 /// Compact summary of a task's sub-threads: e.g. `"2 working · 1 asks"`, `"1 working"`, `"All 3 done"`.
+#[cfg(test)]
 pub fn sub_thread_summary(sub_threads: &[SubThread]) -> String {
-    if sub_threads.is_empty() {
+    let states: Vec<(AgentStatus, bool)> = sub_threads.iter().map(|s| (s.status, s.asks)).collect();
+    summary_of(&states).text
+}
+
+/// Counts and their text over `(status, asks)` of sub-threads and subagents alike.
+fn summary_of(states: &[(AgentStatus, bool)]) -> ThreadSummary {
+    let asks = states.iter().filter(|(s, a)| *a || *s == AgentStatus::NeedsInput).count();
+    let failed = states.iter().filter(|(s, _)| *s == AgentStatus::Error).count();
+    let working = states.iter().filter(|(s, a)| !a && *s == AgentStatus::Working).count();
+    let done = states.iter().filter(|(s, a)| !a && *s == AgentStatus::Done).count();
+    let text = summary_text(states.len(), working, asks, failed, done);
+    ThreadSummary { total: states.len(), working, asks, done, failed, text, elapsed: String::new() }
+}
+
+fn summary_text(total: usize, working: usize, asks: usize, failed: usize, done: usize) -> String {
+    if total == 0 {
         return String::new();
     }
-    let asks = sub_threads.iter().filter(|s| s.asks || s.status == AgentStatus::NeedsInput).count();
-    let failed = sub_threads.iter().filter(|s| s.status == AgentStatus::Error).count();
-    let working = sub_threads.iter().filter(|s| !s.asks && s.status == AgentStatus::Working).count();
-    let done = sub_threads.iter().filter(|s| !s.asks && s.status == AgentStatus::Done).count();
 
     let mut parts = Vec::new();
     if working > 0 {
@@ -330,13 +362,13 @@ pub fn sub_thread_summary(sub_threads: &[SubThread]) -> String {
     if !parts.is_empty() {
         return parts.join(" · ");
     }
-    if done == sub_threads.len() {
+    if done == total {
         return if done == 1 { "Done".to_string() } else { format!("All {done} done") };
     }
     if done > 0 {
-        return format!("{done} of {} done", sub_threads.len());
+        return format!("{done} of {total} done");
     }
-    format!("{} idle", sub_threads.len())
+    format!("{total} idle")
 }
 
 /// Compact relative time label for a thread (`"25s"`, `"7m"`, `"2h"`, `"Yesterday"`, `"3d"`).
@@ -420,16 +452,8 @@ fn build_task_item(
         .or_else(|| rt.and_then(|r| r.remote_branch.clone()))
         .or_else(|| (task.stage == Stage::Merged).then(|| "merged · main".to_string()));
 
-    let summary_text = sub_thread_summary(&sub_threads);
-    let summary = ThreadSummary {
-        total: sub_threads.len(),
-        working: sub_threads.iter().filter(|s| !s.asks && s.status == AgentStatus::Working).count(),
-        asks: sub_threads.iter().filter(|s| s.asks || s.status == AgentStatus::NeedsInput).count(),
-        done: sub_threads.iter().filter(|s| !s.asks && s.status == AgentStatus::Done).count(),
-        failed: sub_threads.iter().filter(|s| s.status == AgentStatus::Error).count(),
-        text: summary_text,
-        elapsed: format_elapsed(task.updated, now_secs),
-    };
+    let states: Vec<(AgentStatus, bool)> = sub_threads.iter().map(|s| (s.status, s.asks)).collect();
+    let summary = ThreadSummary { elapsed: format_elapsed(task.updated, now_secs), ..summary_of(&states) };
 
     ThreadItem {
         id: ThreadId::Task(task.id.clone()),
@@ -450,6 +474,7 @@ fn build_task_item(
         status_label,
         bucket,
         sub_threads,
+        subagents: Vec::new(),
         summary,
         updated: task.updated,
     }
@@ -488,6 +513,7 @@ fn build_pane_item(state: &AppState, ws: &crate::model::Workspace, pane: &Pane) 
         status_label,
         bucket,
         sub_threads: Vec::new(),
+        subagents: Vec::new(),
         summary: ThreadSummary { elapsed: "live".to_string(), ..Default::default() },
         updated: 0,
     }
@@ -803,7 +829,27 @@ impl Root {
                 },
             );
         }
-        build_threads(self.state.read(cx), &self.home.tasks, &runtime, super::home::now_secs())
+        let mut list = build_threads(self.state.read(cx), &self.home.tasks, &runtime, super::home::now_secs());
+        let now = crate::code::state::now_ms();
+        for item in &mut list.items {
+            // The chats of the thread: its panes', and a fork orchestrator's.
+            let mut chats: Vec<(String, gpui_kit::Entity<crate::code::session::CodeModel>)> = Vec::new();
+            let panes = item.id.pane_id().map(str::to_string).into_iter().chain(item.sub_threads.iter().map(|s| s.pane_id.clone()));
+            chats.extend(panes.filter_map(|p| self.code_models.get(&p).cloned().map(|m| (p, m))));
+            if let ThreadKind::Task { task_id, mode: TaskMode::Fork, .. } = &item.kind {
+                let pane = task_pane(task_id);
+                chats.extend(self.home_model(&pane).map(|m| (pane, m)));
+            }
+            let subagents = chats
+                .iter()
+                .flat_map(|(pane, model)| {
+                    let st = &model.read(cx).state;
+                    st.current_subagents().into_iter().map(|(t, depth)| ThreadSubagent { pane_id: pane.clone(), row: super::thread_view::subagent_row(st, t, depth, now) })
+                })
+                .collect();
+            item.add_subagents(subagents);
+        }
+        list
     }
 }
 
@@ -838,6 +884,37 @@ mod tests {
             created: updated.saturating_sub(100),
             ..Default::default()
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn subagents_count_with_the_sub_threads_without_becoming_panes() {
+        let row = |status, asks| super::super::thread_view::SubThreadRow { pane_id: String::new(), name: "a".into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None };
+        let mut item = ThreadItem {
+            id: ThreadId::Pane("p1".into()),
+            kind: ThreadKind::Pane { pane_id: "p1".into(), provider: "winfer".into(), is_shell: false },
+            workspace_id: None,
+            workspace: "w".into(),
+            title: "t".into(),
+            branch: None,
+            remote_machine: None,
+            models: Vec::new(),
+            status: ThreadStatus::Working,
+            status_label: "running",
+            bucket: LifecycleBucket::Working,
+            sub_threads: Vec::new(),
+            subagents: Vec::new(),
+            summary: ThreadSummary { elapsed: "live".into(), ..Default::default() },
+            updated: 0,
+        };
+        item.add_subagents(Vec::new());
+        assert_eq!(item.summary.total, 0);
+        item.add_subagents(vec![
+            ThreadSubagent { pane_id: "p1".into(), row: row(AgentStatus::Working, false) },
+            ThreadSubagent { pane_id: "p1".into(), row: row(AgentStatus::NeedsInput, true) },
+        ]);
+        assert_eq!((item.summary.total, item.summary.working, item.summary.asks), (2, 1, 1));
+        assert_eq!((item.summary.text.as_str(), item.summary.elapsed.as_str()), ("1 working · 1 asks", "live"));
+        assert!(item.sub_threads.is_empty(), "no pane, so no row or tile of its own");
     }
 
     #[test]

@@ -1146,8 +1146,8 @@ impl Root {
                 if !summary.trim().is_empty() {
                     lines.push(super::home_nav::one_line(summary));
                 }
-                if !item.sub_threads.is_empty() {
-                    lines.push(format!("Sub-threads: {} ({})", item.sub_threads.len(), item.summary.text));
+                if item.summary.total > 0 {
+                    lines.push(format!("Sub-threads: {} ({})", item.summary.total, item.summary.text));
                     for sub in &item.sub_threads {
                         let model = sub.model.badge.as_ref().map_or_else(|| s.provider_name(&sub.provider), |b| b.name.clone());
                         let place = if sub.headless { "" } else { " · popped out" };
@@ -2547,6 +2547,7 @@ mod tests {
                 headless: true,
                 branch: None,
             }],
+            subagents: Vec::new(),
             summary: ThreadSummary::default(),
             updated: 100,
         };
