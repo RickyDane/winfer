@@ -664,11 +664,12 @@ impl AppState {
             .map(|a| a.iter().filter_map(|w| serde_json::from_value(w.clone()).ok()).collect())
             .unwrap_or_default();
         self.hydrated = true;
+        // Nothing saved (a first launch): no workspace is made up. "No project", Home and the
+        // welcome screen work without one, and a folder becomes a workspace when it's opened.
         if workspaces.is_empty() {
-            let home = new_workspace("home", "~");
-            self.active_workspace_id = home.id.clone();
-            self.expanded_workspaces = vec![home.id.clone()];
-            self.workspaces = vec![home];
+            self.active_workspace_id = String::new();
+            self.expanded_workspaces = Vec::new();
+            self.workspaces = Vec::new();
             return;
         }
         // Panes resume their own session by id. Without one, only one restored pane per provider
@@ -717,15 +718,13 @@ impl AppState {
                 w.remote = None;
             }
         }
-        if workspaces.iter().all(|w| !w.is_user_workspace()) {
-            workspaces.insert(0, new_workspace("home", "~"));
-        }
+        // Only the hidden "No project" workspace and other machines' may be saved: still no
+        // workspace of the user's own is made up (`active_workspace_id` then names none).
         let active = str_of("activeWorkspaceId")
             .and_then(|id| workspaces.iter().position(|w| w.id == id && !w.is_no_project()))
-            .or_else(|| workspaces.iter().position(|w| w.is_user_workspace()))
-            .unwrap_or(0);
-        self.active_workspace_id = workspaces[active].id.clone();
-        self.focused_pane_id = first_pane(Some(&workspaces[active]));
+            .or_else(|| workspaces.iter().position(|w| w.is_user_workspace()));
+        self.active_workspace_id = active.map_or_else(String::new, |i| workspaces[i].id.clone());
+        self.focused_pane_id = active.and_then(|i| first_pane(Some(&workspaces[i])));
         self.sidebar_open = bool_of("sidebarOpen", true);
         self.expanded_workspaces = match ui.get("expandedWorkspaces") {
             Some(_) => list_of("expandedWorkspaces").into_iter().filter(|id| workspaces.iter().any(|w| &w.id == id && !w.is_no_project())).collect(),
@@ -969,6 +968,16 @@ impl AppState {
         }
     }
 
+    /// A state with one workspace, `home` on `~` (as a first launch used to have): for tests
+    /// that need a workspace to work in.
+    pub fn seed_home_workspace(&mut self) {
+        self.hydrated = true;
+        let home = new_workspace("home", "~");
+        self.active_workspace_id = home.id.clone();
+        self.expanded_workspaces = vec![home.id.clone()];
+        self.workspaces = vec![home];
+    }
+
     pub fn create_workspace(&mut self, name: &str, root: &str) -> String {
         let ws = new_workspace(name, root);
         let id = ws.id.clone();
@@ -982,9 +991,6 @@ impl AppState {
     pub fn remove_workspace(&mut self, id: &str) {
         self.workspaces.retain(|w| w.id != id);
         self.expanded_workspaces.retain(|w| w != id);
-        if self.workspaces.iter().all(|w| !w.is_user_workspace()) {
-            self.workspaces.insert(0, new_workspace("home", "~"));
-        }
         if self.active_workspace_id == id {
             let next = self.workspaces.iter().find(|w| w.is_user_workspace()).map(|w| w.id.clone()).unwrap_or_default();
             self.active_workspace_id = next;
@@ -1127,6 +1133,11 @@ impl AppState {
     pub fn add_pane(&mut self, provider: &str, opts: AddPane) -> String {
         if let Some(h) = crate::hooks::get() {
             h.pane_opened(provider, opts.effort.as_deref());
+        }
+        // A pane asked for with no workspace open (a new terminal on a fresh start) has to run
+        // somewhere: that is the one case a workspace for `~` is made, as the user's own action.
+        if opts.workspace_id.is_none() && self.active().is_none() {
+            self.create_workspace("home", "~");
         }
         let workspace_id = opts.workspace_id.clone().unwrap_or_else(|| self.active_workspace_id.clone());
         let headless = opts.headless;
@@ -1432,7 +1443,7 @@ mod tests {
     #[test]
     fn other_machines_tiles_get_their_own_workspace() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let home = s.active_workspace_id.clone();
         let ws = s.remote_workspace("peer", "w1", "web · server");
         assert_eq!(s.active_workspace_id, ws);
@@ -1453,7 +1464,7 @@ mod tests {
     #[test]
     fn empty_snapshot_makes_home() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         assert_eq!(s.workspaces.len(), 1);
         assert_eq!(s.workspaces[0].name, "home");
     }
@@ -1479,7 +1490,7 @@ mod tests {
     #[test]
     fn remote_tiles_survive_the_store() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let id = s.add_pane("claude", AddPane { cwd: Some(String::new()), ..Default::default() });
         s.pane_mut(&id).unwrap().remote = Some(RemoteRef { peer: "srv".into(), pane: "p-1".into(), machine: "box".into() });
         let mut out = s.snapshot();
@@ -1495,7 +1506,7 @@ mod tests {
     #[test]
     fn local_only_panes_survive_the_store_and_hide_their_prompt_from_cloud_agents() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let cloud = s.add_pane("claude", AddPane { prompt: Some("fix the login".into()), ..Default::default() });
         s.adding_local_only = true;
         let local = s.add_pane("winfer", AddPane { prompt: Some("my diagnosis".into()), ..Default::default() });
@@ -1518,7 +1529,7 @@ mod tests {
     #[test]
     fn panes_add_and_remove() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let a = s.add_pane("shell", AddPane::default());
         let b = s.add_pane("shell", AddPane::default());
         assert_eq!(s.focused_pane_id.as_ref(), Some(&b));
@@ -1540,7 +1551,7 @@ mod tests {
     #[test]
     fn focus_pane_switches_to_panes_workspace() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let ws_a = s.active_workspace_id.clone();
         let pane_a = s.add_pane("claude", AddPane::default());
         let ws_b = s.create_workspace("other", "/tmp/other");
@@ -1627,7 +1638,7 @@ mod tests {
     #[test]
     fn headless_pane_excluded_from_layouts_and_does_not_steal_focus_or_unzoom() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let tiled = s.add_pane("claude", AddPane::default());
         s.active_mut().unwrap().zoomed_pane_id = Some(tiled.clone());
         s.set_view(View::Home);
@@ -1648,7 +1659,7 @@ mod tests {
     #[test]
     fn headless_only_workspace_has_empty_layout_and_overview() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         s.set_view(View::Archive);
         let sub = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
         assert!(s.pane(&sub).unwrap().headless);
@@ -1694,7 +1705,7 @@ mod tests {
     #[test]
     fn pop_out_fold_back_archive_and_remove_headless() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let t1 = s.add_pane("claude", AddPane::default());
         let sub = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
 
@@ -1736,7 +1747,7 @@ mod tests {
     #[test]
     fn ordered_panes_is_tiled_then_headless_then_archived() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let t1 = s.add_pane("claude", AddPane::default());
         let h1 = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
         let arch = s.add_pane("codex", AddPane::default());
@@ -1751,7 +1762,7 @@ mod tests {
     #[test]
     fn thread_grouping_and_sub_threads_as_panes_preferences() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         assert_eq!(ThreadGrouping::read(&s), ThreadGrouping::Lifecycle);
         assert!(!s.open_sub_threads_as_panes());
 
@@ -1784,7 +1795,7 @@ mod tests {
     #[test]
     fn no_project_workspace_and_rename_workspace() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let main_id = s.workspaces[0].id.clone();
         s.rename_workspace(&main_id, "  my   project  ");
         assert_eq!(s.workspaces[0].name, "my project");
@@ -1797,10 +1808,53 @@ mod tests {
         s.rename_workspace(&np, "hacked");
         assert_eq!(s.workspaces.iter().find(|w| w.is_no_project()).unwrap().name, NO_PROJECT_LABEL);
 
-        // Removing the only user workspace recreates "home" and never activates no-project.
+        // Removing the only user workspace leaves none (no "home" is made up) and never
+        // activates no-project, which stays hidden.
         s.remove_workspace(&main_id);
-        assert_ne!(s.active_workspace_id, NO_PROJECT_WORKSPACE_ID);
-        assert!(s.active().unwrap().is_user_workspace());
+        assert!(s.active().is_none());
+        assert!(s.workspaces.iter().all(|w| !w.is_user_workspace()));
+        assert!(s.workspaces.iter().any(|w| w.is_no_project()));
+        assert!(s.focused_pane_id.is_none());
+    }
+
+    #[test]
+    fn no_workspace_is_made_up_and_a_pane_without_one_makes_home_on_demand() {
+        // A first launch.
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        assert!(s.workspaces.is_empty() && s.active().is_none() && s.active_workspace_id.is_empty());
+        // It survives a restart as nothing, too.
+        let mut back = AppState::new();
+        back.hydrate(s.snapshot());
+        assert!(back.workspaces.is_empty() && back.active().is_none());
+        // "No project" threads work without any workspace.
+        let np = back.ensure_no_project_workspace();
+        let chore = back.add_pane("winfer", AddPane { workspace_id: Some(np), headless: true, ..Default::default() });
+        assert!(back.pane(&chore).is_some());
+        assert!(back.workspaces.iter().all(|w| !w.is_user_workspace()), "still no workspace of the user's");
+        // Only a pane asked for with nowhere to run opens `~` as a workspace.
+        let shell = back.add_pane("shell", AddPane::default());
+        assert!(back.pane(&shell).is_some());
+        let home = back.active().expect("home made for it");
+        assert_eq!((home.name.as_str(), home.root_dir.as_str()), ("home", "~"));
+        // Closing the last workspace and restarting leaves none again.
+        let id = back.active_workspace_id.clone();
+        back.remove_workspace(&id);
+        let mut again = AppState::new();
+        again.hydrate(back.snapshot());
+        assert!(again.workspaces.iter().all(|w| !w.is_user_workspace()) && again.active().is_none());
+        assert!(again.workspaces.iter().any(|w| w.is_no_project()), "its chores stay");
+    }
+
+    #[test]
+    fn a_saved_home_workspace_stays_and_only_no_project_saved_leaves_none() {
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({ "workspaces": [{ "id": "w-home", "name": "home", "rootDir": "~", "panes": [] }], "ui": null }));
+        assert_eq!(s.active_workspace_id, "w-home", "a workspace the user has is kept");
+        let mut only_np = AppState::new();
+        only_np.hydrate(serde_json::json!({ "workspaces": [{ "id": NO_PROJECT_WORKSPACE_ID, "name": "x", "rootDir": "~", "panes": [] }], "ui": null }));
+        assert!(only_np.active().is_none() && only_np.focused_pane_id.is_none());
+        assert!(only_np.workspaces.iter().all(|w| !w.is_user_workspace()));
     }
 
     #[test]
@@ -1834,10 +1888,8 @@ mod tests {
             }
         }));
 
-        // A real local user workspace must be created and made active (not no-project or remote).
-        assert_ne!(s.active_workspace_id, NO_PROJECT_WORKSPACE_ID);
-        assert_ne!(s.active_workspace_id, "rws-1");
-        assert!(s.active().unwrap().is_user_workspace());
+        // No workspace is made up for it; no-project and remote ones are never active.
+        assert!(s.active().is_none());
         assert!(!s.expanded_workspaces.contains(&NO_PROJECT_WORKSPACE_ID.to_string()));
 
         // No-project metadata is normalized and its pane survives.
@@ -1926,7 +1978,7 @@ mod tests {
     #[test]
     fn popped_out_panes_track_pop_out_and_fold_back() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let sub = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
         assert!(s.popped_out_panes.is_empty());
 

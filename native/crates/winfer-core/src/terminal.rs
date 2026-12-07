@@ -923,7 +923,7 @@ mod tests {
     #[test]
     fn no_project_panes_never_inherit_global_auto_approve() {
         let mut s = crate::model::AppState::new();
-        s.hydrate(json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         s.auto_approve = vec!["claude".into(), "winfer".into(), "codex".into()];
         let ws_id = s.workspaces[0].id.clone();
         let np_id = s.ensure_no_project_workspace();

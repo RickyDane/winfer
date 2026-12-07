@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn no_project_empty_chore_uses_home_dir_without_worktree_or_prompt_and_persists() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let main_ws = s.workspaces[0].id.clone();
         s.workspaces[0].name = "winfer".into();
         let before_user_count = s.workspaces.iter().filter(|w| w.is_user_workspace()).count();
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn default_target_prefers_explicit_choice_then_active_workspace() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let ws1 = s.workspaces[0].id.clone();
         let ws2 = s.create_workspace("MARGO", "/tmp/margo");
         s.set_active_workspace(&ws1);
@@ -961,7 +961,7 @@ mod tests {
     #[test]
     fn resolve_target_for_workspace_respects_worktree_default_and_override() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let ws1 = s.workspaces[0].id.clone();
         s.workspaces[0].name = "winfer".into();
         s.workspaces[0].use_worktrees = true;
@@ -988,7 +988,7 @@ mod tests {
     #[test]
     fn open_folder_reuses_existing_workspace_and_creates_only_when_new() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let before = s.workspaces.iter().filter(|w| w.is_user_workspace()).count();
 
         let (id1, name1) = find_or_create_workspace_for_folder(&mut s, "/tmp/demo-project");

@@ -2385,7 +2385,7 @@ mod tests {
     #[test]
     fn archived_pane_filter_respects_query_and_workspace_chip() {
         let mut s = AppState::new();
-        s.hydrate(json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let ws1 = s.workspaces[0].id.clone();
         s.workspaces[0].name = "winfer".into();
         let ws2 = s.create_workspace("MARGO", "/tmp/margo");

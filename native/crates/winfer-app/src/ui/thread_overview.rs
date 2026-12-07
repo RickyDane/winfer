@@ -1514,7 +1514,7 @@ mod tests {
 
     fn make_state() -> (AppState, String) {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let ws = s.workspaces[0].id.clone();
         s.workspaces[0].name = "winfer".into();
         (s, ws)
@@ -1748,7 +1748,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn archived_light_thread_leaves_overview_until_restored() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let ws = s.active_workspace_id.clone();
         let p_main = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), headless: true, ..Default::default() });
         let p_sub = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), headless: true, ..Default::default() });

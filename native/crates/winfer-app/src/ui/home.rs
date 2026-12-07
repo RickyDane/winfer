@@ -3589,7 +3589,7 @@ mod tests {
         use super::{navigates, scope_to_workspace};
         use winfer_core::model::{AddPane, AppState, View};
         let mut s = AppState::new();
-        s.hydrate(json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let mine = s.active_workspace_id.clone();
         let other = s.create_workspace("other", "/tmp/other");
         s.set_active_workspace(&mine);

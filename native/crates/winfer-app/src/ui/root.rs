@@ -1540,7 +1540,8 @@ impl Root {
         // Only on gaps between controls: over a button it would take the click for a title bar drag.
         let drag = || div().flex_1().h_full().when(cfg!(target_os = "windows"), |d| d.window_control_area(WindowControlArea::Drag));
         let s = self.state.read(cx);
-        let name: SharedString = s.active().map_or(String::new(), |w| w.name.clone()).into();
+        // With no workspace open the tab is just the welcome screen.
+        let name: SharedString = s.active().map_or("Workspace".to_string(), |w| w.name.clone()).into();
         let view = s.view();
         let live_on = self.voice_on();
         let all: Vec<&Pane> = s.all_panes().collect();
