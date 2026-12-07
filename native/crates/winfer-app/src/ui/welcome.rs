@@ -6,10 +6,10 @@ use super::dialogs::ModelInfo as ProviderModelInfo;
 use super::*;
 use crate::code::names::{backend_of, model_name};
 use crate::code::protocol::Mode;
-use crate::model::AddPane;
+use crate::model::{AddPane, AppState};
 use crate::ui::code_view::{pill, tip};
 use super::home::FirstMessage;
-use super::new_thread::{other_harnesses_label, split_harnesses};
+use super::new_thread::{TargetChoice, RemoteTarget, default_target, effective_mode, find_or_create_workspace_for_folder, other_harnesses_label, resolve_target, split_harnesses, target_label, target_mark};
 use crate::ui::code_pickers::{effort_glyph, effort_hint, effort_label, effort_levels, mark};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -20,6 +20,7 @@ enum WelcomePicker {
     Model,
     Effort,
     Mode,
+    Target,
 }
 
 #[derive(Clone, Debug)]
@@ -59,8 +60,15 @@ pub(super) struct WelcomeUi {
     /// Whether the user opened or closed "Other harnesses" (`None` = open only when one of
     /// them is selected).
     show_others: Option<bool>,
-    /// Permission mode picked for the new winfer code session (`None` = the saved default).
-    mode: Option<Mode>,
+    /// Permission mode picked for the new winfer code session (`None` = the saved default), and
+    /// whether it was picked for "No project": a mode picked for a project never carries there.
+    mode: Option<(Mode, bool)>,
+    /// The project picked in the composer, with the workspace the screen showed then (`None`:
+    /// that workspace itself).
+    target: Option<(String, TargetChoice)>,
+    /// The highlighted row of the open project menu (the one past the targets: "Open folder…").
+    target_cursor: usize,
+    target_focus: Option<FocusHandle>,
     /// The mode a new winfer code session starts in when none is picked (harness config).
     pub(super) default_mode: Option<Mode>,
 }
@@ -71,6 +79,76 @@ pub(super) const HARNESS_BACKENDS: [&str; 7] = ["claude", "codex", "agy", "curso
 /// (what `AppState::add_pane` passes as `--model`), else for winfer code its own config default.
 pub(super) fn default_model(provider: &str, agent_models: &std::collections::HashMap<String, String>, harness_model: Option<&str>) -> Option<String> {
     agent_models.get(provider).cloned().or_else(|| (provider == "winfer").then(|| harness_model.map(str::to_string)).flatten())
+}
+
+/// What the welcome screen starts in: the project picked while it shows this workspace, else the
+/// workspace itself.
+fn welcome_target_of(state: &AppState, picked: Option<&(String, TargetChoice)>, remotes: &[RemoteTarget]) -> TargetChoice {
+    let shown = state.active_workspace_id.as_str();
+    if let Some((on, choice)) = picked
+        && on == shown
+        && !matches!(choice, TargetChoice::Workspace(id) if !state.workspaces.iter().any(|w| w.id == *id))
+    {
+        return choice.clone();
+    }
+    match state.active() {
+        // Another machine's workspace that can't be reached stays what's shown.
+        Some(w) if w.remote.is_some() => match default_target(state, Some(&w.id), remotes) {
+            remote @ TargetChoice::Remote(_) => remote,
+            _ => TargetChoice::Workspace(w.id.clone()),
+        },
+        _ => default_target(state, Some(shown), remotes),
+    }
+}
+
+/// The permission mode a session started from here really gets.
+fn welcome_mode_for(target: &TargetChoice, picked: Option<(Mode, bool)>, default_mode: Option<Mode>) -> Mode {
+    let no_project = *target == TargetChoice::NoProject;
+    effective_mode(target, picked.filter(|(_, for_no_project)| *for_no_project == no_project).map(|p| p.0), default_mode)
+}
+
+/// A chosen folder's workspace (reused or added), without leaving the screen shown.
+fn add_folder_keeping_view(state: &mut AppState, path: &str) -> String {
+    let (shown, focused) = (state.active_workspace_id.clone(), state.focused_pane_id.clone());
+    let (id, _) = find_or_create_workspace_for_folder(state, path);
+    state.active_workspace_id = shown;
+    state.focused_pane_id = focused;
+    id
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MenuKey {
+    Move(usize),
+    Pick(usize),
+    Close,
+}
+
+/// A key in the open project menu of `len` rows.
+fn menu_key(key: &str, shift: bool, cursor: usize, len: usize) -> Option<MenuKey> {
+    let len = len.max(1);
+    match key {
+        "down" => Some(MenuKey::Move((cursor + 1) % len)),
+        "up" => Some(MenuKey::Move((cursor + len - 1) % len)),
+        "tab" => Some(MenuKey::Move(if shift { (cursor + len - 1) % len } else { (cursor + 1) % len })),
+        "enter" | "space" => Some(MenuKey::Pick(cursor.min(len - 1))),
+        "escape" => Some(MenuKey::Close),
+        _ => None,
+    }
+}
+
+fn welcome_heading(target: &TargetChoice, name: &str) -> String {
+    match target {
+        TargetChoice::NoProject => "What should agents do, without a project?".to_string(),
+        _ => format!("What should agents do in {name}?"),
+    }
+}
+
+fn welcome_blurb(target: &TargetChoice) -> String {
+    match target {
+        TargetChoice::Workspace(_) => "One line starts an agent in its own worktree. Or pick an agent below.".to_string(),
+        TargetChoice::NoProject => "One line starts an agent in your home folder, without a worktree.".to_string(),
+        TargetChoice::Remote(r) => format!("One line starts WinferCode on {}.", r.machine),
+    }
 }
 
 /// Whether the other harnesses are listed. Without WinferCode they're all there is.
@@ -172,6 +250,10 @@ impl Root {
     }
 
     pub(super) fn welcome_provider(&self, cx: &App) -> String {
+        // Another machine's threads run WinferCode there.
+        if matches!(self.welcome_target(cx), TargetChoice::Remote(_)) {
+            return "winfer".to_string();
+        }
         let s = self.state.read(cx);
         if let Some(p) = &self.welcome.provider {
             if s.providers.iter().any(|x| x.id == *p && x.installed) {
@@ -273,7 +355,7 @@ impl Root {
 
     /// Attaches clipboard images to the task box. Returns `true` if any were attached (so the text isn't pasted too).
     pub(super) fn paste_welcome_images(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.welcome_provider(cx) != "winfer" {
+        if self.welcome_provider(cx) != "winfer" || matches!(self.welcome_target(cx), TargetChoice::Remote(_)) {
             return false;
         }
         let Some(item) = cx.read_from_clipboard() else { return false };
@@ -312,42 +394,155 @@ impl Root {
         .detach();
     }
 
-    fn welcome_mode(&self) -> Mode {
-        self.welcome.mode.or(self.welcome.default_mode).unwrap_or_default()
+    fn welcome_target(&self, cx: &App) -> TargetChoice {
+        welcome_target_of(self.state.read(cx), self.welcome.target.as_ref(), &self.online_remote_targets())
     }
 
-    /// Starts the selected backend on what's typed in the task box with the chosen model and effort.
-    fn start_welcome_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let provider = self.welcome_provider(cx);
-        let task = self.welcome.input.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
-        let model = self.welcome.model.clone();
-        let effort = self.welcome.effort.clone().filter(|e| !e.is_empty() && e != "default");
+    fn welcome_mode(&self, cx: &App) -> Mode {
+        welcome_mode_for(&self.welcome_target(cx), self.welcome.mode, self.welcome.default_mode)
+    }
+
+    fn set_welcome_target(&mut self, target: TargetChoice, cx: &mut Context<Self>) {
+        let shown = self.state.read(cx).active_workspace_id.clone();
+        self.welcome.target = Some((shown, target));
+        cx.notify();
+    }
+
+    fn open_welcome_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.welcome_target(cx);
+        self.welcome.target_cursor = self.all_new_thread_targets(cx).iter().position(|t| *t == current).unwrap_or(0);
+        self.welcome.open = Some(WelcomePicker::Target);
+        let focus = self.welcome.target_focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_welcome_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.welcome.open = None;
+        if let Some(input) = self.welcome.input.clone() {
+            input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Row `index` of the project menu: a target, or past them "Open folder…".
+    fn pick_welcome_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.all_new_thread_targets(cx).get(index).cloned();
+        self.close_welcome_targets(window, cx);
+        match target {
+            Some(target) => self.set_welcome_target(target, cx),
+            None => self.pick_folder(window, cx, |this, path, _, cx| {
+                let mut id = None;
+                this.update_state(cx, |s| id = Some(add_folder_keeping_view(s, &path)));
+                if let Some(id) = id {
+                    this.set_welcome_target(TargetChoice::Workspace(id), cx);
+                }
+            }),
+        }
+    }
+
+    /// Mod+P on the welcome screen opens the project menu; arrows, Enter and Esc work in it.
+    pub(super) fn welcome_target_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.welcome_showing(cx) {
+            return false;
+        }
+        let (key, m) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
+        let primary = if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform };
+        let open = self.welcome.open == Some(WelcomePicker::Target);
+        if primary && !m.alt && !m.shift && key == "p" {
+            if open {
+                self.close_welcome_targets(window, cx);
+            } else {
+                self.open_welcome_targets(window, cx);
+            }
+            return true;
+        }
+        if !open || primary || m.alt {
+            return false;
+        }
+        let rows = self.all_new_thread_targets(cx).len() + 1;
+        match menu_key(key, m.shift, self.welcome.target_cursor, rows) {
+            Some(MenuKey::Move(to)) => {
+                self.welcome.target_cursor = to;
+                cx.notify();
+            }
+            Some(MenuKey::Pick(row)) => self.pick_welcome_row(row, window, cx),
+            Some(MenuKey::Close) => self.close_welcome_targets(window, cx),
+            None => return false,
+        }
+        true
+    }
+
+    fn clear_welcome_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(input) = self.welcome.input.clone() {
             input.update(cx, |i, cx| i.set_value("", window, cx));
         }
-        let prompt = (!task.is_empty()).then_some(task);
+        self.welcome.attachments.clear();
+        self.welcome.target = None;
+    }
+
+    /// Starts the selected backend, in the selected project, on what's typed in the task box with
+    /// the chosen model and effort.
+    fn start_welcome_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.welcome_target(cx);
+        let provider = self.welcome_provider(cx);
+        let task = self.welcome.input.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+        self.welcome.open = None;
+        // The workspace the screen shows (a mirrored one too), as opposed to another target.
+        let shown = self.state.read(cx).active().filter(|w| target == TargetChoice::Workspace(w.id.clone())).map(|w| (w.id.clone(), w.name.clone()));
+        if let TargetChoice::Remote(remote) = &target {
+            if !self.welcome.attachments.is_empty() {
+                self.toast("Remove the attachments first: a thread on another machine can't take them.", cx);
+                return;
+            }
+            match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, "winfer", &task, None, None, cx) {
+                Ok(started) => {
+                    self.clear_welcome_draft(window, cx);
+                    self.focused_view = None;
+                    self.thread_ui.pending_code_focus = Some(started.id.clone());
+                    self.home_drill(&started.id, Some(None), cx);
+                }
+                Err(err) => self.toast(err, cx),
+            }
+            return;
+        }
+        let model = self.welcome.model.clone();
+        let effort = self.welcome.effort.clone().filter(|e| !e.is_empty() && e != "default");
+        let prompt = (!task.is_empty()).then(|| task.clone());
         // Only winfer code sessions can take files with their first message and run in a mode.
-        let attachments: Vec<_> = std::mem::take(&mut self.welcome.attachments).into_iter().map(|(a, _)| a).filter(|_| provider == "winfer").collect();
-        let mode = (provider == "winfer").then(|| self.welcome_mode().id().to_string());
+        let attachments: Vec<_> = self.welcome.attachments.iter().map(|(a, _)| a.clone()).filter(|_| provider == "winfer").collect();
+        let mode = (provider == "winfer").then(|| self.welcome_mode(cx).id().to_string());
         let name = self.state.read(cx).provider_name(&provider);
-        // A typed prompt always starts a new light Home task (one agent), never an existing one.
-        if let Some(text) = prompt.clone() {
-            let s = self.state.read(cx);
-            if let Some(ws) = s.active() {
-                let (ws_id, ws_name) = (ws.id.clone(), ws.name.clone());
+        // Anything typed, or another target, starts a new thread of the user's own; an empty box
+        // on the shown workspace just opens the agent there.
+        if prompt.is_some() || shown.is_none() {
+            let place = match &shown {
+                Some((id, ws_name)) => Some((id.clone(), ws_name.clone(), Some(true))),
+                None => {
+                    let mut resolved = None;
+                    self.update_state(cx, |s| resolved = Some(resolve_target(s, &target, Some(true))));
+                    resolved.map(|r| (r.ws_id, r.ws_name, r.worktree))
+                }
+            };
+            if let Some((ws_id, ws_name, worktree)) = place {
                 let first = FirstMessage { attachments: attachments.clone(), mode: mode.clone() };
-                match self.start_welcome_light_task(&ws_id, &ws_name, &provider, &text, model.clone(), effort.clone(), first, cx) {
-                    Ok((task, pane)) => {
-                        if self.state.read(cx).pane(&pane).is_some_and(|p| p.headless) {
-                            self.home_drill(&task.id, Some(Some(pane)), cx);
+                match self.start_direct_light_task(&ws_id, &ws_name, &provider, &task, worktree, model.clone(), effort.clone(), first, cx) {
+                    Ok((started, pane)) => {
+                        self.clear_welcome_draft(window, cx);
+                        if shown.is_none() {
+                            self.focus_new_thread(&started.id, &pane, &provider, window, cx);
+                        } else if self.state.read(cx).pane(&pane).is_some_and(|p| p.headless) {
+                            self.home_drill(&started.id, Some(Some(pane)), cx);
                         }
                         return;
                     }
+                    // The draft stays: nothing was started where the user wanted it.
+                    Err(err) if shown.is_none() => return self.toast(err, cx),
                     Err(err) => eprintln!("welcome task not started, opening a plain pane: {err}"),
                 }
             }
         }
+        self.clear_welcome_draft(window, cx);
         self.update_state(cx, |s| {
             s.add_pane(&provider, AddPane { prompt, attachments, model, effort, mode, ..Default::default() });
             let ws = s.active_workspace_id.clone();
@@ -361,7 +556,9 @@ impl Root {
         self.ensure_welcome_models(&selected_provider, cx);
         let (models, models_loading) = self.welcome_models_for(&selected_provider);
         let s = self.state.read(cx);
-        let workspace = s.active().map(|w| w.name.clone()).unwrap_or_else(|| "this workspace".into());
+        let target = welcome_target_of(s, self.welcome.target.as_ref(), &self.online_remote_targets());
+        let remote = matches!(target, TargetChoice::Remote(_));
+        let target_name = target_label(s, &target);
         let selected_name = s.provider_name(&selected_provider);
         let provider_supports_model = s.providers.iter().any(|p| p.id == selected_provider && p.model_arg.is_some());
         let harness_model = self.welcome.harness_defaults.as_ref().and_then(|(m, _)| m.as_deref());
@@ -396,8 +593,9 @@ impl Root {
             .unwrap_or("default")
             .to_string();
 
-        let show_model_picker = provider_supports_model || !models.is_empty();
-        let show_effort_picker = !efforts.is_empty();
+        // A thread on another machine takes no model, effort, mode or files from here.
+        let show_model_picker = !remote && (provider_supports_model || !models.is_empty());
+        let show_effort_picker = !remote && !efforts.is_empty();
         let open = self.welcome.open;
 
         // Model popover dropdown
@@ -502,8 +700,8 @@ impl Root {
             deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1p5().child(panel))).with_priority(10)
         });
 
-        let is_winfer = selected_provider == "winfer";
-        let mode = self.welcome_mode();
+        let is_winfer = selected_provider == "winfer" && !remote;
+        let mode = self.welcome_mode(cx);
         let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.muted };
         let mode_popover = (open == Some(WelcomePicker::Mode) && is_winfer).then(|| {
             let mut list = div().p_2().flex().flex_col().gap_0p5();
@@ -513,7 +711,8 @@ impl Root {
                     .when(on, |d| d.bg(Hsla { a: 0.12, ..c.accent }))
                     .when(!on, |d| d.hover(move |d| d.bg(c.hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.welcome.mode = Some(m);
+                        let no_project = this.welcome_target(cx) == TargetChoice::NoProject;
+                        this.welcome.mode = Some((m, no_project));
                         this.welcome.open = None;
                         cx.notify();
                     }))
@@ -547,8 +746,48 @@ impl Root {
                     })),
             )
         });
-        let picker_row = (is_winfer || show_model_picker || show_effort_picker).then(|| {
+        let target_menu = (open == Some(WelcomePicker::Target)).then(|| {
+            let targets = self.all_new_thread_targets(cx);
+            let cursor = self.welcome.target_cursor;
+            let mut list = div().id("welcome-target-list").flex().flex_col().gap_px().max_h(px(280.0)).overflow_y_scroll().p_1p5();
+            let row = |i: usize, glyph: AnyElement, label: String, on: bool, cx: &mut Context<Self>| {
+                div().id(("wt-opt", i)).flex().items_center().gap_2().h(px(30.0)).flex_shrink_0().px_2p5().rounded_md().cursor_pointer().text_size(px(12.5))
+                    .when(i == cursor, |d| d.bg(c.hover).text_color(c.fg))
+                    .when(i != cursor, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick_welcome_row(i, window, cx)))
+                    .child(div().w(px(16.0)).flex_shrink_0().flex().justify_center().child(glyph))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(on, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent)))
+            };
+            for (i, choice) in targets.iter().enumerate() {
+                let label = target_label(self.state.read(cx), choice);
+                list = list.child(row(i, target_mark(choice, &label, c.subtle), label, *choice == target, cx));
+            }
+            list = list.child(row(targets.len(), Icon::new(IconName::FolderOpen).size(px(12.5)).text_color(c.subtle).into_any_element(), "Open folder…".to_string(), false, cx));
+            let focus = self.welcome.target_focus.get_or_insert_with(|| cx.focus_handle()).clone();
+            let panel = div().id("welcome-target-pop").track_focus(&focus).w(px(270.0)).rounded_xl().bg(c.raised).shadow_lg().occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(list);
+            deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1p5().child(panel))).with_priority(10)
+        });
+        let target_btn = div().relative().flex_shrink_0().children(target_menu).child(
+            pill(c, "welcome-target-btn", Some(target_mark(&target, &target_name, c.muted)), Some(SharedString::from(target_name.clone())), 26.0)
+                .max_w(px(200.0))
+                .tooltip(tip(if cfg!(target_os = "macos") { "Project (⌘P)" } else { "Project (Ctrl+P)" }))
+                .when(open == Some(WelcomePicker::Target), |d| d.bg(c.hover).text_color(c.fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.welcome.open == Some(WelcomePicker::Target) {
+                        this.close_welcome_targets(window, cx);
+                    } else {
+                        this.open_welcome_targets(window, cx);
+                    }
+                }))
+                .child(Icon::new(IconName::ChevronDown).size(px(11.0)).text_color(c.subtle)),
+        );
+        let picker_row = Some({
             div().flex().items_center().gap_1p5().px_2p5().pt_1p5().pb(px(1.0))
+                .child(target_btn)
                 .children(attach_btn)
                 .children(mode_btn)
                 .when(show_model_picker, |d| {
@@ -655,7 +894,7 @@ impl Root {
             .on_click(cx.listener(|this, _, window, cx| this.start_welcome_task(window, cx)));
 
         let task = div().id("welcome-task").w_full().flex().flex_col().rounded_xl().bg(c.raised).shadow(card_shadow.clone()).border_1().border_color(c.edge)
-            .when(selected_provider == "winfer", |d| {
+            .when(selected_provider == "winfer" && !remote, |d| {
                 d.drag_over::<ExternalPaths>(move |d, _, _, _| d.border_color(c.accent))
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                         this.attach_welcome_paths(paths.paths(), cx);
@@ -704,6 +943,8 @@ impl Root {
 
         let has_winfer = winfer.is_some();
         let expanded = others_open(self.welcome.show_others, &selected_provider, has_winfer);
+        let (winfer, other_agents, missing) = if remote { (None, Vec::new(), 0) } else { (winfer, other_agents, missing) };
+        let expanded = expanded && !remote;
         let picks = winfer.map(|(id, name)| {
             let btn = harness_btn(id, name, true, cx);
             // Paint the badge as a sibling after `btn` so `btn`'s border doesn't draw over it.
@@ -749,8 +990,8 @@ impl Root {
             .child(
                 div().w(px(620.0)).max_w(relative(0.92)).flex().flex_col().items_center().gap_5()
                     .child(div().flex().flex_col().items_center().gap_1()
-                        .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("What should agents do in {workspace}?")))
-                        .child(div().text_size(px(13.0)).text_color(c.muted).child("One line starts an agent in its own worktree. Or pick an agent below.")))
+                        .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(welcome_heading(&target, &target_name)))
+                        .child(div().text_size(px(13.0)).text_color(c.muted).child(welcome_blurb(&target))))
                     .child(task)
                     .child(div().flex().flex_col().items_center().gap_3().w_full().children(picks).children(others)),
             )
@@ -759,7 +1000,74 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{other_harnesses_label, others_open};
+    use super::{AppState, MenuKey, Mode, RemoteTarget, TargetChoice, add_folder_keeping_view, menu_key, other_harnesses_label, others_open, welcome_heading, welcome_mode_for, welcome_target_of};
+    use crate::model::{NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID};
+
+    fn two_workspaces() -> (AppState, String, String) {
+        let mut s = AppState::default();
+        let a = s.create_workspace("api", "/tmp/winfer-welcome-api");
+        let b = s.create_workspace("web", "/tmp/winfer-welcome-web");
+        s.active_workspace_id = a.clone();
+        (s, a, b)
+    }
+
+    #[test]
+    fn the_target_defaults_to_the_shown_workspace_and_follows_the_pick_only_there() {
+        let (mut s, a, b) = two_workspaces();
+        assert_eq!(welcome_target_of(&s, None, &[]), TargetChoice::Workspace(a.clone()));
+        let picked = (a.clone(), TargetChoice::Workspace(b.clone()));
+        assert_eq!(welcome_target_of(&s, Some(&picked), &[]), TargetChoice::Workspace(b.clone()));
+        let none = (a.clone(), TargetChoice::NoProject);
+        assert_eq!(welcome_target_of(&s, Some(&none), &[]), TargetChoice::NoProject);
+        let remote = RemoteTarget { peer: "p".into(), machine: "mac".into(), workspace_id: "w".into(), workspace_name: "core".into() };
+        let far = (a.clone(), TargetChoice::Remote(remote.clone()));
+        assert_eq!(welcome_target_of(&s, Some(&far), &[]), TargetChoice::Remote(remote), "gone offline: starting says so");
+        // Another workspace's screen starts from that workspace again.
+        s.active_workspace_id = b.clone();
+        assert_eq!(welcome_target_of(&s, Some(&none), &[]), TargetChoice::Workspace(b.clone()));
+        // A picked workspace that was removed falls back to the shown one.
+        let gone = (b.clone(), TargetChoice::Workspace("gone".into()));
+        assert_eq!(welcome_target_of(&s, Some(&gone), &[]), TargetChoice::Workspace(b));
+        let np = s.ensure_no_project_workspace();
+        assert_eq!(np, NO_PROJECT_WORKSPACE_ID);
+        s.active_workspace_id = np;
+        assert_eq!(welcome_target_of(&s, None, &[]), TargetChoice::NoProject);
+        assert!(!welcome_heading(&TargetChoice::NoProject, NO_PROJECT_LABEL).contains(NO_PROJECT_LABEL));
+    }
+
+    #[test]
+    fn no_project_never_inherits_a_default_or_a_projects_yolo() {
+        let project = TargetChoice::Workspace("a".into());
+        let yolo = Some(Mode::Yolo);
+        assert_eq!(welcome_mode_for(&TargetChoice::NoProject, None, yolo), Mode::Ask);
+        assert_eq!(welcome_mode_for(&TargetChoice::NoProject, Some((Mode::Yolo, false)), yolo), Mode::Ask);
+        assert_eq!(welcome_mode_for(&TargetChoice::NoProject, Some((Mode::Yolo, true)), None), Mode::Yolo, "picked for it");
+        assert_eq!(welcome_mode_for(&project, None, yolo), Mode::Yolo);
+        assert_eq!(welcome_mode_for(&project, Some((Mode::Ask, true)), yolo), Mode::Yolo);
+        assert_eq!(welcome_mode_for(&project, Some((Mode::Ask, false)), yolo), Mode::Ask);
+    }
+
+    #[test]
+    fn opening_a_known_folder_reuses_it_and_the_screen_stays() {
+        let (mut s, a, b) = two_workspaces();
+        let before = s.workspaces.len();
+        assert_eq!(add_folder_keeping_view(&mut s, "/tmp/winfer-welcome-web/"), b);
+        assert_eq!(s.workspaces.len(), before);
+        let new = add_folder_keeping_view(&mut s, "/tmp/winfer-welcome-docs");
+        assert_eq!(s.workspaces.len(), before + 1);
+        assert_ne!(new, a);
+        assert_eq!(s.active_workspace_id, a);
+    }
+
+    #[test]
+    fn the_project_menu_takes_the_keyboard() {
+        assert_eq!(menu_key("down", false, 2, 3), Some(MenuKey::Move(0)));
+        assert_eq!(menu_key("up", false, 0, 3), Some(MenuKey::Move(2)));
+        assert_eq!(menu_key("tab", true, 1, 3), Some(MenuKey::Move(0)));
+        assert_eq!(menu_key("enter", false, 5, 3), Some(MenuKey::Pick(2)));
+        assert_eq!(menu_key("escape", false, 0, 3), Some(MenuKey::Close));
+        assert_eq!(menu_key("a", false, 0, 3), None);
+    }
 
     #[test]
     fn other_harnesses_stay_folded_unless_one_is_picked_or_winfer_is_missing() {

@@ -79,6 +79,24 @@ pub fn default_target(state: &AppState, preferred: Option<&str>, remotes: &[Remo
     TargetChoice::NoProject
 }
 
+/// A target's name as the pickers show it.
+pub(super) fn target_label(state: &AppState, choice: &TargetChoice) -> String {
+    match choice {
+        TargetChoice::Workspace(id) => state.workspaces.iter().find(|w| w.id == *id).map_or_else(|| "Workspace".to_string(), |w| w.name.clone()),
+        TargetChoice::Remote(r) => format!("{}/{}", r.machine, r.workspace_name),
+        TargetChoice::NoProject => NO_PROJECT_LABEL.to_string(),
+    }
+}
+
+/// A target's small leading mark: a workspace's monogram, else an icon.
+pub(super) fn target_mark(choice: &TargetChoice, label: &str, color: Hsla) -> AnyElement {
+    match choice {
+        TargetChoice::Workspace(_) => monogram_tile(label).size(px(16.0)).rounded(px(4.0)).text_size(px(8.5)).line_height(px(16.0)).into_any_element(),
+        TargetChoice::Remote(_) => Icon::new(IconName::Server).size(px(12.5)).text_color(color).into_any_element(),
+        TargetChoice::NoProject => Icon::new(IconName::Sparkles).size(px(12.5)).text_color(color).into_any_element(),
+    }
+}
+
 /// Resolves the WinferCode permission mode for a new thread.
 /// `"No project"` chores run directly in `~` without a git worktree, so they never silently
 /// inherit a global `default_mode` (e.g. `Yolo` or `AutoEdit`) and default safely to `Mode::Ask`.
@@ -218,7 +236,7 @@ pub fn cycle_target(targets: &[TargetChoice], current: &TargetChoice, delta: isi
 }
 
 impl Root {
-    fn online_remote_targets(&self) -> Vec<RemoteTarget> {
+    pub(super) fn online_remote_targets(&self) -> Vec<RemoteTarget> {
         let Some(connect) = crate::connect::get() else { return Vec::new() };
         let mut out = Vec::new();
         for peer in connect.status().peers {
@@ -244,7 +262,7 @@ impl Root {
         out
     }
 
-    fn all_new_thread_targets(&self, cx: &App) -> Vec<TargetChoice> {
+    pub(super) fn all_new_thread_targets(&self, cx: &App) -> Vec<TargetChoice> {
         let mut out: Vec<TargetChoice> = self
             .state
             .read(cx)
@@ -343,19 +361,7 @@ impl Root {
         match self.start_direct_light_task(&target.ws_id, &target.ws_name, &provider, "", target.worktree, None, None, first, cx) {
             Ok((task, pane)) => {
                 self.sidebar.new_thread = None;
-                self.focused_view = None;
-                let uses_code = self.uses_code(&provider, &pane, cx);
-                if uses_code {
-                    self.thread_ui.pending_code_focus = Some(pane.clone());
-                } else {
-                    self.thread_ui.pending_terminal_focus = Some(pane.clone());
-                }
-                self.home_drill(&task.id, Some(Some(pane.clone())), cx);
-                if uses_code
-                    && let Some(view) = self.code_view(&pane, window, cx)
-                {
-                    view.update(cx, |v, cx| v.focus_composer(window, cx));
-                }
+                self.focus_new_thread(&task.id, &pane, &provider, window, cx);
             }
             Err(err) => {
                 if let Some(nt) = self.sidebar.new_thread.as_mut() {
@@ -368,6 +374,23 @@ impl Root {
         }
     }
 
+    /// Shows a just started thread with its composer (WinferCode) or terminal focused.
+    pub(super) fn focus_new_thread(&mut self, task_id: &str, pane: &str, provider: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.focused_view = None;
+        let uses_code = self.uses_code(provider, pane, cx);
+        if uses_code {
+            self.thread_ui.pending_code_focus = Some(pane.to_string());
+        } else {
+            self.thread_ui.pending_terminal_focus = Some(pane.to_string());
+        }
+        self.home_drill(task_id, Some(Some(pane.to_string())), cx);
+        if uses_code
+            && let Some(view) = self.code_view(pane, window, cx)
+        {
+            view.update(cx, |v, cx| v.focus_composer(window, cx));
+        }
+    }
+
     fn submit_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(nt) = self.sidebar.new_thread.as_ref() else { return };
         let target_choice = nt.target.clone();
@@ -376,11 +399,8 @@ impl Root {
         self.launch_new_thread(target_choice, provider, use_worktree, window, cx);
     }
 
-    /// Reuses the native folder picker (`prompt_for_paths`) to add (or reuse) a workspace for the
-    /// chosen folder and immediately start a new empty thread there. Cancelling changes nothing.
-    fn open_folder_for_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let use_worktree = self.sidebar.new_thread.as_ref().and_then(|nt| nt.use_worktree);
-        let provider = self.new_thread_provider(cx);
+    /// The native folder picker; `then` gets the chosen folder. Cancelling does nothing.
+    pub(super) fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -391,18 +411,25 @@ impl Root {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(dir) = paths.first() else { return };
             let path = dir.display().to_string();
-            let _ = this.update_in(cx, |this, window, cx| {
-                let mut ws_id = None;
-                this.update_state(cx, |s| {
-                    let (id, _) = find_or_create_workspace_for_folder(s, &path);
-                    ws_id = Some(id);
-                });
-                if let Some(id) = ws_id {
-                    this.launch_new_thread(TargetChoice::Workspace(id), provider, use_worktree, window, cx);
-                }
-            });
+            let _ = this.update_in(cx, |this, window, cx| then(this, path, window, cx));
         })
         .detach();
+    }
+
+    /// Adds (or reuses) a workspace for a chosen folder and starts a new empty thread there.
+    fn open_folder_for_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let use_worktree = self.sidebar.new_thread.as_ref().and_then(|nt| nt.use_worktree);
+        let provider = self.new_thread_provider(cx);
+        self.pick_folder(window, cx, move |this, path, window, cx| {
+            let mut ws_id = None;
+            this.update_state(cx, |s| {
+                let (id, _) = find_or_create_workspace_for_folder(s, &path);
+                ws_id = Some(id);
+            });
+            if let Some(id) = ws_id {
+                this.launch_new_thread(TargetChoice::Workspace(id), provider, use_worktree, window, cx);
+            }
+        });
     }
 
     pub(super) fn render_new_thread(&mut self, c: &Colors, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {

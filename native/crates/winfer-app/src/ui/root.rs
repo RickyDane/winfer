@@ -2258,7 +2258,7 @@ impl Render for Root {
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.note_user_activity();
-                if this.record_shortcut(event, cx) || this.paste_welcome_images_from_key(event, cx) {
+                if this.record_shortcut(event, cx) || this.paste_welcome_images_from_key(event, cx) || this.welcome_target_key(event, window, cx) {
                     cx.stop_propagation();
                 } else if this.handle_shortcut(event, window, cx) {
                     cx.stop_propagation();

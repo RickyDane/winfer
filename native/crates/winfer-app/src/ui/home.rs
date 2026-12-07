@@ -2780,10 +2780,6 @@ impl Root {
         Ok(task)
     }
 
-    pub(super) fn start_welcome_light_task(&mut self, ws_id: &str, ws_name: &str, provider: &str, prompt: &str, model: Option<String>, effort: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
-        self.start_direct_light_task(ws_id, ws_name, provider, prompt, Some(true), model, effort, first, cx)
-    }
-
     pub(super) fn task_goal(&self, id: &str) -> Option<String> {
         self.task(id).map(|t| t.goal.clone())
     }
