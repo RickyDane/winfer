@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::microcompact::{self, Format};
 use super::screenshots;
 use super::{In, LineProcess, Opts};
-use crate::harness::claude_skills::{self, LeanSkills};
+use crate::harness::claude_skills;
 use crate::harness::diff;
 use crate::harness::event::{Approval, Cmd, Decision, Ev, Events, Mode, ModelInfo, Question, Skill, TaskEv, Todo, TurnTokens, Usage, UserMsg};
 
@@ -83,15 +83,6 @@ fn mode_of(mode: &str) -> Option<Mode> {
     })
 }
 
-/// Claude Code's tools in lean mode; `Skill` comes on top when it has skills to load.
-/// TodoWrite is the plan tool of older Claude Code versions; newer ones plan with the Task* tools.
-/// AskUserQuestion's questions come to the TUI as an approval with `questions`.
-/// No ToolSearch: MCP tools come with their full definitions up front, as an MCP server's
-/// tools/list gives them, instead of only their names to be looked up first (see `run`'s
-/// ENABLE_TOOL_SEARCH, which covers the non-lean mode too).
-/// ExitPlanMode is how plan mode hands its plan over for approval; without it the agent can't leave plan mode.
-/// WebSearch and WebFetch let the agent look things up online without driving the browser panel.
-const LEAN_TOOLS: &str = "Bash,Read,Edit,Write,Grep,Glob,TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet,Agent,AskUserQuestion,ExitPlanMode,WebSearch,WebFetch";
 
 pub fn args(opts: &Opts) -> Vec<String> {
     let mut args: Vec<String> = [
@@ -122,40 +113,6 @@ pub fn args(opts: &Opts) -> Vec<String> {
     }
     if let Some(session) = &opts.resume {
         args.extend(["--resume".into(), session.clone()]);
-    }
-    if opts.lean {
-        // Only the tools a coding task needs, no user MCP servers or user-level settings (hooks,
-        // plugins) unless all skills are wanted, and a short system prompt: about 5k tokens per
-        // request instead of 26k. winfer's own MCP servers still come in through --mcp-config;
-        // project CLAUDE.md and project skills still load.
-        let picked = match &opts.skills {
-            LeanSkills::All => None,
-            LeanSkills::Only(ids) if ids.is_empty() => Some(None),
-            LeanSkills::Only(ids) => Some(claude_skills::prepare(ids)),
-        };
-        let skills = !matches!(picked, Some(None));
-        let mut tools = LEAN_TOOLS.to_string();
-        if skills {
-            tools.push_str(",Skill");
-        }
-        if opts.ultracode {
-            // Ultracode drives Claude Code's dynamic Workflow tool (and TaskStop to manage runs).
-            tools.push_str(",Workflow,TaskStop");
-        }
-        args.extend([
-            "--tools".into(),
-            tools,
-            "--strict-mcp-config".into(),
-            "--setting-sources".into(),
-            if picked.is_none() { "user,project,local" } else { "project,local" }.into(),
-        ]);
-        match picked {
-            Some(None) => args.push("--disable-slash-commands".into()),
-            Some(Some(dir)) => args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]),
-            None => {}
-        }
-        let prompt = if opts.mcp.contains_key("codegraph") { super::LEAN_CODEGRAPH_PROMPT } else { super::LEAN_PROMPT };
-        args.extend(["--system-prompt".into(), format!("{prompt}\n\n{}", super::environment(&opts.cwd))]);
     }
     if let Some(system) = super::extra_system(opts) {
         args.extend(["--append-system-prompt".into(), system]);
@@ -206,8 +163,17 @@ struct Live {
     /// The running process's own totals so far (`modelUsage`, `total_cost_usd`), which unlike
     /// a turn's `usage` count its subagents too.
     process: Totals,
-    /// The cost of the session's earlier processes (before a restart), as each reports only its own.
-    cost_before: f64,
+    /// The session's cost so far, added up per result across processes.
+    cost: f64,
+    /// A `result` was seen since the bridge started (the first one may carry a resumed
+    /// transcript's earlier turns in its running totals).
+    seen_result: bool,
+    /// A new child process was spawned with `--resume`: its `modelUsage`/`total_cost_usd`
+    /// continue from the totals the transcript saved when it has them, else start from zero.
+    /// Only consulted when the result has no `model_usage_since_last_result`.
+    maybe_restarted: bool,
+    /// Whether `message_start` already recorded this turn's last-request context.
+    streamed_context: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -220,24 +186,56 @@ struct Totals {
 
 impl Totals {
     /// Claude Code's running totals in a `result`, if it sent them.
+    /// Zeroed totals (as on crash/startup-error results) say nothing about the process's
+    /// running totals, so they don't count as a report.
     fn of(v: &Value) -> Option<Self> {
         let models = v["modelUsage"].as_object().filter(|m| m.values().any(|u| u["outputTokens"].is_u64()))?;
-        let mut t = Self { cost: v["total_cost_usd"].as_f64().unwrap_or(0.0), ..Default::default() };
+        let mut t = Self::sum(models);
+        t.cost = v["total_cost_usd"].as_f64().unwrap_or(0.0);
+        (t != Self::default()).then_some(t)
+    }
+
+    /// What the process counted since its previous result (`model_usage_since_last_result`,
+    /// Claude Code ≥ 2.1 stream-json): exact per result whatever a resume, kill or `/clear`
+    /// does to the running totals. `{}` means nothing was counted; absent means unknown.
+    fn since_last_result(v: &Value) -> Option<Self> {
+        v["model_usage_since_last_result"].as_object().map(Self::sum)
+    }
+
+    fn sum(models: &serde_json::Map<String, Value>) -> Self {
+        let mut t = Self::default();
         for u in models.values() {
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
             t.input += n("inputTokens") + n("cacheReadInputTokens") + n("cacheCreationInputTokens");
             t.cached += n("cacheReadInputTokens");
             t.output += n("outputTokens");
+            t.cost += u["costUSD"].as_f64().unwrap_or(0.0);
         }
-        Some(t)
+        t
+    }
+
+    fn minus(self, o: Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(o.input),
+            cached: self.cached.saturating_sub(o.cached),
+            output: self.output.saturating_sub(o.output),
+            cost: (self.cost - o.cost).max(0.0),
+        }
     }
 }
 
 impl Live {
-    /// A new Claude Code process took over the session: its totals start from zero.
+    /// A new Claude Code process took over the session with `--resume`: its running totals
+    /// continue from the transcript's saved ones when it has them, else start from zero.
+    /// Defer resetting `process` until its first `result` shows which.
+    fn mark_restarted(&mut self) {
+        self.maybe_restarted = true;
+    }
+
+    /// The running process's totals started from zero.
     fn restarted(&mut self) {
-        self.cost_before += self.process.cost;
         self.process = Totals::default();
+        self.maybe_restarted = false;
     }
 }
 
@@ -258,6 +256,10 @@ struct Bridge {
     /// Background Bash calls' own descriptions by tool id, to name their tasks with instead of
     /// the command Claude Code reports.
     shell_names: HashMap<String, String>,
+    /// The call that started each subagent → the subagent's task id.
+    agent_calls: HashMap<String, String>,
+    /// Calls a subagent made → that subagent, so one it starts knows its parent.
+    sub_calls: HashMap<String, String>,
     /// Pending permission requests: request id → (input, suggested rules).
     pending: HashMap<String, (Value, Value)>,
     /// Ids and kinds ("text", "thinking", "tool_use") of the streamed message's blocks, by index.
@@ -459,8 +461,26 @@ fn prepare_resume_opts(b: &Bridge, opts: &mut Opts) {
     opts.ultracode = b.ultracode;
 }
 
+const FORWARD_SUBAGENT_TEXT: &str = "--forward-subagent-text";
+
+/// Whether this Claude Code can send its subagents' text along (asked once: an older one would
+/// refuse to start with a flag it doesn't know).
+fn forwards_subagent_text() -> bool {
+    static ABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ABLE.get_or_init(|| {
+        let Some(claude) = crate::env::launcher("claude") else { return false };
+        let mut cmd = std::process::Command::new(claude.program);
+        cmd.args(claude.args).arg("--help").envs(crate::env::login_env()).stdin(std::process::Stdio::null());
+        crate::env::no_window(&mut cmd).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(FORWARD_SUBAGENT_TEXT))
+    })
+}
+
 fn spawn_claude(opts: &Opts, me: &Sender<In>) -> Result<LineProcess, String> {
-    let mut proc = LineProcess::spawn("claude", &args(opts), &super::env_pairs(&env(opts)), &opts.cwd, me.clone())?;
+    let mut args = args(opts);
+    if forwards_subagent_text() {
+        args.push(FORWARD_SUBAGENT_TEXT.into());
+    }
+    let mut proc = LineProcess::spawn("claude", &args, &super::env_pairs(&env(opts)), &opts.cwd, me.clone())?;
     let _ = proc.write(&json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }));
     if opts.ultracode {
         let _ = proc.write(&json!({ "type": "control_request", "request_id": "init-ultracode", "request": { "subtype": "apply_flag_settings", "settings": ultracode_settings(true) } }));
@@ -474,7 +494,7 @@ fn wake_claude(b: &mut Bridge, proc: &mut Option<LineProcess>, opts: &mut Opts, 
     }
     prepare_resume_opts(b, opts);
     let p = spawn_claude(opts, me)?;
-    b.live.restarted();
+    b.live.mark_restarted();
     *proc = Some(p);
     idle.on_wake();
     Ok(())
@@ -498,6 +518,8 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
         events,
         calls: HashMap::new(),
         shell_names: HashMap::new(),
+        agent_calls: HashMap::new(),
+        sub_calls: HashMap::new(),
         pending: HashMap::new(),
         blocks: HashMap::new(),
         streamed_tools: HashMap::new(),
@@ -629,7 +651,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                     Cmd::SetEffort(e) => opts.effort = e.clone(),
                     Cmd::SetUltracode(on) if *on != opts.ultracode => {
                         opts.ultracode = *on;
-                        // Lean `--tools` and `CLAUDE_CODE_WORKFLOWS` are read at startup, so
+                        // `CLAUDE_CODE_WORKFLOWS` is read at startup, so
                         // toggling Ultracode respawns once idle (just like subagent model / Codex).
                         respawn = true;
                     }
@@ -838,7 +860,7 @@ fn micro_compact(
     let saved = path.map_or(0, |p| microcompact::trim_file(p, Format::Claude, 1, true).unwrap_or(0));
     prepare_resume_opts(b, opts);
     *proc = Some(spawn_claude(opts, me)?);
-    b.live.restarted();
+    b.live.mark_restarted();
     idle.on_wake();
     if saved > 0 {
         b.live.usage.context = b.live.usage.context.saturating_sub(saved as u64 / 4);
@@ -878,6 +900,44 @@ impl Bridge {
         self.emit(Ev::Usage(u));
     }
 
+    /// A message of the subagent started by the call `parent`: what it said, the tools it called
+    /// and what they returned. Its prompt comes with its task instead.
+    fn subagent_line(&mut self, parent: &str, v: &Value) {
+        let Some(task) = v["agent_id"].as_str().map(str::to_string).or_else(|| self.agent_calls.get(parent).cloned()) else { return };
+        let message = &v["message"];
+        let message_id = message["id"].as_str().or_else(|| v["uuid"].as_str()).unwrap_or("").to_string();
+        let mut events = Vec::new();
+        for (i, block) in message["content"].as_array().into_iter().flatten().enumerate() {
+            let id = format!("{message_id}-{i}");
+            match (v["type"].as_str(), block["type"].as_str()) {
+                (Some("assistant"), Some("text")) => events.push(Ev::Text { id, text: block["text"].as_str().unwrap_or("").to_string() }),
+                (Some("assistant"), Some("thinking")) => {
+                    let text = block["thinking"].as_str().unwrap_or("").to_string();
+                    if !text.is_empty() {
+                        events.push(Ev::ReasoningDelta { id: id.clone(), text });
+                        events.push(Ev::ReasoningEnd { id });
+                    }
+                }
+                (Some("assistant"), Some("tool_use")) => {
+                    let call = block["id"].as_str().unwrap_or("").to_string();
+                    let name = block["name"].as_str().unwrap_or("tool");
+                    self.sub_calls.insert(call.clone(), task.clone());
+                    events.push(Ev::ToolStart { id: call, name: name.into(), title: title(name, &block["input"]), input: block["input"].clone() });
+                }
+                (Some("user"), Some("tool_result")) => events.push(Ev::ToolEnd {
+                    id: block["tool_use_id"].as_str().unwrap_or("").to_string(),
+                    ok: !block["is_error"].as_bool().unwrap_or(false),
+                    output: content_text(&block["content"]),
+                    diff: None,
+                }),
+                _ => {}
+            }
+        }
+        for ev in events {
+            self.emit(Ev::Sub { task: task.clone(), ev: Box::new(ev) });
+        }
+    }
+
     fn emit(&self, ev: Ev) {
         let _ = self.events.send(ev);
     }
@@ -885,6 +945,14 @@ impl Bridge {
     fn task(&mut self, mut t: TaskEv) {
         if let Some(name) = t.tool_id.as_ref().filter(|_| t.agent.is_none()).and_then(|id| self.shell_names.get(id)) {
             t.title = Some(name.clone());
+        }
+        if let Some(call) = &t.tool_id {
+            // Messages name the call that started their subagent; a nested one's call was made
+            // by the subagent that is its parent.
+            if t.agent.is_some() {
+                self.agent_calls.insert(call.clone(), t.id.clone());
+            }
+            t.parent = t.parent.take().or_else(|| self.sub_calls.get(call).cloned());
         }
         match t.status.as_deref() {
             Some("running") => {
@@ -1086,8 +1154,9 @@ impl Bridge {
     }
 
     fn on_line(&mut self, v: &Value) {
-        // Subagent traffic shows up as progress on the Task call that started it.
+        // Subagent traffic is its own transcript, and progress on the Task call that started it.
         if let Some(parent) = v["parent_tool_use_id"].as_str() {
+            self.subagent_line(parent, v);
             if v["type"] == "assistant" {
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_use" {
@@ -1236,7 +1305,8 @@ impl Bridge {
             "result" => {
                 let usage = &v["usage"];
                 let n = |k: &str| usage[k].as_u64().unwrap_or(0);
-                let last = usage["iterations"].as_array().and_then(|i| i.last()).unwrap_or(usage);
+                let iterations_last = usage["iterations"].as_array().and_then(|i| i.last());
+                let last = iterations_last.unwrap_or(usage);
                 let ln = |k: &str| last[k].as_u64().unwrap_or(0);
                 let window = v["modelUsage"]
                     .as_object()
@@ -1259,37 +1329,83 @@ impl Bridge {
                     cost: 0.0,
                 };
                 let now = Totals::of(v);
-                if now.is_some_and(|t| t.cost < l.process.cost || t.input < l.process.input) {
-                    // A process winfer didn't restart itself (its totals went back).
-                    l.restarted();
-                }
-                let turn = match now {
-                    Some(t) => Totals {
-                        input: t.input.saturating_sub(l.process.input),
-                        cached: t.cached.saturating_sub(l.process.cached),
-                        output: t.output.saturating_sub(l.process.output),
-                        cost: 0.0,
-                    },
-                    None => main,
+                let since = Totals::since_last_result(v);
+                let first = !std::mem::replace(&mut l.seen_result, true);
+                let turn = if let Some(d) = since {
+                    // Exact: no guessing whether a resumed process restored its totals.
+                    l.maybe_restarted = false;
+                    if first {
+                        // A resumed transcript's earlier turns count towards the session as
+                        // before, but not towards this turn.
+                        let earlier = now.map_or_else(Totals::default, |t| t.minus(d));
+                        l.input += earlier.input;
+                        l.cached += earlier.cached;
+                        l.output += earlier.output;
+                        l.cost += earlier.cost;
+                    }
+                    d
+                } else if let Some(t) = now {
+                    // Older Claude Code: the turn is what the process's running totals grew by.
+                    // A resumed process continues from the totals its transcript saved when it
+                    // has them, else starts from zero; going back means the latter (or `/clear`).
+                    let restarted = std::mem::take(&mut l.maybe_restarted);
+                    let p = l.process;
+                    if t.cost < p.cost
+                        || t.input < p.input
+                        || t.output < p.output
+                        || (restarted && (t.input < p.input + main.input || t.output < p.output + main.output))
+                    {
+                        l.restarted();
+                    }
+                    t.minus(l.process)
+                } else {
+                    // No token totals: the turn's own usage, and what the running cost grew by
+                    // (a zero cost, as on a crash, says nothing).
+                    let mut t = main;
+                    if let Some(c) = v["total_cost_usd"].as_f64().filter(|c| *c > 0.0) {
+                        if c < l.process.cost {
+                            l.restarted();
+                        }
+                        t.cost = c - l.process.cost;
+                        l.process.cost = c;
+                    }
+                    t
                 };
                 let process = now.unwrap_or(l.process);
                 l.input += turn.input;
                 l.cached += turn.cached;
                 l.output += turn.output;
+                l.cost += turn.cost;
+                let context = if iterations_last.is_some() || !l.streamed_context {
+                    ln("input_tokens") + ln("cache_read_input_tokens") + ln("cache_creation_input_tokens") + ln("output_tokens")
+                } else {
+                    l.usage.context
+                };
                 let u = Usage {
-                    context: ln("input_tokens") + ln("cache_read_input_tokens") + ln("cache_creation_input_tokens") + ln("output_tokens"),
+                    context,
                     window,
                     input: l.input,
                     output: l.output,
                     cached: l.cached,
-                    cost: v["total_cost_usd"].as_f64().map(|c| l.cost_before + c),
+                    cost: (v["total_cost_usd"].is_number() || since.is_some()).then_some(l.cost),
                     turn: turn.output,
                     turn_input: turn.input,
                     turn_cached: turn.cached,
                     turn_streamed: l.turn.streamed_total(),
                     turn_active_ms: l.turn.active_ms(),
                 };
-                *l = Live { usage: u.clone(), input: l.input, cached: l.cached, output: l.output, process, cost_before: l.cost_before, ..Default::default() };
+                *l = Live {
+                    usage: u.clone(),
+                    input: l.input,
+                    cached: l.cached,
+                    output: l.output,
+                    process,
+                    cost: l.cost,
+                    seen_result: true,
+                    // A result without running totals (a crash or startup error) doesn't settle it.
+                    maybe_restarted: l.maybe_restarted,
+                    ..Default::default()
+                };
                 self.emit(Ev::Usage(u));
                 if v["is_error"].as_bool() == Some(true) && v["subtype"] != "error_during_execution" {
                     let text = v["result"].as_str().unwrap_or("Claude Code reported an error.");
@@ -1365,6 +1481,7 @@ impl Bridge {
                     self.pending.insert(id.clone(), (input.clone(), req["permission_suggestions"].clone()));
                     let plan_file = if name == "ExitPlanMode" { self.handed_plan(&input) } else { None };
                     self.emit(Ev::Approval(Approval {
+                        task: req["agent_id"].as_str().map(str::to_string),
                         id,
                         tool: display_name(name),
                         title: title(name, &input),
@@ -1475,7 +1592,10 @@ impl Bridge {
                 l.turn_cached += n("cache_read_input_tokens");
                 l.msg = n("output_tokens");
                 l.turn.exact(l.done + l.msg);
-                l.usage.context = input + l.msg;
+                if input > 0 || l.msg > 0 {
+                    l.usage.context = input + l.msg;
+                    l.streamed_context = true;
+                }
                 self.emit_live();
             }
             "message_delta" => {
@@ -1584,7 +1704,10 @@ fn task_event(v: &Value) -> Option<TaskEv> {
         ..Default::default()
     };
     match v["subtype"].as_str() {
-        Some("task_started") => t.status = Some("running".into()),
+        Some("task_started") => {
+            t.status = Some("running".into());
+            t.prompt = s(&v["prompt"]).filter(|_| t.agent.is_some());
+        }
         Some("task_progress") => {
             t.tools = v["usage"]["tool_uses"].as_u64();
             t.last = s(&v["last_tool_name"]);
@@ -1834,6 +1957,8 @@ mod tests {
             events: tx,
             calls: HashMap::new(),
             shell_names: HashMap::new(),
+            agent_calls: HashMap::new(),
+            sub_calls: HashMap::new(),
             pending: HashMap::new(),
             blocks: HashMap::new(),
             streamed_tools: HashMap::new(),
@@ -1875,8 +2000,6 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 60,
             compact_at: 85,
-            lean: false,
-            skills: LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
@@ -1930,21 +2053,14 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 60,
             compact_at: 85,
-            lean: true,
-            skills: LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
             account: None,
         };
-        let has = |args: &[String], flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
         assert!(!env(&opts).iter().any(|(k, _)| k == "CLAUDE_CODE_WORKFLOWS"));
-        assert!(has(&args(&opts), "--tools", &format!("{LEAN_TOOLS},Skill")));
         opts.ultracode = true;
         assert!(env(&opts).contains(&("CLAUDE_CODE_WORKFLOWS".into(), "1".into())));
-        assert!(has(&args(&opts), "--tools", &format!("{LEAN_TOOLS},Skill,Workflow,TaskStop")));
-        opts.skills = LeanSkills::Only(Vec::new());
-        assert!(has(&args(&opts), "--tools", &format!("{LEAN_TOOLS},Workflow,TaskStop")));
     }
 
     #[test]
@@ -1962,8 +2078,8 @@ mod tests {
     }
 
     #[test]
-    fn lean_mode_trims_the_setup() {
-        let opts = |lean, skills| Opts {
+    fn the_session_runs_claude_codes_own_setup_with_winfers_mcp_server() {
+        let mut opts = Opts {
             cwd: std::env::temp_dir(),
             model: String::new(),
             effort: None,
@@ -1975,35 +2091,43 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 60,
             compact_at: 85,
-            lean,
-            skills,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
             account: None,
         };
-        let has = |args: &[String], flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
-        let lean = args(&opts(true, LeanSkills::Only(Vec::new())));
-        assert!(has(&lean, "--tools", LEAN_TOOLS) && has(&lean, "--setting-sources", "project,local"));
-        assert!(lean.iter().any(|a| a == "--strict-mcp-config") && lean.iter().any(|a| a == "--system-prompt"));
-        assert!(lean.iter().any(|a| a == "--disable-slash-commands"));
-        // All skills: the user's settings load, and the Skill tool comes with them.
-        let all = args(&opts(true, LeanSkills::All));
-        assert!(has(&all, "--tools", &format!("{LEAN_TOOLS},Skill")) && has(&all, "--setting-sources", "user,project,local"));
-        assert!(!all.iter().any(|a| a == "--disable-slash-commands" || a == "--add-dir"));
-        let full = args(&opts(false, LeanSkills::All));
-        assert!(!full.iter().any(|a| a == "--tools" || a == "--system-prompt"));
         // winfer's MCP server (computer_screenshot's pictures come through it) reaches Claude Code.
-        let mut with_winfer = opts(true, LeanSkills::All);
-        with_winfer.mcp.insert("winfer".into(), json!({ "command": "/app/winfer", "args": ["mcp-stdio"] }));
-        let cfg = args(&with_winfer);
+        opts.mcp.insert("winfer".into(), json!({ "command": "/app/winfer", "args": ["mcp-stdio"] }));
+        let cfg = args(&opts);
         let at = cfg.iter().position(|a| a == "--mcp-config").unwrap();
         assert_eq!(serde_json::from_str::<Value>(&cfg[at + 1]).unwrap()["mcpServers"]["winfer"]["args"], json!(["mcp-stdio"]));
-        // With codegraph attached, the prompt explores through it rather than "search and reads".
-        assert!(lean.iter().any(|a| a.starts_with(super::super::LEAN_PROMPT)));
-        let mut cg = opts(true, LeanSkills::Only(Vec::new()));
-        cg.mcp.insert("codegraph".into(), json!({ "command": "codegraph" }));
-        assert!(args(&cg).iter().any(|a| a.starts_with(super::super::LEAN_CODEGRAPH_PROMPT)));
+        // Nothing trims its tools, prompt, settings or MCP servers.
+        for flag in ["--tools", "--system-prompt", "--setting-sources", "--strict-mcp-config", "--disable-slash-commands", "--add-dir"] {
+            assert!(!cfg.iter().any(|a| a == flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn a_subagents_messages_become_its_own_transcript_with_nesting_and_asks() {
+        let (mut b, rx) = bridge();
+        b.on_line(&json!({ "type": "system", "subtype": "task_started", "task_id": "a1", "tool_use_id": "toolu_outer", "description": "Touch a file", "subagent_type": "general-purpose", "prompt": "Make it" }));
+        let line = |kind: &str, content: Value| json!({ "type": kind, "parent_tool_use_id": "toolu_outer", "agent_id": "a1", "uuid": "u", "message": { "id": "m1", "content": content } });
+        b.on_line(&line("assistant", json!([{ "type": "text", "text": "On it." }])));
+        b.on_line(&line("assistant", json!([{ "type": "tool_use", "id": "toolu_inner", "name": "Agent", "input": { "description": "Deeper" } }])));
+        b.on_line(&line("user", json!([{ "type": "tool_result", "tool_use_id": "toolu_inner", "content": "ok" }])));
+        b.on_line(&json!({ "type": "system", "subtype": "task_started", "task_id": "a2", "tool_use_id": "toolu_inner", "description": "Deeper", "subagent_type": "Explore" }));
+        b.on_line(&json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "touch x" }, "agent_id": "a1" } }));
+        let events: Vec<Ev> = rx.try_iter().collect();
+        let subs: Vec<&Ev> = events.iter().filter_map(|e| if let Ev::Sub { task, ev } = e { (task == "a1").then_some(&**ev) } else { None }).collect();
+        assert!(matches!(subs[0], Ev::Text { text, .. } if text == "On it."));
+        assert!(matches!(subs[1], Ev::ToolStart { id, name, .. } if id == "toolu_inner" && name == "Agent"));
+        assert!(matches!(subs[2], Ev::ToolEnd { ok: true, output, .. } if output == "ok"));
+        // None of it lands in the main transcript.
+        assert!(!events.iter().any(|e| matches!(e, Ev::Text { .. } | Ev::ToolStart { .. })));
+        let started = |id: &str| events.iter().find_map(|e| match e { Ev::Task(t) if t.id == id => Some(t.clone()), _ => None }).unwrap();
+        assert_eq!((started("a1").prompt.as_deref(), started("a1").parent), (Some("Make it"), None));
+        assert_eq!(started("a2").parent.as_deref(), Some("a1"));
+        assert!(events.iter().any(|e| matches!(e, Ev::Approval(a) if a.task.as_deref() == Some("a1"))));
     }
 
     #[test]
@@ -2026,9 +2150,6 @@ mod tests {
 
     #[test]
     fn follows_claude_codes_own_mode_changes() {
-        assert!(LEAN_TOOLS.split(',').any(|t| t == "ExitPlanMode"));
-        assert!(!LEAN_TOOLS.split(',').any(|t| t == "ToolSearch"));
-        assert!(["WebSearch", "WebFetch"].iter().all(|w| LEAN_TOOLS.split(',').any(|t| t == *w)));
         let (mut b, rx) = bridge();
         b.mode = Mode::Plan;
         b.on_line(&json!({ "type": "system", "subtype": "status", "status": null, "permissionMode": "default" }));
@@ -2222,6 +2343,117 @@ mod tests {
         let u = usages(&rx);
         assert_eq!((u.input, u.output, u.turn), (178_350, 376, 2));
         assert!((u.cost.unwrap() - 0.016).abs() < 1e-9, "{:?}", u.cost);
+    }
+
+    #[test]
+    fn resumed_process_with_cumulative_model_usage_does_not_double_count() {
+        let (mut b, rx) = bridge();
+        let result = |usage: Value, models: Value, cost: f64| json!({ "type": "result", "total_cost_usd": cost, "usage": usage, "modelUsage": models });
+        let usages = |rx: &std::sync::mpsc::Receiver<Ev>| rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+
+        // Turn 1: 100k input, 1k output, $0.50.
+        b.on_line(&result(
+            json!({ "input_tokens": 100, "cache_read_input_tokens": 99_900, "output_tokens": 1_000 }),
+            json!({ "m": { "inputTokens": 100, "cacheReadInputTokens": 99_900, "outputTokens": 1_000 } }),
+            0.50,
+        ));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.cached, u.output, u.turn, u.turn_input), (100_000, 99_900, 1_000, 1_000, 100_000));
+        assert!((u.cost.unwrap() - 0.50).abs() < 1e-9);
+
+        // Idle sleep / wake (`--resume`): Claude Code restores cumulative session totals in modelUsage/total_cost_usd.
+        b.live.mark_restarted();
+        b.on_line(&result(
+            json!({ "input_tokens": 50, "cache_read_input_tokens": 49_950, "output_tokens": 500 }),
+            json!({ "m": { "inputTokens": 150, "cacheReadInputTokens": 149_850, "outputTokens": 1_500 } }),
+            0.75,
+        ));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.cached, u.output, u.turn, u.turn_input), (150_000, 149_850, 1_500, 500, 50_000));
+        assert!((u.cost.unwrap() - 0.75).abs() < 1e-9, "must not double-count cost: {:?}", u.cost);
+
+        // Another restart where the new process actually started from zero, even though Turn 3 > Turn 1+2.
+        b.live.mark_restarted();
+        b.on_line(&result(
+            json!({ "input_tokens": 200, "cache_read_input_tokens": 199_800, "output_tokens": 2_000 }),
+            json!({ "m": { "inputTokens": 200, "cacheReadInputTokens": 199_800, "outputTokens": 2_000 } }),
+            1.00,
+        ));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.cached, u.output, u.turn, u.turn_input), (350_000, 349_650, 3_500, 2_000, 200_000));
+        assert!((u.cost.unwrap() - 1.75).abs() < 1e-9, "zeroed restart should bank prior cost: {:?}", u.cost);
+    }
+
+    #[test]
+    fn usage_since_last_result_is_exact_across_resume_kill_and_clear() {
+        let (mut b, rx) = bridge();
+        let m = |input: u64, read: u64, output: u64, cost: f64| json!({ "m": { "inputTokens": input, "cacheReadInputTokens": read, "outputTokens": output, "costUSD": cost } });
+        let result = |total: Value, since: Value, cost: f64| {
+            json!({ "type": "result", "total_cost_usd": cost, "usage": { "output_tokens": 1 }, "modelUsage": total, "model_usage_since_last_result": since })
+        };
+        let usages = |rx: &std::sync::mpsc::Receiver<Ev>| rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        let check = |u: Usage, session: (u64, u64, u64), turn: (u64, u64), cost: f64| {
+            assert_eq!((u.input, u.cached, u.output), session);
+            assert_eq!((u.turn_input, u.turn), turn);
+            assert!((u.cost.unwrap() - cost).abs() < 1e-9, "{:?} != {cost}", u.cost);
+        };
+
+        // winfer (re)started on a resumed session: the running totals carry 40k of earlier turns.
+        b.on_line(&result(m(400, 49_600, 900, 0.40), m(100, 9_900, 100, 0.10), 0.40));
+        check(usages(&rx), (50_000, 49_600, 900), (10_000, 100), 0.40);
+        // Same process, next turn.
+        b.on_line(&result(m(500, 59_500, 1_000, 0.50), m(100, 9_900, 100, 0.10), 0.50));
+        check(usages(&rx), (60_000, 59_500, 1_000), (10_000, 100), 0.50);
+        // Wake with `--resume`, restored from a transcript that missed the last turn (killed
+        // before it saved): totals went back, though less than a fresh start.
+        b.live.mark_restarted();
+        b.on_line(&result(m(450, 59_550, 1_000, 0.47), m(50, 9_950, 100, 0.07), 0.47));
+        check(usages(&rx), (70_000, 69_450, 1_100), (10_000, 100), 0.57);
+        // Wake with nothing restored: the process starts from zero, with a big first turn.
+        b.live.mark_restarted();
+        b.on_line(&result(m(200, 99_800, 2_000, 1.00), m(200, 99_800, 2_000, 1.00), 1.00));
+        check(usages(&rx), (170_000, 169_250, 3_100), (100_000, 2_000), 1.57);
+        // `/clear` resets the running totals mid-process.
+        b.on_line(&result(m(10, 990, 10, 0.01), m(10, 990, 10, 0.01), 0.01));
+        check(usages(&rx), (171_000, 170_240, 3_110), (1_000, 10), 1.58);
+        // An error result that counted nothing.
+        b.on_line(&json!({ "type": "result", "is_error": true, "subtype": "error_during_execution", "total_cost_usd": 0.01, "usage": {}, "modelUsage": {}, "model_usage_since_last_result": {} }));
+        check(usages(&rx), (171_000, 170_240, 3_110), (0, 0), 1.58);
+    }
+
+    #[test]
+    fn a_zeroed_crash_result_does_not_reset_the_running_totals() {
+        let (mut b, rx) = bridge();
+        let result = |input: u64, output: u64, cost: f64| json!({ "type": "result", "total_cost_usd": cost, "usage": { "output_tokens": 1 }, "modelUsage": { "m": { "inputTokens": input, "outputTokens": output } } });
+        let usages = |rx: &std::sync::mpsc::Receiver<Ev>| rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        b.on_line(&result(1_000, 100, 0.10));
+        b.live.mark_restarted();
+        // The new process failed to start and reported zeros: it settles nothing.
+        b.on_line(&json!({ "type": "result", "is_error": true, "subtype": "error_during_execution", "total_cost_usd": 0, "usage": {}, "modelUsage": { "m": { "inputTokens": 0, "outputTokens": 0 } } }));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.output), (1_000, 100));
+        // Its successor restored the transcript's totals and adds one turn.
+        b.on_line(&result(1_500, 150, 0.15));
+        let u = usages(&rx);
+        assert_eq!((u.input, u.output, u.turn_input, u.turn), (1_500, 150, 500, 50));
+        assert!((u.cost.unwrap() - 0.15).abs() < 1e-9, "{:?}", u.cost);
+    }
+
+    #[test]
+    fn result_without_iterations_preserves_last_request_context() {
+        let (mut b, rx) = bridge();
+        let ev = |e: Value| json!({ "type": "stream_event", "event": e });
+        // Two API requests in one turn: 10k prompt then 12k prompt.
+        b.on_line(&ev(json!({ "type": "message_start", "message": { "id": "m1", "usage": { "input_tokens": 100, "cache_read_input_tokens": 9_900, "output_tokens": 10 } } })));
+        b.on_line(&ev(json!({ "type": "message_delta", "usage": { "output_tokens": 200 } })));
+        b.on_line(&ev(json!({ "type": "message_stop" })));
+        b.on_line(&ev(json!({ "type": "message_start", "message": { "id": "m2", "usage": { "input_tokens": 100, "cache_read_input_tokens": 11_900, "output_tokens": 10 } } })));
+        b.on_line(&ev(json!({ "type": "message_delta", "usage": { "output_tokens": 300 } })));
+        b.on_line(&ev(json!({ "type": "message_stop" })));
+        // Result carries summed turn usage (22k input + 500 output) and NO `iterations` array.
+        b.on_line(&json!({ "type": "result", "total_cost_usd": 0.05, "usage": { "input_tokens": 200, "cache_read_input_tokens": 21_800, "output_tokens": 500 } }));
+        let last = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        assert_eq!(last.context, 12_300, "must keep last request's context, not overwrite with summed turn usage");
     }
 
     #[test]
@@ -2443,8 +2675,6 @@ mod sleep_tests {
             allowed_commands: Vec::new(),
             trim_at: 60,
             compact_at: 85,
-            lean: false,
-            skills: LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,

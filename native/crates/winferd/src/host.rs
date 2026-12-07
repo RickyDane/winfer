@@ -10,8 +10,7 @@ use std::sync::atomic::Ordering;
 use tauri::Manager;
 use winfer_backend::{mcp, providers, pty, store};
 use winfer_core::code::protocol::Cmd;
-use winfer_core::layout::leaves;
-use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, clean_agent_title};
+use winfer_core::model::{AddPane, AgentProvider, AgentStatus, AppState, Pane, Workspace, clean_agent_title, is_task_title};
 use winfer_core::terminal::{self, CodeHooks, Event, SESSIONS, SpawnSettings};
 use winfer_core::{backend, connect, connect_term, status};
 use winfer_core::question::{self, Asked, PICKER_UNSUPPORTED, Picker};
@@ -38,17 +37,17 @@ const TASK_ROLE: &str = include_str!("../../winfer-app/assets/task-role.txt");
 /// How it picks and switches its agents' models (the desktop's orchestrators get the same).
 const ROUTING: &str = include_str!("../../winfer-app/assets/model-routing.md");
 
-/// "Task 3 · goal": a pane Home started as a task orchestrator.
-fn is_task_title(title: &str) -> bool {
-    title.strip_prefix("Task ").is_some_and(|rest| rest.contains(" · ") || rest.starts_with("· "))
-}
-
 /// What a pane's agent asks, when it waits on a question (not on a permission).
 enum PaneAsk {
     Chat(Vec<Asked>),
     Picker(Picker),
     Unsupported,
 }
+
+/// The abilities winferd tells its clients about in the mirror's `server.caps`.
+/// `transcript`: `read_pane` returns a WinferCode pane's chat.
+/// `setup`: reports per-pane worktree/agent setup steps and accepts `pane.setup.cancel` / `pane.setup.retry`.
+pub const SERVER_CAPS: [&str; 2] = ["transcript", "setup"];
 
 impl PaneAsk {
     fn describe(&self) -> String {
@@ -171,6 +170,26 @@ impl Host {
                         p.worktree = Some(info);
                     }
                 }
+            }
+            Event::Setup { pane_id, setup } => {
+                let mut s = self.state.lock();
+                if setup.phase == winfer_core::setup::SetupPhase::Running {
+                    s.starting.insert(pane_id.clone(), "worktree");
+                } else {
+                    s.starting.remove(&pane_id);
+                }
+                s.pane_setups.insert(pane_id, setup);
+                drop(s);
+                self.save();
+            }
+            Event::SetupClearedWorktree { pane_id, cwd } => {
+                let mut s = self.state.lock();
+                if let Some(p) = s.pane_mut(&pane_id) {
+                    p.worktree = None;
+                    p.cwd = cwd;
+                }
+                drop(s);
+                self.save();
             }
             Event::Spawned { pane_id, busy, task } => {
                 let mut s = self.state.lock();
@@ -310,18 +329,23 @@ impl Host {
             "config": crate::chats::config(&pane.id).map(|(c, _)| c),
             // Its own worktree's branch (none: it works in the project folder).
             "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
+            "head": pane.worktree.is_none().then(|| winfer_core::folders::head_branch(&pane.cwd)).flatten(),
+            "parent": pane.parent_pane,
+            "setup": s.pane_setups.get(&pane.id),
         })
     }
 
     fn mirror(&self) -> Value {
         let s = self.state.lock();
         let panes: Vec<Value> = s.workspaces.iter().flat_map(ordered).map(|p| Self::pane_json(&s, p)).collect();
-        let workspaces: Vec<Value> = s.workspaces.iter().map(|w| json!({ "id": w.id, "name": w.name, "rootDir": winfer_core::folders::expand(&w.root_dir).to_string_lossy(), "active": w.id == s.active_workspace_id })).collect();
+        let workspaces: Vec<Value> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| json!({ "id": w.id, "name": w.name, "rootDir": winfer_core::folders::expand(&w.root_dir).to_string_lossy(), "active": w.id == s.active_workspace_id })).collect();
         let providers: Vec<Value> = s.providers.iter().filter(|p| p.installed && p.id != "shell").map(|p| json!({ "id": p.id, "name": p.name })).collect();
         let server = json!({
             "version": crate::update::VERSION, "latest": crate::update::latest_known(), "update": crate::update::available(),
             "docker": crate::update::in_docker(), "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "stats": crate::machine::stats(), "phones": crate::phone::paired(),
+            // What this winferd can do that older ones can't (clients fall back without it).
+            "caps": SERVER_CAPS,
         });
         json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "server": server })
     }
@@ -397,6 +421,15 @@ impl Host {
                 });
             }
             "term.attach" | "term.in" | "term.resize" | "term.detach" => self.on_term(peer, msg),
+            // A phone's attached file, a chunk at a time (machines send theirs with `file.call`).
+            "upload" => {
+                let (msg, peer) = (msg.clone(), peer.to_string());
+                std::thread::spawn(move || {
+                    let mut answer = upload_answer(&msg);
+                    answer["id"] = msg["id"].clone();
+                    send_to(&peer, answer);
+                });
+            }
             "browser.call" if !peer.starts_with("phone:") => {
                 if let Some(host) = HOST.get() {
                     crate::browser::on_request(host, peer, msg);
@@ -526,6 +559,49 @@ impl Host {
                 }
             }
             "connect.presence" => {}
+            "pane.setup.cancel" => {
+                let id = msg["paneId"].as_str().unwrap_or_default().to_string();
+                let setup = self.state.lock().pane_setups.get(&id).cloned();
+                match setup {
+                    Some(s) => {
+                        terminal::cancel_and_cleanup_setup(id, s, self.events.clone());
+                        reply(ok());
+                    }
+                    None => reply(no("No setup in progress for that pane.")),
+                }
+            }
+            "pane.setup.retry" => {
+                let id = msg["paneId"].as_str().unwrap_or_default().to_string();
+                let start_anyway = msg["startAnyway"] == true;
+                let info = {
+                    let s = self.state.lock();
+                    let pane = s.pane(&id).cloned();
+                    let setup = s.pane_setups.get(&id).cloned();
+                    match (pane, setup) {
+                        (Some(pane), Some(setup)) => Some((pane.clone(), SpawnSettings::of(&s, &pane), setup)),
+                        _ => None,
+                    }
+                };
+                match info {
+                    Some((pane, mut settings, setup)) => {
+                        if start_anyway && setup.can_start_anyway().is_none() {
+                            return reply(no("Can't start anyway from this failed step."));
+                        }
+                        if pane.provider == "winfer" && pane.custom_title.as_deref().is_some_and(is_task_title) {
+                            settings.auto_approve = true;
+                            settings.system_prompt = [TASK_ROLE.trim(), ROUTING.trim(), settings.system_prompt.trim()]
+                                .into_iter()
+                                .filter(|p| !p.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                        }
+                        let session = SESSIONS.get_or_create(&id, &self.events);
+                        terminal::retry_setup(session, pane, settings, setup, start_anyway, self.events.clone());
+                        reply(ok());
+                    }
+                    None => reply(no("No setup record for that pane.")),
+                }
+            }
             "thread.get" => {
                 let Some(pane) = msg["paneId"].as_str().and_then(|id| self.state.lock().pane(id).cloned()) else {
                     return reply(json!({"t": "error", "error": "That agent is gone."}));
@@ -579,7 +655,17 @@ impl Host {
             }
             "pane.set" => {
                 let Some(pane) = msg["paneId"].as_str().and_then(|id| self.state.lock().pane(id).cloned()) else { return reply(no("That agent is gone.")) };
+                let title = msg.get("title").and_then(Value::as_str);
                 let (model, effort) = (msg["model"].as_str().filter(|m| !m.is_empty()), msg["effort"].as_str().filter(|e| !e.is_empty()));
+                if let Some(title) = title {
+                    self.state.lock().rename_pane(&pane.id, title);
+                    self.log(&pane, format!("Renamed from {}", client_name(peer)));
+                    self.save();
+                    self.push_changes();
+                    if model.is_none() && effort.is_none() {
+                        return reply(ok());
+                    }
+                }
                 match crate::chats::set(&pane.id, model, effort) {
                     Ok(()) => {
                         let what: Vec<String> = [model.map(|m| winfer_core::code::names::model_name(m, None)), effort.map(|e| format!("{e} effort"))].into_iter().flatten().collect();
@@ -602,13 +688,19 @@ impl Host {
                     Err(e) => reply(no(&e)),
                 }
             }
-            "send" | "approve" | "decline" | "interrupt" | "pane.close" => {
-                let pane = msg["paneId"].as_str().and_then(|id| self.state.lock().pane(id).cloned());
+            "send" | "approve" | "decline" | "interrupt" | "pane.close" | "pane.archive" => {
+                let pane = msg["paneId"].as_str().or_else(|| msg["pane"].as_str()).and_then(|id| self.state.lock().pane(id).cloned());
                 let Some(pane) = pane else { return reply(no("That agent is gone.")) };
                 let via = client_name(peer);
                 match kind {
                     "send" => {
                         let text = msg["text"].as_str().map(str::trim).unwrap_or_default();
+                        // Files the phone uploaded first go with the text as `@"path"` mentions.
+                        let text = match winfer_backend::uploads::mention_files(text, &msg["files"]) {
+                            Ok(text) => text,
+                            Err(e) => return reply(no(&e)),
+                        };
+                        let text = text.as_str();
                         if text.is_empty() {
                             return reply(no("Nothing to send."));
                         }
@@ -640,6 +732,15 @@ impl Host {
                             }
                         }
                         self.log(&pane, format!("{} from {via}", if kind == "decline" { "Declined" } else { "Interrupted" }));
+                    }
+                    "pane.archive" => {
+                        let restore = msg["restore"] == true;
+                        let changed = apply_archive(&mut self.state.lock(), &pane.id, restore);
+                        if changed {
+                            self.log(&pane, format!("{} from {via}", if restore { "Restored from archive" } else { "Archived" }));
+                            self.save();
+                            self.push_changes();
+                        }
                     }
                     _ => {
                         terminal::close(&pane.id);
@@ -690,7 +791,7 @@ impl Host {
     fn workspace_remove(&self, key: &str, by: &str) -> Result<String, String> {
         let me = connect::get().map(|c| c.status().name).unwrap_or_else(|| "this server".into());
         let Some((id, name, panes)) = self.with_state(|s| s.workspace_named(key).map(|w| (w.id.clone(), w.name.clone(), w.panes.iter().map(|p| p.id.clone()).collect::<Vec<_>>()))) else {
-            let names = self.with_state(|s| s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", "));
+            let names = self.with_state(|s| s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", "));
             return Err(format!("No workspace “{key}” on {me}. There: {names}."));
         };
         for pane in &panes {
@@ -816,15 +917,16 @@ impl Host {
                 (Some("task"), Some(t)) => Some(format!("Task · {t}")),
                 (_, t) => t,
             };
+            let parent_pane = req["parent"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             if wanted == "winfer"
                 && let Some(p) = &prompt
             {
                 // A chat takes its first message as a command once it's up.
-                let id = s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), model, effort, worktree, custom_title, ..Default::default() });
+                let id = s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), model, effort, worktree, custom_title, parent_pane, ..Default::default() });
                 self.first_messages.lock().insert(id.clone(), p.clone());
                 (id, name, ws)
             } else {
-                (s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), prompt, model, effort, worktree, custom_title, ..Default::default() }), name, ws)
+                (s.add_pane(&wanted, AddPane { workspace_id: Some(ws.clone()), prompt, model, effort, worktree, custom_title, parent_pane, ..Default::default() }), name, ws)
             }
         };
         let via = client_name(peer);
@@ -841,6 +943,9 @@ impl Host {
     fn start_pane(&self, id: &str) {
         let (pane, settings) = {
             let s = self.state.lock();
+            if s.pane_setups.get(id).is_some_and(|st| st.blocks_auto_spawn()) {
+                return;
+            }
             let Some(pane) = s.pane(id).cloned() else { return };
             let mut settings = SpawnSettings::of(&s, &pane);
             // A task orchestrator for a desktop's Home: autonomous, with its role.
@@ -943,24 +1048,34 @@ impl Host {
                 Ok(format!("{me} (online) · workspaces: {spaces}:\n{}", if rows.is_empty() { "(no panes)".into() } else { rows.join("\n") }))
             }
             "pane_action" => {
-                let kind = match a["action"].as_str().unwrap_or_default() {
-                    "approve" => "approve",
-                    "decline" => "decline",
-                    "interrupt" => "interrupt",
-                    "close" => "pane.close",
+                let (kind, restore) = match a["action"].as_str().unwrap_or_default() {
+                    "approve" => ("approve", None),
+                    "decline" => ("decline", None),
+                    "interrupt" => ("interrupt", None),
+                    "archive" => ("pane.archive", Some(false)),
+                    "restore" => ("pane.archive", Some(true)),
+                    "close" => ("pane.close", None),
                     other => return Err(format!("Unknown action “{other}”.")),
                 };
-                self.on_message(peer, &json!({"t": kind, "paneId": a["pane"], "id": "tool-action"}));
+                let mut msg = json!({"t": kind, "paneId": a["pane"], "id": "tool-action"});
+                if let Some(restore) = restore {
+                    msg["restore"] = json!(restore);
+                }
+                self.on_message(peer, &msg);
                 Ok("Done.".into())
             }
             "read_pane" => {
                 let id = a["pane"].as_str().unwrap_or_default();
                 self.state.lock().pane(id).ok_or("No such pane on this machine.")?;
                 let lines = a["lines"].as_f64().unwrap_or(80.0).clamp(1.0, 400.0) as usize;
-                let session = SESSIONS.get(id).ok_or("That pane hasn't started yet.")?;
-                let text = session.read_text(lines);
                 let pane = self.state.lock().pane(id).cloned();
                 let asks = pane.and_then(|p| pane_asks(&p)).map_or_else(String::new, |q| format!("\n\n{}", q.describe()));
+                // A WinferCode pane is a chat, not a terminal screen: its transcript.
+                if let Some(text) = crate::chats::transcript(id, lines) {
+                    return Ok(text + &asks);
+                }
+                let session = SESSIONS.get(id).ok_or("That pane hasn't started yet.")?;
+                let text = session.read_text(lines);
                 Ok(if text.is_empty() { "(no output yet)".to_string() } else { text } + &asks)
             }
             "answer_agent" => {
@@ -987,7 +1102,7 @@ impl Host {
             }
             "spawn_agent" => {
                 let ws = spawn_workspace(&self.state.lock(), a["workspace"].as_str())?;
-                let req = json!({"workspaceId": ws, "provider": a["provider"], "text": a["prompt"], "worktree": a["worktree"], "model": a["model"], "effort": a["effort"], "role": a["role"], "title": a["title"]});
+                let req = json!({"workspaceId": ws, "provider": a["provider"], "text": a["prompt"], "worktree": a["worktree"], "model": a["model"], "effort": a["effort"], "role": a["role"], "title": a["title"], "parent": a["parent"]});
                 let r = self.new_pane(&req, "");
                 if r["ok"] != true {
                     return Err(r["error"].as_str().unwrap_or("Couldn't start it.").to_string());
@@ -1033,7 +1148,7 @@ impl Host {
                         format!("{} · {kind} · {}", p.name, p.link.via.map_or("offline".to_string(), |v| format!("online ({v})")))
                     })
                     .collect();
-                let here = self.with_state(|s| s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", "));
+                let here = self.with_state(|s| s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", "));
                 let me = format!("You're on {} (server, this machine; workspaces: {here}). Its files and commands are yours directly; the machines below only through these tools:", connect.status().name);
                 Ok(if rows.is_empty() { format!("{me}\nNo paired machines.") } else { format!("{me}\n{}", rows.join("\n")) })
             }
@@ -1209,7 +1324,13 @@ impl Host {
                     None => Err("No such pane. list_panes shows them.".into()),
                 }
             }
-            "spawn_agent" => self.remote_tool("", tool, a),
+            "spawn_agent" => {
+                let mut with_parent = a.clone();
+                if !me.is_empty() && with_parent.get("parent").is_none_or(Value::is_null) {
+                    with_parent["parent"] = json!(me);
+                }
+                self.remote_tool("", tool, &with_parent)
+            }
             // Models: what WinferCode agents here can run, and switching one mid-run.
             "list_models" => {
                 let models = crate::chats::config(me).map(|(_, m)| m).unwrap_or_default();
@@ -1321,6 +1442,14 @@ fn screen_thread(pane_id: &str) -> Value {
     json!({"t": "thread", "paneId": pane_id, "messages": messages, "source": "screen"})
 }
 
+/// The answer to a phone's `upload` chunk.
+fn upload_answer(msg: &Value) -> Value {
+    match winfer_backend::uploads::handle(msg) {
+        Ok(v) => json!({"t": "ack", "ok": true, "received": v["received"]}),
+        Err(e) => json!({"t": "ack", "ok": false, "error": e}),
+    }
+}
+
 pub(crate) fn write_chat(pane_id: &str, cmd: &Cmd) {
     let line = format!("{}\n", cmd.json());
     let echo = connect_term::chat_echo(&line);
@@ -1336,23 +1465,23 @@ pub(crate) fn write_chat(pane_id: &str, cmd: &Cmd) {
 /// The workspace another machine's spawn_agent starts in (its id): the one named, else the
 /// first. Never a new one.
 fn spawn_workspace(s: &AppState, name: Option<&str>) -> Result<String, String> {
+    let mut user = s.workspaces.iter().filter(|w| w.is_user_workspace());
     let found = match name.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => s.workspaces.iter().find(|w| w.name.eq_ignore_ascii_case(n)),
-        None => s.workspaces.first(),
+        Some(n) => user.find(|w| w.name.eq_ignore_ascii_case(n)),
+        None => user.next(),
     };
-    found.map(|w| w.id.clone()).ok_or_else(|| match name {
-        _ if s.workspaces.is_empty() => "No workspace is open on this server: open one with new_remote_workspace.".to_string(),
-        n => format!("No workspace “{}” here. Workspaces: {}.", n.unwrap_or_default(), s.workspaces.iter().map(|w| w.name.clone()).collect::<Vec<_>>().join(", ")),
+    found.map(|w| w.id.clone()).ok_or_else(|| {
+        let names: Vec<&str> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.as_str()).collect();
+        match name {
+            _ if names.is_empty() => "No workspace is open on this server: open one with new_remote_workspace.".to_string(),
+            n => format!("No workspace “{}” here. Workspaces: {}.", n.unwrap_or_default(), names.join(", ")),
+        }
     })
 }
 
-/// Tiled panes in layout order, then the rest; never other machines' (remote tiles).
+/// Tiled panes in layout order, then headless sub-threads, then archived; never other machines' (remote tiles).
 fn ordered(ws: &Workspace) -> Vec<&Pane> {
-    let tiled = ws.layout.as_ref().map(leaves).unwrap_or_default();
-    let mut panes: Vec<&Pane> = tiled.iter().filter_map(|id| ws.panes.iter().find(|p| p.id == *id)).collect();
-    panes.extend(ws.panes.iter().filter(|p| !tiled.contains(&p.id)));
-    panes.retain(|p| p.remote.is_none());
-    panes
+    ws.ordered_panes().into_iter().filter(|p| p.remote.is_none()).collect()
 }
 
 fn status_name(status: AgentStatus) -> &'static str {
@@ -1402,8 +1531,8 @@ fn server_tools() -> Vec<Value> {
             "worktree": {"type": "boolean", "description": "Its own git worktree (default: the workspace's setting); false for commands and chores"},
             "workspace": {"type": "string", "description": "Workspace name on that machine (default: its first)"}
         }, "required": ["machine", "provider"]}}),
-        json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, or close the pane.", "inputSchema": {"type": "object", "properties": {
-            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "close"]}
+        json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, archive or restore it, or close the pane.", "inputSchema": {"type": "object", "properties": {
+            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "archive", "restore", "close"]}
         }, "required": ["pane", "action"]}}),
         json!({"name": "add_workspace", "description": "Open a workspace on this machine: an existing folder (path), or a git repository it clones first (git_url, optional branch and parent folder). Only for project work in a folder that isn't open yet; running commands needs no new workspace.", "inputSchema": {"type": "object", "properties": workspace_props(None)}}),
         json!({"name": "remove_workspace", "description": "Remove a workspace from this machine: its sessions close; the folder and worktrees stay. Not the one you run in.", "inputSchema": {"type": "object", "properties": {"workspace": {"type": "string", "description": "Workspace name"}}, "required": ["workspace"]}}),
@@ -1448,4 +1577,74 @@ mod tests {
         assert!(!is_task_title("Task list cleanup"));
         assert!(!is_task_title("Claude Code"));
     }
+
+    #[test]
+    fn pane_archive_and_restore_toggle_archived_state_and_mirror_json() {
+        use super::{Host, apply_archive};
+
+        let mut s = AppState::default();
+        let ws = s.workspace_for_folder("/srv/api", "api");
+        let pane_id = s.add_pane("claude", AddPane { workspace_id: Some(ws), worktree: Some(false), ..Default::default() });
+        assert!(!s.pane(&pane_id).unwrap().archived);
+        assert_eq!(Host::pane_json(&s, s.pane(&pane_id).unwrap())["archived"], false);
+
+        // Restoring an active pane is a no-op.
+        assert!(!apply_archive(&mut s, &pane_id, true));
+        // Archiving flips archived to true and updates the mirror JSON.
+        assert!(apply_archive(&mut s, &pane_id, false));
+        assert!(s.pane(&pane_id).unwrap().archived);
+        assert_eq!(Host::pane_json(&s, s.pane(&pane_id).unwrap())["archived"], true);
+        // Archiving again is a no-op.
+        assert!(!apply_archive(&mut s, &pane_id, false));
+
+        // Restoring flips archived back to false and updates the mirror JSON.
+        assert!(apply_archive(&mut s, &pane_id, true));
+        assert!(!s.pane(&pane_id).unwrap().archived);
+        assert_eq!(Host::pane_json(&s, s.pane(&pane_id).unwrap())["archived"], false);
+        assert!(!apply_archive(&mut s, "missing-pane", false));
+    }
+
+    #[test]
+    fn spawn_workspace_ignores_hidden_no_project_workspace() {
+        let mut s = AppState::default();
+        s.ensure_no_project_workspace();
+        assert!(spawn_workspace(&s, None).is_err());
+        assert!(spawn_workspace(&s, Some(winfer_core::model::NO_PROJECT_LABEL)).is_err());
+
+        let api = s.workspace_for_folder("/srv/api", "api");
+        assert_eq!(spawn_workspace(&s, None).as_deref(), Ok(api.as_str()));
+        assert_eq!(spawn_workspace(&s, Some("api")).as_deref(), Ok(api.as_str()));
+        assert!(spawn_workspace(&s, Some(winfer_core::model::NO_PROJECT_LABEL)).is_err());
+    }
+
+    #[test]
+    fn pane_json_includes_parent_pane_and_roundtrips_through_snapshot() {
+        let mut s = AppState::default();
+        let ws = s.workspace_for_folder("/srv/api", "api");
+        let parent = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), worktree: Some(false), ..Default::default() });
+        let child = s.add_pane(
+            "claude",
+            AddPane { workspace_id: Some(ws), worktree: Some(false), parent_pane: Some(parent.clone()), ..Default::default() },
+        );
+        assert!(super::Host::pane_json(&s, s.pane(&parent).unwrap())["parent"].is_null());
+        assert_eq!(super::Host::pane_json(&s, s.pane(&child).unwrap())["parent"], parent);
+
+        let snap = s.snapshot();
+        let mut restored = AppState::default();
+        restored.hydrate(snap);
+        assert_eq!(restored.pane(&child).unwrap().parent_pane.as_deref(), Some(parent.as_str()));
+    }
+}
+
+fn apply_archive(s: &mut AppState, pane_id: &str, restore: bool) -> bool {
+    let current = s.pane(pane_id).map(|p| p.archived);
+    if current != Some(restore) {
+        return false;
+    }
+    if restore {
+        s.unarchive_pane(pane_id);
+    } else {
+        s.archive_pane(pane_id);
+    }
+    true
 }

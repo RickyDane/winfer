@@ -2,6 +2,7 @@
 
 pub mod accounts_sync;
 pub mod backend;
+pub mod change_summary;
 pub mod connect;
 pub mod connect_browser;
 pub mod input_queue;
@@ -9,6 +10,7 @@ pub mod connect_devices;
 pub mod connect_files;
 pub mod connect_term;
 pub mod devices;
+pub mod diff;
 pub mod ios_sim;
 pub mod jarvis_policy;
 pub mod folders;
@@ -25,6 +27,8 @@ pub mod reminders;
 pub mod request;
 pub mod review;
 pub mod scrcpy;
+pub mod settle;
+pub mod setup;
 pub mod usage;
 pub mod status;
 pub mod terminal;
@@ -35,6 +39,7 @@ pub mod worktree_cleanup;
 
 pub mod code {
     pub mod bg_note;
+    pub mod chat_text;
     pub mod home_event;
     pub mod mobile;
     pub mod names;

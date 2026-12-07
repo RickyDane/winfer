@@ -7,12 +7,16 @@ import { activeIsServer } from "../pairing";
 import { forMachine } from "../multi";
 import { Avatar, ConnNotice, Icon, ProviderMark, STATUS_LABEL, providerInfo, toolIcon, toolText, toolTint, type IconName } from "./common";
 import { VizReport } from "./Viz";
-import { buildDisplayRows, describeStep, useCompactTools, workGroupSummary } from "./compactTools";
+import { buildDisplayRows, collapseTurns, describeStep, turnLabel, useCompactTools, workGroupSummary } from "./compactTools";
 import { useShowBgNotes } from "./bgNotes";
 import { Markdown } from "./Markdown";
 import { EffortIcon, EffortPicker, ModelPicker, Sheet, backendOf, effortLabel } from "./Pickers";
 import { PanelSheet, hasPanel } from "./Panel";
 import { Sky } from "./Sky";
+import { findTaskOrchestratorPane } from "./tasks";
+import { tooBig, uploadFiles } from "../upload";
+
+export type ThreadPicker = "model" | "effort" | "menu" | "bg" | "panel" | null;
 
 type ToolState = "running" | "done" | "failed" | "stopped" | "unknown";
 
@@ -263,7 +267,7 @@ function Background({ items }: { items: Message[] }) {
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 /** The desktop header's pill: how many subagents and background shells are running; tap for the list. */
-function BgChip({ items, open, onOpen }: { items: BgItem[]; open: boolean; onOpen: () => void }) {
+export function BgChip({ items, open, onOpen }: { items: BgItem[]; open: boolean; onOpen: () => void }) {
   const agents = items.filter((t) => t.kind === "agent").length;
   const shells = items.length - agents;
   const label = [agents && plural(agents, "subagent"), shells && plural(shells, "background shell")].filter(Boolean).join(" · ");
@@ -345,15 +349,15 @@ function BgSheet({ client, paneId, items, ready, onClose }: { client: DesktopCli
   );
 }
 
-/** Where the turn ended, as the desktop's "Worked for…" divider. */
-function EndMark({ pane }: { pane: Pane }) {
+/** A turn that stopped with an error, and when. */
+function ErrorMark({ pane }: { pane: Pane }) {
   useTick(30_000);
   const when = ago(pane.updatedAt) === "now" ? "just now" : `${ago(pane.updatedAt)} ago`;
   return (
-    <div className="end-mark" data-status={pane.status}>
+    <div className="end-mark">
       <span>
-        <Icon name={pane.status === "done" ? "check" : "alert"} size={11} />
-        {pane.status === "done" ? "Finished" : "Stopped with an error"} · {when}
+        <Icon name="alert" size={11} />
+        Stopped with an error · {when}
       </span>
     </div>
   );
@@ -399,9 +403,25 @@ const QUICK_Q = ["Yes", "No", "You decide", "Explain the options"];
 /** `/Users/me/code/app` → `~/code/app`. */
 export const homePath = (p: string) => p.replace(/^\/(Users|home)\/[^/]+/, "~");
 
-export function Thread({ client, paneId }: { client: DesktopClient; paneId: string }) {
+export interface ThreadProps {
+  client: DesktopClient;
+  paneId: string;
+  /** Synthetic pane (e.g. a forked task's orchestrator) when it isn't in `state.panes`. */
+  paneOverride?: Pane;
+  /** Omit the outer `.screen` and `.pane-head` when embedded inside `TaskView`. */
+  embedded?: boolean;
+  /** Controlled picker state when `TaskView`'s header triggers `bg` / `panel` / `menu`. */
+  picker?: ThreadPicker;
+  onPicker?: (p: ThreadPicker) => void;
+  /** Explicit back destination (e.g. `"/home"` from `TaskView`). */
+  backTo?: string;
+  /** True when rendering a task orchestrator (adjusts menu actions). */
+  isTaskOrchestrator?: boolean;
+}
+
+export function Thread({ client, paneId, paneOverride, embedded = false, picker: controlledPicker, onPicker, backTo, isTaskOrchestrator = false }: ThreadProps) {
   const state = useClient(client);
-  const pane = state.panes.find((p) => p.id === paneId);
+  const pane = paneOverride ?? state.panes.find((p) => p.id === paneId) ?? findTaskOrchestratorPane(state.panes, paneId) ?? undefined;
   const thread = state.threads[paneId];
   // This pane's own machine's link, when several are paired.
   const link = forMachine(state, pane?.machine);
@@ -413,8 +433,14 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
   const [picked, setPicked] = useState<number | null>(null);
   /** A "Type something" row the composer answers. */
   const [typing, setTyping] = useState<number | null>(null);
-  const [picker, setPicker] = useState<"model" | "effort" | "menu" | "bg" | "panel" | null>(null);
+  const [ownPicker, setOwnPicker] = useState<ThreadPicker>(null);
+  const picker = onPicker ? (controlledPicker ?? null) : ownPicker;
+  const setPicker = onPicker ?? setOwnPicker;
   const [confirm, setConfirm] = useState(false);
+  /** Files picked for the next message; they stay until it's sent. */
+  const [files, setFiles] = useState<File[]>([]);
+  const [upload, setUpload] = useState<{ sent: number; total: number } | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const stick = useRef(true);
@@ -466,9 +492,21 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
     else setUnseen(true);
   }, [messages.length, raw.at(-1)?.id, raw.at(-1)?.text, pane?.request, pane?.status]);
 
+  function pickFiles(list: FileList | null) {
+    const picked = Array.from(list ?? []);
+    const big = picked.map(tooBig).find(Boolean);
+    if (big) setErr(big);
+    setFiles((current) => [...current, ...picked.filter((f) => !tooBig(f))]);
+  }
+
   async function act(kind: "send" | "approve" | "decline" | "interrupt", text = draft.trim()) {
     if (busy) return;
-    if (kind === "send" && !text) return;
+    const attached = kind === "send" ? files : [];
+    if (kind === "send" && !text && !attached.length) return;
+    if (attached.length && typing !== null) {
+      setErr("Files go with a message, not with a choice's answer.");
+      return;
+    }
     setBusy(kind);
     setErr(null);
     haptic(kind === "interrupt" ? [6, 30, 6] : 8);
@@ -481,17 +519,29 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
       // Text for a "Type something" row answers through that row.
       const msg =
         kind === "send" && typing !== null ? ({ t: "choose", paneId, option: typing, text } as const) : kind === "send" ? ({ t: "send", paneId, text } as const) : ({ t: kind, paneId } as const);
-      if (msg.t === "send" && !pane?.request) await client.sendMessage(paneId, text);
+      if (msg.t === "send" && attached.length) {
+        // The files go to the pane's machine first; the message then names them.
+        setBusy("upload");
+        const machine = pane?.machineName ?? state.welcome?.desktop;
+        const uploaded = await uploadFiles((m) => client.request(m), paneId, attached, (sent, total) => setUpload({ sent, total }), machine);
+        setUpload(null);
+        setBusy("send");
+        if (!pane?.request) await client.sendMessage(paneId, text, uploaded);
+        else await client.request({ ...msg, files: uploaded });
+        setFiles((current) => current.filter((f) => !attached.includes(f)));
+      } else if (msg.t === "send" && !pane?.request) await client.sendMessage(paneId, text);
       else await client.request(msg);
       if (kind === "send") {
         setTyping(null);
       }
       stick.current = true;
     } catch (e) {
+      // Nothing is lost: the text comes back, the files never left the composer.
       if (kind === "send") setDraft((current) => current || text);
       setErr((e as Error).message);
       throw e;
     } finally {
+      setUpload(null);
       setBusy(null);
     }
   }
@@ -528,12 +578,17 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
   const info = providerInfo(pane?.provider ?? null);
   const active = working || pane?.status === "needs-input";
   const compactTools = useCompactTools(state.compactTools);
-  const { rows: displayRows, hasLiveGroup } = buildDisplayRows(messages, working, thinking, compactTools);
+  const built = buildDisplayRows(messages, working, thinking, compactTools);
+  const { hasLiveGroup } = built;
+  const [expandedTurns, setExpandedTurns] = useState<ReadonlySet<string>>(() => new Set());
+  // Finished turns fold up, in Home's threads too.
+  const displayRows = collapseTurns(built.rows, active, expandedTurns);
   const background = messages.filter((m) => m.background && toolState(m, active) === "running");
   // The foreground call in flight: the newest running one that isn't background work.
   const current = working ? ([...messages].reverse().find((m) => m.role === "tool" && !m.background && m.state === "running") ?? null) : null;
   const quick = !draft && !req && pane?.status === "done" ? QUICK_DONE : !draft && req?.kind === "question" && !options.length ? QUICK_Q : null;
-  const mode = working && !draft.trim() ? "stop" : draft.trim() ? "send" : "idle";
+  const hasContent = !!draft.trim() || files.length > 0;
+  const mode = working && !hasContent ? "stop" : hasContent ? "send" : "idle";
 
 
   const cfg = pane?.config ?? null;
@@ -559,12 +614,12 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
       .finally(() => setBusy(null));
   };
 
-  const closePicker = useCallback(() => setPicker(null), []);
+  const closePicker = useCallback(() => setPicker(null), [setPicker]);
 
   // Back leads to the tab that lists this pane, also after it's gone.
   const fromHome = useRef(false);
   if (pane) fromHome.current = !!pane.home;
-  const back = () => go(fromHome.current || fromTask(paneId) ? "/home" : "/");
+  const back = () => go(backTo ?? (fromHome.current || fromTask(paneId) ? "/home" : "/"));
 
   const closeSession = () => {
     if (!pane) return;
@@ -572,12 +627,38 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
     haptic([10, 30, 10]);
     setPicker(null);
     void client.request({ t: "pane.close", paneId: pane.id }).catch(() => {});
-    back();
+    if (!isTaskOrchestrator) back();
   };
+
+  const attachPill = pane ? <Pill icon={<PillIcon name="attach" />} title="Attach files" disabled={!ready || !!busy} onClick={() => (haptic(5), fileInput.current?.click())} /> : null;
+  const attachments =
+    files.length || upload ? (
+      <div className="attachments">
+        {files.map((f, i) => (
+          <span key={`${f.name}-${i}`} className="attachment" title={f.name}>
+            <Icon name="file" size={13} />
+            <span className="attachment-name">{f.name}</span>
+            <span className="attachment-size">{fileSize(f.size)}</span>
+            {!busy && (
+              <button className="attachment-x" aria-label={`Remove ${f.name}`} onClick={() => setFiles((current) => current.filter((_, j) => j !== i))}>
+                <Icon name="x" size={12} />
+              </button>
+            )}
+          </span>
+        ))}
+        {upload && (
+          <div className="upload-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={upload.total ? Math.round((upload.sent / upload.total) * 100) : 0}>
+            <span>Sending files… {upload.total ? Math.round((upload.sent / upload.total) * 100) : 0}%</span>
+            <i style={{ width: `${upload.total ? (upload.sent / upload.total) * 100 : 0}%` }} />
+          </div>
+        )}
+      </div>
+    ) : null;
 
   const pills = pane ? (
     cfg ? (
       <>
+        {attachPill}
         {cfg.mode && <Pill icon={<PillIcon name={cfg.yolo ? "bolt" : "shield"} />} label={cfg.mode} tone={cfg.yolo ? "warn" : undefined} title={`Mode: ${cfg.mode}`} />}
         <Pill
           icon={backend ? <ProviderMark provider={backend.id} size={14} /> : <PillIcon name="sparkle" />}
@@ -592,55 +673,60 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
         {cfg.branch && <Pill icon={<PillIcon name="branch" />} label={cfg.branch} title={`Branch: ${cfg.branch}`} />}
       </>
     ) : (
-      info && <Pill icon={<span style={{ color: info.mark, display: "grid" }}><ProviderMark provider={pane.provider} size={14} /></span>} label={info.name} />
+      <>
+        {attachPill}
+        {info && <Pill icon={<span style={{ color: info.mark, display: "grid" }}><ProviderMark provider={pane.provider} size={14} /></span>} label={info.name} />}
+      </>
     )
   ) : null;
 
-  return (
-    <div className="screen thread" data-empty={empty || undefined}>
+  const body = (
+    <>
       {empty && <Sky />}
-      <header className="pane-head">
-        <button className="icon-btn" aria-label="Back" onClick={back}>
-          <Icon name="back" size={19} />
-        </button>
-        {pane && <Avatar pane={pane} small morph />}
-        <div className="pane-title">
-          <b style={{ viewTransitionName: vtName("tt", paneId) } as CSSProperties}>{pane?.title ?? "Agent"}</b>
-          <span className="pane-meta">
-            {pane ? (
-              <>
-                {pane.machineName && <span className="meta-item">{pane.machineName}</span>}
-                <span className="chip-ws">{pane.workspace}</span>
-                {cfg?.branch ? (
-                  <span className="meta-item">
-                    <Icon name="branch" size={11} /> {cfg.branch}
+      {!embedded && (
+        <header className="pane-head">
+          <button className="icon-btn" aria-label="Back" onClick={back}>
+            <Icon name="back" size={19} />
+          </button>
+          {pane && <Avatar pane={pane} small morph />}
+          <div className="pane-title">
+            <b style={{ viewTransitionName: vtName("tt", paneId) } as CSSProperties}>{pane?.title ?? "Agent"}</b>
+            <span className="pane-meta">
+              {pane ? (
+                <>
+                  {pane.machineName && <span className="meta-item">{pane.machineName}</span>}
+                  <span className="chip-ws">{pane.workspace}</span>
+                  {cfg?.branch ? (
+                    <span className="meta-item">
+                      <Icon name="branch" size={11} /> {cfg.branch}
+                    </span>
+                  ) : (
+                    info && <span className="meta-item">{info.name}</span>
+                  )}
+                  <span className="meta-status" data-status={pane.status}>
+                    {STATUS_LABEL[pane.status]}
                   </span>
-                ) : (
-                  info && <span className="meta-item">{info.name}</span>
-                )}
-                <span className="meta-status" data-status={pane.status}>
-                  {STATUS_LABEL[pane.status]}
-                </span>
-              </>
-            ) : state.panes.length ? (
-              "This agent's pane was closed"
-            ) : (
-              "Loading…"
-            )}
-          </span>
-        </div>
-        {pane?.background?.length ? <BgChip items={pane.background} open={picker === "bg"} onOpen={() => setPicker("bg")} /> : null}
-        {pane && hasPanel(state, pane) && (
-          <button className="icon-btn panel-btn" aria-label="Side panel" title="Side panel" data-on={picker === "panel" || undefined} onClick={() => (haptic(5), setPicker("panel"))}>
-            <Icon name="panel" size={18} />
-          </button>
-        )}
-        {pane && (
-          <button className="icon-btn" aria-label="More" onClick={() => (haptic(5), setConfirm(false), setPicker("menu"))}>
-            <Icon name="more" size={18} />
-          </button>
-        )}
-      </header>
+                </>
+              ) : state.panes.length ? (
+                "This agent's pane was closed"
+              ) : (
+                "Loading…"
+              )}
+            </span>
+          </div>
+          {pane?.background?.length ? <BgChip items={pane.background} open={picker === "bg"} onOpen={() => setPicker("bg")} /> : null}
+          {pane && hasPanel(state, pane) && (
+            <button className="icon-btn panel-btn" aria-label="Side panel" title="Side panel" data-on={picker === "panel" || undefined} onClick={() => (haptic(5), setPicker("panel"))}>
+              <Icon name="panel" size={18} />
+            </button>
+          )}
+          {pane && (
+            <button className="icon-btn" aria-label="More" onClick={() => (haptic(5), setConfirm(false), setPicker("menu"))}>
+              <Icon name="more" size={18} />
+            </button>
+          )}
+        </header>
+      )}
 
       <div
         className="scroll"
@@ -670,6 +756,26 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
           )}
           {empty && <Welcome status={welcomeStatus} where={where} server={link.welcome?.server} disabled={!ready || !!busy} onPick={pane?.request ? undefined : sendPrompt} />}
           {displayRows.map((b, i) => {
+            if (b.kind === "turn") {
+              const open = expandedTurns.has(b.key);
+              return (
+                <div key={b.key} className="wg" data-open={open}>
+                  <button
+                    className="wg-head"
+                    aria-expanded={open}
+                    onClick={() => {
+                      haptic(5);
+                      const next = new Set(expandedTurns);
+                      if (!next.delete(b.key)) next.add(b.key);
+                      setExpandedTurns(next);
+                    }}
+                  >
+                    <span className="wg-label">{turnLabel(b.ms, b.steps)}</span>
+                    <Icon name="right" size={13} className="wg-chev" />
+                  </button>
+                </div>
+              );
+            }
             if (b.kind === "work-group")
               return (
                 <WorkGroup
@@ -710,7 +816,7 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
           )}
           {pane && working && !hasLiveGroup && <WorkingRow pane={pane} current={current} thinking={thinking} />}
           {pane && background.length > 0 && <Background items={background} />}
-          {pane && !working && (pane.status === "done" || pane.status === "error") && messages.length > 0 && <EndMark pane={pane} />}
+          {pane && !working && pane.status === "error" && messages.length > 0 && <ErrorMark pane={pane} />}
         </div>
       </div>
 
@@ -824,7 +930,9 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
           onSend={() => void act(mode === "stop" ? "interrupt" : "send").catch(() => {})}
           placeholder={typingLabel ? `${typingLabel.replace(/\.$/, "")}…` : req?.kind === "question" ? "Type your answer…" : working ? "Steer the agent…" : `Message ${info?.name ?? "the agent"}…`}
           pills={pills}
+          above={attachments}
         />
+        <input ref={fileInput} type="file" multiple hidden onChange={(e) => (pickFiles(e.target.files), (e.target.value = ""))} />
       </footer>
       {picker === "model" && pane && cfg && <ModelPicker client={client} pane={pane} config={cfg} online={ready} onClose={() => setPicker(null)} />}
       {picker === "effort" && pane && cfg && <EffortPicker client={client} pane={pane} config={cfg} online={ready} onClose={() => setPicker(null)} />}
@@ -854,13 +962,27 @@ export function Thread({ client, paneId }: { client: DesktopClient; paneId: stri
               </button>
             )}
             <button className="menu-item danger" disabled={!ready} onClick={closeSession}>
-              <Icon name="x" size={16} /> {confirm ? "Stop the agent and close?" : "Close session"}
+              <Icon name="x" size={16} />{" "}
+              {isTaskOrchestrator ? (confirm ? "Stop the orchestrator now?" : "Stop orchestrator") : confirm ? "Stop the agent and close?" : "Close session"}
             </button>
           </div>
         </Sheet>
       )}
+    </>
+  );
+
+  if (embedded) return body;
+  return (
+    <div className="screen thread" data-empty={empty || undefined}>
+      {body}
     </div>
   );
+}
+
+/** "2.4 MB", "830 KB". */
+export function fileSize(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
 }
 
 /** A question's text: its header line (a form's "Style (1/2)") small above the question. */

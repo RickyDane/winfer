@@ -12,6 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ pub struct WorktreeDiff {
     pub untracked: Vec<String>,
     /// Lines in the untracked text files (new files the diff doesn't show).
     pub untracked_lines: u64,
+    /// Lines of each untracked file, in `untracked`'s order.
+    pub untracked_line_counts: Vec<u64>,
     /// Commits on the worktree branch that aren't on the base.
     pub ahead: u32,
     /// Uncommitted changes (tracked or untracked) in the worktree.
@@ -523,6 +526,9 @@ pub fn is_winfer_branch(repo: &Path, branch: &str) -> bool {
     branch.starts_with("winfer/") || git(repo, &["config", "--type=bool", "--get", &mark_key(branch)]).is_ok_and(|v| v == "true")
 }
 
+/// Serializes picking a free worktree/branch name so parallel panes don't collide.
+static CREATE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Adds a worktree on a new branch off the current one, under the first free name `name` gives
 /// for 1, 2, … (it also gets the existing branch names).
 fn add_new(
@@ -547,8 +553,7 @@ fn add_new(
     // one and claiming it must not interleave, or both pick it and one fails with "already
     // exists". The lock covers this process; the retry covers anything else (another winfer,
     // a manual `git worktree add`) taking the name in between.
-    static CREATE: Mutex<()> = Mutex::new(());
-    let _guard = CREATE.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (branches, used) = taken_names(&repo)?;
     // Bounded so an unexpected "already exists" can't loop forever.
@@ -614,18 +619,20 @@ pub fn diff(info: &WorktreeInfo) -> Result<WorktreeDiff, String> {
     let merge_base = git(path, &["merge-base", &info.base, "HEAD"])?;
     // Diffing against the merge base with no second commit compares to the working tree,
     // so committed and uncommitted changes show together.
-    let diff = git(path, &["diff", "--no-color", &merge_base])?;
+    // Fixed prefixes and rename detection whatever the user's git config says.
+    let diff = git(path, &["-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "-M", "--src-prefix=a/", "--dst-prefix=b/", &merge_base])?;
     let diff_bytes = diff.len() as u64;
     let (diff, diff_truncated) = cap_diff(diff, MAX_DIFF_BYTES);
     if diff_truncated {
         crate::diagnostics::warn("payload", &format!("worktree diff capped: {diff_bytes} bytes, sending first {MAX_DIFF_BYTES}"));
         crate::diagnostics::breadcrumb(format!("worktree diff capped {diff_bytes}B"));
     }
-    let untracked = git(path, &["ls-files", "--others", "--exclude-standard"])?
+    let untracked = git(path, &["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard"])?
         .lines()
         .map(String::from)
         .collect::<Vec<_>>();
-    let untracked_lines = untracked.iter().map(|f| text_lines(&path.join(f))).sum();
+    let untracked_line_counts: Vec<u64> = untracked.iter().map(|f| text_lines(&path.join(f))).collect();
+    let untracked_lines = untracked_line_counts.iter().sum();
     let ahead = git(
         path,
         &["rev-list", "--count", &format!("{}..HEAD", info.base)],
@@ -639,6 +646,7 @@ pub fn diff(info: &WorktreeInfo) -> Result<WorktreeDiff, String> {
         diff_truncated,
         untracked,
         untracked_lines,
+        untracked_line_counts,
         ahead,
         dirty,
     })
@@ -1129,6 +1137,605 @@ pub async fn worktree_remove(info: WorktreeInfo, delete_branch: bool) -> Result<
 #[tauri::command]
 pub async fn worktree_remove_many(items: Vec<RemoveRequest>) -> Result<Vec<RemoveFailure>, String> {
     blocking(move || Ok(remove_many(&items))).await
+}
+
+// ---- stepped worktree setup primitives (native app & winferd) ----
+
+/// Public wrapper so callers in `winfer-core` resolve the same worktrees directory.
+#[allow(dead_code)]
+pub fn worktrees_dir_for(app: &AppHandle) -> Result<PathBuf, String> {
+    worktrees_dir(app)
+}
+
+enum GitStepError {
+    Cancelled,
+    Failed(String),
+}
+
+fn run_git_cancellable(dir: &Path, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Result<GitOutput, GitStepError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(GitStepError::Cancelled);
+    }
+    let mut child = crate::env::no_window(&mut Command::new("git"))
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .envs(login_env())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| GitStepError::Failed(format!("couldn't run git: {e}")))?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(5);
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitStepError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GitStepError::Failed(format!(
+                    "git {} took longer than {}s and was stopped",
+                    args.first().unwrap_or(&""),
+                    timeout.as_secs()
+                )));
+            }
+            Ok(None) => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            Err(e) => return Err(GitStepError::Failed(format!("couldn't run git: {e}"))),
+        }
+    };
+    Ok(GitOutput {
+        code: status.code(),
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+fn combined_output(out: &GitOutput) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout.trim_end().to_string(),
+        (true, false) => stderr.trim_end().to_string(),
+        (false, false) => format!("{}\n{}", stdout.trim_end(), stderr.trim_end()),
+    }
+}
+
+fn error_line(out: &GitOutput, fallback: &str) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let trimmed = stderr.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    fallback.to_string()
+}
+
+#[derive(Debug, Clone)]
+pub enum FetchBaseOutcome {
+    NotAGitRepo,
+    Skipped {
+        repo: String,
+        base: String,
+        start_ref: String,
+        output: String,
+    },
+    Fetched {
+        repo: String,
+        base: String,
+        start_ref: String,
+        output: String,
+    },
+    Failed {
+        repo: String,
+        base: String,
+        error: String,
+        output: String,
+    },
+    Cancelled,
+}
+
+/// Step 1 of worktree setup: fetches the base branch's upstream remote if one exists.
+/// Skips cleanly when the repo has no remote or when network is locked ("Alles lokal").
+/// If the local base is strictly behind its upstream, `start_ref` points at the upstream so
+/// the new worktree gets the latest commits without modifying the user's checked-out branch.
+#[allow(dead_code)]
+pub fn fetch_base_for_worktree(dir: &Path, cancel: &AtomicBool) -> FetchBaseOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return FetchBaseOutcome::Cancelled;
+    }
+    let Some(repo) = repo_root(dir) else {
+        return FetchBaseOutcome::NotAGitRepo;
+    };
+    let repo_str = repo.to_string_lossy().into_owned();
+    let base = match current_branch(&repo) {
+        Ok(b) => b,
+        Err(e) => {
+            return FetchBaseOutcome::Failed {
+                repo: repo_str,
+                base: String::new(),
+                error: e,
+                output: String::new(),
+            };
+        }
+    };
+    if crate::net_lock::locked() {
+        return FetchBaseOutcome::Skipped {
+            repo: repo_str,
+            base: base.clone(),
+            start_ref: base,
+            output: "Network locked (Alles lokal); using local base branch.".into(),
+        };
+    }
+    let local_ref = format!("refs/heads/{base}");
+    let upstream_info = git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(upstream:short)%09%(upstream:remotename)%09%(upstream:remoteref)",
+            &local_ref,
+        ],
+    )
+    .ok()
+    .and_then(|line| {
+        let mut parts = line.split('\t');
+        let short = parts.next()?.trim();
+        let remote = parts.next()?.trim();
+        let rref = parts.next().unwrap_or_default().trim();
+        if short.is_empty() || remote.is_empty() || remote == "." {
+            return None;
+        }
+        let remote_branch = rref
+            .strip_prefix("refs/heads/")
+            .or_else(|| short.strip_prefix(&format!("{remote}/")))
+            .unwrap_or(&base);
+        Some((short.to_string(), remote.to_string(), remote_branch.to_string()))
+    })
+    .or_else(|| {
+        // Fallback: `origin/<base>` exists as a remote-tracking ref even without explicit upstream config.
+        let candidate = format!("origin/{base}");
+        let has_origin = git(&repo, &["remote"]).ok()?.lines().any(|r| r.trim() == "origin");
+        if has_origin && git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{candidate}")]).is_ok() {
+            Some((candidate, "origin".to_string(), base.clone()))
+        } else {
+            None
+        }
+    });
+
+    let Some((upstream, remote, remote_branch)) = upstream_info else {
+        return FetchBaseOutcome::Skipped {
+            repo: repo_str,
+            base: base.clone(),
+            start_ref: base,
+            output: "No remote tracking branch configured; using local HEAD.".into(),
+        };
+    };
+
+    let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
+    let cmd_header = format!("$ git fetch --no-tags {remote} {remote_branch}");
+    match run_git_cancellable(&repo, &["fetch", "--no-tags", &remote, &refspec], FETCH_TIMEOUT, cancel) {
+        Err(GitStepError::Cancelled) => FetchBaseOutcome::Cancelled,
+        Err(GitStepError::Failed(error)) => FetchBaseOutcome::Failed {
+            repo: repo_str,
+            base,
+            output: format!("{cmd_header}\n{error}"),
+            error,
+        },
+        Ok(out) if out.code != Some(0) => {
+            let error = error_line(&out, "git fetch failed");
+            let body = combined_output(&out);
+            let output = if body.is_empty() { cmd_header } else { format!("{cmd_header}\n{body}") };
+            FetchBaseOutcome::Failed { repo: repo_str, base, error, output }
+        }
+        Ok(out) => {
+            let body = combined_output(&out);
+            let output = if body.is_empty() {
+                format!("{cmd_header}\nUp to date.")
+            } else {
+                format!("{cmd_header}\n{body}")
+            };
+            let latest = git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{upstream}^{{commit}}")]).ok();
+            let current = git(&repo, &["rev-parse", "--verify", "--quiet", &local_ref]).ok();
+            let start_ref = match (current.as_deref(), latest.as_deref()) {
+                (Some(cur), Some(lat)) if cur != lat && git(&repo, &["merge-base", "--is-ancestor", cur, lat]).is_ok() => upstream,
+                _ => base.clone(),
+            };
+            FetchBaseOutcome::Fetched { repo: repo_str, base, start_ref, output }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PartialWorktree {
+    pub repo: String,
+    pub path: String,
+    pub branch: String,
+    pub base: String,
+    pub created_branch: bool,
+    pub created_worktree: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckoutOutcome {
+    NotAGitRepo,
+    Created {
+        info: WorktreeInfo,
+        initial_head: Option<String>,
+        output: String,
+    },
+    Failed {
+        error: String,
+        output: String,
+        partial: Option<PartialWorktree>,
+    },
+    Cancelled {
+        partial: Option<PartialWorktree>,
+    },
+}
+
+/// Step 2 of worktree setup: creates a new worktree and branch from `start_ref` (or current HEAD).
+#[allow(dead_code)]
+pub fn checkout_worktree_named_from(
+    worktrees_dir: &Path,
+    dir: &Path,
+    work: Option<&str>,
+    workspace: &str,
+    start_ref: Option<&str>,
+    cancel: &AtomicBool,
+) -> CheckoutOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return CheckoutOutcome::Cancelled { partial: None };
+    }
+    let Some(repo) = repo_root(dir) else {
+        return CheckoutOutcome::NotAGitRepo;
+    };
+    let repo_str = repo.to_string_lossy().into_owned();
+    let base = match current_branch(&repo) {
+        Ok(b) => b,
+        Err(e) => {
+            return CheckoutOutcome::Failed { error: e, output: String::new(), partial: None };
+        }
+    };
+    let start = start_ref.filter(|s| !s.trim().is_empty()).unwrap_or(&base);
+    let named = work.and_then(branch_slug);
+    let ws_slug: String = words(workspace).join("-").chars().take(MAX_SLUG).collect();
+    let ws_slug = match ws_slug.trim_end_matches('-') {
+        "" => "pane".to_string(),
+        w => w.to_string(),
+    };
+
+    let parent = worktrees_parent(worktrees_dir, &repo);
+    if let Err(e) = std::fs::create_dir_all(&parent) {
+        return CheckoutOutcome::Failed { error: e.to_string(), output: String::new(), partial: None };
+    }
+
+    let _guard = CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (branches, used) = match taken_names(&repo) {
+        Ok(v) => v,
+        Err(e) => return CheckoutOutcome::Failed { error: e, output: String::new(), partial: None },
+    };
+
+    for n in 1..1000u32 {
+        let (kind, leaf) = match &named {
+            Some((kind, slug)) if n == 1 => (*kind, slug.clone()),
+            Some((kind, slug)) => (*kind, format!("{slug}-{n}")),
+            None => ("agent", format!("{ws_slug}-{n}")),
+        };
+        let separator = if branches.contains(&kind.to_string()) { '-' } else { '/' };
+        let branch = format!("{kind}{separator}{leaf}");
+        let path = parent.join(&leaf);
+        if used.contains(&branch.to_lowercase()) || branch_exists(&repo, &branch) || path.exists() {
+            continue;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        let cmd_header = format!("$ git worktree add --no-track -b {branch} {path_str} {start}");
+        match run_git_cancellable(
+            &repo,
+            &["worktree", "add", "--no-track", "-b", &branch, &path_str, start],
+            WORKTREE_ADD_TIMEOUT,
+            cancel,
+        ) {
+            Err(GitStepError::Cancelled) => {
+                let partial_branch = branch_exists(&repo, &branch);
+                let partial_dir = path.exists();
+                let partial = (partial_branch || partial_dir).then(|| {
+                    if partial_branch {
+                        let _ = git(&repo, &["config", &mark_key(&branch), "true"]);
+                    }
+                    PartialWorktree {
+                        repo: repo_str.clone(),
+                        path: path_str.clone(),
+                        branch: branch.clone(),
+                        base: base.clone(),
+                        created_branch: partial_branch,
+                        created_worktree: partial_dir,
+                    }
+                });
+                return CheckoutOutcome::Cancelled { partial };
+            }
+            Err(GitStepError::Failed(error)) => {
+                let partial_branch = branch_exists(&repo, &branch);
+                let partial_dir = path.exists();
+                let partial = (partial_branch || partial_dir).then(|| {
+                    if partial_branch {
+                        let _ = git(&repo, &["config", &mark_key(&branch), "true"]);
+                    }
+                    PartialWorktree {
+                        repo: repo_str.clone(),
+                        path: path_str.clone(),
+                        branch: branch.clone(),
+                        base: base.clone(),
+                        created_branch: partial_branch,
+                        created_worktree: partial_dir,
+                    }
+                });
+                return CheckoutOutcome::Failed {
+                    output: format!("{cmd_header}\n{error}"),
+                    error,
+                    partial,
+                };
+            }
+            Ok(out) if out.code == Some(0) => {
+                if let Err(e) = git(&repo, &["config", &mark_key(&branch), "true"]) {
+                    crate::diagnostics::warn("worktree", &format!("couldn't mark {branch} as winfer's: {e}"));
+                }
+                let initial_head = git(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).ok();
+                seed_codegraph(&repo, &path);
+                let body = combined_output(&out);
+                let output = if body.is_empty() { cmd_header } else { format!("{cmd_header}\n{body}") };
+                return CheckoutOutcome::Created {
+                    info: WorktreeInfo {
+                        repo: repo_str,
+                        path: path_str,
+                        branch,
+                        base,
+                    },
+                    initial_head,
+                    output,
+                };
+            }
+            Ok(out) => {
+                let err = error_line(&out, "git worktree add failed");
+                if err.contains("already exists") {
+                    continue;
+                }
+                let partial_branch = branch_exists(&repo, &branch);
+                let partial_dir = path.exists();
+                let partial = (partial_branch || partial_dir).then(|| {
+                    if partial_branch {
+                        let _ = git(&repo, &["config", &mark_key(&branch), "true"]);
+                    }
+                    PartialWorktree {
+                        repo: repo_str.clone(),
+                        path: path_str.clone(),
+                        branch: branch.clone(),
+                        base: base.clone(),
+                        created_branch: partial_branch,
+                        created_worktree: partial_dir,
+                    }
+                });
+                let body = combined_output(&out);
+                let output = if body.is_empty() { cmd_header } else { format!("{cmd_header}\n{body}") };
+                return CheckoutOutcome::Failed { error: err, output, partial };
+            }
+        }
+    }
+    CheckoutOutcome::Failed {
+        error: "couldn't find a free worktree name".into(),
+        output: String::new(),
+        partial: None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SubmodulesOutcome {
+    None,
+    Done { output: String },
+    Failed { error: String, output: String },
+    Cancelled,
+}
+
+/// Step 3 of worktree setup: initializes submodules if `.gitmodules` declares any.
+#[allow(dead_code)]
+pub fn init_submodules_in(worktree_dir: &Path, cancel: &AtomicBool) -> SubmodulesOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return SubmodulesOutcome::Cancelled;
+    }
+    let gitmodules = worktree_dir.join(".gitmodules");
+    let has_submodules = std::fs::read_to_string(&gitmodules)
+        .ok()
+        .is_some_and(|s| s.lines().any(|l| l.trim_start().starts_with("[submodule")));
+    if !has_submodules {
+        return SubmodulesOutcome::None;
+    }
+    let cmd_header = "$ git submodule update --init --recursive";
+    match run_git_cancellable(worktree_dir, &["submodule", "update", "--init", "--recursive"], WORKTREE_ADD_TIMEOUT, cancel) {
+        Err(GitStepError::Cancelled) => SubmodulesOutcome::Cancelled,
+        Err(GitStepError::Failed(error)) => SubmodulesOutcome::Failed {
+            output: format!("{cmd_header}\n{error}"),
+            error,
+        },
+        Ok(out) if out.code == Some(0) => {
+            let body = combined_output(&out);
+            let output = if body.is_empty() { cmd_header.to_string() } else { format!("{cmd_header}\n{body}") };
+            SubmodulesOutcome::Done { output }
+        }
+        Ok(out) => {
+            let error = error_line(&out, "git submodule update failed");
+            let body = combined_output(&out);
+            let output = if body.is_empty() { cmd_header.to_string() } else { format!("{cmd_header}\n{body}") };
+            SubmodulesOutcome::Failed { error, output }
+        }
+    }
+}
+
+/// Ownership proof for safe setup cleanup: never removes a directory outside `worktrees_dir`
+/// and never deletes a branch that already existed or has commits.
+#[derive(Debug, Clone)]
+pub struct SafeCleanupTarget {
+    pub repo: String,
+    pub path: String,
+    pub branch: String,
+    pub base: String,
+    pub initial_head: Option<String>,
+    pub created_branch: bool,
+    pub created_worktree: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub removed_worktree: bool,
+    pub removed_branch: bool,
+    pub kept_branch_reason: Option<String>,
+    pub error: Option<String>,
+}
+
+impl CleanupReport {
+    #[allow(dead_code)]
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.removed_worktree && self.removed_branch {
+            parts.push("Removed half-made worktree and branch.".to_string());
+        } else if self.removed_worktree {
+            parts.push("Removed half-made worktree.".to_string());
+        } else if self.removed_branch {
+            parts.push("Removed half-made branch.".to_string());
+        }
+        if let Some(reason) = &self.kept_branch_reason {
+            parts.push(reason.clone());
+        }
+        if let Some(err) = &self.error {
+            parts.push(format!("Cleanup warning: {err}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+fn path_is_inside(path: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            // Canonicalize the nearest existing ancestor when the leaf was already removed or partial.
+            let mut cur = p;
+            let mut tail = Vec::new();
+            while !cur.exists() {
+                if let Some(name) = cur.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                let Some(parent) = cur.parent() else { break };
+                cur = parent;
+            }
+            let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            base
+        })
+    };
+    let np = norm(path);
+    let nr = norm(root);
+    np != nr && np.starts_with(&nr)
+}
+
+/// Safely cleans up ONLY the half-made worktree and branch that this setup created.
+/// - Never deletes any directory outside `worktrees_dir` or equal to `repo`.
+/// - Never deletes a branch that already existed (`!created_branch`), isn't marked as winfer's,
+///   is checked out elsewhere, or has commits added after creation.
+#[allow(dead_code)]
+pub fn safe_cleanup_created(worktrees_dir: &Path, target: &SafeCleanupTarget) -> CleanupReport {
+    let mut report = CleanupReport::default();
+    let repo = Path::new(&target.repo);
+    let wt_path = Path::new(&target.path);
+
+    if target.created_worktree && !target.path.is_empty() && wt_path != repo && path_is_inside(wt_path, worktrees_dir) {
+        if wt_path.exists() {
+            match git(repo, &["worktree", "remove", "--force", &target.path]) {
+                Ok(_) => report.removed_worktree = true,
+                Err(_) => {
+                    // Partial/unregistered checkout directory: only remove if strictly inside worktrees_dir.
+                    match std::fs::remove_dir_all(wt_path) {
+                        Ok(_) => {
+                            let _ = git(repo, &["worktree", "prune"]);
+                            report.removed_worktree = true;
+                        }
+                        Err(e) => {
+                            report.error = Some(format!("Couldn't remove half-made worktree: {e}"));
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = git(repo, &["worktree", "prune"]);
+        }
+    }
+
+    if target.branch.is_empty() {
+        return report;
+    }
+
+    if !target.created_branch {
+        report.kept_branch_reason = Some(format!("Kept branch “{}” because it already existed.", target.branch));
+        return report;
+    }
+    if !branch_exists(repo, &target.branch) {
+        return report;
+    }
+    if !is_winfer_branch(repo, &target.branch) {
+        report.kept_branch_reason = Some(format!("Kept branch “{}” because it wasn't created by this setup.", target.branch));
+        return report;
+    }
+    let checked_out = git(
+        repo,
+        &["for-each-ref", "--format=%(worktreepath)", &format!("refs/heads/{}", target.branch)],
+    )
+    .ok()
+    .is_some_and(|p| !p.trim().is_empty());
+    if checked_out {
+        report.kept_branch_reason = Some(format!("Kept branch “{}” because it's checked out in a worktree.", target.branch));
+        return report;
+    }
+    let current_head = git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", target.branch)]).ok();
+    let has_commits = match (target.initial_head.as_deref(), current_head.as_deref()) {
+        (Some(init), Some(cur)) => cur != init,
+        _ => {
+            if target.base.is_empty() {
+                true
+            } else {
+                git(repo, &["rev-list", "--count", &format!("{}..{}", target.base, target.branch)])
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .is_none_or(|n| n > 0)
+            }
+        }
+    };
+    if has_commits {
+        report.kept_branch_reason = Some(format!("Kept branch “{}” because it has commits.", target.branch));
+        return report;
+    }
+    match git(repo, &["branch", "-D", &target.branch]) {
+        Ok(_) => report.removed_branch = true,
+        Err(e) => {
+            report.kept_branch_reason = Some(format!("Kept branch “{}” ({e}).", target.branch));
+        }
+    }
+    report
 }
 
 #[cfg(test)]

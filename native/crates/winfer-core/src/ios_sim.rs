@@ -144,6 +144,17 @@ pub fn boot(udid: &str) -> Result<(), String> {
     }
 }
 
+/// Shuts a simulator down. Blocking.
+pub fn shutdown(udid: &str) -> Result<(), String> {
+    let mut cmd = xcrun();
+    cmd.args(["simctl", "shutdown", udid]);
+    match run(cmd) {
+        Ok(_) => Ok(()),
+        Err(e) if e.contains("current state: Shutdown") => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// The screen as JPEG. Blocking (a few hundred ms).
 pub fn screenshot(udid: &str) -> Result<Vec<u8>, String> {
     let path = std::env::temp_dir().join(format!("winfer-sim-{}-{}.jpg", udid.chars().filter(char::is_ascii_alphanumeric).collect::<String>(), rand::random::<u32>()));

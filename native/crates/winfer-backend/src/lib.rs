@@ -27,6 +27,7 @@
 #[path = "../../../../src-tauri/src/review.rs"] pub mod review;
 #[path = "../../../../src-tauri/src/store.rs"] pub mod store;
 #[path = "../../../../src-tauri/src/tool_stats.rs"] pub mod tool_stats;
+#[path = "../../../../src-tauri/src/uploads.rs"] pub mod uploads;
 #[path = "../../../../src-tauri/src/usage.rs"] pub mod usage;
 #[path = "../../../../src-tauri/src/usage_history.rs"] pub mod usage_history;
 #[path = "../../../../src-tauri/src/vault.rs"] pub mod vault;

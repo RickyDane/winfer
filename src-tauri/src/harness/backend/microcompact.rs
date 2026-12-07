@@ -285,8 +285,6 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 1,
             compact_at: 0,
-            lean: true,
-            skills: crate::harness::claude_skills::LeanSkills::Only(Vec::new()),
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,

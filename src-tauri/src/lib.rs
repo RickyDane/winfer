@@ -28,6 +28,7 @@ mod review;
 mod store;
 mod tool_stats;
 mod undock;
+mod uploads;
 mod usage;
 mod usage_history;
 mod vault;
@@ -151,6 +152,8 @@ pub fn run() {
             plugins::plugins_source,
             plugins::plugins_read_file,
             files::files_resolve,
+            uploads::upload_chunk,
+            uploads::upload_mentions,
             files::files_read_text,
             files::files_modified,
             files::files_write_text,
@@ -221,11 +224,11 @@ pub fn run() {
             browser::browser_frame_done,
             browser::browser_resize,
             browser::browser_input,
-            browser::browser_selection,
+            browser::clipboard::browser_selection,
             browser::browser_select_probe,
             browser::browser_select_pick,
             browser::browser_image_at,
-            browser::browser_paste_image,
+            browser::clipboard::browser_paste_image,
             browser::log::browser_log,
             browser::inspect::browser_console,
             browser::inspect::browser_console_clear,
@@ -288,7 +291,6 @@ pub fn run() {
             harness::harness_settings,
             harness::harness_set_settings,
             harness::harness_models,
-            harness::harness_claude_skills,
             mcp::bg_stop,
             local_llm::local_llm_test,
             transfer::data_export,

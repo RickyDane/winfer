@@ -20,6 +20,75 @@ const MAX_RECENT_SESSIONS: usize = 200;
 pub const BROWSER_SETTINGS_GROUP: &str = "browser";
 /// The `ui` group the sidebar keeps its settings in (grouping, expanded tasks).
 pub const SIDEBAR_GROUP: &str = "sidebar";
+/// Key under `ui.sidebar` for the threads-first sidebar grouping (`"lifecycle"` | `"workspace"`).
+pub const THREAD_GROUPING_KEY: &str = "threadGrouping";
+/// Key under `ui.sidebar` for opening task sub-threads as tiled panes instead of headless.
+pub const SUB_THREADS_AS_PANES_KEY: &str = "subThreadsAsPanes";
+/// Well-known id of the hidden local workspace holding standalone "No project" chores.
+pub const NO_PROJECT_WORKSPACE_ID: &str = "no-project";
+/// Display name for standalone threads running without a project workspace.
+pub const NO_PROJECT_LABEL: &str = "No project";
+
+/// How the threads-first sidebar groups live threads (`ui.sidebar.threadGrouping`).
+/// Defaults to `Lifecycle`; safely reads legacy `ui.sidebar.grouping` values (`"tasks"`, `"agents"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThreadGrouping {
+    /// Ready / Working / Settled lifecycle buckets.
+    #[default]
+    Lifecycle,
+    /// Grouped by workspace, with Settled at the bottom.
+    Workspace,
+}
+
+impl ThreadGrouping {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "lifecycle" => Some(Self::Lifecycle),
+            "workspace" => Some(Self::Workspace),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lifecycle => "lifecycle",
+            Self::Workspace => "workspace",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Lifecycle => Self::Workspace,
+            Self::Workspace => Self::Lifecycle,
+        }
+    }
+
+    pub fn read(s: &AppState) -> Self {
+        let group = s.rest.get(SIDEBAR_GROUP);
+        if let Some(val) = group.and_then(|g| g.get(THREAD_GROUPING_KEY)).and_then(Value::as_str).and_then(Self::parse) {
+            return val;
+        }
+        // Safely tolerate legacy `ui.sidebar.grouping` ("tasks" / "agents") or direct values.
+        group
+            .and_then(|g| g.get("grouping"))
+            .and_then(Value::as_str)
+            .and_then(Self::parse)
+            .unwrap_or_default()
+    }
+
+    pub fn write(self, s: &mut AppState) {
+        let entry = s.rest.entry(SIDEBAR_GROUP.to_string()).or_insert_with(|| Value::Object(Default::default()));
+        if !entry.is_object() {
+            *entry = Value::Object(Default::default());
+        }
+        entry.as_object_mut().expect("object").insert(THREAD_GROUPING_KEY.into(), Value::String(self.name().into()));
+    }
+}
+
+/// `"Task 3 · goal"` (or `"Task · goal"`): a pane started as a task orchestrator.
+pub fn is_task_title(title: &str) -> bool {
+    title.strip_prefix("Task ").is_some_and(|rest| rest.contains(" · ") || rest.starts_with("· "))
+}
 pub const DEFAULT_BROWSER_QUALITY: u8 = winfer_backend::browser::DEFAULT_SCREENCAST_QUALITY;
 pub const MIN_BROWSER_QUALITY: u8 = winfer_backend::browser::MIN_SCREENCAST_QUALITY;
 pub const MAX_BROWSER_QUALITY: u8 = winfer_backend::browser::MAX_SCREENCAST_QUALITY;
@@ -173,6 +242,9 @@ pub struct Pane {
     pub plain: bool,
     #[serde(default)]
     pub model: Option<String>,
+    /// The model its chat last reported running (a handoff or picker switch moves it), for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
@@ -196,6 +268,14 @@ pub struct Pane {
     /// cloud model gets what's in it. The user sees it like any other pane.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_only: bool,
+    /// Headless sub-thread: lives in `Workspace.panes` and runs normally, but is excluded from
+    /// workspace and overview tile layouts unless popped out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
+    /// Calling pane id when spawned as a sub-agent (used by `winferd` so connected desktops
+    /// adopt child panes into their parent's thread rather than as top-level threads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane: Option<String>,
     #[serde(skip)]
     pub workspace_id: String,
     #[serde(skip)]
@@ -213,6 +293,9 @@ pub struct Pane {
     /// Images pasted on the welcome screen; a winfer code pane sends them with `prompt` as its first message.
     #[serde(skip)]
     pub attachments: Vec<crate::code::state::Attachment>,
+    /// The permission mode a winfer code pane starts in (`Mode::id`); None: what it last ran.
+    #[serde(skip)]
+    pub mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -235,6 +318,39 @@ pub struct Workspace {
     /// (`remoteWorkspaces`): the workspaces table has no column for it.
     #[serde(skip)]
     pub remote: Option<RemoteWorkspace>,
+}
+
+impl Workspace {
+    /// True for the hidden local workspace holding standalone "No project" chores running in `~`.
+    pub fn is_no_project(&self) -> bool {
+        self.id == NO_PROJECT_WORKSPACE_ID
+    }
+
+    /// True for a regular local user workspace (neither a remote mirror nor the hidden No-project holder).
+    pub fn is_user_workspace(&self) -> bool {
+        self.remote.is_none() && !self.is_no_project()
+    }
+
+    /// Every pane in stable addressing order: tiled (in layout order), then live headless
+    /// sub-threads (in workspace order), then archived panes (in workspace order).
+    pub fn ordered_panes(&self) -> Vec<&Pane> {
+        let tiled = self.layout.as_ref().map(leaves).unwrap_or_default();
+        let mut out: Vec<&Pane> = tiled
+            .iter()
+            .filter_map(|id| self.panes.iter().find(|p| p.id == *id && !p.archived && !p.headless))
+            .collect();
+        let in_tiled = |id: &str| tiled.iter().any(|t| t == id);
+        // Any non-archived, non-headless pane missing from layout (defensive), then headless, then archived.
+        out.extend(self.panes.iter().filter(|p| !p.archived && !p.headless && !in_tiled(&p.id)));
+        out.extend(self.panes.iter().filter(|p| !p.archived && p.headless));
+        out.extend(self.panes.iter().filter(|p| p.archived));
+        out
+    }
+
+    /// Pane ids in stable addressing order: tiled, then headless, then archived.
+    pub fn ordered_pane_ids(&self) -> Vec<String> {
+        self.ordered_panes().into_iter().map(|p| p.id.clone()).collect()
+    }
 }
 
 /// A paired machine's workspace that a local workspace shows tiles of.
@@ -333,6 +449,13 @@ pub struct RemoteRef {
     pub pane: String,
     /// The machine's name when the tile was opened (shown while it's offline).
     pub machine: String,
+    /// The thread's chat that started it there: this is its sub-agent, which reports back to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The last news told to the parent ("finished", ...), kept until the pane works again, so a
+    /// restart doesn't tell it twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -361,6 +484,14 @@ pub struct ViewerDocs {
 }
 
 /// Saved settings. Settings this build doesn't use yet stay in `rest`, so saving never drops them.
+/// Prefix for thread-level tile leaves stored in `AppState::overview.layout`.
+pub const THREAD_TILE_PREFIX: &str = "thread:";
+
+/// Whether a layout leaf id represents a thread tile (rather than a raw pane id).
+pub fn is_thread_tile_id(id: &str) -> bool {
+    id.starts_with(THREAD_TILE_PREFIX)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AppState {
     /// Set while a call of "Alles lokal" runs: the panes it adds are local-only.
@@ -391,6 +522,13 @@ pub struct AppState {
     pub shortcuts: HashMap<String, String>,
     pub browser_width: f64,
     pub sidebar_width: f64,
+    /// The diff view lists changed files as a folder tree.
+    pub diff_tree: bool,
+    /// Threads untouched for `auto_settle_hours` move to Settled by themselves.
+    pub auto_settle: bool,
+    pub auto_settle_hours: u32,
+    /// When each thread was last touched, and which are settled.
+    pub thread_marks: crate::settle::Marks,
     pub side_panel: Option<SidePanel>,
     pub viewer: ViewerDocs,
     pub theme: String,
@@ -406,6 +544,9 @@ pub struct AppState {
     pub search_pane_id: Option<String>,
     pub recent_sessions: Vec<(String, String)>,
     pub pane_tasks: HashMap<String, PaneTask>,
+    /// Per-pane initial worktree / agent setup progress, persisted so it survives view switches
+    /// and shows as interrupted (never spinning forever) after a restart mid-setup.
+    pub pane_setups: HashMap<String, crate::setup::ThreadSetup>,
     pub session_titles: HashMap<String, String>,
     /// Panes still starting: "worktree" or "process".
     pub starting: HashMap<String, &'static str>,
@@ -418,16 +559,19 @@ pub struct AppState {
     pub status_messages: HashMap<String, String>,
     /// Race and A/B agents' working time, in memory only.
     pub run_times: HashMap<String, progress::RunTime>,
+    /// Panes explicitly promoted from headless sub-threads into tiled panes (`pop_out`).
+    pub popped_out_panes: Vec<String>,
     pub rest: serde_json::Map<String, Value>,
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 28] = [
+const OWNED_UI: [&str; 37] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
-    "recentSessions", "paneTasks", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
+    "recentSessions", "paneTasks", "paneSetups", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
+    "headlessPanes", "parentPanes", "poppedOutPanes", "paneModels", "diffTree", "autoSettle", "autoSettleHours", "threadMarks",
 ];
 
 #[derive(Clone, Debug)]
@@ -487,6 +631,8 @@ pub struct AddPane {
     pub worktree: Option<bool>,
     pub prompt: Option<String>,
     pub attachments: Vec<crate::code::state::Attachment>,
+    /// The permission mode a winfer code pane starts in (`Mode::id`).
+    pub mode: Option<String>,
     pub race_id: Option<String>,
     pub plain: bool,
     pub custom_title: Option<String>,
@@ -499,6 +645,10 @@ pub struct AddPane {
     pub cwd: Option<String>,
     pub resume_session: Option<String>,
     pub task_goal: Option<String>,
+    /// Start as a headless sub-thread (in `Workspace.panes`, excluded from tile layouts).
+    pub headless: bool,
+    /// Calling pane id when spawned as a sub-agent (recorded by `winferd`).
+    pub parent_pane: Option<String>,
 }
 
 impl AppState {
@@ -509,6 +659,10 @@ impl AppState {
             settings_page: "general".into(),
             browser_width: DEFAULT_BROWSER_WIDTH,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            diff_tree: false,
+            auto_settle: true,
+            auto_settle_hours: crate::settle::DEFAULT_HOURS,
+            thread_marks: Default::default(),
             side_panel: Some(SidePanel::Browser),
             theme: "dark".into(),
             theme_mode: "manual".into(),
@@ -531,17 +685,30 @@ impl AppState {
         BrowserSettings::read(&self.rest)
     }
 
+    /// Optional per-workspace worktree setup script configured under `ui.worktrees.setupScripts[ws_id]`.
+    pub fn workspace_setup_script(&self, ws_id: &str) -> Option<String> {
+        self.rest
+            .get("worktrees")
+            .and_then(|w| w.get("setupScripts"))
+            .and_then(|m| m.get(ws_id))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
     pub fn hydrate(&mut self, snapshot: Value) {
         let mut workspaces: Vec<Workspace> = snapshot["workspaces"]
             .as_array()
             .map(|a| a.iter().filter_map(|w| serde_json::from_value(w.clone()).ok()).collect())
             .unwrap_or_default();
         self.hydrated = true;
+        // Nothing saved (a first launch): no workspace is made up. "No project", Home and the
+        // welcome screen work without one, and a folder becomes a workspace when it's opened.
         if workspaces.is_empty() {
-            let home = new_workspace("home", "~");
-            self.active_workspace_id = home.id.clone();
-            self.expanded_workspaces = vec![home.id.clone()];
-            self.workspaces = vec![home];
+            self.active_workspace_id = String::new();
+            self.expanded_workspaces = Vec::new();
+            self.workspaces = Vec::new();
             return;
         }
         // Panes resume their own session by id. Without one, only one restored pane per provider
@@ -564,14 +731,46 @@ impl AppState {
         let list_of = |k: &str| -> Vec<String> { ui.get(k).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default() };
         let map_of = |k: &str| -> HashMap<String, String> { ui.get(k).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default() };
 
+        // Also not a column of the panes table: restore before picking `focused_pane_id` so a
+        // headless pane is never left in `w.layout` or focused as a tile on startup.
+        let headless: Vec<String> = ui.get("headlessPanes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        for w in &mut workspaces {
+            for p in &mut w.panes {
+                p.headless |= headless.contains(&p.id);
+                if p.headless {
+                    w.layout = remove_leaf(w.layout.as_ref(), &p.id);
+                    if w.zoomed_pane_id.as_deref() == Some(p.id.as_str()) {
+                        w.zoomed_pane_id = None;
+                    }
+                }
+            }
+        }
+
+        let remote_ws: HashMap<String, RemoteWorkspace> = ui.get("remoteWorkspaces").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        for w in &mut workspaces {
+            if let Some(r) = remote_ws.get(&w.id) {
+                w.remote = Some(r.clone());
+            }
+            if w.is_no_project() {
+                w.name = NO_PROJECT_LABEL.to_string();
+                w.use_worktrees = false;
+                w.remote = None;
+            }
+        }
+        // Only the hidden "No project" workspace and other machines' may be saved: still no
+        // workspace of the user's own is made up (`active_workspace_id` then names none).
         let active = str_of("activeWorkspaceId")
-            .and_then(|id| workspaces.iter().position(|w| w.id == id))
-            .unwrap_or(0);
-        self.active_workspace_id = workspaces[active].id.clone();
-        self.focused_pane_id = first_pane(Some(&workspaces[active]));
+            .and_then(|id| workspaces.iter().position(|w| w.id == id && !w.is_no_project()))
+            .or_else(|| workspaces.iter().position(|w| w.is_user_workspace()));
+        self.active_workspace_id = active.map_or_else(String::new, |i| workspaces[i].id.clone());
+        self.focused_pane_id = active.and_then(|i| first_pane(Some(&workspaces[i])));
         self.sidebar_open = bool_of("sidebarOpen", true);
+        self.diff_tree = bool_of("diffTree", false);
+        self.auto_settle = bool_of("autoSettle", true);
+        self.auto_settle_hours = ui.get("autoSettleHours").and_then(Value::as_u64).map_or(crate::settle::DEFAULT_HOURS, |h| h.clamp(1, 24 * 90) as u32);
+        self.thread_marks = ui.get("threadMarks").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
         self.expanded_workspaces = match ui.get("expandedWorkspaces") {
-            Some(_) => list_of("expandedWorkspaces").into_iter().filter(|id| workspaces.iter().any(|w| &w.id == id)).collect(),
+            Some(_) => list_of("expandedWorkspaces").into_iter().filter(|id| workspaces.iter().any(|w| &w.id == id && !w.is_no_project())).collect(),
             None => vec![self.active_workspace_id.clone()],
         };
         // The side panel starts closed on every launch, whatever was saved.
@@ -604,6 +803,26 @@ impl AppState {
             .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
             .unwrap_or_default();
         self.pane_tasks = ui.get("paneTasks").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        let mut pane_setups: HashMap<String, crate::setup::ThreadSetup> = ui
+            .get("paneSetups")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let open_ids: std::collections::HashSet<&str> = workspaces.iter().flat_map(|w| w.panes.iter().map(|p| p.id.as_str())).collect();
+        pane_setups.retain(|id, _| open_ids.contains(id.as_str()));
+        for setup in pane_setups.values_mut() {
+            setup.mark_interrupted_on_restart();
+        }
+        for p in workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()) {
+            if let Some(setup) = pane_setups.get(&p.id)
+                && setup.blocks_auto_spawn()
+            {
+                p.resume = false;
+                if setup.kind == crate::setup::SetupKind::Worktree && p.worktree.is_none() {
+                    p.wants_worktree = true;
+                }
+            }
+        }
+        self.pane_setups = pane_setups;
         self.session_titles = map_of("sessionTitles");
         // Tiles of another machine's panes: the panes table has no column for that, and without
         // it a tile would come back as an agent of this machine's own.
@@ -618,12 +837,17 @@ impl AppState {
         for p in workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()) {
             p.local_only |= local.contains(&p.id);
         }
-        let remote: HashMap<String, RemoteWorkspace> = ui.get("remoteWorkspaces").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-        for w in &mut workspaces {
-            if let Some(r) = remote.get(&w.id) {
-                w.remote = Some(r.clone());
-            }
+        let mut models: HashMap<String, String> = ui.get("paneModels").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        let mut parents: HashMap<String, String> = ui.get("parentPanes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        for p in workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()) {
+            p.current_model = models.remove(&p.id).or(p.current_model.take());
+            p.parent_pane = parents.remove(&p.id).or(p.parent_pane.take());
         }
+        let popped_out: Vec<String> = ui.get("poppedOutPanes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        self.popped_out_panes = popped_out
+            .into_iter()
+            .filter(|id| workspaces.iter().flat_map(|w| &w.panes).any(|p| p.id == *id && !p.headless && !p.archived))
+            .collect();
         self.rest = ui.into_iter().filter(|(k, _)| !OWNED_UI.contains(&k.as_str())).collect();
         // "Alles lokal" holds before anything asks the network.
         winfer_backend::net_lock::set_locked(self.rest.get("voice").is_some_and(|v| v["allesLokal"] == true));
@@ -645,6 +869,7 @@ impl AppState {
     pub fn snapshot(&self) -> Value {
         let open: Vec<&str> = self.all_panes().map(|p| p.id.as_str()).collect();
         let tasks: HashMap<_, _> = self.pane_tasks.iter().filter(|(id, _)| open.contains(&id.as_str())).collect();
+        let setups: HashMap<_, _> = self.pane_setups.iter().filter(|(id, _)| open.contains(&id.as_str())).collect();
         let recent: serde_json::Map<String, Value> = self.recent_sessions.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
         let mut ui = self.rest.clone();
         let owned = serde_json::json!({
@@ -653,14 +878,19 @@ impl AppState {
             "agentModels": self.agent_models, "paneNotes": self.pane_notes.iter().filter(|(id, _)| open.contains(&id.as_str())).collect::<HashMap<_, _>>(), "autoApprove": self.auto_approve,
             "systemPrompt": self.system_prompt, "enabledTools": self.enabled_tools,
             "defaultProvider": self.default_provider, "editor": self.editor, "shortcuts": self.shortcuts,
-            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width,
+            "browserWidth": self.browser_width, "sidebarWidth": self.sidebar_width, "diffTree": self.diff_tree, "autoSettle": self.auto_settle, "autoSettleHours": self.auto_settle_hours, "threadMarks": self.thread_marks,
             "sidePanel": self.side_panel().name(), "viewer": self.viewer, "theme": self.theme, "themeMode": self.theme_mode, "themePicks": self.theme_picks, "view": self.view().name(),
             "terminalFontSize": self.terminal_font_size, "overviewLayout": self.overview.layout,
             "showPaneCost": self.show_pane_cost,
             "pageTabIconsOnly": self.page_tab_icons_only, "recentSessions": recent, "paneTasks": tasks,
+            "paneSetups": setups,
             "sessionTitles": self.session_titles,
             "remoteTiles": self.all_panes().filter_map(|p| Some((p.id.clone(), p.remote.clone()?))).collect::<HashMap<_, _>>(),
             "localOnlyPanes": self.all_panes().filter(|p| p.local_only).map(|p| p.id.clone()).collect::<Vec<_>>(),
+            "headlessPanes": self.all_panes().filter(|p| p.headless).map(|p| p.id.clone()).collect::<Vec<_>>(),
+            "parentPanes": self.all_panes().filter_map(|p| Some((p.id.clone(), p.parent_pane.clone()?))).collect::<HashMap<_, _>>(),
+            "poppedOutPanes": self.popped_out_panes.iter().filter(|id| self.pane(id).is_some_and(|p| !p.headless && !p.archived)).cloned().collect::<Vec<_>>(),
+            "paneModels": self.all_panes().filter_map(|p| Some((p.id.clone(), p.current_model.clone()?))).collect::<HashMap<_, _>>(),
             "remoteWorkspaces": self.workspaces.iter().filter_map(|w| Some((w.id.clone(), w.remote.clone()?))).collect::<HashMap<_, _>>(),
         });
         ui.extend(owned.as_object().unwrap().clone());
@@ -771,6 +1001,24 @@ impl AppState {
         self.rest.get(SIDEBAR_GROUP).and_then(|g| g.get("grouping")).and_then(Value::as_str) != Some("agents")
     }
 
+    /// When true, task sub-threads open as tiled workspace panes instead of headless sub-threads
+    /// (`ui.sidebar.subThreadsAsPanes`, default `false`).
+    pub fn open_sub_threads_as_panes(&self) -> bool {
+        self.rest
+            .get(SIDEBAR_GROUP)
+            .and_then(|g| g.get(SUB_THREADS_AS_PANES_KEY))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_open_sub_threads_as_panes(&mut self, on: bool) {
+        let entry = self.rest.entry(SIDEBAR_GROUP.to_string()).or_insert_with(|| Value::Object(Default::default()));
+        if !entry.is_object() {
+            *entry = Value::Object(Default::default());
+        }
+        entry.as_object_mut().expect("object").insert(SUB_THREADS_AS_PANES_KEY.into(), Value::Bool(on));
+    }
+
     pub fn log_activity(&mut self, workspace: &str, text: String, provider: Option<String>) {
         let id = self.activity.first().map_or(1, |e| e.id + 1);
         self.activity.insert(0, ActivityEvent { id, at: std::time::SystemTime::now(), workspace_id: workspace.to_string(), provider, text });
@@ -778,11 +1026,24 @@ impl AppState {
     }
 
     pub fn set_active_workspace(&mut self, id: &str) {
+        if id == NO_PROJECT_WORKSPACE_ID {
+            return;
+        }
         self.active_workspace_id = id.to_string();
         self.focused_pane_id = first_pane(self.active());
         if !self.expanded_workspaces.iter().any(|w| w == id) {
             self.expanded_workspaces.push(id.to_string());
         }
+    }
+
+    /// A state with one workspace, `home` on `~` (as a first launch used to have): for tests
+    /// that need a workspace to work in.
+    pub fn seed_home_workspace(&mut self) {
+        self.hydrated = true;
+        let home = new_workspace("home", "~");
+        self.active_workspace_id = home.id.clone();
+        self.expanded_workspaces = vec![home.id.clone()];
+        self.workspaces = vec![home];
     }
 
     pub fn create_workspace(&mut self, name: &str, root: &str) -> String {
@@ -798,21 +1059,49 @@ impl AppState {
     pub fn remove_workspace(&mut self, id: &str) {
         self.workspaces.retain(|w| w.id != id);
         self.expanded_workspaces.retain(|w| w != id);
-        if self.workspaces.iter().all(|w| w.remote.is_some()) {
-            self.workspaces.insert(0, new_workspace("home", "~"));
-        }
         if self.active_workspace_id == id {
-            let next = self.workspaces.iter().find(|w| w.remote.is_none()).map(|w| w.id.clone()).unwrap_or_default();
+            let next = self.workspaces.iter().find(|w| w.is_user_workspace()).map(|w| w.id.clone()).unwrap_or_default();
             self.active_workspace_id = next;
             self.focused_pane_id = first_pane(self.active());
         }
         self.sync_overview();
     }
 
+    /// Returns the hidden "No project" workspace id (creating it if absent) without changing the
+    /// active workspace or expanded list. Chores run in `~` with worktrees disabled.
+    pub fn ensure_no_project_workspace(&mut self) -> String {
+        if let Some(w) = self.workspaces.iter().find(|w| w.is_no_project()) {
+            return w.id.clone();
+        }
+        self.workspaces.push(Workspace {
+            id: NO_PROJECT_WORKSPACE_ID.to_string(),
+            name: NO_PROJECT_LABEL.to_string(),
+            root_dir: "~".to_string(),
+            panes: Vec::new(),
+            layout: None,
+            zoomed_pane_id: None,
+            preset_index: 0,
+            use_worktrees: false,
+            remote: None,
+        });
+        NO_PROJECT_WORKSPACE_ID.to_string()
+    }
+
+    /// Renames a local user workspace (ignoring empty names or non-user workspaces).
+    pub fn rename_workspace(&mut self, id: &str, name: &str) {
+        let clean: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(w) = self.workspaces.iter_mut().find(|w| w.id == id && w.is_user_workspace()) {
+            w.name = clean;
+        }
+    }
+
     /// The workspace for the folder `root` (the one already there, if any), made without
     /// switching to it: another machine or an agent asked, not the user here.
     pub fn workspace_for_folder(&mut self, root: &str, name: &str) -> String {
-        if let Some(w) = self.workspaces.iter().find(|w| w.remote.is_none() && w.root_dir == root) {
+        if let Some(w) = self.workspaces.iter().find(|w| w.is_user_workspace() && w.root_dir == root) {
             return w.id.clone();
         }
         let ws = new_workspace(name, root);
@@ -825,7 +1114,7 @@ impl AppState {
     /// This machine's workspace with that id or name (any case).
     pub fn workspace_named(&self, key: &str) -> Option<&Workspace> {
         let key = key.trim();
-        self.workspaces.iter().filter(|w| w.remote.is_none()).find(|w| w.id == key).or_else(|| self.workspaces.iter().filter(|w| w.remote.is_none()).find(|w| w.name.eq_ignore_ascii_case(key)))
+        self.workspaces.iter().filter(|w| w.is_user_workspace()).find(|w| w.id == key).or_else(|| self.workspaces.iter().filter(|w| w.is_user_workspace()).find(|w| w.name.eq_ignore_ascii_case(key)))
     }
 
     /// The local workspace showing tiles of `peer`'s workspace `workspace`, made (and switched
@@ -848,6 +1137,23 @@ impl AppState {
         id
     }
 
+    /// Follows a rename on the machine itself (`names`: its workspaces' ids and names): they're
+    /// called "name · machine" here. True when one changed.
+    pub fn follow_remote_workspace_names(&mut self, peer: &str, names: &[(String, String)]) -> bool {
+        let mut changed = false;
+        for w in &mut self.workspaces {
+            let Some(r) = w.remote.as_ref().filter(|r| r.peer == peer) else { continue };
+            let Some((_, name)) = names.iter().find(|(id, name)| *id == r.workspace && !name.is_empty()) else { continue };
+            if let Some((old, machine)) = w.name.rsplit_once(" · ")
+                && old != name
+            {
+                w.name = format!("{name} · {machine}");
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// A machine's workspace whose last tile closed goes away.
     fn drop_empty_remote_workspaces(&mut self) {
         let empty: Vec<String> = self.workspaces.iter().filter(|w| w.remote.is_some() && w.panes.iter().all(|p| p.archived)).map(|w| w.id.clone()).collect();
@@ -866,15 +1172,19 @@ impl AppState {
     }
 
     pub fn focus_pane(&mut self, id: &str) {
-        if self.overview.zoomed_pane_id.as_deref().is_some_and(|z| z != id) {
-            self.overview.zoomed_pane_id = Some(id.to_string());
-        }
-        for w in &mut self.workspaces {
-            if w.zoomed_pane_id.as_deref().is_some_and(|z| z != id) && w.panes.iter().any(|p| p.id == id) {
-                w.zoomed_pane_id = Some(id.to_string());
+        let headless = self.pane(id).is_some_and(|p| p.headless);
+        if !headless {
+            if self.overview.zoomed_pane_id.as_deref().is_some_and(|z| z != id) {
+                self.overview.zoomed_pane_id = Some(id.to_string());
+            }
+            for w in &mut self.workspaces {
+                if w.zoomed_pane_id.as_deref().is_some_and(|z| z != id) && w.panes.iter().any(|p| p.id == id) {
+                    w.zoomed_pane_id = Some(id.to_string());
+                }
             }
         }
         if let Some(ws_id) = self.workspaces.iter().find(|w| w.panes.iter().any(|p| p.id == id)).map(|w| w.id.clone())
+            && ws_id != NO_PROJECT_WORKSPACE_ID
             && self.active_workspace_id != ws_id
         {
             self.active_workspace_id = ws_id.clone();
@@ -892,8 +1202,14 @@ impl AppState {
         if let Some(h) = crate::hooks::get() {
             h.pane_opened(provider, opts.effort.as_deref());
         }
+        // A pane asked for with no workspace open (a new terminal on a fresh start) has to run
+        // somewhere: that is the one case a workspace for `~` is made, as the user's own action.
+        if opts.workspace_id.is_none() && self.active().is_none() {
+            self.create_workspace("home", "~");
+        }
         let workspace_id = opts.workspace_id.clone().unwrap_or_else(|| self.active_workspace_id.clone());
-        let background = workspace_id != self.active_workspace_id;
+        let headless = opts.headless;
+        let background = headless || workspace_id != self.active_workspace_id;
         let id = new_id("p");
         let model = opts.model.clone().or_else(|| self.agent_models.get(provider).cloned());
         let focused = self.focused_pane_id.clone();
@@ -923,17 +1239,74 @@ impl AppState {
                 plain: opts.plain,
                 prompt: opts.prompt,
                 attachments: opts.attachments,
+                mode: opts.mode,
                 model,
                 effort: opts.effort,
                 local_only: self.adding_local_only,
+                headless,
+                parent_pane: opts.parent_pane,
                 ..Default::default()
             });
-            let target = opts.split_from.or(if background { None } else { focused });
-            w.layout = Some(insert_dwindle(w.layout.as_ref(), &id, target.as_deref()));
-            w.zoomed_pane_id = None;
+            if !headless {
+                let target = opts.split_from.or(if background { None } else { focused });
+                w.layout = Some(insert_dwindle(w.layout.as_ref(), &id, target.as_deref()));
+                w.zoomed_pane_id = None;
+            }
         }
-        self.sync_overview();
+        if !headless {
+            self.sync_overview();
+        }
         id
+    }
+
+    /// Promotes a headless sub-thread into a normal tiled pane in its workspace layout.
+    /// Returns `true` if the pane existed and was headless.
+    pub fn pop_out(&mut self, id: &str) -> bool {
+        let active = self.active_workspace_id.clone();
+        let in_tiles = self.view() == View::Workspace;
+        let focused = self.focused_pane_id.clone();
+        let mut changed = false;
+        for w in &mut self.workspaces {
+            if let Some(p) = w.panes.iter_mut().find(|p| p.id == id && p.headless) {
+                p.headless = false;
+                if !p.archived {
+                    let target = if w.id == active && in_tiles { focused.as_deref() } else { None };
+                    w.layout = Some(insert_dwindle(w.layout.as_ref(), id, target));
+                    w.zoomed_pane_id = None;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            if !self.popped_out_panes.iter().any(|p| p == id) {
+                self.popped_out_panes.push(id.to_string());
+            }
+            self.sync_overview();
+        }
+        changed
+    }
+
+    /// Folds a tiled pane back into a headless sub-thread: removes it from workspace and overview
+    /// layouts while keeping it in `Workspace.panes` and running.
+    /// Returns `true` if the pane existed and was not headless.
+    pub fn fold_back(&mut self, id: &str) -> bool {
+        let mut changed = false;
+        for w in &mut self.workspaces {
+            if let Some(p) = w.panes.iter_mut().find(|p| p.id == id && !p.headless) {
+                p.headless = true;
+                w.layout = remove_leaf(w.layout.as_ref(), id);
+                if w.zoomed_pane_id.as_deref() == Some(id) {
+                    w.zoomed_pane_id = None;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.popped_out_panes.retain(|p| p != id);
+            self.after_leaving_tiles(id);
+            self.sync_overview();
+        }
+        changed
     }
 
     fn after_leaving_tiles(&mut self, id: &str) {
@@ -952,6 +1325,8 @@ impl AppState {
                 }
             }
         }
+        self.popped_out_panes.retain(|p| p != id);
+        self.pane_setups.remove(id);
         self.after_leaving_tiles(id);
         self.drop_empty_remote_workspaces();
         self.sync_overview();
@@ -967,6 +1342,7 @@ impl AppState {
                 }
             }
         }
+        self.popped_out_panes.retain(|p| p != id);
         if self.view() != View::Archive {
             self.after_leaving_tiles(id);
         }
@@ -980,9 +1356,11 @@ impl AppState {
         for w in &mut self.workspaces {
             if let Some(p) = w.panes.iter_mut().find(|p| p.id == id && p.archived) {
                 p.archived = false;
-                let target = if w.id == active && in_tiles { focused.as_deref() } else { None };
-                w.layout = Some(insert_dwindle(w.layout.as_ref(), id, target));
-                w.zoomed_pane_id = None;
+                if !p.headless {
+                    let target = if w.id == active && in_tiles { focused.as_deref() } else { None };
+                    w.layout = Some(insert_dwindle(w.layout.as_ref(), id, target));
+                    w.zoomed_pane_id = None;
+                }
             }
         }
         self.sync_overview();
@@ -1032,8 +1410,8 @@ impl AppState {
     }
 
     pub fn set_view(&mut self, view: View) {
-        let focused_archived = self.focused_pane_id.as_deref().and_then(|id| self.pane(id)).is_some_and(|p| p.archived);
-        if view != View::Archive && focused_archived {
+        let focused_off_tiles = self.focused_pane_id.as_deref().and_then(|id| self.pane(id)).is_some_and(|p| p.archived || p.headless);
+        if view != View::Archive && focused_off_tiles {
             self.focused_pane_id = first_pane(self.active());
         }
         self.view = Some(view);
@@ -1064,28 +1442,52 @@ impl AppState {
         self.terminal_font_size = (size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE) * 2.0).round() / 2.0;
     }
 
-    /// Every session, grouped by workspace, each workspace in its own tile order.
+    /// Every tiled session, grouped by workspace, each workspace in its own tile order.
+    /// Archived and headless panes are excluded from tile layouts.
     pub fn overview_order(&self) -> Vec<String> {
         self.workspaces
             .iter()
             .flat_map(|w| match &w.layout {
-                Some(l) => leaves(l),
-                None => w.panes.iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect(),
+                Some(l) => leaves(l)
+                    .into_iter()
+                    .filter(|id| w.panes.iter().find(|p| p.id == *id).is_none_or(|p| !p.archived && !p.headless))
+                    .collect::<Vec<_>>(),
+                None => w.panes.iter().filter(|p| !p.archived && !p.headless).map(|p| p.id.clone()).collect(),
             })
             .collect()
     }
 
     /// Keeps the overview's tiles in step with the sessions: closed ones leave (others keep their
     /// sizes); when sessions are added it re-tiles with its preset.
+    /// When the layout already holds thread tiles (`"thread:*"`), pane-only sync only prunes gone
+    /// pane leaves and leaves additions to thread-aware `sync_overview_ids` so custom thread
+    /// splits survive restart intact before tasks load.
     pub fn sync_overview(&mut self) {
-        let ids = self.overview_order();
+        let pane_ids = self.overview_order();
+        if let Some(tree) = &self.overview.layout {
+            let current = leaves(tree);
+            if current.iter().any(|id| is_thread_tile_id(id)) {
+                let keep: Vec<String> = current
+                    .into_iter()
+                    .filter(|id| is_thread_tile_id(id) || pane_ids.contains(id))
+                    .collect();
+                self.sync_overview_ids(&keep);
+                return;
+            }
+        }
+        self.sync_overview_ids(&pane_ids);
+    }
+
+    /// Reconciles `overview.layout` and `overview.zoomed_pane_id` against an explicit ordered set
+    /// of tile ids (thread tile ids and/or standalone pane ids).
+    pub fn sync_overview_ids(&mut self, ids: &[String]) {
         let current = self.overview.layout.as_ref().map(leaves).unwrap_or_default();
         if ids.len() == current.len() && ids.iter().all(|id| current.contains(id)) {
             return;
         }
         let added = ids.iter().any(|id| !current.contains(id));
         self.overview.layout = if added {
-            build_preset(PRESETS[self.overview.preset_index], &ids)
+            build_preset(PRESETS[self.overview.preset_index], ids)
         } else {
             current.iter().filter(|id| !ids.contains(id)).fold(self.overview.layout.clone(), |tree, id| remove_leaf(tree.as_ref(), id))
         };
@@ -1111,7 +1513,7 @@ mod tests {
     #[test]
     fn other_machines_tiles_get_their_own_workspace() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let home = s.active_workspace_id.clone();
         let ws = s.remote_workspace("peer", "w1", "web · server");
         assert_eq!(s.active_workspace_id, ws);
@@ -1132,7 +1534,7 @@ mod tests {
     #[test]
     fn empty_snapshot_makes_home() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         assert_eq!(s.workspaces.len(), 1);
         assert_eq!(s.workspaces[0].name, "home");
     }
@@ -1158,9 +1560,9 @@ mod tests {
     #[test]
     fn remote_tiles_survive_the_store() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let id = s.add_pane("claude", AddPane { cwd: Some(String::new()), ..Default::default() });
-        s.pane_mut(&id).unwrap().remote = Some(RemoteRef { peer: "srv".into(), pane: "p-1".into(), machine: "box".into() });
+        s.pane_mut(&id).unwrap().remote = Some(RemoteRef { peer: "srv".into(), pane: "p-1".into(), machine: "box".into(), parent: None, told: None });
         let mut out = s.snapshot();
         // The store's panes table keeps no `remote`.
         for p in out["workspaces"][0]["panes"].as_array_mut().unwrap() {
@@ -1174,7 +1576,7 @@ mod tests {
     #[test]
     fn local_only_panes_survive_the_store_and_hide_their_prompt_from_cloud_agents() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let cloud = s.add_pane("claude", AddPane { prompt: Some("fix the login".into()), ..Default::default() });
         s.adding_local_only = true;
         let local = s.add_pane("winfer", AddPane { prompt: Some("my diagnosis".into()), ..Default::default() });
@@ -1197,7 +1599,7 @@ mod tests {
     #[test]
     fn panes_add_and_remove() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let a = s.add_pane("shell", AddPane::default());
         let b = s.add_pane("shell", AddPane::default());
         assert_eq!(s.focused_pane_id.as_ref(), Some(&b));
@@ -1219,7 +1621,7 @@ mod tests {
     #[test]
     fn focus_pane_switches_to_panes_workspace() {
         let mut s = AppState::new();
-        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let ws_a = s.active_workspace_id.clone();
         let pane_a = s.add_pane("claude", AddPane::default());
         let ws_b = s.create_workspace("other", "/tmp/other");
@@ -1257,6 +1659,24 @@ mod tests {
         assert_eq!(s.pane_label(&pane), "Add CSV export endpoint");
         let unnamed = Pane { session_id: None, ..pane };
         assert_eq!(s.pane_label(&unnamed), "CSV export API");
+    }
+
+    #[test]
+    fn auto_settle_settings_and_marks_default_for_old_saves_and_round_trip() {
+        let mut old = AppState::new();
+        old.hydrate(serde_json::json!({ "workspaces": [Workspace { id: "w".into(), ..Default::default() }], "ui": {} }));
+        assert!(old.auto_settle && old.auto_settle_hours == 24 && old.thread_marks.0.is_empty());
+
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({
+            "workspaces": [Workspace { id: "w".into(), ..Default::default() }],
+            "ui": { "autoSettle": false, "autoSettleHours": 72, "threadMarks": { "task:a": { "last": 5, "settled": { "auto": true } } } }
+        }));
+        assert!(!s.auto_settle && s.auto_settle_hours == 72);
+        assert_eq!(s.thread_marks.settled("task:a"), Some(crate::settle::Settled { auto: true }));
+        let mut back = AppState::new();
+        back.hydrate(s.snapshot());
+        assert!(!back.auto_settle && back.auto_settle_hours == 72 && back.thread_marks == s.thread_marks);
     }
 
     #[test]
@@ -1301,6 +1721,391 @@ mod tests {
 
         // Restore global GPU flag for other tests.
         winfer_backend::browser::chrome::set_hardware_acceleration(true);
+    }
+
+    #[test]
+    fn headless_pane_excluded_from_layouts_and_does_not_steal_focus_or_unzoom() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let tiled = s.add_pane("claude", AddPane::default());
+        s.active_mut().unwrap().zoomed_pane_id = Some(tiled.clone());
+        s.set_view(View::Home);
+
+        let sub = s.add_pane("winfer", AddPane { headless: true, prompt: Some("subtask".into()), ..Default::default() });
+        assert!(s.pane(&sub).unwrap().headless);
+        assert_eq!(s.active().unwrap().panes.len(), 2);
+        // Must not enter workspace layout or overview layout.
+        assert_eq!(s.active().unwrap().layout.as_ref().map(leaves).unwrap(), vec![tiled.clone()]);
+        assert_eq!(s.overview_order(), vec![tiled.clone()]);
+        assert_eq!(s.overview.layout.as_ref().map(leaves).unwrap(), vec![tiled.clone()]);
+        // Must not steal focus, un-zoom, or change view.
+        assert_eq!(s.focused_pane_id.as_deref(), Some(tiled.as_str()));
+        assert_eq!(s.active().unwrap().zoomed_pane_id.as_deref(), Some(tiled.as_str()));
+        assert_eq!(s.view(), View::Home);
+    }
+
+    #[test]
+    fn headless_only_workspace_has_empty_layout_and_overview() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        s.set_view(View::Archive);
+        let sub = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
+        assert!(s.pane(&sub).unwrap().headless);
+        assert!(s.active().unwrap().layout.is_none());
+        assert!(s.overview_order().is_empty());
+        assert!(s.overview.layout.is_none());
+        assert_eq!(s.view(), View::Archive);
+        assert!(s.focused_pane_id.is_none());
+    }
+
+    #[test]
+    fn headless_persists_across_store_roundtrip_and_old_state_loads_tiled() {
+        // Old saved state without `headless` or `headlessPanes` loads tiled.
+        let mut old = AppState::new();
+        old.hydrate(serde_json::json!({
+            "workspaces": [{
+                "id": "w1", "name": "app", "rootDir": "/app", "presetIndex": 0, "useWorktrees": true,
+                "layout": { "kind": "leaf", "paneId": "p1" },
+                "panes": [{ "id": "p1", "provider": "claude", "title": "app", "cwd": "/app" }]
+            }],
+            "ui": {}
+        }));
+        assert!(!old.pane("p1").unwrap().headless);
+        assert_eq!(old.active().unwrap().layout.as_ref().map(leaves).unwrap(), vec!["p1"]);
+        assert_eq!(old.overview_order(), vec!["p1"]);
+
+        // Add a headless pane and round-trip through snapshot(), simulating SQLite store dropping `headless` column.
+        let sub = old.add_pane("winfer", AddPane { headless: true, ..Default::default() });
+        let mut snap = old.snapshot();
+        assert_eq!(snap["workspaces"][0]["panes"][1]["headless"], true);
+        assert!(snap["workspaces"][0]["panes"][0].get("headless").is_none(), "false is skipped");
+        for p in snap["workspaces"][0]["panes"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove("headless");
+        }
+        let mut restored = AppState::new();
+        restored.hydrate(snap);
+        assert!(!restored.pane("p1").unwrap().headless);
+        assert!(restored.pane(&sub).unwrap().headless);
+        assert_eq!(restored.active().unwrap().layout.as_ref().map(leaves).unwrap(), vec!["p1"]);
+        assert_eq!(restored.overview_order(), vec!["p1"]);
+    }
+
+    #[test]
+    fn pop_out_fold_back_archive_and_remove_headless() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let t1 = s.add_pane("claude", AddPane::default());
+        let sub = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
+
+        // Pop out inserts into layout and overview.
+        assert!(s.pop_out(&sub));
+        assert!(!s.pop_out(&sub), "second pop_out is a no-op");
+        assert!(!s.pane(&sub).unwrap().headless);
+        assert_eq!(s.active().unwrap().layout.as_ref().map(leaves).unwrap(), vec![t1.clone(), sub.clone()]);
+        assert_eq!(s.overview_order(), vec![t1.clone(), sub.clone()]);
+
+        // Focus & zoom the popped-out pane, then fold back: removes from layout, clears zoom, moves focus.
+        s.focus_pane(&sub);
+        s.active_mut().unwrap().zoomed_pane_id = Some(sub.clone());
+        assert!(s.fold_back(&sub));
+        assert!(!s.fold_back(&sub), "second fold_back is a no-op");
+        assert!(s.pane(&sub).unwrap().headless);
+        assert_eq!(s.active().unwrap().layout.as_ref().map(leaves).unwrap(), vec![t1.clone()]);
+        assert_eq!(s.overview_order(), vec![t1.clone()]);
+        assert!(s.active().unwrap().zoomed_pane_id.is_none());
+        assert_eq!(s.focused_pane_id.as_deref(), Some(t1.as_str()));
+
+        // Archiving and unarchiving a headless pane keeps it out of tile layouts.
+        s.archive_pane(&sub);
+        assert!(s.pane(&sub).unwrap().archived);
+        assert!(s.pane(&sub).unwrap().headless);
+        assert_eq!(s.active().unwrap().layout.as_ref().map(leaves).unwrap(), vec![t1.clone()]);
+        s.unarchive_pane(&sub);
+        assert!(!s.pane(&sub).unwrap().archived);
+        assert!(s.pane(&sub).unwrap().headless);
+        assert_eq!(s.active().unwrap().layout.as_ref().map(leaves).unwrap(), vec![t1.clone()]);
+        assert_eq!(s.overview_order(), vec![t1.clone()]);
+
+        // Removing a headless pane leaves tiled panes untouched.
+        s.remove_pane(&sub);
+        assert!(s.pane(&sub).is_none());
+        assert_eq!(s.active().unwrap().layout.as_ref().map(leaves).unwrap(), vec![t1]);
+    }
+
+    #[test]
+    fn ordered_panes_is_tiled_then_headless_then_archived() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let t1 = s.add_pane("claude", AddPane::default());
+        let h1 = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
+        let arch = s.add_pane("codex", AddPane::default());
+        s.archive_pane(&arch);
+        let t2 = s.add_pane("shell", AddPane::default());
+        let h2 = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
+
+        let ws = s.active().unwrap();
+        assert_eq!(ws.ordered_pane_ids(), vec![t1, t2, h1, h2, arch]);
+    }
+
+    #[test]
+    fn thread_grouping_and_sub_threads_as_panes_preferences() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        assert_eq!(ThreadGrouping::read(&s), ThreadGrouping::Lifecycle);
+        assert!(!s.open_sub_threads_as_panes());
+
+        // Legacy `grouping` values ("tasks" / "agents") are read safely without breaking.
+        s.rest.insert(SIDEBAR_GROUP.into(), serde_json::json!({ "grouping": "agents" }));
+        assert_eq!(ThreadGrouping::read(&s), ThreadGrouping::Lifecycle);
+        assert!(!s.groups_by_task());
+        s.rest.insert(SIDEBAR_GROUP.into(), serde_json::json!({ "grouping": "tasks" }));
+        assert_eq!(ThreadGrouping::read(&s), ThreadGrouping::Lifecycle);
+        assert!(s.groups_by_task());
+
+        // Writing new preferences persists across snapshot -> hydrate and leaves legacy key intact.
+        ThreadGrouping::Workspace.write(&mut s);
+        s.set_open_sub_threads_as_panes(true);
+        assert_eq!(ThreadGrouping::read(&s), ThreadGrouping::Workspace);
+        assert!(s.open_sub_threads_as_panes());
+        assert!(s.groups_by_task());
+
+        let snap = s.snapshot();
+        let mut back = AppState::new();
+        back.hydrate(snap);
+        assert_eq!(ThreadGrouping::read(&back), ThreadGrouping::Workspace);
+        assert!(back.open_sub_threads_as_panes());
+        assert_eq!(ThreadGrouping::Workspace.other(), ThreadGrouping::Lifecycle);
+        assert!(is_task_title("Task 3 · Fix auth"));
+        assert!(is_task_title("Task · Quick fix"));
+        assert!(!is_task_title("Fix Task 3"));
+    }
+
+    #[test]
+    fn no_project_workspace_and_rename_workspace() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let main_id = s.workspaces[0].id.clone();
+        s.rename_workspace(&main_id, "  my   project  ");
+        assert_eq!(s.workspaces[0].name, "my project");
+
+        let np = s.ensure_no_project_workspace();
+        assert_eq!(np, NO_PROJECT_WORKSPACE_ID);
+        assert_eq!(s.active_workspace_id, main_id);
+        assert_eq!(s.workspaces.iter().filter(|w| w.is_user_workspace()).count(), 1);
+        // Renaming no-project is ignored.
+        s.rename_workspace(&np, "hacked");
+        assert_eq!(s.workspaces.iter().find(|w| w.is_no_project()).unwrap().name, NO_PROJECT_LABEL);
+
+        // Removing the only user workspace leaves none (no "home" is made up) and never
+        // activates no-project, which stays hidden.
+        s.remove_workspace(&main_id);
+        assert!(s.active().is_none());
+        assert!(s.workspaces.iter().all(|w| !w.is_user_workspace()));
+        assert!(s.workspaces.iter().any(|w| w.is_no_project()));
+        assert!(s.focused_pane_id.is_none());
+    }
+
+    #[test]
+    fn no_workspace_is_made_up_and_a_pane_without_one_makes_home_on_demand() {
+        // A first launch.
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({ "workspaces": [], "ui": null }));
+        assert!(s.workspaces.is_empty() && s.active().is_none() && s.active_workspace_id.is_empty());
+        // It survives a restart as nothing, too.
+        let mut back = AppState::new();
+        back.hydrate(s.snapshot());
+        assert!(back.workspaces.is_empty() && back.active().is_none());
+        // "No project" threads work without any workspace.
+        let np = back.ensure_no_project_workspace();
+        let chore = back.add_pane("winfer", AddPane { workspace_id: Some(np), headless: true, ..Default::default() });
+        assert!(back.pane(&chore).is_some());
+        assert!(back.workspaces.iter().all(|w| !w.is_user_workspace()), "still no workspace of the user's");
+        // Only a pane asked for with nowhere to run opens `~` as a workspace.
+        let shell = back.add_pane("shell", AddPane::default());
+        assert!(back.pane(&shell).is_some());
+        let home = back.active().expect("home made for it");
+        assert_eq!((home.name.as_str(), home.root_dir.as_str()), ("home", "~"));
+        // Closing the last workspace and restarting leaves none again.
+        let id = back.active_workspace_id.clone();
+        back.remove_workspace(&id);
+        let mut again = AppState::new();
+        again.hydrate(back.snapshot());
+        assert!(again.workspaces.iter().all(|w| !w.is_user_workspace()) && again.active().is_none());
+        assert!(again.workspaces.iter().any(|w| w.is_no_project()), "its chores stay");
+    }
+
+    #[test]
+    fn a_saved_home_workspace_stays_and_only_no_project_saved_leaves_none() {
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({ "workspaces": [{ "id": "w-home", "name": "home", "rootDir": "~", "panes": [] }], "ui": null }));
+        assert_eq!(s.active_workspace_id, "w-home", "a workspace the user has is kept");
+        let mut only_np = AppState::new();
+        only_np.hydrate(serde_json::json!({ "workspaces": [{ "id": NO_PROJECT_WORKSPACE_ID, "name": "x", "rootDir": "~", "panes": [] }], "ui": null }));
+        assert!(only_np.active().is_none() && only_np.focused_pane_id.is_none());
+        assert!(only_np.workspaces.iter().all(|w| !w.is_user_workspace()));
+    }
+
+    #[test]
+    fn no_project_workspace_never_becomes_active_or_expanded_after_restart() {
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({
+            "workspaces": [{
+                "id": NO_PROJECT_WORKSPACE_ID,
+                "name": "tampered",
+                "rootDir": "~",
+                "presetIndex": 0,
+                "useWorktrees": true,
+                "panes": [
+                    { "id": "chore-1", "provider": "winfer", "title": "chore", "cwd": "~", "headless": true }
+                ],
+                "layout": null
+            }],
+            "remoteWorkspaces": [{
+                "id": "rws-1",
+                "name": "api · mac-studio",
+                "rootDir": "",
+                "presetIndex": 0,
+                "useWorktrees": true,
+                "panes": [],
+                "layout": null,
+                "remote": { "peer": "p1", "workspace": "w1", "machine": "mac-studio" }
+            }],
+            "ui": {
+                "activeWorkspaceId": NO_PROJECT_WORKSPACE_ID,
+                "expandedWorkspaces": [NO_PROJECT_WORKSPACE_ID]
+            }
+        }));
+
+        // No workspace is made up for it; no-project and remote ones are never active.
+        assert!(s.active().is_none());
+        assert!(!s.expanded_workspaces.contains(&NO_PROJECT_WORKSPACE_ID.to_string()));
+
+        // No-project metadata is normalized and its pane survives.
+        let np = s.workspaces.iter().find(|w| w.is_no_project()).unwrap();
+        assert_eq!(np.name, NO_PROJECT_LABEL);
+        assert!(!np.use_worktrees);
+        assert!(np.remote.is_none());
+        assert!(s.pane("chore-1").is_some_and(|p| p.headless));
+
+        // Focusing a pane inside no-project or calling set_active_workspace must never activate or expand no-project.
+        let real_active = s.active_workspace_id.clone();
+        s.set_active_workspace(NO_PROJECT_WORKSPACE_ID);
+        assert_eq!(s.active_workspace_id, real_active);
+        assert!(!s.expanded_workspaces.contains(&NO_PROJECT_WORKSPACE_ID.to_string()));
+        s.focus_pane("chore-1");
+        assert_eq!(s.active_workspace_id, real_active);
+        assert_eq!(s.focused_pane_id.as_deref(), Some("chore-1"));
+        assert!(!s.expanded_workspaces.contains(&NO_PROJECT_WORKSPACE_ID.to_string()));
+    }
+
+    #[test]
+    fn old_and_thread_overview_layouts_load_and_sync_cleanly() {
+        // 1. Old persisted pane-only overviewLayout loads without breaking and keeps custom split sizes.
+        let mut old = AppState::new();
+        old.hydrate(serde_json::json!({
+            "workspaces": [{
+                "id": "w1",
+                "name": "winfer",
+                "rootDir": "/tmp",
+                "presetIndex": 0,
+                "useWorktrees": true,
+                "panes": [
+                    { "id": "p1", "provider": "shell", "title": "shell", "cwd": "/tmp" },
+                    { "id": "p2", "provider": "claude", "title": "claude", "cwd": "/tmp" }
+                ],
+                "layout": {
+                    "kind": "split", "dir": "row", "sizes": [0.5, 0.5],
+                    "children": [{ "kind": "leaf", "paneId": "p1" }, { "kind": "leaf", "paneId": "p2" }]
+                }
+            }],
+            "ui": {
+                "view": "overview",
+                "overviewLayout": {
+                    "kind": "split", "dir": "row", "sizes": [0.3, 0.7],
+                    "children": [
+                        { "kind": "leaf", "paneId": "p1" },
+                        { "kind": "leaf", "paneId": "p2" }
+                    ]
+                }
+            }
+        }));
+        assert_eq!(old.view(), View::Overview);
+        match old.overview.layout.as_ref().unwrap() {
+            LayoutNode::Split { sizes, .. } => assert_eq!(sizes, &[0.3, 0.7]),
+            other => panic!("expected preserved split, got {other:?}"),
+        }
+
+        // 2. When thread-aware sync replaces pane p2 with thread:t1, stale pane leaves are replaced cleanly.
+        old.sync_overview_ids(&["thread:t1".into(), "p1".into()]);
+        assert_eq!(leaves(old.overview.layout.as_ref().unwrap()), vec!["thread:t1", "p1"]);
+
+        // 3. Thread-tile splits survive snapshot -> hydrate intact before tasks load.
+        old.overview.layout = Some(LayoutNode::Split {
+            dir: crate::layout::SplitDir::Row,
+            children: vec![
+                LayoutNode::Leaf { pane_id: "thread:t1".into() },
+                LayoutNode::Leaf { pane_id: "p1".into() },
+            ],
+            sizes: vec![0.65, 0.35],
+        });
+        let snap = old.snapshot();
+        let mut restored = AppState::new();
+        restored.hydrate(snap);
+        match restored.overview.layout.as_ref().unwrap() {
+            LayoutNode::Split { sizes, .. } => assert_eq!(sizes, &[0.65, 0.35]),
+            other => panic!("expected preserved thread split across hydrate, got {other:?}"),
+        }
+
+        // 4. Closing a thread removes only its leaf and clears stale zoom.
+        restored.overview.zoomed_pane_id = Some("thread:t1".into());
+        restored.sync_overview_ids(&["p1".into()]);
+        assert_eq!(leaves(restored.overview.layout.as_ref().unwrap()), vec!["p1"]);
+        assert_eq!(restored.overview.zoomed_pane_id, None);
+    }
+
+    #[test]
+    fn popped_out_panes_track_pop_out_and_fold_back() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let sub = s.add_pane("winfer", AddPane { headless: true, ..Default::default() });
+        assert!(s.popped_out_panes.is_empty());
+
+        assert!(s.pop_out(&sub));
+        assert_eq!(s.popped_out_panes, vec![sub.clone()]);
+
+        let snap = s.snapshot();
+        let mut back = AppState::new();
+        back.hydrate(snap);
+        assert_eq!(back.popped_out_panes, vec![sub.clone()]);
+
+        assert!(back.fold_back(&sub));
+        assert!(back.popped_out_panes.is_empty());
+    }
+
+    #[test]
+    fn pane_setups_persist_and_mark_interrupted_on_restart() {
+        use crate::setup::{SetupPhase, SetupStepId, ThreadSetup};
+
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let pid = s.add_pane("winfer", AddPane { worktree: Some(true), ..Default::default() });
+        let mut setup = ThreadSetup::new_worktree("/repo", 100);
+        setup.start_step(SetupStepId::CheckoutFiles, 150);
+        s.pane_setups.insert(pid.clone(), setup);
+
+        let snap = s.snapshot();
+        let mut restored = AppState::new();
+        restored.hydrate(snap);
+
+        let rsetup = restored.pane_setups.get(&pid).expect("setup persisted");
+        assert_eq!(rsetup.phase, SetupPhase::Interrupted);
+        assert!(rsetup.blocks_auto_spawn());
+        let pane = restored.pane(&pid).unwrap();
+        assert!(!pane.resume, "interrupted setup must not pretend to resume a session");
+        assert!(pane.wants_worktree, "worktree setup without a worktree preserves wants_worktree");
+
+        restored.remove_pane(&pid);
+        assert!(!restored.pane_setups.contains_key(&pid));
     }
 }
 

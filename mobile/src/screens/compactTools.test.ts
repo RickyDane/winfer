@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "../protocol";
-import { buildDisplayRows, describeStep, elapsed, groupDurationMs, workGroupSummary } from "./compactTools";
+import { buildDisplayRows, collapseTurns, describeStep, turnLabel, workGroupSummary } from "./compactTools";
 
 const user = (id: string): Message => ({ id, role: "user", text: "hi", ts: 1000 });
 const assistant = (id: string): Message => ({ id, role: "assistant", text: "ok", ts: null });
@@ -49,7 +49,7 @@ describe("buildDisplayRows (compact tools)", () => {
       expect(rows[1].key).toBe("wg-t1");
       expect(rows[1].active).toBe(false);
       expect(rows[1].msgs.map((m) => m.id)).toEqual(["t1", "t2"]);
-      expect(workGroupSummary(rows[1].msgs)).toBe("Worked for 3s · 2 tool calls");
+      expect(workGroupSummary(rows[1].msgs)).toBe("2 tool calls");
     }
     if (rows[3].kind === "tools") {
       expect(rows[3].msgs.map((m) => m.id)).toEqual(["t3"]);
@@ -87,7 +87,7 @@ describe("buildDisplayRows (compact tools)", () => {
   });
 });
 
-describe("describeStep & duration formatting", () => {
+describe("describeStep", () => {
   it("matches native-gpui step descriptions", () => {
     expect(describeStep(null)).toBe("Working…");
     expect(describeStep(tool("t1", "Read", "src/ui/code_view.rs"), true)).toBe("Thinking…");
@@ -97,12 +97,47 @@ describe("describeStep & duration formatting", () => {
     expect(describeStep(tool("t4", "Write", ""))).toBe("Writing file");
     expect(describeStep(tool("t5", "winfer · bg", "start web-os static server"))).toBe("Start web-os static server");
   });
+});
 
-  it("formats elapsed durations and handles missing timestamps", () => {
-    expect(elapsed(3000)).toBe("3s");
-    expect(elapsed(65_000)).toBe("1m 05s");
-    expect(elapsed(3_660_000)).toBe("1h 01m");
-    expect(groupDurationMs([tool("t1", "Bash", "ls", { ts: null, ended: null })])).toBeNull();
-    expect(workGroupSummary([tool("t1", "Bash", "ls", { ts: null, ended: null }), tool("t2", "Read", "a", { ts: null, ended: null })])).toBe("Worked · 2 tool calls");
+describe("collapseTurns", () => {
+  const rows = (msgs: Message[], busy = false, open: string[] = []) =>
+    collapseTurns(buildDisplayRows(msgs, busy, false, true).rows, busy, new Set(open));
+  const ids = (r: ReturnType<typeof rows>) => r.map((x) => (x.kind === "msg" ? x.msg.id : x.key));
+  const done = (id: string): Message => ({ ...user(id), ended: 135_000 });
+
+  it("folds a finished turn into one row, expandable to the whole middle", () => {
+    const msgs = [done("u1"), tool("t1"), tool("t2"), assistant("a1"), tool("t3"), assistant("a2")];
+    expect(ids(rows(msgs))).toEqual(["u1", "turn-u1", "a2"]);
+    expect(rows(msgs)[1]).toMatchObject({ ms: 134_000, steps: 3 });
+    expect(turnLabel(134_000, 3)).toBe("Worked for 2m 14s · 3 steps");
+    expect(turnLabel(null, 1)).toBe("Worked · 1 step");
+    expect(ids(rows(msgs, false, ["turn-u1"]))).toEqual(["u1", "turn-u1", "wg-t1", "a1", "t-t3", "a2"]);
+  });
+
+  it("keeps visualize reports out of the fold, in place", () => {
+    const msgs = [done("u1"), tool("t1"), tool("v", "visualize", "T", { report }), tool("t2"), assistant("a1")];
+    const out = rows(msgs);
+    expect(ids(out)).toEqual(["u1", "turn-u1", "v", "a1"]);
+    expect(out[1]).toMatchObject({ steps: 2 });
+    expect(ids(rows([done("u1"), tool("v", "visualize", "T", { report })]))).toEqual(["u1", "v"]);
+  });
+
+  it("folds app-event notices before the answer, as in Home", () => {
+    const ev: Message = { ...assistant("ev1"), role: "notice", kind: "event", event: "finished" } as Message;
+    const msgs = [done("u1"), tool("t1"), ev, assistant("a1")];
+    expect(ids(rows(msgs))).toEqual(["u1", "turn-u1", "a1"]);
+  });
+
+  it("keeps the running turn as it is while older ones fold", () => {
+    const msgs = [done("u0"), tool("t0"), assistant("a0"), { ...user("u1"), live: true }, tool("t1"), user("u2"), tool("t2")];
+    expect(ids(rows(msgs, true))).toEqual(["u0", "turn-u0", "a0", "u1", "t-t1", "u2", "wg-t2"]);
+  });
+
+  it("shows no row without a middle, and only the row without an answer", () => {
+    expect(ids(rows([user("u1"), assistant("a1")]))).toEqual(["u1", "a1"]);
+    const only = rows([user("u1"), tool("t1")]);
+    expect(ids(only)).toEqual(["u1", "turn-u1"]);
+    // No recorded end (a session file): the last timestamp.
+    expect(only[1]).toMatchObject({ ms: 1000 });
   });
 });

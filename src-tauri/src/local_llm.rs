@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -847,9 +847,74 @@ pub(crate) fn error_message(status: u16, body: &Value) -> String {
         .or_else(|| body["detail"].as_str().filter(|s| !s.trim().is_empty()))
         .or_else(|| body["message"].as_str().filter(|s| !s.trim().is_empty()))
         .or_else(|| body["error"]["type"].as_str().filter(|s| !s.trim().is_empty()));
-    match m {
-        Some(m) => format!("API server {status}: {m}"),
-        None => format!("API server request failed ({status})"),
+    // OpenRouter and the like say only "Provider returned error" and put who and why in `metadata`.
+    let meta = &body["error"]["metadata"];
+    let provider = meta["provider_name"].as_str().map(|p| one_line(p, 60)).filter(|p| !p.is_empty());
+    let raw = match &meta["raw"] {
+        Value::Null => None,
+        Value::String(s) => Some(one_line(s, 300)),
+        other => Some(one_line(&other.to_string(), 300)),
+    }
+    .filter(|r| !r.is_empty());
+    match raw.as_deref().or(m) {
+        Some(m) => {
+            let from = provider.map(|p| format!(" ({p})")).unwrap_or_default();
+            format!("API server {status}{from}: {m}")
+        }
+        None => {
+            let from = provider.map(|p| format!(", {p}")).unwrap_or_default();
+            format!("API server request failed ({status}{from})")
+        }
+    }
+}
+
+/// `text` with its whitespace runs (newlines too) as single spaces, cut to `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+/// Times a rate-limited request is sent again before its error is reported.
+const RATE_LIMIT_RETRIES: u32 = 3;
+
+/// The longest a `Retry-After` header makes a retry wait.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(20);
+
+/// How long to wait before sending a request again after it was answered `status`, `tries` retries
+/// in: what `Retry-After` asks for in seconds (capped), else 1s, 2s, 4s plus `jitter`. `None` to
+/// report the answer as it is. Only 429: the turn loop already retries 5xx.
+fn retry_delay(status: u16, tries: u32, retry_after: Option<&str>, jitter: Duration) -> Option<Duration> {
+    if status != 429 || tries >= RATE_LIMIT_RETRIES {
+        return None;
+    }
+    let asked = retry_after.and_then(|v| v.trim().parse::<u64>().ok());
+    Some(asked.map_or_else(|| Duration::from_secs(1 << tries) + jitter, |s| Duration::from_secs(s).min(MAX_RETRY_AFTER)))
+}
+
+/// Sends a streaming request, again after a wait while it's rate-limited (see [`retry_delay`]).
+/// Only the status and headers have been read at that point, so nothing reached the agent yet.
+/// When `stop` says so during a wait, the last answer is returned at once.
+fn send_retrying(
+    mut send: impl FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    stop: &dyn Fn() -> bool,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let mut tries = 0;
+    loop {
+        let res = send()?;
+        let retry_after = res.headers().get("retry-after").and_then(|v| v.to_str().ok());
+        let jitter = Duration::from_millis(rand::random_range(0..500));
+        let Some(wait) = retry_delay(res.status().as_u16(), tries, retry_after, jitter) else { return Ok(res) };
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if stop() {
+                return Ok(res);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        tries += 1;
     }
 }
 
@@ -1641,6 +1706,9 @@ impl SseTranslator for AnthropicTranslator {
                 if let Some(c) = u["cache_read_input_tokens"].as_u64().filter(|n| *n > 0) {
                     self.cache_read_tokens = c;
                 }
+                if let Some(cw) = u["cache_creation_input_tokens"].as_u64().filter(|n| *n > 0) {
+                    self.cache_creation_tokens = cw;
+                }
             }
             "message_stop" => self.finish(out),
             "error" => {
@@ -1997,16 +2065,17 @@ impl SseTranslator for ChatCompletionsTranslator {
 
 /// Opens a streaming turn against the configured custom/local API, transparently speaking
 /// Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, or Google Gemini and returning
-/// a Responses-API-shaped SSE stream (`Box<dyn Read + Send>`).
-pub(crate) fn open_stream(body: &Value) -> Result<Box<dyn Read + Send>, String> {
+/// a Responses-API-shaped SSE stream (`Box<dyn Read + Send>`). A rate-limited request is retried
+/// until `stop` says to give up.
+pub(crate) fn open_stream(body: &Value, stop: &dyn Fn() -> bool) -> Result<Box<dyn Read + Send>, String> {
     let cfg = Config::load();
     let apis = cfg.enabled_local_apis();
     let model = body["model"].as_str().unwrap_or("");
     let c = resolve_endpoint(model, &apis).map(|(ep, _)| ep).unwrap_or(cfg.local);
-    open_stream_with(&c, body)
+    open_stream_with(&c, body, stop)
 }
 
-pub(crate) fn open_stream_with(c: &LocalLlm, body: &Value) -> Result<Box<dyn Read + Send>, String> {
+pub(crate) fn open_stream_with(c: &LocalLlm, body: &Value, stop: &dyn Fn() -> bool) -> Result<Box<dyn Read + Send>, String> {
     let proto = detect_protocol(c);
     let api_base = api_base_url(c);
     let (_, host, _, _) = endpoint_parts(c);
@@ -2027,18 +2096,18 @@ pub(crate) fn open_stream_with(c: &LocalLlm, body: &Value) -> Result<Box<dyn Rea
     };
 
     match proto {
-        Protocol::Anthropic => open_anthropic_stream(c, &api_base, &host, body),
-        Protocol::Gemini => open_chat_stream(c, &api_base, Protocol::Gemini, true, &host, body),
-        Protocol::OpenaiChat => open_chat_stream(c, &api_base, Protocol::OpenaiChat, is_cloud, &host, body),
+        Protocol::Anthropic => open_anthropic_stream(c, &api_base, &host, body, stop),
+        Protocol::Gemini => open_chat_stream(c, &api_base, Protocol::Gemini, true, &host, body, stop),
+        Protocol::OpenaiChat => open_chat_stream(c, &api_base, Protocol::OpenaiChat, is_cloud, &host, body, stop),
         Protocol::OpenaiResponses => {
             if c.format == ApiFormat::Auto && uses_chat_fallback(&api_base) {
-                return open_chat_stream(c, &api_base, Protocol::OpenaiChat, is_cloud, &host, body);
+                return open_chat_stream(c, &api_base, Protocol::OpenaiChat, is_cloud, &host, body, stop);
             }
-            match open_responses_stream(c, &api_base, body) {
+            match open_responses_stream(c, &api_base, body, stop) {
                 Ok(reader) => Ok(reader),
                 Err(ResponsesErr::UnsupportedEndpoint) if c.format == ApiFormat::Auto => {
                     mark_chat_fallback(&api_base);
-                    open_chat_stream(c, &api_base, Protocol::OpenaiChat, is_cloud, &host, body)
+                    open_chat_stream(c, &api_base, Protocol::OpenaiChat, is_cloud, &host, body, stop)
                 }
                 Err(ResponsesErr::UnsupportedEndpoint) => {
                     Err(format!("API server 404: {api_base}/responses isn't there; switch API format to Auto or OpenAI Chat Completions."))
@@ -2054,16 +2123,19 @@ enum ResponsesErr {
     Other(String),
 }
 
-fn open_responses_stream(c: &LocalLlm, api_base: &str, body: &Value) -> Result<Box<dyn Read + Send>, ResponsesErr> {
+fn open_responses_stream(c: &LocalLlm, api_base: &str, body: &Value, stop: &dyn Fn() -> bool) -> Result<Box<dyn Read + Send>, ResponsesErr> {
     let url = format!("{api_base}/responses");
     crate::net_lock::check(&url, "the API server").map_err(ResponsesErr::Other)?;
     let agent = agent(None);
-    let mut req = agent.post(&url).header("Accept", "text/event-stream");
-    if !c.api_key.trim().is_empty() {
-        req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
-    }
     let payload = sanitize_responses_body(body);
-    let mut res = req.send_json(&payload).map_err(|e| ResponsesErr::Other(format!("couldn't reach the API server at {url}: {e}")))?;
+    let send = || {
+        let mut req = agent.post(&url).header("Accept", "text/event-stream");
+        if !c.api_key.trim().is_empty() {
+            req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
+        }
+        req.send_json(&payload)
+    };
+    let mut res = send_retrying(send, stop).map_err(|e| ResponsesErr::Other(format!("couldn't reach the API server at {url}: {e}")))?;
     let status = res.status().as_u16();
     if matches!(status, 404 | 405 | 501) {
         return Err(ResponsesErr::UnsupportedEndpoint);
@@ -2075,14 +2147,14 @@ fn open_responses_stream(c: &LocalLlm, api_base: &str, body: &Value) -> Result<B
     Ok(Box::new(res.into_body().into_reader()))
 }
 
-fn open_anthropic_stream(c: &LocalLlm, api_base: &str, host: &str, body: &Value) -> Result<Box<dyn Read + Send>, String> {
+fn open_anthropic_stream(c: &LocalLlm, api_base: &str, host: &str, body: &Value, stop: &dyn Fn() -> bool) -> Result<Box<dyn Read + Send>, String> {
     let url = format!("{api_base}/messages");
     crate::net_lock::check(&url, "the API server")?;
     let agent = agent(None);
     let is_fast = body["model"].as_str().is_some_and(|m| split_fast_model(m).1);
     let payload = to_anthropic_body(body, host_matches(host, "anthropic.com"));
-    let req = with_anthropic_post(agent.post(&url).header("Accept", "text/event-stream"), &c.api_key, is_fast);
-    let mut res = req.send_json(&payload).map_err(|e| format!("couldn't reach the API server at {url}: {e}"))?;
+    let send = || with_anthropic_post(agent.post(&url).header("Accept", "text/event-stream"), &c.api_key, is_fast).send_json(&payload);
+    let mut res = send_retrying(send, stop).map_err(|e| format!("couldn't reach the API server at {url}: {e}"))?;
     let status = res.status().as_u16();
     if !(200..300).contains(&status) {
         let mut msg = response_error_message(status, &mut res);
@@ -2097,16 +2169,19 @@ fn open_anthropic_stream(c: &LocalLlm, api_base: &str, host: &str, body: &Value)
     Ok(Box::new(SseAdapter::new(res.into_body().into_reader(), AnthropicTranslator::default())))
 }
 
-fn open_chat_stream(c: &LocalLlm, api_base: &str, proto: Protocol, is_cloud: bool, host: &str, body: &Value) -> Result<Box<dyn Read + Send>, String> {
+fn open_chat_stream(c: &LocalLlm, api_base: &str, proto: Protocol, is_cloud: bool, host: &str, body: &Value, stop: &dyn Fn() -> bool) -> Result<Box<dyn Read + Send>, String> {
     let url = format!("{api_base}/chat/completions");
     crate::net_lock::check(&url, "the API server")?;
     let agent = agent(None);
     let payload = to_chat_completions_body(body, proto, is_cloud, host, Some(&c.openrouter_provider));
-    let mut req = agent.post(&url).header("Accept", "text/event-stream");
-    if !c.api_key.trim().is_empty() {
-        req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
-    }
-    let mut res = req.send_json(&payload).map_err(|e| format!("couldn't reach the API server at {url}: {e}"))?;
+    let send = || {
+        let mut req = agent.post(&url).header("Accept", "text/event-stream");
+        if !c.api_key.trim().is_empty() {
+            req = req.header("Authorization", &format!("Bearer {}", c.api_key.trim()));
+        }
+        req.send_json(&payload)
+    };
+    let mut res = send_retrying(send, stop).map_err(|e| format!("couldn't reach the API server at {url}: {e}"))?;
     let status = res.status().as_u16();
     if !(200..300).contains(&status) {
         let json: Value = res.body_mut().read_json().unwrap_or(Value::Null);
@@ -2142,6 +2217,74 @@ mod tests {
             .filter_map(|l| l.strip_prefix("data:"))
             .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
             .collect()
+    }
+
+    #[test]
+    fn error_message_names_the_provider_and_reason_from_metadata() {
+        let body = json!({ "error": { "code": 429, "message": "Provider returned error", "metadata": {
+            "raw": "qwen/qwen4-35b-a3b is temporarily rate-limited upstream.\nPlease retry shortly.",
+            "provider_name": "Venice",
+        } } });
+        assert_eq!(
+            error_message(429, &body),
+            "API server 429 (Venice): qwen/qwen4-35b-a3b is temporarily rate-limited upstream. Please retry shortly."
+        );
+        let long = json!({ "error": { "metadata": { "raw": "é".repeat(400) } } });
+        assert_eq!(error_message(502, &long), format!("API server 502: {}…", "é".repeat(300)));
+        let object = json!({ "error": { "message": "x", "metadata": { "raw": { "detail": "busy" } } } });
+        assert_eq!(error_message(429, &object), r#"API server 429: {"detail":"busy"}"#);
+        let provider_only = json!({ "error": { "message": "Provider returned error", "metadata": { "provider_name": "Venice" } } });
+        assert_eq!(error_message(429, &provider_only), "API server 429 (Venice): Provider returned error");
+    }
+
+    #[test]
+    fn error_message_without_metadata_is_unchanged() {
+        assert_eq!(error_message(429, &json!({ "error": { "message": "slow down" } })), "API server 429: slow down");
+        assert_eq!(error_message(404, &json!({ "detail": "Not Found" })), "API server 404: Not Found");
+        assert_eq!(error_message(502, &Value::Null), "API server request failed (502)");
+    }
+
+    #[test]
+    fn retries_only_rate_limits_with_backoff_and_retry_after() {
+        let jitter = Duration::from_millis(100);
+        let secs = |s: u64| Some(Duration::from_secs(s));
+        for (tries, base) in [(0, 1), (1, 2), (2, 4)] {
+            assert_eq!(retry_delay(429, tries, None, jitter), secs(base).map(|d| d + jitter));
+        }
+        assert_eq!(retry_delay(429, 3, None, jitter), None);
+        assert_eq!(retry_delay(429, 3, Some("1"), jitter), None);
+        assert_eq!(retry_delay(429, 0, Some(" 7 "), jitter), secs(7));
+        assert_eq!(retry_delay(429, 0, Some("120"), jitter), secs(20));
+        // An HTTP date isn't read: back off as usual.
+        assert_eq!(retry_delay(429, 0, Some("Fri, 04 Dec 2026 10:00:00 GMT"), jitter), secs(1).map(|d| d + jitter));
+        for status in [200, 400, 401, 403, 404, 500, 502, 503] {
+            assert_eq!(retry_delay(status, 0, Some("1"), jitter), None, "{status}");
+        }
+    }
+
+    #[test]
+    fn mock_http_rate_limited_stream_is_retried() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let ok = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            // One success after two limits, then a request that stays limited: 1 try + 3 retries.
+            for answer in [limited, limited, ok, limited, limited, limited, limited] {
+                let (mut sock, _) = listener.accept().unwrap();
+                read_http_request(&mut sock);
+                sock.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let cfg = LocalLlm { host: "127.0.0.1".into(), port, path: String::new(), format: ApiFormat::OpenaiChat, ..Default::default() };
+        let body = json!({ "model": "m", "input": [] });
+        assert!(open_stream_with(&cfg, &body, &|| false).is_ok());
+        let err = open_stream_with(&cfg, &body, &|| false).err().expect("still rate-limited");
+        assert_eq!(err, "API server request failed (429)");
+        server.join().unwrap();
     }
 
     #[test]
@@ -2332,6 +2475,18 @@ mod tests {
         assert_eq!(completed["response"]["usage"]["input_tokens"], 150);
         assert_eq!(completed["response"]["usage"]["output_tokens"], 42);
         assert_eq!(completed["response"]["usage"]["input_tokens_details"]["cached_tokens"], 50);
+
+        // `cache_creation_input_tokens` arriving in `message_delta` must also be counted in total input.
+        let sse_delta_cache = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":30}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let evs = read_sse_events(SseAdapter::new(Cursor::new(sse_delta_cache), AnthropicTranslator::default()));
+        let done = evs.iter().find(|e| e["type"] == "response.completed").unwrap();
+        assert_eq!(done["response"]["usage"]["input_tokens"], 120);
+        assert_eq!(done["response"]["usage"]["input_tokens_details"]["cached_tokens"], 80);
+        assert_eq!(done["response"]["usage"]["output_tokens"], 20);
     }
 
     #[test]
@@ -2430,7 +2585,7 @@ mod tests {
             "instructions": "Help",
             "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ping" }] }]
         });
-        let events = read_sse_events(open_stream_with(&cfg, &body).unwrap());
+        let events = read_sse_events(open_stream_with(&cfg, &body, &|| false).unwrap());
         assert!(events.iter().any(|e| e["type"] == "response.output_text.delta" && e["delta"] == "ok"));
         assert!(events.iter().any(|e| e["type"] == "response.completed"));
         server.join().unwrap();
@@ -2477,7 +2632,7 @@ mod tests {
             "instructions": "Help",
             "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }]
         });
-        let events = read_sse_events(open_stream_with(&cfg, &body).unwrap());
+        let events = read_sse_events(open_stream_with(&cfg, &body, &|| false).unwrap());
         assert!(events.iter().any(|e| e["type"] == "response.output_text.delta" && e["delta"] == "fallback works"));
         assert!(events.iter().any(|e| e["type"] == "response.completed"));
         server.join().unwrap();
@@ -2658,7 +2813,7 @@ mod tests {
             "instructions": "Help",
             "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ping" }] }]
         });
-        let events = read_sse_events(open_stream_with(&cfg, &fast_req).unwrap());
+        let events = read_sse_events(open_stream_with(&cfg, &fast_req, &|| false).unwrap());
         assert!(events.iter().any(|e| e["type"] == "response.output_text.delta" && e["delta"] == "hi"));
 
         let std_req = json!({
@@ -2666,7 +2821,7 @@ mod tests {
             "instructions": "Help",
             "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ping" }] }]
         });
-        let events = read_sse_events(open_stream_with(&cfg, &std_req).unwrap());
+        let events = read_sse_events(open_stream_with(&cfg, &std_req, &|| false).unwrap());
         assert!(events.iter().any(|e| e["type"] == "response.completed"));
 
         let unsupported_req = json!({
@@ -2674,7 +2829,7 @@ mod tests {
             "instructions": "Help",
             "input": [{ "role": "user", "content": [{ "type": "input_text", "text": "ping" }] }]
         });
-        let err = open_stream_with(&cfg, &unsupported_req).err().expect("expected 400 error");
+        let err = open_stream_with(&cfg, &unsupported_req, &|| false).err().expect("expected 400 error");
         assert!(err.contains("API server 400: Fast mode is not supported on claude-sonnet-4-5"), "got: {err}");
         assert!(err.contains("Disable Fast mode"), "expected hint in error: {err}");
 

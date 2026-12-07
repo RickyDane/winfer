@@ -35,8 +35,16 @@ mod schedule;
 mod overlays;
 #[path = "welcome.rs"]
 mod welcome;
+#[path = "pull_requests.rs"]
+mod pull_requests;
+#[path = "workspace_tab.rs"]
+mod workspace_tab;
 #[path = "dialogs.rs"]
 mod dialogs;
+#[path = "settle_ui.rs"]
+mod settle_ui;
+#[path = "setup_ui.rs"]
+mod setup_ui;
 #[path = "settings.rs"]
 mod settings;
 #[path = "review.rs"]
@@ -45,6 +53,8 @@ mod review;
 pub(crate) mod usage;
 #[path = "new_menu.rs"]
 mod new_menu;
+#[path = "new_thread.rs"]
+mod new_thread;
 #[path = "pane_note.rs"]
 mod pane_note;
 #[path = "orchestration.rs"]
@@ -57,6 +67,8 @@ mod plugins;
 mod menu;
 #[path = "title_swap.rs"]
 mod title_swap;
+#[path = "model_badge.rs"]
+pub(super) mod model_badge;
 #[path = "sidebar.rs"]
 mod sidebar;
 #[path = "pane_header.rs"]
@@ -135,6 +147,13 @@ mod home_follow;
 pub(super) mod home_nav;
 #[path = "home_view.rs"]
 mod home_view;
+// Threads-first model & API consumed by sidebar (Phase 2) and focused thread / overview (Phase 3).
+#[path = "threads.rs"]
+pub mod threads;
+#[path = "thread_view.rs"]
+pub(super) mod thread_view;
+#[path = "thread_overview.rs"]
+pub(super) mod thread_overview;
 #[path = "desktop/mod.rs"]
 mod desktop_ui;
 #[path = "jarvis_ui.rs"]
@@ -449,6 +468,8 @@ pub struct Root {
     palette_selected: usize,
     bg_notes: HashMap<String, Vec<String>>,
     bg_tasks: HashMap<String, Vec<pane_header::BgTask>>,
+    /// When the thread auto-settle check last ran (ms).
+    settle_checked: Option<u64>,
     bg_popover: Option<(String, Point<Pixels>)>,
     bg_ticking: bool,
     /// Background items (by id) whose output shows inline in the popover.
@@ -490,6 +511,7 @@ pub struct Root {
     new_menu: new_menu::NewMenu,
     pane_note: Option<pane_note::NoteUi>,
     welcome: welcome::WelcomeUi,
+    thread_ui: thread_overview::ThreadUi,
 }
 
 /// Writes state snapshot number `seq` unless a newer one was already written: a save still on its
@@ -576,6 +598,9 @@ impl Root {
                     this.tick_failover(cx);
                     this.deliver_bg_notes(cx);
                     this.tick_home(cx);
+                    this.tick_thread_diffs(cx);
+                    this.tick_heads(cx);
+                    this.tick_prs(cx);
                     this.tick_memory(cx);
                     this.tick_observe(cx);
                     this.mark_local_chats(cx);
@@ -674,7 +699,7 @@ impl Root {
         let viewer = cx.new(|cx| ViewerPanel::new(viewer_state, cx));
         let android_state = state.clone();
         let android = cx.new(|cx| AndroidPanel::new(android_state, cx));
-        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
+        Self { android, orchestration: Default::default(), progress_ui: Default::default(), plugins: Default::default(), menu: None, sidebar: Default::default(), meters: Default::default(), search: None, worktrees: Default::default(), failover: Default::default(), usage_page: Default::default(), more: Default::default(), plugin_page: Default::default(), skill_page: Default::default(), harness_page: Default::default(), connect_page: Default::default(), connect: Default::default(), mobile: Default::default(), wakes_loaded: false, schedule: None, memory: Default::default(), observing: Default::default(), usage: Default::default(), review: review::ReviewStore { queue_tests: true, ..Default::default() }, review_opened: false, history: None, settings: None, recording: None, suspend_saving: false, viewer, side_open: Vec::new(), side_shown: None, #[cfg(debug_assertions)] dev_layer_opened: false, new_pane: None, model_dialog: None, diff_dialog: None, models: HashMap::new(), new_menu: Default::default(), pane_note: None, welcome: Default::default(), thread_ui: Default::default(), toasts: Default::default(), questions: Default::default(), question_serial: 0, question_input: None, question_picked: Vec::new(), palette_input: None, palette_entries: Vec::new(), palette_selected: 0, bg_notes: HashMap::new(), bg_tasks: HashMap::new(), settle_checked: None, bg_popover: None, bg_ticking: false, bg_expanded: Default::default(), applied_theme: None, browser, state, events: tx, terminals: HashMap::new(), code_models: HashMap::new(), code_views: HashMap::new(), code_choice: HashMap::new(), browser_window: None, updates: Default::default(), usage_info_open: false, voice: Default::default(), wake: Default::default(), listen: Default::default(), home: Default::default(), spoken: Default::default(), proactive: Default::default(), desktop: Default::default(), tile_bounds: Bounds::default(), drag: None, save_task: None, last_saved: String::new(), save_seq: 0, saved_seq: Default::default(), focused_view: None, focus: cx.focus_handle(), workspace_focus: cx.focus_handle(), focus_outside: 0 }
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -742,6 +767,7 @@ impl Root {
             }
             SessionEvent::Notice(id, message) => status::notice(&self.state, &id, message, cx),
             SessionEvent::Output(id) => {
+                self.note_pane_output(&id, cx);
                 status::output(&self.state, &id, cx);
                 self.check_limit_output(&id, cx);
             }
@@ -771,6 +797,8 @@ impl Root {
                 }
                 cx.notify();
             }),
+            SessionEvent::Setup { pane_id, setup } => self.on_setup_event(pane_id, setup, cx),
+            SessionEvent::SetupClearedWorktree { pane_id, cwd } => self.on_setup_cleared_worktree(pane_id, cwd, cx),
             SessionEvent::Spawned { pane_id, busy, task } => {
                 let status = if busy { AgentStatus::Working } else { AgentStatus::Idle };
                 if self.state.read(cx).pane(&pane_id).is_some_and(|p| p.status == AgentStatus::Idle) {
@@ -864,6 +892,10 @@ impl Root {
             v.start_account = account;
             v
         });
+        cx.subscribe(&view, |this, _, ev: &crate::ui::setup_view::SetupActionEvent, cx| {
+            this.handle_setup_action_deferred(ev.clone(), cx);
+        })
+        .detach();
         self.terminals.insert(id.to_string(), view.clone());
         view
     }
@@ -915,11 +947,14 @@ impl Root {
         Some(model)
     }
 
-    fn code_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<CodeView>> {
-        if let Some(v) = self.code_views.get(id) {
-            return Some(v.clone());
-        }
-        let model = self.code_model(id, cx)?;
+    /// Constructs a `CodeView` wired with pane link and sub-thread event subscriptions.
+    pub(super) fn new_pane_code_view(
+        &mut self,
+        id: &str,
+        model: Entity<CodeModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CodeView> {
         let app = self.state.clone();
         let view = cx.new(|cx| CodeView::new(model, app, window, cx));
         let pane = id.to_string();
@@ -942,6 +977,23 @@ impl Root {
             this.open_link(pane.clone(), link, false, window, cx);
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, ev: &thread_view::SubThreadEvent, window, cx| {
+            this.handle_sub_thread_event(ev.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, ev: &crate::ui::setup_view::SetupActionEvent, window, cx| {
+            this.handle_setup_action(ev.clone(), window, cx);
+        })
+        .detach();
+        view
+    }
+
+    fn code_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<CodeView>> {
+        if let Some(v) = self.code_views.get(id) {
+            return Some(v.clone());
+        }
+        let model = self.code_model(id, cx)?;
+        let view = self.new_pane_code_view(id, model, window, cx);
         self.code_views.insert(id.to_string(), view.clone());
         Some(view)
     }
@@ -1023,6 +1075,7 @@ impl Root {
     fn forget_code(&mut self, id: &str) {
         self.code_models.remove(id);
         self.code_views.remove(id);
+        self.thread_ui.tile_code_views.remove(id);
     }
 
     fn add_pane(&mut self, provider: Option<String>, opts: AddPane, cx: &mut Context<Self>) {
@@ -1060,7 +1113,7 @@ impl Root {
             }
             _ => {
                 self.show_main(window, cx);
-                self.execute(Command::Focus(target), window, cx);
+                self.open_waiting_pane(&id, window, cx);
                 None
             }
         };
@@ -1072,6 +1125,15 @@ impl Root {
     fn close_pane(&mut self, id: &str, cx: &mut Context<Self>) {
         // Home notes its worktree while the pane is still there.
         self.settle_home_tasks(cx);
+        let was_remote_task_orch = self.state.read(cx).pane(id).is_some_and(|p| {
+            p.provider != "shell"
+                && (p.custom_title.as_deref().is_some_and(crate::model::is_task_title)
+                    || p.orchestrator_title.as_deref().is_some_and(crate::model::is_task_title))
+        });
+        // A session on another machine closed here stays closed (it runs on there).
+        if let Some(r) = self.state.read(cx).pane(id).and_then(|p| p.remote.as_ref()) {
+            self.connect.dismissed.insert((r.peer.clone(), r.pane.clone()));
+        }
         terminal::close(id);
         self.terminals.remove(id);
         self.forget_code(id);
@@ -1082,6 +1144,9 @@ impl Root {
             cx.notify();
         });
         self.settle_home_tasks(cx);
+        if was_remote_task_orch {
+            self.reconcile_orphan_headless(cx);
+        }
     }
 
     fn open_link(&mut self, pane_id: String, link: terminal::Link, editor: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1330,8 +1395,13 @@ impl Root {
             return;
         }
         self.focused_view = focused.clone();
-        // Not a pane: Home's chats focus their own composer.
+        // Not a pane: Home's chats focus their own composer; thread tiles in Overview focus
+        // their active CodeView composer or TerminalView.
         if let Some(id) = focused.filter(|id| !crate::voice::is_orchestrator(id)) {
+            if let Some(task_id) = thread_overview::parse_thread_tile_id(&id) {
+                self.focus_overview_thread_tile(task_id, window, cx);
+                return;
+            }
             let provider = self.state.read(cx).pane(&id).map(|p| p.provider.clone()).unwrap_or_default();
             if self.uses_code(&provider, &id, cx) {
                 if let Some(view) = self.code_view(&id, window, cx) {
@@ -1488,7 +1558,53 @@ impl Root {
         )
     }
 
-    fn render_title_bar(&self, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The workspace tab: its main part toggles the pane view, the chevron picks a workspace.
+    fn render_workspace_tab(&self, name: SharedString, active: bool, no_workspace: bool, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let keys = commands::keys_for(&Command::WorkspaceTab, self.state.read(cx));
+        let main_tip = match (active, self.welcome_showing(cx)) {
+            (true, false) => "Show the welcome screen",
+            (true, true) => "Welcome screen",
+            _ => "Show the panes of this workspace",
+        };
+        let main_tip = keys.map_or(main_tip.to_string(), |k| format!("{main_tip} ({k})"));
+        let part = move |d: Stateful<Div>| d.flex().items_center().py_1().cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
+        div()
+            .id("workspace-tab")
+            .flex()
+            .items_center()
+            .min_w_0()
+            .rounded_md()
+            .text_xs()
+            .text_color(if active { c.fg } else { c.muted })
+            .when(active, |d| d.bg(c.active))
+            .child(
+                part(div().id("tab-workspace"))
+                    .gap_1p5()
+                    .min_w_0()
+                    .pl_2p5()
+                    .pr_1p5()
+                    .rounded_l_md()
+                    .tooltip(crate::ui::code_view::tip(main_tip))
+                    .on_click(cx.listener(|this, _, _, cx| this.workspace_tab(cx)))
+                    .child(Icon::new(IconName::LayoutGrid).size(px(12.0)).flex_shrink_0())
+                    .child(div().min_w_0().max_w(px(220.0)).truncate().child(name)),
+            )
+            .child(
+                part(div().id("tab-workspace-menu"))
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded_r_md()
+                    .when(no_workspace, |d| d.opacity(0.5))
+                    .tooltip(crate::ui::code_view::tip("Switch workspace"))
+                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                        let at = e.position();
+                        this.open_workspace_tab_menu(point(at.x - px(12.0), at.y + px(18.0)), cx);
+                    }))
+                    .child(Icon::new(IconName::ChevronDown).size(px(11.0))),
+            )
+    }
+
+    fn render_title_bar(&self, live_count: usize, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Room for macOS's traffic lights; elsewhere the window controls sit at the right edge.
         let mac = cfg!(target_os = "macos");
         let controls = self.render_window_controls(c, window);
@@ -1496,14 +1612,17 @@ impl Root {
         // Only on gaps between controls: over a button it would take the click for a title bar drag.
         let drag = || div().flex_1().h_full().when(cfg!(target_os = "windows"), |d| d.window_control_area(WindowControlArea::Drag));
         let s = self.state.read(cx);
-        let name: SharedString = s.active().map_or(String::new(), |w| w.name.clone()).into();
+        // With no workspace open the tab is just the welcome screen.
+        let name: SharedString = workspace_tab::tab_label(s).into();
+        let no_workspace = workspace_tab::workspace_tab_entries(s).is_empty();
         let view = s.view();
         let live_on = self.voice_on();
         let all: Vec<&Pane> = s.all_panes().collect();
-        let sessions = all.iter().filter(|p| !p.archived).count();
+        let sessions = if self.home.loaded { live_count } else { all.iter().filter(|p| !p.archived).count() };
         let archived = all.iter().filter(|p| p.archived).count();
         let waiting = all.iter().any(|p| !p.archived && p.status == AgentStatus::NeedsInput);
         let c = *c;
+        let workspace_tab = self.render_workspace_tab(name, workspace_tab::tab_active(&view, self.welcome.forced), no_workspace, c, cx);
         let tab = move |id: &'static str, icon: IconName, label: SharedString, active: bool| {
             div()
                 .id(id)
@@ -1543,13 +1662,20 @@ impl Root {
                     .child(drag()),
             )
             .child(
-                div().flex().items_center().gap_0p5().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_0p5()
-                    .child(tab("tab-workspace", IconName::LayoutGrid, name, view == View::Workspace).on_click(set(View::Workspace)))
+                div().flex().items_center().min_w_0().gap_0p5().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_0p5()
+                    .child(workspace_tab)
                     .child(
                         tab("tab-overview", IconName::Layers, "Overview".into(), view == View::Overview)
                             .child(div().text_size(px(10.0)).text_color(c.subtle).child(sessions.to_string()))
                             .when(waiting, |d| d.child(div().size_1p5().rounded_full().bg(c.warning)))
-                            .on_click(set(View::Overview)),
+                            .tooltip(crate::ui::code_view::tip(if view == View::Overview {
+                                "Exit Overview (⇧⌘O)"
+                            } else {
+                                "Overview of all threads & panes (⇧⌘O)"
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.execute(Command::View(commands::ViewTarget::Toggle), window, cx);
+                            })),
                     )
                     .when(archived > 0 || view == View::Archive, |d| {
                         d.child(
@@ -1606,8 +1732,19 @@ impl Root {
                 .child(view.read(cx).sky_view())
         });
         let body: AnyElement = match code {
-            Some(view) => view.into_any_element(),
-            None => self.terminal(&pane.id, cx).into_any_element(),
+            Some(view) => {
+                view.update(cx, |v, cx| {
+                    v.set_host_tile(None);
+                    v.set_sub_threads(None, cx);
+                    v.reset_placeholder(window, cx);
+                });
+                view.into_any_element()
+            }
+            None => {
+                let term = self.terminal(&pane.id, cx);
+                term.update(cx, |t, _| t.host_tile_id = None);
+                term.into_any_element()
+            }
         };
         let header = self.render_header(pane, bounds.size.width / px(1.0), zoomed, c, cx);
         let search = if is_code { None } else { self.render_search(&pane.id, *c, cx) };
@@ -1628,7 +1765,8 @@ impl Root {
         .capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
             if e.button == MouseButton::Left {
                 let s = this.state.read(cx);
-                if s.focused_pane_id.as_deref() != Some(body_pane_id.as_str()) || s.active_workspace_id != body_ws_id {
+                let switch_ws = body_ws_id != crate::model::NO_PROJECT_WORKSPACE_ID && s.active_workspace_id != body_ws_id;
+                if s.focused_pane_id.as_deref() != Some(body_pane_id.as_str()) || switch_ws {
                     this.update_state(cx, |s| s.focus_pane(&body_pane_id));
                 }
             }
@@ -1637,7 +1775,8 @@ impl Root {
             .absolute()
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                 let s = this.state.read(cx);
-                if s.focused_pane_id.as_deref() != Some(pane_id.as_str()) || s.active_workspace_id != pane_ws_id {
+                let switch_ws = pane_ws_id != crate::model::NO_PROJECT_WORKSPACE_ID && s.active_workspace_id != pane_ws_id;
+                if s.focused_pane_id.as_deref() != Some(pane_id.as_str()) || switch_ws {
                     this.update_state(cx, |s| s.focus_pane(&pane_id));
                 }
             }))
@@ -1666,7 +1805,7 @@ impl Root {
             .child(div().absolute().top_0().left_0().size_full().rounded_2xl().when(focused, |d| d.border_1().border_color(Hsla { a: 0.75, ..c.accent })).when(!focused, |d| d.border_1().border_color(c.edge)))
     }
 
-    fn render_tiles(&mut self, tree: Option<LayoutNode>, zoomed: Option<String>, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_tiles(&mut self, tree: Option<LayoutNode>, zoomed: Option<String>, threads: &threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let bounds = self.tile_bounds;
         let origin = bounds.origin;
         let mut area = div().relative().size_full();
@@ -1683,9 +1822,20 @@ impl Root {
             Some(id) if order.contains(id) => rects.push(Rect { id: id.clone(), bounds }),
             _ => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut gutters),
         }
+        let pane_tile_ids: std::collections::HashSet<String> = rects
+            .iter()
+            .filter(|r| !thread_overview::is_thread_tile(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
         for rect in rects {
-            let Some(pane) = self.state.read(cx).pane(&rect.id).cloned() else { continue };
             let index = order.iter().position(|id| *id == rect.id).unwrap_or(0) + 1;
+            if let Some(task_id) = thread_overview::parse_thread_tile_id(&rect.id) {
+                if let Some(element) = self.render_thread_tile(&rect.id, task_id, threads, &pane_tile_ids, index, zoomed.as_ref() == Some(&rect.id), rect.bounds, origin, c, window, cx) {
+                    area = area.child(element);
+                }
+                continue;
+            }
+            let Some(pane) = self.state.read(cx).pane(&rect.id).cloned() else { continue };
             let element = self.render_pane(&pane, index, zoomed.as_ref() == Some(&rect.id), rect.bounds, origin, c, window, cx);
             area = area.child(element);
         }
@@ -1767,16 +1917,12 @@ impl Root {
             cx.notify();
             return true;
         }
-        // The skill list in Settings → WinferCode closes before Settings does.
-        if self.state.read(cx).settings_open && self.close_skill_list(window, cx) {
-            return true;
-        }
         if self.usage_info_open {
             self.usage_info_open = false;
             cx.notify();
             return true;
         }
-        if self.close_release_notes(cx) || self.close_bg_popover(cx) || self.close_welcome_picker(cx) || self.close_pane_note(cx) || self.close_menu(cx) || self.cancel_rename(cx) || self.close_search(cx) || self.close_plugin_layer(cx) || self.close_orchestration_layer(cx) {
+        if self.close_release_notes(cx) || self.close_bg_popover(cx) || self.close_welcome_picker(cx) || self.close_new_thread(cx) || self.close_pane_note(cx) || self.close_menu(cx) || self.cancel_rename(cx) || self.close_search(cx) || self.close_plugin_layer(cx) || self.close_orchestration_layer(cx) || self.clear_sidebar_search(window, cx) {
             return true;
         }
         if self.usage.popover.take().is_some() {
@@ -1871,6 +2017,7 @@ impl Root {
             self.load_wakes(cx);
             self.start_schedule(cx);
             self.home_on_launch(cx);
+            self.start_auto_settle(cx);
         }
     }
 
@@ -1942,6 +2089,7 @@ impl Render for Root {
                 Ok("broadcast") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Broadcast),
                 Ok("recipes") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Recipes),
                 Ok("sessions") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::Progress),
+                Ok("overview") => self.execute(Command::View(commands::ViewTarget::Set(View::Overview)), window, cx),
                 // Development aid: some settings changed from their defaults, to see the reset marks.
                 Ok("changed") => {
                     self.update_state(cx, |s| {
@@ -2057,12 +2205,23 @@ impl Render for Root {
         self.sync_plugins(window, cx);
         self.sync_search(window, cx);
         self.sync_branch_dialog(window, cx);
+        if let Some(pane_id) = self.thread_ui.pending_setup_cancel.take() {
+            self.handle_setup_action(crate::ui::setup_view::SetupActionEvent::Cancel(pane_id), window, cx);
+        }
         self.sync_mobile(cx);
         self.sync_focus(window, cx);
+        self.leave_closed_thread(cx);
+        self.load_home(cx);
+        let threads = self.threads(cx);
+        if self.state.read(cx).view() == View::Overview {
+            self.sync_thread_overview(&threads, cx);
+        }
+        let live_count = self.overview_tile_count_from(&threads, cx);
         let (theme_id, view, sidebar_open, side_open, side_width, tree, zoomed) = {
             let s = self.state.read(cx);
             let (tree, zoomed) = match s.view() {
                 View::Overview => (s.overview.layout.clone(), s.overview.zoomed_pane_id.clone()),
+                View::Workspace if self.welcome.forced => (None, None),
                 _ => s.active().map_or((None, None), |w| (w.layout.clone(), w.zoomed_pane_id.clone())),
             };
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)
@@ -2079,10 +2238,10 @@ impl Render for Root {
             }
         }
         let tiles = match view {
-            View::Home => self.render_home(&c, window, cx),
+            View::Home => self.render_home(&threads, &c, window, cx),
             View::Archive => self.render_archive(&c, window, cx),
             View::Page(key) => self.render_plugin_page(&key, &c, cx),
-            _ => self.render_tiles(tree, zoomed, &c, window, cx),
+            _ => self.render_tiles(tree, zoomed, &threads, &c, window, cx),
         };
         let indicator = self.drop_indicator(&c, cx);
         let device_on = side_open && self.state.read(cx).side_panel() == SidePanel::Device;
@@ -2110,6 +2269,7 @@ impl Render for Root {
         let agent_bar = self.render_agent_bar(&c, window, cx);
         let usage_popover = self.render_usage_popover(&c, cx);
         let new_menu = self.render_new_menu(&c, cx);
+        let new_thread = self.render_new_thread(&c, window, cx);
         let pane_note = self.render_pane_note(&c, cx);
         let bg_popover = self.render_bg_popover(&c, window, cx);
         let apps_menu = self.render_apps_menu(&c, cx);
@@ -2143,7 +2303,7 @@ impl Render for Root {
         let measure = cx.entity();
         // Full sidebar with its resize handle, or the collapsed icon rail.
         let sidebar = if sidebar_open {
-            div().flex().h_full().child(self.render_sidebar(&c, cx)).child(
+            div().flex().h_full().child(self.render_sidebar(&threads, &c, window, cx)).child(
                 div().id("sidebar-resize").w(px(8.0)).flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         gpui_kit::base::GlobalState::suppress_text_selection(cx);
@@ -2176,13 +2336,13 @@ impl Render for Root {
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.note_user_activity();
-                if this.record_shortcut(event, cx) || this.paste_welcome_images_from_key(event, cx) {
+                if this.record_shortcut(event, cx) || this.paste_welcome_images_from_key(event, cx) || this.welcome_target_key(event, window, cx) {
                     cx.stop_propagation();
                 } else if this.handle_shortcut(event, window, cx) {
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && (this.close_top_layer(window, cx) || this.voice_escape(cx)) {
                     cx.stop_propagation();
-                } else if this.home_back_key(event, cx) {
+                } else if this.subagent_back_key(event, window, cx) || this.home_back_key(event, cx) || this.overview_back_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -2194,7 +2354,7 @@ impl Render for Root {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidePanel, window, cx| this.execute(Command::ToggleBrowser, window, cx)))
-            .child(self.render_title_bar(&c, window, cx))
+            .child(self.render_title_bar(live_count, &c, window, cx))
             .child(
                 div()
                     .track_focus(&self.workspace_focus)
@@ -2253,6 +2413,7 @@ impl Render for Root {
             )
             .children(usage_popover)
             .children(new_menu)
+            .children(new_thread)
             .children(pane_note)
             .children(bg_popover)
             .children(settings)
@@ -2281,6 +2442,8 @@ impl Render for Root {
             
             .children(toasts)
             .children(drag_shield)
+            // Last child: runs after every chat's transcript, hiding pages of chats not drawn.
+            .child(canvas(|_, window, _| super::live_html::sweep(window.window_handle().window_id()), |_, _, _, _| {}).absolute().size_0())
     }
 }
 

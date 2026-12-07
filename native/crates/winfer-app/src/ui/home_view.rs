@@ -5,7 +5,7 @@
 use crate::ui::code_view::spinner;
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Shown, Stage, TaskMode, home_settings};
-use super::home_nav::{self, Refs, Who};
+use super::home_nav::{self, Refs, RowStatus, TaskInfo, Who};
 use super::menu::{MenuChoice, MenuItem};
 use super::sidebar::{card_bg, monogram_tile};
 use super::*;
@@ -18,13 +18,13 @@ const RAIL_WIDTH: f32 = 320.0;
 
 /// One of a task's threads, as its picker lists it; `pick` is what `home_drill` shows (None: its
 /// orchestrator).
-struct Thread {
-    pick: Option<String>,
-    name: String,
-    status: AgentStatus,
-    sub: String,
-    asks: bool,
-    on: bool,
+pub(super) struct Thread {
+    pub(super) pick: Option<String>,
+    pub(super) name: String,
+    pub(super) status: AgentStatus,
+    pub(super) sub: String,
+    pub(super) asks: bool,
+    pub(super) on: bool,
 }
 
 /// A task's thread picker, open.
@@ -74,7 +74,7 @@ fn section(c: Colors, title: &str, count: Option<usize>) -> Div {
 }
 
 /// Something waiting for the user in a task: (task id, the agent pane to open, what it asks).
-type Waiting = (String, Option<String>, String);
+pub(super) type Waiting = (String, Option<String>, String);
 
 /// An agent's status dot.
 fn status_color(status: AgentStatus, c: &Colors) -> Hsla {
@@ -88,12 +88,12 @@ fn status_color(status: AgentStatus, c: &Colors) -> Hsla {
 }
 
 /// A paired machine's name, by its peer id.
-fn machine_name(peer: &str) -> Option<String> {
+pub(super) fn machine_name(peer: &str) -> Option<String> {
     crate::connect::peer_name(peer).or_else(|| (cfg!(debug_assertions) && peer == DEMO_PEER).then(|| "mac-studio".to_string()))
 }
 
 /// The machine a remote task of the Home demo runs on (`WINFER_NATIVE_HOME_DEMO`).
-const DEMO_PEER: &str = "demo-peer";
+pub(super) const DEMO_PEER: &str = "demo-peer";
 
 /// A paired machine's name with a server icon (task cards, a remote task's chat).
 pub(super) fn machine_chip(name: &str, c: Colors) -> Div {
@@ -104,18 +104,41 @@ fn pill(text: &str, color: Hsla) -> Div {
     div().flex_shrink_0().px_1p5().h(px(18.0)).flex().items_center().rounded(px(5.0)).bg(Hsla { a: 0.14, ..color }).text_color(color).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).child(text.to_string())
 }
 
+/// Home's monogram in the header, before its name.
+pub(super) fn home_mark(c: Colors) -> Div {
+    div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).bg(Hsla { a: 0.16, ..c.accent })
+        .text_size(px(8.5)).font_weight(FontWeight::BOLD).text_color(c.accent).child("HM")
+}
+
+/// Formats the main agent label for a `TaskMode::Remote` thread:
+/// `"Orchestrator on {m}"` only when Home-orchestrated (`managed == true`);
+/// for direct/adopted remote threads, uses the agent/provider name (e.g. `"WinferCode on {m}"`).
+pub(super) fn remote_agent_label(managed: bool, agent: &str, machine: Option<&str>) -> String {
+    let base = if managed {
+        "Orchestrator"
+    } else if agent.trim().is_empty() {
+        "Agent"
+    } else {
+        agent.trim()
+    };
+    match machine.filter(|m| !m.is_empty()) {
+        Some(m) => format!("{base} on {m}"),
+        None => base.to_string(),
+    }
+}
+
 impl Root {
-    pub(super) fn render_home(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_home(&mut self, threads: &super::threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = *c;
         self.load_home(cx);
-        let chat = self.render_home_chat(c, window, cx);
+        let chat = self.render_home_chat(threads, c, window, cx);
         // The sidebar lists the tasks when it groups by them; the panel only when it doesn't (or is closed).
         let rail = (!self.sidebar_lists_tasks(cx)).then(|| self.render_home_rail(c, cx));
         div().size_full().flex().gap_2().child(chat).children(rail)
     }
 
     /// The thread's chat view, made on first use.
-    fn home_view_for(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<CodeView>> {
+    pub(super) fn home_view_for(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<CodeView>> {
         if let Some(v) = self.home.views.get(pane_id) {
             return Some(v.clone());
         }
@@ -139,6 +162,17 @@ impl Root {
             this.viewer.update(cx, |v, cx| v.open(path, line, false, cx));
         })
         .detach();
+        cx.subscribe_in(&view, window, |this, _, ev: &super::thread_view::SubThreadEvent, window, cx| {
+            this.handle_sub_thread_event(ev.clone(), window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&view, window, |this, _, ev: &crate::ui::setup_view::SetupActionEvent, window, cx| {
+            this.handle_setup_action(ev.clone(), window, cx);
+        })
+        .detach();
+        if pane_id == CONDUCTOR {
+            view.update(cx, |v, cx| v.set_changes(&self.home.changes, cx));
+        }
         self.home.views.insert(pane_id.to_string(), view.clone());
         Some(view)
     }
@@ -152,10 +186,28 @@ impl Root {
         if cfg!(debug_assertions) && self.home.tasks.iter().any(|t| t.machine.as_deref() == Some(DEMO_PEER)) {
             machines.push("mac-studio".into());
         }
-        Refs { tasks, machines }
+        let info = self.home.tasks.iter().map(|t| TaskInfo {
+            number: t.number,
+            title: if t.name.is_empty() {
+                let g = t.goal.lines().map(home_nav::one_line).find(|l| !l.is_empty()).unwrap_or_default();
+                if g.is_empty() { t.title() } else { g }
+            } else {
+                t.name.clone()
+            },
+            workspace: t.workspace.clone(),
+            provider: t.agent.clone(),
+            model: t.model.clone(),
+            status: match t.stage {
+                Stage::Planning | Stage::Running | Stage::Checking => RowStatus::Running,
+                Stage::NeedsYou => RowStatus::NeedsYou,
+                Stage::Failed => RowStatus::Failed,
+                Stage::Ready | Stage::Merged | Stage::Cancelled => RowStatus::Ready,
+            },
+        }).collect();
+        Refs { tasks, machines, info }
     }
 
-    fn render_home_chat(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_home_chat(&mut self, threads: &super::threads::ThreadList, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(t) = self.home.thread.clone()
             && self.task(&t).is_none()
         {
@@ -167,6 +219,9 @@ impl Root {
         for v in self.home.views.values() {
             v.update(cx, |v, cx| v.set_refs(refs.clone(), cx));
         }
+        if let Some(v) = self.home.views.get(CONDUCTOR) {
+            v.update(cx, |v, cx| v.set_changes(&self.home.changes, cx));
+        }
         // The sidebar's task rows and "Needs you" show what waits when it lists tasks.
         let waiting = if self.sidebar_lists_tasks(cx) { Vec::new() } else { self.home_waiting(cx) };
         let panel = |d: Div| d.flex_1().min_w_0().h_full().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel);
@@ -174,7 +229,7 @@ impl Root {
             && let Some(t) = self.task(&task_id).cloned()
         {
             let waiting: Vec<_> = waiting.into_iter().filter(|w| w.0 != task_id).collect();
-            return panel(div()).children(self.render_task_chat(&t, &waiting, c, window, cx));
+            return panel(div()).relative().children(self.render_task_chat(&t, threads, &waiting, c, window, cx));
         }
 
         let body: AnyElement = match started.and_then(|_| self.home_view_for(CONDUCTOR, window, cx).ok_or_else(|| "Couldn't open the chat.".to_string())) {
@@ -184,7 +239,7 @@ impl Root {
         let step = self.orchestrator_step(cx);
         // The conductor's running subagents and background shells (e.g. a release it watches), as on agent panes.
         let bg_chip = self.render_bg_chip(CONDUCTOR, c, cx);
-        let title = div().flex().items_center().gap_1p5().h(px(26.0)).px_2p5().rounded(px(7.0)).text_size(px(12.0)).bg(c.active).text_color(c.fg).font_weight(FontWeight::MEDIUM).child(Icon::new(IconName::LayoutDashboard).size(px(12.0))).child("Home");
+        let title = div().flex().items_center().gap_2().px_1p5().flex_shrink_0().text_size(px(13.0)).text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child(home_mark(c)).child("Home");
         let header = div()
             .flex()
             .items_center()
@@ -222,7 +277,7 @@ impl Root {
 
     /// What a task's chat shows: its picked agent, else its main chat. A remote task's
     /// orchestrator gets a tile here (as the sidebar opens one), streamed like any.
-    fn home_who(&mut self, t: &HomeTask, cx: &mut Context<Self>) -> Who {
+    pub(super) fn home_who(&mut self, t: &HomeTask, cx: &mut Context<Self>) -> Who {
         let who = {
             let s = self.state.read(cx);
             let remote = t.machine.clone().and_then(|peer| {
@@ -244,10 +299,20 @@ impl Root {
     /// What to call an agent of a task: its pane's name, or "Orchestrator".
     fn agent_label(&self, t: &HomeTask, who: &Who, cx: &App) -> String {
         match who {
-            Who::Pane(_) if t.mode == TaskMode::Remote => match t.machine.as_deref().and_then(machine_name) {
-                Some(m) => format!("Orchestrator on {m}"),
-                None => "Orchestrator".into(),
-            },
+            Who::Pane(id) if t.mode == TaskMode::Remote && !t.panes.iter().any(|p| p == id) => {
+                let s = self.state.read(cx);
+                let agent = s
+                    .pane(id)
+                    .map(|p| s.provider_name(&p.provider))
+                    .or_else(|| t.agent.as_deref().map(|a| s.provider_name(a)))
+                    .unwrap_or_else(|| "Agent".to_string());
+                let machine = t
+                    .machine
+                    .as_deref()
+                    .and_then(machine_name)
+                    .or_else(|| t.workspace.split_once('/').map(|(m, _)| m.to_string()));
+                remote_agent_label(t.managed(), &agent, machine.as_deref())
+            }
             Who::Pane(id) => {
                 let s = self.state.read(cx);
                 s.pane(id).map_or_else(|| "Agent".into(), |p| s.pane_label(p))
@@ -256,126 +321,95 @@ impl Root {
         }
     }
 
-    /// A task's chat inside Home: breadcrumb, its agents (a fork), Home's latest reply, the chat.
-    fn render_task_chat(&mut self, t: &HomeTask, waiting: &[Waiting], c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// Whether the currently shown chat in `t` is a drilled-in sub-thread (rather than Main).
+    pub(super) fn is_drilled_sub_thread(&self, t: &HomeTask, who: &Who, cx: &App) -> Option<String> {
+        let Who::Pane(id) = who else { return None };
+        match t.mode {
+            TaskMode::Fork => Some(id.clone()),
+            TaskMode::Light => {
+                let s = self.state.read(cx);
+                let main = t.panes.iter().find(|p| s.pane(p).is_some());
+                (main.map(String::as_str) != Some(id.as_str())).then(|| id.clone())
+            }
+            TaskMode::Remote => t.panes.iter().any(|p| p == id).then(|| id.clone()),
+        }
+    }
+
+    /// A task's chat inside Home: breadcrumb, inline sub-threads card in Main chat, drill-in banner,
+    /// and the chat/terminal body.
+    fn render_task_chat(&mut self, t: &HomeTask, threads: &super::threads::ThreadList, waiting: &[Waiting], c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let who = self.home_who(t, cx);
         let label = self.agent_label(t, &who, cx);
-        let conductor_items = self.home_model(CONDUCTOR).map(|m| m.read(cx).state.items.clone()).unwrap_or_default();
-        let new = home_nav::new_replies(&conductor_items, self.home.seen);
-        let latest = home_nav::latest_reply(&conductor_items);
-        let picked = matches!(who, Who::Pane(_)) && t.mode == TaskMode::Fork;
-        let crumb = |id: &'static str| div().id(id).flex().items_center().gap_1p5().h(px(26.0)).px_2().rounded(px(7.0)).text_size(px(12.5)).min_w_0().cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg));
-        let sep = || Icon::new(IconName::ChevronRight).size(px(11.0)).text_color(c.subtle);
-        let tip = super::commands::keys_for(&Command::View(ViewTarget::Set(View::Home)), self.state.read(cx)).map_or("Back to Home (Esc, ⌘[)".to_string(), |k| format!("Back to Home (Esc, ⌘[, {k})"));
-        let home_crumb = crumb("home-crumb-home")
-            .flex_shrink_0()
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(|this, _, _, cx| this.home_back(cx)))
-            .child(Icon::new(IconName::ChevronLeft).size(px(13.0)))
-            .child(Icon::new(IconName::LayoutDashboard).size(px(12.0)))
-            .child("Home")
-            .when(new > 0, |d| d.child(div().px_1p5().rounded(px(5.0)).bg(Hsla { a: 0.16, ..c.accent }).text_color(c.accent).text_size(px(10.5)).child(format!("{new} new"))));
-        let task_id = t.id.clone();
-        let task_crumb = crumb("home-crumb-task")
-            .when(!picked, |d| d.text_color(c.fg).font_weight(FontWeight::MEDIUM))
-            .on_click(cx.listener(move |this, _, _, cx| this.home_drill(&task_id, Some(None), cx)))
-            .child(div().flex_shrink_0().child(t.title()))
-            .child(div().min_w_0().max_w(px(320.0)).truncate().text_color(if picked { c.subtle } else { c.muted }).font_weight(FontWeight::NORMAL).child(if t.name.trim().is_empty() { home_nav::one_line(&t.goal) } else { t.name.trim().to_string() }));
-        let crumbs = div().flex().items_center().gap_0p5().min_w_0().overflow_hidden().child(home_crumb).child(sep()).child(task_crumb).when(picked, |d| {
-            let status = match &who {
-                Who::Pane(id) => self.state.read(cx).pane(id).map(|p| p.status).unwrap_or_default(),
-                _ => AgentStatus::Idle,
-            };
-            d.child(sep()).child(div().flex().items_center().gap_1p5().px_2().flex_shrink_0().text_size(px(12.5)).text_color(c.fg).font_weight(FontWeight::MEDIUM).child(div().size(px(6.0)).rounded_full().bg(status_color(status, &c))).child(label.clone()))
+        let drilled_pane = self.is_drilled_sub_thread(t, &who, cx);
+        let drilled_sub = drilled_pane.as_ref().map(|pid| {
+            let status = self.state.read(cx).pane(pid).map(|p| p.status).unwrap_or_default();
+            (label.as_str(), status)
         });
+        let header = self.render_focused_thread_header(t, &who, drilled_sub, c, cx);
 
-        let shown = match &who {
-            Who::Pane(id) => Some(id.clone()),
-            _ => None,
+        // Build inline sub-threads card for Main chat (only when viewing Main, not when drilled into a sub-thread).
+        let sub_card = if drilled_pane.is_none() {
+            let main_pane_id = match &who {
+                Who::Pane(id) => Some(id.as_str()),
+                _ => None,
+            };
+            let main_busy = match &who {
+                Who::Orchestrator => self.home_model(&task_pane(&t.id)).is_some_and(|m| m.read(cx).state.busy),
+                Who::Pane(id) => self.code_models.get(id).is_some_and(|m| m.read(cx).state.busy),
+                _ => false,
+            };
+            threads
+                .find(&super::threads::ThreadId::Task(t.id.clone()))
+                .and_then(|item| self.build_sub_threads_card(t, item, main_pane_id, main_busy, cx))
+        } else {
+            None
         };
-        let step = match &who {
-            Who::Orchestrator => self.fork_step(&t.id, cx),
-            _ => None,
-        };
-        let bg_chip = self.render_bg_chip(shown.as_deref().map_or_else(|| task_pane(&t.id), str::to_string).as_str(), c, cx);
-        let (pane_btn, menu_btn) = (shown.clone(), t.clone());
-        let ghost = |id: &'static str| div().id(id).flex().items_center().gap_1().h(px(24.0)).px_2().rounded_md().text_size(px(11.5)).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(px(40.0))
-            .flex_shrink_0()
-            .px_2()
-            .border_b_1()
-            .border_color(c.edge)
-            .child(crumbs)
-            .child(div().flex_1())
-            .children(step.map(|s| div().max_w(px(220.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
-            .children(bg_chip)
-            .child({
-                let status = self.task_status(t, cx);
-                pill(status.label(), shown_color(status, &c))
-            })
-            .children(t.machine.as_deref().and_then(machine_name).map(|m| machine_chip(&m, c)))
-            .child(
-                ghost("home-task-pane")
-                    .tooltip(|window, cx| Tooltip::new("Leave Home and show this agent's pane").build(window, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| match &pane_btn {
-                        Some(p) => this.home_focus_pane(p, window, cx),
-                        None => this.home_show_panes(&menu_btn.clone(), window, cx),
-                    }))
-                    .child(Icon::new(IconName::ExternalLink).size(px(12.0)))
-                    .child("Pane"),
-            )
-            .child({
-                let (t2, shown2) = (t.clone(), shown.clone());
-                ghost("home-task-more").px_1().tooltip(|window, cx| Tooltip::new("More").build(window, cx)).on_click(cx.listener(move |this, _, window, cx| {
-                    let items = this.task_menu(&t2, shown2.as_deref(), cx);
-                    let at = window.mouse_position();
-                    this.open_menu(at, None, items, cx);
-                }))
-                .child(Icon::new(IconName::Ellipsis).size(px(14.0)))
-            });
 
-        let threads = self.render_thread_combo(t, &who, c, cx);
+        // Only show the fallback thread combo if Main isn't rendering the inline CodeView card (e.g. terminal Main).
+        let inline_hosted = match &who {
+            Who::Orchestrator => true,
+            Who::Pane(id) => {
+                let provider = self.state.read(cx).pane(id).map(|p| p.provider.clone()).unwrap_or_default();
+                self.uses_code(&provider, id, cx)
+            }
+            _ => false,
+        };
+        let threads_combo = if drilled_pane.is_none() && (!inline_hosted || sub_card.is_none()) {
+            self.render_thread_combo(t, &who, c, cx)
+        } else {
+            None
+        };
+
         let mut out: Vec<AnyElement> = vec![header.into_any_element()];
-        out.extend(threads.map(IntoElement::into_any_element));
-        if let Some(text) = latest {
-            out.push(
-                div()
-                    .id("home-strip")
-                    .flex_shrink_0()
-                    .mx_3()
-                    .mt_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(c.edge)
-                    .text_size(px(12.0))
-                    .text_color(c.muted)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(c.hover))
-                    .on_click(cx.listener(|this, _, _, cx| this.home_back(cx)))
-                    .child(Icon::new(IconName::LayoutDashboard).size(px(12.0)).text_color(c.subtle))
-                    .child(div().flex_shrink_0().text_color(c.fg).font_weight(FontWeight::MEDIUM).child("Home:"))
-                    .child(div().flex_1().min_w_0().truncate().child(text))
-                    .child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child("Esc to go back"))
-                    .into_any_element(),
-            );
+        if let Some(pid) = &drilled_pane {
+            if let Some(banner) = self.render_sub_thread_banner(pid, c, cx) {
+                out.push(banner.into_any_element());
+            }
         }
+        out.extend(threads_combo.map(IntoElement::into_any_element));
         out.extend(self.render_waiting(waiting, c, cx).map(IntoElement::into_any_element));
-        out.push(self.render_task_body(t, &who, &label, c, window, cx));
+        out.push(self.render_task_body(t, &who, &label, sub_card, c, window, cx));
+        // The tiles' sky, first so it lies behind the header, transcript and composer.
+        let view = match &who {
+            Who::Orchestrator => {
+                let pane = task_pane(&t.id);
+                self.home_model(&pane).and_then(|_| self.home.views.get(&pane))
+            }
+            Who::Pane(id) => {
+                let provider = self.state.read(cx).pane(id).map(|p| p.provider.clone()).unwrap_or_default();
+                self.uses_code(&provider, id, cx).then(|| self.code_views.get(id)).flatten()
+            }
+            _ => None,
+        };
+        if let Some(view) = view {
+            out.insert(0, div().absolute().inset_0().rounded_2xl().overflow_hidden().child(view.read(cx).sky_view()).into_any_element());
+        }
         out
     }
 
     /// A task's threads: a fork's orchestrator, then its agents here, each with its status and
     /// what it asks or does. `who`: the one shown (marked `on`).
-    fn task_threads(&self, t: &HomeTask, who: Option<&Who>, cx: &App) -> Vec<Thread> {
+    pub(super) fn task_threads(&self, t: &HomeTask, who: Option<&Who>, cx: &App) -> Vec<Thread> {
         let s = self.state.read(cx);
         let ask = |m: Option<&Entity<crate::code::session::CodeModel>>| m.and_then(|m| m.read(cx).state.approvals.first().map(home_nav::ask_text));
         let mut threads = Vec::new();
@@ -391,6 +425,10 @@ impl Root {
             let status = if asked.is_some() { AgentStatus::NeedsInput } else { p.status };
             let step = s.progress.get(&p.id).and_then(|e| e.step.clone());
             let (sub, asks) = home_nav::thread_sub(asked.as_deref(), step.as_deref(), status);
+            let (status, sub, asks) = match &p.remote {
+                Some(r) => home_nav::remote_sub_state(crate::connect::get().is_some_and(|c| c.is_up(&r.peer)), status, sub, asks),
+                None => (status, sub, asks),
+            };
             threads.push(Thread { pick: Some(p.id.clone()), name: s.pane_label(p), status, sub, asks, on: who == Some(&Who::Pane(p.id.clone())) });
         }
         threads
@@ -559,8 +597,18 @@ impl Root {
         Some(row.child(combo.child(deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1().child(panel))).with_priority(10))))
     }
 
-    fn render_task_body(&mut self, t: &HomeTask, who: &Who, label: &str, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let hint = format!("Message {label} ({})…", t.title());
+    fn render_task_body(
+        &mut self,
+        t: &HomeTask,
+        who: &Who,
+        label: &str,
+        sub_card: Option<super::thread_view::SubThreadsCard>,
+        c: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let drilled = self.is_drilled_sub_thread(t, who, cx).is_some();
+        let hint = if drilled { format!("Steer {label}…") } else { format!("Message {label} ({})…", t.title()) };
         let note = |text: String| div().flex_1().flex().flex_col().items_center().justify_center().gap_3().p_6().text_size(px(13.0)).text_color(c.muted).child(text);
         match who {
             Who::Orchestrator => {
@@ -581,7 +629,11 @@ impl Root {
                 let pane = task_pane(&t.id);
                 match self.home_fork_model(&t.id, cx).and_then(|_| self.home_view_for(&pane, window, cx).ok_or_else(|| "Couldn't open the chat.".to_string())) {
                     Ok(view) => {
-                        view.update(cx, |v, cx| v.set_placeholder(&hint, window, cx));
+                        view.update(cx, |v, cx| {
+                            v.set_host_tile(None);
+                            v.set_placeholder(&hint, window, cx);
+                            v.set_sub_threads(sub_card, cx);
+                        });
                         div().flex_1().min_h_0().child(view).into_any_element()
                     }
                     Err(e) => note(e).into_any_element(),
@@ -592,15 +644,45 @@ impl Root {
                 if self.uses_code(&provider, id, cx)
                     && let Some(view) = self.code_view(id, window, cx)
                 {
-                    view.update(cx, |v, cx| v.set_placeholder(&hint, window, cx));
+                    view.update(cx, |v, cx| {
+                        v.set_host_tile(None);
+                        v.set_placeholder(&hint, window, cx);
+                        v.set_sub_threads(sub_card, cx);
+                    });
+                    if self.thread_ui.pending_code_focus.as_deref() == Some(id.as_str())
+                        || self.thread_ui.pending_code_focus.as_deref() == Some(t.id.as_str())
+                    {
+                        self.thread_ui.pending_code_focus = None;
+                        view.update(cx, |v, cx| v.focus_composer(window, cx));
+                    }
                     return div().flex_1().min_h_0().child(view).into_any_element();
                 }
-                // An agent CLI: its terminal, answered right here.
-                div().flex_1().min_h_0().p_2().child(self.terminal(id, cx)).into_any_element()
+                // An agent CLI: its terminal, focused on drill-in and answered right here.
+                let term = self.terminal(id, cx);
+                term.update(cx, |t, _| t.host_tile_id = None);
+                if self.thread_ui.pending_terminal_focus.as_deref() == Some(id.as_str()) {
+                    self.thread_ui.pending_terminal_focus = None;
+                    term.read(cx).focus.clone().focus(window, cx);
+                }
+                div().flex_1().min_h_0().p_2().child(term).into_any_element()
             }
             Who::Remote(..) | Who::Nothing => {
                 let why = match t.mode {
-                    TaskMode::Remote => format!("{}'s orchestrator isn't reachable: its machine is offline or the pane closed there.", t.title()),
+                    TaskMode::Remote if self.home.pending_remote.contains_key(&t.id) => {
+                        let machine = t.machine.as_deref().and_then(machine_name).unwrap_or_else(|| "the remote machine".into());
+                        if t.managed() {
+                            format!("Starting {}'s orchestrator on {machine}…", t.title())
+                        } else {
+                            format!("Starting thread on {machine}…")
+                        }
+                    }
+                    TaskMode::Remote => {
+                        if t.managed() {
+                            format!("{}'s orchestrator isn't reachable: its machine is offline or the pane closed there.", t.title())
+                        } else {
+                            "This remote thread isn't reachable: its machine is offline or the session closed there.".into()
+                        }
+                    }
                     _ => format!("No agent of {} is open anymore.", t.title()),
                 };
                 note(why).into_any_element()
@@ -615,26 +697,78 @@ impl Root {
         let pane = shown.and_then(|p| s.pane(p));
         if let Some(p) = pane {
             let id = p.id.clone();
-            items.push(MenuItem::run(format!("Open {}'s pane", s.pane_label(p)), move |this, window, cx| this.home_focus_pane(&id, window, cx)));
+            if p.headless && !p.archived {
+                items.push(MenuItem::run("Pop out into pane", move |this, window, cx| this.pop_out_pane(&id, window, cx)));
+            } else {
+                items.push(MenuItem::run(format!("Open {}'s pane", s.pane_label(p)), move |this, window, cx| this.home_focus_pane(&id, window, cx)));
+                if self.can_fold_back(p) {
+                    let fold = p.id.clone();
+                    items.push(MenuItem::run("Fold back into thread", move |this, _, cx| this.fold_back_pane(&fold, cx)));
+                }
+            }
         }
         let worktree = pane.and_then(|p| p.worktree.as_ref().map(|w| w.path.clone())).or_else(|| t.worktrees.iter().find(|w| std::path::Path::new(w).exists()).cloned());
-        if let Some(p) = pane.filter(|p| p.worktree.is_some()) {
+        if let Some(p) = pane.filter(|p| self.pane_has_diff(&p.id, cx)) {
             items.push(MenuItem::command("Show changes", Command::ShowChanges(PaneRef::Id(p.id.clone()))));
+        }
+        for (id, label) in super::thread_overview::thread_merge_targets(s, t, shown) {
+            items.push(MenuItem::command(label, Command::MergeWorktree(PaneRef::Id(id))));
         }
         if let Some(path) = worktree {
             items.push(MenuItem::run(if cfg!(target_os = "macos") { "Open worktree in Finder" } else { "Open worktree in Explorer" }, move |_, _, _| super::sidebar::reveal_path(&path)));
         }
+        if t.stage.open() {
+            let rename_tid = t.id.clone();
+            let main_pid = pane.filter(|p| p.remote.is_none()).map(|p| p.id.clone());
+            items.push(MenuItem::run("Rename…", move |this, window, cx| {
+                this.start_rename_task(&rename_tid, main_pid.clone(), window, cx);
+            }));
+            if let Some(p) = pane {
+                let arch_tid = t.id.clone();
+                let arch_title = super::sidebar::task_row_title(t);
+                let sub_count = t
+                    .panes
+                    .iter()
+                    .filter(|pid| *pid != &p.id && s.pane(pid).is_some_and(|sp| !sp.archived))
+                    .count();
+                let remote_info = p.remote.as_ref().map(|r| (p.id.clone(), r.machine.clone()));
+                items.push(MenuItem::run("Archive thread…", move |this, window, cx| {
+                    this.confirm_archive_thread(&arch_tid, &arch_title, sub_count, remote_info.clone(), window, cx);
+                }));
+            }
+        }
         let all = t.clone();
         let n = t.panes.iter().filter(|p| s.pane(p).is_some()).count();
-        items.push(MenuItem::run(if n > 1 { format!("Show all {n} panes") } else { "Show in its workspace".to_string() }, move |this, window, cx| this.home_show_panes(&all, window, cx)));
+        let is_no_project = t.workspace_id.as_deref() == Some(crate::model::NO_PROJECT_WORKSPACE_ID);
+        if n > 0 || !is_no_project {
+            let label = if n > 1 {
+                format!("Show all {n} panes")
+            } else if is_no_project {
+                "Show in Overview".to_string()
+            } else {
+                "Show in its workspace".to_string()
+            };
+            items.push(MenuItem::run(label, move |this, window, cx| this.home_show_panes(&all, window, cx)));
+        }
         if t.stage.open() {
             let id = t.id.clone();
+            let title = super::sidebar::task_row_title(t);
+            let sub_count = t.panes.iter().filter(|pid| Some(pid.as_str()) != shown && s.pane(pid).is_some_and(|p| !p.archived)).count();
             items.push(MenuItem::Separator);
-            let keep = id.clone();
-            items.push(MenuItem::choice("Close task", vec![
-                MenuChoice::new("Remove agents", move |this, _, cx| this.close_task_with(&id, false, cx)).danger().tip("Close the task and its agents' panes (their worktrees stay)"),
-                MenuChoice::new("Keep agents", move |this, _, cx| this.close_task_with(&keep, true, cx)).tip("Close the task; its agents stay, under \"Other agents\""),
-            ]).danger());
+            if t.mode == TaskMode::Remote {
+                items.push(
+                    MenuItem::run("Close thread…", move |this, window, cx| {
+                        this.confirm_close_thread(&id, &title, sub_count, window, cx);
+                    })
+                    .danger(),
+                );
+            } else {
+                let keep = id.clone();
+                items.push(MenuItem::choice("Close task", vec![
+                    MenuChoice::new("Remove agents", move |this, _, cx| this.close_task_with(&id, false, cx)).danger().tip("Close the task and its agents' panes (their worktrees stay)"),
+                    MenuChoice::new("Keep agents", move |this, _, cx| this.close_task_with(&keep, true, cx)).tip("Close the task; its agents stay, under \"Other agents\""),
+                ]).danger());
+            }
         }
         items
     }
@@ -647,15 +781,29 @@ impl Root {
                     self.home_focus_pane(&id, window, cx);
                 }
             }
-            _ => match t.panes.iter().find(|p| self.state.read(cx).pane(p).is_some()).cloned() {
-                Some(p) => self.home_focus_pane(&p, window, cx),
-                None => {
-                    if let Some(ws) = t.workspace_id.clone() {
+            _ => {
+                let live: Vec<String> = {
+                    let s = self.state.read(cx);
+                    t.panes.iter().filter(|p| s.pane(p).is_some_and(|pane| !pane.archived)).cloned().collect()
+                };
+                if !live.is_empty() {
+                    self.update_state(cx, |s| {
+                        for p in &live {
+                            s.pop_out(p);
+                        }
+                    });
+                    self.home_focus_pane(&live[0], window, cx);
+                } else if let Some(p) = t.panes.iter().find(|p| self.state.read(cx).pane(p).is_some()).cloned() {
+                    self.home_focus_pane(&p, window, cx);
+                } else if let Some(ws) = t.workspace_id.clone() {
+                    if ws == crate::model::NO_PROJECT_WORKSPACE_ID {
+                        self.update_state(cx, |s| s.set_view(View::Overview));
+                    } else {
                         self.update_state(cx, |s| s.set_view(View::Workspace));
                         self.execute(Command::WorkspaceSwitch(ws), window, cx);
                     }
                 }
-            },
+            }
         }
     }
 
@@ -688,11 +836,13 @@ impl Root {
         }
     }
 
-    /// Esc or ⌘[ in a task's chat: back to Home's. Esc only when the chat wouldn't use it (nothing
-    /// typed, not working, nothing asked; a terminal agent keeps Esc).
+    /// Esc or ⌘[ in a task's chat: drilled sub-thread -> Main -> Home.
+    /// Esc only when the chat wouldn't use it (nothing typed, not working, nothing asked; a
+    /// terminal agent keeps Esc).
     pub(super) fn home_back_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let k = &e.keystroke;
-        if self.home.thread.is_none() || self.state.read(cx).view() != View::Home || self.menu.is_some() {
+        let Some(task_id) = self.home.thread.clone() else { return false };
+        if self.state.read(cx).view() != View::Home || self.menu.is_some() {
             return false;
         }
         let cmd_bracket = k.key == "[" && k.modifiers.platform && !k.modifiers.shift && !k.modifiers.alt && !k.modifiers.control;
@@ -700,11 +850,25 @@ impl Root {
         if !cmd_bracket && !esc {
             return false;
         }
-        if esc && !self.home_chat_idle(cx) {
-            return false;
+        let drilled = self
+            .task(&task_id)
+            .cloned()
+            .is_some_and(|t| {
+                let who = self.home_who(&t, cx);
+                self.is_drilled_sub_thread(&t, &who, cx).is_some()
+            });
+        let idle = !esc || self.home_chat_idle(cx);
+        match super::thread_view::resolve_back_step(true, drilled, esc, idle) {
+            super::thread_view::BackAction::None => false,
+            super::thread_view::BackAction::ToMain => {
+                self.home_drill(&task_id, Some(None), cx);
+                true
+            }
+            super::thread_view::BackAction::ToHome => {
+                self.home_back(cx);
+                true
+            }
         }
-        self.home_back(cx);
-        true
     }
 
     /// The task chat on screen is idle: a chat with nothing typed, working or asked.
@@ -779,6 +943,7 @@ impl Root {
                 if done {
                     this.home.tasks.retain(|x| x.id != id);
                     this.save_home(cx);
+                    this.reconcile_orphan_headless(cx);
                 } else {
                     this.home.closing_card = Some(id.clone());
                 }
@@ -788,11 +953,17 @@ impl Root {
             .into_any_element()
     }
 
-    /// The sidebar shows the tasks (grouped by them, and open): Home's task panel and waiting
-    /// banner step aside then.
+    /// The threads-first sidebar always lists tasks when open (both Lifecycle and Workspace modes):
+    /// Home's legacy task panel and waiting banner step aside then.
     pub(super) fn sidebar_lists_tasks(&self, cx: &App) -> bool {
-        let s = self.state.read(cx);
-        s.sidebar_open && super::sidebar::SidebarGrouping::read(s) == super::sidebar::SidebarGrouping::Tasks
+        self.state.read(cx).sidebar_open
+    }
+
+    /// Switches to Home's main orchestrator chat (clearing any open focused thread).
+    /// Shared by the sidebar Home row, collapsed icon rail Home button, and Home `Chat | Overview` switch.
+    pub(super) fn open_home_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.home_back(cx);
+        self.execute(Command::View(ViewTarget::Set(View::Home)), window, cx);
     }
 
     /// The tasks something waits in for the user (an agent's or orchestrator's request, or "needs you").
@@ -802,7 +973,7 @@ impl Root {
 
     /// What waits for the user in each task: approvals and questions of its agents and
     /// orchestrator, agents needing input, or the task's own "needs you".
-    fn home_waiting(&self, cx: &App) -> Vec<Waiting> {
+    pub(super) fn home_waiting(&self, cx: &App) -> Vec<Waiting> {
         let s = self.state.read(cx);
         let first = |m: Option<&Entity<crate::code::session::CodeModel>>| m.and_then(|m| m.read(cx).state.approvals.first().cloned());
         let mut out = Vec::new();
@@ -892,9 +1063,85 @@ impl Root {
         div().w(px(RAIL_WIDTH)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel).child(rail)
     }
 
-    /// Focuses an agent pane in its workspace (leaving Home).
+    /// A click on an agent that waits for the user (the sidebar's "Needs you", a notification, an
+    /// "Answer" link): with Home open, a task's agent opens in the task's chat; else its pane is
+    /// focused.
+    pub(super) fn open_waiting_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_in_home(pane_id, cx) {
+            self.execute(Command::Focus(PaneRef::Id(pane_id.to_string())), window, cx);
+        }
+    }
+
+    /// Opens the pane's task chat in Home, at its latest (where its question is), when the pane is
+    /// a headless sub-thread of any remaining task (open or settled, preferring open), or when Home
+    /// is already open and the pane belongs to a task.
+    pub(super) fn show_in_home(&mut self, pane_id: &str, cx: &mut Context<Self>) -> bool {
+        let s = self.state.read(cx);
+        let pane = s.pane(pane_id);
+        let headless = pane.is_some_and(|p| p.headless && !p.archived);
+        let remote = pane.and_then(|p| p.remote.as_ref()).map(|r| (r.peer.as_str(), r.pane.as_str()));
+        let task = if headless {
+            home_nav::owning_task(&self.home.tasks, pane_id, remote).map(str::to_string)
+        } else {
+            home_nav::waiting_target(s.view() == View::Home, &self.home.tasks, pane_id, remote).map(str::to_string)
+        };
+        let Some(task) = task else { return false };
+        self.update_state(cx, |s| s.overlay = crate::model::Overlay::None);
+        self.home_drill(&task, Some(Some(pane_id.to_string())), cx);
+        if let Some(v) = self.code_views.get(pane_id).cloned() {
+            v.update(cx, |v, cx| v.show_latest(cx));
+        }
+        true
+    }
+
+    /// The agent open in Home's task chat.
+    pub(super) fn home_shown_pane(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let t = self.home.thread.clone().and_then(|t| self.task(&t).cloned())?;
+        match self.home_who(&t, cx) {
+            Who::Pane(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether a tiled pane belongs to a task still on Home (open or settled) and can be folded
+    /// back into a headless sub-thread.
+    pub(super) fn can_fold_back(&self, pane: &Pane) -> bool {
+        !pane.headless
+            && !pane.archived
+            && pane.remote.is_none()
+            && pane.provider != "shell"
+            && home_nav::owning_task(&self.home.tasks, &pane.id, None).is_some()
+    }
+
+    /// Promotes a headless sub-thread into a normal tiled pane and focuses it in its workspace.
+    pub(super) fn pop_out_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_state(cx, |s| {
+            s.pop_out(pane_id);
+        });
+        self.home_focus_pane(pane_id, window, cx);
+    }
+
+    /// Folds a popped-out task agent back into a headless sub-thread while keeping it running.
+    pub(super) fn fold_back_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let can = self.state.read(cx).pane(pane_id).is_some_and(|p| self.can_fold_back(p));
+        if !can {
+            return;
+        }
+        self.update_state(cx, |s| {
+            s.fold_back(pane_id);
+        });
+    }
+
+    /// Focuses an agent pane in its workspace (leaving Home). If the pane is headless, it is
+    /// popped out into a tile first so the workspace actually shows it.
     pub(super) fn home_focus_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.update_state(cx, |s| s.set_view(View::Workspace));
+        self.update_state(cx, |s| {
+            let is_no_project = s.pane(pane_id).is_some_and(|p| p.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID);
+            if s.pane(pane_id).is_some_and(|p| p.headless && !p.archived) {
+                s.pop_out(pane_id);
+            }
+            s.set_view(if is_no_project { View::Overview } else { View::Workspace });
+        });
         self.execute(Command::Focus(PaneRef::Id(pane_id.to_string())), window, cx);
     }
 
@@ -1012,6 +1259,7 @@ impl Root {
                 super::home::numbered(w).get(i.checked_sub(1)?).cloned()
             });
             match found {
+                Some(id) if self.show_in_home(&id, cx) => {}
                 Some(id) => self.home_focus_pane(&id, window, cx),
                 None => self.toast(format!("No pane {rest} here."), cx),
             }
@@ -1025,9 +1273,10 @@ impl Root {
             });
             match (task, peer) {
                 (Some(t), _) => self.home_drill(&t, None, cx),
-                (None, Some(peer)) => {
-                    self.connect.expanded.insert(peer);
-                    self.toast(format!("{name} has no open task; its workspaces are in the sidebar."), cx);
+                (None, Some(_)) => {
+                    // Its threads, in the sidebar's filter.
+                    self.sidebar.filter_workspace = Some(super::threads::machine_key(&name));
+                    self.toast(format!("{name} has no open task; its threads are in the sidebar."), cx);
                 }
                 (None, None) => self.toast(format!("{name} isn't paired anymore."), cx),
             }
@@ -1058,7 +1307,7 @@ impl Root {
             .cursor_pointer()
             .rounded(px(8.0))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::View(ViewTarget::Set(View::Home)), window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_home_chat(window, cx)))
             .when(on, |d| d.bg(c.active).text_color(c.fg))
             .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)));
         let dot = (busy || waiting > 0).then(|| div().size(px(6.0)).rounded_full().bg(if waiting > 0 { c.warning } else { c.success }));

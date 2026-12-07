@@ -98,23 +98,56 @@ fn send(device: Option<String>, msg: Value) {
     });
 }
 
-/// A workspace's panes as the desktop shows them: tiles in layout order, then the rest.
+/// A workspace's panes in stable order: tiles in layout order, then headless sub-threads, then archived.
 /// Other machines' panes shown here (Winfer Connect tiles) aren't this desktop's to offer.
 pub(super) fn ordered(ws: &Workspace) -> Vec<&Pane> {
-    let tiled = ws.layout.as_ref().map(leaves).unwrap_or_default();
-    let mut panes: Vec<&Pane> = tiled.iter().filter_map(|id| ws.panes.iter().find(|p| p.id == *id)).collect();
-    panes.extend(ws.panes.iter().filter(|p| !tiled.contains(&p.id)));
-    panes.retain(|p| p.remote.is_none());
-    panes
+    ws.ordered_panes().into_iter().filter(|p| p.remote.is_none()).collect()
 }
 
-/// A Home task as the phones get it. `panes`: its agents still here; `machine`: the paired machine's name.
-fn task_json(t: &HomeTask, panes: Vec<&str>, machine: Option<String>) -> Value {
-    json!({
+/// A Home task as the phones get it. `panes`: its agents still here; `machine`: the paired machine's
+/// name; `orchestrator_state`: live state of a forked task's orchestrator (if forked).
+fn task_json(t: &HomeTask, panes: Vec<&str>, machine: Option<String>, orchestrator_state: Option<Value>) -> Value {
+    let orchestrator = (t.mode == super::home::TaskMode::Fork).then(|| task_pane(&t.id));
+    let name = (!t.name.trim().is_empty()).then(|| t.name.trim());
+    let mut v = json!({
         "id": t.id, "number": t.number, "goal": t.goal.chars().take(400).collect::<String>(), "stage": t.stage,
         "workspace": t.workspace, "summary": t.summary, "mode": t.mode, "panes": panes,
         "machine": machine, "remotePane": t.remote_pane, "updatedAt": t.updated * 1000,
-    })
+    });
+    if let Some(name) = name {
+        v["name"] = json!(name);
+    }
+    if let Some(ws_id) = &t.workspace_id {
+        v["workspaceId"] = json!(ws_id);
+    }
+    if let Some(orch) = orchestrator {
+        v["orchestrator"] = json!(orch);
+    }
+    if let Some(state) = orchestrator_state {
+        v["orchestratorState"] = state;
+    }
+    v
+}
+
+/// Stand-in pane metadata for a Home orchestrator (the conductor or a forked task's), which does
+/// not belong to any workspace's pane list.
+fn orchestrator_pane_stub(pane_id: &str, task: Option<&HomeTask>) -> Pane {
+    match task {
+        Some(t) => Pane {
+            id: pane_id.to_string(),
+            provider: "winfer".into(),
+            title: t.title(),
+            workspace_id: t.workspace_id.clone().unwrap_or_default(),
+            session_id: t.session.clone(),
+            ..Default::default()
+        },
+        None => Pane {
+            id: CONDUCTOR.into(),
+            provider: "winfer".into(),
+            title: "Home".into(),
+            ..Default::default()
+        },
+    }
 }
 
 fn status_text(status: AgentStatus) -> &'static str {
@@ -209,7 +242,7 @@ fn provider_models_json(
 
 impl Root {
     /// A chat pane's process side, when this pane is one that's running.
-    fn chat(&self, id: &str) -> Option<Entity<CodeModel>> {
+    pub(super) fn chat(&self, id: &str) -> Option<Entity<CodeModel>> {
         self.code_models.get(id).cloned().or_else(|| self.home_model(id))
     }
 
@@ -278,8 +311,18 @@ impl Root {
     /// The chat changed: tell the phones if what it waits on did, and stream the thread to the
     /// phones reading it.
     pub(super) fn on_code_changed(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.note_chat_activity(id, cx);
         self.show_handed_plan(id, cx);
         let Some(pane) = self.state.read(cx).pane(id).cloned() else { return };
+        // The sidebar's model badge follows the chat's model.
+        let model = self.chat(id).map(|m| m.read(cx).state.model.clone()).filter(|m| !m.is_empty());
+        if model.is_some() && model != pane.current_model {
+            self.update_state(cx, |s| {
+                if let Some(p) = s.pane_mut(id) {
+                    p.current_model = model;
+                }
+            });
+        }
         let (asking, busy) = self.chat(id).map_or((false, false), |m| {
             let st = &m.read(cx).state;
             (!st.approvals.is_empty(), st.busy)
@@ -391,6 +434,9 @@ impl Root {
             "provider": if pane.provider == "shell" { None } else { Some(pane.provider.clone()) },
             "status": status, "message": message, "updatedAt": updated, "request": request, "reply": reply, "config": config,
             "background": background,
+            // Its worktree's branch, else the one checked out in the folder it works in.
+            "branch": pane.worktree.as_ref().map(|w| w.branch.clone()),
+            "head": pane.worktree.is_none().then(|| self.sidebar.heads.get(&pane.cwd).cloned().flatten()).flatten(),
         })
     }
 
@@ -399,11 +445,59 @@ impl Root {
         let mut panes: Vec<Value> = self.home_snapshot(cx).into_iter().collect();
         panes.extend(s.workspaces.iter().flat_map(ordered).map(|p| self.snapshot_pane(p, cx)));
         // Not the workspaces holding other machines' tiles: those are theirs to show.
-        let workspaces: Vec<Value> = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| json!({ "id": w.id, "name": w.name, "rootDir": winfer_core::folders::expand(&w.root_dir).to_string_lossy(), "active": w.id == s.active_workspace_id })).collect();
+        let workspaces: Vec<Value> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| json!({ "id": w.id, "name": w.name, "rootDir": winfer_core::folders::expand(&w.root_dir).to_string_lossy(), "active": w.id == s.active_workspace_id })).collect();
         let providers: Vec<Value> = s.providers.iter().filter(|p| p.installed && p.id != "shell").map(|p| json!({ "id": p.id, "name": p.name })).collect();
         let compact_tools = s.rest.get("codeWeb").and_then(|v| v["compactTools"].as_bool()).unwrap_or(true);
         let show_bg_notes = s.rest.get("codeWeb").and_then(|v| v["showBgNotes"].as_bool()).unwrap_or(true);
         json!({ "panes": panes, "workspaces": workspaces, "providers": providers, "defaultProvider": s.default_provider_id(), "theme": theme_json(&s.theme), "compactTools": compact_tools, "showBgNotes": show_bg_notes })
+    }
+
+    /// Live snapshot of a forked task's orchestrator, embedded on its `HomeTask` entry so phones
+    /// can show its status, pending request, model config and background tasks without polluting
+    /// the regular pane list.
+    fn task_orchestrator_snapshot(&self, t: &HomeTask, cx: &App) -> Option<Value> {
+        if t.mode != super::home::TaskMode::Fork {
+            return None;
+        }
+        let pane_id = task_pane(&t.id);
+        let mut status = "idle";
+        let mut message = self.fork_step(&t.id, cx);
+        let mut request: Option<AgentRequest> = None;
+        let mut reply: Option<String> = None;
+        let mut config: Option<Value> = None;
+        if let Some(model) = self.home_model(&pane_id) {
+            let st = &model.read(cx).state;
+            config = Some(chat_config(st));
+            if st.busy {
+                status = "working";
+            } else {
+                reply = super::home::answer_of(&st.items);
+            }
+            if let Some(r) = crate::code::mobile::request(st, self.chat_answered(&pane_id, cx)) {
+                status = "needs-input";
+                message = r.text.lines().find(|l| !l.is_empty()).map(str::to_string);
+                request = Some(r);
+                reply = None;
+            }
+        }
+        if request.is_none()
+            && let Some(asked) = self.pane_questions(&pane_id)
+        {
+            status = "needs-input";
+            message = asked.questions.get(asked.answers.len()).map(|q| q.question.clone());
+            request = Some(question_request(asked));
+            reply = None;
+        }
+        let background = self.mobile_bg_items(&pane_id, cx);
+        Some(json!({
+            "status": status,
+            "message": message,
+            "request": request,
+            "reply": reply,
+            "config": config,
+            "background": background,
+            "updatedAt": t.updated * 1000,
+        }))
     }
 
     /// Home's orchestrator as the phones see it: a chat in their Home tab.
@@ -439,7 +533,8 @@ impl Root {
                 .map(|t| {
                     let panes = t.panes.iter().map(String::as_str).filter(|p| s.pane(p).is_some_and(|p| p.remote.is_none())).collect();
                     let machine = t.machine.as_deref().map(|peer| crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into()));
-                    task_json(t, panes, machine)
+                    let orch_state = self.task_orchestrator_snapshot(t, cx);
+                    task_json(t, panes, machine, orch_state)
                 })
                 .collect();
             snap["tasks"] = json!(tasks);
@@ -447,18 +542,20 @@ impl Root {
         Some(snap)
     }
 
-    /// Home's orchestrator changed: tell the phones (its status, and its thread to those reading it).
+    /// Home's conductor changed: tell the phones (its status, and its thread to those reading it).
     pub(super) fn mobile_home_changed(&mut self, cx: &mut Context<Self>) {
-        self.mobile_home_status(cx);
-        self.push_thread(CONDUCTOR, cx);
+        self.mobile_orch_changed(CONDUCTOR, cx);
     }
 
-    /// A Home orchestrator's chat changed: tell the phones if what it asks did.
-    pub(super) fn mobile_home_asking(&mut self, pane_id: &str, cx: &App) {
-        let asking = self.home_model(pane_id).is_some_and(|m| m.read(cx).state.approvals.first().is_some_and(|a| !a.questions.is_empty()));
-        if asking || self.mobile.home_asks.iter().any(|a| a.pane == pane_id) {
-            self.mobile_home_status(cx);
+    /// Any Home orchestrator (conductor or a forked task's) changed: update Home's snapshot and
+    /// stream its live transcript to phones watching `pane_id`.
+    pub(super) fn mobile_orch_changed(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let asking = self.home_model(pane_id).is_some_and(|m| !m.read(cx).state.approvals.is_empty());
+        if !asking {
+            self.mobile.answers.remove(pane_id);
         }
+        self.mobile_home_status(cx);
+        self.push_thread(pane_id, cx);
     }
 
     /// Home's row for the phones (its status, question and tasks), when it changed. A new question
@@ -480,6 +577,13 @@ impl Root {
     fn signature(snapshot: &Value) -> String {
         let mut v = snapshot.clone();
         v["updatedAt"] = json!(0);
+        if let Some(tasks) = v["tasks"].as_array_mut() {
+            for t in tasks {
+                if let Some(orch) = t.get_mut("orchestratorState").and_then(Value::as_object_mut) {
+                    orch.insert("updatedAt".into(), json!(0));
+                }
+            }
+        }
         v.to_string()
     }
 
@@ -546,7 +650,11 @@ impl Root {
         let show_bg_notes = s.rest.get("codeWeb").and_then(|v| v["showBgNotes"].as_bool()).unwrap_or(true);
         let layout = json!([
             s.active_workspace_id,
-            s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| json!([w.id, w.name, ordered(w).iter().map(|p| p.id.clone()).collect::<Vec<_>>()])).collect::<Vec<_>>(),
+            s.workspaces
+                .iter()
+                .filter(|w| w.is_user_workspace() || (w.is_no_project() && !w.panes.is_empty()))
+                .map(|w| json!([w.id, w.name, ordered(w).iter().map(|p| p.id.clone()).collect::<Vec<_>>()]))
+                .collect::<Vec<_>>(),
             s.providers.iter().filter(|p| p.installed).map(|p| p.id.clone()).collect::<Vec<_>>(),
             s.default_provider,
             s.theme,
@@ -639,6 +747,16 @@ impl Root {
                 return self.on_phone_panel(&device, &kind, &req, reply, cx);
             }
         }
+        // A phone's attached file, a chunk at a time (machines send theirs with `file.call`).
+        if kind == "upload" {
+            std::thread::spawn(move || {
+                reply(match winfer_backend::uploads::handle(&req) {
+                    Ok(v) => json!({ "t": "ack", "ok": true, "received": v["received"] }),
+                    Err(e) => json!({ "t": "ack", "ok": false, "error": e }),
+                })
+            });
+            return;
+        }
         if kind == "panes.get" {
             let mut all = self.mobile_mirror(cx);
             all["t"] = json!("panes");
@@ -653,18 +771,56 @@ impl Root {
         if kind == "pane.new" {
             return reply(self.mobile_new_pane(&req, cx));
         }
-        // Home's orchestrator isn't a pane of any workspace: it gets one that stands in for it.
-        if req["paneId"] == CONDUCTOR {
-            if matches!(kind.as_str(), "pane.close") {
-                self.stop_conductor(cx);
-                return reply(json!({ "t": "ack", "ok": true }));
+        // Home's orchestrators (conductor and forked tasks) aren't workspace panes: they get stand-in stubs.
+        let req_pane_id = request_pane_id(&req).unwrap_or_default();
+        let home_stub = match home_pane(req_pane_id) {
+            Some(HomePane::Conductor) => {
+                if kind == "pane.close" {
+                    self.stop_conductor(cx);
+                    return reply(json!({ "t": "ack", "ok": true }));
+                }
+                if kind == "pane.archive" {
+                    return reply(json!({ "t": "ack", "ok": false, "error": "Home can't be archived." }));
+                }
+                if let Err(e) = self.conductor(cx) {
+                    return reply(json!({ "t": if kind == "thread.get" { "error" } else { "ack" }, "ok": false, "error": e }));
+                }
+                Some(orchestrator_pane_stub(CONDUCTOR, None))
             }
-            if let Err(e) = self.conductor(cx) {
-                return reply(json!({ "t": if kind == "thread.get" { "error" } else { "ack" }, "ok": false, "error": e }));
+            Some(HomePane::Task(task_id)) => {
+                let Some(task) = self.task(task_id).cloned() else {
+                    return reply(json!({ "t": if kind == "thread.get" { "error" } else { "ack" }, "ok": false, "error": "That task is gone." }));
+                };
+                if kind == "pane.close" {
+                    self.stop_fork(task_id, cx);
+                    return reply(json!({ "t": "ack", "ok": true }));
+                }
+                if kind == "pane.archive" {
+                    return reply(json!({ "t": "ack", "ok": false, "error": "Task orchestrators can't be archived." }));
+                }
+                if self.home_model(req_pane_id).is_none() {
+                    match kind.as_str() {
+                        // Reading an open fork's thread resumes its orchestrator so live updates stream;
+                        // a closed task reads its saved session without spawning a new process.
+                        "thread.get" if task.stage.open() => {
+                            if self.open_fork(task_id, cx).is_ok() {
+                                self.mobile_home_status(cx);
+                            }
+                        }
+                        "send" | "pane.set" => {
+                            if let Err(e) = self.open_fork(task_id, cx) {
+                                return reply(json!({ "t": "ack", "ok": false, "error": e }));
+                            }
+                            self.mobile_home_status(cx);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(orchestrator_pane_stub(req_pane_id, Some(&task)))
             }
-        }
-        let home_pane = (req["paneId"] == CONDUCTOR).then(|| Pane { id: CONDUCTOR.into(), provider: "winfer".into(), title: "Home".into(), ..Default::default() });
-        let pane = home_pane.or_else(|| req["paneId"].as_str().and_then(|id| self.state.read(cx).pane(id).cloned()).filter(|p| p.remote.is_none()));
+            None => None,
+        };
+        let pane = home_stub.or_else(|| self.state.read(cx).pane(req_pane_id).cloned().filter(|p| p.remote.is_none()));
         let Some(pane) = pane else {
             return reply(json!({ "t": if kind == "thread.get" { "error" } else { "ack" }, "ok": false, "error": "That agent is gone." }));
         };
@@ -722,9 +878,17 @@ impl Root {
                     let messages = crate::code::mobile::live_thread(&model.read(cx).state, limit);
                     return reply(json!({ "t": "thread", "paneId": pane.id, "messages": messages, "source": "winfer" }));
                 }
+                if is_orchestrator(&pane.id) && pane.session_id.is_none() {
+                    return reply(json!({ "t": "thread", "paneId": pane.id, "messages": [], "source": "winfer" }));
+                }
                 self.mobile_thread(pane, limit, reply, cx)
             }
             "send" => {
+                // Files the phone uploaded first go with the text as `@"path"` mentions.
+                let text = match winfer_backend::uploads::mention_files(&text, &req["files"]) {
+                    Ok(text) => text,
+                    Err(e) => return reply(json!({ "t": "ack", "ok": false, "error": e })),
+                };
                 if text.is_empty() {
                     return reply(json!({ "t": "ack", "ok": false, "error": "Nothing to send." }));
                 }
@@ -821,6 +985,9 @@ impl Root {
                     log(self, format!("{} “{title}” from your phone", if kind == "approve" { "Approved" } else { "Declined" }), cx);
                     return reply(ok);
                 }
+                if is_orchestrator(&pane.id) {
+                    return reply(if kind == "interrupt" { ok } else { json!({ "t": "ack", "ok": false, "error": "That orchestrator isn't waiting on anything." }) });
+                }
                 if kind == "approve" {
                     self.execute(Command::Approve(target), window, cx);
                     log(self, "Approved from your phone".into(), cx);
@@ -833,6 +1000,12 @@ impl Root {
             }
             "pane.close" => {
                 self.execute(Command::Close(target), window, cx);
+                reply(ok);
+            }
+            "pane.archive" => {
+                let restore = req["restore"] == true;
+                self.execute(Command::Archive { target, restore }, window, cx);
+                self.mobile_broadcast(&pane.id, true, cx);
                 reply(ok);
             }
             "bg.stop" => {
@@ -981,10 +1154,14 @@ impl Root {
     }
 }
 
+fn request_pane_id(req: &Value) -> Option<&str> {
+    req["paneId"].as_str().or_else(|| req["pane"].as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::agent_api::{Ask, AskOption, PendingQuestions};
-    use super::{HomeAsk, from_task, model_efforts, provider_models_json, question_request, queue_asks, task_json};
+    use super::{HomeAsk, Root, from_task, model_efforts, orchestrator_pane_stub, provider_models_json, question_request, queue_asks, task_json};
     use crate::code::protocol::ModelInfo;
     use std::time::Instant;
 
@@ -1015,11 +1192,88 @@ mod tests {
     fn home_tasks_reach_the_phone() {
         use super::super::home::{HomeTask, Stage, TaskMode};
         let t = HomeTask { id: "t1".into(), number: 1, goal: "g".repeat(500), stage: Stage::NeedsYou, mode: TaskMode::Remote, updated: 2, ..Default::default() };
-        let v = task_json(&t, vec!["pane-1"], Some("mini".into()));
+        let v = task_json(&t, vec!["pane-1"], Some("mini".into()), None);
         assert_eq!((v["stage"].as_str(), v["mode"].as_str(), v["updatedAt"].as_u64()), (Some("needs-you"), Some("remote"), Some(2000)));
         assert_eq!(v["goal"].as_str().map(str::len), Some(400));
         assert_eq!(v["panes"][0], "pane-1");
         assert_eq!(v["machine"], "mini");
+        assert!(v.get("orchestrator").is_none());
+        assert!(v.get("orchestratorState").is_none());
+    }
+
+    #[test]
+    fn fork_task_json_exposes_orchestrator_pane_and_state() {
+        use super::super::home::{HomeTask, Stage, TaskMode};
+        let t = HomeTask {
+            id: "t7".into(),
+            number: 7,
+            goal: "Refactor auth".into(),
+            name: "Auth refactor".into(),
+            workspace: "winfer".into(),
+            workspace_id: Some("w-1".into()),
+            stage: Stage::Checking,
+            mode: TaskMode::Fork,
+            updated: 10,
+            ..Default::default()
+        };
+        let state = serde_json::json!({ "status": "working", "message": "Running tests", "request": null, "reply": null, "config": null, "background": [], "updatedAt": 10000 });
+        let v = task_json(&t, vec!["p-1", "p-2"], None, Some(state));
+        assert_eq!(v["name"], "Auth refactor");
+        assert_eq!(v["workspaceId"], "w-1");
+        assert_eq!(v["orchestrator"], crate::voice::task_pane("t7"));
+        assert_eq!(v["orchestratorState"]["status"], "working");
+        assert_eq!(v["orchestratorState"]["message"], "Running tests");
+
+        // Light tasks do not expose an orchestrator pane id.
+        let light = HomeTask { id: "t8".into(), number: 8, goal: "Fix bug".into(), mode: TaskMode::Light, ..Default::default() };
+        let lv = task_json(&light, vec!["p-3"], None, None);
+        assert!(lv.get("orchestrator").is_none());
+        assert!(lv.get("name").is_none());
+    }
+
+    #[test]
+    fn task_orchestrator_stub_carries_workspace_and_saved_session() {
+        use super::super::home::{HomeTask, TaskMode};
+        let t = HomeTask {
+            id: "t5".into(),
+            number: 5,
+            goal: "Plan cache".into(),
+            workspace_id: Some("w-mob".into()),
+            session: Some("sess-123".into()),
+            mode: TaskMode::Fork,
+            ..Default::default()
+        };
+        let stub = orchestrator_pane_stub(&crate::voice::task_pane("t5"), Some(&t));
+        assert_eq!(stub.id, "home-task-t5");
+        assert_eq!(stub.provider, "winfer");
+        assert_eq!(stub.title, "Task 5");
+        assert_eq!(stub.workspace_id, "w-mob");
+        assert_eq!(stub.session_id.as_deref(), Some("sess-123"));
+
+        let cond = orchestrator_pane_stub(crate::voice::CONDUCTOR, None);
+        assert_eq!(cond.id, crate::voice::CONDUCTOR);
+        assert_eq!(cond.title, "Home");
+    }
+
+    #[test]
+    fn signature_ignores_nested_orchestrator_timestamps() {
+        let a = serde_json::json!({
+            "id": "home-orch",
+            "updatedAt": 100,
+            "tasks": [{ "id": "t1", "orchestratorState": { "status": "working", "updatedAt": 100 } }]
+        });
+        let b = serde_json::json!({
+            "id": "home-orch",
+            "updatedAt": 999,
+            "tasks": [{ "id": "t1", "orchestratorState": { "status": "working", "updatedAt": 999 } }]
+        });
+        let c = serde_json::json!({
+            "id": "home-orch",
+            "updatedAt": 999,
+            "tasks": [{ "id": "t1", "orchestratorState": { "status": "idle", "updatedAt": 999 } }]
+        });
+        assert_eq!(Root::signature(&a), Root::signature(&b));
+        assert_ne!(Root::signature(&b), Root::signature(&c));
     }
 
     #[test]
@@ -1059,5 +1313,18 @@ mod tests {
         assert_eq!(winfer.len(), 3);
         assert_eq!(winfer[0]["id"], "claude/opus");
         assert_eq!(model_efforts("codex", None), vec!["default", "low", "medium", "high", "xhigh"]);
+    }
+
+    #[test]
+    fn pane_archive_request_extracts_pane_id_and_signature_tracks_archived() {
+        use super::{Root, request_pane_id};
+
+        assert_eq!(request_pane_id(&serde_json::json!({"t": "pane.archive", "paneId": "p1", "restore": false})), Some("p1"));
+        assert_eq!(request_pane_id(&serde_json::json!({"t": "pane.archive", "pane": "p2", "restore": true})), Some("p2"));
+        assert_eq!(request_pane_id(&serde_json::json!({"t": "pane.archive"})), None);
+
+        let live = serde_json::json!({"id": "p1", "archived": false, "status": "idle", "updatedAt": 1});
+        let archived = serde_json::json!({"id": "p1", "archived": true, "status": "idle", "updatedAt": 2});
+        assert_ne!(Root::signature(&live), Root::signature(&archived));
     }
 }

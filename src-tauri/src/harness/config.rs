@@ -26,19 +26,8 @@ pub struct Config {
     pub trim_at: u8,
     /// Context fill (%) at which the conversation is summarized; 0 = off.
     pub compact_at: u8,
-    /// Start Claude Code with a short prompt and only the tools coding needs.
-    pub lean_bridges: bool,
-    /// In lean mode, load every skill of the user's (with their settings, hooks and plugins)…
-    pub lean_all_skills: bool,
-    /// …or only these ([`super::claude_skills::ClaudeSkill`] ids).
-    pub lean_skills: Vec<String>,
     /// Show the plan in a sidebar on the right when the terminal is wide enough.
     pub plan_sidebar: bool,
-    /// Start Codex lean (without its bundled extras, extra instructions and unpicked skills) and
-    /// with a cap on each tool result, when a Codex model runs.
-    pub lean_codex: bool,
-    /// With `lean_codex`, a short system prompt in place of Codex's built-in one.
-    pub lean_codex_prompt: bool,
     /// When every account is out of usage, wait for the limit to reset, then continue the session
     /// and send the messages that came in meanwhile (Claude Code and Codex).
     pub auto_resume: bool,
@@ -265,12 +254,7 @@ impl Default for Config {
             history: Vec::new(),
             trim_at: 60,
             compact_at: 85,
-            lean_bridges: true,
-            lean_all_skills: true,
-            lean_skills: Vec::new(),
             plan_sidebar: true,
-            lean_codex: true,
-            lean_codex_prompt: false,
             auto_resume: true,
             subagents: Default::default(),
             local: LocalLlm::default(),
@@ -287,16 +271,18 @@ pub fn dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("dev.winfer.app").join("harness")
 }
 
-impl Config {
-    /// The skills Claude Code gets in lean mode.
-    pub fn lean_skills(&self) -> super::claude_skills::LeanSkills {
-        if self.lean_all_skills {
-            super::claude_skills::LeanSkills::All
-        } else {
-            super::claude_skills::LeanSkills::Only(self.lean_skills.clone())
-        }
-    }
+/// What the removed "lean" setups wrote: the folders of links to picked skills and Codex's short
+/// prompt. Removing a folder drops its links, never the skills they point at.
+pub fn remove_lean_leftovers() {
+    remove_lean_leftovers_in(&dir());
+}
 
+fn remove_lean_leftovers_in(dir: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(dir.join("lean-skills"));
+    let _ = std::fs::remove_file(dir.join("codex-lean-prompt.md"));
+}
+
+impl Config {
     /// The subagent model set for a backend (by id), if any: `(model, effort)`.
     pub fn subagent_for(&self, backend: &str) -> (Option<String>, Option<String>) {
         match self.subagents.get(backend).filter(|s| !s.model.trim().is_empty()) {
@@ -510,5 +496,30 @@ mod tests {
         multi.local_apis.clear();
         multi.sync_local_from_apis();
         assert_eq!(multi.local, LocalLlm::default());
+    }
+
+    #[test]
+    fn saved_lean_settings_are_ignored_and_what_lean_wrote_goes_without_the_skills_it_linked() {
+        let old = r#"{"model":"claude/opus","leanBridges":true,"leanAllSkills":false,"leanSkills":["caveman"],"leanCodex":true,"leanCodexPrompt":true}"#;
+        let c: super::Config = serde_json::from_str(old).unwrap();
+        assert_eq!(c.model, "claude/opus");
+
+        let root = std::env::temp_dir().join(format!("winfer-unlean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (harness, skill) = (root.join("harness"), root.join("skills/caveman"));
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "x").unwrap();
+        let links = harness.join("lean-skills/abc/.claude/skills");
+        std::fs::create_dir_all(&links).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&skill, links.join("caveman")).unwrap();
+        std::fs::write(harness.join("codex-lean-prompt.md"), "x").unwrap();
+        std::fs::write(harness.join("config.json"), old).unwrap();
+
+        super::remove_lean_leftovers_in(&harness);
+        assert!(!harness.join("lean-skills").exists() && !harness.join("codex-lean-prompt.md").exists());
+        assert!(harness.join("config.json").exists());
+        assert!(skill.join("SKILL.md").exists(), "the linked skill is the user's");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

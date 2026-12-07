@@ -81,13 +81,8 @@ fn main() {
     telemetry::mark_process_start();
     // Its orchestrators answer terminal agents' questions, so those ask through `ask_user`.
     mcp::prefer_ask_user();
-    // Lean Codex always comes with the short system prompt in this build (Settings has no switch
-    // for it): keep the shared harness setting in step.
-    let mut harness = winfer_backend::harness::config::Config::load();
-    if harness.lean_codex_prompt != harness.lean_codex {
-        harness.lean_codex_prompt = harness.lean_codex;
-        harness.save();
-    }
+    // The "lean" Claude Code and Codex setups are gone; their saved settings are ignored.
+    winfer_backend::harness::config::remove_lean_leftovers();
     // Started by an update (updates::relaunch): the old copy is still quitting, so wait for it to let
     // go of the instance lock. Not passed on to the agents' processes.
     let relaunched = std::env::var_os(updates::RELAUNCH_ENV).is_some();

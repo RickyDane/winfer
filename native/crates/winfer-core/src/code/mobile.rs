@@ -32,7 +32,16 @@ pub fn live_thread(state: &CodeState, limit: usize) -> Vec<Value> {
                 // Home's app events: a compact line each. Phones that don't know kind "event" show
                 // it as a plain note, so older apps keep working.
                 Some(events) => out.extend(events.iter().enumerate().map(|(n, e)| event_row(&format!("{key}-{n}"), e, *at))),
-                None => out.push(json!({ "id": key, "role": "user", "text": text, "ts": (*at > 0).then_some(*at) })),
+                None => {
+                    let mut row = json!({ "id": key, "role": "user", "text": text, "ts": (*at > 0).then_some(*at) });
+                    // When its turn ended, or that it's part of the running one.
+                    if let Some(ms) = state.turn_times.get(key) {
+                        row["ended"] = json!(ms.filter(|_| *at > 0).map(|ms| *at + ms));
+                    } else if state.busy && *at > 0 {
+                        row["live"] = json!(true);
+                    }
+                    out.push(row);
+                }
             },
             // An orchestrator's "[silent]" (the event needed nothing from the user) isn't a reply.
             Item::Text { text, .. } if super::home_event::is_silent(text) => {}

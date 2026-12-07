@@ -35,11 +35,22 @@ pub fn image_of(name: &str, input: &Value, output: &str, ok: Option<bool>, cwd: 
 }
 
 /// The page a tool row shows: for a `show_html` call that didn't fail.
-pub fn html_of(name: &str, input: &Value, ok: Option<bool>) -> Option<HtmlSpec> {
+pub fn html_of(name: &str, input: &Value, output: &str, ok: Option<bool>) -> Option<HtmlSpec> {
     if ok == Some(false) || !is_show_html(name) {
         return None;
     }
-    HtmlSpec::parse(input).ok()
+    let args = media::shown_html_args(input, output)?;
+    let Some(copy) = args.get("path").and_then(Value::as_str) else { return HtmlSpec::parse(&args).ok() };
+    // Rows are drawn every frame, and a copy is named by its content: read it once.
+    thread_local!(static READ: std::cell::RefCell<std::collections::HashMap<String, HtmlSpec>> = Default::default());
+    READ.with(|read| {
+        if let Some(spec) = read.borrow().get(copy) {
+            return Some(spec.clone());
+        }
+        let spec = HtmlSpec::parse(&args).ok()?;
+        read.borrow_mut().insert(copy.to_string(), spec.clone());
+        Some(spec)
+    })
 }
 
 /// Whether a tool call is drawn as a picture or page of its own (never folded into work).
@@ -140,9 +151,9 @@ mod tests {
 
     #[test]
     fn pages_come_from_good_calls_only() {
-        assert_eq!(html_of("winfer · show_html", &json!({ "html": "<b>x</b>", "title": "T" }), Some(true)).unwrap().title.as_deref(), Some("T"));
-        assert!(html_of("winfer · show_html", &json!({ "html": "x" }), Some(false)).is_none());
-        assert!(html_of("winfer · show_html", &json!({ "html": "" }), None).is_none());
+        assert_eq!(html_of("winfer · show_html", &json!({ "html": "<b>x</b>", "title": "T" }), "", Some(true)).unwrap().title.as_deref(), Some("T"));
+        assert!(html_of("winfer · show_html", &json!({ "html": "x" }), "", Some(false)).is_none());
+        assert!(html_of("winfer · show_html", &json!({ "html": "" }), "", None).is_none());
         assert!(is_media("winfer · show_html") && is_media("mcp__winfer__show_image") && !is_media("winfer · visualize"));
     }
 

@@ -1,6 +1,7 @@
 // `?mock=1`: the side panel of the in-memory desktop — a browser that draws its tabs, an Android
 // emulator and an iOS Simulator, a terminal that echoes and a few files — so the panel screens run without a desktop.
 import type { DesktopMsg, PhoneMsg } from "./protocol";
+import { b64Encode } from "./b64";
 
 type Emit = (msg: DesktopMsg) => void;
 
@@ -10,9 +11,15 @@ const FILES: Record<string, string> = {
   "/Users/me/code/winfer/README.md": "# winfer\n\nA workspace of terminal panes with coding agents.\n\n<!-- @user: mention the phone panel here -->\n\n## Build\n\n```sh\npnpm build\n```\n",
   "/Users/me/code/winfer/src/main.ts": 'import { start } from "./app";\n\nstart({ port: 5173 });\n',
   "/Users/me/code/winfer/package.json": '{\n  "name": "winfer",\n  "private": true\n}\n',
+  "/Users/me/code/winfer/.env.example": "PORT=5173\n",
+  // Bigger than a download chunk, so the phone shows progress.
+  "/Users/me/code/winfer/dist/bundle.js": "console.log('winfer');\n".repeat(30_000),
   "/Users/me/.claude/plans/mobile-panel.md": "# Plan\n\nShow every open file on the phone.\n",
 };
 const ROOT = "/Users/me/code/winfer";
+/** Mock files' change time; download chunks are capped like the desktop's. */
+const MODIFIED = Date.UTC(2026, 10, 20, 9, 30);
+const CHUNK = 256 * 1024;
 
 export class MockPanel {
   private tabs = [
@@ -219,11 +226,11 @@ export class MockPanel {
           }
           case "list": {
             const dir = ((m.dir as string) || ROOT).replace(/\/+$/, "");
-            const names = new Map<string, { dir: boolean; size: number }>();
+            const names = new Map<string, { dir: boolean; size: number; modified: number }>();
             for (const [p, text] of Object.entries(this.files)) {
               if (!p.startsWith(dir + "/")) continue;
               const [first, ...rest] = p.slice(dir.length + 1).split("/");
-              names.set(first, { dir: rest.length > 0, size: rest.length ? 0 : text.length });
+              names.set(first, { dir: rest.length > 0, size: rest.length ? 0 : new TextEncoder().encode(text).length, modified: MODIFIED - first.length * 3_600_000 });
             }
             const entries = [...names].map(([name, e]) => ({ name, ...e })).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
             return { value: { root: ROOT, dir, entries } };
@@ -232,6 +239,20 @@ export class MockPanel {
             const text = this.files[path];
             if (text === undefined) return { error: "can't open it" };
             return { value: { path, kind: path.endsWith(".md") ? "markdown" : "text", text, size: text.length, modified: 1 } };
+          }
+          case "download_stat": {
+            const text = this.files[path];
+            if (text === undefined) return { error: "That file isn't in a workspace." };
+            const name = path.split("/").pop()!;
+            return { value: { name, size: new TextEncoder().encode(text).length, mime: name.endsWith(".md") ? "text/markdown" : name.endsWith(".json") ? "application/json" : "text/plain", modified: MODIFIED } };
+          }
+          case "download_chunk": {
+            const text = this.files[path];
+            if (text === undefined) return { error: "That file isn't in a workspace." };
+            const bytes = new TextEncoder().encode(text);
+            const offset = Math.min(Number(m.offset) || 0, bytes.length);
+            const part = bytes.subarray(offset, offset + Math.min(Number(m.len) || CHUNK, CHUNK));
+            return { value: { data: b64Encode(part), offset, size: bytes.length, eof: offset + part.length >= bytes.length } };
           }
           case "write":
             this.files[path] = m.text as string;

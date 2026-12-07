@@ -159,14 +159,14 @@ fn title_of(sheet: Sheet) -> (&'static str, IconName) {
         Sheet::Help => ("Keys & commands", IconName::CircleQuestionMark),
         Sheet::Mcp => ("MCP servers", IconName::Plug),
         Sheet::Login => ("Sign in", IconName::KeyRound),
-        Sheet::Agents => ("Subagents & tasks", IconName::Bot),
+        Sheet::Agents => ("Sub-agents & tasks", IconName::Bot),
         Sheet::Sessions => ("Resume a session", IconName::Clock),
         Sheet::Btw => ("By the way", IconName::MessageCircleQuestionMark),
         Sheet::Compaction => ("Context compaction", IconName::Shrink),
         Sheet::Model => ("Model", IconName::Cpu),
         Sheet::Effort => ("Reasoning effort", IconName::Zap),
         Sheet::Mode => ("Permission mode", IconName::Shield),
-        Sheet::SubagentModel => ("Subagent model", IconName::Workflow),
+        Sheet::SubagentModel => ("Sub-agent model", IconName::Workflow),
     }
 }
 
@@ -535,7 +535,7 @@ impl CodeView {
             ("Effort", if st.effort.is_empty() { "default".into() } else { st.effort.clone() }),
             ("Directory", st.cwd.clone().unwrap_or_else(|| "—".into())),
             ("Branch", st.branch.clone().unwrap_or_else(|| "—".into())),
-            ("Subagents", st.sub_model.clone().map_or("Same as the main model".to_string(), |m| m)),
+            ("Sub-agents", st.sub_model.clone().map_or("Same as the main model".to_string(), |m| m)),
         ];
         let mut out = div().flex().flex_col().gap_1p5();
         for (k, v) in rows {
@@ -583,7 +583,7 @@ impl CodeView {
     fn sheet_agents(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let tasks = self.model.read(cx).state.tasks.clone();
         if tasks.is_empty() {
-            return dim(c, "No subagents or background shells in this session.").into_any_element();
+            return dim(c, "No sub-agents or background shells in this session.").into_any_element();
         }
         let now = now_ms();
         let mut out = div().flex().flex_col().gap_1p5();
@@ -609,7 +609,7 @@ impl CodeView {
             let glyph = status_glyph(running, icon, color, SharedString::from(format!("agents-sp-{id}")));
             let (id_stop, id_log) = (id.clone(), id.clone());
             let has_log = t.ev.output_file.is_some() || !t.recent_lines.is_empty();
-            let mut meta = vec![if is_board { "swarm board".to_string() } else if t.ev.agent.is_some() { "subagent".to_string() } else { "shell".to_string() }];
+            let mut meta = vec![if is_board { "swarm board".to_string() } else if t.ev.agent.is_some() { "sub-agent".to_string() } else { "shell".to_string() }];
             if !is_board {
                 if let Some(a) = &t.ev.agent { meta.push(a.clone()); }
             }

@@ -498,6 +498,8 @@ impl Root {
             || self.bg_popover.is_some()
             || self.usage.popover.is_some()
             || self.new_menu.open
+            || self.sidebar.new_thread.is_some()
+            || self.sidebar.new_thread.is_some()
             || self.pane_note.is_some()
             || self.menu.is_some()
     }
@@ -858,7 +860,7 @@ impl Root {
         let s = self.state.read(cx);
         let Some(ws) = s.workspaces.iter().find(|w| w.panes.iter().any(|p| p.id == pane_id)) else { return Value::Null };
         let pane = ws.panes.iter().find(|p| p.id == pane_id).unwrap();
-        let position = ws.layout.as_ref().map(leaves).unwrap_or_default().iter().position(|id| id == pane_id).map_or(0, |i| i + 1);
+        let position = ws.ordered_pane_ids().iter().position(|id| id == pane_id).map_or(0, |i| i + 1);
         let at = if position > 0 { format!("pane {position}") } else { "a pane".into() };
         json!({
             "paneId": pane_id, "workspaceId": ws.id, "workspaceName": ws.name,
@@ -870,7 +872,7 @@ impl Root {
     /// Gives the host a fresh snapshot of workspaces and feeds pane events to plugins.
     fn push_plugin_state(&mut self, cx: &App) {
         let s = self.state.read(cx);
-        let workspaces: Vec<Value> = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| {
+        let workspaces: Vec<Value> = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| {
             let mut v = serde_json::to_value(w).unwrap_or_default();
             if let Some(panes) = v["panes"].as_array_mut() {
                 for (p, pane) in panes.iter_mut().zip(&w.panes) {
@@ -882,7 +884,7 @@ impl Root {
         }).collect();
         let mut positions = serde_json::Map::new();
         for w in &s.workspaces {
-            for (i, id) in w.layout.as_ref().map(leaves).unwrap_or_default().iter().enumerate() {
+            for (i, id) in w.ordered_pane_ids().iter().enumerate() {
                 positions.insert(id.clone(), json!(i + 1));
             }
         }

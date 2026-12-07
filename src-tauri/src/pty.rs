@@ -160,6 +160,10 @@ pub struct SpawnRequest {
     /// Reasoning effort level to launch with; `None` or `"default"` uses the model's default.
     #[serde(default)]
     effort: Option<String>,
+    /// winfer code's permission mode for a fresh chat (`ask`, `auto-edit`, `plan`, `yolo-plan`,
+    /// `yolo`), passed as `--mode` so it's in effect before the first prompt runs.
+    #[serde(default)]
+    mode: Option<String>,
     /// Skip the agent's permission prompts (its `autoApproveArgs`), from settings.
     #[serde(default)]
     auto_approve: bool,
@@ -170,10 +174,6 @@ pub struct SpawnRequest {
     /// user's own MCP servers and skills (see [`plain_args`]). Status hooks stay on.
     #[serde(default)]
     plain: bool,
-    /// Codex CLI panes: start Codex lean and with its output cap (see [`lean_codex_args`]), from
-    /// settings (off by default; winfer code's Codex has its own switch).
-    #[serde(default)]
-    lean: bool,
     /// MCP tools to leave out of the agent's tool list (Settings → Agent tools).
     #[serde(default)]
     hidden_tools: Vec<String>,
@@ -268,6 +268,11 @@ const WINDOWS_SHELL_HINT: &str = "The shell is PowerShell, not bash: read files 
 pub const BUILTIN_PROMPT: &str = "winfer can render reports natively in the chat with its `visualize` tool: KPI tiles, bar/line/area/pie charts, tables and progress meters. Use it, instead of a markdown table or a list of numbers, when the point of your answer is a comparison, ranking, trend or proportion across numeric values (usage, cost or token figures, benchmarks, test or build results, file sizes, timelines, before/after numbers), or a few headline figures worth showing as tiles. Call it before you write the final answer, put all blocks in a single call, keep each chart to a few series, and add a sentence on what the data means instead of repeating the numbers. Use a plain markdown table for small or text-heavy tables, and skip the tool for single values, short answers and code. To show an image (a screenshot you took, a rendered diagram, a design), call `show_image` with its path or URL instead of opening it with open_file or describing it; for a custom visual that charts can't express (a diagram, timeline, flow or mockup), write self-contained HTML and call `show_html`.";
 
 /// The user's system prompt (if any) followed by [`BUILTIN_PROMPT`].
+/// A known winfer code permission mode id, for `--mode`.
+fn winfer_mode_arg(mode: Option<&str>) -> Option<&str> {
+    mode.filter(|m| matches!(*m, "ask" | "auto-edit" | "plan" | "yolo-plan" | "yolo"))
+}
+
 fn full_system_prompt(user: Option<String>) -> String {
     match user.filter(|s| !s.trim().is_empty()) {
         Some(user) => format!("{user}\n\n{BUILTIN_PROMPT}"),
@@ -348,30 +353,6 @@ fn plain_args(provider_id: &str) -> Vec<String> {
     }
 }
 
-/// Arguments that turn off an agent's bundled extras winfer's panes don't need, so its tool list
-/// and skill catalog stay small. Codex: ChatGPT apps (`mcp__codex_apps__*`), plugins and their
-/// skills, the bundled system skills, image generation, computer use, its own browser (winfer's
-/// stays), goals, plugin-install suggestions and the sleep tool. `code_mode_host` stays on:
-/// without it Codex's `exec` tool fails closed.
-fn lean_args(provider_id: &str) -> Vec<String> {
-    const CODEX: &[&str] = &[
-        "features.apps=false",
-        "features.plugins=false",
-        "features.remote_plugin=false",
-        "features.image_generation=false",
-        "features.computer_use=false",
-        "features.browser_use=false",
-        "features.goals=false",
-        "features.tool_suggest=false",
-        "features.sleep_tool=false",
-        "skills.bundled.enabled=false",
-    ];
-    match provider_id {
-        "codex" => CODEX.iter().flat_map(|o| ["-c".to_string(), o.to_string()]).collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// Claude Code's limits on a single tool result, lowered from its defaults (30k characters of
 /// shell output, 25k tokens per file read or MCP result): tool output is most of an agent's
 /// context, and the biggest results are a few percent of calls but almost a third of the tokens.
@@ -382,27 +363,6 @@ const OUTPUT_CAPS: [(&str, &str); 3] = [
     ("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "12000"),
     ("MAX_MCP_OUTPUT_TOKENS", "15000"),
 ];
-
-/// Codex's limit on a single tool result, in tokens: about the shell cap Claude Code gets (its
-/// own default for Codex models is 10k).
-const CODEX_OUTPUT_TOKENS: u32 = 4000;
-
-/// Codex's output cap as config overrides, unless the user's Codex config sets one itself (an
-/// override would win over it). For `winfer code`'s Codex backend, and Codex CLI panes with Lean
-/// Codex on.
-pub(crate) fn codex_output_cap() -> Vec<String> {
-    let home = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| dirs::home_dir().map(|h| h.join(".codex")));
-    let config = home.and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok()).unwrap_or_default();
-    if sets_output_limit(&config) {
-        return Vec::new();
-    }
-    vec!["-c".into(), format!("tool_output_token_limit={CODEX_OUTPUT_TOKENS}")]
-}
-
-/// Whether a Codex config sets `tool_output_token_limit` (at the top level or in a profile).
-fn sets_output_limit(config: &str) -> bool {
-    config.lines().any(|l| l.trim_start().strip_prefix("tool_output_token_limit").is_some_and(|rest| rest.trim_start().starts_with('=')))
-}
 
 /// The [`OUTPUT_CAPS`] a provider gets: those the user hasn't set themselves (compared without
 /// case, as Windows does).
@@ -415,41 +375,6 @@ fn output_caps(provider_id: &str, env: &HashMap<String, String>) -> Vec<(String,
         .filter(|(key, _)| !env.keys().any(|k| k.eq_ignore_ascii_case(key)))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
-}
-
-/// Instructions Codex adds to every request that winfer's panes don't need: its permissions
-/// (approvals come from winfer's settings), ChatGPT apps and collaboration modes.
-const CODEX_LEAN_INSTRUCTIONS: &[&str] = &[
-    "include_permissions_instructions=false",
-    "include_apps_instructions=false",
-    "include_collaboration_mode_instructions=false",
-];
-
-/// Everything Lean Codex turns off, as config overrides: the bundled extras ([`lean_args`]), the
-/// instructions above and the skills not picked (Settings → winfer code → Skills); with
-/// `short_prompt`, Codex's built-in system prompt is swapped for a short one too. In the bench
-/// (12 tasks, same pass rate): 37% fewer input tokens, 52% with the short prompt.
-pub(crate) fn lean_codex_args(short_prompt: bool) -> Vec<String> {
-    let mut args = lean_args("codex");
-    args.extend(CODEX_LEAN_INSTRUCTIONS.iter().flat_map(|o| ["-c".to_string(), o.to_string()]));
-    args.extend(crate::harness::claude_skills::codex_args(&crate::harness::config::Config::load().lean_skills()));
-    if let Some(file) = short_prompt.then(codex_prompt_file).flatten() {
-        // A JSON string is a valid TOML string, backslashes of Windows paths included.
-        args.extend(["-c".into(), format!("model_instructions_file={}", serde_json::to_string(&file.to_string_lossy()).unwrap_or_default())]);
-    }
-    args
-}
-
-/// The short prompt for Lean Codex as a file (Codex reads its system prompt from one), written
-/// when missing or out of date.
-fn codex_prompt_file() -> Option<PathBuf> {
-    let dir = crate::harness::config::dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    let file = dir.join("codex-lean-prompt.md");
-    if std::fs::read_to_string(&file).ok().as_deref() != Some(crate::harness::backend::CODEX_LEAN_PROMPT) {
-        std::fs::write(&file, crate::harness::backend::CODEX_LEAN_PROMPT).ok()?;
-    }
-    Some(file)
 }
 
 /// `winfer code` runs this GUI-subsystem binary, which Windows doesn't attach to the pane's
@@ -532,6 +457,9 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
             let config_approve = req.auto_approve && provider.id == "opencode" && !opencode_v2;
             if req.serve && provider.id == "winfer" {
                 provider.args.push("--serve".into());
+                if let Some(mode) = winfer_mode_arg(req.mode.as_deref()).filter(|_| !req.resume) {
+                    provider.args.extend(["--mode".into(), mode.to_string()]);
+                }
             }
             if req.auto_approve && !config_approve {
                 let extra = std::mem::take(&mut provider.auto_approve_args);
@@ -589,10 +517,6 @@ fn build_command(req: &SpawnRequest, cdp_url: Option<&str>) -> Result<(CommandBu
                 let mut mcp = mcp::agent_args(&provider.id, &servers);
                 if mcp::prefers_ask_user() && asks_through_winfer(req) && servers.iter().any(|s| s.name == "winfer") {
                     mcp.extend(ask_user_args(&provider.id));
-                }
-                if req.lean && provider.id == "codex" {
-                    mcp.extend(codex_output_cap());
-                    mcp.extend(lean_codex_args(false));
                 }
                 if provider.id == "codex" {
                     if let Some(e) = effort {
@@ -951,10 +875,10 @@ mod pipe_tests {
             prompt: None,
             model: Some("claude/sonnet".into()),
             effort: Some("high".into()),
+            mode: None,
             auto_approve: false,
             system_prompt: None,
             plain: true,
-            lean: false,
             hidden_tools: Vec::new(),
             serve: true,
             account: None,
@@ -970,6 +894,39 @@ mod pipe_tests {
         assert!(argv.iter().any(|a| a == "resume-test"));
         #[cfg(windows)]
         assert!(cmd.get_env(crate::harness::CODE_ARGS_ENV).is_none());
+    }
+
+    #[test]
+    fn a_fresh_winfer_chat_gets_its_mode_at_launch_not_after_the_prompt() {
+        let req = |mode: Option<&str>, resume: bool| SpawnRequest {
+            pane_id: "serve-mode-test".into(),
+            provider_id: "winfer".into(),
+            cwd: None,
+            workspace_id: None,
+            resume,
+            session: None,
+            prompt: Some("fix it".into()),
+            model: Some("claude/sonnet".into()),
+            effort: None,
+            mode: mode.map(str::to_string),
+            auto_approve: false,
+            system_prompt: None,
+            plain: true,
+            hidden_tools: Vec::new(),
+            serve: true,
+            account: None,
+            cols: 80,
+            rows: 24,
+        };
+        let argv = |r: SpawnRequest| build_command(&r, None).unwrap().0.get_argv().iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let plan = argv(req(Some("plan"), false));
+        assert!(plan.windows(2).any(|w| w[0] == "--mode" && w[1] == "plan"));
+        // The mode flag comes before the prompt, which is the last argument.
+        let mode_at = plan.iter().position(|a| a == "--mode").unwrap();
+        assert!(mode_at < plan.iter().position(|a| a == "fix it").unwrap());
+        assert!(!argv(req(None, false)).iter().any(|a| a == "--mode"));
+        assert!(!argv(req(Some("bogus"), false)).iter().any(|a| a == "--mode"));
+        assert!(!argv(req(Some("plan"), true)).iter().any(|a| a == "--mode"), "a resumed chat keeps its own mode");
     }
 
     #[test]
@@ -1031,10 +988,10 @@ mod tests {
             prompt: None,
             model: None,
             effort: None,
+            mode: None,
             auto_approve: false,
             system_prompt: None,
             plain: false,
-            lean: false,
             hidden_tools: Vec::new(),
             serve: false,
             account: None,
@@ -1156,10 +1113,10 @@ mod tests {
             prompt: prompt.map(Into::into),
             model: None,
             effort: None,
+            mode: None,
             auto_approve: false,
             system_prompt: Some("Use your tools.".into()),
             plain: false,
-            lean: false,
             hidden_tools: Vec::new(),
             serve: false,
             account: None,
@@ -1205,14 +1162,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_output_cap_yields_to_the_users_config() {
-        assert!(!sets_output_limit("model = \"gpt-5\"\n# tool_output_token_limit = 1\n"));
-        assert!(sets_output_limit("tool_output_token_limit = 20000\n"));
-        assert!(sets_output_limit("[profiles.big]\n  tool_output_token_limit=50000\n"));
-        assert!(!sets_output_limit("tool_output_token_limit_extra = 1\n"));
-    }
-
-    #[test]
     fn output_caps_leave_the_users_own_alone() {
         let none = HashMap::new();
         assert_eq!(output_caps("claude", &none).len(), 3);
@@ -1223,28 +1172,6 @@ mod tests {
         let caps = output_caps("claude", &own);
         assert_eq!(caps.len(), 2);
         assert!(caps.iter().all(|(k, _)| k != "BASH_MAX_OUTPUT_LENGTH"));
-    }
-
-    #[test]
-    fn lean_codex_drops_instructions_and_can_swap_the_prompt() {
-        let args = lean_codex_args(false);
-        assert!(args.windows(2).any(|w| w == ["-c", "include_permissions_instructions=false"]));
-        assert!(args.windows(2).any(|w| w == ["-c", "features.apps=false"]));
-        assert!(!args.iter().any(|a| a.starts_with("model_instructions_file")));
-        let short = lean_codex_args(true);
-        let file = short.iter().find_map(|a| a.strip_prefix("model_instructions_file=")).expect("short prompt");
-        let path: String = serde_json::from_str(file).unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), crate::harness::backend::CODEX_LEAN_PROMPT);
-    }
-
-    #[test]
-    fn lean_codex_turns_off_bundled_extras() {
-        let args = lean_args("codex");
-        assert!(args.chunks(2).all(|p| p[0] == "-c"));
-        assert!(args.contains(&"features.apps=false".to_string()));
-        assert!(args.contains(&"skills.bundled.enabled=false".to_string()));
-        assert!(!args.iter().any(|a| a.contains("code_mode_host")));
-        assert!(lean_args("claude").is_empty());
     }
 
     #[test]
@@ -1264,10 +1191,10 @@ mod tests {
             prompt: None,
             model: None,
             effort: None,
+            mode: None,
             auto_approve: false,
             system_prompt: None,
             plain: false,
-            lean: false,
             hidden_tools: Vec::new(),
             serve: false,
             account: None,

@@ -180,8 +180,8 @@ impl Root {
         let s = self.state.read(cx);
         voice_tools::Context {
             providers: s.providers.iter().filter(|p| p.installed).map(|p| (p.id.clone(), p.name.clone())).collect(),
-            panes: s.active().and_then(|w| w.layout.as_ref()).map(leaves).unwrap_or_default(),
-            workspaces: s.workspaces.iter().map(|w| (w.id.clone(), w.name.clone())).collect(),
+            panes: s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default(),
+            workspaces: s.workspaces.iter().filter(|w| !w.is_no_project()).map(|w| (w.id.clone(), w.name.clone())).collect(),
             remote_workspaces: s.workspaces.iter().filter(|w| w.remote.is_some()).map(|w| w.id.clone()).collect(),
             archived: s.active().map(|w| w.panes.iter().filter(|p| p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default(),
             themes: theme::THEMES.iter().map(|t| t.id.clone()).collect(),
@@ -196,7 +196,7 @@ impl Root {
 
     /// The words the recognizers are told to expect.
     pub(super) fn speech_terms(&self, cx: &App) -> Vec<String> {
-        let names: Vec<String> = self.state.read(cx).workspaces.iter().map(|w| w.name.clone()).collect();
+        let names: Vec<String> = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect();
         ears::context_terms(&self.wake_phrase(cx), &names)
     }
 
@@ -981,7 +981,7 @@ mod tests {
         // Actively speaking after TurnDone (follow armed / audible) -> starts listening to steer.
         state.apply(Ev::TurnStart);
         state.apply(Ev::Text { id: "t1".into(), text: "Simulation is ready.".into() });
-        state.apply(Ev::TurnDone);
+        state.apply(Ev::TurnDone { ms: None });
         voice.talk.turn_ended(&state.items, false);
         voice.follow.arm();
         assert!(voice.active_turn(true));
@@ -1045,7 +1045,7 @@ mod tests {
         // 4. Steered turn finishes with the calendar answer.
         state.apply(Ev::TextDelta { id: "t2".into(), text: "Next on your calendar is Standup at 3.".into() });
         said.extend(voice.talk.changed(&state.items, false));
-        state.apply(Ev::TurnDone);
+        state.apply(Ev::TurnDone { ms: None });
         let end = voice.talk.turn_ended(&state.items, false);
         said.extend(end.pieces);
         assert_eq!(end.origin, Some(Origin::Voice));
@@ -1073,7 +1073,7 @@ mod tests {
 
         state.apply(Ev::TextDelta { id: "t1".into(), text: " item and third item.".into() });
         assert!(voice.talk.changed(&state.items, false).is_empty());
-        state.apply(Ev::TurnDone);
+        state.apply(Ev::TurnDone { ms: None });
         let end = voice.talk.turn_ended(&state.items, false);
         assert!(end.cut && end.pieces.is_empty());
     }

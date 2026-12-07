@@ -252,19 +252,12 @@ struct Child {
     cached: u64,
 }
 
-/// `codex app-server` with winfer's MCP servers, the lean setup and the subagents' model.
+/// `codex app-server` with winfer's MCP servers and the subagents' model.
 fn server_args(opts: &Opts) -> Vec<String> {
     let mut args = vec!["app-server".to_string()];
     // Newer models default to no reasoning summary, so the thinking row would stay empty.
     args.extend(["-c".to_string(), "model_reasoning_summary=\"auto\"".to_string()]);
     args.extend(mcp_args(&opts.mcp));
-    // Lean Codex (Settings → winfer code → Lean setup): on by default for winfer code; Codex CLI
-    // panes have their own switch.
-    let config = crate::harness::config::Config::load();
-    if config.lean_codex {
-        args.extend(crate::pty::codex_output_cap());
-        args.extend(crate::pty::lean_codex_args(config.lean_codex_prompt));
-    }
     args.extend(subagent_args(opts));
     if opts.ultracode {
         args.extend(["--enable".to_string(), "multi_agent_v2".to_string()]);
@@ -759,7 +752,7 @@ pub fn run(opts: Opts, rx: Receiver<In>, me: Sender<In>, events: Events) {
                         if b.proc.is_some() {
                             match b.children.get(&thread).and_then(|c| c.turn.clone()) {
                                 Some(turn) => b.request("turn/interrupt", json!({ "threadId": thread, "turnId": turn }), Pending::Ignore),
-                                None => b.emit(Ev::Notice("That subagent isn't running.".into())),
+                                None => b.emit(Ev::Notice("That sub-agent isn't running.".into())),
                             }
                         }
                     }
@@ -1201,9 +1194,10 @@ impl Bridge {
             return self.answer(&key, None);
         }
         let title = questions[0].question.clone();
-        let detail = if p["threadId"].as_str().is_some_and(|t| self.children.contains_key(t)) { "Asked by a subagent.".into() } else { String::new() };
+        let task = p["threadId"].as_str().filter(|t| self.children.contains_key(*t)).map(str::to_string);
+        let detail = if task.is_some() { "Asked by a sub-agent.".into() } else { String::new() };
         self.asks.insert(key.clone(), ask);
-        self.emit(Ev::Approval(Approval { id: key, tool: "Question".into(), title, detail, questions, ..Default::default() }));
+        self.emit(Ev::Approval(Approval { id: key, tool: "Question".into(), title, detail, questions, task, ..Default::default() }));
     }
 
     fn on_request(&mut self, method: &str, id: Value, p: &Value) {
@@ -1260,8 +1254,9 @@ impl Bridge {
                     let _ = self.write(&json!({ "id": id, "result": { "decision": decision } }));
                     return;
                 }
-                if p["threadId"].as_str().is_some_and(|t| self.children.contains_key(t)) && a.detail.is_empty() {
-                    a.detail = "Asked by a subagent.".into();
+                a.task = p["threadId"].as_str().filter(|t| self.children.contains_key(*t)).map(str::to_string);
+                if a.task.is_some() && a.detail.is_empty() {
+                    a.detail = "Asked by a sub-agent.".into();
                 }
                 self.approvals.insert(key, (id, kind));
                 self.emit(Ev::Approval(a));
@@ -1415,8 +1410,11 @@ impl Bridge {
                         }
                     }
                 }
+                // After compaction, Codex sends `last: { inputTokens: 0, outputTokens: 0, totalTokens: N }`.
+                let last_io = n("last", "inputTokens") + n("last", "outputTokens");
+                let context = if last_io > 0 { last_io } else { n("last", "totalTokens") };
                 self.usage = Usage {
-                    context: n("last", "inputTokens") + n("last", "outputTokens"),
+                    context,
                     window: u["modelContextWindow"].as_u64().unwrap_or(272_000),
                     input: n("total", "inputTokens"),
                     output: n("total", "outputTokens"),
@@ -1482,8 +1480,39 @@ impl Bridge {
         self.emit(Ev::Task(t));
     }
 
+    /// What a subagent's notification adds to its transcript.
+    fn child_events(&mut self, method: &str, p: &Value) -> Vec<Ev> {
+        let item = &p["item"];
+        let id = s(item, "id");
+        match method {
+            "item/agentMessage/delta" => vec![Ev::TextDelta { id: s(p, "itemId"), text: s(p, "delta") }],
+            "item/commandExecution/outputDelta" => vec![Ev::ToolOutput { id: s(p, "itemId"), chunk: s(p, "delta") }],
+            "item/started" if item["type"] != "subAgentActivity" => match self.tool_card(item) {
+                Some((name, title)) if name != "Todos" => vec![Ev::ToolStart { id, name, title, input: Value::Null }],
+                _ => Vec::new(),
+            },
+            "item/completed" => {
+                let failed = item["status"] == "failed" || item["exitCode"].as_i64().is_some_and(|c| c != 0) || !item["error"].is_null() || item["success"].as_bool() == Some(false);
+                match item["type"].as_str().unwrap_or("") {
+                    "agentMessage" => vec![Ev::Text { id, text: s(item, "text") }],
+                    "commandExecution" => vec![Ev::ToolEnd { id, ok: !failed, output: s(item, "aggregatedOutput"), diff: None }],
+                    "fileChange" => {
+                        let diff = Some(changes_diff(item)).filter(|d| !d.is_empty());
+                        vec![Ev::ToolEnd { id, ok: !failed, output: String::new(), diff }]
+                    }
+                    "dynamicToolCall" | "mcpToolCall" | "webSearch" | "imageView" | "collabAgentToolCall" => vec![Ev::ToolEnd { id, ok: !failed, output: String::new(), diff: None }],
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// An event of a subagent's thread: progress on its task.
     fn on_child(&mut self, thread: &str, method: &str, p: &Value) {
+        for ev in self.child_events(method, p) {
+            self.emit(Ev::Sub { task: thread.to_string(), ev: Box::new(ev) });
+        }
         let task = |status: Option<&str>| TaskEv { id: thread.to_string(), agent: Some("codex".into()), status: status.map(str::to_string), ..Default::default() };
         match method {
             "turn/started" => {
@@ -1503,7 +1532,12 @@ impl Bridge {
                 let item = &p["item"];
                 // A subagent's own subagents.
                 if item["type"] == "subAgentActivity" {
-                    return self.sub_agent_activity(item, false);
+                    self.sub_agent_activity(item, false);
+                    let child = s(item, "agentThreadId");
+                    if !child.is_empty() && child != thread {
+                        self.task(TaskEv { id: child, parent: Some(thread.to_string()), ..Default::default() });
+                    }
+                    return;
                 }
                 let Some((name, _)) = self.tool_card(item) else { return };
                 let child = self.children.entry(thread.to_string()).or_default();
@@ -1780,7 +1814,7 @@ fn s(v: &Value, k: &str) -> String {
 
 /// `/root/auth_probe` → `auth probe`.
 fn agent_name(path: &str) -> String {
-    let last = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("subagent");
+    let last = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("sub-agent");
     last.replace(['_', '-'], " ")
 }
 
@@ -2447,8 +2481,26 @@ mod tests {
         // Nothing of the child's leaks into the main transcript or ends the main turn.
         assert!(!evs.iter().any(|e| matches!(e, Ev::TextDelta { .. } | Ev::TurnDone)));
         assert!(!evs.iter().any(|e| matches!(e, Ev::ToolStart { id, .. } if id == "c")));
+        // It goes into the child's own.
+        assert!(evs.iter().any(|e| matches!(e, Ev::Sub { task, ev } if task == "kid" && matches!(&**ev, Ev::TextDelta { text, .. } if text == "child text"))));
+        assert!(evs.iter().any(|e| matches!(e, Ev::Sub { task, ev } if task == "kid" && matches!(&**ev, Ev::ToolStart { id, name, .. } if id == "c" && name == "Bash"))));
         assert!(matches!(evs.iter().find(|e| matches!(e, Ev::Usage(_))), Some(Ev::Usage(u)) if u.input == 100 && u.context == 0));
         assert_eq!(b.turn.as_deref(), Some("t0"));
+    }
+
+    #[test]
+    fn post_compaction_token_usage_preserves_context_from_total_tokens() {
+        let (mut b, rx) = bridge();
+        b.on_notification("thread/tokenUsage/updated", &json!({
+            "threadId": "main",
+            "tokenUsage": {
+                "modelContextWindow": 258_400,
+                "total": { "inputTokens": 5_654_379, "cachedInputTokens": 5_492_992, "outputTokens": 28_841, "totalTokens": 5_683_220 },
+                "last": { "inputTokens": 0, "cachedInputTokens": 0, "outputTokens": 0, "totalTokens": 14_623 }
+            }
+        }));
+        let u = rx.try_iter().filter_map(|e| if let Ev::Usage(u) = e { Some(u) } else { None }).last().unwrap();
+        assert_eq!((u.context, u.window, u.input, u.cached, u.output), (14_623, 258_400, 5_654_379, 5_492_992, 28_841));
     }
 
     #[test]
@@ -2480,8 +2532,6 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 0,
             compact_at: 0,
-            lean: false,
-            skills: crate::harness::claude_skills::LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
@@ -2510,8 +2560,6 @@ mod tests {
             allowed_commands: Vec::new(),
             trim_at: 0,
             compact_at: 0,
-            lean: false,
-            skills: crate::harness::claude_skills::LeanSkills::All,
             bg_owner: String::new(),
             sub_model: None,
             sub_effort: None,
@@ -2921,8 +2969,6 @@ mod sleep_tests {
             allowed_commands: Vec::new(),
             trim_at: 0,
             compact_at: 0,
-            lean: false,
-            skills: crate::harness::claude_skills::LeanSkills::All,
             bg_owner: "codex-sleep-test".into(),
             sub_model: None,
             sub_effort: None,

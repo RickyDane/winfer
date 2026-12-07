@@ -53,13 +53,16 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 | `hello` | `device` (deviceId), `ua` | `welcome` + `panes` |
 | `panes.get` | | `panes` |
 | `thread.get` | `paneId`, `limit?` (default 200) | `thread` |
-| `send` | `paneId`, `text` | `ack` |
+| `send` | `paneId`, `text`, `files?` (`{key, name}[]`: files sent with `upload` first; the machine adds them to the text as `@"path"` mentions; one that didn't arrive fails the message) | `ack` |
+| `upload` | `paneId` (routes it; ignored), `key` (32 hex chars, one per file), `name` (only its last component is kept, cleaned), `offset`, `size` (≤ 100 MiB), `data` (standard base64, ≤ 384 KiB decoded so a frame stays under 1 MiB), `last` | `ack` + `received`. Chunks go in order; offset 0 starts the file over. Saved to `<user cache>/winfer/uploads/<key>/<name>` (only this user may read it) (removed after 3 days). Machines from before this answer `unknown request upload` (or "That agent is gone.") |
 | `approve` / `decline` / `interrupt` | `paneId` | `ack` |
 | `choose` | `paneId`, `option` (an option's `n`), `text?` (answer for a "Type something" row) | `ack` |
 | `config.get` | `paneId` | `config` (`models: {id, name, detail?, efforts[]}[]`; empty unless the pane is a winfer code chat) |
 | `models.get` | `provider` (an id from `providers`) | `models` (`provider`, `models: {id, name, detail?, efforts[]}[]`, `defaultModel?`, `defaultEffort?`, `defaultEfforts?`) |
 | `pane.set` | `paneId`, `model?` (a model `id`), `effort?` (one of that model's `efforts`) | `ack` |
 | `pane.new` | `workspaceId`, `provider?` (an id from `providers`; default: the desktop's default agent), `text?` (first message), `model?`, `effort?` | `ack` + `paneId` |
+| `pane.archive` | `paneId`, `restore?` (default `false`: archive; `true`: restore from archive) | `ack` |
+| `pane.close` | `paneId` | `ack` |
 | `push.subscribe` | `subscription` (PushSubscription JSON) | `ack` |
 | `push.unsubscribe` | | `ack` |
 
@@ -108,10 +111,11 @@ The desktop app's Home orchestrator is a `Pane` with `home: true` (id `winfer-co
 
 Its `tasks?: HomeTask[]` are the ones the desktop's Home panel lists, in its order: open ones first, newest first, then merged and cancelled ones kept for a week; at most 12. A change to them comes as a silent `status` of the Home pane. Absent: an older desktop (or tasks not loaded yet); `[]`: no tasks.
 
-`HomeTask`: `{id, number, goal, stage, workspace, summary, mode, panes: string[], machine: string | null, remotePane: string | null, updatedAt}`
+`HomeTask`: `{id, number, goal, name?, stage, workspace, workspaceId?, summary, mode, panes: string[], orchestrator?, orchestratorState?, machine: string | null, remotePane: string | null, updatedAt}`
 - `stage`: `planning`, `running`, `checking`, `needs-you`, `ready`, `merged`, `failed` or `cancelled`
 - `mode`: `light` (one agent or a few), `fork` (own orchestrator) or `remote`
 - `panes`: ids of its agent panes on this desktop that still exist
+- `orchestrator` / `orchestratorState` (fork tasks only; absent on older desktops): the task orchestrator's pane id (`home-task-<id>`) and its live `{status, message, request, reply, config, background, updatedAt}`. Phone requests (`thread.get`, `send`, `choose`, `approve`, `decline`, `interrupt`, `config.get`, `pane.set`, `bg.stop`, `pane.close`) accept `paneId: "home-task-<id>"` directly; open forks resume on demand and stream live `thread` updates while watched.
 - remote tasks: `machine` is the paired machine's name, `remotePane` its orchestrator's pane id there. A phone also paired with that machine can open it; this desktop can't relay it.
 
 Phone handles frames strictly in arrival order and re-requests `panes.get` every 20 s while visible. A `thread.get` for a live winfer code pane leases direct in-memory transcript updates for 60 s, coalesced over 50 ms. The phone renews every 15 s and reloads on status changes, reconnection and foregrounding. Other providers are polled every second while working or running background tools, otherwise every 15 s. Sends render optimistically, survive stale snapshots until their transcript echo arrives, and roll back on delivery failure.
@@ -154,10 +158,15 @@ and arrows work), `text {text}`.
 Files ops (only paths in a workspace's folder or its agents' worktrees, or open in the viewer): `docs {workspaceId}` →
 `{root, docs, groups, active}` (every file open in the viewer, as `groups: [{id, name, docs, here}]` by project — this
 workspace's first, then the others and "Other files" — and `docs` all of them in that order), `list {workspaceId, dir?}` → `{root, dir, entries: [{name, dir,
-size}]}`, `read {path}` → `{path, kind: text|markdown|image|binary|large, text? | mime + data (base64)?, size, modified}`
+size, modified?}]}`, `read {path}` → `{path, kind: text|markdown|image|binary|large, text? | mime + data (base64)?, size, modified}`
 (text up to 400 KB, images up to 480 KB), `write {path, text, expected}` → `{modified}` (refused when the file changed
 since `expected`), `comment {path, afterLine, body, expected}` (adds `<!-- @user: body -->` after the line), `open {path}`
-(in the desktop's viewer, without switching its panel), `close {path}`.
+(in the desktop's viewer, without switching its panel), `close {path}`, `download_stat {path}` → `{name, size, mime,
+modified}` (files up to 512 MB), `download_chunk {path, offset, len}` → `{data (base64), offset, size, eof}` (`len` capped
+at 256 KB so a chunk fits a relay frame; the phone saves the reassembled Blob via `<a download>`). Every op sends
+`workspaceId`; for a paired machine's workspace the desktop answers `docs`, `list`, `read` (with `readOnly: true`) and
+downloads over Connect's `file.call` (`list`/`stat`/`read_bytes` with `root`, so that machine rejects `..` and symlink
+escapes too); `write`/`comment` are refused there.
 
 Frames: one watch per phone (watching another replaces it). `panel.frame {feed: browser|android, seq, data (JPEG,
 base64), width, height, workspaceId?, tab?}`: `width`/`height` are the page's viewport in CSS pixels (browser) or the

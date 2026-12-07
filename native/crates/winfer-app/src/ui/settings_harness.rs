@@ -57,7 +57,6 @@ fn now_ms() -> f64 {
 pub(super) struct HarnessPage {
     pub(super) settings: Option<Value>,
     pub(super) models: Option<Vec<Value>>,
-    pub(super) skills: Option<Vec<Value>>,
     /// Adds an always-allowed command (Enter or leaving the field).
     pub(super) commands: Option<Entity<InputState>>,
     pub(super) mcp: Option<Entity<TextareaState>>,
@@ -170,14 +169,11 @@ impl Root {
         self.harness_page.commands = Some(commands);
         self.harness_page.mcp = Some(mcp);
         self.harness_page.settings = Some(settings);
-        self.harness_page.skills = None;
         cx.spawn(async move |this, cx| {
-            let skills = backend::background(|| serde_json::to_value(harness::harness_claude_skills()).unwrap_or_default()).await.unwrap_or_default();
             let auto = backend::background(|| harness::backend::default_kind().id().to_string()).await.ok();
             let models = tauri::async_runtime::spawn(harness::harness_models()).await.ok().and_then(|m| serde_json::to_value(m).ok()).unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 this.harness_page.auto_backend = auto;
-                this.harness_page.skills = Some(skills.as_array().cloned().unwrap_or_default());
                 this.harness_page.models = Some(models.as_array().cloned().unwrap_or_default());
                 cx.notify();
             });
@@ -483,8 +479,8 @@ impl Root {
                         true
                     });
                     list_ref.extend(discovered);
-                    let list: Vec<String> = models.iter().map(|m| m.context.map_or(m.id.clone(), |c| format!("{} ({}k)", m.id, (c as f64 / 1000.0).round()))).collect();
-                    Ok(format!("Connected · {}", list.join(", ")))
+                    let n = models.len();
+                    Ok(format!("Connected · {} {}", n, if n == 1 { "model" } else { "models" }))
                 });
                 this.harness_page.local_tests.insert(ep_id, test_res);
                 cx.notify();

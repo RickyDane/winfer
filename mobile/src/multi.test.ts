@@ -61,23 +61,29 @@ describe("MultiClient", () => {
     expect(shown()?.request).toBeNull();
   });
 
-  it("keeps each desktop's Home tasks apart", () => {
+  it("keeps each desktop's Home tasks apart and qualifies fork orchestrator ids", async () => {
     const { a, b, multi } = setup();
-    const home = (goal: string): Pane => ({
+    const home = (goal: string, orch: string): Pane => ({
       ...pane("winfer-conductor"),
       workspaceId: "",
       home: true,
-      tasks: [{ id: "task-1", number: 1, goal, stage: "running", workspace: "repo", summary: "", mode: "light", panes: ["p1"], machine: null, remotePane: "p9", updatedAt: 0 }],
+      tasks: [{ id: "task-1", number: 1, goal, stage: "running", workspace: "repo", workspaceId: "w", summary: "", mode: "fork", panes: ["p1"], orchestrator: orch, machine: null, remotePane: "p9", updatedAt: 0 }],
     });
-    a.feed(true, [home("on the mac"), pane("p1")]);
-    b.feed(true, [home("on the box"), pane("p1")]);
+    a.feed(true, [home("on the mac", "home-task-a"), pane("p1")]);
+    b.feed(true, [home("on the box", "home-task-b"), pane("p1")]);
     const homes = () => multi.getState().panes.filter((p) => p.home);
-    expect(homes().map((p) => p.tasks?.map((t) => [t.id, t.goal, t.panes, t.remotePane]))).toEqual([
-      [["A~task-1", "on the mac", ["A~p1"], "p9"]],
-      [["B~task-1", "on the box", ["B~p1"], "p9"]],
+    expect(homes().map((p) => p.tasks?.map((t) => [t.id, t.goal, t.workspaceId, t.panes, t.orchestrator, t.remotePane]))).toEqual([
+      [["A~task-1", "on the mac", "A~w", ["A~p1"], "A~home-task-a", "p9"]],
+      [["B~task-1", "on the box", "B~w", ["B~p1"], "B~home-task-b", "p9"]],
     ]);
+    // Requests to a task orchestrator route to its machine with bare pane id, and bare ids resolve.
+    expect(multi.canonicalId("home-task-b")).toBe("B~home-task-b");
+    await multi.request({ t: "thread.get", paneId: "B~home-task-b", limit: 200 });
+    expect(b.request).toHaveBeenLastCalledWith({ t: "thread.get", paneId: "home-task-b", limit: 200 });
+    await multi.request({ t: "send", paneId: "home-task-b", text: "status?" });
+    expect(b.request).toHaveBeenLastCalledWith({ t: "send", paneId: "home-task-b", text: "status?" });
     // A pushed change replaces that desktop's list; an older desktop's Home has none.
-    a.emit({ t: "status", pane: { ...home("renamed"), tasks: [] }, silent: true });
+    a.emit({ t: "status", pane: { ...home("renamed", "home-task-a"), tasks: [] }, silent: true });
     b.emit({ t: "status", pane: { ...pane("winfer-conductor"), home: true }, silent: true });
     expect(homes().map((p) => p.tasks)).toEqual([[], undefined]);
   });

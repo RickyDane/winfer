@@ -1,20 +1,22 @@
-//! Home's app events ("[winfer] Task 7 · …") in its orchestrators' chats: compact one-line rows
-//! instead of user bubbles, runs of 3+ folded into one summary row, task orchestrators' reports
-//! as expandable cards, the app's own prompts as muted dividers, and "[silent]" answers hidden
+//! Home's app events ("[winfer] Task 7 · …") in its orchestrators' chats: two-line rows instead of
+//! user bubbles (clicking one opens it in the file viewer), runs of 3+ folded into one summary row, the app's own prompts as muted dividers, and "[silent]" answers hidden
 //! (their event shows "handled"). Only the rendering changes: the orchestrator got the raw text.
 
-use super::code_view::{DisplayRow, EdgeFade, Env, OpenLink, alpha, enter, link_chips, md_style, paint_bottom_edge_fade, toggle_body, toggle_chevron};
-use std::cell::Cell;
+use super::code_view::{DisplayRow, Env, OpenLink, enter, link_chips, md_style, toggle_body, toggle_chevron};
+use super::root::home_nav::{RowStatus, TaskInfo, one_line};
+use super::root::model_badge;
 use std::rc::Rc;
+use std::sync::Arc;
 use crate::code::home_event::{self, EventKind, HomeEvent};
 use crate::code::state::Item;
-use crate::theme::Colors;
+use crate::theme::{Colors, hex};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use winfer_core::change_summary::{ChangeCard, shorten_path};
 
 /// Runs this many events or more fold into one summary row.
 const FOLD: usize = 3;
@@ -35,9 +37,9 @@ fn is_silent_row(row: &DisplayRow, items: &[Item]) -> bool {
 fn says_something(rows: &[DisplayRow], items: &[Item]) -> bool {
     rows.iter().any(|r| match r {
         DisplayRow::Item(i) => matches!(items.get(*i), Some(Item::Text { .. } | Item::Notice { .. } | Item::Handoff { .. })) && !is_silent_row(r, items),
-        DisplayRow::Report { .. } | DisplayRow::Working => true,
+        DisplayRow::Report { .. } | DisplayRow::Changes { .. } | DisplayRow::SubThreads { .. } | DisplayRow::Working => true,
         DisplayRow::WorkGroup { active, .. } => *active,
-        DisplayRow::Events { .. } => true,
+        DisplayRow::Events { .. } | DisplayRow::Turn { .. } => true,
     })
 }
 
@@ -93,6 +95,78 @@ pub(super) fn fold(items: &[Item], rows: Vec<DisplayRow>) -> Vec<DisplayRow> {
     out
 }
 
+/// Puts each change card after the turn of the last message containing its anchor.
+pub(super) fn place_changes(items: &[Item], mut rows: Vec<DisplayRow>, cards: &[Rc<ChangeCard>]) -> Vec<DisplayRow> {
+    for card in cards.iter().filter(|c| !c.anchor.is_empty()) {
+        let user = |i: &Item| matches!(i, Item::User { .. });
+        let Some(from) = items.iter().rposition(|i| matches!(i, Item::User { text, .. } if text.contains(&card.anchor))) else { continue };
+        let end = items.iter().skip(from + 1).position(user).map_or(items.len(), |n| from + 1 + n);
+        let at = rows.iter().position(|r| match r {
+            DisplayRow::Item(i) => *i >= end,
+            DisplayRow::Events { events, .. } => events.first().is_some_and(|e| e.0 >= end),
+            DisplayRow::WorkGroup { start, .. } => *start >= end,
+            DisplayRow::Report { items, .. } => items.first().is_some_and(|i| *i >= end),
+            DisplayRow::Changes { .. } | DisplayRow::SubThreads { .. } | DisplayRow::Turn { .. } | DisplayRow::Working => false,
+        });
+        rows.insert(at.unwrap_or(rows.len()), DisplayRow::Changes { key: format!("chg-{}", card.id), card: card.clone() });
+    }
+    rows
+}
+
+/// Longest file path a change card shows before cutting its front.
+const PATH_CHARS: usize = 44;
+
+fn counts(env: &Env, added: u64, deleted: u64) -> Div {
+    div().flex().flex_shrink_0().gap_1()
+        .child(div().text_color(env.c.success).child(format!("+{added}")))
+        .child(div().text_color(env.c.danger).child(format!("−{deleted}")))
+}
+
+/// A task's "what changed" card: one line, and its biggest files and the full diff on demand.
+pub(super) fn changes_card(env: &Env, key: &str, card: &ChangeCard) -> AnyElement {
+    let c = env.c;
+    let s = &card.summary;
+    let open = env.open(key, false);
+    let toggled = env.toggled.get(key).copied();
+    let (view, k) = (env.view.clone(), key.to_string());
+    let files = s.files();
+    let head = div().w_full().flex().items_center().gap_2().px_2p5().pt_2()
+        .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(c.success))
+        .child(link(env, format!("{key}-task"), format!("Task {}", card.task), format!("winfer://task/{}", card.task), true))
+        .child(div().min_w_0().truncate().text_color(c.fg).child(card.title.clone()))
+        .child(div().flex_1())
+        .child(div().flex().flex_shrink_0().gap_1().text_size(px(11.5 * env.scale)).text_color(c.muted)
+            .child(format!("{files} file{} ·", if files == 1 { "" } else { "s" }))
+            .child(counts(env, s.insertions, s.deletions)));
+    let disclosure = div().id(SharedString::from(format!("{key}-more"))).w_full().flex().items_center().gap_1p5().px_2p5().pt_1().pb_2().cursor_pointer().text_size(px(11.5 * env.scale)).text_color(c.subtle).hover(move |d| d.text_color(c.muted))
+        .on_click(move |_, _, cx| {
+            let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
+        })
+        .child(toggle_chevron(key, open, toggled, c.subtle))
+        .child(format!("{} edited · {} added · {} deleted — {} files", s.edited, s.added, s.deleted, if open { "hide" } else { "show" }));
+    let wrap = div().w_full().flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised).overflow_hidden().text_size(px(12.5 * env.scale))
+        .child(head)
+        .child(disclosure);
+    let wrap = wrap.when(open || matches!(toggled, Some((_, false))), |d| {
+        let rows = s.top.iter().map(|f| {
+            div().w_full().flex().gap_2()
+                .child(div().min_w_0().truncate().text_color(c.muted).child(shorten_path(&f.path, PATH_CHARS)))
+                .child(div().flex_1())
+                .child(match f.lines {
+                    Some((a, d)) => counts(env, a, d),
+                    None => div().flex_shrink_0().text_color(c.subtle).child("bin"),
+                })
+        });
+        let more = files.saturating_sub(s.top.len());
+        let body = div().w_full().flex().flex_col().gap_0p5().pl(px(28.0)).pr_2p5().pb_2().text_size(px(11.5 * env.scale))
+            .child(div().w_full().flex().flex_col().gap_0p5().font_family(env.mono.clone()).children(rows))
+            .when(more > 0, |d| d.child(div().text_color(c.subtle).child(format!("+ {more} more"))))
+            .children(card.patch.clone().map(|p| div().flex().pt_1().child(link(env, format!("{key}-diff"), "Open full diff →".into(), p, false))));
+        d.child(toggle_body(key, toggled, body))
+    });
+    enter(env, key, div().w_full().py_1().child(wrap))
+}
+
 /// "2 done · 1 needs input · 1 error" for a folded run.
 pub(super) fn summary(evs: &[&HomeEvent]) -> String {
     let n = |k: &[EventKind]| evs.iter().filter(|e| k.contains(&e.kind)).count();
@@ -138,25 +212,6 @@ fn kind_style(c: Colors, e: &HomeEvent) -> (IconName, Hsla) {
     }
 }
 
-fn badge(env: &Env, e: &HomeEvent) -> Div {
-    let (icon, color) = kind_style(env.c, e);
-    div().size(px(18.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(alpha(color, 0.12)).child(Icon::new(icon).size(px(11.0)).text_color(color))
-}
-
-fn chip(env: &Env, icon: Option<IconName>, text: &str) -> Div {
-    let c = env.c;
-    div().h(px(18.0)).px(px(6.0)).flex().flex_shrink_0().items_center().gap_1().rounded(px(5.0)).bg(c.hover).text_size(px(10.5)).text_color(c.muted).font_family(env.mono.clone())
-        .children(icon.map(|i| Icon::new(i).size(px(10.0)).text_color(c.subtle)))
-        .child(text.to_string())
-}
-
-fn machine_chip(text: &str) -> Div {
-    let sky = hsla(199.0 / 360.0, 0.89, 0.60, 1.0);
-    div().h(px(18.0)).px(px(6.0)).flex().flex_shrink_0().items_center().gap_1().rounded(px(5.0)).bg(alpha(sky, 0.12)).text_size(px(10.5)).text_color(sky)
-        .child(Icon::new(IconName::Server).size(px(11.0)).text_color(sky))
-        .child(text.to_string())
-}
-
 /// An accent link that opens `href` through the chat's link handling (winfer://task/7, …).
 fn link(env: &Env, id: String, label: String, href: String, bold: bool) -> Stateful<Div> {
     let (c, view) = (env.c, env.view.clone());
@@ -173,232 +228,225 @@ fn task_href(task: &str) -> String {
     format!("winfer://task/{}", task.trim_start_matches("Task ").trim())
 }
 
-/// One event as a line: kind badge, task link, chips, what happened, action, "handled", time.
-fn event_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> AnyElement {
-    let c = env.c;
-    let mut row = div().id(SharedString::from(format!("evr-{id}"))).w_full().min_h(px(26.0)).px_2().flex().items_center().gap(px(7.0)).rounded_lg().text_size(px(12.0 * env.scale)).text_color(c.muted).hover(move |d| d.bg(c.hover))
-        .child(badge(env, e));
-    if let Some(t) = &e.task {
-        row = row.child(link(env, format!("evt-{id}"), t.clone(), task_href(t), true));
+/// Longest title taken from a goal or a report.
+const TITLE_CHARS: usize = 60;
+
+/// A line of markdown that reads as prose: not a fence, a table row or a rule.
+fn prose(line: &str) -> bool {
+    let l = line.trim();
+    !(l.is_empty() || l.starts_with("```") || l.starts_with("~~~") || l.starts_with('|') || l.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | ' ')))
+}
+
+/// The first sentence of a line of plain text ("e.g. this" stays whole).
+fn first_sentence(text: &str) -> &str {
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if matches!(c, '.' | '!' | '?') && matches!(chars.peek(), Some((_, ' '))) {
+            let next = text[i + 1..].trim_start().chars().next();
+            if next.is_some_and(|n| n.is_uppercase()) {
+                return &text[..=i];
+            }
+        }
     }
-    match (e.machine(), e.place.as_deref()) {
-        (Some(m), Some(p)) if p.starts_with("its orchestrator on ") => row = row.child(div().flex_shrink_0().child("orchestrator on")).child(machine_chip(m)),
-        (Some(_), Some(p)) => row = row.child(machine_chip(p)),
-        (None, Some(p)) => row = row.child(chip(env, Some(IconName::Terminal), p)),
-        _ => {}
+    text
+}
+
+/// The first sentence of `md` as plain text, headings skipped unless there's nothing else.
+fn report_summary(md: &str) -> String {
+    let heading = |l: &&str| l.trim_start().starts_with('#');
+    let line = md.lines().filter(|l| prose(l) && !heading(l)).chain(md.lines().filter(|l| prose(l))).map(one_line).find(|l| !l.is_empty()).unwrap_or_default();
+    first_sentence(&line).to_string()
+}
+
+fn short(text: &str) -> String {
+    let text = text.trim().trim_end_matches(['.', ':']);
+    if text.chars().count() <= TITLE_CHARS {
+        return text.to_string();
     }
-    if let Some(a) = &e.agent {
-        row = row.child(chip(env, None, a));
-    }
-    if let Some(b) = &e.branch {
-        row = row.child(chip(env, Some(IconName::GitBranch), b));
-    }
-    let detail = e.detail.lines().map(super::root::home_nav::one_line).find(|l| !l.is_empty()).unwrap_or_default();
-    let what = match e.kind {
-        EventKind::Finished => "finished",
-        EventKind::NeedsInput => "needs input",
-        EventKind::Error => "hit an error",
-        EventKind::Quota => "stopped",
-        _ => "",
+    let cut: String = text.chars().take(TITLE_CHARS).collect();
+    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head).trim_end_matches([',', ';', ':']))
+}
+
+/// What one event's row says.
+struct RowText {
+    /// "Task 7", linking to the task.
+    task: Option<String>,
+    title: String,
+    /// Muted, after the title: the workspace or where the agent runs.
+    place: Option<String>,
+    summary: String,
+}
+
+fn row_text(e: &HomeEvent, info: Option<&TaskInfo>) -> RowText {
+    let named = info.map(|i| short(&i.title)).filter(|t| !t.is_empty());
+    let place = e.workspace.clone().or_else(|| info.map(|i| i.workspace.clone())).filter(|w| !w.is_empty());
+    let place = match (e.kind, &e.place) {
+        (EventKind::Report, _) => place,
+        (_, Some(p)) => Some(p.clone()),
+        _ => place,
     };
-    match e.kind {
-        EventKind::BgExit => {
-            if let Some(b) = &e.bg {
-                let label = if b.name.is_empty() { b.cmd.lines().next().unwrap_or("").to_string() } else { format!("“{}”", b.name) };
-                row = row.child(chip(env, Some(IconName::SquareTerminal), "background task")).child(div().min_w_0().truncate().child(label));
-                match (b.code, b.secs) {
-                    (Some(code), Some(s)) => {
-                        let color = if code == 0 { c.success } else { c.danger };
-                        row = row.child(div().h(px(18.0)).px(px(6.0)).flex().flex_shrink_0().items_center().rounded(px(5.0)).bg(alpha(color, 0.10)).text_color(color).text_size(px(10.5)).font_family(env.mono.clone()).child(format!("exit {code}")))
-                            .child(chip(env, None, &format!("{s}s")));
-                    }
-                    _ => row = row.child(div().flex_shrink_0().child("stopped")),
+    let note = e.raw.strip_prefix(home_event::PREFIX).unwrap_or(&e.raw);
+    let (title, summary) = match e.kind {
+        EventKind::Report => {
+            let first = e.detail.lines().find(|l| prose(l)).unwrap_or_default();
+            // A title taken from the report isn't repeated as its summary.
+            match named {
+                Some(t) => (t, report_summary(&e.detail)),
+                None => {
+                    let line = one_line(first);
+                    let rest = e.detail.replacen(first, "", 1);
+                    let head = first_sentence(&line);
+                    let after = line[head.len()..].trim();
+                    (short(head), if after.is_empty() { report_summary(&rest) } else { first_sentence(after).to_string() })
                 }
             }
         }
-        EventKind::Info => row = row.child(div().min_w_0().truncate().child(super::root::home_nav::one_line(&e.summary()))),
+        EventKind::BgExit => {
+            let name = e.bg.as_ref().map(|b| if b.name.is_empty() { b.cmd.lines().next().unwrap_or("").to_string() } else { b.name.clone() }).unwrap_or_default();
+            let exit = match e.bg.as_ref().map(|b| (b.code, b.secs)) {
+                Some((Some(code), Some(secs))) => format!("Exited with code {code} after {secs}s"),
+                _ => "Stopped".into(),
+            };
+            let last = e.detail.lines().rev().map(one_line).find(|l| !l.is_empty());
+            (named.unwrap_or_else(|| short(if name.is_empty() { "Background task" } else { &name })), last.map_or(exit.clone(), |l| format!("{exit}: {l}")))
+        }
+        EventKind::Info => {
+            let line = one_line(note.lines().next().unwrap_or_default());
+            let kind = ["Reminder", "Watcher"].into_iter().find(|k| note.starts_with(k));
+            let summary = match kind {
+                Some(k) => line[k.len()..].trim_start_matches([':', ' ']).to_string(),
+                None => line.clone(),
+            };
+            (named.unwrap_or_else(|| kind.unwrap_or("Note").to_string()), summary)
+        }
         _ => {
-            row = row.child(div().flex_shrink_0().child(format!("{what}{}", if detail.is_empty() { "" } else { ":" })));
-            if !detail.is_empty() {
-                row = row.child(div().min_w_0().truncate().text_color(c.fg).child(detail));
+            let agent = e.agent.clone().unwrap_or_else(|| "Agent".into());
+            let what = match e.kind {
+                EventKind::NeedsInput => "needs input",
+                EventKind::Error => "hit an error",
+                EventKind::Quota => "stopped at its quota",
+                _ => "finished",
+            };
+            let mut summary = report_summary(&e.detail);
+            if summary.is_empty() {
+                summary = format!("{agent} {what}");
+                if let Some(b) = &e.branch {
+                    summary.push_str(&format!(" on {b}"));
+                }
             }
+            (named.unwrap_or_else(|| format!("{agent} {what}")), summary)
         }
-    }
-    row = row.child(div().flex_1());
-    // Answer: the agent's pane ("api/2" → winfer://pane/api/2).
-    if e.kind == EventKind::NeedsInput
-        && let Some(p) = e.place.as_deref().filter(|p| p.contains('/') && e.machine().is_none())
-    {
-        row = row.child(link(env, format!("eva-{id}"), "Answer".into(), format!("winfer://pane/{p}"), false).text_size(px(11.0)));
-    }
-    if handled {
-        row = row.child(div().id(SharedString::from(format!("evh-{id}"))).flex().flex_shrink_0().items_center().gap_0p5().text_size(px(10.5)).text_color(c.subtle)
-            .child(Icon::new(IconName::Check).size(px(10.0)).text_color(c.subtle)).child("handled")
-            .tooltip(|window, cx| Tooltip::new("The orchestrator handled it without a reply").build(window, cx)));
-    }
-    let raw = e.raw.clone();
-    row.child(div().flex_shrink_0().pl_2().text_size(px(11.0)).text_color(c.subtle).child(hhmm(at)))
-        .tooltip(move |window, cx| Tooltip::new(raw.chars().take(600).collect::<String>()).build(window, cx))
-        .into_any_element()
+    };
+    RowText { task: e.task.clone(), title, place, summary }
 }
 
-/// Collapsed height cap for task report cards.
-const REPORT_COLLAPSED_MAX_H: f32 = 64.0;
-
-/// Max non-empty lines parsed into the collapsed report preview (preserving blank lines so
-/// markdown blocks like tables and paragraphs keep their structure while still clipping at
-/// [`REPORT_COLLAPSED_MAX_H`]).
-const REPORT_PREVIEW_LINES: usize = 6;
-
-/// Visual overflow tolerance in px before treating a collapsed report body as clipped.
-const REPORT_OVERFLOW_EPS: f32 = 0.5;
-
-/// Eased bottom fade painted over a collapsed report card when more content lies beneath.
-const REPORT_BOTTOM_FADE: EdgeFade = EdgeFade {
-    height: 28.0,
-    max_share: 0.48,
-    alphas: [1.0, 0.80, 0.48, 0.16, 0.0],
-};
-
-/// Slices `detail` for a collapsed report preview, keeping up to `max_non_empty` non-empty lines
-/// and preserving blank lines between them. Returns `(preview, truncated)`.
-fn report_preview(detail: &str, max_non_empty: usize) -> (String, bool) {
-    let mut out: Vec<&str> = Vec::new();
-    let mut pending_blank: Vec<&str> = Vec::new();
-    let mut non_empty = 0usize;
-    for line in detail.lines() {
-        if line.trim().is_empty() {
-            if non_empty > 0 {
-                pending_blank.push(line);
-            }
-            continue;
-        }
-        if non_empty >= max_non_empty {
-            return (out.join("\n"), true);
-        }
-        out.append(&mut pending_blank);
-        out.push(line);
-        non_empty += 1;
+/// The row's status. `latest`: no later event of its task, so the task's state is this row's.
+fn row_status(e: &HomeEvent, handled: bool, latest: bool, task: Option<RowStatus>) -> RowStatus {
+    let task = task.filter(|_| latest);
+    match e.kind {
+        EventKind::Report if matches!(task, Some(RowStatus::NeedsYou | RowStatus::Failed)) => task.unwrap_or(RowStatus::Ready),
+        _ if handled => RowStatus::Handled,
+        EventKind::Report => task.unwrap_or(RowStatus::Ready),
+        EventKind::NeedsInput => RowStatus::NeedsYou,
+        EventKind::Error | EventKind::Quota => RowStatus::Failed,
+        EventKind::BgExit if e.bg.as_ref().is_some_and(|b| b.failed()) => RowStatus::Failed,
+        _ => RowStatus::Ready,
     }
-    (out.join("\n"), false)
 }
 
-/// Whether a report card body should paint a bottom fade gradient: only when collapsed (`!open`)
-/// AND either the preview truncated `e.detail` or the laid-out content bottom extends past the
-/// clipped container's bottom edge.
-fn report_has_more_content(open: bool, truncated: bool, content_bottom: Option<Pixels>, container_bottom: Pixels) -> bool {
-    if open {
-        return false;
+fn row_icon(env: &Env, e: &HomeEvent, info: Option<&TaskInfo>) -> AnyElement {
+    let provider = e.agent.as_deref().or_else(|| info.and_then(|i| i.provider.as_deref()));
+    let model = info.and_then(|i| i.model.as_deref()).filter(|_| e.agent.is_none());
+    if let Some((color, file)) = model_badge::mark(env.c, provider, model) {
+        return svg().path(SharedString::from(format!("providers/{file}.svg"))).size(px(15.0)).text_color(color).into_any_element();
     }
-    if truncated {
-        return true;
-    }
-    content_bottom.is_some_and(|cb| cb > container_bottom + px(REPORT_OVERFLOW_EPS))
+    let note = e.raw.strip_prefix(home_event::PREFIX).unwrap_or(&e.raw);
+    let icon = match e.kind {
+        EventKind::Info if note.starts_with("Reminder") => IconName::Bell,
+        EventKind::Info if note.starts_with("Watcher") => IconName::Eye,
+        _ => kind_style(env.c, e).0,
+    };
+    Icon::new(icon).size(px(14.0)).text_color(env.c.muted).into_any_element()
 }
 
-/// Wraps a collapsed report body at [`REPORT_COLLAPSED_MAX_H`], measures the inner content's
-/// unconstrained bottom edge during prepaint, and paints a bottom fade to `fade_color` during
-/// paint only when `truncated` or visual clipping actually occurs.
-fn collapsed_report_body(
-    content: impl IntoElement,
-    truncated: bool,
-    fade_color: Hsla,
-    scale: f32,
-    text_color: Hsla,
-    on_fade_decision: Option<Rc<Cell<Option<bool>>>>,
-) -> Div {
-    let content_bottom: Rc<Cell<Option<Pixels>>> = Rc::new(Cell::new(None));
-    let measure_bottom = content_bottom.clone();
-    let inner = div()
-        .relative()
-        .w_full()
-        .flex_shrink_0()
-        .child(content)
-        .child(
-            canvas(
-                move |bounds, _, _| measure_bottom.set(Some(bounds.bottom())),
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0(),
-        );
-    let fade_overlay = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let show = report_has_more_content(false, truncated, content_bottom.get(), bounds.bottom());
-            if let Some(slot) = &on_fade_decision {
-                slot.set(Some(show));
-            }
-            if show {
-                paint_bottom_edge_fade(bounds, fade_color, REPORT_BOTTOM_FADE, window);
-            }
-        },
-    )
-    .absolute()
-    .inset_0();
-    div()
-        .relative()
-        .w_full()
-        .flex()
-        .flex_col()
-        .pl(px(36.0))
-        .pr_3()
-        .pb_2p5()
-        .max_h(px(REPORT_COLLAPSED_MAX_H))
-        .overflow_hidden()
-        .text_size(px(12.5 * scale))
-        .line_height(relative(1.55))
-        .text_color(text_color)
-        .child(inner)
-        .child(fade_overlay)
+/// The full report as markdown, shown inline when a row is expanded.
+fn report_body(e: &HomeEvent) -> String {
+    let note = e.raw.strip_prefix(home_event::PREFIX).unwrap_or(&e.raw).to_string();
+    match e.kind {
+        EventKind::BgExit => format!("{}\n\n````text\n{}\n````", e.bg.as_ref().map_or("", |b| b.cmd.as_str()), e.detail),
+        EventKind::Info => note,
+        _ if e.detail.trim().is_empty() => note,
+        _ => e.detail.clone(),
+    }
 }
 
-/// A task orchestrator's report: "Task 7 · report", the first lines, expandable to the full markdown.
-fn report_card(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> AnyElement {
+/// One event as a two-line row; clicking it expands the full report inline.
+fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, at: u64) -> AnyElement {
     let c = env.c;
-    let key = format!("evrep-{id}");
+    let info = e.task.as_deref().and_then(|t| t.strip_prefix("Task ")?.trim().parse::<u32>().ok()).and_then(|n| env.refs.as_ref()?.info.iter().find(|i| i.number == n));
+    let text = row_text(e, info);
+    let status = row_status(e, handled, latest, info.map(|i| i.status));
+    let dot = match status {
+        RowStatus::Running => hex("#5b9dff"),
+        RowStatus::Ready | RowStatus::Handled => c.success,
+        RowStatus::NeedsYou => c.warning,
+        RowStatus::Failed => c.danger,
+    };
+    let needs = status == RowStatus::NeedsYou;
+    let key = format!("evx-{id}");
     let open = env.open(&key, false);
     let toggled = env.toggled.get(&key).copied();
+    let show = open || matches!(toggled, Some((_, false)));
     let (view, k) = (env.view.clone(), key.clone());
-    let task = e.task.clone().unwrap_or_else(|| "Task".into());
-    let sub = match &e.workspace {
-        Some(ws) => ws.clone(),
-        None => "from the other machine".into(),
-    };
-    let head = div().id(SharedString::from(format!("evrh-{id}"))).flex().items_center().gap_2().px_2p5().py_2().cursor_pointer().hover(move |d| d.bg(c.hover))
+    let icon = div().relative().flex_shrink_0().size(px(30.0)).rounded_full().bg(c.hover).flex().items_center().justify_center()
+        .child(row_icon(env, e, info))
+        .child(div().absolute().right(px(-1.0)).bottom(px(-1.0)).size(px(9.0)).rounded_full().border_2().border_color(c.panel).bg(dot));
+    let title = div().flex().items_center().gap_1().min_w_0().text_size(px(13.0 * env.scale)).text_color(c.fg).font_weight(FontWeight::SEMIBOLD)
+        .children(text.task.as_ref().map(|t| link(env, format!("evt-{id}"), t.clone(), task_href(t), true).text_color(c.fg)))
+        .when(text.task.is_some(), |d| d.child(div().flex_shrink_0().child("·")))
+        .child(div().min_w_0().truncate().child(text.title.clone()))
+        .children(text.place.as_ref().map(|p| div().flex_shrink_0().max_w(px(220.0)).truncate().font_weight(FontWeight::NORMAL).text_color(c.muted).child(format!("· {p}"))));
+    let lines = div().flex_1().min_w_0().flex().flex_col().gap_0p5()
+        .child(title)
+        .when(!show, |d| d.child(div().w_full().truncate().text_size(px(12.5 * env.scale)).text_color(c.muted).child(text.summary.clone())));
+    // Answer: the agent's pane ("api/2" → winfer://pane/api/2).
+    let answer = e.place.as_deref().filter(|p| needs && e.kind == EventKind::NeedsInput && p.contains('/') && e.machine().is_none())
+        .map(|p| link(env, format!("eva-{id}"), "Answer".into(), format!("winfer://pane/{p}"), false).text_size(px(12.0)));
+    let time = div().flex_shrink_0().w(px(40.0)).flex().justify_end().font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)]))).child(hhmm(at));
+    let chevron = Icon::new(if show { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.subtle);
+    let head = div().id(SharedString::from(format!("evr-{id}"))).w_full().flex().items_center().gap_3().px_2().py(px(8.0)).rounded(px(9.0)).cursor_pointer()
+        .tab_index(0)
+        .border_1().border_color(transparent_black())
+        .focus_visible(move |d| d.border_color(c.accent))
+        .hover(move |d| d.bg(c.hover))
+        .when(status == RowStatus::Handled && !show, |d| d.opacity(0.55))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(badge(env, e))
-        .child(link(env, format!("evt-{id}"), task.clone(), task_href(&task), true))
-        .child(div().flex_shrink_0().text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child("· report"))
-        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(c.subtle).child(sub))
-        .child(div().flex_1())
-        .when(handled, |d| d.child(div().text_size(px(10.5)).text_color(c.subtle).child("handled")))
-        .child(div().text_size(px(11.0)).text_color(c.subtle).child(hhmm(at)))
-        .child(toggle_chevron(&key, open, toggled, c.subtle));
-    let (body_md, truncated) = if open || matches!(toggled, Some((_, false))) {
-        (e.detail.clone(), false)
-    } else {
-        report_preview(&e.detail, REPORT_PREVIEW_LINES)
-    };
-    let md = TextView::markdown(SharedString::from(format!("cw-evmd-{id}-{open}")), SharedString::from(body_md)).style(md_style(c)).selectable(open).on_link_click({
+        .child(icon)
+        .child(lines)
+        .children(answer)
+        .child(div().flex_shrink_0().flex().items_center().gap_3().text_size(px(12.5 * env.scale)).text_color(c.muted)
+            .child(div().when(needs, |d| d.text_color(c.warning).font_weight(FontWeight::SEMIBOLD)).child(status.label()))
+            .child(time)
+            .child(chevron));
+    let wrap = div().w_full().flex().flex_col().child(head);
+    wrap.when(show, |d| {
+        let body = report_body(e);
+        let body = match env.refs.as_deref() {
+            Some(refs) => super::root::home_nav::link_refs(&body, refs),
+            None => body,
+        };
+        let md = TextView::markdown(SharedString::from(format!("evb-{id}")), SharedString::from(body));
+        let md = link_chips(env, &key, md);
         let view = env.view.clone();
-        move |href, _, _, cx| {
+        let md = md.style(md_style(c)).selectable(true).on_link_click(move |href, _, _, cx| {
             let href = href.to_string();
             let _ = view.update(cx, |_, cx| cx.emit(OpenLink(href)));
-        }
-    });
-    let md = link_chips(env, &key, md);
-    let body = if open {
-        div().pl(px(36.0)).pr_3().pb_2p5().text_size(px(12.5 * env.scale)).line_height(relative(1.55)).text_color(c.muted).child(md)
-    } else {
-        collapsed_report_body(md, truncated, c.raised, env.scale, c.muted, None)
-    };
-    div().w_full().flex().flex_col().rounded_xl().border_1().border_color(c.edge).bg(c.raised).overflow_hidden().text_size(px(12.5 * env.scale))
-        .child(head)
-        .child(if toggled.is_some() { toggle_body(&key, toggled, body) } else { body.into_any_element() })
-        .into_any_element()
+        });
+        let body = div().ml(px(26.0)).mr_2().mt_0p5().mb_1().pl_3().pr_2().py_1p5().border_l_2().border_color(c.border).rounded_r(px(6.0)).bg(c.hover).text_size(px(13.0 * env.scale)).line_height(relative(1.55)).text_color(c.fg).child(md);
+        d.child(toggle_body(&key, toggled, body))
+    }).into_any_element()
 }
 
 /// An app prompt ("The user opened Home …"): a muted divider; hovering shows the full text.
@@ -414,20 +462,17 @@ fn divider(env: &Env, id: &str, e: &HomeEvent) -> AnyElement {
         .into_any_element()
 }
 
-fn one(env: &Env, id: &str, e: &HomeEvent, handled: bool, at: u64) -> AnyElement {
-    if e.is_divider() {
-        divider(env, id, e)
-    } else if e.kind == EventKind::Report {
-        report_card(env, id, e, handled, at)
-    } else {
-        event_row(env, id, e, handled, at)
-    }
+fn one(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, at: u64) -> AnyElement {
+    if e.is_divider() { divider(env, id, e) } else { report_row(env, id, e, handled, latest, at) }
 }
 
 /// An `Events` row: its events one per line, or (3 or more) folded behind a summary row.
 pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize, bool)]) -> AnyElement {
     let c = env.c;
     let mut evs: Vec<(String, HomeEvent, bool, u64)> = Vec::new();
+    // Tasks that have an event after this row: their rows here no longer show their state.
+    let after = entries.last().map_or(items.len(), |(ix, _)| ix + 1);
+    let later: Vec<String> = items.iter().skip(after).filter_map(events_of).flatten().filter_map(|e| e.task).collect();
     for (ix, handled) in entries {
         let Some(item) = items.get(*ix) else { continue };
         let at = if let Item::User { at, .. } = item { *at } else { 0 };
@@ -435,9 +480,14 @@ pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize
             evs.push((format!("{}-{n}", item.key()), e, *handled, at));
         }
     }
-    let lines = |evs: &[(String, HomeEvent, bool, u64)]| evs.iter().map(|(id, e, h, at)| one(env, id, e, *h, *at)).collect::<Vec<_>>();
+    let lines = |evs: &[(String, HomeEvent, bool, u64)]| {
+        evs.iter().enumerate().map(|(n, (id, e, h, at))| {
+            let latest = e.task.as_ref().is_some_and(|t| !later.contains(t) && !evs[n + 1..].iter().any(|(_, next, ..)| next.task.as_ref() == Some(t)));
+            one(env, id, e, *h, latest, *at)
+        }).collect::<Vec<_>>()
+    };
     let counted = evs.iter().filter(|(_, e, ..)| !e.is_divider()).count();
-    let wrap = div().w_full().flex().flex_col().gap(px(3.0)).py_1();
+    let wrap = div().w_full().flex().flex_col().gap(px(2.0)).py_1();
     if counted < FOLD {
         return enter(env, key, wrap.children(lines(&evs)));
     }
@@ -468,11 +518,7 @@ pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui_kit's `test` attribute would shadow the std one.
-    use super::{
-        Cell, DisplayRow, HomeEvent, Item, REPORT_PREVIEW_LINES, Rc, collapsed_report_body, fold, home_event, md_style, report_has_more_content, report_preview, summary,
-    };
-    use gpui_kit::component::text::TextView;
-    use gpui_kit::{Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, px};
+    use super::{DisplayRow, HomeEvent, Item, Rc, RowStatus, fold, home_event, report_body, report_summary, row_status, row_text, summary};
 
     fn user(k: &str, text: &str) -> Item {
         Item::User { key: k.into(), text: text.into(), at: 1, images: Vec::new() }
@@ -485,6 +531,16 @@ mod tests {
     }
     fn rows(items: &[Item]) -> Vec<DisplayRow> {
         fold(items, super::super::code_view::build_display_rows(items, false, true))
+    }
+
+    #[test]
+    fn change_cards_follow_their_turn() {
+        let items = [user("u0", "[winfer] Task 1 · a/1 (c) finished."), said("t0", "done"), user("u1", "thanks"), said("t1", "sure")];
+        let card = |anchor: &str| Rc::new(winfer_core::change_summary::ChangeCard { id: anchor.into(), anchor: anchor.into(), ..Default::default() });
+        let out = super::place_changes(&items, rows(&items), &[card("Task 1 · a/1 (c) finished."), card("gone")]);
+        let at = out.iter().position(|r| matches!(r, DisplayRow::Changes { .. })).expect("placed");
+        assert_eq!(out.iter().filter(|r| matches!(r, DisplayRow::Changes { .. })).count(), 1);
+        assert_eq!(out[at + 1], DisplayRow::Item(2));
     }
 
     #[test]
@@ -534,82 +590,37 @@ mod tests {
     }
 
     #[test]
-    fn report_preview_preserves_markdown_blocks_and_tracks_truncation() {
-        let short = "\n\nAll tests passed.\n\n";
-        assert_eq!(report_preview(short, REPORT_PREVIEW_LINES), ("All tests passed.".into(), false));
-
-        let with_table = "Summary.\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |";
-        let (preview, truncated) = report_preview(with_table, REPORT_PREVIEW_LINES);
-        assert!(!truncated);
-        assert_eq!(preview, with_table);
-
-        let long = (1..=10).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
-        let (preview, truncated) = report_preview(&long, REPORT_PREVIEW_LINES);
-        assert!(truncated);
-        assert_eq!(preview.lines().count(), REPORT_PREVIEW_LINES);
+    fn rows_summarize_reports_as_plain_text() {
+        assert_eq!(report_summary("## Result\n\n**All** `tests` pass, e.g. the [log](x). Next: merge."), "All tests pass, e.g. the log.");
+        assert_eq!(report_summary("# Only a heading"), "Only a heading");
+        let e = home_event::parse("[winfer] Task 2 (web): ## Page mockups ready\n\nApprove the screens. Then more.").unwrap();
+        let text = row_text(&e, None);
+        assert_eq!((text.title.as_str(), text.place.as_deref(), text.summary.as_str()), ("Page mockups ready", Some("web"), "Approve the screens."));
+        let one = home_event::parse("[winfer] Task 2 (web): Model fixed. Both tests pass.").unwrap();
+        let text = row_text(&one, None);
+        assert_eq!((text.title.as_str(), text.summary.as_str()), ("Model fixed", "Both tests pass."));
     }
 
     #[test]
-    fn report_fade_decision_covers_all_states() {
-        // Short report that fits cleanly inside the collapsed box.
-        assert!(!report_has_more_content(false, false, Some(px(40.0)), px(64.0)));
-        assert!(!report_has_more_content(false, false, Some(px(64.4)), px(64.0)));
-        assert!(!report_has_more_content(false, false, None, px(64.0)));
-
-        // Multi-line truncated report always fades when collapsed.
-        assert!(report_has_more_content(false, true, Some(px(40.0)), px(64.0)));
-        assert!(report_has_more_content(false, true, None, px(64.0)));
-
-        // Visually overflowing report (not line-truncated, but laid-out height exceeds 64px).
-        assert!(report_has_more_content(false, false, Some(px(96.0)), px(64.0)));
-
-        // Expanded report never fades, regardless of truncation or overflow.
-        assert!(!report_has_more_content(true, true, Some(px(200.0)), px(64.0)));
-        assert!(!report_has_more_content(true, false, Some(px(200.0)), px(64.0)));
+    fn row_status_follows_the_task_only_for_its_latest_event() {
+        let report = home_event::parse("[winfer] Task 2 (web): Done.").unwrap();
+        assert_eq!(row_status(&report, false, true, Some(RowStatus::Running)), RowStatus::Running);
+        assert_eq!(row_status(&report, true, true, Some(RowStatus::Running)), RowStatus::Handled);
+        assert_eq!(row_status(&report, true, true, Some(RowStatus::NeedsYou)), RowStatus::NeedsYou);
+        assert_eq!(row_status(&report, false, false, Some(RowStatus::NeedsYou)), RowStatus::Ready);
+        let error = home_event::parse("[winfer] a:1 (c) hit an error.").unwrap();
+        assert_eq!(row_status(&error, false, false, None), RowStatus::Failed);
     }
 
-    struct ReportPreviewHarness {
-        detail: String,
-        fade_shown: Rc<Cell<Option<bool>>>,
-    }
-
-    impl Render for ReportPreviewHarness {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let c = crate::theme::colors("dark");
-            let (body_md, truncated) = report_preview(&self.detail, REPORT_PREVIEW_LINES);
-            let md = TextView::markdown(SharedString::from("test-report-md"), SharedString::from(body_md)).style(md_style(c));
-            div().w(px(360.0)).child(collapsed_report_body(md, truncated, c.raised, 1.0, c.muted, Some(self.fade_shown.clone())))
-        }
-    }
-
-    #[gpui_kit::test]
-    fn collapsed_report_measures_real_overflow_in_gpui(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(gpui_kit::init);
-        let run = |cx: &mut gpui_kit::TestAppContext, detail: &str| {
-            let fade_shown = Rc::new(Cell::new(None));
-            let (_, vcx) = cx.add_window_view(|_, _| ReportPreviewHarness { detail: detail.into(), fade_shown: fade_shown.clone() });
-            for _ in 0..3 {
-                vcx.run_until_parked();
-                vcx.update(|window, cx| {
-                    let _ = window.draw(cx);
-                });
-            }
-            fade_shown.get().expect("fade overlay painted")
-        };
-
-        // Short single-line report fits inside 64px -> no fade.
-        assert!(!run(cx, "Done — all checks passed."));
-
-        // Visually overflowing markdown table (<= REPORT_PREVIEW_LINES, so not truncated) -> fade shown.
-        let table = "Summary:\n\n| Crate | Status |\n| --- | --- |\n| winfer-app | ok |\n| gpui-kit | ok |";
-        assert!(run(cx, table));
-
-        // Long wrapping single paragraph (1 line, not truncated) -> fade shown.
-        let wrapping = "This single paragraph is long enough that it wraps across many visual lines inside the 360px card container and therefore exceeds the 64px collapsed preview height even though it is only one source line.";
-        assert!(run(cx, wrapping));
-
-        // Multi-line truncated report -> fade shown.
-        let many_lines = (1..=12).map(|i| format!("- item {i}")).collect::<Vec<_>>().join("\n");
-        assert!(run(cx, &many_lines));
+    #[test]
+    fn report_body_per_kind() {
+        let report = home_event::parse("[winfer] Task 2 (web): Done.\n\n- one\n- two").unwrap();
+        assert!(report_body(&report).contains("- one"));
+        let empty = HomeEvent { detail: "  ".into(), ..report.clone() };
+        assert_eq!(report_body(&empty), empty.raw.strip_prefix(home_event::PREFIX).unwrap_or(&empty.raw));
+        let info = home_event::parse("[winfer] Reminder: stand up").unwrap();
+        assert_eq!(report_body(&info), "Reminder: stand up");
+        let bg = HomeEvent { kind: super::EventKind::BgExit, detail: "line".into(), ..report };
+        assert!(report_body(&bg).ends_with("````text\nline\n````"));
     }
 }

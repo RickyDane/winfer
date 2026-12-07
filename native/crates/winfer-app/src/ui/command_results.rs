@@ -170,11 +170,12 @@ impl Root {
         let s = self.state.read(cx);
         let Some(ws) = s.workspaces.iter().find(|w| w.panes.iter().any(|p| p.id == id)) else { return format!("pane {id}") };
         let pane = ws.panes.iter().find(|p| p.id == id).unwrap();
-        let mut order: Vec<String> = ws.layout.as_ref().map(leaves).unwrap_or_default();
-        let archived: Vec<String> = ws.panes.iter().filter(|p| p.archived && !order.contains(&p.id)).map(|p| p.id.clone()).collect();
-        order.extend(archived);
+        let order = ws.ordered_pane_ids();
         let n = order.iter().position(|x| x == id).map_or_else(|| "?".to_string(), |i| (i + 1).to_string());
         let mut label = format!("pane {n} ({})", s.provider_name(&pane.provider));
+        if pane.headless && !pane.archived {
+            label.push_str(", sub-agent");
+        }
         if pane.archived {
             label.push_str(", archived");
         }
@@ -187,7 +188,7 @@ impl Root {
     /// Why a target named no pane.
     fn pane_missing(&self, target: &PaneRef, cx: &App) -> String {
         let s = self.state.read(cx);
-        let shown = s.active().and_then(|w| w.layout.as_ref()).map(leaves).unwrap_or_default().len();
+        let shown = s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).count()).unwrap_or(0);
         match target {
             PaneRef::Focused => "No pane is focused: say which pane (its number).".to_string(),
             PaneRef::Index(n) if shown == 0 => format!("There's no pane {n}: the workspace has no panes."),
@@ -304,6 +305,7 @@ impl Root {
         self.update_state(cx, |s| {
             if let Some(p) = s.pane_mut(id) {
                 p.model = choice.spec.clone();
+                p.current_model = None;
                 if !matches!(how, CliSwitch::Type(_)) {
                     p.resume = true;
                     p.prompt = None;
@@ -435,8 +437,7 @@ impl Root {
         let s = self.state.read(cx);
         if let (PaneRef::Index(n), false) = (target, s.view() == View::Archive) {
             let ws = s.active().ok_or("There's no workspace open.")?;
-            let mut order: Vec<String> = ws.layout.as_ref().map(leaves).unwrap_or_default();
-            order.extend(ws.panes.iter().filter(|p| p.archived).map(|p| p.id.clone()));
+            let order = ws.ordered_pane_ids();
             return order.get(n.wrapping_sub(1)).and_then(|id| s.pane(id)).cloned().ok_or_else(|| format!("There's no pane {n}: the workspace has {} (archived ones count after the others).", plural(order.len(), "pane")));
         }
         self.target_pane(target, cx)
@@ -496,6 +497,9 @@ impl Root {
                     return Err(format!("{} is archived: restore it first.", capital(&label)));
                 }
                 self.execute(C::Zoom(PaneRef::Id(p.id.clone())), window, cx);
+                if self.state.read(cx).pane(&p.id).is_some_and(|x| x.headless) {
+                    return Ok(format!("Opened {label} in Home."));
+                }
                 Ok(if self.zoomed(cx).as_deref() == Some(p.id.as_str()) { format!("Zoomed {label} to fill the workspace.") } else { format!("Unzoomed {label}: every pane shows again.") })
             }),
             C::Archive { target, restore } => self.archive_target(&target, cx).and_then(|p| {
@@ -549,7 +553,7 @@ impl Root {
                 }
             },
             C::WorkspaceSwitchIndex(n) => {
-                let local: Vec<(String, String)> = self.state.read(cx).workspaces.iter().filter(|w| w.remote.is_none()).map(|w| (w.id.clone(), w.name.clone())).collect();
+                let local: Vec<(String, String)> = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| (w.id.clone(), w.name.clone())).collect();
                 match local.get(n.wrapping_sub(1)) {
                     Some((id, _)) => return self.execute_checked(C::WorkspaceSwitch(id.clone()), window, cx),
                     None => Err(format!("There's no workspace {n}: {}.", local.iter().enumerate().map(|(i, (_, name))| format!("{} {name}", i + 1)).collect::<Vec<_>>().join(", "))),
@@ -569,6 +573,10 @@ impl Root {
             C::WorkspaceCreate => {
                 self.execute(C::WorkspaceCreate, window, cx);
                 Ok("Not created yet: winfer opened a folder picker, and the workspace is created once the user picks a folder.".into())
+            }
+            C::NewThread { workspace_id } => {
+                self.execute(C::NewThread { workspace_id }, window, cx);
+                Ok("Opened the New Thread dialog.".into())
             }
             C::Interrupt(target) => self.target_pane(&target, cx).and_then(|p| self.interrupt_pane(&p.id, cx)),
             C::InterruptAll => {
@@ -722,12 +730,7 @@ impl Root {
         let count = count.max(1);
         self.execute(Command::Spawn { provider: Some(id.clone()), count, prompt: prompt.clone(), worktree, model: choice.as_ref().and_then(|c| c.spec.clone()) }, window, cx);
         let s = self.state.read(cx);
-        let order: Vec<String> = s.workspaces.iter().find(|w| w.id == ws.id).map(|w| {
-            let mut o = w.layout.as_ref().map(leaves).unwrap_or_default();
-            let rest: Vec<String> = w.panes.iter().map(|p| p.id.clone()).filter(|x| !o.contains(x)).collect();
-            o.extend(rest);
-            o
-        }).unwrap_or_default();
+        let order: Vec<String> = s.workspaces.iter().find(|w| w.id == ws.id).map(|w| w.ordered_pane_ids()).unwrap_or_default();
         let new: Vec<String> = order.into_iter().filter(|x| !before.contains(x)).collect();
         if new.is_empty() {
             return Err(format!("winfer didn't start {}.", p.name));
@@ -777,8 +780,7 @@ impl Root {
     pub(in crate::ui) fn broadcast_targets(&self, cx: &App) -> Vec<String> {
         let s = self.state.read(cx);
         let Some(w) = s.active() else { return Vec::new() };
-        let order = w.layout.as_ref().map(leaves).unwrap_or_default();
-        order.into_iter().filter(|id| w.panes.iter().any(|p| p.id == *id && !p.archived && p.provider != "shell")).collect()
+        w.ordered_panes().into_iter().filter(|p| !p.archived && p.provider != "shell").map(|p| p.id.clone()).collect()
     }
 
     fn editor_checked(&mut self, target: Option<PaneRef>, editor: Option<String>, cx: &mut Context<Self>) -> Checked {

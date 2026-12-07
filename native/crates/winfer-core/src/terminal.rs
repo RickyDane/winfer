@@ -35,6 +35,10 @@ pub enum Event {
     SpawnFailed(String),
     Worktree { pane_id: String, info: Option<crate::model::WorktreeInfo> },
     StartingProcess(String),
+    /// Progress update for a pane's initial worktree/agent setup.
+    Setup { pane_id: String, setup: crate::setup::ThreadSetup },
+    /// Safe cancel/retry cleanup removed a half-made worktree; restores `cwd` and clears `worktree`.
+    SetupClearedWorktree { pane_id: String, cwd: String },
     Backend(String, serde_json::Value),
     OpenLink { pane_id: String, link: Link, editor: bool },
 }
@@ -686,20 +690,87 @@ pub fn on_exit(pane_id: &str, code: u32, pid: Option<u32>) -> bool {
 pub struct SpawnSettings {
     pub auto_approve: bool,
     pub system_prompt: String,
-    pub lean: bool,
     pub hidden_tools: Vec<String>,
+    pub setup_script: Option<String>,
 }
 
 impl SpawnSettings {
     pub fn of(state: &crate::model::AppState, pane: &Pane) -> Self {
+        // Standalone "No project" chores run directly in `~` without worktree isolation:
+        // never inherit global `auto_approve` flags (`--dangerously-skip-permissions`, `--yolo`).
+        let no_project = pane.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID;
         Self {
-            auto_approve: state.auto_approve.contains(&pane.provider),
+            auto_approve: !no_project && state.auto_approve.contains(&pane.provider),
             system_prompt: state.system_prompt_of(),
-            // Codex CLI panes follow Settings → WinferCode → Lean setup → Codex.
-            lean: pane.provider == "codex" && winfer_backend::harness::config::Config::load().lean_codex,
             hidden_tools: state.hidden_tools(),
+            setup_script: state.workspace_setup_script(&pane.workspace_id),
         }
     }
+}
+
+struct SetupRunHandle {
+    token: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+static SETUP_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+static SETUP_RUNS: LazyLock<Mutex<HashMap<String, SetupRunHandle>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn begin_setup_run(pane_id: &str) -> (u64, Arc<AtomicBool>) {
+    let token = SETUP_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut map = SETUP_RUNS.lock();
+    if let Some(prev) = map.insert(pane_id.to_string(), SetupRunHandle { token, cancel: cancel.clone() }) {
+        prev.cancel.store(true, Ordering::Release);
+    }
+    (token, cancel)
+}
+
+fn finish_setup_run(pane_id: &str, token: u64) {
+    let mut map = SETUP_RUNS.lock();
+    if map.get(pane_id).is_some_and(|h| h.token == token) {
+        map.remove(pane_id);
+    }
+}
+
+/// Signals an in-flight setup run for `pane_id` to abort. Returns `true` if a live run was signalled.
+pub fn cancel_setup(pane_id: &str) -> bool {
+    let map = SETUP_RUNS.lock();
+    if let Some(handle) = map.get(pane_id) {
+        handle.cancel.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// Cancels setup for `pane_id`. If a setup task is currently running, signals it so it aborts and
+/// runs safe cleanup itself; otherwise runs safe cleanup off the UI thread for the failed/interrupted setup.
+pub fn cancel_and_cleanup_setup(pane_id: String, mut setup: crate::setup::ThreadSetup, events: Events) {
+    if cancel_setup(&pane_id) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let note = cleanup_on_abort(&pane_id, &mut setup, &events).await;
+        setup.mark_cancelled(note, crate::setup::now_ms());
+        let _ = events.try_send(Event::Setup { pane_id, setup });
+    });
+}
+
+/// Retries a failed, interrupted, or cancelled setup (or skips the failed step when `start_anyway`
+/// is true and safe). Always runs off the UI thread.
+pub fn retry_setup(
+    session: Arc<Session>,
+    pane: Pane,
+    settings: SpawnSettings,
+    existing: crate::setup::ThreadSetup,
+    start_anyway: bool,
+    events: Events,
+) {
+    session.exited.store(false, Ordering::Relaxed);
+    session.ready.store(false, Ordering::Release);
+    session.spawned.store(true, Ordering::Release);
+    run_setup_pipeline(session, pane, settings, Some(existing), Some(start_anyway), events);
 }
 
 /// Gives an agent pane its worktree, then starts its process. Runs off the UI thread.
@@ -717,62 +788,507 @@ pub fn spawn(session: Arc<Session>, pane: Pane, settings: SpawnSettings, events:
         let _ = settings;
         return;
     }
+    run_setup_pipeline(session, pane, settings, None, None, events);
+}
+
+fn emit_setup(events: &Events, pane_id: &str, setup: &Option<crate::setup::ThreadSetup>) {
+    if let Some(s) = setup {
+        let _ = events.try_send(Event::Setup { pane_id: pane_id.to_string(), setup: s.clone() });
+    }
+}
+
+async fn cleanup_on_abort(pane_id: &str, setup: &mut crate::setup::ThreadSetup, events: &Events) -> Option<String> {
+    let created = setup.created.clone()?;
+    let created_repo = created.repo.clone();
+    let created_branch = created.created_branch;
+    let app = backend::app().clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let wt_dir = winfer_backend::worktree::worktrees_dir_for(&app)?;
+        Ok::<_, String>(crate::setup::cleanup_created(&wt_dir, &created))
+    })
+    .await;
+    match res {
+        Ok(Ok(rep)) => {
+            if rep.removed_worktree {
+                let restore_cwd = setup.source_cwd.clone().unwrap_or(created_repo);
+                let _ = events.try_send(Event::SetupClearedWorktree {
+                    pane_id: pane_id.to_string(),
+                    cwd: restore_cwd,
+                });
+            }
+            if rep.removed_worktree && (rep.removed_branch || !created_branch) {
+                setup.created = None;
+            } else if let Some(c) = setup.created.as_mut() {
+                if rep.removed_worktree {
+                    c.created_worktree = false;
+                }
+                if rep.removed_branch {
+                    c.created_branch = false;
+                }
+            }
+            rep.summary()
+        }
+        Ok(Err(e)) => Some(format!("Cleanup warning: {e}")),
+        Err(e) => Some(format!("Cleanup warning: {e}")),
+    }
+}
+
+fn run_setup_pipeline(
+    session: Arc<Session>,
+    mut pane: Pane,
+    settings: SpawnSettings,
+    existing: Option<crate::setup::ThreadSetup>,
+    retry_start_anyway: Option<bool>,
+    events: Events,
+) {
+    let id = pane.id.clone();
+    let (token, cancel) = begin_setup_run(&id);
+
     tauri::async_runtime::spawn(async move {
-        let id = pane.id.clone();
-        let mut pane = pane;
-        if pane.wants_worktree && pane.worktree.is_none() {
-            let required = pane.race_id.is_some();
-            // Named after its task, else its first prompt, else its workspace (the pane's title).
-            // A local-only pane's branch (any agent can list it) isn't named after its prompt.
-            let work = pane.task_goal.clone().or_else(|| pane.prompt.clone()).filter(|_| !pane.local_only);
-            let created = winfer_backend::worktree::worktree_create_named(backend::app().clone(), pane.cwd.clone(), work, pane.title.clone()).await;
-            let info = created.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())).map(|v| serde_json::from_value::<Option<crate::model::WorktreeInfo>>(v).unwrap_or(None));
-            match info {
-                Ok(Some(info)) => {
-                    if let Some(h) = crate::hooks::get() {
-                        h.worktree_created(&pane.provider);
-                    }
-                    session.write_note(&format!("\x1b[2mworktree {} (from {}) at {}\x1b[0m\r\n", info.branch, info.base, info.path));
-                    pane.cwd = info.path.clone();
-                    let _ = events.try_send(Event::Worktree { pane_id: id.clone(), info: Some(info) });
+        use crate::setup::{CreatedWorktree, ScriptOutcome, SetupKind, SetupStepId, ThreadSetup, now_ms};
+        use winfer_backend::worktree::{CheckoutOutcome, FetchBaseOutcome, SubmodulesOutcome};
+
+        let mut setup: Option<ThreadSetup>;
+        let start_step: SetupStepId;
+
+        if let Some(mut prev) = existing {
+            let start_anyway = retry_start_anyway.unwrap_or(false);
+            if start_anyway {
+                let Some(failed) = prev.can_start_anyway() else {
+                    finish_setup_run(&id, token);
+                    return;
+                };
+                let skip_out = match failed {
+                    SetupStepId::FetchBase => "Skipped after failure; using local base branch.",
+                    _ => "Skipped after failure.",
+                };
+                prev.skip_step(failed, "skipped", Some(skip_out));
+                if failed == SetupStepId::FetchBase {
+                    prev.start_ref = None;
                 }
-                Ok(None) => {
+                let Some(next) = failed.next_worktree_step() else {
+                    finish_setup_run(&id, token);
+                    return;
+                };
+                prev.prepare_retry(next, now_ms());
+                start_step = next;
+                setup = Some(prev);
+            } else {
+                // Check worktree existence off the UI thread before deciding safe resume step.
+                let wt_path = prev.created.as_ref().map(|c| c.path.clone()).or_else(|| pane.worktree.as_ref().map(|w| w.path.clone()));
+                let wt_exists = match wt_path {
+                    Some(p) => tauri::async_runtime::spawn_blocking(move || {
+                        let path = std::path::Path::new(&p);
+                        path.is_dir() && path.join(".git").exists()
+                    })
+                    .await
+                    .unwrap_or(false),
+                    None => false,
+                };
+                let plan = prev.retry_plan(wt_exists);
+                if plan.needs_cleanup() {
+                    let _ = cleanup_on_abort(&id, &mut prev, &events).await;
+                    if let Some(src) = prev.source_cwd.clone() {
+                        pane.cwd = src;
+                    }
+                } else if wt_exists
+                    && let Some(wt) = prev.created.as_ref()
+                {
+                    pane.cwd = wt.path.clone();
+                }
+                start_step = plan.start_step();
+                prev.prepare_retry(start_step, now_ms());
+                setup = Some(prev);
+            }
+            emit_setup(&events, &id, &setup);
+        } else if pane.wants_worktree && pane.worktree.is_none() {
+            setup = Some(ThreadSetup::new_worktree(&pane.cwd, now_ms()));
+            start_step = SetupStepId::FetchBase;
+            emit_setup(&events, &id, &setup);
+        } else if !pane.resume {
+            setup = Some(ThreadSetup::new_direct(&pane.cwd, now_ms()));
+            start_step = SetupStepId::StartAgent;
+            emit_setup(&events, &id, &setup);
+        } else {
+            setup = None;
+            start_step = SetupStepId::StartAgent;
+        }
+
+        let source_cwd = setup
+            .as_ref()
+            .and_then(|s| s.source_cwd.clone())
+            .unwrap_or_else(|| pane.cwd.clone());
+
+        let is_worktree_flow = setup.as_ref().is_some_and(|s| s.kind == SetupKind::Worktree);
+        let mut skip_worktree_steps = !is_worktree_flow;
+
+        // ---- Step 1: Fetch base branch ----
+        if !skip_worktree_steps && start_step.order() <= SetupStepId::FetchBase.order() {
+            if let Some(s) = setup.as_mut() {
+                s.start_step(SetupStepId::FetchBase, now_ms());
+            }
+            emit_setup(&events, &id, &setup);
+
+            let dir = winfer_backend::pty::resolve_cwd(Some(&source_cwd));
+            let c = cancel.clone();
+            let fetched = tauri::async_runtime::spawn_blocking(move || {
+                winfer_backend::worktree::fetch_base_for_worktree(&dir, &c)
+            })
+            .await;
+
+            match fetched {
+                Ok(FetchBaseOutcome::NotAGitRepo) => {
                     let _ = events.try_send(Event::Worktree { pane_id: id.clone(), info: None });
-                    if required {
-                        session.write_note(&format!("\x1b[31m{} isn't a git repository. Races and A/B tests need a worktree per agent, so this agent wasn't started.\x1b[0m\r\n", pane.cwd));
-                        session.exited.store(true, Ordering::Relaxed);
-                        let _ = events.try_send(Event::SpawnFailed(id));
+                    if pane.race_id.is_some() {
+                        let msg = format!("{} isn't a git repository. Races and A/B tests need a worktree per agent, so this agent wasn't started.", pane.cwd);
+                        session.write_note(&format!("\x1b[31m{msg}\x1b[0m\r\n"));
+                        if let Some(s) = setup.as_mut() {
+                            s.fail_step(SetupStepId::FetchBase, msg, now_ms(), None);
+                        }
+                        emit_setup(&events, &id, &setup);
+                        let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                        finish_setup_run(&id, token);
                         return;
                     }
-                }
-                Err(err) => {
-                    let _ = events.try_send(Event::Worktree { pane_id: id.clone(), info: None });
-                    if required {
-                        session.write_note(&format!("\x1b[31mCouldn't create a worktree, so this agent wasn't started (races and A/B tests need one per agent): {err}\x1b[0m\r\n"));
-                        session.exited.store(true, Ordering::Relaxed);
-                        let _ = events.try_send(Event::SpawnFailed(id));
-                        return;
+                    if let Some(s) = setup.as_mut() {
+                        s.skip_step(SetupStepId::FetchBase, "skipped", Some("Not a git repository; using folder directly."));
+                        s.skip_step(SetupStepId::CheckoutFiles, "skipped", None);
+                        s.skip_step(SetupStepId::InitSubmodules, "none", None);
+                        s.skip_step(SetupStepId::RunSetupScript, "skipped", None);
+                        s.kind = SetupKind::Direct;
                     }
-                    session.write_note(&format!("\x1b[33mCouldn't create a worktree, starting in {}: {err}\x1b[0m\r\n", pane.cwd));
+                    emit_setup(&events, &id, &setup);
+                    skip_worktree_steps = true;
+                }
+                Ok(FetchBaseOutcome::Skipped { start_ref, output, .. }) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.start_ref = Some(start_ref);
+                        s.skip_step(SetupStepId::FetchBase, "skipped", Some(&output));
+                    }
+                    emit_setup(&events, &id, &setup);
+                }
+                Ok(FetchBaseOutcome::Fetched { start_ref, output, .. }) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.start_ref = Some(start_ref);
+                        s.complete_step(SetupStepId::FetchBase, now_ms(), Some(&output));
+                    }
+                    emit_setup(&events, &id, &setup);
+                }
+                Ok(FetchBaseOutcome::Failed { error, output, .. }) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.fail_step(SetupStepId::FetchBase, &error, now_ms(), Some(&output));
+                    }
+                    emit_setup(&events, &id, &setup);
+                    let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                    finish_setup_run(&id, token);
+                    return;
+                }
+                Ok(FetchBaseOutcome::Cancelled) => {
+                    if let Some(s) = setup.as_mut() {
+                        let note = cleanup_on_abort(&id, s, &events).await;
+                        s.mark_cancelled(note, now_ms());
+                    }
+                    emit_setup(&events, &id, &setup);
+                    finish_setup_run(&id, token);
+                    return;
+                }
+                Err(e) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.fail_step(SetupStepId::FetchBase, format!("Fetch task failed: {e}"), now_ms(), None);
+                    }
+                    emit_setup(&events, &id, &setup);
+                    let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                    finish_setup_run(&id, token);
+                    return;
                 }
             }
         }
+
+        // ---- Step 2: Check out files ----
+        if !skip_worktree_steps && start_step.order() <= SetupStepId::CheckoutFiles.order() {
+            if let Some(s) = setup.as_mut() {
+                s.start_step(SetupStepId::CheckoutFiles, now_ms());
+            }
+            emit_setup(&events, &id, &setup);
+
+            let app = backend::app().clone();
+            let dir = winfer_backend::pty::resolve_cwd(Some(&source_cwd));
+            let work = pane.task_goal.clone().or_else(|| pane.prompt.clone()).filter(|_| !pane.local_only);
+            let title = pane.title.clone();
+            let start_ref = setup.as_ref().and_then(|s| s.start_ref.clone());
+            let c = cancel.clone();
+
+            let checked = tauri::async_runtime::spawn_blocking(move || {
+                let wt_dir = match winfer_backend::worktree::worktrees_dir_for(&app) {
+                    Ok(d) => d,
+                    Err(e) => return CheckoutOutcome::Failed { error: e, output: String::new(), partial: None },
+                };
+                winfer_backend::worktree::checkout_worktree_named_from(
+                    &wt_dir,
+                    &dir,
+                    work.as_deref(),
+                    &title,
+                    start_ref.as_deref(),
+                    &c,
+                )
+            })
+            .await;
+
+            match checked {
+                Ok(CheckoutOutcome::NotAGitRepo) => {
+                    let _ = events.try_send(Event::Worktree { pane_id: id.clone(), info: None });
+                    if pane.race_id.is_some() {
+                        let msg = format!("{} isn't a git repository. Races and A/B tests need a worktree per agent, so this agent wasn't started.", pane.cwd);
+                        session.write_note(&format!("\x1b[31m{msg}\x1b[0m\r\n"));
+                        if let Some(s) = setup.as_mut() {
+                            s.fail_step(SetupStepId::CheckoutFiles, msg, now_ms(), None);
+                        }
+                        emit_setup(&events, &id, &setup);
+                        let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                        finish_setup_run(&id, token);
+                        return;
+                    }
+                    if let Some(s) = setup.as_mut() {
+                        s.skip_step(SetupStepId::CheckoutFiles, "skipped", Some("Not a git repository; using folder directly."));
+                        s.skip_step(SetupStepId::InitSubmodules, "none", None);
+                        s.skip_step(SetupStepId::RunSetupScript, "skipped", None);
+                        s.kind = SetupKind::Direct;
+                    }
+                    emit_setup(&events, &id, &setup);
+                    skip_worktree_steps = true;
+                }
+                Ok(CheckoutOutcome::Created { info, initial_head, output }) => {
+                    let core_info = crate::model::WorktreeInfo {
+                        repo: info.repo.clone(),
+                        path: info.path.clone(),
+                        branch: info.branch.clone(),
+                        base: info.base.clone(),
+                    };
+                    if let Some(h) = crate::hooks::get() {
+                        h.worktree_created(&pane.provider);
+                    }
+                    session.write_note(&format!("\x1b[2mworktree {} (from {}) at {}\x1b[0m\r\n", core_info.branch, core_info.base, core_info.path));
+                    pane.cwd = core_info.path.clone();
+                    let _ = events.try_send(Event::Worktree { pane_id: id.clone(), info: Some(core_info) });
+                    if let Some(s) = setup.as_mut() {
+                        s.created = Some(CreatedWorktree {
+                            repo: info.repo,
+                            path: info.path,
+                            branch: info.branch,
+                            base: info.base,
+                            initial_head,
+                            created_branch: true,
+                            created_worktree: true,
+                        });
+                        s.complete_step(SetupStepId::CheckoutFiles, now_ms(), Some(&output));
+                    }
+                    emit_setup(&events, &id, &setup);
+                }
+                Ok(CheckoutOutcome::Failed { error, output, partial }) => {
+                    if let Some(s) = setup.as_mut() {
+                        if let Some(p) = partial {
+                            s.created = Some(CreatedWorktree {
+                                repo: p.repo,
+                                path: p.path,
+                                branch: p.branch,
+                                base: p.base,
+                                initial_head: None,
+                                created_branch: p.created_branch,
+                                created_worktree: p.created_worktree,
+                            });
+                        }
+                        s.fail_step(SetupStepId::CheckoutFiles, &error, now_ms(), Some(&output));
+                    }
+                    emit_setup(&events, &id, &setup);
+                    let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                    finish_setup_run(&id, token);
+                    return;
+                }
+                Ok(CheckoutOutcome::Cancelled { partial }) => {
+                    if let Some(s) = setup.as_mut() {
+                        if let Some(p) = partial {
+                            s.created = Some(CreatedWorktree {
+                                repo: p.repo,
+                                path: p.path,
+                                branch: p.branch,
+                                base: p.base,
+                                initial_head: None,
+                                created_branch: p.created_branch,
+                                created_worktree: p.created_worktree,
+                            });
+                        }
+                        let note = cleanup_on_abort(&id, s, &events).await;
+                        s.mark_cancelled(note, now_ms());
+                    }
+                    emit_setup(&events, &id, &setup);
+                    finish_setup_run(&id, token);
+                    return;
+                }
+                Err(e) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.fail_step(SetupStepId::CheckoutFiles, format!("Checkout task failed: {e}"), now_ms(), None);
+                    }
+                    emit_setup(&events, &id, &setup);
+                    let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                    finish_setup_run(&id, token);
+                    return;
+                }
+            }
+        }
+
+        // ---- Step 3: Init submodules ----
+        if !skip_worktree_steps && start_step.order() <= SetupStepId::InitSubmodules.order() {
+            if let Some(s) = setup.as_mut() {
+                s.start_step(SetupStepId::InitSubmodules, now_ms());
+            }
+            emit_setup(&events, &id, &setup);
+
+            let wt_dir = std::path::PathBuf::from(&pane.cwd);
+            let c = cancel.clone();
+            let subs = tauri::async_runtime::spawn_blocking(move || {
+                winfer_backend::worktree::init_submodules_in(&wt_dir, &c)
+            })
+            .await;
+
+            match subs {
+                Ok(SubmodulesOutcome::None) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.skip_step(SetupStepId::InitSubmodules, "none", None);
+                    }
+                    emit_setup(&events, &id, &setup);
+                }
+                Ok(SubmodulesOutcome::Done { output }) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.complete_step(SetupStepId::InitSubmodules, now_ms(), Some(&output));
+                    }
+                    emit_setup(&events, &id, &setup);
+                }
+                Ok(SubmodulesOutcome::Failed { error, output }) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.fail_step(SetupStepId::InitSubmodules, &error, now_ms(), Some(&output));
+                    }
+                    emit_setup(&events, &id, &setup);
+                    let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                    finish_setup_run(&id, token);
+                    return;
+                }
+                Ok(SubmodulesOutcome::Cancelled) => {
+                    if let Some(s) = setup.as_mut() {
+                        let note = cleanup_on_abort(&id, s, &events).await;
+                        s.mark_cancelled(note, now_ms());
+                    }
+                    emit_setup(&events, &id, &setup);
+                    finish_setup_run(&id, token);
+                    return;
+                }
+                Err(e) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.fail_step(SetupStepId::InitSubmodules, format!("Submodules task failed: {e}"), now_ms(), None);
+                    }
+                    emit_setup(&events, &id, &setup);
+                    let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                    finish_setup_run(&id, token);
+                    return;
+                }
+            }
+        }
+
+        // ---- Step 4: Run setup script ----
+        if !skip_worktree_steps && start_step.order() <= SetupStepId::RunSetupScript.order() {
+            if let Some(s) = setup.as_mut() {
+                s.start_step(SetupStepId::RunSetupScript, now_ms());
+            }
+            emit_setup(&events, &id, &setup);
+
+            let wt_dir = std::path::PathBuf::from(&pane.cwd);
+            let created = setup.as_ref().and_then(|s| s.created.clone());
+            let configured = settings.setup_script.clone();
+            let c = cancel.clone();
+            let script = tauri::async_runtime::spawn_blocking(move || {
+                crate::setup::run_setup_script(&wt_dir, created.as_ref(), configured.as_deref(), &c)
+            })
+            .await;
+
+            match script {
+                Ok(ScriptOutcome::Skipped) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.skip_step(SetupStepId::RunSetupScript, "skipped", None);
+                    }
+                    emit_setup(&events, &id, &setup);
+                }
+                Ok(ScriptOutcome::Done { output }) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.complete_step(SetupStepId::RunSetupScript, now_ms(), Some(&output));
+                    }
+                    emit_setup(&events, &id, &setup);
+                }
+                Ok(ScriptOutcome::Failed { error, output }) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.fail_step(SetupStepId::RunSetupScript, &error, now_ms(), Some(&output));
+                    }
+                    emit_setup(&events, &id, &setup);
+                    let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                    finish_setup_run(&id, token);
+                    return;
+                }
+                Ok(ScriptOutcome::Cancelled) => {
+                    if let Some(s) = setup.as_mut() {
+                        let note = cleanup_on_abort(&id, s, &events).await;
+                        s.mark_cancelled(note, now_ms());
+                    }
+                    emit_setup(&events, &id, &setup);
+                    finish_setup_run(&id, token);
+                    return;
+                }
+                Err(e) => {
+                    if let Some(s) = setup.as_mut() {
+                        s.fail_step(SetupStepId::RunSetupScript, format!("Setup script task failed: {e}"), now_ms(), None);
+                    }
+                    emit_setup(&events, &id, &setup);
+                    let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                    finish_setup_run(&id, token);
+                    return;
+                }
+            }
+        }
+
+        // ---- Step 5: Start agent ----
+        if cancel.load(Ordering::Acquire) {
+            if let Some(s) = setup.as_mut() {
+                let note = cleanup_on_abort(&id, s, &events).await;
+                s.mark_cancelled(note, now_ms());
+            }
+            emit_setup(&events, &id, &setup);
+            finish_setup_run(&id, token);
+            return;
+        }
+        if let Some(s) = setup.as_mut() {
+            s.start_step(SetupStepId::StartAgent, now_ms());
+        }
+        emit_setup(&events, &id, &setup);
+
         let _ = events.try_send(Event::StartingProcess(id.clone()));
         let size = *session.size.lock();
         let request = json!({
             "paneId": pane.id, "providerId": pane.provider, "cwd": pane.cwd, "workspaceId": pane.workspace_id,
             "resume": pane.resume, "session": if pane.resume { pane.session_id.clone() } else { None },
             // Pasted images go through the session itself (see CodeModel::new), not the start prompt.
-            "prompt": if pane.attachments.is_empty() { pane.prompt.clone() } else { None }, "model": pane.model, "effort": pane.effort, "autoApprove": settings.auto_approve,
-            "systemPrompt": settings.system_prompt, "plain": pane.plain, "lean": settings.lean,
+            "prompt": if pane.attachments.is_empty() { pane.prompt.clone() } else { None }, "model": pane.model, "effort": pane.effort, "mode": pane.mode, "autoApprove": settings.auto_approve,
+            "systemPrompt": settings.system_prompt, "plain": pane.plain,
             "hiddenTools": settings.hidden_tools, "account": pane.account_id, "cols": size.cols, "rows": size.rows,
             "serve": session.is_code(),
         });
         let request = match serde_json::from_value(request) {
             Ok(r) => r,
             Err(err) => {
-                session.write_note(&format!("\x1b[31mFailed to start {}: {err}\x1b[0m\r\n", pane.provider));
-                let _ = events.try_send(Event::SpawnFailed(id));
+                let msg = format!("Failed to start {}: {err}", pane.provider);
+                session.write_note(&format!("\x1b[31m{msg}\x1b[0m\r\n"));
+                if let Some(s) = setup.as_mut() {
+                    s.fail_step(SetupStepId::StartAgent, msg, now_ms(), None);
+                }
+                emit_setup(&events, &id, &setup);
+                let _ = events.try_send(Event::SpawnFailed(id.clone()));
+                finish_setup_run(&id, token);
                 return;
             }
         };
@@ -788,9 +1304,13 @@ pub fn spawn(session: Arc<Session>, pane: Pane, settings: SpawnSettings, events:
                 session.ready.store(true, Ordering::Release);
                 let pid = serde_json::to_value(&result).ok().and_then(|v| v["pid"].as_u64()).map(|p| p as u32);
                 *session.pid.lock() = Some(pid);
+                if let Some(s) = setup.as_mut() {
+                    s.complete_step(SetupStepId::StartAgent, now_ms(), None);
+                }
+                emit_setup(&events, &id, &setup);
                 let busy = pane.provider != "shell" && !pane.resume && pane.attachments.is_empty() && pane.prompt.as_ref().is_some_and(|p| !p.trim().is_empty());
                 let task = if busy { pane.prompt.clone() } else { None };
-                let _ = events.try_send(Event::Spawned { pane_id: id, busy, task });
+                let _ = events.try_send(Event::Spawned { pane_id: id.clone(), busy, task });
                 let early: Vec<_> = std::mem::take(&mut *session.early_exits.lock());
                 for (code, exit_pid) in early {
                     session.claim_exit(code, exit_pid);
@@ -799,15 +1319,22 @@ pub fn spawn(session: Arc<Session>, pane: Pane, settings: SpawnSettings, events:
             Err(err) => {
                 *session.pid.lock() = Some(None);
                 session.exited.store(true, Ordering::Relaxed);
-                session.write_note(&format!("\x1b[31mFailed to start {}: {err}\x1b[0m\r\n", pane.provider));
-                let _ = events.try_send(Event::SpawnFailed(id));
+                let msg = format!("Failed to start {}: {err}", pane.provider);
+                session.write_note(&format!("\x1b[31m{msg}\x1b[0m\r\n"));
+                if let Some(s) = setup.as_mut() {
+                    s.fail_step(SetupStepId::StartAgent, msg, now_ms(), None);
+                }
+                emit_setup(&events, &id, &setup);
+                let _ = events.try_send(Event::SpawnFailed(id.clone()));
             }
         }
+        finish_setup_run(&id, token);
     });
 }
 
 /// Kills the process and forgets the session.
 pub fn close(pane_id: &str) {
+    cancel_setup(pane_id);
     SESSIONS.remove(pane_id);
     // A remote tile: detach; the pane keeps running on its machine.
     if let Some((peer, pane)) = crate::connect_term::unregister(pane_id) {
@@ -915,5 +1442,22 @@ mod tests {
         session.write_remote("{\"type\":\"answer\",\"id\":\"q1\",\"answers\":[\"Yes\"]}\n", "peer-a");
         let text = String::from_utf8(seen.lock().clone()).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(text.trim()).unwrap(), json!({"type": "answered", "id": "q1"}));
+    }
+
+    #[test]
+    fn no_project_panes_never_inherit_global_auto_approve() {
+        let mut s = crate::model::AppState::new();
+        s.seed_home_workspace();
+        s.auto_approve = vec!["claude".into(), "winfer".into(), "codex".into()];
+        let ws_id = s.workspaces[0].id.clone();
+        let np_id = s.ensure_no_project_workspace();
+
+        let proj_pane = s.add_pane("claude", crate::model::AddPane { workspace_id: Some(ws_id), ..Default::default() });
+        let chore_pane = s.add_pane("claude", crate::model::AddPane { workspace_id: Some(np_id.clone()), headless: true, worktree: Some(false), ..Default::default() });
+        let winfer_chore = s.add_pane("winfer", crate::model::AddPane { workspace_id: Some(np_id), headless: true, worktree: Some(false), ..Default::default() });
+
+        assert!(SpawnSettings::of(&s, s.pane(&proj_pane).unwrap()).auto_approve);
+        assert!(!SpawnSettings::of(&s, s.pane(&chore_pane).unwrap()).auto_approve);
+        assert!(!SpawnSettings::of(&s, s.pane(&winfer_chore).unwrap()).auto_approve);
     }
 }

@@ -327,6 +327,23 @@ pub fn on_request(host: &'static Host, msg: &Value) -> Value {
             Err(e) => no(&e),
         };
     }
+    if kind == "review.diff"
+        && id.is_empty()
+        && let Some(pane_id) = msg["paneId"].as_str().filter(|p| !p.is_empty())
+    {
+        let wt = host.with_state(|s| s.pane(pane_id).and_then(|p| p.worktree.clone()));
+        let Some(wt) = wt else { return no("Only work in a worktree has changes to show.") };
+        let info = worktree::WorktreeInfo { repo: wt.repo, path: wt.path, branch: wt.branch, base: wt.base };
+        return match worktree::diff(&info) {
+            Ok(d) => {
+                let mut v = serde_json::to_value(d).unwrap_or_default();
+                v["t"] = json!("review.diff");
+                v["paneId"] = json!(pane_id);
+                v
+            }
+            Err(e) => no(&e),
+        };
+    }
     let Some(review) = REVIEWS.items.lock().iter().find(|r| r.id == id).cloned() else { return no("That review is gone.") };
     let pane = host.with_state(|s| s.pane(&review.pane_id).cloned());
     match kind {

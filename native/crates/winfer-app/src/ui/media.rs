@@ -266,8 +266,8 @@ impl CodeView {
     /// rendered before).
     pub(super) fn request_snapshots(&mut self, items: &[Item], width: f32, theme: (String, bool), cx: &mut Context<Self>) {
         for item in items {
-            let Item::Tool { key, name, input, ok: Some(true), .. } = item else { continue };
-            let Some(spec) = calc::html_of(name, input, Some(true)) else { continue };
+            let Item::Tool { key, name, input, output, ok: Some(true), .. } = item else { continue };
+            let Some(spec) = calc::html_of(name, input, output, Some(true)) else { continue };
             request_snapshot(key, &spec, width, theme.clone(), cx);
         }
     }

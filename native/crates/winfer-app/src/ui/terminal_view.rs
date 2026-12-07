@@ -31,6 +31,8 @@ pub struct TerminalView {
     press: Option<(usize, usize)>,
     /// The account a new Claude Code or Codex process starts on.
     pub start_account: Option<String>,
+    /// When hosted inside an Overview thread tile (`"thread:<task_id>"`), clicking focuses that tile.
+    pub host_tile_id: Option<String>,
 }
 
 struct Segment {
@@ -341,6 +343,7 @@ fn mouse_report(mode: TermMode, button: u8, col: usize, line: usize, pressed: bo
 
 impl TerminalView {
     pub fn new(session: Arc<Session>, state: Entity<AppState>, events: Events, cx: &mut Context<Self>) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
         Self {
             session,
             state,
@@ -354,6 +357,7 @@ impl TerminalView {
             own_pane: None,
             press: None,
             start_account: None,
+            host_tile_id: None,
         }
     }
 
@@ -409,8 +413,9 @@ impl TerminalView {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         if self.own_pane.is_none() {
+            let target = self.host_tile_id.clone().unwrap_or_else(|| self.session.pane_id.clone());
             self.state.update(cx, |s, cx| {
-                s.focus_pane(&self.session.pane_id);
+                s.focus_pane(&target);
                 cx.notify();
             });
         }
@@ -568,6 +573,10 @@ impl TerminalView {
         }
         let state = self.state.read(cx);
         let Some(pane) = state.pane(&self.session.pane_id).cloned().or_else(|| self.own_pane.clone()) else { return };
+        if state.pane_setups.get(&pane.id).is_some_and(|s| s.blocks_auto_spawn()) {
+            self.session.spawned.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
         let settings = SpawnSettings::of(state, &pane);
         let mut pane = pane;
         if let Some(account) = self.start_account.clone().filter(|_| pane.account_id.is_none()) {
@@ -588,6 +597,8 @@ impl Focusable for TerminalView {
         self.focus.clone()
     }
 }
+
+impl EventEmitter<super::setup_view::SetupActionEvent> for TerminalView {}
 
 impl EntityInputHandler for TerminalView {
     fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
@@ -679,16 +690,31 @@ impl Render for TerminalView {
         }
         let state = self.state.read(cx);
         let font_size = px(state.terminal_font_size as f32);
-        let accent = theme::colors(&state.theme).accent;
+        let c = theme::colors(&state.theme);
+        let accent = c.accent;
+        let setup = state.pane_setups.get(&self.session.pane_id).cloned();
         let family = crate::fonts::mono(cx);
         let view = cx.entity();
         let focus = self.focus.clone();
         let session = self.session.clone();
         self.session.painted();
         let size_banner = self.size_banner(cx);
+        let setup_block = setup.as_ref().and_then(|st| {
+            super::setup_view::render_setup_block(
+                &self.session.pane_id,
+                st,
+                c,
+                family.clone(),
+                Some(740.0),
+                self.host_tile_id.is_some(),
+                cx,
+            )
+        });
 
-        div()
-            .size_full()
+        let term_body = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .relative()
             .children(size_banner)
             .track_focus(&self.focus)
@@ -733,7 +759,9 @@ impl Render for TerminalView {
                     },
                 )
                 .size_full(),
-            )
+            );
+
+        div().size_full().flex().flex_col().children(setup_block).child(term_body)
     }
 }
 

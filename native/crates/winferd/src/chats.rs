@@ -112,6 +112,15 @@ pub fn thread(pane: &str, limit: usize) -> Option<Vec<Value>> {
     Some(list)
 }
 
+/// The last `lines` lines of the chat as text, as `read_pane` shows a WinferCode pane (its
+/// screen is only the event stream); None when `pane` isn't a chat seen here.
+pub fn transcript(pane: &str, lines: usize) -> Option<String> {
+    let md = CHATS.lock().get(pane)?.state.export_markdown();
+    let all: Vec<&str> = md.lines().collect();
+    let text = all[all.len().saturating_sub(lines)..].join("\n");
+    Some(if text.trim().is_empty() { "(no messages yet)".to_string() } else { text })
+}
+
 /// What the chat waits on (an approval or a question).
 pub fn request(pane: &str) -> Option<AgentRequest> {
     let chats = CHATS.lock();
@@ -240,5 +249,23 @@ mod tests {
         assert!(thread.iter().any(|m| m["text"] == "hello"), "{thread:?}");
         assert_eq!(request(pane).map(|r| r.kind), Some("approval"));
         forget(pane);
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+
+    #[test]
+    fn a_chats_transcript_is_what_read_pane_returns() {
+        let pane = "transcript-test-pane";
+        assert_eq!(transcript(pane, 10), None, "not a chat seen here: the screen is read instead");
+        tap(pane, b"{\"type\":\"user\",\"text\":\"check the disk\"}\n{\"type\":\"text\",\"id\":\"a\",\"text\":\"Disk is 41% full.\"}\n{\"type\":\"turn_do");
+        let text = transcript(pane, 80).unwrap();
+        assert!(text.contains("check the disk") && text.contains("Disk is 41% full."), "{text}");
+        tap(pane, b"ne\"}\n");
+        assert_eq!(transcript(pane, 1).unwrap().lines().count(), 1, "only the last lines");
+        forget(pane);
+        assert_eq!(transcript(pane, 10), None);
     }
 }

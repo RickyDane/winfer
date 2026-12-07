@@ -17,7 +17,7 @@ fn key() -> String {
     format!("k{}", SEQ.fetch_add(1, Ordering::Relaxed) + 1)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
     /// Base64 data (no `data:` prefix); empty for a desktop path.
     pub data: String,
@@ -43,7 +43,22 @@ pub struct CodeTask {
     pub recent_lines: Vec<String>,
 }
 
+/// What one subagent did, shown when it's opened.
+#[derive(Clone, Debug, Default)]
+pub struct Sub {
+    pub items: Vec<Item>,
+    /// The user message (by item key) it was started under.
+    pub turn: Option<String>,
+    /// Known from a saved conversation only: its transcript is still to be asked for.
+    pub unloaded: bool,
+}
+
 impl CodeTask {
+    /// A subagent's task: not a background shell, workflow, monitor or the board of a swarm.
+    pub fn is_subagent(&self) -> bool {
+        self.ev.agent.as_deref().is_some_and(|a| !matches!(a, "workflow" | "monitor" | "swarm-board"))
+    }
+
     pub fn running(&self) -> bool {
         self.ev.status.as_deref().is_none_or(|s| s == "running")
     }
@@ -101,14 +116,12 @@ pub enum Item {
     Notice { key: String, text: String, error: bool },
     /// Context handed off from one model/backend to another within the same conversation.
     Handoff { key: String, from_model: String, from_actual: Option<String>, to_model: String },
-    /// Total time the agent worked since the last user message, shown under its last response.
-    Worked { key: String, ms: u64 },
 }
 
 impl Item {
     pub fn key(&self) -> &str {
         match self {
-            Item::User { key, .. } | Item::Text { key, .. } | Item::Reasoning { key, .. } | Item::Tool { key, .. } | Item::Notice { key, .. } | Item::Handoff { key, .. } | Item::Worked { key, .. } => key,
+            Item::User { key, .. } | Item::Text { key, .. } | Item::Reasoning { key, .. } | Item::Tool { key, .. } | Item::Notice { key, .. } | Item::Handoff { key, .. } => key,
         }
     }
 }
@@ -209,12 +222,19 @@ pub struct CodeState {
     pub items: Vec<Item>,
     pub approvals: Vec<Approval>,
     pub tasks: Vec<CodeTask>,
+    /// Subagent transcripts by task id.
+    pub subs: std::collections::HashMap<String, Sub>,
     pub todos: Vec<Todo>,
     pub plan_done_at: Option<u64>,
     pub skills: Vec<String>,
     pub usage: Usage,
     pub busy: bool,
     pub turn_started: Option<u64>,
+    /// Finished turns by their user message's item key: how long each worked (ms), if known.
+    pub turn_times: std::collections::HashMap<String, Option<u64>>,
+    /// Since when the running turn's time counts, and what each user message's turn has so far.
+    turn_from: Option<u64>,
+    spent: std::collections::HashMap<String, u64>,
     pub exited: Option<String>,
     /// Out of usage: when the session continues by itself (unix ms).
     pub paused_until: Option<u64>,
@@ -244,12 +264,121 @@ impl Default for CodeState {
             session: None, model: String::new(), actual_model: None, models: Vec::new(), files: None, cwd: None, backend_session: None,
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
             sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
-            items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
-            usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, exited: None, paused_until: None, queued: 0,
+            items: Vec::new(), approvals: Vec::new(), tasks: Vec::new(), subs: Default::default(), todos: Vec::new(), plan_done_at: None, skills: Vec::new(),
+            usage: Usage { window: 200_000, ..Default::default() }, busy: false, turn_started: None, turn_times: Default::default(), turn_from: None, spent: Default::default(), exited: None, paused_until: None, queued: 0,
             account: None,
             account_label: String::new(), outbox: Vec::new(),
             show_plan: None, surface: Default::default(), speed_armed: false, speed: None, turn_errored: false,
         }
+    }
+}
+
+/// One event that adds to or changes a transcript: the conversation's or a subagent's.
+fn apply_item(items: &mut Vec<Item>, ev: Ev) {
+    match ev {
+        Ev::TextDelta { id, text } => match find_last(items, |i| matches!(i, Item::Text { key, .. } if *key == id)) {
+            Some(i) => {
+                if let Item::Text { text: t, .. } = &mut items[i] {
+                    t.push_str(&text);
+                }
+            }
+            None => {
+                close_reasoning(items);
+                items.push(Item::Text { key: id, text, streaming: true });
+            }
+        },
+        Ev::Text { id, text } => match find_last(items, |i| matches!(i, Item::Text { key, .. } if *key == id)) {
+            Some(i) => items[i] = Item::Text { key: id, text, streaming: false },
+            None => {
+                close_reasoning(items);
+                items.push(Item::Text { key: id, text, streaming: false });
+            }
+        },
+        Ev::ReasoningDelta { id, text } => match find_last(items, |i| matches!(i, Item::Reasoning { key, .. } if *key == id)) {
+            Some(i) => {
+                if let Item::Reasoning { text: t, .. } = &mut items[i] {
+                    t.push_str(&text);
+                }
+            }
+            None => items.push(Item::Reasoning { key: id, text, streaming: true, started: now_ms(), ended: None }),
+        },
+        Ev::ReasoningEnd { id } => {
+            if !id.is_empty() {
+                if let Some(i) = find_last(items, |i| matches!(i, Item::Reasoning { key, .. } if *key == id)) {
+                    if let Item::Reasoning { text, streaming, ended, .. } = &mut items[i] {
+                        // Nothing to show (thinking the provider left out): no empty "Thought" row.
+                        if text.trim().is_empty() {
+                            items.remove(i);
+                            return;
+                        }
+                        *streaming = false;
+                        if ended.is_none() {
+                            *ended = Some(now_ms());
+                        }
+                    }
+                    return;
+                }
+            }
+            close_reasoning(items);
+        }
+        Ev::ToolStart { id, name, title, input } => {
+            // Upsert so early streaming tool starts refine their name/title/input in place
+            // without duplicating the card when a second reporting path or final payload arrives.
+            if let Some(i) = find_last(items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
+                if let Item::Tool { name: n, title: t, input: inp, .. } = &mut items[i] {
+                    if !name.is_empty() {
+                        *n = name;
+                    }
+                    if !title.is_empty() {
+                        *t = title;
+                    }
+                    let has_input = !input.is_null() && !input.as_object().is_some_and(serde_json::Map::is_empty);
+                    if has_input {
+                        *inp = input;
+                    }
+                }
+                return;
+            }
+            close_reasoning(items);
+            items.push(Item::Tool { key: id, name, title, input, output: String::new(), ok: None, diff: None, started: now_ms(), ended: None });
+        }
+        Ev::ToolOutput { id, chunk } => {
+            if let Some(i) = find_last(items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
+                if let Item::Tool { output, .. } = &mut items[i] {
+                    output.push_str(&chunk);
+                }
+            }
+        }
+        Ev::ToolEnd { id, ok, output, diff } => {
+            if let Some(i) = find_last(items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
+                if let Item::Tool { output: o, ok: k, diff: d, ended, .. } = &mut items[i] {
+                    *k = Some(ok);
+                    if !output.is_empty() {
+                        *o = output;
+                    }
+                    *d = diff;
+                    *ended = Some(now_ms());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A saved transcript entry as the item it was.
+fn restored_item(e: Restored) -> Item {
+    match e.role.as_str() {
+        "user" => Item::User { key: key(), text: without_note(e.text), at: 0, images: Vec::new() },
+        "assistant" => Item::Text { key: key(), text: e.text, streaming: false },
+        "tool" => {
+            let (name, title) = e.text.split_once('\t').unwrap_or((&e.text, ""));
+            Item::Tool { key: key(), name: name.to_string(), title: title.to_string(), input: Value::Null, output: String::new(), ok: Some(e.state.as_deref() != Some("failed")), diff: None, started: 0, ended: Some(0) }
+        }
+        "handoff" => match (e.from_model, e.to_model) {
+            (Some(from_model), Some(to_model)) => Item::Handoff { key: key(), from_model, from_actual: e.from_actual, to_model },
+            _ => Item::Notice { key: key(), text: e.text, error: false },
+        },
+        _ => Item::Notice { key: key(), text: e.text, error: false },
     }
 }
 
@@ -301,6 +430,98 @@ pub fn shown_text<'a>(text: &str, skill: Option<&str>, files: impl Iterator<Item
 impl CodeState {
     pub fn notice(&mut self, text: impl Into<String>) {
         self.items.push(Item::Notice { key: key(), text: text.into(), error: false });
+    }
+
+    /// A notice shown as an error.
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.items.push(Item::Notice { key: key(), text: text.into(), error: true });
+    }
+
+    fn last_user_key(&self) -> Option<String> {
+        self.items.iter().rev().find(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string())
+    }
+
+    /// The subagents in the order they started, each after the one that started it, with how deep
+    /// it is nested. None while a swarm runs: its board and tree show those.
+    pub fn subagents(&self) -> Vec<(&CodeTask, usize)> {
+        if self.swarm_board().is_some() {
+            return Vec::new();
+        }
+        let mut all: Vec<&CodeTask> = self.tasks.iter().filter(|t| t.is_subagent()).collect();
+        all.sort_by_key(|t| t.started_at);
+        let known: std::collections::HashSet<&str> = all.iter().map(|t| t.ev.id.as_str()).collect();
+        let parent = |t: &CodeTask| t.ev.parent.as_deref().filter(|p| *p != t.ev.id && known.contains(p)).map(str::to_string);
+        let mut out = Vec::with_capacity(all.len());
+        let mut stack: Vec<(&CodeTask, usize)> = all.iter().rev().filter(|t| parent(t).is_none()).map(|t| (*t, 0)).collect();
+        while let Some((task, depth)) = stack.pop() {
+            out.push((task, depth));
+            stack.extend(all.iter().rev().filter(|t| parent(t).as_deref() == Some(task.ev.id.as_str())).map(|t| (*t, depth + 1)));
+        }
+        out
+    }
+
+    /// The user message (by item key) whose turn a subagent belongs to: its outermost parent's.
+    pub fn sub_turn(&self, id: &str) -> Option<&str> {
+        let mut id = id;
+        for _ in 0..self.tasks.len() {
+            match self.tasks.iter().find(|t| t.ev.id == id).and_then(|t| t.ev.parent.as_deref()) {
+                Some(p) if p != id && self.subs.contains_key(p) => id = p,
+                _ => break,
+            }
+        }
+        self.subs.get(id)?.turn.as_deref()
+    }
+
+    /// A subagent's transcript as its read-only chat shows it. One that sent nothing of its own
+    /// (an agent winfer only hears about) shows what the call that started it returned.
+    pub fn sub_transcript(&self, id: &str) -> Vec<Item> {
+        let mut items = self.subs.get(id).map(|s| s.items.clone()).unwrap_or_default();
+        if items.iter().any(|i| !matches!(i, Item::User { .. })) {
+            return items;
+        }
+        let note = |text: &str| Item::Notice { key: format!("sub-note-{id}"), text: text.to_string(), error: false };
+        if self.tasks.iter().any(|t| t.ev.id == id && t.active()) {
+            items.push(note("Nothing from it yet."));
+        } else if let Some(text) = self.task_output(id).filter(|t| !t.trim().is_empty()) {
+            items.push(Item::Text { key: format!("sub-out-{id}"), text, streaming: false });
+        } else {
+            items.push(note("No transcript of this sub-agent was kept."));
+        }
+        items
+    }
+
+    /// What a subagent waits for the user to answer.
+    pub fn sub_approval(&self, id: &str) -> Option<&Approval> {
+        self.approvals.iter().find(|a| a.task.as_deref() == Some(id))
+    }
+
+    /// The request the chat on screen shows and its y / a / n keys answer: in a subagent's chat
+    /// its own first, else the oldest.
+    pub fn shown_approval(&self, sub: Option<&str>) -> Option<&Approval> {
+        sub.and_then(|id| self.sub_approval(id)).or_else(|| self.approvals.first())
+    }
+
+    /// The subagents a thread's counts include: those of the latest turn, and earlier ones still
+    /// running or asking.
+    pub fn current_subagents(&self) -> Vec<(&CodeTask, usize)> {
+        let latest = self.last_user_key();
+        self.subagents().into_iter().filter(|(t, _)| t.active() || self.sub_approval(&t.ev.id).is_some() || self.sub_turn(&t.ev.id) == latest.as_deref()).collect()
+    }
+
+    /// How long a subagent worked, for the fold of its own chat: its prompt's turn.
+    pub fn sub_turn_times(&self, id: &str) -> std::collections::HashMap<String, Option<u64>> {
+        let prompt = self.subs.get(id).and_then(|s| s.items.iter().find(|i| matches!(i, Item::User { .. })));
+        let ms = self.tasks.iter().find(|t| t.ev.id == id && !t.active()).and_then(|t| Some(t.ended_at?.saturating_sub(t.started_at))).filter(|ms| *ms >= 1000);
+        prompt.map(|p| (p.key().to_string(), ms)).into_iter().collect()
+    }
+
+    /// Asks for a restored subagent's transcript, once.
+    pub fn load_sub(&mut self, id: &str) {
+        if let Some(sub) = self.subs.get_mut(id)
+            && std::mem::take(&mut sub.unloaded)
+        {
+            self.outbox.push(Cmd::SubLog(id.to_string()));
+        }
     }
 
     pub fn set_sheet(&mut self, sheet: Option<Sheet>) {
@@ -422,13 +643,50 @@ impl CodeState {
         let files: Vec<FileData> = attachments.iter().filter(|a| !is_image(a)).map(|a| FileData { name: a.name.clone(), data: a.path.is_none().then(|| a.data.clone()), path: a.path.clone() }).collect();
         let shown = shown_text(t, skill, files.iter().map(|f| f.name.as_str()));
         let urls: Vec<String> = images.iter().map(|i| format!("data:{};base64,{}", i.mime, i.data)).collect();
-        self.items.push(Item::User { key: key(), text: shown, at: now_ms(), images: urls });
+        self.push_user(shown, urls);
         let steer = self.busy;
         let sent = match note.map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) => format!("{t}\n\n{n}"),
             None => t.to_string(),
         };
         self.send(Cmd::Send { text: sent, images, files, skill: skill.map(str::to_string), steer });
+    }
+
+    /// Adds the time since the turn last started counting to the newest user message's turn.
+    fn clock(&mut self) {
+        if let Some(from) = self.turn_from.take()
+            && let Some(key) = self.last_user_key()
+        {
+            *self.spent.entry(key).or_default() += now_ms().saturating_sub(from);
+        }
+    }
+
+    /// A user message joins the chat; steered into a running turn, it takes the clock over.
+    fn push_user(&mut self, text: String, images: Vec<String>) {
+        if self.busy {
+            self.clock();
+        }
+        self.items.push(Item::User { key: key(), text, at: now_ms(), images });
+        if self.busy {
+            self.turn_from = Some(now_ms());
+        }
+    }
+
+    /// Records how long each not yet settled user message's turn worked (again after a follow-up
+    /// turn). Only the time it was running counts, never the pauses between turns.
+    fn settle_turns(&mut self) {
+        self.clock();
+        let mut last = true;
+        for item in self.items.iter().rev() {
+            if let Item::User { key, at, .. } = item {
+                if *at == 0 || (!last && self.turn_times.contains_key(key)) {
+                    break;
+                }
+                // Replayed history arrives all at once: no time is better than a wrong one.
+                self.turn_times.insert(key.clone(), self.spent.get(key).copied().filter(|ms| *ms >= 1000));
+                last = false;
+            }
+        }
     }
 
     pub fn apply(&mut self, ev: Ev) {
@@ -456,89 +714,19 @@ impl CodeState {
                 }
             }
             Ev::Mode { mode } => self.mode = mode,
-            Ev::TextDelta { id, text } => match find_last(&self.items, |i| matches!(i, Item::Text { key, .. } if *key == id)) {
-                Some(i) => {
-                    if let Item::Text { text: t, .. } = &mut self.items[i] {
-                        t.push_str(&text);
-                    }
-                }
-                None => {
-                    close_reasoning(&mut self.items);
-                    self.items.push(Item::Text { key: id, text, streaming: true });
-                }
-            },
-            Ev::Text { id, text } => match find_last(&self.items, |i| matches!(i, Item::Text { key, .. } if *key == id)) {
-                Some(i) => self.items[i] = Item::Text { key: id, text, streaming: false },
-                None => {
-                    close_reasoning(&mut self.items);
-                    self.items.push(Item::Text { key: id, text, streaming: false });
-                }
-            },
-            Ev::ReasoningDelta { id, text } => match find_last(&self.items, |i| matches!(i, Item::Reasoning { key, .. } if *key == id)) {
-                Some(i) => {
-                    if let Item::Reasoning { text: t, .. } = &mut self.items[i] {
-                        t.push_str(&text);
-                    }
-                }
-                None => self.items.push(Item::Reasoning { key: id, text, streaming: true, started: now_ms(), ended: None }),
-            },
-            Ev::ReasoningEnd { id } => {
-                if !id.is_empty() {
-                    if let Some(i) = find_last(&self.items, |i| matches!(i, Item::Reasoning { key, .. } if *key == id)) {
-                        if let Item::Reasoning { text, streaming, ended, .. } = &mut self.items[i] {
-                            // Nothing to show (thinking the provider left out): no empty "Thought" row.
-                            if text.trim().is_empty() {
-                                self.items.remove(i);
-                                return;
-                            }
-                            *streaming = false;
-                            if ended.is_none() {
-                                *ended = Some(now_ms());
-                            }
-                        }
-                        return;
-                    }
-                }
-                close_reasoning(&mut self.items);
-            }
-            Ev::ToolStart { id, name, title, input } => {
-                // Upsert so early streaming tool starts refine their name/title/input in place
-                // without duplicating the card when a second reporting path or final payload arrives.
-                if let Some(i) = find_last(&self.items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
-                    if let Item::Tool { name: n, title: t, input: inp, .. } = &mut self.items[i] {
-                        if !name.is_empty() {
-                            *n = name;
-                        }
-                        if !title.is_empty() {
-                            *t = title;
-                        }
-                        let has_input = !input.is_null() && !input.as_object().is_some_and(serde_json::Map::is_empty);
-                        if has_input {
-                            *inp = input;
-                        }
-                    }
-                    return;
-                }
-                close_reasoning(&mut self.items);
-                self.items.push(Item::Tool { key: id, name, title, input, output: String::new(), ok: None, diff: None, started: now_ms(), ended: None });
-            }
-            Ev::ToolOutput { id, chunk } => {
-                if let Some(i) = find_last(&self.items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
-                    if let Item::Tool { output, .. } = &mut self.items[i] {
-                        output.push_str(&chunk);
-                    }
+            ev @ (Ev::TextDelta { .. } | Ev::Text { .. } | Ev::ReasoningDelta { .. } | Ev::ReasoningEnd { .. } | Ev::ToolStart { .. } | Ev::ToolOutput { .. } | Ev::ToolEnd { .. }) => apply_item(&mut self.items, ev),
+            Ev::Sub { task, event } => {
+                let turn = self.last_user_key();
+                let sub = self.subs.entry(task).or_insert_with(|| Sub { turn, ..Default::default() });
+                match *event {
+                    Ev::Notice { text } => sub.items.push(Item::Notice { key: key(), text, error: false }),
+                    event => apply_item(&mut sub.items, event),
                 }
             }
-            Ev::ToolEnd { id, ok, output, diff } => {
-                if let Some(i) = find_last(&self.items, |i| matches!(i, Item::Tool { key, .. } if *key == id)) {
-                    if let Item::Tool { output: o, ok: k, diff: d, ended, .. } = &mut self.items[i] {
-                        *k = Some(ok);
-                        if !output.is_empty() {
-                            *o = output;
-                        }
-                        *d = diff;
-                        *ended = Some(now_ms());
-                    }
+            Ev::SubLog { id, entries } => {
+                if let Some(sub) = self.subs.get_mut(&id) {
+                    sub.unloaded = false;
+                    sub.items = entries.into_iter().map(restored_item).collect();
                 }
             }
             Ev::Approval(a) => {
@@ -560,7 +748,8 @@ impl CodeState {
                 macro_rules! merge {
                     ($($f:ident),*) => { $( if t.$f.is_some() { task.ev.$f = t.$f.clone(); } )* };
                 }
-                merge!(tool_id, title, description, agent, tools, last, status, output_file, exit_code, model);
+                merge!(tool_id, title, description, agent, tools, last, status, output_file, exit_code, model, parent);
+                let subagent = task.is_subagent();
                 if task.running() {
                     task.ended_at = None;
                 } else if task.ended_at.is_none() {
@@ -573,6 +762,15 @@ impl CodeState {
                         if n > 8 {
                             task.recent_lines.drain(..n - 8);
                         }
+                    }
+                }
+                if subagent {
+                    let turn = self.last_user_key();
+                    let sub = self.subs.entry(t.id).or_insert_with(|| Sub { turn, ..Default::default() });
+                    if let Some(prompt) = t.prompt
+                        && !sub.items.iter().any(|i| matches!(i, Item::User { .. }))
+                    {
+                        sub.items.insert(0, Item::User { key: key(), text: prompt, at: now, images: Vec::new() });
                     }
                 }
             }
@@ -617,6 +815,7 @@ impl CodeState {
             Ev::TurnStart => {
                 self.busy = true;
                 self.turn_started = Some(now_ms());
+                self.turn_from.get_or_insert_with(now_ms);
                 self.speed = std::mem::take(&mut self.speed_armed).then(|| (now_ms(), None));
                 self.turn_errored = false;
                 self.rate = None;
@@ -629,7 +828,7 @@ impl CodeState {
                 self.usage.turn_streamed = Some(0);
                 self.usage.turn_active_ms = Some(0);
             }
-            Ev::TurnDone => {
+            Ev::TurnDone { ms } => {
                 self.last_rate = self.tokens_per_second();
                 if let Some(speed) = self.take_turn_speed()
                     && let Some(h) = crate::hooks::get()
@@ -642,31 +841,19 @@ impl CodeState {
                         *streaming = false;
                     }
                 }
-                // Follow-up turns without a new user message (queued steers, background task
-                // wake-ups) add up into one total under the latest response.
-                let last_user = find_last(&self.items, |i| matches!(i, Item::User { .. }));
-                let mut ms = self.turn_started.map_or(0, |s| now_ms().saturating_sub(s));
-                let mut idx = 0;
-                self.items.retain(|i| {
-                    let drop = match i {
-                        Item::Worked { ms: m, .. } if last_user.is_none_or(|l| idx >= l) => {
-                            ms += m;
-                            true
-                        }
-                        _ => false,
-                    };
-                    idx += 1;
-                    !drop
-                });
-                // Dropped rows sit after the user's message, so its index is unchanged.
-                let worked = self.items[last_user.map_or(0, |i| i + 1)..].iter().any(|i| matches!(i, Item::Text { .. } | Item::Tool { .. } | Item::Reasoning { .. }));
-                if worked && ms > 0 {
-                    self.items.push(Item::Worked { key: key(), ms });
+                self.settle_turns();
+                if let Some(ms) = ms.filter(|ms| *ms >= 1000)
+                    && let Some(key) = self.last_user_key()
+                {
+                    self.turn_times.insert(key, Some(ms));
                 }
                 self.busy = false;
                 self.approvals.clear();
             }
             Ev::Exited { text } => {
+                if self.busy {
+                    self.settle_turns();
+                }
                 (self.speed, self.speed_armed) = (None, false);
                 self.busy = false;
                 self.exited = Some(text);
@@ -676,6 +863,9 @@ impl CodeState {
                 // Waiting for the usage limit isn't the model's speed.
                 if until.is_some() {
                     (self.speed, self.speed_armed) = (None, false);
+                    self.clock();
+                } else if self.busy {
+                    self.turn_from.get_or_insert_with(now_ms);
                 }
                 (self.paused_until, self.queued) = (until, queued);
             }
@@ -716,12 +906,16 @@ impl CodeState {
             }
             Ev::Models { models } => self.models = models,
             Ev::Files { files } => self.files = Some(files),
-            Ev::User { text, images } => self.items.push(Item::User { key: key(), text: without_note(text), at: now_ms(), images }),
+            Ev::User { text, images } => self.push_user(without_note(text), images),
             Ev::Answered { id } => self.approvals.retain(|a| a.id != id),
             Ev::Cleared => {
                 self.items.clear();
+                self.turn_times.clear();
+                self.spent.clear();
+                self.turn_from = None;
                 self.approvals.clear();
                 self.tasks.clear();
+                self.subs.clear();
                 self.todos.clear();
                 self.plan_done_at = None;
                 self.busy = false;
@@ -733,25 +927,32 @@ impl CodeState {
                 (self.speed, self.speed_armed) = (None, false);
                 self.turn_errored = false;
             }
-            Ev::Restore { transcript } => {
+            Ev::Restore { transcript, subagents } => {
+                let mut turns = Vec::new();
                 for e in transcript {
-                    self.items.push(match e.role.as_str() {
-                        "user" => Item::User { key: key(), text: without_note(e.text), at: 0, images: Vec::new() },
-                        "assistant" => Item::Text { key: key(), text: e.text, streaming: false },
-                        "tool" => {
-                            let (name, title) = e.text.split_once('\t').unwrap_or((&e.text, ""));
-                            Item::Tool { key: key(), name: name.to_string(), title: title.to_string(), input: Value::Null, output: String::new(), ok: Some(e.state.as_deref() != Some("failed")), diff: None, started: 0, ended: Some(0) }
+                    let ms = e.ms.filter(|ms| *ms >= 1000);
+                    let item = restored_item(e);
+                    if matches!(item, Item::User { .. }) {
+                        turns.push(item.key().to_string());
+                        if let Some(ms) = ms {
+                            self.turn_times.insert(item.key().to_string(), Some(ms));
                         }
-                        "handoff" => match (e.from_model, e.to_model) {
-                            (Some(from_model), Some(to_model)) => Item::Handoff { key: key(), from_model, from_actual: e.from_actual, to_model },
-                            _ => Item::Notice { key: key(), text: e.text, error: false },
-                        },
-                        _ => Item::Notice { key: key(), text: e.text, error: false },
-                    });
+                    }
+                    self.items.push(item);
+                }
+                for r in subagents {
+                    let turn = (r.turn as usize).checked_sub(1).and_then(|i| turns.get(i)).cloned();
+                    self.subs.insert(r.id.clone(), Sub { turn, unloaded: true, ..Default::default() });
+                    self.tasks.retain(|t| t.ev.id != r.id);
+                    let ev = TaskEv { id: r.id, parent: r.parent, tool_id: r.tool_id, description: Some(r.title.clone()), title: Some(r.title), agent: Some(r.agent), model: r.model, status: Some(r.status), tools: Some(r.tools), ..Default::default() };
+                    self.tasks.push(CodeTask { ev, started_at: r.started * 1000, ended_at: Some(r.ended.unwrap_or(r.started) * 1000), recent_lines: Vec::new() });
                 }
                 self.notice("Resumed session");
             }
             Ev::Handoff { from_model, from_actual, to_model, replace } => {
+                if self.busy {
+                    self.settle_turns();
+                }
                 self.busy = false;
                 self.approvals.clear();
                 self.usage.context = 0;
@@ -779,6 +980,13 @@ impl CodeState {
             Ev::Undone { files, error } => {
                 if let Some(i) = find_last(&self.items, |i| matches!(i, Item::User { .. })) {
                     self.items.truncate(i);
+                    // That turn's subagents go with it.
+                    let kept: std::collections::HashSet<&str> = self.items.iter().map(Item::key).collect();
+                    let gone: Vec<String> = self.subs.iter().filter(|(_, s)| s.turn.as_deref().is_some_and(|t| !kept.contains(t))).map(|(id, _)| id.clone()).collect();
+                    for id in gone {
+                        self.subs.remove(&id);
+                        self.tasks.retain(|t| t.ev.id != id);
+                    }
                 }
                 let files = files.unwrap_or_default();
                 match error {
@@ -908,6 +1116,80 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
+    fn feed(s: &mut CodeState, line: Value) {
+        s.apply(parse_line(&line.to_string()).expect("an event"));
+    }
+
+    #[test]
+    fn subagents_keep_their_own_transcript_under_their_turn() {
+        use serde_json::json;
+        let mut s = CodeState::default();
+        feed(&mut s, json!({"type":"user","text":"go"}));
+        let turn = s.items[0].key().to_string();
+        feed(&mut s, json!({"type":"task","id":"a","agent":"Explore","title":"Find it","prompt":"Find the bug","status":"running"}));
+        feed(&mut s, json!({"type":"task","id":"sh","title":"npm run dev","status":"running"}));
+        feed(&mut s, json!({"type":"sub","task":"a","event":{"type":"text","id":"m1","text":"Looking"}}));
+        feed(&mut s, json!({"type":"sub","task":"a","event":{"type":"tool_start","id":"t1","name":"Read","title":"a.rs"}}));
+        feed(&mut s, json!({"type":"sub","task":"a","event":{"type":"tool_end","id":"t1","ok":true}}));
+        assert_eq!(s.items.len(), 1, "the conversation itself is untouched");
+        let items = &s.subs["a"].items;
+        assert!(matches!(&items[..], [Item::User { text, .. }, Item::Text { .. }, Item::Tool { ok: Some(true), .. }] if text == "Find the bug"), "{items:?}");
+        assert!(!s.subs.contains_key("sh"), "a background shell is not a subagent");
+
+        feed(&mut s, json!({"type":"user","text":"again"}));
+        feed(&mut s, json!({"type":"task","id":"b","agent":"general","status":"running"}));
+        feed(&mut s, json!({"type":"task","id":"c","agent":"general","parent":"a","status":"running"}));
+        let order: Vec<(&str, usize)> = s.subagents().iter().map(|(t, d)| (t.ev.id.as_str(), *d)).collect();
+        assert_eq!(order, [("a", 0), ("c", 1), ("b", 0)]);
+        assert_eq!(s.sub_turn("c"), Some(turn.as_str()), "a nested one belongs to its parent's turn");
+        assert_ne!(s.sub_turn("b"), Some(turn.as_str()));
+
+        feed(&mut s, json!({"type":"undone"}));
+        assert!(s.subs.contains_key("a") && !s.subs.contains_key("b"), "the undone turn's subagents go");
+        assert!(!s.tasks.iter().any(|t| t.ev.id == "b"));
+        feed(&mut s, json!({"type":"cleared"}));
+        assert!(s.subs.is_empty() && s.subagents().is_empty());
+    }
+
+    #[test]
+    fn subagent_requests_show_in_their_own_chat_and_counts_stay_current() {
+        use serde_json::json;
+        let mut s = CodeState::default();
+        feed(&mut s, json!({"type":"user","text":"one"}));
+        feed(&mut s, json!({"type":"task","id":"old","agent":"Explore","status":"done"}));
+        feed(&mut s, json!({"type":"task","id":"bg","agent":"Explore","status":"running"}));
+        feed(&mut s, json!({"type":"user","text":"two"}));
+        feed(&mut s, json!({"type":"task","id":"new","agent":"Explore","status":"done"}));
+        let ids = |s: &CodeState| s.current_subagents().iter().map(|(t, _)| t.ev.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&s), ["bg", "new"], "finished ones of earlier turns drop out");
+
+        feed(&mut s, json!({"type":"approval","id":"p1","tool":"Bash","title":"ls"}));
+        feed(&mut s, json!({"type":"approval","id":"p2","tool":"Bash","title":"pwd","task":"old"}));
+        assert_eq!(s.shown_approval(None).map(|a| a.id.as_str()), Some("p1"));
+        assert_eq!(s.shown_approval(Some("old")).map(|a| a.id.as_str()), Some("p2"));
+        assert_eq!(s.shown_approval(Some("bg")).map(|a| a.id.as_str()), Some("p1"), "one that asks nothing still shows what waits");
+        assert_eq!(ids(&s), ["old", "bg", "new"], "one that asks counts again");
+    }
+
+    #[test]
+    fn restored_subagents_ask_for_their_transcript_once() {
+        use serde_json::json;
+        let mut s = CodeState::default();
+        feed(&mut s, json!({"type":"restore",
+            "transcript":[{"role":"user","text":"one"},{"role":"assistant","text":"ok"},{"role":"user","text":"two"}],
+            "subagents":[{"id":"a","title":"Find it","agent":"Explore","status":"done","tools":3,"started":100,"ended":160,"turn":2,"toolId":"tu1","parent":null,"model":null}]}));
+        let second = s.items[2].key().to_string();
+        assert_eq!(s.sub_turn("a"), Some(second.as_str()));
+        let (task, depth) = s.subagents()[0];
+        assert_eq!((task.elapsed_ms(now_ms()), depth, task.running()), (60_000, 0, false));
+        s.outbox.clear();
+        s.load_sub("a");
+        s.load_sub("a");
+        assert!(matches!(&s.outbox[..], [Cmd::SubLog(id)] if id == "a"));
+        feed(&mut s, json!({"type":"sub_log","id":"a","entries":[{"role":"user","text":"Find the bug"},{"role":"tool","text":"Read\ta.rs","state":"done"}]}));
+        assert!(matches!(&s.subs["a"].items[..], [Item::User { .. }, Item::Tool { name, .. }] if name == "Read"));
+    }
+
     #[test]
     fn unknown_events_keep_the_state() {
         let mut s = CodeState::default();
@@ -1010,33 +1292,6 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_adds_up_the_time_worked() {
-        let mut s = CodeState::default();
-        s.submit("hi", &[], None);
-        s.apply(Ev::TurnStart);
-        s.turn_started = Some(now_ms() - 2000);
-        s.apply(ev(json!({ "type": "text", "id": "a", "text": "hello" })));
-        s.apply(Ev::TurnDone);
-        let worked: Vec<_> = s.items.iter().filter(|i| matches!(i, Item::Worked { .. })).collect();
-        assert_eq!(worked.len(), 1);
-        // A follow-up turn merges into the same row.
-        s.apply(Ev::TurnStart);
-        s.apply(ev(json!({ "type": "text", "id": "b", "text": "more" })));
-        s.apply(Ev::TurnDone);
-        assert_eq!(s.items.iter().filter(|i| matches!(i, Item::Worked { .. })).count(), 1);
-        assert!(!s.busy);
-    }
-
-    #[test]
-    fn a_turn_without_output_shows_no_worked_row() {
-        let mut s = CodeState::default();
-        s.submit("hi", &[], None);
-        s.apply(Ev::TurnStart);
-        s.apply(Ev::TurnDone);
-        assert!(!s.items.iter().any(|i| matches!(i, Item::Worked { .. })));
-    }
-
-    #[test]
     fn submit_steers_while_busy_and_sends_attachments() {
         let mut s = CodeState::default();
         let att = vec![
@@ -1055,6 +1310,50 @@ mod tests {
         assert_eq!(s.outbox.last().unwrap().json()["type"], "steer");
         s.submit("  ", &[], None);
         assert_eq!(s.outbox.len(), 2);
+    }
+
+    #[test]
+    fn turn_times_count_only_the_time_spent_working() {
+        let mut s = CodeState::default();
+        let users = |s: &CodeState| s.items.iter().filter(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string()).collect::<Vec<_>>();
+        // `ago` stands in for time passing since the clock last started.
+        let ago = |s: &mut CodeState, ms: u64| s.turn_from = s.turn_from.map(|_| now_ms() - ms);
+        let about = |ms: Option<u64>, want: u64| ms.is_some_and(|ms| (want..want + 500).contains(&ms));
+        s.submit("one", &[], None);
+        s.apply(Ev::TurnStart);
+        ago(&mut s, 5_000);
+        s.submit("steer", &[], None);
+        assert!(s.turn_times.is_empty(), "a running turn has no time yet");
+        ago(&mut s, 2_000);
+        s.apply(Ev::TurnDone { ms: None });
+        let u = users(&s);
+        assert!(about(s.turn_times[&u[0]], 5_000) && about(s.turn_times[&u[1]], 2_000), "{:?}", s.turn_times);
+
+        // A follow-up turn long after adds what it worked, not the pause before it.
+        s.apply(Ev::TurnStart);
+        ago(&mut s, 3_000);
+        s.apply(Ev::TurnDone { ms: None });
+        assert!(about(s.turn_times[&u[1]], 5_000), "{:?}", s.turn_times);
+
+        // What winfer code counted wins; history replayed at once has no time rather than zero.
+        s.submit("replayed", &[], None);
+        s.apply(Ev::TurnStart);
+        s.apply(Ev::TurnDone { ms: None });
+        assert_eq!(s.turn_times[&users(&s)[2]], None);
+        s.apply(parse_line(r#"{"type":"turn_done","ms":252000}"#).expect("an event"));
+        assert_eq!(s.turn_times[&users(&s)[2]], Some(252_000));
+    }
+
+    #[test]
+    fn restored_turns_keep_a_recorded_time_and_never_invent_one() {
+        let mut s = CodeState::default();
+        s.apply(parse_line(r#"{"type":"restore","transcript":[{"role":"user","text":"a","ms":8000},{"role":"assistant","text":"x"},{"role":"user","text":"b"},{"role":"user","text":"c","ms":0}]}"#).expect("an event"));
+        assert_eq!(s.turn_times.values().collect::<Vec<_>>(), [&Some(8_000)]);
+        assert_eq!(s.turn_times.get(s.items[0].key()), Some(&Some(8_000)));
+
+        s.apply(parse_line(r#"{"type":"restore","transcript":[],"subagents":[{"id":"cut","agent":"Explore","status":"stopped","started":100,"turn":0}]}"#).expect("an event"));
+        s.apply(parse_line(r#"{"type":"sub_log","id":"cut","entries":[{"role":"user","text":"p"}]}"#).expect("an event"));
+        assert_eq!(s.sub_turn_times("cut").values().collect::<Vec<_>>(), [&None], "one cut off by a restart has no known end");
     }
 
     #[test]
@@ -1229,7 +1528,7 @@ mod tests {
         assert_eq!(s.turn_output(), 600);
         let rate = s.tokens_per_second().expect("rate from turn_active_ms");
         assert!((rate - 60.0).abs() < 0.01, "expected ~60 tok/s, got {rate}");
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
         assert!((s.last_rate.expect("preserved after turn") - 60.0).abs() < 0.01);
         s.apply(Ev::Cleared);
         assert_eq!(s.last_rate, None);
@@ -1324,7 +1623,7 @@ mod tests {
         s.apply(Ev::TextDelta { id: "a".into(), text: "hi".into() });
         // Typed while it works: counted, and the running turn is still timed once.
         s.submit("and this", &[], None);
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
         assert_eq!(SENT.take(), [(Surface::Home, false), (Surface::Home, true)]);
         let timed = TIMED.take();
         assert_eq!(timed.len(), 1);
@@ -1339,7 +1638,7 @@ mod tests {
         s.apply(Ev::TurnStart);
         s.apply(Ev::TextDelta { id: "a".into(), text: "hi".into() });
         assert!(s.speed.is_none());
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
 
         s.submit("hello", &[], None);
         s.apply(Ev::TurnStart);
@@ -1371,7 +1670,7 @@ mod tests {
         s.apply(Ev::Error { text: "Third-party quota reached".into() });
         s.apply(Ev::ReasoningEnd { id: "r1".into() });
         assert!(s.take_turn_speed().is_none());
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
 
         // Error turn even after partial text must not emit turn_speed.
         s.submit("retry", &[], None);
@@ -1379,7 +1678,7 @@ mod tests {
         s.apply(Ev::TextDelta { id: "t1".into(), text: "partial".into() });
         s.apply(Ev::Error { text: "stream interrupted".into() });
         assert!(s.take_turn_speed().is_none());
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
 
         // A turn reporting an implausible tok/s (> 1000) drops the rate from both UI and telemetry.
         s.submit("ok", &[], None);
@@ -1404,7 +1703,7 @@ mod tests {
             "type": "usage", "context": 1000, "window": 200000, "input": 1000, "cached": 0, "output": 200,
             "turn": 200, "turn_streamed": 200, "turn_active_ms": 2000
         })));
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
         assert!((s.last_rate.unwrap() - 100.0).abs() < 0.01);
 
         // Turn 2 clears `last_rate` immediately and a short (<500ms) turn does not keep Turn 1's rate.
@@ -1416,7 +1715,7 @@ mod tests {
         })));
         assert_eq!(s.tokens_per_second(), None);
         assert_eq!(s.last_rate, None);
-        s.apply(Ev::TurnDone);
+        s.apply(Ev::TurnDone { ms: None });
         assert_eq!(s.last_rate, None);
 
         // Mid-turn correction overwrites an earlier spike cleanly (and dropping below 500ms clears it).

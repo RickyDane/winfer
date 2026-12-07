@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WinferCode — Centered View Mode Mockup</title>
+<style>
+  :root {
+    --bg: #161616;
+    --panel: #1b1b1c;
+    --raised: #232325;
+    --hover: #2b2b2e;
+    --border: #2f2f33;
+    --fg: #eaeaea;
+    --muted: #9898a0;
+    --subtle: #6b6b73;
+    --accent: #7aa2ff;
+    --accent-bg: rgba(122, 162, 255, 0.13);
+    --accent-bd: rgba(122, 162, 255, 0.28);
+    --good: #7ee2a8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.45 var(--sans);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .ctrl-label {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-right: 2px;
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: 500 12px var(--sans);
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background .12s, color .12s;
+  }
+  .seg button:hover { color: var(--fg); }
+  .seg button.active {
+    background: var(--hover);
+    color: var(--fg);
+    box-shadow: 0 1px 2px rgba(0,0,0,.35);
+  }
+  .badge {
+    font-size: 10.5px;
+    color: var(--good);
+    border: 1px solid rgba(126,226,168,.35);
+    border-radius: 99px;
+    padding: 1px 7px;
+  }
+
+  /* Simulated Winfer window */
+  .frame {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    height: 490px;
+    box-shadow: 0 10px 32px rgba(0,0,0,.45);
+  }
+  .pane-bar {
+    height: 38px;
+    border-bottom: 1px solid var(--border);
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: #18181a;
+    flex: none;
+  }
+  .pane-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .monogram {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    background: #2b344c;
+    color: #9ec0ff;
+    display: grid;
+    place-items: center;
+    font: 700 10px var(--sans);
+  }
+  .crumb {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+  }
+  .crumb .muted { color: var(--muted); }
+  .crumb .sep { color: var(--subtle); }
+  .crumb .title { font-weight: 600; color: var(--fg); }
+
+  .pane-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .hdr-btn {
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font: 500 11.5px var(--sans);
+    cursor: pointer;
+  }
+  .hdr-btn:hover { background: var(--hover); color: var(--fg); }
+  .hdr-btn.on {
+    background: var(--accent-bg);
+    border-color: var(--accent-bd);
+    color: #b7ceff;
+  }
+  .hdr-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* Main pane body */
+  .stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  /* Subtle visual guide rails when centered */
+  .guide {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    pointer-events: none;
+    border-left: 1px dashed rgba(122,162,255,.14);
+    border-right: 1px dashed rgba(122,162,255,.14);
+    transition: width .22s cubic-bezier(.2,.8,.2,1), opacity .2s;
+    opacity: 0;
+  }
+  .guide.show { opacity: 1; }
+  .guide-tag {
+    position: absolute;
+    top: 6px;
+    right: 8px;
+    font: 10px var(--mono);
+    color: rgba(122,162,255,.55);
+  }
+
+  .scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 16px 12px;
+  }
+  .col {
+    width: 100%;
+    margin: 0 auto;
+    transition: max-width .22s cubic-bezier(.2,.8,.2,1);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .user-row {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .user-bubble {
+    max-width: 82%;
+    background: var(--accent-bg);
+    border: 1px solid var(--accent-bd);
+    border-radius: 14px;
+    padding: 9px 13px;
+    font-size: 13px;
+    color: var(--fg);
+  }
+  .tool-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--good);
+  }
+  .asst {
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--fg);
+  }
+  .asst p { margin: 0 0 8px; }
+  .code-block {
+    background: #141416;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    font: 12px/1.5 var(--mono);
+    color: #d6d9e2;
+    overflow-x: auto;
+  }
+  .kw { color: #c69eff; }
+  .fn { color: #7aa2ff; }
+  .num { color: #f6b26b; }
+  .cm { color: #6e7382; }
+
+  /* Composer */
+  .dock {
+    padding: 8px 16px 12px;
+    flex: none;
+  }
+  .composer-wrap {
+    width: 100%;
+    margin: 0 auto;
+    transition: max-width .22s cubic-bezier(.2,.8,.2,1);
+  }
+  .composer {
+    background: var(--raised);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 12px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .prompt-ph {
+    color: var(--subtle);
+    font-size: 13px;
+  }
+  .comp-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .pill {
+    font-size: 11.5px;
+    color: var(--muted);
+    background: #1c1c1e;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 3px 8px;
+  }
+  .send {
+    width: 26px; height: 26px;
+    border-radius: 7px;
+    background: var(--fg);
+    color: #141414;
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 13px;
+  }
+
+  /* Summary strip below frame */
+  .notes {
+    margin-top: 12px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .note {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 11px;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .note:hover { border-color: #44444c; }
+  .note.sel { border-color: var(--accent); background: rgba(122,162,255,.06); }
+  .note h4 { margin: 0 0 3px; font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+  .note p { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+</style>
+</head>
+<body>
+
+<div class="controls">
+  <div class="ctrl-group">
+    <span class="ctrl-label">Width mode:</span>
+    <div class="seg" id="modeSeg">
+      <button data-mode="full">Full width</button>
+      <button data-mode="centered" class="active">Centered (780px)</button>
+      <button data-mode="wide">Centered wide (960px)</button>
+    </div>
+    <span class="badge" id="widthBadge">780px column</span>
+  </div>
+  <div class="ctrl-group">
+    <span class="ctrl-label">Composer:</span>
+    <div class="seg" id="compSeg">
+      <button data-comp="match" class="active">Matches column</button>
+      <button data-comp="full">Full width</button>
+    </div>
+    <div class="seg" id="guideSeg">
+      <button data-guide="on" class="active">Guides on</button>
+      <button data-guide="off">Guides off</button>
+    </div>
+  </div>
+</div>
+
+<div class="frame">
+  <div class="pane-bar">
+    <div class="pane-left">
+      <div class="monogram">W</div>
+      <div class="crumb">
+        <span class="muted">winfer</span>
+        <span class="sep">/</span>
+        <span class="title">WinferCode · Pane 1</span>
+      </div>
+    </div>
+    <div class="pane-right">
+      <button class="hdr-btn on" id="hdrToggle" title="Toggle centered / full width">
+        <svg viewBox="0 0 16 16" id="hdrIcon">
+          <rect x="4" y="2.5" width="8" height="11" rx="1.5"/>
+          <line x1="1.5" y1="4" x2="1.5" y2="12"/>
+          <line x1="14.5" y1="4" x2="14.5" y2="12"/>
+        </svg>
+        <span id="hdrLabel">Centered</span>
+      </button>
+      <button class="hdr-btn" title="More">•••</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="guide show" id="guide"><span class="guide-tag" id="guideTag">780px</span></div>
+
+    <div class="scroll">
+      <div class="col" id="col" style="max-width:780px">
+        <div class="user-row">
+          <div class="user-bubble">
+            Can we add a toggle to switch WinferCode between full width and a centered reading column?
+          </div>
+        </div>
+
+        <div class="tool-row">
+          <span class="dot"></span>
+          <span>Edited <code style="font-family:var(--mono);color:#cfcfd8">code_view.rs</code> and <code style="font-family:var(--mono);color:#cfcfd8">settings_code.rs</code> · 3 tests pass</span>
+        </div>
+
+        <div class="asst">
+          <p>Done — both the transcript and composer now follow your chosen layout mode. Narrow split panes automatically use the full available width, while wide or zoomed panes center comfortably inside the column.</p>
+          <div class="code-block"><span class="cm">/// Column width wrapper: full-width or centered to the chosen max width.</span>
+<span class="kw">fn</span> <span class="fn">col_inset</span>(el: <span class="kw">impl</span> IntoElement, mode: CodeWidthMode, tight: <span class="kw">bool</span>) -> Div {
+    <span class="kw">let</span> inner = <span class="fn">div</span>().w_full().min_w_0()
+        .when_some(mode.<span class="fn">max_width</span>(), |d, w| d.max_w(<span class="fn">px</span>(w)));
+    <span class="fn">div</span>().w_full().flex().justify_center().child(inner.child(el))
+}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="dock">
+      <div class="composer-wrap" id="compWrap" style="max-width:780px">
+        <div class="composer">
+          <div class="prompt-ph">Ask WinferCode anything…</div>
+          <div class="comp-foot">
+            <div class="pills">
+              <span class="pill">Claude Sonnet</span>
+              <span class="pill">Medium</span>
+              <span class="pill">main</span>
+            </div>
+            <div class="send">↑</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="notes" id="cards">
+  <div class="note sel" data-pick="centered">
+    <h4>A · Centered (780px) <span class="badge">Recommended</span></h4>
+    <p>Matches the original <code>COLUMN = 780</code> reading measure. Transcript + composer align cleanly in the middle; splits stay full width naturally.</p>
+  </div>
+  <div class="note" data-pick="wide">
+    <h4>B · Centered Wide (960px)</h4>
+    <p>Slightly wider column for diffs, code blocks, and tables while still keeping comfortable margins on maximized or ultrawide screens.</p>
+  </div>
+  <div class="note" data-pick="full">
+    <h4>C · Full Width (Current)</h4>
+    <p>Spans edge to edge across the pane. Always 1 click away via the pane header toggle or Settings → WinferCode.</p>
+  </div>
+</div>
+
+<script>
+  let mode = 'centered';
+  let comp = 'match';
+  let guides = true;
+
+  const widths = { full: null, centered: 780, wide: 960 };
+  const labels = { full: 'Full', centered: 'Centered', wide: 'Wide' };
+
+  const col = document.getElementById('col');
+  const compWrap = document.getElementById('compWrap');
+  const guide = document.getElementById('guide');
+  const guideTag = document.getElementById('guideTag');
+  const widthBadge = document.getElementById('widthBadge');
+  const hdrToggle = document.getElementById('hdrToggle');
+  const hdrLabel = document.getElementById('hdrLabel');
+
+  function render() {
+    const w = widths[mode];
+    col.style.maxWidth = w ? w + 'px' : 'none';
+    compWrap.style.maxWidth = (comp === 'match' && w) ? w + 'px' : 'none';
+
+    guide.classList.toggle('show', guides && !!w);
+    if (w) {
+      guide.style.width = w + 'px';
+      guideTag.textContent = w + 'px';
+    }
+    widthBadge.textContent = w ? `${w}px column` : '100% pane width';
+    hdrToggle.classList.toggle('on', mode !== 'full');
+    hdrLabel.textContent = labels[mode];
+
+    document.querySelectorAll('#modeSeg button').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+    document.querySelectorAll('#compSeg button').forEach(b => b.classList.toggle('active', b.dataset.comp === comp));
+    document.querySelectorAll('#guideSeg button').forEach(b => b.classList.toggle('active', (b.dataset.guide === 'on') === guides));
+    document.querySelectorAll('#cards .note').forEach(c => c.classList.toggle('sel', c.dataset.pick === mode));
+  }
+
+  document.querySelectorAll('#modeSeg button').forEach(b => b.addEventListener('click', () => { mode = b.dataset.mode; render(); }));
+  document.querySelectorAll('#compSeg button').forEach(b => b.addEventListener('click', () => { comp = b.dataset.comp; render(); }));
+  document.querySelectorAll('#guideSeg button').forEach(b => b.addEventListener('click', () => { guides = b.dataset.guide === 'on'; render(); }));
+  document.querySelectorAll('#cards .note').forEach(c => c.addEventListener('click', () => { mode = c.dataset.pick; render(); }));
+  hdrToggle.addEventListener('click', () => {
+    mode = mode === 'full' ? 'centered' : mode === 'centered' ? 'wide' : 'full';
+    render();
+  });
+
+  render();
+</script>
+</body>
+</html>

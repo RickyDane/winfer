@@ -29,6 +29,8 @@ pub struct CodeModel {
     /// The composer's text. The view mirrors it into its input whenever `draft_rev` moves.
     pub draft: String,
     pub draft_rev: u64,
+    /// Which `CodeView` last edited `draft`, so that view keeps its cursor while peer views sync.
+    pub draft_source: Option<gpui_kit::EntityId>,
     pub attachments: Vec<Attachment>,
     pub plan_sidebar: bool,
     screen_at: u64,
@@ -36,6 +38,10 @@ pub struct CodeModel {
     pub mentions: Vec<super::mentions::Mention>,
     /// A note for the model with the next message, not shown (Home: its memory excerpt).
     pub context_note: Option<String>,
+    /// The paired machine this chat runs on (a remote tile): attached files go there first.
+    pub remote_peer: Option<String>,
+    /// Files of the message being sent to `remote_peer`: (bytes sent, bytes in all).
+    pub uploading: Option<(u64, u64)>,
 }
 
 /// Text typed into a winfer code pane from outside it (the agent bar's broadcast, send_to_pane,
@@ -94,11 +100,14 @@ impl CodeModel {
             flushing: false,
             draft: String::new(),
             draft_rev: 0,
+            draft_source: None,
             attachments: Vec::new(),
             plan_sidebar: false,
             screen_at: 0,
             mentions: Vec::new(),
             context_note: None,
+            remote_peer: None,
+            uploading: None,
         }
     }
 
@@ -117,7 +126,7 @@ impl CodeModel {
         let plan_sidebar = false;
         let mut state = CodeState::default();
         state.surface = crate::voice::surface(&pane_id);
-        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new(), context_note: None };
+        let model = Self { pane_id: pane_id.clone(), state, session: session.clone(), app, lines: LineBuffer::default(), pending: Vec::new(), flushing: false, draft: String::new(), draft_rev: 0, draft_source: None, attachments: Vec::new(), plan_sidebar, screen_at: 0, mentions: Vec::new(), context_note: None, remote_peer: pane.remote.as_ref().map(|r| r.peer.clone()), uploading: None };
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -162,7 +171,12 @@ impl CodeModel {
             return model;
         }
         let first = (!pane.attachments.is_empty()).then(|| (pane.prompt.clone().unwrap_or_default(), pane.attachments.clone()));
-        terminal::spawn(session, pane, settings, events);
+        let blocked = model.app.read(cx).pane_setups.get(&pane.id).is_some_and(|s| s.blocks_auto_spawn());
+        if blocked {
+            session.spawned.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            terminal::spawn(session, pane, settings, events);
+        }
         let mut model = model;
         if let Some((text, attachments)) = first {
             // `flush` holds this until the process is up.
@@ -209,7 +223,7 @@ impl CodeModel {
     fn on_event(&mut self, ev: Ev, cx: &mut Context<Self>) {
         let user = matches!(ev, Ev::User { .. });
         let items = self.state.items.len();
-        let ended = matches!(ev, Ev::TurnDone);
+        let ended = matches!(ev, Ev::TurnDone { .. });
         let switched = match &ev {
             Ev::Account { label, from: Some(from), .. } => Some(CodeEvent::Switched { from: from.clone(), to: label.clone() }),
             _ => None,
@@ -290,8 +304,76 @@ impl CodeModel {
     }
 
     pub fn submit(&mut self, text: &str, skill: Option<&str>, cx: &mut Context<Self>) {
-        let items = self.state.items.len();
         let attachments = std::mem::take(&mut self.attachments);
+        // Messages go in order: none overtakes one whose files are still on their way.
+        if self.uploading.is_some() {
+            self.state.notice("Still sending the last message's files; send this one when they're through.");
+            return self.restore_unsent(text.to_string(), skill.map(str::to_string), attachments, cx);
+        }
+        // A chat on another machine can't read files here: they go there first.
+        if let Some(peer) = self.remote_peer.clone()
+            && attachments.iter().any(|a| a.path.is_some())
+        {
+            return self.upload_then_submit(peer, text.to_string(), skill.map(str::to_string), attachments, cx);
+        }
+        self.submit_with(text, skill, attachments, cx);
+    }
+
+    /// Sends the message's files to `peer` off the UI thread (the composer shows the progress),
+    /// then the message naming the copies there. If that fails, the text and files go back into
+    /// the composer.
+    fn upload_then_submit(&mut self, peer: String, text: String, skill: Option<String>, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        self.uploading = Some((0, 0));
+        cx.notify();
+        let (tx, rx) = async_channel::unbounded::<(u64, u64)>();
+        let files = attachments.clone();
+        let upload = cx.background_executor().spawn(async move {
+            winfer_core::connect_files::upload_attachments(&peer, files, move |sent, total| {
+                let _ = tx.try_send((sent, total));
+            })
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(progress) = rx.recv().await {
+                if this.update(cx, |m, cx| { m.uploading = Some(progress); cx.notify(); }).is_err() {
+                    return;
+                }
+            }
+            let result = upload.await;
+            let _ = this.update(cx, |m, cx| {
+                m.uploading = None;
+                match result {
+                    Ok(uploaded) => m.submit_with(&text, skill.as_deref(), uploaded, cx),
+                    Err(e) => {
+                        m.state.error(format!("Couldn't attach files: {e}"));
+                        m.restore_unsent(text, skill, attachments, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Puts a message that didn't go back into the composer, before anything typed since.
+    fn restore_unsent(&mut self, text: String, skill: Option<String>, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        let mut restored = attachments;
+        restored.append(&mut self.attachments);
+        self.attachments = restored;
+        let text = match skill {
+            Some(s) => format!("/{s} {text}").trim_end().to_string(),
+            None => text,
+        };
+        if !text.trim().is_empty() {
+            self.draft = if self.draft.trim().is_empty() { text } else { format!("{text}\n{}", self.draft) };
+            self.draft_source = None;
+            self.draft_rev += 1;
+        }
+        cx.notify();
+    }
+
+    fn submit_with(&mut self, text: &str, skill: Option<&str>, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        let items = self.state.items.len();
         let mut note = super::mentions::note_for(text, &self.mentions);
         // Slash commands take no notes.
         if !text.trim_start().starts_with('/') && let Some(context) = self.context_note.take() {
@@ -314,6 +396,7 @@ impl CodeModel {
         type_into(&mut self.state, &mut draft, data);
         self.note_new_user_messages(items, cx);
         if draft != before {
+            self.draft_source = None;
             self.draft_rev += 1;
         }
         self.draft = draft;
@@ -332,6 +415,7 @@ impl CodeModel {
                 self.draft.push(' ');
             }
             self.draft.push_str(text);
+            self.draft_source = None;
             self.draft_rev += 1;
             cx.notify();
             return true;
@@ -346,8 +430,16 @@ impl CodeModel {
         self.state.items.len() > items
     }
 
-    pub fn set_draft(&mut self, text: String) {
+    /// Updates the shared draft from a specific `CodeView` so any sibling `CodeView` mounted on
+    /// the same `CodeModel` mirrors it while the editing view keeps its cursor intact.
+    pub fn set_draft_from(&mut self, text: String, source: Option<gpui_kit::EntityId>, cx: &mut Context<Self>) {
+        if self.draft == text {
+            return;
+        }
         self.draft = text;
+        self.draft_source = source;
+        self.draft_rev += 1;
+        cx.notify();
     }
 
     /// Runs the composer's text: a slash command, or a message (a known skill's `/name` is sent
@@ -409,7 +501,6 @@ pub fn screen_text(state: &CodeState) -> String {
                 let to = super::names::model_name(to_model, None);
                 out.push_str(&format!("⇄ Context handoff: {from} → {to}\n"));
             }
-            Item::Worked { .. } => {}
         }
     }
     for a in &state.approvals {
@@ -437,6 +528,73 @@ impl EventEmitter<CodeEvent> for CodeModel {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attachments(dir: &std::path::Path) -> (Attachment, Attachment) {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join("Spec 1.zip");
+        std::fs::write(&file, b"PK").unwrap();
+        let image = Attachment { data: "aW1hZ2U=".into(), mime: "image/png".into(), name: "shot.png".into(), path: None };
+        let doc = Attachment { data: String::new(), mime: String::new(), name: "Spec 1.zip".into(), path: Some(file.to_string_lossy().into_owned()) };
+        (image, doc)
+    }
+
+    #[gpui_kit::test]
+    fn a_local_chat_sends_its_files_paths_at_once(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let dir = std::env::temp_dir().join(format!("winfer-local-attach-{}", std::process::id()));
+        let (image, doc) = attachments(&dir);
+        let app = cx.new(|_| crate::model::AppState::new());
+        let model = cx.new(|_| CodeModel::for_test(app.clone()));
+        model.update(cx, |m, cx| {
+            m.attachments = vec![image, doc.clone()];
+            m.submit("read this", None, cx);
+            assert!(m.uploading.is_none());
+        });
+        model.read_with(cx, |m, _| {
+            let line = m.pending.last().expect("sent at once");
+            let sent: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(sent["type"], "send");
+            assert_eq!(sent["files"][0]["path"], serde_json::json!(doc.path));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn files_for_a_chat_on_an_unreachable_machine_go_back_into_the_composer(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        let dir = std::env::temp_dir().join(format!("winfer-remote-attach-{}", std::process::id()));
+        let (image, doc) = attachments(&dir);
+        let app = cx.new(|_| crate::model::AppState::new());
+        let model = cx.new(|_| {
+            let mut m = CodeModel::for_test(app.clone());
+            m.remote_peer = Some("peer-offline".into());
+            m
+        });
+        model.update(cx, |m, cx| {
+            m.attachments = vec![image.clone(), doc.clone()];
+            m.submit("read this", None, cx);
+            // Uploading: nothing sent yet, the composer is free.
+            assert!(m.uploading.is_some());
+            assert!(m.attachments.is_empty());
+            assert!(m.state.outbox.is_empty() && m.pending.is_empty());
+            // A message typed meanwhile waits its turn instead of overtaking.
+            m.submit("and this", None, cx);
+            assert!(m.state.outbox.is_empty() && m.pending.is_empty());
+        });
+        cx.run_until_parked();
+        model.read_with(cx, |m, _| {
+            assert!(m.uploading.is_none());
+            assert!(m.state.outbox.is_empty() && m.pending.is_empty(), "nothing goes without its files");
+            assert_eq!(m.attachments, vec![image, doc]);
+            assert_eq!(m.draft, "read this\nand this");
+            let errors: Vec<&str> = m.state.items.iter().filter_map(|i| match i {
+                Item::Notice { text, error: true, .. } => Some(text.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(errors, vec!["Couldn't attach files: That machine is offline."]);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn typed_text_lands_in_the_composer_and_enter_sends_it() {

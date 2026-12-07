@@ -605,6 +605,13 @@ pub(crate) fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// `/name args`: this loop has no skill tool, so the SKILL.md goes into the message itself.
+/// An unknown skill is sent as typed, like any other `/text`.
+fn expand_skill(msg: &mut UserMsg, home: &std::path::Path, cwd: &std::path::Path) {
+    let Some(name) = msg.skill.take() else { return };
+    msg.text = crate::harness::claude_skills::expand_in(home, cwd, &name, &msg.text).unwrap_or_else(|| format!("/{name} {}", msg.text).trim_end().to_string());
+}
+
 fn user_item(msg: &UserMsg) -> Value {
     let mut content = vec![json!({ "type": "input_text", "text": msg.text })];
     for path in &msg.images {
@@ -695,6 +702,10 @@ pub(super) fn output_budget(window: u64, bytes: usize) -> u64 {
 /// Whether a server refused a request for not fitting its context window.
 fn too_long(e: &str) -> bool {
     let e = e.to_ascii_lowercase();
+    // A rate limit's "too many tokens" is per minute, not the context.
+    if e.starts_with("api server 429") {
+        return false;
+    }
     ["context length", "context window", "context_length", "maximum context", "too many tokens", "exceeds the context", "prompt is too long"].iter().any(|p| e.contains(p))
 }
 
@@ -1268,9 +1279,16 @@ fn request_once(shared: &Shared, tools_on: bool, sub: Option<&Sub>, cap: Option<
     }
     trace(&json!({ "request": { "bytes": body.to_string().len(), "items": body["input"].as_array().map(Vec::len), "prefix_hash": prefix_hash(&body) } }));
     let reader: Box<dyn std::io::Read + Send> = if let Some(local) = &req_local {
-        match &local.server {
-            Some(server) => crate::local_llm::open_stream_with(server, &body)?,
-            None => crate::local_llm::open_stream(&body)?,
+        let stop = || stopped(shared, sub);
+        let opened = match &local.server {
+            Some(server) => crate::local_llm::open_stream_with(server, &body, &stop),
+            None => crate::local_llm::open_stream(&body, &stop),
+        };
+        match opened {
+            Ok(reader) => reader,
+            // Stopped while waiting out a rate limit.
+            Err(_) if stop() => return Ok(None),
+            Err(e) => return Err(e),
         }
     } else {
         Box::new(crate::chatgpt::open_stream(&body)?)
@@ -1357,11 +1375,8 @@ fn consume_stream(
             let _ = shared.events.send(e);
         };
         // A subagent's text and reasoning stay out of the transcript.
-        let stream = |e: Ev| {
-            if sub.is_none() {
-                emit(e);
-            }
-        };
+        // A subagent's text and thinking go to its own transcript.
+        let stream = |e: Ev| emit(of_agent(sub, e));
         // The turn's output so far, estimated from the text until the response reports its count
         // (a subagent's counts too: its tokens add to the totals). `pace = false` updates the
         // displayed token count without advancing tok/s pacing (used for reasoning summaries,
@@ -1566,6 +1581,9 @@ fn turn(shared: &Arc<Shared>, msg: Option<UserMsg>) {
             let users = st.items.iter().filter(|i| i["role"] == "user").count();
             st.undo.push(UndoTurn { users, files: HashMap::new() });
             let mut msg = msg.clone();
+            if let Some(home) = dirs::home_dir() {
+                expand_skill(&mut msg, &home, &shared.cwd);
+            }
             if let Some(note) = take_mode_change(&mut st) {
                 msg.text = if msg.text.is_empty() { note } else { format!("{note}\n\n{}", msg.text) };
             }
@@ -1645,6 +1663,11 @@ fn take_mode_change(st: &mut State) -> Option<String> {
 /// The user's messages for the running turn, as conversation items.
 fn take_steer(shared: &Shared) -> Vec<Value> {
     let mut msgs = std::mem::take(&mut *shared.steer.lock().unwrap());
+    if let Some(home) = dirs::home_dir() {
+        for msg in &mut msgs {
+            expand_skill(msg, &home, &shared.cwd);
+        }
+    }
     if let Some(first) = msgs.first_mut() {
         if let Some(note) = take_mode_change(&mut shared.state.lock().unwrap()) {
             first.text = if first.text.is_empty() { note } else { format!("{note}\n\n{}", first.text) };
@@ -1694,11 +1717,7 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
     let emit = |e: Ev| {
         let _ = shared.events.send(e);
     };
-    let card = |e: Ev| {
-        if sub.is_none() {
-            emit(e);
-        }
-    };
+    let card = |e: Ev| emit(of_agent(sub, e));
     let id = call["call_id"].as_str().unwrap_or("").to_string();
     let args: Value = parse_call_args(&call["arguments"]);
     let name = recover_tool_name(call["name"].as_str().unwrap_or(""), &args);
@@ -1725,13 +1744,11 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
         Some((server, tool, mcp_args)) => (format!("{server} · {tool}"), tools::title("", mcp_args)),
         None => (display_name(name).to_string(), tools::title(name, &args)),
     };
-    match sub {
-        Some(s) => {
-            let n = s.tools.fetch_add(1, Ordering::Relaxed) + 1;
-            emit(Ev::Task(TaskEv { id: s.id.clone(), tools: Some(n), last: Some(display.clone()), ..Default::default() }));
-        }
-        None => emit(Ev::ToolStart { id: id.clone(), name: display.clone(), title: title.clone(), input: args.clone() }),
+    if let Some(s) = sub {
+        let n = s.tools.fetch_add(1, Ordering::Relaxed) + 1;
+        emit(Ev::Task(TaskEv { id: s.id.clone(), tools: Some(n), last: Some(display.clone()), ..Default::default() }));
     }
+    card(Ev::ToolStart { id: id.clone(), name: display.clone(), title: title.clone(), input: args.clone() });
 
     let risk = match &mcp {
         Some((_, tool, _)) if tool.is_empty() => Risk::Read,
@@ -1773,8 +1790,9 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
             id: approval_id.clone(),
             tool: display,
             title,
-            detail: sub.map(|s| format!("Asked by subagent “{}”.", s.title)).unwrap_or_default(),
+            detail: sub.map(|s| format!("Asked by sub-agent “{}”.", s.title)).unwrap_or_default(),
             diff: tools::preview(&shared.cwd, name, &args),
+            task: sub.map(|s| s.id.clone()),
             input: Some(match &mcp {
                 Some((_, _, mcp_args)) => mcp_args.clone(),
                 None => args.clone(),
@@ -1890,6 +1908,14 @@ fn run_call(shared: &Arc<Shared>, call: &Value, sub: Option<&Sub>) -> String {
     outcome.output
 }
 
+/// `event` as the conversation's own, or as a subagent's.
+fn of_agent(sub: Option<&Sub>, event: Ev) -> Ev {
+    match sub {
+        Some(s) => Ev::Sub { task: s.id.clone(), ev: Box::new(event) },
+        None => event,
+    }
+}
+
 /// The `ask_user` tool: the questions show as the TUI's picker; the call waits for the answers.
 fn ask_user(shared: &Arc<Shared>, call_id: &str, args: &Value) -> String {
     let emit = |e: Ev| {
@@ -1940,7 +1966,7 @@ fn run_agent(shared: &Arc<Shared>, call_id: &str, args: &Value) -> String {
     let emit = |e: Ev| {
         let _ = shared.events.send(e);
     };
-    let title = args["description"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("subagent").to_string();
+    let title = args["description"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("sub-agent").to_string();
     let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
     let background = args["background"].as_bool() == Some(true);
     let (model, effort) = sub_model(&shared.state.lock().unwrap(), args["model"].as_str() == Some("main"));
@@ -1956,7 +1982,7 @@ fn run_agent(shared: &Arc<Shared>, call_id: &str, args: &Value) -> String {
     let sub = Sub {
         id: id.clone(),
         title: title.clone(),
-        items: Mutex::new(vec![json!({ "role": "user", "content": [{ "type": "input_text", "text": prompt }] })]),
+        items: Mutex::new(vec![json!({ "role": "user", "content": [{ "type": "input_text", "text": &prompt }] })]),
         stop,
         background,
         reads: Default::default(),
@@ -1972,6 +1998,7 @@ fn run_agent(shared: &Arc<Shared>, call_id: &str, args: &Value) -> String {
         agent: Some("general".into()),
         status: Some("running".into()),
         model: Some(model),
+        prompt: Some(prompt.clone()),
         ..Default::default()
     }));
     if background {
@@ -2259,6 +2286,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_skill_call_sends_the_skill_md_itself() {
+        let home = std::env::temp_dir().join(format!("winfer-chatgpt-skill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let cwd = home.join("proj");
+        std::fs::create_dir_all(home.join(".claude/skills/usage")).unwrap();
+        std::fs::write(home.join(".claude/skills/usage/SKILL.md"), "---\nname: usage\ndescription: Usage\n---\nRun the PostHog queries.").unwrap();
+        std::fs::create_dir_all(cwd.join(".agents/skills/proj-only")).unwrap();
+        std::fs::write(cwd.join(".agents/skills/proj-only/SKILL.md"), "Project steps.").unwrap();
+
+        let mut bare = UserMsg { text: String::new(), images: Vec::new(), skill: Some("usage".into()) };
+        expand_skill(&mut bare, &home, &cwd);
+        assert!(bare.skill.is_none());
+        assert!(bare.text.contains("<skill name=\"usage\">") && bare.text.contains("Run the PostHog queries."), "{}", bare.text);
+        assert!(bare.text.ends_with("Run this skill now, following its instructions."));
+
+        let mut args = UserMsg { text: "last week".into(), images: Vec::new(), skill: Some("proj-only".into()) };
+        expand_skill(&mut args, &home, &cwd);
+        assert!(args.text.contains("Project steps.") && args.text.ends_with("\n\nlast week"));
+        // What reaches the model is the expanded text.
+        assert!(user_item(&args)["content"][0]["text"].as_str().unwrap().contains("Project steps."));
+
+        let mut unknown = UserMsg { text: "x".into(), images: Vec::new(), skill: Some("nope".into()) };
+        expand_skill(&mut unknown, &home, &cwd);
+        assert_eq!(unknown.text, "/nope x");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn list_details_name_the_task_tiers() {
         assert_eq!(detail("gpt-6.1-sol"), "ChatGPT account · medium–big tasks");
         assert_eq!(detail("gpt-6-astra"), "ChatGPT account · not used for tasks");
@@ -2531,6 +2586,8 @@ mod tests {
         run_calls(&shared, &[call("c1", "read", json!({ "path": "a.txt" })), call("c2", "glob", json!({ "pattern": "*.txt" }))], Some(&s));
         let evs: Vec<Ev> = rx.try_iter().collect();
         assert!(!evs.iter().any(|e| matches!(e, Ev::ToolStart { .. } | Ev::ToolEnd { .. } | Ev::ToolOutput { .. })), "{evs:?}");
+        let own = |want: fn(&Ev) -> bool| evs.iter().any(|e| matches!(e, Ev::Sub { task, ev } if *task == s.id && want(ev)));
+        assert!(own(|e| matches!(e, Ev::ToolStart { .. })) && own(|e| matches!(e, Ev::ToolEnd { ok: true, .. })), "its own transcript gets the calls: {evs:?}");
         assert!(evs.iter().any(|e| matches!(e, Ev::Task(t) if t.id == "agent-1" && t.tools == Some(2))));
         // The outputs land in the subagent's conversation, not the main one.
         let items = s.items.lock().unwrap();
@@ -2587,6 +2644,7 @@ mod tests {
                     }
                 };
                 assert!(approval.detail.contains("Probe"));
+                assert!(approval.task.is_some(), "the request names its subagent");
                 // Another request's answer doesn't wake it.
                 shared.decisions.lock().unwrap().insert("a-other".into(), Decision::Allow);
                 shared.decisions.lock().unwrap().insert(approval.id, Decision::Allow);
@@ -2690,6 +2748,7 @@ mod tests {
         assert_eq!(reply_room(e), Some(27_885));
         assert!(!too_long("Local model server 200: insufficient memory"));
         assert!(too_long("API server 400: prompt is too long: 210000 tokens > 200000 maximum"));
+        assert!(!too_long("API server 429 (Venice): too many tokens per minute"));
     }
 
     #[test]

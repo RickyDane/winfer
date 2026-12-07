@@ -34,6 +34,9 @@ pub struct Saved {
     #[serde(default)]
     pub created: u64,
     pub transcript: Vec<Entry>,
+    /// The subagents it ran; their logs are beside this file (see subagents.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<super::subagents::Record>,
     /// Last measured context and usage, restored before the next backend turn arrives.
     pub usage: Option<super::event::Usage>,
     /// The Claude Code / Codex account the session last ran on (see accounts.rs).
@@ -139,9 +142,12 @@ pub struct Entry {
     /// Handoff: destination `backend/model` spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_model: Option<String>,
+    /// User messages: how long the turn worked, not counting pauses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
 }
 
-fn dir() -> PathBuf {
+pub(super) fn dir() -> PathBuf {
     super::config::dir().join("sessions")
 }
 
@@ -236,6 +242,9 @@ fn remove(s: &Saved) {
         }
     }
     let _ = std::fs::remove_file(marker(&s.id));
+    if let Some(logs) = super::subagents::log_dir(&s.id) {
+        let _ = std::fs::remove_dir_all(logs);
+    }
     let id: String = s.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
     let _ = std::fs::remove_file(dir().join(format!("{id}.json")));
 }

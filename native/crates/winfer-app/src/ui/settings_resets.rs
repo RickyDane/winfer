@@ -81,10 +81,19 @@ pub const RESETS: &[Reset] = &[
     Reset {
         id: "sidebar.grouping",
         page: "theme",
-        label: "Sidebar grouping",
-        changed: |s| super::sidebar::SidebarGrouping::read(s) != super::sidebar::SidebarGrouping::Tasks,
-        reset: |s| super::sidebar::SidebarGrouping::Tasks.write(s),
+        label: "Group threads by",
+        changed: |s| crate::model::ThreadGrouping::read(s) != crate::model::ThreadGrouping::Lifecycle,
+        reset: |s| crate::model::ThreadGrouping::Lifecycle.write(s),
     },
+    Reset {
+        id: "sidebar.subThreadsAsPanes",
+        page: "theme",
+        label: "Open sub-agents as panes",
+        changed: |s| s.open_sub_threads_as_panes(),
+        reset: |s| s.set_open_sub_threads_as_panes(false),
+    },
+    Reset { id: "sidebar.autoSettle", page: "theme", label: "Settle idle threads", changed: |s| !s.auto_settle, reset: |s| s.auto_settle = true },
+    Reset { id: "sidebar.autoSettleHours", page: "theme", label: "Settle after", changed: |s| s.auto_settle_hours != winfer_core::settle::DEFAULT_HOURS, reset: |s| s.auto_settle_hours = winfer_core::settle::DEFAULT_HOURS },
     Reset { id: "usage.cost", page: "usage", label: "Show task cost on panes", changed: |s| s.show_pane_cost, reset: |s| s.show_pane_cost = false },
     Reset { id: "plugins.icons", page: "plugins", label: "Hide names on plugin tabs", changed: |s| s.page_tab_icons_only, reset: |s| s.page_tab_icons_only = false },
     Reset { id: "browser.maxFps", page: "browser", label: "Frame rate", changed: |s| s.browser_settings().max_fps != 0, reset: |s| rest_set(s, BROWSER_SETTINGS_GROUP, "maxFps", json!(0)) },
@@ -193,5 +202,20 @@ mod tests {
         assert_eq!(reset_page(&mut s, "browser"), 5);
         assert!(changed_on(&s, "browser").is_empty());
         assert_eq!(s.browser_settings(), crate::model::BrowserSettings::default());
+    }
+
+    #[test]
+    fn sidebar_grouping_reset_uses_lifecycle_and_handles_legacy_values() {
+        let mut s = AppState::new();
+        let reset = find("sidebar.grouping").unwrap();
+        assert!(!(reset.changed)(&s));
+        // Legacy "agents" and "tasks" values map cleanly to Lifecycle default.
+        rest_set(&mut s, crate::model::SIDEBAR_GROUP, "grouping", json!("agents"));
+        assert!(!(reset.changed)(&s));
+        crate::model::ThreadGrouping::Workspace.write(&mut s);
+        assert!((reset.changed)(&s));
+        (reset.reset)(&mut s);
+        assert_eq!(crate::model::ThreadGrouping::read(&s), crate::model::ThreadGrouping::Lifecycle);
+        assert!(!(reset.changed)(&s));
     }
 }

@@ -61,6 +61,10 @@ struct Serve {
     pending: Vec<String>,
     /// Background tasks' output files, for `task_log`.
     task_files: HashMap<String, String>,
+    /// What the subagents said and did, for `sub_log`.
+    sub_logs: super::subagents::Logs,
+    /// Since when the running turn's time counts.
+    turn_from: Option<std::time::Instant>,
     usage_sent: Option<std::time::Instant>,
     /// Latest plan/todos from the backend, included in cross-backend context handoffs.
     todos: Vec<Todo>,
@@ -112,8 +116,6 @@ impl Serve {
             allowed_commands: cfg.allowed_commands.clone(),
             trim_at: cfg.trim_at,
             compact_at: cfg.compact_at,
-            lean: cfg.lean_bridges && !super::LEAN_OFF.load(std::sync::atomic::Ordering::Relaxed),
-            skills: cfg.lean_skills(),
             bg_owner: String::new(),
             sub_model: cfg.subagent_for(self.kind.id()).0,
             sub_effort: cfg.subagent_for(self.kind.id()).1,
@@ -257,8 +259,12 @@ impl Serve {
         self.todos.clear();
         self.tool_notes.clear();
         self.origin_session = None;
+        self.sub_logs.clear();
+        let mut subagents = saved.subagents.clone();
+        super::subagents::settle(&mut subagents);
         out(&json!({
             "type": "restore",
+            "subagents": subagents,
             "transcript": saved.transcript.iter().map(|e| json!({
                 "role": e.role,
                 "text": e.text,
@@ -266,6 +272,7 @@ impl Serve {
                 "from_model": e.from_model,
                 "from_actual": e.from_actual,
                 "to_model": e.to_model,
+                "ms": e.ms,
             })).collect::<Vec<_>>()
         }));
         let mut resume = saved.backend_session.clone();
@@ -334,6 +341,7 @@ impl Serve {
         // within this launch's flag; a turn's narrowing aside).
         let effort = self.saved.effort.take();
         let mode = Some(self.narrowed_from.unwrap_or(self.mode));
+        self.sub_logs.clear();
         self.saved = Saved { id: session::new_id(), created: session::now(), cwd: self.cwd.to_string_lossy().into_owned(), model: self.spec(), effort, mode, ..Default::default() };
         self.assistant.clear();
         self.tools.clear();
@@ -342,7 +350,20 @@ impl Serve {
         self.origin_session = None;
     }
 
+    /// Adds the time since the turn last started counting to the newest user message.
+    fn clock(&mut self) {
+        if let Some(from) = self.turn_from.take()
+            && let Some(e) = self.saved.transcript.iter_mut().rev().find(|e| e.role == "user")
+        {
+            e.ms = Some(e.ms.unwrap_or(0) + from.elapsed().as_millis() as u64);
+        }
+    }
+
     fn user_message(&mut self, text: &str) {
+        // Steered into a running turn: this message takes the clock over.
+        let steered = self.turn_from.is_some();
+        self.clock();
+        self.turn_from = steered.then(std::time::Instant::now);
         if self.saved.title.is_empty() {
             self.saved.title = text.lines().next().unwrap_or("").chars().take(80).collect();
         }
@@ -350,7 +371,21 @@ impl Serve {
     }
 
     fn on_event(&mut self, ev: Ev) {
-        out(&super::event_json(&ev));
+        let mut line = super::event_json(&ev);
+        match &ev {
+            Ev::TurnStart => {
+                self.turn_from.get_or_insert_with(std::time::Instant::now);
+            }
+            Ev::TurnDone if self.turn_from.is_some() => {
+                self.clock();
+                // How long it worked, for a chat that wasn't attached all along.
+                line["ms"] = json!(self.saved.transcript.iter().rev().find(|e| e.role == "user").and_then(|e| e.ms));
+            }
+            // Waiting for the usage limit isn't work.
+            Ev::LimitWait { until: Some(_), .. } | Ev::Exited(_) => self.clock(),
+            _ => {}
+        }
+        out(&line);
         match ev {
             Ev::Session(id) => {
                 self.saved.backend_session = Some(id);
@@ -375,8 +410,22 @@ impl Serve {
                 }
             }
             Ev::Task(t) => {
+                let turn = self.saved.transcript.iter().filter(|e| e.role == "user").count() as u32;
+                let changed = super::subagents::on_task(&mut self.saved.subagents, &t, turn, session::now());
+                if let Some(prompt) = t.prompt.as_deref().filter(|_| super::subagents::is_subagent(&t)) {
+                    self.sub_logs.prompt(&self.saved.id, &t.id, prompt);
+                }
+                if changed {
+                    self.sub_logs.flush(&self.saved.id);
+                    self.save();
+                }
                 if let Some(f) = t.output_file {
                     self.task_files.insert(t.id, f);
+                }
+            }
+            Ev::Sub { task, ev } => {
+                if self.sub_logs.apply(&self.saved.id, &task, &ev) {
+                    self.sub_logs.flush(&self.saved.id);
                 }
             }
             Ev::TextDelta { id, text } => match self.assistant.get(&id) {
@@ -447,6 +496,8 @@ impl Serve {
             Ev::Undone(Ok(_)) => {
                 if let Some(i) = self.saved.transcript.iter().rposition(|e| e.role == "user") {
                     self.saved.transcript.truncate(i);
+                    let turns = self.saved.transcript.iter().filter(|e| e.role == "user").count() as u32;
+                    super::subagents::keep_turns(&self.saved.id, &mut self.saved.subagents, turns);
                     self.assistant.retain(|_, v| *v < i);
                     self.tools.retain(|_, v| *v < i);
                     self.tool_notes.retain(|k, _| *k < i);
@@ -743,6 +794,11 @@ impl Serve {
             "diff" => self.diff(),
             // The tail of a background task's output, like the TUI's task view (the web UI asks
             // a few times a second while it's open and the task runs).
+            "sub_log" => {
+                let id = s("id");
+                let entries: Vec<_> = self.sub_logs.entries(&self.saved.id, &id).iter().map(|e| json!({ "role": e.role, "text": e.text, "state": e.state })).collect();
+                out(&json!({ "type": "sub_log", "id": id, "entries": entries }));
+            }
             "task_log" => {
                 let id = s("id");
                 let text = self
@@ -916,6 +972,8 @@ pub fn run(launch: Launch) -> i32 {
         busy: false,
         pending: Vec::new(),
         task_files: HashMap::new(),
+        sub_logs: Default::default(),
+        turn_from: None,
         usage_sent: None,
         compacting: false,
         todos: Vec::new(),
@@ -1034,6 +1092,8 @@ mod tests {
             busy: false,
             pending: Vec::new(),
             task_files: HashMap::new(),
+            sub_logs: Default::default(),
+            turn_from: None,
             usage_sent: None,
             compacting: false,
             todos: Vec::new(),
@@ -1255,6 +1315,33 @@ mod tests {
         let mut msg = UserMsg { text: "Fix the type error".into(), images: Vec::new(), skill: None };
         assert!(s.apply_pending_handoff(&mut msg));
         assert!(msg.text.contains("Bash cargo test (failed) — error[E0308]: mismatched types"));
+    }
+
+    #[test]
+    fn user_messages_keep_the_time_their_turns_worked() {
+        let mut s = test_serve();
+        s.saved.id = "test-turn-times".into();
+        // Stands in for time passing since the clock last started.
+        let ago = |s: &mut Serve, secs: u64| s.turn_from = s.turn_from.map(|_| std::time::Instant::now() - std::time::Duration::from_secs(secs));
+        let about = |ms: Option<u64>, secs: u64| ms.is_some_and(|ms| (secs * 1000..secs * 1000 + 500).contains(&ms));
+
+        s.user_message("one");
+        s.on_event(Ev::TurnStart);
+        ago(&mut s, 5);
+        s.user_message("steer");
+        ago(&mut s, 2);
+        s.on_event(Ev::TurnDone);
+        // A follow-up turn adds what it worked, not the pause before it.
+        s.on_event(Ev::TurnStart);
+        ago(&mut s, 3);
+        s.on_event(Ev::TurnDone);
+        // A turn that never started counts nothing.
+        s.user_message("never started");
+        s.on_event(Ev::TurnDone);
+
+        let ms: Vec<Option<u64>> = s.saved.transcript.iter().filter(|e| e.role == "user").map(|e| e.ms).collect();
+        assert!(about(ms[0], 5) && about(ms[1], 5) && ms[2].is_none(), "{ms:?}");
+        let _ = std::fs::remove_file(super::config::dir().join("sessions").join(format!("{}.json", s.saved.id)));
     }
 
     #[test]

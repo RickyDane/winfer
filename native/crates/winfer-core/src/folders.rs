@@ -34,6 +34,30 @@ pub fn expand(path: &str) -> PathBuf {
     if p.is_absolute() { p } else { home().join(p) }
 }
 
+/// The checkout `dir` is in: the nearest folder at or above it with a `.git`.
+pub fn repo_root(dir: &str) -> Option<PathBuf> {
+    if dir.trim().is_empty() {
+        return None;
+    }
+    expand(dir).ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
+}
+
+/// The branch checked out in `dir` or in the repository above it, a short commit when HEAD is
+/// detached; None outside a repository. Only reads `.git`, so it's cheap to ask again and again.
+pub fn head_branch(dir: &str) -> Option<String> {
+    let at = repo_root(dir)?;
+    let dot = at.join(".git");
+    // A linked worktree's or submodule's `.git` is a file pointing at its git dir.
+    let git_dir = if dot.is_dir() { dot } else { at.join(std::fs::read_to_string(&dot).ok()?.trim().strip_prefix("gitdir:")?.trim()) };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref:") {
+        // ".invalid": a reftable repository keeps its HEAD elsewhere.
+        Some(r) => r.trim().strip_prefix("refs/heads/").filter(|b| *b != ".invalid").map(str::to_string),
+        None => head.get(..7).map(str::to_string),
+    }
+}
+
 /// Shown with `~` for home, as the desktop does.
 pub fn display(path: &Path) -> String {
     let home = home();
@@ -175,5 +199,32 @@ mod tests {
         }
         assert!(["/x", "~/x", "C:\\a", "C:/a"].iter().all(|p| is_absolute_anywhere(p)));
         assert!(!is_absolute_anywhere("src/x.rs"));
+    }
+
+    #[test]
+    fn head_branch_follows_the_checkout_from_any_folder_inside_it() {
+        let root = std::env::temp_dir().join(format!("winfer-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let sub = repo.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+            assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+        };
+        let branch = |dir: &std::path::Path| super::head_branch(&dir.to_string_lossy());
+        assert_eq!(branch(&repo), None);
+        git(&["init", "-q", "-b", "main"]);
+        assert_eq!(branch(&sub).as_deref(), Some("main"), "unborn branch, from a subfolder");
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&["switch", "-q", "-c", "feat/next"]);
+        assert_eq!(branch(&repo).as_deref(), Some("feat/next"));
+        let linked = root.join("linked");
+        git(&["worktree", "add", "-q", &linked.to_string_lossy(), "-b", "side"]);
+        assert_eq!(branch(&linked).as_deref(), Some("side"));
+        git(&["switch", "-q", "--detach"]);
+        assert_eq!(branch(&repo).map(|b| b.len()), Some(7), "detached: the short commit");
+        assert_eq!(super::head_branch(""), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

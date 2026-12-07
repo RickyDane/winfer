@@ -67,6 +67,13 @@ pub enum Command {
     WorkspaceSwitch(String),
     WorkspaceCreate,
     WorkspaceRemove(String),
+    NewThread { workspace_id: Option<String> },
+    /// Opens the sidebar's project filter (Lifecycle mode).
+    FilterThreads,
+    /// The title bar's workspace tab: the pane view, or the welcome screen when that shows.
+    WorkspaceTab,
+    /// The popover of the workspace tab.
+    WorkspaceTabMenu,
     ToggleWorktrees,
     BrowserOpen { url: String, mode: crate::ui::browser::OpenMode },
     BrowserNewTab,
@@ -174,8 +181,10 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     add("Mod+Ctrl+Left", None, "Make pane narrower".into(), "Layout", true, None, fixed(resize(SplitDir::Row, -RESIZE_STEP)));
     add("Mod+Ctrl+Down", None, "Make pane taller".into(), "Layout", true, None, fixed(resize(SplitDir::Col, RESIZE_STEP)));
     add("Mod+Ctrl+Up", None, "Make pane shorter".into(), "Layout", true, None, fixed(resize(SplitDir::Col, -RESIZE_STEP)));
+    add("Mod+N", None, "New thread".into(), "Workspaces", false, None, fixed(C::NewThread { workspace_id: None }));
     add("Mod+Shift+M", Some("Ctrl+Shift+Alt+M"), "Home: orchestrator for every workspace".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Home))));
     add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all workspaces".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
+    add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Workspace panes or welcome screen".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
     add("Mod+Shift+Y", Some("Ctrl+Shift+Alt+Y"), "Archived sessions".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Archive))));
     add("Mod+Shift+A", Some("Ctrl+Shift+Alt+A"), "Archive or restore pane".into(), "Panes", false, None, fixed(C::ToggleArchiveFocused));
     let overlay = |overlay| C::Overlay { overlay, provider: None };
@@ -308,7 +317,7 @@ pub fn keys_for(cmd: &Command, state: &AppState) -> Option<String> {
 }
 
 /// Forces the split directly containing `id` into `dir`.
-fn force_split_dir(node: &LayoutNode, id: &str, dir: SplitDir) -> LayoutNode {
+pub(super) fn force_split_dir(node: &LayoutNode, id: &str, dir: SplitDir) -> LayoutNode {
     match node {
         LayoutNode::Leaf { .. } => node.clone(),
         LayoutNode::Split { dir: d, sizes, children } => {
@@ -549,13 +558,14 @@ impl Root {
         let view = s.view();
         let ids: Vec<String> = if view == View::Archive {
             s.all_panes().filter(|p| p.archived).map(|p| p.id.clone()).collect()
+        } else if view == View::Overview {
+            s.overview.layout.as_ref().map(leaves).unwrap_or_default()
         } else {
-            let tree = if view == View::Overview { s.overview.layout.as_ref() } else { s.active().and_then(|w| w.layout.as_ref()) };
-            tree.map(leaves).unwrap_or_default()
+            s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default()
         };
         match target {
             PaneRef::Focused => s.focused_pane_id.clone().filter(|id| ids.contains(id)),
-            PaneRef::Id(id) => s.pane(id).map(|_| id.clone()),
+            PaneRef::Id(id) => (s.pane(id).is_some() || (view == View::Overview && super::thread_overview::is_thread_tile(id) && ids.contains(id))).then(|| id.clone()),
             PaneRef::Index(n) => ids.get(n.wrapping_sub(1)).cloned(),
         }
     }
@@ -802,17 +812,45 @@ impl Root {
             }
             C::Close(target) => {
                 if let Some(id) = self.resolve_pane(&target, cx) {
-                    self.close_pane(&id, cx);
+                    if let Some(task_id) = super::thread_overview::parse_thread_tile_id(&id).map(str::to_string) {
+                        self.request_close_thread_tile(&task_id, window, cx);
+                    } else {
+                        self.close_pane(&id, cx);
+                    }
                 }
             }
             C::Focus(target) => {
-                let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| self.state.read(cx).pane(&id).cloned()) else { return };
+                let Some(id) = self.resolve_pane(&target, cx) else { return };
+                if super::thread_overview::is_thread_tile(&id) {
+                    self.update_state(cx, |s| s.focus_pane(&id));
+                    self.focused_view = None;
+                    return;
+                }
+                let Some(pane) = self.state.read(cx).pane(&id).cloned() else { return };
+                if pane.headless && !pane.archived {
+                    if self.show_in_home(&pane.id, cx) {
+                        self.update_state(cx, |s| {
+                            if let Some(p) = s.pane_mut(&pane.id) {
+                                p.unseen = false;
+                            }
+                        });
+                        self.focused_view = None;
+                        return;
+                    }
+                    // Unowned headless pane: pop it back out so it is never unreachable.
+                    self.update_state(cx, |s| {
+                        s.pop_out(&pane.id);
+                    });
+                }
                 self.update_state(cx, |s| {
-                    if pane.workspace_id != s.active_workspace_id {
+                    let is_no_project = pane.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID;
+                    if !is_no_project && pane.workspace_id != s.active_workspace_id {
                         s.set_active_workspace(&pane.workspace_id);
                     }
                     if pane.archived {
                         s.set_view(View::Archive);
+                    } else if is_no_project {
+                        s.set_view(View::Overview);
                     } else if s.view() == View::Archive {
                         s.set_view(View::Workspace);
                     }
@@ -829,11 +867,7 @@ impl Root {
             C::SwapDir(dir) => {
                 let Some(from) = self.resolve_pane(&PaneRef::Focused, cx) else { return };
                 if let Some(to) = self.pane_in_direction(&from, dir, cx) {
-                    self.update_state(cx, |s| {
-                        if let Some(w) = s.active_mut() {
-                            w.layout = w.layout.as_ref().map(|l| swap_leaves(l, &from, &to));
-                        }
-                    });
+                    self.update_layout(cx, |layout, _, _| *layout = layout.as_ref().map(|l| swap_leaves(l, &from, &to)));
                 }
             }
             C::Resize { target, axis, delta } => {
@@ -842,13 +876,38 @@ impl Root {
                 }
             }
             C::Zoom(target) => {
-                let Some(id) = self.resolve_pane(&target, cx).filter(|id| self.state.read(cx).pane(id).is_some_and(|p| !p.archived)) else { return };
+                let Some(id) = self.resolve_pane(&target, cx) else { return };
+                if super::thread_overview::is_thread_tile(&id) {
+                    self.update_state(cx, |s| s.focus_pane(&id));
+                    self.focused_view = None;
+                    self.update_layout(cx, |_, zoomed, _| *zoomed = if zoomed.as_ref() == Some(&id) { None } else { Some(id.clone()) });
+                    return;
+                }
+                let Some(pane) = self.state.read(cx).pane(&id).cloned().filter(|p| !p.archived) else { return };
+                if pane.headless {
+                    if self.show_in_home(&id, cx) {
+                        self.update_state(cx, |s| {
+                            if let Some(p) = s.pane_mut(&id) {
+                                p.unseen = false;
+                            }
+                        });
+                        self.focused_view = None;
+                        return;
+                    }
+                    self.update_state(cx, |s| {
+                        s.pop_out(&id);
+                    });
+                }
                 self.update_state(cx, |s| s.focus_pane(&id));
                 self.focused_view = None;
                 self.update_layout(cx, |_, zoomed, _| *zoomed = if zoomed.as_ref() == Some(&id) { None } else { Some(id.clone()) });
             }
             C::Archive { target, restore } => {
                 let Some(pane) = self.resolve_pane(&target, cx).and_then(|id| self.state.read(cx).pane(&id).cloned()) else { return };
+                if let Some(remote) = pane.remote {
+                    self.remote_archive(&remote.peer, &remote.pane, restore, cx);
+                    return;
+                }
                 if pane.archived != restore {
                     return;
                 }
@@ -868,7 +927,9 @@ impl Root {
             }
             C::ToggleArchiveFocused => {
                 let s = self.state.read(cx);
-                let Some(restore) = s.focused_pane_id.as_deref().and_then(|id| s.pane(id)).map(|p| p.archived) else { return };
+                let Some(restore) = s.focused_pane_id.as_deref().and_then(|id| s.pane(id)).map(|p| {
+                    p.remote.as_ref().and_then(|r| self.remote_pane_archived(r)).unwrap_or(p.archived)
+                }) else { return };
                 self.execute(C::Archive { target: PaneRef::Focused, restore }, window, cx);
             }
             C::InterruptAll => {
@@ -889,7 +950,11 @@ impl Root {
             }
             C::Interrupt(target) => {
                 if let Some(id) = self.resolve_pane(&target, cx) {
-                    let _ = self.interrupt_pane(&id, cx);
+                    if let Some(task_id) = super::thread_overview::parse_thread_tile_id(&id) {
+                        self.interrupt_overview_thread_tile(task_id, cx);
+                    } else {
+                        let _ = self.interrupt_pane(&id, cx);
+                    }
                 }
             }
             C::Approve(target) => {
@@ -913,9 +978,9 @@ impl Root {
                 }
             }
             C::ShowChanges(target) => {
-                if let Some(pane) = self.worktree_of(&target, cx) {
+                if let Some(id) = self.resolve_pane(&target, cx).filter(|id| self.pane_has_diff(id, cx)) {
                     self.update_state(cx, |s| {
-                        s.diff_pane_id = Some(pane.id.clone());
+                        s.diff_pane_id = Some(id);
                         s.palette_query = None;
                         s.cheat_sheet_open = false;
                     });
@@ -964,7 +1029,7 @@ impl Root {
                 }
             }),
             C::WorkspaceSwitchIndex(n) => {
-                let id = self.state.read(cx).workspaces.iter().filter(|w| w.remote.is_none()).nth(n.wrapping_sub(1)).map(|w| w.id.clone());
+                let id = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).nth(n.wrapping_sub(1)).map(|w| w.id.clone());
                 if let Some(id) = id {
                     self.execute(C::WorkspaceSwitch(id), window, cx);
                 }
@@ -991,6 +1056,7 @@ impl Root {
                 })
                 .detach();
             }
+            C::NewThread { workspace_id } => self.open_new_thread(workspace_id, window, cx),
             C::WorkspaceRemove(id) => {
                 let s = self.state.read(cx);
                 let Some(ws) = s.workspaces.iter().find(|w| w.id == id) else { return };
@@ -1056,6 +1122,21 @@ impl Root {
                     });
                 } else {
                     self.browser.update(cx, |b, cx| b.focus_address(window, cx));
+                }
+            }
+            C::WorkspaceTab => self.workspace_tab(cx),
+            C::WorkspaceTabMenu => {
+                let width = window.viewport_size().width;
+                self.open_workspace_tab_menu(point(width / 2.0 - px(60.0), px(40.0)), cx);
+            }
+            C::FilterThreads => {
+                if crate::model::ThreadGrouping::read(self.state.read(cx)) != crate::model::ThreadGrouping::Lifecycle {
+                    self.toast("The project filter belongs to the Lifecycle view of the sidebar", cx);
+                } else {
+                    if !self.state.read(cx).sidebar_open {
+                        self.update_state(cx, |s| s.sidebar_open = true);
+                    }
+                    self.open_thread_filter(point(px(150.0), px(140.0)), cx);
                 }
             }
             C::ToggleSidebar => self.update_state(cx, |s| s.sidebar_open = !s.sidebar_open),
@@ -1126,14 +1207,23 @@ impl Root {
                 let size = if delta == 0 { crate::model::DEFAULT_TERMINAL_FONT_SIZE } else { s.terminal_font_size + delta as f64 };
                 s.set_terminal_font_size(size);
             }),
-            C::View(target) => self.update_state(cx, |s| {
+            C::View(target) => {
+                let cur = self.state.read(cx).view();
                 let next = match target {
                     ViewTarget::Set(v) => v,
-                    ViewTarget::Toggle if s.view() == View::Overview => View::Workspace,
+                    ViewTarget::Toggle if cur == View::Overview => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Home),
                     ViewTarget::Toggle => View::Overview,
                 };
-                s.set_view(next);
-            }),
+                if next == View::Overview && cur != View::Overview {
+                    self.thread_ui.prev_non_overview = Some(cur);
+                }
+                if next == View::Workspace {
+                    // From the welcome screen asked for over panes too.
+                    self.open_workspace_panes(cx);
+                } else {
+                    self.update_state(cx, |s| s.set_view(next));
+                }
+            }
             C::RaceResults(race) => self.open_race_results(race, cx),
             C::HandOff { pane, to } => self.continue_in(&pane, &to, cx),
             C::RedeemReset { key, credit } => self.confirm_reset(key, credit, window, cx),
@@ -1152,8 +1242,14 @@ impl Root {
     /// Focuses the next pane that needs the user (asking first, then unseen results); which one.
     pub(super) fn next_attention(&mut self, cx: &mut Context<Self>) -> Option<Pane> {
         let s = self.state.read(cx);
-        let all: Vec<Pane> = s.workspaces.iter().flat_map(|w| w.layout.as_ref().map(leaves).unwrap_or_default().into_iter().filter_map(|id| w.panes.iter().find(|p| p.id == id).cloned())).collect();
-        let focused = s.focused_pane_id.clone();
+        let in_home = s.view() == View::Home;
+        let mut focused = s.focused_pane_id.clone();
+        // With Home open, the active pane is whichever agent chat Home currently shows (if any).
+        if in_home {
+            focused = self.home_shown_pane(cx);
+        }
+        let s = self.state.read(cx);
+        let all: Vec<Pane> = s.workspaces.iter().flat_map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).cloned()).collect();
         let rank = |p: &Pane| if p.status == AgentStatus::NeedsInput { 0 } else if p.unseen { 1 } else { 2 };
         let start = all.iter().position(|p| Some(&p.id) == focused.as_ref()).map_or(-1, |i| i as i64);
         let len = all.len().max(1) as i64;
@@ -1163,13 +1259,32 @@ impl Root {
         };
         let next = all.iter().enumerate().filter(|(_, p)| rank(p) < 2 && Some(&p.id) != focused.as_ref()).min_by_key(|(i, p)| (rank(p), distance(*i))).map(|(_, p)| p.clone());
         let next = next?;
+        if next.headless {
+            if self.show_in_home(&next.id, cx) {
+                self.update_state(cx, |s| {
+                    if let Some(p) = s.pane_mut(&next.id) {
+                        p.unseen = false;
+                    }
+                });
+                self.focused_view = None;
+                return Some(next);
+            }
+            self.update_state(cx, |s| {
+                s.pop_out(&next.id);
+            });
+        }
         self.update_state(cx, |s| {
-            if next.workspace_id != s.active_workspace_id {
+            let is_no_project = next.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID;
+            if !is_no_project && next.workspace_id != s.active_workspace_id {
                 s.set_active_workspace(&next.workspace_id);
+            }
+            if is_no_project {
+                s.set_view(View::Overview);
             }
             s.focus_pane(&next.id);
         });
         self.focused_view = None;
+        self.show_in_home(&next.id, cx);
         Some(next)
     }
 
@@ -1193,10 +1308,29 @@ impl Root {
         }
         let Some(chord) = event_chord(&event.keystroke) else { return false };
         let s = self.state.read(cx);
-        // ⌘1–9 pick a model while a chat pane's model picker is open.
+        // ⌘1–9 pick a model while a chat pane's or Overview thread tile's model picker is open.
         if chord.len() == 6 && chord.starts_with("Meta+") && chord.ends_with(|c: char| c.is_ascii_digit()) {
-            let picker_open = s.focused_pane_id.as_ref().and_then(|id| self.code_models.get(id)).is_some_and(|m| m.read(cx).state.sheet == Some(crate::code::state::Sheet::Model));
-            if picker_open {
+            let active_model = match s.view() {
+                View::Home => match self.home.thread.as_deref() {
+                    None => self.home_model(crate::voice::CONDUCTOR),
+                    Some(tid) => self
+                        .home
+                        .agent
+                        .get(tid)
+                        .and_then(|pid| self.code_models.get(pid).cloned())
+                        .or_else(|| self.home_model(&crate::voice::task_pane(tid)))
+                        .or_else(|| {
+                            self.task(tid)
+                                .and_then(|t| t.panes.iter().find_map(|p| self.code_models.get(p).cloned()))
+                        }),
+                },
+                _ => s.focused_pane_id.as_deref().and_then(|id| {
+                    super::thread_overview::parse_thread_tile_id(id)
+                        .and_then(|tid| self.overview_tile_code_model(tid, cx))
+                        .or_else(|| self.code_models.get(id).cloned())
+                }),
+            };
+            if active_model.is_some_and(|m| m.read(cx).state.sheet == Some(crate::code::state::Sheet::Model)) {
                 return false;
             }
         }
@@ -1335,6 +1469,9 @@ mod tests {
             assert_eq!(event_chord(&stroke).as_deref(), Some(chord.as_str()), "{}", b.title);
             assert!(seen.insert(chord.clone()), "{chord} is bound twice ({})", b.title);
         }
+        // Verify New thread (Mod+N) and Overview toggle (Mod+Shift+O) are both bound without clashes.
+        assert!(BINDINGS.iter().any(|b| b.id == "new-thread" && b.keys == "Mod+N"));
+        assert!(BINDINGS.iter().any(|b| b.id == "overview-of-all-workspaces" && b.keys == "Mod+Shift+O"));
     }
 
     #[test]

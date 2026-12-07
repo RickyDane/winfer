@@ -84,11 +84,23 @@ pub(super) fn respond(id: &str, ok: bool, text: String) {
     }
 }
 
-/// Tiled panes in layout order, then archived ones (still running, so still reachable).
+/// Tiled panes in layout order, then headless sub-threads, then archived ones (still running, so still reachable).
 fn order(ws: &Workspace) -> Vec<&Pane> {
-    let mut panes: Vec<&Pane> = ws.layout.as_ref().map(leaves).unwrap_or_default().iter().filter_map(|id| ws.panes.iter().find(|p| p.id == *id)).collect();
-    panes.extend(ws.panes.iter().filter(|p| p.archived));
-    panes
+    ws.ordered_panes()
+}
+
+/// Whether a `spawn_agent` call from `caller` for `provider` should start as a headless
+/// sub-thread instead of tiling into the workspace.
+/// True for task orchestrators (`HomePane::Task` or a pane-based remote task orchestrator titled
+/// `"Task N · …"`) spawning non-shell agents, unless `"Open sub-agents as panes"` is enabled.
+pub(super) fn should_spawn_headless(caller: &Pane, provider: &str, open_sub_threads_as_panes: bool) -> bool {
+    if open_sub_threads_as_panes || provider == "shell" {
+        return false;
+    }
+    matches!(crate::voice::home_pane(&caller.id), Some(HomePane::Task(_)))
+        || (caller.provider != "shell"
+            && (caller.custom_title.as_deref().is_some_and(crate::model::is_task_title)
+                || caller.orchestrator_title.as_deref().is_some_and(crate::model::is_task_title)))
 }
 
 fn resolve<'a>(ws: &'a Workspace, reference: &Value) -> Result<&'a Pane, String> {
@@ -400,7 +412,12 @@ impl Root {
                 Outcome::Later
             }
             // Only orchestrators answer for the user, and only here: it may redraw the dialog.
-            winfer_core::question::ANSWER_AGENT if home.is_some() => Outcome::Done(resolve_any(self.state.read(cx), &ws, &a["pane"]).and_then(|(_, p)| self.answer_pane(&p.id, &a["answers"], &who, window, cx))),
+            winfer_core::question::ANSWER_AGENT if home.is_some() => Outcome::Done(resolve_any(self.state.read(cx), &ws, &a["pane"]).and_then(|(_, p)| {
+                if home == Some(HomePane::Conductor) {
+                    self.conductor_takes_pane(&p.id, cx)?;
+                }
+                self.answer_pane(&p.id, &a["answers"], &who, window, cx)
+            })),
             "ask_user" => {
                 let questions = parse_questions(&a["questions"]);
                 if questions.is_empty() {
@@ -442,7 +459,11 @@ impl Root {
         match crate::voice::home_pane(pane_id) {
             Some(HomePane::Conductor) => {
                 let named = a["workspace"].as_str().and_then(|w| s.workspace_named(w));
-                let ws = named.or_else(|| s.active()).or_else(|| s.workspaces.first()).cloned().ok_or("There's no workspace open.")?;
+                let ws = named
+                    .or_else(|| s.active().filter(|w| w.is_user_workspace()))
+                    .or_else(|| s.workspaces.iter().find(|w| w.is_user_workspace()))
+                    .cloned()
+                    .ok_or("There's no workspace open.")?;
                 let me = stand_in(&ws, super::home::home_dir());
                 Ok((ws, me))
             }
@@ -504,6 +525,9 @@ impl Root {
                             } else if let Some(t) = &p.worktree {
                                 parts.push(format!("branch {}", t.branch));
                             }
+                            if p.headless && !p.archived {
+                                parts.push("sub-agent".to_string());
+                            }
                             if p.archived {
                                 parts.push("archived".to_string());
                             }
@@ -521,8 +545,9 @@ impl Root {
                     return Ok(list(w));
                 }
                 if a["all"] == true || home {
-                    let all: Vec<String> = s.workspaces.iter().filter(|w| w.remote.is_none()).map(list).collect();
-                    return Ok(format!("{}\n\nAddress a pane as \"workspace/N\" (e.g. read_pane \"{}/1\").", all.join("\n\n"), s.workspaces.first().map_or("api", |w| w.name.as_str())));
+                    let all: Vec<String> = s.workspaces.iter().filter(|w| w.is_user_workspace() || (w.is_no_project() && !w.panes.is_empty())).map(list).collect();
+                    let sample = s.workspaces.iter().find(|w| w.is_user_workspace()).map_or("api", |w| w.name.as_str());
+                    return Ok(format!("{}\n\nAddress a pane as \"workspace/N\" (e.g. read_pane \"{sample}/1\").", all.join("\n\n")));
                 }
                 Ok(list(ws))
             }
@@ -563,6 +588,9 @@ impl Root {
                 {
                     return Err(format!("Not sent: it's waiting on a question, which a message doesn't answer. Answer it with answer_agent (then send the rest), or ask the user.\n\n{}", q.describe()));
                 }
+                if me.id == crate::voice::CONDUCTOR {
+                    self.conductor_takes_pane(&pane.id, cx)?;
+                }
                 let sent = self.send_text(&pane.id, text, a["submit"] != false, cx)?;
                 let target = describe(self.state.read(cx), ws, &pane);
                 let line: String = text.lines().next().unwrap_or("").chars().take(80).collect();
@@ -583,12 +611,13 @@ impl Root {
                     Some(HomePane::Task(t)) => self.task_goal(&t),
                     _ => None,
                 };
+                let headless = should_spawn_headless(me, &provider.id, s.open_sub_threads_as_panes());
                 let opts = AddPane {
                     task_goal,
                     // The name the spawning agent gives it (its orchestrator's, for a task's agents).
                     orchestrator_title: a["title"].as_str().map(str::to_string),
                     workspace_id: Some(ws.id.clone()),
-                    prompt: a["prompt"].as_str().map(str::to_string),
+                    prompt: a["prompt"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string),
                     worktree: a["worktree"].as_bool(),
                     model: match a["model"].as_str().map(str::trim).filter(|m| !m.is_empty() && *m != "default") {
                         // A model as said ("haiku") becomes the spec or id the agent takes.
@@ -596,7 +625,8 @@ impl Root {
                         None => None,
                     },
                     effort: a["effort"].as_str().map(str::trim).filter(|e| !e.is_empty() && *e != "default").map(str::to_string),
-                    split_from: Some(me.id.clone()).filter(|id| ws.panes.iter().any(|p| p.id == *id)),
+                    split_from: (!headless).then(|| me.id.clone()).filter(|id| ws.panes.iter().any(|p| p.id == *id)),
+                    headless,
                     ..Default::default()
                 };
                 let new_id = self.state.update(cx, |s, cx| {
@@ -609,10 +639,14 @@ impl Root {
                     let t = t.to_string();
                     self.home_owns(&me.id, &new_id, cx);
                     self.task_gets_pane(&t, &new_id, cx);
+                } else if self.is_users_pane(&me.id) {
+                    // What the user's own agents start is theirs too.
+                    self.note_direct_pane(&new_id);
+                    self.save_home(cx);
                 }
                 let s = self.state.read(cx);
                 let fresh = s.workspaces.iter().find(|w| w.id == ws.id).cloned().unwrap_or_default();
-                if ws.id != s.active_workspace_id || s.view() != View::Workspace {
+                if headless || ws.id != s.active_workspace_id || s.view() != View::Workspace {
                     self.start_detached(&new_id, cx);
                 }
                 let index = order(&fresh).iter().position(|p| p.id == new_id).unwrap_or(0) + 1;

@@ -107,7 +107,7 @@ impl Root {
     }
 
     fn reload_skills(&mut self, cx: &mut Context<Self>) {
-        let mut projects: Vec<String> = self.state.read(cx).workspaces.iter().map(|w| w.root_dir.clone()).filter(|d| !d.is_empty()).collect();
+        let mut projects: Vec<String> = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.root_dir.clone()).filter(|d| !d.is_empty()).collect();
         projects.dedup();
         self.skill_page.projects = projects.clone();
         cx.spawn(async move |this, cx| {

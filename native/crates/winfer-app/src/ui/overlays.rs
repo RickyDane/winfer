@@ -101,10 +101,8 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     add("Change model…", overlay(Overlay::Model));
     add("Close all panes", C::CloseAll);
     if let Some(w) = active {
-        for (i, id) in w.layout.as_ref().map(leaves).unwrap_or_default().iter().enumerate() {
-            if let Some(pane) = w.panes.iter().find(|p| p.id == *id) {
-                add(&format!("Focus Pane {}: {}", i + 1, s.provider_name(&pane.provider)), C::Focus(PaneRef::Id(id.clone())));
-            }
+        for (i, pane) in w.ordered_panes().into_iter().filter(|p| !p.archived).enumerate() {
+            add(&format!("Focus Pane {}: {}", i + 1, s.provider_name(&pane.provider)), C::Focus(PaneRef::Id(pane.id.clone())));
         }
     }
     add("Next agent needing attention", C::NextAttention);
@@ -124,9 +122,13 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
         add(&format!("Restore from archive: {}", s.pane_label(p)), C::Archive { target: PaneRef::Id(p.id.clone()), restore: true });
     }
     add("Archived sessions", C::View(ViewTarget::Set(View::Archive)));
+    add("New thread…", C::NewThread { workspace_id: None });
+    add("Filter threads by project…", C::FilterThreads);
     add("Home: orchestrator for every workspace", C::View(ViewTarget::Set(View::Home)));
     add("Overview of all workspaces", C::View(ViewTarget::Set(View::Overview)));
     add("Back to the workspace view", C::View(ViewTarget::Set(View::Workspace)));
+    add("Workspace panes or welcome screen", C::WorkspaceTab);
+    add("Switch workspace…", C::WorkspaceTabMenu);
     add("Session progress", overlay(Overlay::Progress));
     add("New worktree from a branch…", overlay(Overlay::Branch));
     add("History of merged features", overlay(Overlay::History));
@@ -141,7 +143,7 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     for preset in PRESETS {
         add(&format!("Layout: {}", preset_name(preset)), C::LayoutPreset(Some(preset)));
     }
-    for w in &s.workspaces {
+    for w in s.workspaces.iter().filter(|w| w.is_user_workspace()) {
         add(&format!("Workspace: {}", w.name), C::WorkspaceSwitch(w.id.clone()));
     }
     add("New workspace…", C::WorkspaceCreate);

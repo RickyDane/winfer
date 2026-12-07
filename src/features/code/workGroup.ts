@@ -7,46 +7,13 @@ export type DisplayRow =
       key: string;
       start: number;
       end: number;
-      workedMs: number | null;
       active: boolean;
     }
-  | { kind: "working"; key: string };
+  | { kind: "working"; key: string }
+  /** The folded middle of a finished turn; its rows follow it when expanded. */
+  | { kind: "turn"; key: string; ms: number | null; steps: number };
 
 const isWorkItem = (it: Item) => it.kind === "tool" || it.kind === "reasoning";
-
-/** "Worked for 12s" / "Worked for 3m 24s" / "Worked for 1h 02m". */
-export function fmtWorkedFor(ms: number): string {
-  const t = Math.max(1, Math.round(ms / 1000));
-  const h = Math.floor(t / 3600);
-  const m = Math.floor((t % 3600) / 60);
-  const sec = t % 60;
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `Worked for ${h ? `${h}h ${pad(m)}m` : m ? `${m}m ${pad(sec)}s` : `${sec}s`}`;
-}
-
-/** Duration in ms for a compacted work group, or null when timestamps are unavailable (e.g. restored history). */
-export function groupDurationMs(
-  items: Item[],
-  start: number,
-  end: number,
-  workedMs: number | null,
-): number | null {
-  if (workedMs != null && workedMs > 0) return workedMs;
-  let minStart = Infinity;
-  let maxEnd = 0;
-  for (let i = start; i <= end; i++) {
-    const it = items[i];
-    if (it.kind === "tool" || it.kind === "reasoning") {
-      if (it.started > 0) minStart = Math.min(minStart, it.started);
-      const ended = it.ended ?? 0;
-      if (ended > maxEnd) maxEnd = ended;
-    }
-  }
-  if (minStart < Infinity && maxEnd >= minStart) {
-    return Math.max(1000, maxEnd - minStart);
-  }
-  return null;
-}
 
 export interface GroupSummary {
   /** The most recent tool or reasoning step in the group. */
@@ -199,12 +166,7 @@ export function buildDisplayRows(
     const turnEnd = i;
     const isLastTurn = turnEnd === items.length;
 
-    let hasWork = false;
-    let turnWorkedIdx = -1;
-    for (let k = turnStart; k < turnEnd; k++) {
-      if (isWorkItem(items[k])) hasWork = true;
-      if (items[k].kind === "worked") turnWorkedIdx = k;
-    }
+    const hasWork = items.slice(turnStart, turnEnd).some(isWorkItem);
 
     if (!hasWork) {
       for (let k = turnStart; k < turnEnd; k++) {
@@ -219,17 +181,9 @@ export function buildDisplayRows(
       continue;
     }
 
-    const turnWorkedMs =
-      turnWorkedIdx >= 0 ? (items[turnWorkedIdx] as Extract<Item, { kind: "worked" }>).ms : null;
-
     // Split the turn on `notice` items so warnings/errors are never hidden inside a collapsed group.
-    const workRowIndices: number[] = [];
     let segStart = turnStart;
     while (segStart < turnEnd) {
-      if (segStart === turnWorkedIdx) {
-        segStart++;
-        continue;
-      }
       if (items[segStart].kind === "notice") {
         rows.push({ kind: "item", index: segStart, key: items[segStart].key });
         segStart++;
@@ -237,7 +191,7 @@ export function buildDisplayRows(
       }
 
       let segEnd = segStart;
-      while (segEnd < turnEnd && items[segEnd].kind !== "notice" && segEnd !== turnWorkedIdx) {
+      while (segEnd < turnEnd && items[segEnd].kind !== "notice") {
         segEnd++;
       }
 
@@ -252,16 +206,13 @@ export function buildDisplayRows(
         }
       } else {
         // Group from the first item in this segment through its last tool/reasoning step.
-        const isTrailingInTurn =
-          isLastTurn && lastWork === segEnd - 1 && (segEnd === turnEnd || segEnd === turnWorkedIdx);
+        const isTrailingInTurn = isLastTurn && lastWork === segEnd - 1 && segEnd === turnEnd;
         const active = busy && isTrailingInTurn;
-        workRowIndices.push(rows.length);
         rows.push({
           kind: "work",
           key: `wg-${items[segStart].key}`,
           start: segStart,
           end: lastWork,
-          workedMs: null,
           active,
         });
         for (let k = lastWork + 1; k < segEnd; k++) {
@@ -271,15 +222,113 @@ export function buildDisplayRows(
 
       segStart = segEnd;
     }
-
-    // Attach the turn's authoritative Worked duration to its single work group (suppressing a duplicate divider).
-    if (workRowIndices.length === 1 && turnWorkedMs != null) {
-      const row = rows[workRowIndices[0]];
-      if (row.kind === "work") row.workedMs = turnWorkedMs;
-    } else if (turnWorkedIdx >= 0 && workRowIndices.length === 0) {
-      rows.push({ kind: "item", index: turnWorkedIdx, key: items[turnWorkedIdx].key });
-    }
   }
 
   return rows;
+}
+
+/** `12s`, `2m 14s`, `1h 02m`. */
+export function turnLabel(ms: number | null, steps: number): string {
+  const count = `${steps} ${steps === 1 ? "step" : "steps"}`;
+  if (ms === null) return `Worked · ${count}`;
+  const s = Math.max(1, Math.floor(ms / 1000));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const time = s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${pad(s % 60)}s` : `${Math.floor(s / 3600)}h ${pad(Math.floor((s % 3600) / 60))}m`;
+  return `Worked for ${time} · ${count}`;
+}
+
+/** Splits a work group that holds the turn's answer (more work followed it) around it. */
+function splitAt(items: Item[], row: DisplayRow, answer: number): DisplayRow[] {
+  if (row.kind !== "work" || answer < row.start || answer > row.end) return [row];
+  const part = (start: number, end: number): DisplayRow[] => {
+    if (start > end) return [];
+    if (items.slice(start, end + 1).some(isWorkItem))
+      return [{ kind: "work", key: `wg-${items[start].key}`, start, end, active: false }];
+    return items.slice(start, end + 1).map((it, i) => ({ kind: "item", index: start + i, key: it.key }));
+  };
+  return [
+    ...part(row.start, answer - 1),
+    { kind: "item", index: answer, key: items[answer].key },
+    ...part(answer + 1, row.end),
+  ];
+}
+
+/**
+ * Folds each finished turn: after a user message only the final assistant text, errors and any
+ * notices after that text stay; the rest goes under one `turn` row, followed by all of it again
+ * when its key is in `expanded`. A running turn (including what was steered into it) is left as is.
+ */
+export function collapseTurns(
+  items: Item[],
+  rows: DisplayRow[],
+  busy: boolean,
+  ends: Record<string, number>,
+  expanded: ReadonlySet<string>,
+): DisplayRow[] {
+  const isUser = (r: DisplayRow) => r.kind === "item" && items[r.index].kind === "user";
+  const lastUser = items.reduce((last, it, i) => (it.kind === "user" ? i : last), -1);
+  const out: DisplayRow[] = [];
+  let r = 0;
+  while (r < rows.length) {
+    const head = rows[r++];
+    out.push(head);
+    if (head.kind !== "item") continue;
+    const user = items[head.index];
+    if (user.kind !== "user") continue;
+    let body: DisplayRow[] = [];
+    while (r < rows.length && !isUser(rows[r])) body.push(rows[r++]);
+    const end = ends[user.key];
+    if (busy && (head.index === lastUser || (end === undefined && user.at > 0))) {
+      out.push(...body);
+      continue;
+    }
+    let answer = -1;
+    for (let i = head.index + 1; i < items.length && items[i].kind !== "user"; i++) {
+      const it = items[i];
+      if (it.kind === "text" && it.text.trim()) answer = i;
+    }
+    body = body.flatMap((row) => splitAt(items, row, answer));
+    const stays = (row: DisplayRow) => {
+      if (row.kind !== "item") return false;
+      const it = items[row.index];
+      return row.index === answer || (it.kind === "notice" && (it.tone === "error" || (answer >= 0 && row.index > answer)));
+    };
+    let folded = 0;
+    let steps = 0;
+    for (const row of body) {
+      if (stays(row) || (row.kind !== "item" && row.kind !== "work")) continue;
+      const covered = row.kind === "item" ? [items[row.index]] : items.slice(row.start, row.end + 1);
+      folded += covered.length;
+      steps += covered.filter(isWorkItem).length;
+    }
+    if (!folded) {
+      out.push(...body);
+      continue;
+    }
+    const key = `turn-${user.key}`;
+    const open = expanded.has(key);
+    const ms = end !== undefined && user.at > 0 ? Math.max(0, end - user.at) : null;
+    out.push({ kind: "turn", key, ms, steps: steps || folded });
+    out.push(...body.filter((row) => open || stays(row)));
+  }
+  return out;
+}
+
+/**
+ * When each not yet settled user message's turn ended: a message steered into the turn closes the
+ * one before it, the last one ends `now` (again after a follow-up turn).
+ */
+export function settleTurns(items: Item[], ends: Record<string, number>, now: number): Record<string, number> {
+  const out = { ...ends };
+  let next = now;
+  let last = true;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.kind !== "user") continue;
+    if (it.at === 0 || (!last && it.key in out)) break;
+    out[it.key] = next;
+    next = it.at;
+    last = false;
+  }
+  return out;
 }

@@ -341,7 +341,7 @@ impl Root {
                             cx.notify();
                         }))))
             }
-            Some(PairStatus::Done { peer_name }) => result_banner(c, &Ok(format!("Paired with {peer_name}. Its sessions show in the sidebar under Connected.")), Some(
+            Some(PairStatus::Done { peer_name }) => result_banner(c, &Ok(format!("Paired with {peer_name}. Its sessions show in the sidebar as threads.")), Some(
                 button(c, "connect-dismiss", None, "OK", Look::Plain, true).on_click(cx.listener(|_, _, _, cx| {
                     if let Some(connect) = crate::connect::get() {
                         connect.pair_dismiss();

@@ -2,8 +2,9 @@ import type { CSSProperties } from "react";
 import {
   ArrowDown, ArrowUp, Bell, Bot, Brain, Bug, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleDashed, CircleQuestionMark, Compass, Copy, Ellipsis,
   FilePen, FileText, Gauge, FlaskConical, Folder, FolderSearch, Globe, GitBranch, Hand, Info, Laptop, Lightbulb, Link, Minus, Pencil, Plus, RefreshCw, Search, Settings,
-  ShieldQuestionMark, Sparkles, Square, SquareTerminal, Wrench, X, Zap,
+  Paperclip, ShieldQuestionMark, Sparkles, Square, SquareTerminal, Wrench, X, Zap,
   PanelRight, Smartphone, ArrowLeft, ArrowRight, Keyboard, House, Layers, Power, Delete, CornerDownLeft, Image, ExternalLink, MessageSquare, MessagesSquare, Save, Eye, Code,
+  Download, FileCode, FileImage, FileArchive, FileVideo, FileAudio, FileSpreadsheet, FileJson, FileTerminal, ArrowUpDown, EyeOff, FolderGit2,
 } from "lucide-react";
 import type { ClientState } from "../client";
 // Official marks, shared with the desktop's ProviderIcon.
@@ -30,6 +31,7 @@ const ICONS = {
   plus: Plus,
   check: Check,
   x: X,
+  attach: Paperclip,
   chevron: ChevronDown,
   right: ChevronRight,
   down: ArrowDown,
@@ -81,6 +83,18 @@ const ICONS = {
   save: Save,
   eye: Eye,
   code: Code,
+  download: Download,
+  fileCode: FileCode,
+  fileImage: FileImage,
+  fileArchive: FileArchive,
+  fileVideo: FileVideo,
+  fileAudio: FileAudio,
+  fileSheet: FileSpreadsheet,
+  fileJson: FileJson,
+  fileShell: FileTerminal,
+  sort: ArrowUpDown,
+  eyeOff: EyeOff,
+  folderGit: FolderGit2,
 } as const;
 export type IconName = keyof typeof ICONS;
 

@@ -1032,7 +1032,7 @@ fn agents_line(app: &App, width: usize, t: Duration) -> Option<Line<'static>> {
     let hint_w: usize = hint.iter().map(|s| s.content.width()).sum();
     let mut hidden = 0;
     for (i, a) in running.iter().enumerate() {
-        let title = if a.title.trim().is_empty() { "subagent" } else { a.title.trim() };
+        let title = if a.title.trim().is_empty() { "sub-agent" } else { a.title.trim() };
         let took = anim::elapsed(now.duration_since(a.started));
         let mut info = String::new();
         if a.steps > 0 {

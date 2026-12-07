@@ -37,7 +37,7 @@ pub fn origin(text: &str) -> Origin {
 /// Whether `item` is part of the model's answer (as opposed to a user message or an informational
 /// notice like "OpenCode takes this after the current turn."). Error notices end a turn.
 fn is_reply(item: &Item) -> bool {
-    matches!(item, Item::Text { .. } | Item::Reasoning { .. } | Item::Tool { .. } | Item::Worked { .. } | Item::Notice { error: true, .. })
+    matches!(item, Item::Text { .. } | Item::Reasoning { .. } | Item::Tool { .. } | Item::Notice { error: true, .. })
 }
 
 /// The turn that just ended: the index of the message it answered (the latest one with something
@@ -315,10 +315,6 @@ mod tests {
         Item::Text { key: key.into(), text: text.into(), streaming }
     }
 
-    fn worked(key: &str) -> Item {
-        Item::Worked { key: key.into(), ms: 1200 }
-    }
-
     #[test]
     fn speech_before_a_diagram_call_streams_immediately_and_continues_after() {
         let mut c = Chat::new(vec![]);
@@ -386,8 +382,8 @@ mod tests {
     #[test]
     fn the_turn_that_ended_is_the_last_answered_message() {
         // A message sent while Home worked waits at the end: the turn answered the one before.
-        let items = [user("u1", "User (via voice): a"), text("t1", "Done.", false), worked("w1"), user("u2", "typed")];
-        assert_eq!(ended_turn(&items), Some((0, 3)));
+        let items = [user("u1", "User (via voice): a"), text("t1", "Done.", false), user("u2", "typed")];
+        assert_eq!(ended_turn(&items), Some((0, 2)));
         assert!(!voice_waiting(&items));
         let items = [user("u1", "typed"), text("t1", "Done.", false), user("u2", "User (via voice): b")];
         assert_eq!(ended_turn(&items), Some((0, 2)));

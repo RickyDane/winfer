@@ -1,7 +1,7 @@
 //! Home's drill-in navigation (which chat a task card opens) and the task / machine references
 //! Home's chats turn into links. Pure, so it's tested without a window.
 
-use super::home::TaskMode;
+use super::home::{HomeTask, TaskMode};
 use crate::code::protocol::Approval;
 use crate::code::state::Item;
 use crate::theme::Colors;
@@ -10,6 +10,27 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::text::{InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
 use gpui_kit::*;
 use std::sync::Arc;
+
+/// The task still on Home (open or settled) that owns `pane`, preferring an open task over a
+/// settled one and newest `updated` on ties. `remote`: for a tile of another machine's pane,
+/// `(peer, pane there)`.
+pub fn owning_task<'a>(tasks: &'a [HomeTask], pane: &str, remote: Option<(&str, &str)>) -> Option<&'a str> {
+    let has = |t: &&HomeTask| {
+        t.panes.iter().any(|p| p == pane)
+            || (t.mode == TaskMode::Remote && remote.is_some_and(|(peer, there)| t.machine.as_deref() == Some(peer) && t.remote_pane.as_deref() == Some(there)))
+    };
+    tasks.iter().filter(has).max_by_key(|t| (t.stage.open(), t.updated)).map(|t| t.id.as_str())
+}
+
+/// Where a click on a waiting agent goes: the task whose chat Home shows it in, or None to focus
+/// its pane. `remote`: for a tile of another machine's pane, (peer, pane there). An open task wins
+/// over a finished one that had the same agent.
+pub fn waiting_target<'a>(home_open: bool, tasks: &'a [HomeTask], pane: &str, remote: Option<(&str, &str)>) -> Option<&'a str> {
+    if !home_open {
+        return None;
+    }
+    owning_task(tasks, pane, remote)
+}
 
 /// What a task's chat in Home shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,11 +65,13 @@ pub fn who(mode: TaskMode, picked: Option<&str>, panes: &[String], open: impl Fn
 }
 
 /// Home's replies after the first `seen` items: the "n new" on the way back.
+#[allow(dead_code)]
 pub fn new_replies(items: &[Item], seen: usize) -> usize {
     items.iter().skip(seen).filter(|i| matches!(i, Item::Text { text, .. } if !text.trim().is_empty())).count()
 }
 
 /// Home's latest reply as one short line, for the strip above a task's chat.
+#[cfg(test)]
 pub fn latest_reply(items: &[Item]) -> Option<String> {
     let text = items.iter().rev().find_map(|i| match i {
         Item::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
@@ -95,6 +118,18 @@ pub fn thread_sub(ask: Option<&str>, step: Option<&str>, status: crate::model::A
     (what.into(), false)
 }
 
+/// A sub-agent on another machine as the thread shows it: while that machine is offline its
+/// state is unknown (never done, never asking), not the last one seen.
+pub const OFFLINE: &str = "offline · status unknown";
+
+pub fn remote_sub_state(online: bool, status: crate::model::AgentStatus, sub: String, asks: bool) -> (crate::model::AgentStatus, String, bool) {
+    if online {
+        (status, sub, asks)
+    } else {
+        (crate::model::AgentStatus::Idle, OFFLINE.into(), false)
+    }
+}
+
 pub struct Asker<'a> {
     pub pane: Option<String>,
     pub name: String,
@@ -127,6 +162,41 @@ pub fn task_waiting(title: &str, askers: &[Asker], needs_you: Option<&str>) -> V
 pub struct Refs {
     pub tasks: Vec<u32>,
     pub machines: Vec<String>,
+    /// What its event rows show about each task.
+    pub info: Vec<TaskInfo>,
+}
+
+/// The status word of an event row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowStatus {
+    Running,
+    Ready,
+    Handled,
+    NeedsYou,
+    Failed,
+}
+
+impl RowStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Ready => "Ready",
+            Self::Handled => "Handled",
+            Self::NeedsYou => "Needs you",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskInfo {
+    pub number: u32,
+    /// Its short name, else its goal.
+    pub title: String,
+    pub workspace: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub status: RowStatus,
 }
 
 impl Refs {
@@ -418,9 +488,31 @@ fn strip_italics(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_remote_sub_agent_of_an_offline_machine_is_unknown_not_done() {
+        use crate::model::AgentStatus::*;
+        assert_eq!(super::remote_sub_state(true, Done, "done".into(), false), (Done, "done".into(), false));
+        assert_eq!(super::remote_sub_state(false, Done, "done".into(), false), (Idle, super::OFFLINE.into(), false));
+        assert_eq!(super::remote_sub_state(false, NeedsInput, "Run it?".into(), true), (Idle, super::OFFLINE.into(), false));
+    }
+
     use super::*;
     use core::prelude::v1::test;
     use gpui_kit::component::text::TextView;
+
+    #[test]
+    fn a_waiting_agent_opens_its_task_only_while_home_is_open() {
+        use super::super::home::Stage;
+        let task = |id: &str, stage, panes: &[&str]| HomeTask { id: id.into(), stage, panes: panes.iter().map(|p| p.to_string()).collect(), ..Default::default() };
+        let remote = HomeTask { id: "r".into(), mode: TaskMode::Remote, machine: Some("peer".into()), remote_pane: Some("p9".into()), ..Default::default() };
+        let tasks = [task("old", Stage::Merged, &["a"]), task("new", Stage::NeedsYou, &["a", "b"]), remote];
+        assert_eq!(waiting_target(true, &tasks, "b", None), Some("new"));
+        assert_eq!(waiting_target(true, &tasks, "a", None), Some("new"), "the open task wins");
+        assert_eq!(waiting_target(true, &tasks, "tile", Some(("peer", "p9"))), Some("r"));
+        assert_eq!(waiting_target(true, &tasks, "tile", Some(("other", "p9"))), None);
+        assert_eq!(waiting_target(true, &tasks, "loose", None), None, "no task: focus the pane");
+        assert_eq!(waiting_target(false, &tasks, "b", None), None, "outside Home: focus the pane");
+    }
 
     #[test]
     fn a_thread_line_shows_its_ask_then_its_step_then_its_status() {
@@ -433,7 +525,7 @@ mod tests {
     }
 
     fn refs() -> Refs {
-        Refs { tasks: vec![1, 2, 12], machines: vec!["mac-studio".into(), "hetzner-01".into(), "mac".into()] }
+        Refs { tasks: vec![1, 2, 12], machines: vec!["mac-studio".into(), "hetzner-01".into(), "mac".into()], ..Default::default() }
     }
 
     #[test]

@@ -95,7 +95,7 @@ other side forgets the pairing).
 
 A peer is a mobile device `connect:<peerId>` to the host's mobile bridge, so every request of
 [docs/mobile/protocol.md](../mobile/protocol.md) works: `panes.get`, `thread.get`, `send`, `approve`, `decline`,
-`interrupt`, `choose`, `config.get`, `models.get`, `pane.set`, `pane.new`, `pane.close`, `usage.get`, with the same
+`interrupt`, `choose`, `config.get`, `models.get`, `pane.set`, `pane.new`, `pane.archive`, `pane.close`, `usage.get`, with the same
 replies. A peer that sent `panes.get` gets the `panes`/`status` pushes the phones get. Panes that are themselves
 other machines' (remote tiles) are left out. `connect.presence {active: true}` tells the other side the user is at this
 machine (sent at most every 20 s while active), so it holds back its notifications for 2 min.
@@ -142,7 +142,7 @@ sealed like all others. Code: `winfer-connect/src/caps.rs`, `winfer-core/src/mem
 `tool.call {id, name, args, caller}` → `tool.result {id, ok, text}`. Hosts (desktops and servers alike) run
 `read_pane`, `send_to_pane`, `spawn_agent` (`args.workspace` = a workspace name, an error if there's none by that name;
 default the first; `model`, `effort`; answers with the new pane's `machine:N`), `list_panes_all` (workspaces and panes
-numbered across all workspaces) and `pane_action {pane, action: approve|decline|interrupt|close}`. `args.pane` is the
+numbered across all workspaces) and `pane_action {pane, action: approve|decline|interrupt|archive|restore|close}`. `args.pane` is the
 host's pane id or a number in the host's own `list_panes_all` order: callers pass the N of `machine:N` through, so
 addresses never depend on a stale mirror. Clients time out after 30 s.
 
@@ -162,7 +162,7 @@ the user confirms) and `list_sign_ins`/`push_sign_in` (`account.push`). Not for 
 |---|---|---|
 | `server.update` | client | — → `ack {ok, version?, error?}`; the server updates to the newest release and restarts |
 | `fs.list` | client | `path` (`~` for home) → `fs {path, parent?, git, dirs: [{name, git}], truncated, error?}` |
-| `file.call` | client | `op` (`list`, `stat`, `read_text`, `write_text`, `read_bytes`, `resolve`, `git_show`), op fields → `ack {ok, value?, error?}` (remote file browsing, viewing, editing, diffing and link resolution in the desktop's Files side panel) |
+| `file.call` | client | `op` (`list`, `stat`, `read_text`, `write_text`, `read_bytes`, `resolve`, `git_show`, `upload`), op fields → `ack {ok, value?, error?}` (remote file browsing, viewing, editing, diffing and link resolution in the desktop's Files side panel). `upload` (`key`, `name`, `offset`, `size` ≤ 100 MiB, `data` base64 ≤ 4 MiB decoded, `last`) → `{received, path?}`: a file attached to a chat that runs on that machine, sent in 2 MiB chunks; once `last` is in, `path` is where it is there and the chat's `send` names that path. Machines from before this answer `Unknown file op: upload`, shown as "needs a newer winfer" |
 | `file.open` | server | `path`, `line?`, `workspaceId?` — asks connected desktops to open a file from this machine in their Files side panel (sent when a server agent calls `open_file`) |
 | `workspace.new` | client | `path`, `name?` → `ack {ok, workspaceId}` (an existing workspace for that folder is reused) |
 | `workspace.remove` | client | `workspaceId` → `ack {ok}`: its sessions close, the folder and worktrees stay (servers and desktops) |
@@ -233,10 +233,11 @@ one's ack.
 | `device.frame` | host | `streamId`, `codec` (`h264`, `jpeg` or `png`), `key` (a keyframe), `data` (base64) |
 | `device.end` | host | `streamId`, `error`: the stream stopped (the device went away, the video ended) |
 
-Ops: `list` (`{android: {adb, devices: [{serial, state, model, emulator}], avds}, ios: {simctl, input, devices: [{udid,
+Ops: `list` (`{android: {adb, devices: [{serial, state, model, emulator, avd}], avds}, ios: {simctl, input, devices: [{udid,
 name, state, runtime, booted}]}}`; `input` is the simulator input tool there, `axe` or `idb`, or null), `host`
 (`{form}`: what computer it is, for its icon: `laptop`, `desktop`, `imac`, `mac-studio`, `mac-mini` or `mac-pro`), `boot {platform,
-device}` (an AVD name, started without a window on a server, or a simulator udid), `attach {streamId, platform
+device}` (an AVD name, started without a window on a server, or a simulator udid), `shutdown {platform, device}` (an
+emulator's serial or a simulator udid; physical devices are refused), `attach {streamId, platform
 (`android`/`ios`), device (serial/udid), name}` (`{codec, live, input, inputTool?, width?, height?}`; `live`: touches
 follow the pointer, else a press becomes a tap or swipe when it lifts; `input` false: view only), `frameDone {streamId}`,
 `detach {streamId}`, and `input {streamId, kind, …}`, applied in order:

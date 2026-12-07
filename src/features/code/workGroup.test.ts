@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Item } from "./store";
-import { buildDisplayRows, describeStep, fmtWorkedFor, groupDurationMs, summarizeGroup } from "./workGroup";
+import { buildDisplayRows, collapseTurns, describeStep, settleTurns, summarizeGroup, turnLabel } from "./workGroup";
 
 const user = (key: string): Item => ({ kind: "user", key, text: "hi", at: 1 });
 const text = (key: string, streaming = false): Item => ({ kind: "text", key, text: "hello", streaming });
@@ -24,7 +24,6 @@ const tool = (key: string, ok?: boolean, started = 1000, ended?: number): Item =
   ended,
 });
 const notice = (key: string): Item => ({ kind: "notice", key, text: "note", tone: "info" });
-const worked = (key: string, ms: number): Item => ({ kind: "worked", key, ms });
 
 describe("buildDisplayRows", () => {
   it("shows a Working row right after a user message while busy", () => {
@@ -40,11 +39,11 @@ describe("buildDisplayRows", () => {
     const rows = buildDisplayRows(items, true, true);
     expect(rows).toEqual([
       { kind: "item", index: 0, key: "u1" },
-      { kind: "work", key: "wg-r1", start: 1, end: 4, workedMs: null, active: true },
+      { kind: "work", key: "wg-r1", start: 1, end: 4, active: true },
     ]);
   });
 
-  it("settles the work group and absorbs Worked once final text arrives and turn completes", () => {
+  it("settles the work group once final text arrives and turn completes", () => {
     const items: Item[] = [
       user("u1"),
       reason("r1", false, 1000, 2000),
@@ -52,12 +51,11 @@ describe("buildDisplayRows", () => {
       text("a1"),
       tool("t2", true, 4000, 8000),
       text("a2"),
-      worked("w1", 92_000),
     ];
     const rows = buildDisplayRows(items, false, true);
     expect(rows).toEqual([
       { kind: "item", index: 0, key: "u1" },
-      { kind: "work", key: "wg-r1", start: 1, end: 4, workedMs: 92_000, active: false },
+      { kind: "work", key: "wg-r1", start: 1, end: 4, active: false },
       { kind: "item", index: 5, key: "a2" },
     ]);
   });
@@ -69,12 +67,11 @@ describe("buildDisplayRows", () => {
       tool("t2", true, 2000, 3000),
       notice("n1"),
       text("a2"),
-      worked("w1", 5000),
     ];
     const rows = buildDisplayRows(items, false, true);
     expect(rows).toEqual([
       { kind: "item", index: 0, key: "u1" },
-      { kind: "work", key: "wg-t1", start: 1, end: 2, workedMs: 5000, active: false },
+      { kind: "work", key: "wg-t1", start: 1, end: 2, active: false },
       { kind: "item", index: 3, key: "n1" },
       { kind: "item", index: 4, key: "a2" },
     ]);
@@ -87,24 +84,9 @@ describe("buildDisplayRows", () => {
   });
 });
 
-describe("groupDurationMs & fmtWorkedFor & summarizeGroup", () => {
-  it("formats durations cleanly", () => {
-    expect(fmtWorkedFor(400)).toBe("Worked for 1s");
-    expect(fmtWorkedFor(12_000)).toBe("Worked for 12s");
-    expect(fmtWorkedFor(92_000)).toBe("Worked for 1m 32s");
-    expect(fmtWorkedFor(204_000)).toBe("Worked for 3m 24s");
-    expect(fmtWorkedFor(3_720_000)).toBe("Worked for 1h 02m");
-  });
-
-  it("uses explicit workedMs first, then item timestamps, and returns null for restored items", () => {
-    const live: Item[] = [tool("t1", true, 1000, 2500), tool("t2", false, 2500, 5000)];
-    expect(groupDurationMs(live, 0, 1, 9000)).toBe(9000);
-    expect(groupDurationMs(live, 0, 1, null)).toBe(4000);
-
-    const restored: Item[] = [tool("t1", true, 0, 0)];
-    expect(groupDurationMs(restored, 0, 0, null)).toBeNull();
-
-    const summary = summarizeGroup(live, 0, 1);
+describe("summarizeGroup & describeStep", () => {
+  it("counts tools and failures and keeps the last step", () => {
+    const summary = summarizeGroup([tool("t1", true, 1000, 2500), tool("t2", false, 2500, 5000)], 0, 1);
     expect(summary.toolCount).toBe(2);
     expect(summary.failedCount).toBe(1);
     expect(summary.lastStep?.key).toBe("t2");
@@ -135,5 +117,39 @@ describe("groupDurationMs & fmtWorkedFor & summarizeGroup", () => {
     expect(
       describeStep({ kind: "tool", key: "t7", name: "winfer · bg", title: "start web-os static server", input: {}, output: "", started: 1 }),
     ).toBe("Start web-os static server");
+  });
+});
+
+describe("collapseTurns", () => {
+  const error = (key: string): Item => ({ kind: "notice", key, text: "boom", tone: "error" });
+  const rows = (items: Item[], busy = false, open: string[] = [], ends: Record<string, number> = { u1: 134_001 }) =>
+    collapseTurns(items, buildDisplayRows(items, busy, true), busy, ends, new Set(open));
+  const keys = (r: ReturnType<typeof rows>) => r.map((x) => x.key);
+
+  it("folds a finished turn into one row, expandable to the whole middle", () => {
+    const items = [user("u1"), tool("t1", true), text("a1"), tool("t2", true), text("a2")];
+    expect(keys(rows(items))).toEqual(["u1", "turn-u1", "a2"]);
+    expect(rows(items)[1]).toMatchObject({ ms: 134_000, steps: 2 });
+    expect(turnLabel(134_000, 2)).toBe("Worked for 2m 14s · 2 steps");
+    expect(turnLabel(null, 1)).toBe("Worked · 1 step");
+    expect(keys(rows(items, false, ["turn-u1"]))).toEqual(["u1", "turn-u1", "wg-t1", "a2"]);
+  });
+
+  it("keeps a running turn, steered messages included, as it is", () => {
+    const items = [user("u1"), tool("t1", true), text("a1"), user("u2"), tool("t2")];
+    expect(rows(items, true, [], {})).toEqual(buildDisplayRows(items, true, true));
+  });
+
+  it("handles no middle, no answer, errors and work after the answer", () => {
+    expect(keys(rows([user("u1"), text("a1")]))).toEqual(["u1", "a1"]);
+    expect(keys(rows([user("u1"), tool("t1", true)]))).toEqual(["u1", "turn-u1"]);
+    expect(keys(rows([user("u1"), tool("t1", true), error("e1"), text("a1"), notice("n1")]))).toEqual(["u1", "turn-u1", "e1", "a1", "n1"]);
+    expect(keys(rows([user("u1"), tool("t1", true), text("a1"), tool("t2", true)]))).toEqual(["u1", "turn-u1", "a1"]);
+  });
+
+  it("records turn ends per user message", () => {
+    const at = (key: string, time: number): Item => ({ kind: "user", key, text: "hi", at: time });
+    expect(settleTurns([at("u1", 10), at("u2", 20)], {}, 50)).toEqual({ u1: 20, u2: 50 });
+    expect(settleTurns([at("u1", 10), at("u2", 20)], { u1: 15 }, 50)).toEqual({ u1: 15, u2: 50 });
   });
 });

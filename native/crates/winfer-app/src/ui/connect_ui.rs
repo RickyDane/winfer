@@ -1,13 +1,11 @@
 //! Winfer Connect, the client side: the panes of paired machines (their mobile-protocol mirror,
-//! docs/mobile/protocol.md), the sidebar's Connected section, requests to them and notifications.
+//! docs/mobile/protocol.md), their sessions as threads, requests to them and notifications.
 //! The host side is the mobile bridge itself (`mobile.rs`): peers are devices `connect:<peer>`.
 
 use super::commands::{Command, PaneRef};
 use super::menu::MenuItem;
-use super::settings_kit::alpha;
-use super::sidebar::{agent_summary, card_bg, monogram_tile};
-use super::*;
 use gpui_kit::component::tooltip::Tooltip;
+use super::*;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Instant;
@@ -21,7 +19,7 @@ const NOTIFY_THROTTLE: Duration = Duration::from_secs(5);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const TERM_REQUESTS: [&str; 4] = ["term.attach", "term.in", "term.resize", "term.detach"];
 const TOOL_REQUESTS: [&str; 1] = ["tool.call"];
-const REQUESTS: [&str; 13] = ["panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "usage.get"];
+const REQUESTS: [&str; 16] = ["panes.get", "thread.get", "send", "approve", "decline", "interrupt", "choose", "config.get", "models.get", "pane.set", "pane.new", "pane.close", "pane.archive", "usage.get", "pane.setup.cancel", "pane.setup.retry"];
 
 #[derive(Clone, Debug)]
 pub struct RemotePane {
@@ -41,6 +39,12 @@ pub struct RemotePane {
     pub branch: Option<String>,
     /// Local-only there: its content stays from cloud agents here too.
     pub local_only: bool,
+    /// The branch checked out in its folder there, when it works without a worktree.
+    pub head: Option<String>,
+    /// Parent pane id on that machine when spawned as a sub-agent (additive; None on older servers).
+    pub parent: Option<String>,
+    /// Live worktree/agent setup steps reported by winferd (None on older servers).
+    pub setup: Option<winfer_core::setup::ThreadSetup>,
 }
 
 impl Mirror {
@@ -67,6 +71,9 @@ impl RemotePane {
             reply: v["reply"].as_str().map(str::to_string),
             branch: v["branch"].as_str().map(str::to_string),
             local_only: v["localOnly"] == true,
+            head: v["head"].as_str().map(str::to_string),
+            parent: v["parent"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+            setup: serde_json::from_value(v["setup"].clone()).ok(),
         })
     }
 }
@@ -79,6 +86,20 @@ pub fn parse_status(s: &str) -> AgentStatus {
         "error" => AgentStatus::Error,
         _ => AgentStatus::Idle,
     }
+}
+
+/// Syncs a remote pane's setup progress into the local mirror tile's `AppState::pane_setups`,
+/// preserving the local user's UI toggles (`details_open` and manual expand of a finished setup).
+pub(super) fn sync_remote_setup(s: &mut AppState, local_id: &str, remote_setup: Option<&winfer_core::setup::ThreadSetup>) {
+    let Some(incoming) = remote_setup else { return };
+    let mut next = incoming.clone();
+    if let Some(prev) = s.pane_setups.get(local_id) {
+        next.details_open = prev.details_open;
+        if prev.phase == winfer_core::setup::SetupPhase::Done && next.phase == winfer_core::setup::SetupPhase::Done {
+            next.collapsed = prev.collapsed;
+        }
+    }
+    s.pane_setups.insert(local_id.to_string(), next);
 }
 
 /// A remote tile's `term.snapshot`: its past, replayed from the start. The process is there to
@@ -122,6 +143,8 @@ pub struct ServerInfo {
     pub version: String,
     pub update: Option<String>,
     pub docker: bool,
+    /// What it can do that older winferds can't (`transcript`: read_pane of a WinferCode chat).
+    pub caps: Vec<String>,
     /// "load 0.4/8 · mem 2.1/7.8 GB · disk 41% · up 3 d", when it reports them.
     pub health: Option<String>,
     /// Phones paired with it directly: (device id, name, notifications on).
@@ -155,6 +178,7 @@ impl ServerInfo {
             version: v["version"].as_str()?.to_string(),
             update: v["update"].as_str().map(str::to_string),
             docker: v["docker"].as_bool().unwrap_or(false),
+            caps: v["caps"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(),
             health: health(&v["stats"]),
             phones: v["phones"].as_array().into_iter().flatten().filter_map(|p| Some((p["deviceId"].as_str()?.to_string(), p["name"].as_str().unwrap_or("Phone").to_string(), p["push"] == true))).collect(),
         })
@@ -164,8 +188,8 @@ impl ServerInfo {
 #[derive(Default)]
 pub(super) struct ConnectClient {
     pub mirrors: HashMap<String, Mirror>,
-    /// Machines (`peer`) and their workspaces (`peer/workspace`) opened in the sidebar (closed by default).
-    pub expanded: HashSet<String>,
+    /// Sessions there whose thread was closed here (peer, pane): not listed again while they run.
+    pub dismissed: HashSet<(String, String)>,
     /// Workspace removals asked of another machine: request id → what to say once it's done.
     pub removing: HashMap<String, String>,
     seq: u64,
@@ -173,6 +197,8 @@ pub(super) struct ConnectClient {
     pending: HashMap<String, String>,
     /// Terminals asked for and not yet answered (request ids): their tile opens here.
     terminal_requests: HashSet<String>,
+    /// Direct remote threads asked for via `pane.new`: request id → local `HomeTask.id`.
+    pub remote_thread_requests: HashMap<String, String>,
     /// Terminals started on a peer (peer, pane), to open once its pane list has them.
     terminal_opens: Vec<(String, String)>,
     /// When each peer last told us its user was at it.
@@ -210,6 +236,8 @@ pub(super) struct ConnectClient {
     tool_calls: HashMap<String, String>,
     /// Agents' calls waiting on a request's reply (ack, usage): request id → (MCP call, what, machine).
     tool_waits: HashMap<String, (String, &'static str, String)>,
+    /// `thread.get` requests waiting for their chat, by request id.
+    chat_reads: HashMap<String, ChatRead>,
     /// Sign-ins pushed and not yet answered: request id → (account here, its label, its fingerprint, batch).
     pushes: HashMap<String, (String, String, String, String)>,
     /// Sign-ins sent to a machine together, until the last one is answered.
@@ -264,8 +292,8 @@ pub(super) fn agent_tools() -> Vec<Value> {
             "worktree": {"type": "boolean", "description": "Its own git worktree (default: the workspace's setting); false for commands and chores"},
             "workspace": {"type": "string", "description": "Workspace name on that machine (default: its first)"}
         }, "required": ["machine", "provider"]}}),
-        json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, or close the pane.", "inputSchema": {"type": "object", "properties": {
-            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "close"]}
+        json!({"name": "remote_pane_action", "description": "Act on an agent pane on a paired machine: approve or decline what it asks, interrupt it, archive or restore it, or close the pane.", "inputSchema": {"type": "object", "properties": {
+            "pane": pane, "action": {"type": "string", "enum": ["approve", "decline", "interrupt", "archive", "restore", "close"]}
         }, "required": ["pane", "action"]}}),
         json!({"name": "new_remote_workspace", "description": "Open a workspace on a paired machine (server or desktop): an existing folder there (path), or a git repository it clones first (git_url; private ones on a server need its deploy key). Only for project work in a folder that isn't open there yet (or a machine with no workspace); running commands needs no new one. Returns the workspace's name for spawn_remote_agent.", "inputSchema": {"type": "object", "properties": workspace_props(Some(&machine)), "required": ["machine"]}}),
         json!({"name": "remove_remote_workspace", "description": "Remove a workspace from a paired machine: its sessions there close; the folder and worktrees stay.", "inputSchema": {"type": "object", "properties": {"machine": machine, "workspace": {"type": "string", "description": "Workspace name there (list_remote_panes)"}}, "required": ["machine", "workspace"]}}),
@@ -423,7 +451,12 @@ impl Root {
 
     /// A remote pane's status, shown on the tiles that show it here.
     fn sync_remote_tiles(&mut self, peer: &str, pane: &RemotePane, cx: &mut Context<Self>) {
-        let locals = crate::connect_term::locals_of(peer, &pane.id);
+        let mut locals = crate::connect_term::locals_of(peer, &pane.id);
+        for p in self.state.read(cx).all_panes() {
+            if p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane.id) && !locals.contains(&p.id) {
+                locals.push(p.id.clone());
+            }
+        }
         if locals.is_empty() {
             return;
         }
@@ -433,19 +466,43 @@ impl Root {
                 if s.pane(local).is_some_and(|p| p.status != pane.status) {
                     s.set_pane_status(local, pane.status, focused);
                 }
+                sync_remote_setup(s, local, pane.setup.as_ref());
             }
             cx.notify();
         });
     }
 
-    /// Opens a paired machine's pane as a tile here (or focuses the one already open).
+    pub(super) fn peer_supports_setup(&self, peer: &str) -> bool {
+        self.connect
+            .mirrors
+            .get(peer)
+            .and_then(|m| m.server.as_ref())
+            .is_some_and(|s| s.caps.iter().any(|c| c == "setup"))
+    }
+
+    /// Opens a paired machine's session: agent sessions open in Focused Thread view as real
+    /// threads (never tiled Workspace view), while shells open as workspace panes.
     pub(super) fn open_remote_pane(&mut self, peer: &str, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_home(cx);
+        let is_shell = self
+            .connect
+            .mirrors
+            .get(peer)
+            .and_then(|m| m.panes.iter().find(|p| p.id == pane_id))
+            .is_some_and(|p| p.provider == "shell");
+        if !is_shell {
+            self.sync_remote_threads(peer, cx);
+            if let Some((task_id, pick)) = self.remote_task_target(peer, pane_id, cx) {
+                self.home_drill(&task_id, Some(pick), cx);
+                return;
+            }
+        }
         let existing = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane_id)).map(|p| p.id.clone());
         if let Some(id) = existing {
             self.execute(Command::Focus(PaneRef::Id(id)), window, cx);
             return;
         }
-        let Some(id) = self.remote_tile(peer, pane_id, cx) else { return };
+        let Some(id) = self.remote_tile_for(peer, pane_id, None, false, false, cx) else { return };
         self.state.update(cx, |s, cx| {
             if s.view() != crate::model::View::Workspace {
                 s.view = Some(crate::model::View::Workspace);
@@ -455,28 +512,70 @@ impl Root {
         });
     }
 
+    /// Resolves `(task_id, pick)` for a remote pane on `peer`: `pick = None` when it is the
+    /// task's Main chat (`remote_pane`), `Some(local_stub_id)` when it is a sub-agent of that task.
+    pub(super) fn remote_task_target(&self, peer: &str, remote_pane_id: &str, cx: &App) -> Option<(String, Option<String>)> {
+        let s = self.state.read(cx);
+        if let Some(task) = self.home.tasks.iter().filter(|t| t.stage.open()).find(|t| {
+            t.mode == super::home::TaskMode::Remote
+                && t.machine.as_deref() == Some(peer)
+                && t.remote_pane.as_deref() == Some(remote_pane_id)
+        }) {
+            return Some((task.id.clone(), None));
+        }
+        let stub_id = s
+            .all_panes()
+            .find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == remote_pane_id))
+            .map(|p| p.id.clone())?;
+        let task_id = super::home_nav::owning_task(&self.home.tasks, &stub_id, Some((peer, remote_pane_id)))?;
+        let task = self.task(task_id)?;
+        if !task.stage.open() {
+            return None;
+        }
+        let pick = (task.remote_pane.as_deref() != Some(remote_pane_id)).then_some(stub_id);
+        Some((task.id.clone(), pick))
+    }
+
     /// The tile showing another machine's pane here, added (without leaving the current view)
-    /// when there's none yet: Home shows a remote task's orchestrator through it.
+    /// when there's none yet: headless by default so remote threads never leak into Workspace
+    /// view unless explicitly popped out or `open_sub_threads_as_panes()` is enabled.
     pub(super) fn remote_tile(&mut self, peer: &str, pane_id: &str, cx: &mut Context<Self>) -> Option<String> {
+        let hidden = !self.state.read(cx).open_sub_threads_as_panes();
+        self.remote_tile_for(peer, pane_id, None, hidden, true, cx)
+    }
+
+    /// `remote_tile`; with a `parent` (the chat of the thread that started the pane) it's that
+    /// thread's sub-agent. `hidden`: not tiled (a thread/sub-thread stub). `quiet`: the open
+    /// workspace and focus stay as they are (always for a hidden one).
+    pub(super) fn remote_tile_for(&mut self, peer: &str, pane_id: &str, parent: Option<&str>, hidden: bool, quiet: bool, cx: &mut Context<Self>) -> Option<String> {
         let existing = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane_id)).map(|p| p.id.clone());
         if existing.is_some() {
             return existing;
         }
         let remote = self.connect.mirrors.get(peer).and_then(|m| m.panes.iter().find(|p| p.id == pane_id)).cloned()?;
+        // Remote shells stay tiled workspace panes (matching local shells).
+        let hidden = hidden && remote.provider != "shell";
         let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into());
-        let reference = crate::model::RemoteRef { peer: peer.to_string(), pane: pane_id.to_string(), machine: machine.clone() };
+        let reference = crate::model::RemoteRef { peer: peer.to_string(), pane: pane_id.to_string(), machine: machine.clone(), parent: parent.map(str::to_string), told: None };
         let title = format!("{} · {machine}", remote.title);
         Some(self.state.update(cx, |s, cx| {
-            // In a workspace of that machine's workspace (listed under the machine), not the one
-            // open here.
+            let (active, focus) = (s.active_workspace_id.clone(), s.focused_pane_id.clone());
+            // In a workspace of that machine's workspace, not the one open here.
             let ws = s.remote_workspace(peer, &remote.workspace_id, &format!("{} · {machine}", remote.workspace));
-            let id = s.add_pane(&remote.provider, crate::model::AddPane { workspace_id: Some(ws), worktree: Some(false), custom_title: Some(title), cwd: Some(String::new()), ..Default::default() });
+            if quiet || hidden {
+                (s.active_workspace_id, s.focused_pane_id) = (active.clone(), focus.clone());
+            }
+            let id = s.add_pane(&remote.provider, crate::model::AddPane { workspace_id: Some(ws), worktree: Some(false), custom_title: Some(title), cwd: Some(String::new()), headless: hidden, ..Default::default() });
+            if quiet || hidden {
+                (s.active_workspace_id, s.focused_pane_id) = (active, focus);
+            }
             if let Some(p) = s.workspaces.iter_mut().flat_map(|w| w.panes.iter_mut()).find(|p| p.id == id) {
                 p.remote = Some(reference);
                 p.local_only = remote.local_only;
                 p.status = remote.status;
                 p.model = None;
             }
+            sync_remote_setup(s, &id, remote.setup.as_ref());
             cx.notify();
             id
         }))
@@ -501,6 +600,9 @@ impl Root {
         let kind = msg["t"].as_str().unwrap_or_default();
         if matches!(kind, "ack" | "error" | "usage") {
             self.tool_reply(msg);
+        }
+        if matches!(kind, "thread" | "ack" | "error") {
+            self.chat_read_reply(msg);
         }
         if TOOL_REQUESTS.contains(&kind) {
             return self.on_tool_call(&peer, msg, window, cx);
@@ -622,6 +724,11 @@ impl Root {
                     })
                     .collect();
                 winfer_core::connect_files::set_workspaces(&peer, meta);
+                self.state.update(cx, |s, cx| {
+                    if s.follow_remote_workspace_names(&peer, &workspaces) {
+                        cx.notify();
+                    }
+                });
                 let mirror = Mirror {
                     panes: msg["panes"].as_array().into_iter().flatten().filter_map(RemotePane::parse).collect(),
                     workspaces,
@@ -631,7 +738,12 @@ impl Root {
                     loaded: true,
                     server: ServerInfo::parse(&msg["server"]),
                 };
+                let panes_snapshot = mirror.panes.clone();
                 self.connect.mirrors.insert(peer.clone(), mirror);
+                for rp in &panes_snapshot {
+                    self.sync_remote_tiles(&peer, rp, cx);
+                }
+                self.sync_remote_threads(&peer, cx);
                 self.open_new_terminals(&peer, window, cx);
                 cx.notify();
             }
@@ -653,15 +765,19 @@ impl Root {
             "status" => {
                 let Some(pane) = RemotePane::parse(&msg["pane"]) else { return };
                 let mirror = self.connect.mirrors.entry(peer.clone()).or_default();
-                let before = mirror.panes.iter().find(|p| p.id == pane.id).map(|p| p.status);
+                let before = mirror.panes.iter().find(|p| p.id == pane.id).map(|p| (p.status, p.archived));
+                let new = before.is_none();
                 match mirror.panes.iter_mut().find(|p| p.id == pane.id) {
                     Some(p) => *p = pane.clone(),
                     None => mirror.panes.push(pane.clone()),
                 }
-                if msg["silent"] != true && before != Some(pane.status) {
+                if msg["silent"] != true && before.map(|(s, _)| s) != Some(pane.status) {
                     self.connect_notify(&peer, &pane, cx);
                 }
                 self.sync_remote_tiles(&peer, &pane, cx);
+                if new || before.is_some_and(|(_, was)| was != pane.archived) {
+                    self.sync_remote_threads(&peer, cx);
+                }
                 self.open_new_terminals(&peer, window, cx);
                 cx.notify();
             }
@@ -710,6 +826,24 @@ impl Root {
                     && msg["ok"] == true
                 {
                     self.toast(done, cx);
+                }
+                if let Some(task_id) = self.connect.remote_thread_requests.remove(id) {
+                    self.home.pending_remote.remove(&task_id);
+                    if msg["ok"] == true
+                        && let Some(rpane) = msg["paneId"].as_str()
+                    {
+                        if let Some(t) = self.task_mut(&task_id) {
+                            t.remote_pane = Some(rpane.to_string());
+                        }
+                        self.save_home(cx);
+                        let hidden = !self.state.read(cx).open_sub_threads_as_panes();
+                        self.remote_tile_for(&peer, rpane, None, hidden, true, cx);
+                        self.sync_remote_threads(&peer, cx);
+                    } else if msg["ok"] != true {
+                        let why = msg["error"].as_str().unwrap_or("Couldn't start remote thread.");
+                        self.set_task(&task_id, Some(super::home::Stage::Failed), Some(why), cx);
+                    }
+                    cx.notify();
                 }
                 if self.connect.terminal_requests.remove(id)
                     && msg["ok"] == true
@@ -876,12 +1010,20 @@ impl Root {
             ("decline", _) => self.remote_action(&peer, &pane, "decline", None, cx),
             ("reply", Some(text)) => self.remote_action(&peer, &pane, "send", Some(text), cx),
             _ => {
-                // Open the machine and the pane's workspace, so its row shows.
-                if let Some(p) = self.connect.mirrors.get(&peer).and_then(|m| m.panes.iter().find(|p| p.id == pane)) {
-                    self.connect.expanded.insert(format!("{peer}/{}", p.workspace_id));
+                // Its thread in Focused Thread view (or Workspace view for a remote shell).
+                self.load_home(cx);
+                self.sync_remote_threads(&peer, cx);
+                if let Some((task_id, pick)) = self.remote_task_target(&peer, &pane, cx) {
+                    self.home_drill(&task_id, Some(pick), cx);
+                } else {
+                    let stub = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane)).map(|p| p.id.clone());
+                    if let Some(id) = stub {
+                        self.update_state(cx, |s| {
+                            s.view = Some(crate::model::View::Workspace);
+                            s.focus_pane(&id);
+                        });
+                    }
                 }
-                self.connect.expanded.insert(peer);
-                cx.notify();
             }
         }
         true
@@ -898,23 +1040,244 @@ impl Root {
         cx.notify();
     }
 
-    /// Starts a session on a paired machine, in its first (or given) workspace. A plain
-    /// terminal also opens as a tile here.
+    /// Archives or restores a remote pane (`pane.archive`), updating the local mirror optimistically
+    /// and closing any open local tile when archiving.
+    pub(super) fn remote_archive(&mut self, peer: &str, pane: &str, restore: bool, cx: &mut Context<Self>) {
+        let msg = pane_archive_payload(pane, restore);
+        let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+        self.connect_request(peer, msg, Some(format!("Couldn't {} on {name}", if restore { "restore" } else { "archive" })));
+        if let Some(mirror) = self.connect.mirrors.get_mut(peer) {
+            set_mirror_archived(mirror, pane, !restore);
+        }
+        if restore {
+            self.connect.dismissed.remove(&(peer.to_string(), pane.to_string()));
+        }
+        self.sync_remote_threads(peer, cx);
+        cx.notify();
+    }
+
+    /// Every live non-shell session on a paired machine becomes a real `HomeTask` thread
+    /// (`TaskMode::Remote`, `managed_by_home: Some(false)`) with a headless stub pane; child
+    /// panes (`parent`) attach as hidden sub-agents of their parent's thread; remote shells stay
+    /// standalone workspace panes. Archived/gone status stays in sync while online and is
+    /// preserved while offline.
+    pub(super) fn sync_remote_threads(&mut self, peer: &str, cx: &mut Context<Self>) {
+        self.load_home(cx);
+        let Some(mirror) = self.connect.mirrors.get(peer).filter(|m| m.loaded).cloned() else { return };
+        let up = crate::connect::get().is_some_and(|c| c.is_up(peer));
+        let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "another machine".into());
+        let open_as_panes = self.state.read(cx).open_sub_threads_as_panes();
+        let stubs: Vec<(String, String, bool)> = self
+            .state
+            .read(cx)
+            .all_panes()
+            .filter_map(|p| p.remote.as_ref().filter(|r| r.peer == peer).map(|r| (p.id.clone(), r.pane.clone(), p.archived)))
+            .collect();
+        let dismissed: HashSet<String> = self.connect.dismissed.iter().filter(|(p, _)| p == peer).map(|(_, id)| id.clone()).collect();
+        let pending: HashSet<String> = self.home.pending_remote.keys().cloned().collect();
+        let plan = plan_remote_sessions(peer, &stubs, &self.home.tasks, &mirror.panes, up, &dismissed, &pending);
+
+        // 1. Clean up tasks whose remote main pane disappeared while online.
+        for tid in &plan.close_tasks {
+            let sub_panes = self.task(tid).map(|t| t.panes.clone()).unwrap_or_default();
+            if self.home.thread.as_deref() == Some(tid.as_str()) {
+                self.home.thread = None;
+            }
+            self.close_task(tid, super::home::Stage::Cancelled, cx);
+            for pid in sub_panes {
+                if self.state.read(cx).pane(&pid).is_some() {
+                    self.close_pane(&pid, cx);
+                }
+            }
+        }
+
+        // 2. Clean up stubs whose remote pane disappeared while online.
+        for local in &plan.close_stubs {
+            if self.state.read(cx).pane(local).is_some() {
+                self.close_pane(local, cx);
+            }
+        }
+
+        // 3. Archive / restore / sync stub titles & migrate pre-existing non-headless agent stubs.
+        let suffix = format!(" · {machine}");
+        self.update_state(cx, |s| {
+            for local in &plan.archive_stubs {
+                s.archive_pane(local);
+            }
+            for local in &plan.restore_stubs {
+                s.unarchive_pane(local);
+            }
+            for (local, remote, _) in &stubs {
+                let Some(rp) = mirror.panes.iter().find(|p| p.id == *remote) else { continue };
+                let title = format!("{}{suffix}", rp.title);
+                if let Some(p) = s.pane_mut(local).filter(|p| p.custom_title.as_deref().is_some_and(|t| t.ends_with(&suffix) && *t != title)) {
+                    p.custom_title = Some(title);
+                }
+                // Migrate legacy non-headless remote agent stubs into headless thread stubs
+                // unless the user explicitly popped them out or prefers tiled sub-threads.
+                if rp.provider != "shell"
+                    && !open_as_panes
+                    && !s.popped_out_panes.contains(local)
+                    && s.pane(local).is_some_and(|p| !p.headless && !p.archived)
+                {
+                    s.fold_back(local);
+                }
+            }
+        });
+        self.connect.dismissed.retain(|(p, id)| p != peer || mirror.panes.iter().any(|m| m.id == *id));
+
+        // 4. Sync existing open TaskMode::Remote tasks with their live mirror pane.
+        let mut tasks_changed = false;
+        for t in &mut self.home.tasks {
+            if t.mode != super::home::TaskMode::Remote || !t.stage.open() || t.machine.as_deref() != Some(peer) {
+                continue;
+            }
+            let Some(rp) = mirror.panes.iter().find(|p| t.orchestrated_by(p)) else { continue };
+            if t.remote_pane.is_none() {
+                t.remote_pane = Some(rp.id.clone());
+                tasks_changed = true;
+            }
+            let ws_label = format!("{machine}/{}", rp.workspace);
+            if t.workspace != ws_label {
+                t.workspace = ws_label;
+                tasks_changed = true;
+            }
+            if t.agent.as_deref() != Some(rp.provider.as_str()) {
+                t.agent = Some(rp.provider.clone());
+                tasks_changed = true;
+            }
+            if !t.custom_name && !t.managed() && t.name != rp.title {
+                t.name = rp.title.clone();
+                tasks_changed = true;
+            }
+            if !rp.archived && !t.managed() {
+                let next_stage = super::home::stage_from_remote_status(rp.status, Some(t.stage));
+                if t.stage != next_stage {
+                    t.stage = next_stage;
+                    t.updated = super::home::now_secs();
+                    tasks_changed = true;
+                }
+            }
+        }
+
+        // 5. Adopt new top-level non-shell remote sessions as real HomeTasks + headless stubs.
+        let hidden = !open_as_panes;
+        for rid in &plan.adopt_tasks {
+            let Some(rp) = mirror.panes.iter().find(|p| p.id == *rid) else { continue };
+            let number = super::home::free_number(&self.home.tasks);
+            let now = super::home::now_secs();
+            let task = super::home::HomeTask {
+                id: super::home::new_task_id(number),
+                number,
+                goal: String::new(),
+                name: rp.title.clone(),
+                workspace: format!("{machine}/{}", rp.workspace),
+                workspace_id: None,
+                machine: Some(peer.to_string()),
+                mode: super::home::TaskMode::Remote,
+                stage: super::home::stage_from_remote_status(rp.status, None),
+                remote_pane: Some(rp.id.clone()),
+                agent: Some(rp.provider.clone()),
+                created: now,
+                updated: now,
+                managed_by_home: Some(false),
+                ..Default::default()
+            };
+            self.home.tasks.push(task);
+            tasks_changed = true;
+            self.remote_tile_for(peer, rid, None, hidden, true, cx);
+        }
+
+        // 6. Ensure existing open remote tasks have their local mirror stub.
+        for rid in &plan.ensure_task_stubs {
+            self.remote_tile_for(peer, rid, None, hidden, true, cx);
+        }
+
+        // 7. Adopt remote child panes (`parent`) as hidden sub-agents of their parent's task.
+        for (child_rid, parent_rid) in &plan.adopt_sub_agents {
+            let parent_task_id = self
+                .home
+                .tasks
+                .iter()
+                .filter(|t| t.stage.open())
+                .find(|t| {
+                    (t.machine.as_deref() == Some(peer) && t.remote_pane.as_deref() == Some(parent_rid.as_str()))
+                        || t.panes.iter().any(|pid| {
+                            self.state
+                                .read(cx)
+                                .pane(pid)
+                                .and_then(|p| p.remote.as_ref())
+                                .is_some_and(|r| r.peer == peer && r.pane == *parent_rid)
+                        })
+                })
+                .map(|t| t.id.clone());
+            if let Some(tid) = parent_task_id {
+                let parent_local = self
+                    .state
+                    .read(cx)
+                    .all_panes()
+                    .find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == *parent_rid))
+                    .map(|p| p.id.clone());
+                if let Some(local_id) = self.remote_tile_for(peer, child_rid, parent_local.as_deref(), hidden, true, cx)
+                    && let Some(t) = self.task_mut(&tid)
+                    && !t.panes.contains(&local_id)
+                {
+                    t.panes.push(local_id);
+                    t.updated = super::home::now_secs();
+                    tasks_changed = true;
+                }
+            }
+        }
+
+        // 8. Standalone remote shells stay tiled workspace panes.
+        for rid in &plan.create_shells {
+            self.remote_tile_for(peer, rid, None, false, true, cx);
+        }
+
+        if tasks_changed {
+            self.save_home(cx);
+        }
+    }
+
+    /// Whether a remote tile's pane is currently archived in its machine's mirror.
+    pub(super) fn remote_pane_archived(&self, remote: &crate::model::RemoteRef) -> Option<bool> {
+        self.connect.mirrors.get(&remote.peer)?.panes.iter().find(|p| p.id == remote.pane).map(|p| p.archived)
+    }
+
+    /// Starts a session on a paired machine, in its first (or given) workspace.
+    /// Non-shell sessions start as real `TaskMode::Remote` threads and open in Focused Thread view;
+    /// plain terminals (`shell`) open as workspace tiles.
     pub(super) fn remote_new_pane(&mut self, peer: &str, workspace: Option<String>, provider: Option<String>, cx: &mut Context<Self>) {
-        let Some(mirror) = self.connect.mirrors.get(peer) else { return };
-        let Some(ws) = workspace.or_else(|| mirror.workspaces.first().map(|w| w.0.clone())) else {
+        let Some(mirror) = self.connect.mirrors.get(peer).cloned() else { return };
+        let Some((ws_id, ws_name)) = workspace
+            .and_then(|id| mirror.workspaces.iter().find(|(w, _)| *w == id).cloned())
+            .or_else(|| mirror.workspaces.first().cloned())
+        else {
             self.toast("That machine has no workspace yet.", cx);
             return;
         };
-        let mut msg = json!({"t": "pane.new", "workspaceId": ws});
         let terminal = provider.as_deref() == Some("shell");
-        if let Some(p) = provider {
-            msg["provider"] = json!(p);
-        }
-        let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
-        let id = self.connect_request(peer, msg, Some(format!("Couldn't start a session on {name}")));
         if terminal {
+            let msg = json!({"t": "pane.new", "workspaceId": ws_id, "provider": "shell"});
+            let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+            let id = self.connect_request(peer, msg, Some(format!("Couldn't start a session on {name}")));
             self.connect.terminal_requests.insert(id);
+            return;
+        }
+        let chosen_provider = provider
+            .filter(|p| !p.is_empty() && p != "default")
+            .or_else(|| mirror.default_provider.clone())
+            .unwrap_or_else(|| "winfer".to_string());
+        let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+        match self.start_direct_remote_task(peer, &machine, &ws_name, &chosen_provider, "", None, None, None, cx) {
+            Ok(task) => {
+                self.focused_view = None;
+                if chosen_provider == "winfer" {
+                    self.thread_ui.pending_code_focus = Some(task.id.clone());
+                }
+                self.home_drill(&task.id, Some(None), cx);
+            }
+            Err(err) => self.toast(err, cx),
         }
     }
 
@@ -1029,7 +1392,7 @@ impl Root {
         let me = crate::connect::get().map(|c| c.status().name).unwrap_or_else(|| "this machine".into());
         let s = self.state.read(cx);
         let Some((id, name, n)) = s.workspace_named(key).map(|w| (w.id.clone(), w.name.clone(), w.panes.iter().filter(|p| !p.archived).count())) else {
-            let names = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
+            let names = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
             return Err(format!("No workspace “{key}” on {me}. There: {names}."));
         };
         self.close_all_of(&id, cx);
@@ -1068,7 +1431,7 @@ impl Root {
             "list_machines" => {
                 let connect = crate::connect::get()?;
                 let status = connect.status();
-                let here = self.state.read(cx).workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
+                let here = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
                 let mut rows = vec![format!("You're on {} (desktop, this machine; workspaces: {here}). Its files and commands are yours directly; the machines below only through these tools:", status.name)];
                 rows.extend(status.peers.iter().map(|p| {
                     let kind = if p.kind == Kind::Server { "server" } else { "desktop" };
@@ -1122,8 +1485,17 @@ impl Root {
                 if let Some(ws) = a["workspace"].as_str() {
                     args["workspace"] = json!(ws);
                 }
-                if pane == crate::voice::CONDUCTOR {
-                    self.home.follows.spawning(call, &peer, a["provider"].as_str().unwrap_or_default(), self.connect.mirrors.get(&peer));
+                // The conductor hears about it (it has no thread); a thread's chat gets it as a
+                // sub-agent. Anyone else's agents are not followed.
+                let parent = if pane == crate::voice::CONDUCTOR {
+                    Some(None)
+                } else if self.state.read(cx).pane(pane).is_some() || crate::voice::is_orchestrator(pane) {
+                    Some(Some(pane))
+                } else {
+                    None
+                };
+                if let Some(parent) = parent {
+                    self.home.follows.spawning(call, &peer, a["provider"].as_str().unwrap_or_default(), self.connect.mirrors.get(&peer), parent);
                 }
                 Some(self.remote_tool(call, &peer, &name, "spawn_agent", args, &caller, cx))
             }
@@ -1144,8 +1516,20 @@ impl Root {
                     // Refused there, so nothing of it is followed either.
                     && !target.local_only
                 {
+                    if let Err(e) = self.conductor_takes_remote(&peer, &target, cx) {
+                        return Some(ToolOutcome::Done(Err(e)));
+                    }
                     args["pane"] = json!(target.id);
                     self.home.follows.sending(call, &peer, &target);
+                }
+                // An older winferd shows a WinferCode chat as a blank terminal: the chat is read off
+                // its thread (`thread.get`) instead.
+                if tool == "read_pane"
+                    && let Some(target) = number.parse::<usize>().ok().and_then(|n| self.remote_order(&peer).into_iter().nth(n.checked_sub(1)?))
+                    && !reads_chats(self.connect.mirrors.get(&peer), &target)
+                {
+                    let lines = a["lines"].as_f64().unwrap_or(80.0).clamp(1.0, 400.0) as usize;
+                    return Some(self.read_chat_thread(ChatFor::Call(call.to_string()), &peer, &name, &target.id, lines, cx));
                 }
                 Some(self.remote_tool(call, &peer, &name, tool, args, &caller, cx))
             }
@@ -1155,8 +1539,8 @@ impl Root {
                     Ok(r) => r,
                     Err(e) => return Some(ToolOutcome::Done(Err(e))),
                 };
-                if !matches!(a["action"].as_str(), Some("approve" | "decline" | "interrupt" | "close")) {
-                    return Some(ToolOutcome::Done(Err("action is approve, decline, interrupt or close.".into())));
+                if !matches!(a["action"].as_str(), Some("approve" | "decline" | "interrupt" | "archive" | "restore" | "close")) {
+                    return Some(ToolOutcome::Done(Err("action is approve, decline, interrupt, archive, restore or close.".into())));
                 }
                 Some(self.remote_tool(call, &peer, &name, "pane_action", json!({"pane": pane, "action": a["action"]}), &caller, cx))
             }
@@ -1345,6 +1729,53 @@ impl Root {
         ToolOutcome::Later
     }
 
+    /// Reads a chat off `peer`'s thread (`thread.get`), for an older winferd that can't give
+    /// its transcript; the answer comes back to `chat_read_reply` (or times out).
+    fn read_chat_thread(&mut self, what: ChatFor, peer: &str, name: &str, pane: &str, lines: usize, cx: &mut Context<Self>) -> ToolOutcome {
+        let limit = lines.clamp(20, 200);
+        let id = self.connect_request(peer, json!({"t": "thread.get", "paneId": pane, "limit": limit}), None);
+        self.connect.chat_reads.insert(id.clone(), ChatRead { what, machine: name.to_string(), lines });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOOL_TIMEOUT).await;
+            let _ = this.update(cx, |this, _| this.chat_read_done(&id, Err("it didn't answer in time".into())));
+        })
+        .detach();
+        ToolOutcome::Later
+    }
+
+    /// The final reply of a finished sub-agent's chat, read for its parent's news.
+    pub(super) fn read_final_reply(&mut self, peer: &str, pane: &str, cx: &mut Context<Self>) {
+        let name = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
+        self.read_chat_thread(ChatFor::Result(peer.to_string(), pane.to_string()), peer, &name, pane, 50, cx);
+    }
+
+    /// A `thread` (or its failure) for a read of ours.
+    fn chat_read_reply(&mut self, msg: &Value) {
+        let Some(id) = msg["id"].as_str() else { return };
+        if !self.connect.chat_reads.contains_key(id) {
+            return;
+        }
+        let result = if msg["t"] == "thread" {
+            Ok(msg["messages"].as_array().cloned().unwrap_or_default())
+        } else if msg["ok"] == false || msg["t"] == "error" {
+            Err(msg["error"].as_str().unwrap_or("it refused").to_string())
+        } else {
+            return;
+        };
+        self.chat_read_done(id, result);
+    }
+
+    fn chat_read_done(&mut self, id: &str, result: Result<Vec<Value>, String>) {
+        let Some(read) = self.connect.chat_reads.remove(id) else { return };
+        match read.what {
+            ChatFor::Call(call) => match result {
+                Ok(rows) => super::agent_api::respond(&call, true, winfer_core::code::chat_text::transcript(&rows, read.lines)),
+                Err(why) => super::agent_api::respond(&call, false, format!("{} runs an older winferd that can't give a WinferCode chat's text, and its thread couldn't be read either: {}. Update it from the machine's menu, or send_to_pane and wait for its report.", read.machine, why.trim_end_matches('.'))),
+            },
+            ChatFor::Result(peer, pane) => self.home.follows.fetched(&peer, &pane, result.map(|rows| winfer_core::code::chat_text::final_reply(&rows))),
+        }
+    }
+
     /// A reply to a request an agent's tool call waits on.
     fn tool_reply(&mut self, msg: &Value) {
         let Some(id) = msg["id"].as_str() else { return };
@@ -1473,7 +1904,7 @@ impl Root {
         if tool == "list_panes_all" {
             let s = self.state.read(cx);
             let me = crate::connect::get().map(|c| c.status().name).unwrap_or_default();
-            let spaces = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
+            let spaces = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.clone()).collect::<Vec<_>>().join(", ");
             let rows: Vec<String> = s.workspaces.iter().flat_map(|w| super::mobile::ordered(w).into_iter().filter(|p| !p.archived).map(move |p| (w, p))).enumerate()
                 .map(|(i, (w, p))| format!("{me}:{} · {} · {} · workspace {} · {}", i + 1, p.provider, super::agent_api::status_name(p.status), w.name, s.cloud_label(p)))
                 .collect();
@@ -1497,14 +1928,20 @@ impl Root {
             };
         }
         if tool == "pane_action" {
-            let kind = match a["action"].as_str().unwrap_or_default() {
-                "approve" => "approve",
-                "decline" => "decline",
-                "interrupt" => "interrupt",
-                "close" => "pane.close",
+            let (kind, restore) = match a["action"].as_str().unwrap_or_default() {
+                "approve" => ("approve", None),
+                "decline" => ("decline", None),
+                "interrupt" => ("interrupt", None),
+                "archive" => ("pane.archive", Some(false)),
+                "restore" => ("pane.archive", Some(true)),
+                "close" => ("pane.close", None),
                 other => return answer(false, format!("Unknown action “{other}”.")),
             };
-            let request = json!({"device": crate::connect::device(peer), "msg": {"t": kind, "paneId": a["pane"], "id": format!("tool-{}", id.as_str().unwrap_or_default())}});
+            let mut msg = json!({"t": kind, "paneId": a["pane"], "id": format!("tool-{}", id.as_str().unwrap_or_default())});
+            if let Some(restore) = restore {
+                msg["restore"] = json!(restore);
+            }
+            let request = json!({"device": crate::connect::device(peer), "msg": msg});
             self.on_mobile_request(&request, window, cx);
             return answer(true, "Done.".into());
         }
@@ -1792,216 +2229,64 @@ impl Root {
         let _ = cx;
     }
 
-    /// The sidebar's Connected section: each paired machine with its sessions.
-    pub(super) fn render_connected(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
-        let connect = crate::connect::get()?;
-        let status = connect.status();
-        if status.peers.is_empty() {
-            return None;
-        }
-        let mono = crate::fonts::mono(cx);
-        let card_bg = card_bg(c);
-        let mut list = div().flex().flex_col().gap_1p5();
-        for peer in &status.peers {
-            let up = peer.link.via.is_some();
-            let mirror = self.connect.mirrors.get(&peer.peer_id).cloned().unwrap_or_default();
-            let live: Vec<&RemotePane> = mirror.panes.iter().filter(|p| !p.archived).collect();
-            let agents = live.iter().filter(|p| p.provider != "shell").count();
-            let count = |st: AgentStatus| live.iter().filter(|p| p.provider != "shell" && p.status == st).count();
-            let (working, done) = (count(AgentStatus::Working), count(AgentStatus::Done));
-            let waiting = live.iter().filter(|p| p.status == AgentStatus::NeedsInput).count();
-            let collapsed = !self.connect.expanded.contains(&peer.peer_id);
-            let icon = if peer.kind == Kind::Server { IconName::Server } else { IconName::Monitor };
-            let (label, _) = super::settings_connect::link_label(peer, now_ms());
-            let toggle = peer.peer_id.clone();
-            let add_peer = peer.peer_id.clone();
-            let about = mirror.server.as_ref().map(|sv| format!("\nwinferd {}{}", sv.version, sv.health.as_ref().map_or(String::new(), |h| format!("\n{h}")))).unwrap_or_default();
-            let tip = format!("{}\n{label}{about}\nClick to show or hide its sessions{}", peer.name, if up && mirror.loaded { ", right-click for more" } else { "" });
-            let menu_ready = up && mirror.loaded;
-            let header = div().id(SharedString::from(format!("peer-{}", peer.peer_id))).flex().flex_col().justify_center().px_2().py(px(6.0)).cursor_pointer().text_size(px(13.0))
-                .when(collapsed, |d| d.rounded(px(10.0)))
-                .when(!collapsed, |d| d.rounded_t(px(10.0)))
-                .text_color(if up { c.fg } else { c.muted })
-                .when(up, |d| d.font_weight(FontWeight::MEDIUM))
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.connect.expanded.remove(&toggle) {
-                        this.connect.expanded.insert(toggle.clone());
-                    }
-                    cx.notify();
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    if menu_ready {
-                        let items = this.remote_machine_menu(&add_peer);
-                        this.open_menu(e.position, None, items, cx);
-                    }
-                }));
-            let top_row = div().flex().items_center().gap_2()
-                .child(div().relative().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(6.0)).bg(c.hover)
-                    .child(Icon::new(icon).size(px(12.0)).text_color(c.muted))
-                    .child(div().absolute().right(px(-2.0)).bottom(px(-2.0)).size(px(7.0)).rounded_full().bg(if up { c.success } else { c.subtle })))
-                .child(div().flex_1().min_w_0().truncate().child(peer.name.clone()))
-                .when_some(mirror.server.clone().filter(|_| up).and_then(|sv| sv.update.clone().map(|u| (sv, u))), |d, (sv, update)| {
-                    let (peer, name) = (peer.peer_id.clone(), peer.name.clone());
-                    let tip = if sv.docker { format!("winferd {} → {update}\nClick to copy the docker pull command", sv.version) } else { format!("winferd {} → {update}\nClick to update and restart it", sv.version) };
-                    d.child(div().id(SharedString::from(format!("peer-update-{}", peer))).px_1p5().rounded_sm().text_size(px(10.5)).text_color(c.accent).bg(alpha(c.accent, 0.12)).hover(move |d| d.bg(alpha(c.accent, 0.22)))
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            if sv.docker {
-                                cx.write_to_clipboard(ClipboardItem::new_string("docker pull ghcr.io/rickydane/winferd".to_string()));
-                                this.toast(format!("{name} runs in Docker: pull the new image (copied) and recreate the container"), cx);
-                            } else {
-                                this.connect_request(&peer, json!({"t": "server.update"}), Some(format!("Couldn't update {name}")));
-                                this.toast(format!("Updating {name} to {update}…"), cx);
-                            }
-                        }))
-                        .child("Update"))
-                })
-                .when(collapsed && agents > 0, |d| d.child(div().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle).font_family(mono.clone()).child(format!("{agents} agent{}", if agents == 1 { "" } else { "s" }))))
-                .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(13.0)).text_color(c.subtle));
-            let summary = (collapsed && (agents > 0 || waiting > 0)).then(|| agent_summary(working, waiting, done, c));
-            let mut group = div().flex().flex_col().rounded(px(10.0)).border_1().border_color(c.edge).bg(card_bg)
-                .child(header.child(top_row).children(summary));
-            if !collapsed {
-                let mut rows = div().flex().flex_col().gap_0p5().p_1();
-                if !up && live.is_empty() {
-                    rows = rows.child(div().px_2().py_1().text_size(px(11.5)).text_color(c.subtle).child(label.clone()));
-                } else if live.is_empty() && mirror.loaded && mirror.workspaces.len() <= 1 {
-                    rows = rows.child(div().px_2().py_1().text_size(px(11.5)).text_color(c.subtle).child("No sessions"));
-                }
-                // Finished work on that machine waiting to be merged: opens Review at its first.
-                let to_review: Vec<String> = self.review.reviews.iter().filter(|r| r.status == super::review::ReviewStatus::Open && r.remote.as_ref().is_some_and(|(p, _)| p == &peer.peer_id)).map(|r| r.id.clone()).collect();
-                if let Some(first) = to_review.first().cloned() {
-                    let n = to_review.len();
-                    rows = rows.child(div().id(SharedString::from(format!("peer-review-{}", peer.peer_id))).flex().items_center().gap_2().px_2().py_1().rounded_md().cursor_pointer().text_size(px(12.0)).text_color(c.muted)
-                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.review.selected = Some(first.clone());
-                            this.update_state(cx, |s| s.overlay = crate::model::Overlay::Review);
-                        }))
-                        .child(Icon::new(IconName::Inbox).size(px(12.0)).text_color(c.accent))
-                        .child(div().flex_1().child(if n == 1 { "1 task to review".to_string() } else { format!("{n} tasks to review") })));
-                }
-                let many_workspaces = mirror.workspaces.len() > 1;
-                for (ws_id, ws_name) in &mirror.workspaces {
-                    let panes: Vec<&&RemotePane> = live.iter().filter(|p| &p.workspace_id == ws_id).collect();
-                    // Each workspace folds on its own (click its name).
-                    let fold_key = format!("{}/{ws_id}", peer.peer_id);
-                    let folded = many_workspaces && !self.connect.expanded.contains(&fold_key);
-                    // With several workspaces, each is a card of its own, like the local ones.
-                    let header = many_workspaces.then(|| {
-                        let (menu_peer, menu_ws, title) = (peer.peer_id.clone(), ws_id.clone(), ws_name.clone());
-                        let tip = if up { "Click to show or hide its sessions, right-click for a new session, its browser or removing it" } else { "Click to show or hide its sessions" };
-                        let agents: Vec<&&&RemotePane> = panes.iter().filter(|p| p.provider != "shell").collect();
-                        let count = |st: AgentStatus| agents.iter().filter(|p| p.status == st).count();
-                        let summary = (folded && !agents.is_empty()).then(|| agent_summary(count(AgentStatus::Working), count(AgentStatus::NeedsInput), count(AgentStatus::Done), c));
-                        let top_row = div().flex().items_center().gap_2()
-                            .child(monogram_tile(ws_name))
-                            .child(div().flex_1().min_w_0().truncate().child(ws_name.clone()))
-                            .when(folded && !panes.is_empty(), |d| d.child(div().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle).font_family(mono.clone())
-                                .child(if agents.is_empty() { format!("{}", panes.len()) } else { format!("{} agent{}", agents.len(), if agents.len() == 1 { "" } else { "s" }) })))
-                            .child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).size(px(13.0)).text_color(c.subtle));
-                        div().id(SharedString::from(format!("peer-ws-{}-{ws_id}", peer.peer_id))).flex().flex_col().justify_center().px_2().py(px(6.0)).cursor_pointer().text_size(px(13.0))
-                            .when(folded, |d| d.rounded(px(8.0)).text_color(c.muted))
-                            .when(!folded, |d| d.rounded_t(px(8.0)).text_color(c.fg).font_weight(FontWeight::MEDIUM))
-                            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.connect.expanded.remove(&fold_key) {
-                                    this.connect.expanded.insert(fold_key.clone());
-                                }
-                                cx.notify();
-                            }))
-                            .when(up, |d| d.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                let items = this.remote_workspace_menu(&menu_peer, &menu_ws);
-                                this.open_menu(e.position, Some(title.clone().into()), items, cx);
-                            })))
-                            .child(top_row)
-                            .children(summary)
-                    });
-                    let mut sessions = div().flex().flex_col().gap_0p5().when(many_workspaces, |d| d.p_1());
-                    if !folded {
-                        // A workspace with no sessions yet (just opened or cloned): start one there.
-                        if panes.is_empty() && many_workspaces && up {
-                            let (target, ws) = (peer.peer_id.clone(), ws_id.clone());
-                            sessions = sessions.child(div().id(SharedString::from(format!("peer-ws-new-{}-{ws_id}", peer.peer_id))).flex().items_center().gap_2().rounded(px(7.0)).px_2().h(px(28.0)).cursor_pointer().text_size(px(12.0)).text_color(c.subtle)
-                                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                                .on_click(cx.listener(move |this, _, _, cx| this.remote_new_pane(&target, Some(ws.clone()), None, cx)))
-                                .child(Icon::new(IconName::Plus).size(px(12.0)))
-                                .child("No agents yet · start one"));
-                        }
-                        for p in &panes {
-                            sessions = sessions.child(self.render_remote_row(&peer.peer_id, p, up, c, cx));
-                        }
-                    }
-                    rows = match header {
-                        Some(header) => rows.child(div().flex().flex_col().rounded(px(8.0)).border_1()
-                            .border_color(if folded { gpui_kit::transparent_black() } else { c.edge })
-                            .when(!folded, |d| d.bg(c.panel))
-                            .child(header)
-                            // Nothing to pad under a closed card, or an empty one of a machine that's offline.
-                            .when(!folded && (up || !panes.is_empty()), |d| d.child(sessions))),
-                        None => rows.child(sessions),
-                    };
-                }
-                group = group.child(rows);
-            }
-            list = list.child(group);
-        }
-        Some(div().flex().flex_col()
-            .child(div().flex().h(px(26.0)).mt_2().items_center().pl_1p5().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("Connected"))
-            .child(list))
+    /// The paired machines, for the thread filter: each with whether its link is up.
+    pub(super) fn machine_statuses(&self) -> Vec<super::threads::MachineStatus> {
+        let Some(connect) = crate::connect::get() else { return Vec::new() };
+        connect.status().peers.iter().map(|p| super::threads::MachineStatus { name: p.name.clone(), up: p.link.via.is_some() }).collect()
     }
 
-    fn render_remote_row(&self, peer: &str, pane: &RemotePane, up: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let meta = match pane.status {
-            AgentStatus::NeedsInput => Some(("needs you", c.warning)),
-            AgentStatus::Done => Some(("done", c.success)),
-            AgentStatus::Error => Some(("error", c.danger)),
-            _ => None,
-        };
-        let detail = if pane.status == AgentStatus::NeedsInput { pane.request_text.clone().or(pane.message.clone()) } else { pane.message.clone() }
-            .map(|t| t.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_string())
-            .filter(|t| !t.is_empty());
-        let (menu_peer, menu_pane, menu_status) = (peer.to_string(), pane.id.clone(), pane.status);
-        let (open_peer, open_pane) = (peer.to_string(), pane.id.clone());
-        let asking = pane.status == AgentStatus::NeedsInput && pane.request_kind.as_deref() == Some("approval");
-        let (approve_peer, approve_pane) = (peer.to_string(), pane.id.clone());
-        let tip = format!("{} · {}{}", pane.title, pane.workspace, detail.as_ref().map_or(String::new(), |d| format!("\n{d}")));
-        // Its tile is the focused one, in its workspace or the overview (like a local pane's row).
-        let s = self.state.read(cx);
-        let selected = s.focused_pane_id.as_deref().and_then(|id| s.pane(id)).is_some_and(|t| t.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane.id));
-        div().id(SharedString::from(format!("rrow-{peer}-{}", pane.id))).flex().items_center().gap(px(9.0)).rounded(px(7.0)).px_1p5().py(px(5.0))
-            .text_size(px(12.5)).text_color(c.muted).when(!up, |d| d.opacity(0.6))
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-            .when(selected, |d| d.bg(c.active).text_color(c.fg))
-            .when(up, |d| d.cursor_pointer())
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if up {
-                    this.open_remote_pane(&open_peer, &open_pane, window, cx);
-                }
-            }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                let items = this.remote_pane_menu(&menu_peer, &menu_pane, menu_status);
-                this.open_menu(e.position, None, items, cx);
-            }))
-            .child(Self::agent_tile(&pane.provider, pane.status, c))
-            .child(div().flex_1().min_w_0().flex().flex_col()
-                .child(div().flex().items_center().gap_1p5().line_height(px(15.0))
-                    .child(div().flex_1().min_w_0().truncate().child(pane.title.clone()))
-                    .when_some(meta, |d, (text, color)| d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(color).child(text))))
-                .when_some(detail, |d, t| d.child(div().truncate().text_size(px(11.0)).text_color(if pane.status == AgentStatus::NeedsInput { c.warning } else { c.subtle }).child(t))))
-            .when(asking && up, |d| d.child(div().id(SharedString::from(format!("rapprove-{peer}-{}", pane.id))).flex_shrink_0().h(px(22.0)).px_2().flex().items_center().rounded_md().bg(c.accent)
-                .text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.on_accent).cursor_pointer().hover(|d| d.opacity(0.9))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.remote_action(&approve_peer, &approve_pane, "approve", None, cx);
+    /// A paired machine by its name: its peer id, whether it's up and how it's linked, in words.
+    pub(super) fn machine_named(&self, name: &str) -> Option<(String, bool, String)> {
+        let connect = crate::connect::get()?;
+        let status = connect.status();
+        let peer = status.peers.iter().find(|p| p.name == name)?;
+        let (label, up) = super::settings_connect::link_label(peer, now_ms());
+        Some((peer.peer_id.clone(), up, label))
+    }
+
+    /// While the sidebar shows one machine's threads: a line saying whether it's reachable, with
+    /// its menu (new session, workspace, browser, files, update).
+    pub(super) fn render_machine_strip(&mut self, filter: Option<&str>, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let name = filter?.strip_prefix("machine:")?.to_string();
+        let (peer, up, link) = self.machine_named(&name)?;
+        let mirror = self.connect.mirrors.get(&peer);
+        let health = mirror.and_then(|m| m.server.as_ref()).and_then(|sv| sv.health.clone()).filter(|_| up);
+        let ready = up && mirror.is_some_and(|m| m.loaded);
+        let tip = format!("{name}\n{link}{}", health.map_or(String::new(), |h| format!("\n{h}")));
+        Some(
+            div().id("machine-strip").flex().items_center().gap_2().mx_1().mb_1().px_2().h(px(30.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(super::sidebar::card_bg(c))
+                .text_size(px(12.0)).text_color(if up { c.fg } else { c.muted })
+                .when(ready, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    let items = this.machine_menu(&peer, None);
+                    if ready && !items.is_empty() {
+                        this.open_menu(e.position(), None, items, cx);
+                    }
                 }))
-                .child("Approve")))
-            .into_any_element()
+                .child(div().relative().size(px(18.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(c.hover)
+                    .child(Icon::new(IconName::Server).size(px(11.0)).text_color(c.muted))
+                    .child(div().absolute().right(px(-2.0)).bottom(px(-2.0)).size(px(6.0)).rounded_full().bg(if up { c.success } else { c.subtle })))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
+                .child(div().flex_shrink_0().text_size(px(10.5)).text_color(c.subtle).child(if up { "online".to_string() } else { "offline".to_string() }))
+                .when(ready, |d| d.child(Icon::new(IconName::Ellipsis).size(px(13.0)).text_color(c.subtle)))
+                .into_any_element(),
+        )
+    }
+
+    /// What right-clicking a paired machine (or its workspace in the sidebar) offers: that
+    /// workspace's sessions, browser and files, then the machine's own.
+    pub(super) fn machine_menu(&self, peer: &str, workspace: Option<&str>) -> Vec<MenuItem> {
+        match workspace {
+            Some(ws) => {
+                let mut items = self.remote_workspace_menu(peer, ws);
+                items.push(MenuItem::Separator);
+                let p = peer.to_string();
+                items.push(MenuItem::run("New workspace (folder or git clone)…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_remote_folder(&p, window, cx)));
+                items
+            }
+            None => self.remote_machine_menu(peer),
+        }
     }
 
     /// A machine's menu (right-click on it): with one workspace, that workspace's menu; then its
@@ -2020,6 +2305,21 @@ impl Root {
         }
         let p = peer.to_string();
         items.push(MenuItem::run("New workspace (folder or git clone)…", move |this: &mut Root, window: &mut Window, cx: &mut Context<Root>| this.open_remote_folder(&p, window, cx)));
+        // A newer winferd there: update it from here.
+        if let Some((sv, update)) = mirror.server.clone().and_then(|sv| sv.update.clone().map(|u| (sv, u))) {
+            let (p, name) = (peer.to_string(), crate::connect::peer_name(peer).unwrap_or_else(|| "the machine".into()));
+            let label = if sv.docker { format!("Copy docker pull command (winferd {} → {update})", sv.version) } else { format!("Update winferd {} → {update} and restart it", sv.version) };
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::run(label, move |this: &mut Root, _: &mut Window, cx: &mut Context<Root>| {
+                if sv.docker {
+                    cx.write_to_clipboard(ClipboardItem::new_string("docker pull ghcr.io/rickydane/winferd".to_string()));
+                    this.toast(format!("{name} runs in Docker: pull the new image (copied) and recreate the container"), cx);
+                } else {
+                    this.connect_request(&p, json!({"t": "server.update"}), Some(format!("Couldn't update {name}")));
+                    this.toast(format!("Updating {name} to {update}…"), cx);
+                }
+            }));
+        }
         items
     }
 
@@ -2113,19 +2413,202 @@ impl Root {
         }
     }
 
-    fn remote_pane_menu(&self, peer: &str, pane: &str, status: AgentStatus) -> Vec<MenuItem> {
-        let mut items = Vec::new();
-        let action = |label: &str, kind: &'static str| {
-            let (peer, pane) = (peer.to_string(), pane.to_string());
-            MenuItem::run(label, move |this: &mut Root, _window: &mut Window, cx: &mut Context<Root>| this.remote_action(&peer, &pane, kind, None, cx))
-        };
-        if status == AgentStatus::NeedsInput {
-            items.push(action("Approve", "approve"));
-            items.push(action("Decline", "decline"));
+}
+
+/// What `sync_remote_threads` changes (legacy helper kept for tests).
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ThreadPlan {
+    /// Stubs (local ids) of sessions that are gone.
+    close: Vec<String>,
+    archive: Vec<String>,
+    restore: Vec<String>,
+    /// Sessions (ids there) without a thread yet.
+    create: Vec<String>,
+}
+
+/// `stubs`: (local id, pane there, archived here). `up`: only a machine that answers can say a
+/// session is gone. `dismissed`: sessions whose thread was closed here.
+#[cfg(test)]
+fn plan_remote_threads(stubs: &[(String, String, bool)], panes: &[RemotePane], up: bool, dismissed: &HashSet<String>) -> ThreadPlan {
+    let mut plan = ThreadPlan::default();
+    for (local, remote, archived) in stubs {
+        match panes.iter().find(|p| p.id == *remote) {
+            None if up => plan.close.push(local.clone()),
+            Some(p) if p.archived && !archived => plan.archive.push(local.clone()),
+            Some(p) if !p.archived && *archived => plan.restore.push(local.clone()),
+            _ => {}
         }
-        items.push(action("Interrupt", "interrupt"));
-        items.push(action("Close on that machine", "pane.close"));
-        items
+    }
+    plan.create = panes.iter().filter(|p| !p.archived && !dismissed.contains(&p.id) && !stubs.iter().any(|(_, r, _)| *r == p.id)).map(|p| p.id.clone()).collect();
+    plan
+}
+
+/// Full reconciliation plan for `sync_remote_threads`: adopts live non-shell sessions as real
+/// `TaskMode::Remote` `HomeTask`s, attaches `parent` children as hidden sub-agents, keeps remote
+/// shells as standalone workspace panes, and cleans up gone sessions only while online.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RemoteSessionPlan {
+    close_stubs: Vec<String>,
+    close_tasks: Vec<String>,
+    archive_stubs: Vec<String>,
+    restore_stubs: Vec<String>,
+    create_shells: Vec<String>,
+    adopt_tasks: Vec<String>,
+    adopt_sub_agents: Vec<(String, String)>,
+    ensure_task_stubs: Vec<String>,
+}
+
+fn plan_remote_sessions(
+    peer: &str,
+    stubs: &[(String, String, bool)],
+    tasks: &[super::home::HomeTask],
+    panes: &[RemotePane],
+    up: bool,
+    dismissed: &HashSet<String>,
+    pending_remote: &HashSet<String>,
+) -> RemoteSessionPlan {
+    let mut plan = RemoteSessionPlan::default();
+
+    for (local, remote, archived) in stubs {
+        match panes.iter().find(|p| p.id == *remote) {
+            None if up => plan.close_stubs.push(local.clone()),
+            Some(p) if p.archived && !archived => plan.archive_stubs.push(local.clone()),
+            Some(p) if !p.archived && *archived => plan.restore_stubs.push(local.clone()),
+            _ => {}
+        }
+    }
+
+    let stub_by_remote = |rid: &str| stubs.iter().any(|(_, r, _)| r == rid);
+    let mut owned_remote: HashSet<String> = HashSet::new();
+
+    for t in tasks.iter().filter(|t| t.stage.open()) {
+        // Any sub-agent stub already listed in an open task's panes is owned.
+        for pid in &t.panes {
+            if let Some((_, remote_id, _)) = stubs.iter().find(|(local, _, _)| local == pid) {
+                owned_remote.insert(remote_id.clone());
+            }
+        }
+        if t.mode != super::home::TaskMode::Remote || t.machine.as_deref() != Some(peer) {
+            continue;
+        }
+        if let Some(rid) = t.remote_pane.as_deref() {
+            match panes.iter().find(|p| p.id == rid) {
+                None if up && !pending_remote.contains(&t.id) => {
+                    plan.close_tasks.push(t.id.clone());
+                }
+                Some(rp) => {
+                    owned_remote.insert(rp.id.clone());
+                    if !rp.archived && !stub_by_remote(&rp.id) {
+                        plan.ensure_task_stubs.push(rp.id.clone());
+                    }
+                }
+                None => {
+                    // Offline or pending: keep ownership so nothing duplicates.
+                    owned_remote.insert(rid.to_string());
+                }
+            }
+        } else if let Some(rp) = panes.iter().find(|p| t.orchestrated_by(p)) {
+            owned_remote.insert(rp.id.clone());
+            if !rp.archived && !stub_by_remote(&rp.id) {
+                plan.ensure_task_stubs.push(rp.id.clone());
+            }
+        }
+    }
+
+    // Pass 1: shells -> standalone panes; top-level non-shell sessions -> HomeTask threads.
+    let mut deferred_children: Vec<(String, String)> = Vec::new();
+    for rp in panes.iter().filter(|p| !p.archived && !dismissed.contains(&p.id)) {
+        if rp.provider == "shell" {
+            if !stub_by_remote(&rp.id) {
+                plan.create_shells.push(rp.id.clone());
+            }
+            continue;
+        }
+        if owned_remote.contains(&rp.id) {
+            continue;
+        }
+        if let Some(parent_id) = rp.parent.as_deref().filter(|pid| *pid != rp.id.as_str()) {
+            let parent_is_agent = owned_remote.contains(parent_id)
+                || panes
+                    .iter()
+                    .any(|p| p.id == parent_id && !p.archived && p.provider != "shell" && !dismissed.contains(&p.id));
+            if parent_is_agent {
+                deferred_children.push((rp.id.clone(), parent_id.to_string()));
+                continue;
+            }
+        }
+        owned_remote.insert(rp.id.clone());
+        plan.adopt_tasks.push(rp.id.clone());
+    }
+
+    // Pass 2: attach children whose parent is owned (or just adopted in Pass 1); promote orphans.
+    for (child_id, parent_id) in deferred_children {
+        if owned_remote.contains(&parent_id) {
+            owned_remote.insert(child_id.clone());
+            plan.adopt_sub_agents.push((child_id, parent_id));
+        } else {
+            owned_remote.insert(child_id.clone());
+            plan.adopt_tasks.push(child_id);
+        }
+    }
+
+    plan
+}
+
+/// A `thread.get` sent for a chat's text: for an agent's `read_pane` call, or the final reply
+/// of a finished sub-agent.
+struct ChatRead {
+    what: ChatFor,
+    machine: String,
+    /// The lines `read_pane` asked for.
+    lines: usize,
+}
+
+enum ChatFor {
+    /// The MCP call to answer.
+    Call(String),
+    /// A finished sub-agent's (peer, pane) final reply.
+    Result(String, String),
+}
+
+/// Whether `read_pane` on `pane` of this machine can return its text: not for a WinferCode chat on
+/// a winferd that doesn't list `transcript` among its caps (desktops answer from the chat itself).
+fn reads_chats(mirror: Option<&Mirror>, pane: &RemotePane) -> bool {
+    pane.provider != "winfer" || mirror.and_then(|m| m.server.as_ref()).is_none_or(|sv| sv.caps.iter().any(|c| c == "transcript"))
+}
+
+pub(super) fn remote_pane_menu(peer: &str, pane: &str, status: AgentStatus, archived: bool) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    let action = |label: &str, kind: &'static str| {
+        let (peer, pane) = (peer.to_string(), pane.to_string());
+        MenuItem::run(label, move |this: &mut Root, _window: &mut Window, cx: &mut Context<Root>| this.remote_action(&peer, &pane, kind, None, cx))
+    };
+    let (arch_peer, arch_pane) = (peer.to_string(), pane.to_string());
+    items.push(MenuItem::run(
+        if archived { "Restore from archive" } else { "Archive" },
+        move |this: &mut Root, _window: &mut Window, cx: &mut Context<Root>| this.remote_archive(&arch_peer, &arch_pane, archived, cx),
+    ));
+    items.push(MenuItem::Separator);
+    if status == AgentStatus::NeedsInput {
+        items.push(action("Approve", "approve"));
+        items.push(action("Decline", "decline"));
+    }
+    items.push(action("Interrupt", "interrupt"));
+    items.push(action("Close on that machine", "pane.close"));
+    items
+}
+
+fn pane_archive_payload(pane: &str, restore: bool) -> Value {
+    json!({"t": "pane.archive", "paneId": pane, "restore": restore})
+}
+
+fn set_mirror_archived(mirror: &mut Mirror, pane: &str, archived: bool) -> bool {
+    if let Some(p) = mirror.panes.iter_mut().find(|p| p.id == pane) {
+        p.archived = archived;
+        true
+    } else {
+        false
     }
 }
 
@@ -2151,7 +2634,7 @@ fn push_summary(b: &PushBatch) -> String {
 /// The workspace another machine's spawn_agent starts in: the one named, else this machine's
 /// first. Never a new one.
 fn spawn_workspace<'a>(s: &'a AppState, name: Option<&str>) -> Option<&'a crate::model::Workspace> {
-    let mut here = s.workspaces.iter().filter(|w| w.remote.is_none());
+    let mut here = s.workspaces.iter().filter(|w| w.is_user_workspace());
     match name.map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => here.find(|w| w.name.eq_ignore_ascii_case(n)),
         None => here.next(),
@@ -2160,7 +2643,7 @@ fn spawn_workspace<'a>(s: &'a AppState, name: Option<&str>) -> Option<&'a crate:
 
 /// Why `spawn_workspace` found none.
 fn no_spawn_workspace(s: &AppState, name: Option<&str>) -> String {
-    let names = s.workspaces.iter().filter(|w| w.remote.is_none()).map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ");
+    let names = s.workspaces.iter().filter(|w| w.is_user_workspace()).map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ");
     match name {
         _ if names.is_empty() => "No workspace is open on this machine: open one with new_remote_workspace.".to_string(),
         Some(n) => format!("No workspace “{n}” here. Workspaces: {names}."),
@@ -2200,7 +2683,7 @@ impl KeptView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, Value, View, no_spawn_workspace, parse_status, show_exit, show_snapshot, spawn_workspace, terminal};
+    use super::{AgentStatus, Duration, Instant, KeptView, RemotePane, SESSIONS, ThreadPlan, Value, View, no_spawn_workspace, parse_status, plan_remote_threads, show_exit, show_snapshot, spawn_workspace, terminal};
     use crate::model::{AddPane, AppState};
     use gpui_kit::gpui;
 
@@ -2241,8 +2724,8 @@ mod tests {
         let id = state.add_pane("shell", AddPane { workspace_id: Some(ws), worktree: Some(false), ..Default::default() });
         let mut pane = state.pane(&id).unwrap().clone();
         pane.id = local.to_string();
-        pane.remote = Some(crate::model::RemoteRef { peer: "peer".into(), pane: "p1".into(), machine: "server".into() });
-        let settings = terminal::SpawnSettings { auto_approve: false, system_prompt: String::new(), lean: false, hidden_tools: Vec::new() };
+        pane.remote = Some(crate::model::RemoteRef { peer: "peer".into(), pane: "p1".into(), machine: "server".into(), parent: None, told: None });
+        let settings = terminal::SpawnSettings { auto_approve: false, system_prompt: String::new(), hidden_tools: Vec::new(), setup_script: None };
         terminal::spawn(session.clone(), pane, settings, events);
 
         cx.update(|cx| show_exit(&session, None, 0, false, cx));
@@ -2273,6 +2756,209 @@ mod tests {
         assert_eq!(p.provider, "claude");
         assert!(RemotePane::parse(&serde_json::from_str(r#"{"title": "no id"}"#).unwrap()).is_none());
         assert_eq!(parse_status("bogus"), AgentStatus::Idle);
+    }
+
+    #[test]
+    fn remote_archive_menu_payload_and_mirror_update() {
+        use super::{MenuItem, Mirror, REQUESTS, pane_archive_payload, remote_pane_menu, set_mirror_archived};
+
+        assert!(REQUESTS.contains(&"pane.archive"));
+        assert_eq!(pane_archive_payload("p1", false), serde_json::json!({"t": "pane.archive", "paneId": "p1", "restore": false}));
+        assert_eq!(pane_archive_payload("p1", true), serde_json::json!({"t": "pane.archive", "paneId": "p1", "restore": true}));
+
+        let labels = |items: Vec<MenuItem>| -> Vec<&'static str> {
+            items.into_iter().map(|item| match item {
+                MenuItem::Item { label, .. } => Box::leak(label.into_boxed_str()) as &'static str,
+                MenuItem::Choice { label, .. } => Box::leak(label.into_boxed_str()) as &'static str,
+                MenuItem::Separator => "---",
+            }).collect()
+        };
+        assert_eq!(
+            labels(remote_pane_menu("peer-1", "p1", AgentStatus::Idle, false)),
+            vec!["Archive", "---", "Interrupt", "Close on that machine"]
+        );
+        assert_eq!(
+            labels(remote_pane_menu("peer-1", "p1", AgentStatus::NeedsInput, true)),
+            vec!["Restore from archive", "---", "Approve", "Decline", "Interrupt", "Close on that machine"]
+        );
+
+        let pane = RemotePane::parse(&serde_json::json!({
+            "id": "p1", "title": "chat", "workspace": "web", "workspaceId": "w1",
+            "archived": false, "provider": "claude", "status": "idle"
+        })).unwrap();
+        let mut mirror = Mirror {
+            workspaces: vec![("w1".into(), "web".into())],
+            panes: vec![pane],
+            loaded: true,
+            ..Default::default()
+        };
+        assert_eq!(mirror.ordered().len(), 1);
+        assert!(set_mirror_archived(&mut mirror, "p1", true));
+        assert!(mirror.panes[0].archived);
+        assert!(mirror.ordered().is_empty());
+        assert!(set_mirror_archived(&mut mirror, "p1", false));
+        assert!(!mirror.panes[0].archived);
+        assert_eq!(mirror.ordered().len(), 1);
+        assert!(!set_mirror_archived(&mut mirror, "missing", true));
+    }
+
+    fn there(id: &str, archived: bool) -> RemotePane {
+        RemotePane::parse(&serde_json::json!({"id": id, "title": "web", "workspaceId": "w", "workspace": "web", "provider": "winfer", "status": "idle", "archived": archived})).expect("a pane")
+    }
+
+    #[test]
+    fn every_live_session_of_a_machine_is_a_thread_and_archiving_follows_it() {
+        let none = std::collections::HashSet::new();
+        let stubs = vec![("l1".to_string(), "p1".to_string(), false), ("l2".to_string(), "p2".to_string(), false), ("l3".to_string(), "p3".to_string(), true)];
+        let panes = [there("p1", false), there("p2", true), there("p3", false), there("p4", false), there("p5", true)];
+        let plan = plan_remote_threads(&stubs, &panes, true, &none);
+        // p4 is new; the archived p5 gets no thread; p2 was archived there, p3 restored.
+        assert_eq!(plan, ThreadPlan { close: vec![], archive: vec!["l2".into()], restore: vec!["l3".into()], create: vec!["p4".into()] });
+    }
+
+    #[test]
+    fn a_gone_session_closes_its_thread_only_when_its_machine_answers() {
+        let none = std::collections::HashSet::new();
+        let stubs = vec![("l1".to_string(), "p1".to_string(), false)];
+        assert_eq!(plan_remote_threads(&stubs, &[], true, &none).close, ["l1"]);
+        // Offline: what was last known stays.
+        assert!(plan_remote_threads(&stubs, &[], false, &none).close.is_empty());
+    }
+
+    #[test]
+    fn a_thread_closed_here_is_not_listed_again() {
+        let dismissed = std::collections::HashSet::from(["p1".to_string()]);
+        let plan = plan_remote_threads(&[], &[there("p1", false), there("p2", false)], true, &dismissed);
+        assert_eq!(plan.create, ["p2"]);
+    }
+
+    #[test]
+    fn an_older_winferd_cant_read_a_winferd_chat_but_everything_else_reads() {
+        use super::{Mirror, ServerInfo, reads_chats};
+        let chat = there("p1", false);
+        let mut shell = there("p2", false);
+        shell.provider = "claude".into();
+        let server = |caps: &[&str]| Mirror { server: Some(ServerInfo { version: "1".into(), caps: caps.iter().map(|c| c.to_string()).collect(), ..Default::default() }), ..Default::default() };
+        assert!(!reads_chats(Some(&server(&[])), &chat), "no cap: an older server");
+        assert!(reads_chats(Some(&server(&["transcript"])), &chat));
+        assert!(reads_chats(Some(&server(&[])), &shell), "a terminal agent reads as before");
+        // A desktop has no server info: it answers from the chat itself.
+        assert!(reads_chats(Some(&Mirror::default()), &chat));
+        let parsed = ServerInfo::parse(&serde_json::json!({"version": "1.2", "caps": ["transcript"]})).unwrap();
+        assert_eq!(parsed.caps, ["transcript"]);
+    }
+
+    #[test]
+    fn remote_pane_setup_parses_gracefully_and_preserves_local_toggles() {
+        use super::{RemotePane, sync_remote_setup};
+        use crate::model::AppState;
+        use winfer_core::setup::{SetupPhase, SetupStepId, ThreadSetup};
+
+        // Older winferd: no `setup` field -> parses cleanly with `setup: None`.
+        let old = RemotePane::parse(&serde_json::json!({
+            "id": "p1", "title": "web", "workspaceId": "w", "workspace": "web", "provider": "winfer", "status": "idle"
+        })).unwrap();
+        assert!(old.setup.is_none());
+
+        // Newer winferd: sends `setup` -> parsed and synced while preserving local UI expand/details toggles.
+        let mut setup = ThreadSetup::new_worktree("/srv/web", 100);
+        setup.skip_step(SetupStepId::FetchBase, "skipped", None);
+        setup.complete_step(SetupStepId::CheckoutFiles, 350, None);
+        setup.skip_step(SetupStepId::InitSubmodules, "none", None);
+        setup.skip_step(SetupStepId::RunSetupScript, "skipped", None);
+        setup.start_step(SetupStepId::StartAgent, 350);
+        setup.complete_step(SetupStepId::StartAgent, 450, None);
+
+        let new = RemotePane::parse(&serde_json::json!({
+            "id": "p1", "title": "web", "workspaceId": "w", "workspace": "web", "provider": "winfer", "status": "idle",
+            "setup": setup,
+        })).unwrap();
+        assert_eq!(new.setup.as_ref().unwrap().phase, SetupPhase::Done);
+
+        let mut app = AppState::new();
+        sync_remote_setup(&mut app, "local-1", new.setup.as_ref());
+        app.pane_setups.get_mut("local-1").unwrap().collapsed = false;
+        app.pane_setups.get_mut("local-1").unwrap().details_open = true;
+
+        sync_remote_setup(&mut app, "local-1", new.setup.as_ref());
+        let after = app.pane_setups.get("local-1").unwrap();
+        assert!(!after.collapsed);
+        assert!(after.details_open);
+    }
+
+    #[test]
+    fn remote_sessions_adopt_agents_as_tasks_sub_agents_under_parent_and_keep_shells_as_panes() {
+        use super::{RemotePane, RemoteSessionPlan, plan_remote_sessions};
+        use super::super::home::{HomeTask, Stage, TaskMode};
+        use std::collections::HashSet;
+
+        let mk = |id: &str, provider: &str, archived: bool, parent: Option<&str>| {
+            RemotePane::parse(&serde_json::json!({
+                "id": id,
+                "title": format!("Title {id}"),
+                "workspaceId": "w1",
+                "workspace": "home",
+                "provider": provider,
+                "status": "idle",
+                "archived": archived,
+                "parent": parent,
+            }))
+            .unwrap()
+        };
+
+        // Child appears BEFORE parent in mirror.panes: still attaches under parent, shell stays pane.
+        let panes = vec![
+            mk("sub-1", "claude", false, Some("main-1")),
+            mk("main-1", "winfer", false, None),
+            mk("sh-1", "shell", false, None),
+            mk("arch-1", "winfer", true, None),
+            mk("orphan-sub", "codex", false, Some("gone-parent")),
+        ];
+        let none = HashSet::new();
+        let plan = plan_remote_sessions("peer-1", &[], &[], &panes, true, &none, &none);
+        assert_eq!(plan.adopt_tasks, vec!["main-1", "orphan-sub"]);
+        assert_eq!(plan.adopt_sub_agents, vec![("sub-1".to_string(), "main-1".to_string())]);
+        assert_eq!(plan.create_shells, vec!["sh-1"]);
+        assert!(plan.close_tasks.is_empty());
+        assert!(plan.close_stubs.is_empty());
+
+        // Resync / restart idempotency: already-adopted HomeTask + stubs produce no duplicates.
+        let existing_task = HomeTask {
+            id: "t1".into(),
+            number: 1,
+            mode: TaskMode::Remote,
+            stage: Stage::Running,
+            machine: Some("peer-1".into()),
+            remote_pane: Some("main-1".into()),
+            panes: vec!["local-sub-1".into()],
+            managed_by_home: Some(false),
+            ..Default::default()
+        };
+        let stubs = vec![
+            ("local-main-1".into(), "main-1".into(), false),
+            ("local-sub-1".into(), "sub-1".into(), false),
+            ("local-sh-1".into(), "sh-1".into(), false),
+        ];
+        let resync = plan_remote_sessions(
+            "peer-1",
+            &stubs,
+            &[existing_task.clone()],
+            &[panes[0].clone(), panes[1].clone(), panes[2].clone()],
+            true,
+            &none,
+            &none,
+        );
+        assert_eq!(resync, RemoteSessionPlan::default());
+
+        // Offline preservation: empty mirror while offline closes NOTHING.
+        let offline = plan_remote_sessions("peer-1", &stubs, &[existing_task.clone()], &[], false, &none, &none);
+        assert!(offline.close_tasks.is_empty());
+        assert!(offline.close_stubs.is_empty());
+
+        // Online removal: empty mirror while online closes both the adopted task and gone stubs.
+        let online_gone = plan_remote_sessions("peer-1", &stubs, &[existing_task], &[], true, &none, &none);
+        assert_eq!(online_gone.close_tasks, vec!["t1"]);
+        assert_eq!(online_gone.close_stubs, vec!["local-main-1", "local-sub-1", "local-sh-1"]);
     }
 }
 

@@ -147,8 +147,22 @@ pub struct CodeView {
     plan_hide_armed: Option<u64>,
     /// In Home: the task numbers and machine names its text links (see `home_nav::link_refs`).
     refs: Option<Rc<super::root::home_nav::Refs>>,
+    /// Home's change cards, shown after the turns they belong to.
+    changes: Vec<Rc<winfer_core::change_summary::ChangeCard>>,
+    /// The thread's sub-thread panes, shown inside the conversation with the latest turn's subagents.
+    sub_threads: Option<Rc<super::root::thread_view::SubThreadsCard>>,
+    /// The subagent whose read-only chat is shown instead of the conversation.
+    sub: Option<String>,
+    /// The host's header shows the subagent breadcrumb, so this view needn't.
+    pub(super) host_header: bool,
+    /// Where the conversation was left for it (None: at the end), with the rows it showed.
+    main_place: Option<(Option<ListOffset>, usize, usize)>,
+    scroll_restore: Option<ListOffset>,
     /// The composer hint set by `set_placeholder` (None: the default one).
     hint: Option<String>,
+    /// When hosted inside an Overview thread tile (`"thread:<task_id>"`), focusing the composer
+    /// focuses that tile instead of the underlying (possibly headless) pane id.
+    host_tile_id: Option<String>,
 }
 
 /// How long a fully completed plan stays docked above the composer.
@@ -161,10 +175,13 @@ const PAGE_ROWS: usize = 30;
 pub struct OpenLink(pub String);
 
 impl EventEmitter<OpenLink> for CodeView {}
+impl EventEmitter<super::root::thread_view::SubThreadEvent> for CodeView {}
+impl EventEmitter<super::setup_view::SetupActionEvent> for CodeView {}
 
 impl Focusable for CodeView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.read(cx).focus_handle(cx)
+        // A subagent's chat has no composer to hold the keyboard.
+        if self.sub.is_some() { self.focus.clone() } else { self.input.read(cx).focus_handle(cx) }
     }
 }
 
@@ -224,14 +241,21 @@ pub(super) enum DisplayRow {
     },
     /// `visualize` calls made in a row (only work between them), drawn as one report.
     Report { key: String, items: Vec<usize> },
+    /// Home's "what changed" card for a task, placed by `home_events`.
+    Changes { key: String, card: Rc<winfer_core::change_summary::ChangeCard> },
+    /// Inline collapsible sub-threads card inside a focused thread's Main conversation.
+    SubThreads { key: String, card: Rc<super::root::thread_view::SubThreadsCard> },
     Working,
+    /// Everything between a user message and the final answer of a finished turn, folded into one
+    /// header row; its rows follow it when expanded.
+    Turn { key: String, ms: Option<u64>, steps: usize },
 }
 
 impl DisplayRow {
     fn key<'a>(&'a self, items: &'a [Item]) -> &'a str {
         match self {
             DisplayRow::Item(ix) => items.get(*ix).map_or("", Item::key),
-            DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } => key.as_str(),
+            DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } | DisplayRow::Changes { key, .. } | DisplayRow::SubThreads { key, .. } | DisplayRow::Turn { key, .. } => key.as_str(),
             DisplayRow::Working => "cw-working",
         }
     }
@@ -248,6 +272,24 @@ fn is_chart(item: &Item) -> bool {
 
 /// Adds item `k` as a row of its own. A chart joins the report still `open` (one with only work
 /// since it); anything else closes that report.
+/// Puts each sub-threads row at the end of its turn; one whose turn isn't on screen goes last,
+/// above the working row.
+fn place_sub_rows(items: &[Item], mut rows: Vec<DisplayRow>, cards: Vec<super::root::thread_view::TurnCard>) -> Vec<DisplayRow> {
+    let user = |i: usize| items.get(i).filter(|it| matches!(it, Item::User { .. })).map(Item::key);
+    for card in cards {
+        let starts = |r: &DisplayRow, key: Option<&str>| match r {
+            DisplayRow::Item(i) => user(*i).is_some_and(|k| key.is_none_or(|want| want == k)),
+            DisplayRow::Events { events, .. } => events.iter().any(|e| user(e.0).is_some_and(|k| key.is_none_or(|want| want == k))),
+            _ => false,
+        };
+        let start = card.turn.as_deref().and_then(|k| rows.iter().position(|r| starts(r, Some(k))));
+        let next = start.and_then(|s| rows[s + 1..].iter().position(|r| starts(r, None)).map(|n| s + 1 + n));
+        let end = rows.len() - matches!(rows.last(), Some(DisplayRow::Working)) as usize;
+        rows.insert(next.unwrap_or(end), DisplayRow::SubThreads { key: card.key, card: Rc::new(card.card) });
+    }
+    rows
+}
+
 fn push_row(rows: &mut Vec<DisplayRow>, items: &[Item], k: usize, open: &mut Option<usize>) {
     if !is_chart(&items[k]) {
         *open = None;
@@ -295,8 +337,8 @@ pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool
         let turn_end = i;
         let is_last_turn = turn_end == items.len();
 
-        // Each run of work between text, notices and charts gets its own group; the turn's total
-        // "Worked for" row stays where it is. A finished run of one step shows that step directly.
+        // Each run of work between text, notices and charts gets its own group. A finished run of
+        // one step shows that step directly.
         let mut k = turn_start;
         while k < turn_end {
             if !is_work_item(&items[k]) {
@@ -328,27 +370,186 @@ pub(super) fn build_display_rows(items: &[Item], busy: bool, compact_tools: bool
     rows
 }
 
-fn group_duration_ms(items: &[Item], start: usize, end: usize) -> Option<u64> {
-    let mut min_start = u64::MAX;
-    let mut max_end = 0u64;
-    for it in items.get(start..=end).unwrap_or(&[]) {
-        match it {
-            Item::Tool { started, ended, .. } | Item::Reasoning { started, ended, .. } => {
-                if *started > 0 {
-                    min_start = min_start.min(*started);
-                }
-                if let Some(e) = ended {
-                    max_end = max_end.max(*e);
-                }
-            }
-            _ => {}
+/// Folds each finished turn: of the rows after a user message, only the final assistant text,
+/// errors and any notices after that text stay; the rest goes under one `Turn` row, which is
+/// followed by all of them again when its key is in `expanded`. `times` holds the finished turns; a
+/// running turn (including what was steered into it) is left as it is.
+pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, times: &HashMap<String, Option<u64>>, expanded: &HashSet<String>) -> Vec<DisplayRow> {
+    // A turn starts at a user message, or at Home's `Events` row standing in for app messages.
+    let is_user = |r: &DisplayRow| match r {
+        DisplayRow::Item(i) => matches!(items.get(*i), Some(Item::User { .. })),
+        DisplayRow::Events { events, .. } => !events.is_empty(),
+        _ => false,
+    };
+    let last_user = items.iter().rposition(|i| matches!(i, Item::User { .. }));
+    let mut out = Vec::with_capacity(rows.len());
+    let mut rows = rows.into_iter().peekable();
+    while let Some(row) = rows.next() {
+        let user = match &row {
+            DisplayRow::Item(i) => match items.get(*i) {
+                Some(Item::User { key, at, .. }) => Some((*i, key, *at)),
+                _ => None,
+            },
+            DisplayRow::Events { events, .. } => match events.last().and_then(|e| items.get(e.0).map(|it| (e.0, it))) {
+                Some((i, Item::User { key, at, .. })) => Some((i, key, *at)),
+                _ => None,
+            },
+            _ => None,
+        };
+        out.push(row);
+        let Some((ix, key, at)) = user else { continue };
+        let mut body = Vec::new();
+        while let Some(r) = rows.next_if(|r| !is_user(r)) {
+            body.push(r);
         }
+        let settled = times.get(key);
+        if busy && (Some(ix) == last_user || (settled.is_none() && at > 0)) {
+            out.extend(body);
+            continue;
+        }
+        let item = |r: &DisplayRow| match r {
+            DisplayRow::Item(i) => items.get(*i),
+            _ => None,
+        };
+        let answer = body.iter().rposition(|r| matches!(item(r), Some(Item::Text { text, .. }) if !text.trim().is_empty()));
+        let stays: Vec<bool> = body.iter().enumerate().map(|(j, r)| {
+            Some(j) == answer
+                || matches!(item(r), Some(Item::Notice { error: true, .. }))
+                || (answer.is_some_and(|a| j > a) && matches!(item(r), Some(Item::Notice { .. } | Item::Handoff { .. })))
+        }).collect();
+        // Charts, pages and images the user asked for stay out of the fold, in place.
+        let visual = |r: &DisplayRow| match r {
+            DisplayRow::Report { .. } => true,
+            DisplayRow::Item(i) => items.get(*i).is_some_and(|it| is_chart(it) || matches!(it, Item::Tool { name, ok, .. } if *ok != Some(false) && crate::code::media::is_media(name))),
+            _ => false,
+        };
+        let stays: Vec<bool> = body.iter().zip(stays).map(|(r, s)| s || visual(r)).collect();
+        let (mut folded, mut steps) = (0, 0);
+        for (r, _) in body.iter().zip(&stays).filter(|(_, stays)| !**stays) {
+            let covered: Vec<usize> = match r {
+                DisplayRow::Item(i) => vec![*i],
+                DisplayRow::WorkGroup { start, end, .. } => (*start..=*end).collect(),
+                DisplayRow::Report { items, .. } => items.clone(),
+                _ => Vec::new(),
+            };
+            folded += covered.len().max(matches!(r, DisplayRow::Changes { .. }) as usize);
+            steps += covered.iter().filter(|i| matches!(items.get(**i), Some(Item::Tool { .. } | Item::Reasoning { .. }))).count();
+        }
+        if folded == 0 {
+            out.extend(body);
+            continue;
+        }
+        let turn = format!("turn-{key}");
+        let open = expanded.contains(&turn);
+        let ms = settled.copied().flatten();
+        out.push(DisplayRow::Turn { key: turn, ms, steps: if steps > 0 { steps } else { folded } });
+        out.extend(body.into_iter().zip(stays).filter(|(_, stays)| open || *stays).map(|(r, _)| r));
     }
-    if min_start < u64::MAX && max_end >= min_start {
-        Some((max_end - min_start).max(1000))
-    } else {
-        None
+    out
+}
+
+/// A subagent chat's place and state, for the header above it.
+pub(super) struct SubCrumb {
+    /// The subagent that started this one, if one did: its id and name.
+    pub parent: Option<(String, String)>,
+    pub name: String,
+    /// The kind of agent, where the name doesn't already say it.
+    pub role: String,
+    state: &'static str,
+    color: Hsla,
+    time: String,
+    /// Set while it runs: what Stop stops.
+    stop: Option<String>,
+}
+
+/// A breadcrumb segment that goes somewhere.
+pub(super) fn crumb_link(id: impl Into<ElementId>, label: String, c: Colors, go: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
+    let id = id.into();
+    div().id(id).min_w_0().truncate().px_1().rounded_md().cursor_pointer().text_color(c.muted)
+        .hover(move |d| d.text_color(c.fg))
+        .tooltip(tip("Back to Main (⌘[ or Esc)"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            go(window, cx);
+        })
+        .child(label)
+}
+
+/// The breadcrumb's last part: ` / name role`. It keeps its room (`room` px at most); the
+/// segments before it give way.
+pub(super) fn crumb_end(name: String, role: String, room: f32, c: Colors) -> Div {
+    div().flex_shrink_0().flex().items_center().gap_1p5()
+        .child(div().text_color(c.subtle).child("/"))
+        .child(div().max_w(px(room)).truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(name))
+        .when(!role.is_empty(), |d| d.child(div().max_w(px(room * 0.5)).truncate().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(role)))
+}
+
+/// The open subagent's segments after the thread's: `[/ parent] / name role`.
+pub(super) fn sub_segments(view: &Entity<CodeView>, crumb: &SubCrumb, room: f32, c: Colors) -> Div {
+    let target = view.clone();
+    div().flex().items_center().gap_1p5().min_w_0().debug_selector(|| "sub-crumb".to_string())
+        .when_some(crumb.parent.clone(), |d, (id, name)| {
+            d.child(div().flex_shrink_0().text_color(c.subtle).child("/"))
+                .child(crumb_link("sub-crumb-parent", name, c, move |window, cx| target.update(cx, |v, cx| v.open_sub(Some(id.clone()), window, cx))))
+        })
+        .child(crumb_end(crumb.name.clone(), crumb.role.clone(), room, c))
+}
+
+/// The open subagent's state, time and Stop.
+pub(super) fn sub_status(view: &Entity<CodeView>, crumb: &SubCrumb, c: Colors) -> Div {
+    let target = view.clone();
+    div().flex_shrink_0().flex().items_center().gap_2().text_size(px(11.5))
+        .child(div().text_color(crumb.color).child(crumb.state))
+        .when(!crumb.time.is_empty(), |d| d.child(div().text_color(c.subtle).child(crumb.time.clone())))
+        .when_some(crumb.stop.clone(), |d, id| {
+            d.child(
+                div().id("cw-sub-stop").debug_selector(|| "cw-sub-stop".to_string()).flex_shrink_0().flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().border_1().border_color(alpha(c.danger, 0.4)).cursor_pointer().text_color(c.danger)
+                    .hover(move |d| d.bg(alpha(c.danger, 0.14)))
+                    .tooltip(tip("Stop this sub-agent"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        target.update(cx, |v, cx| v.send(Cmd::StopTask(id.clone()), cx));
+                    })
+                    .child(Icon::new(IconName::CircleStop).size(px(12.0)))
+                    .child("Stop"),
+            )
+        })
+}
+
+fn turn_label(ms: Option<u64>, steps: usize) -> String {
+    let unit = if steps == 1 { "step" } else { "steps" };
+    match ms {
+        Some(ms) => format!("Worked for {} · {steps} {unit}", elapsed(ms.max(1000))),
+        None => format!("Worked · {steps} {unit}"),
     }
+}
+
+fn turn_row(env: &Env, key: &str, ms: Option<u64>, steps: usize) -> AnyElement {
+    let c = env.c;
+    let open = env.open(key, false);
+    let toggled = env.toggled.get(key).copied();
+    let (view, k) = (env.view.clone(), key.to_string());
+    let selector = key.to_string();
+    let pad = if env.compact { 1.5 } else { 3.0 };
+    let head = div()
+        .id(SharedString::from(key.to_string()))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .h(px(28.0))
+        .cursor_pointer()
+        .text_size(px(12.5 * env.scale))
+        .text_color(c.muted)
+        .hover(move |d| d.text_color(c.fg))
+        .on_click(move |_, _, cx| {
+            let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
+        })
+        .child(turn_label(ms, steps))
+        .child(div().flex_shrink_0().flex().items_center().opacity(0.55).child(toggle_chevron(key, open, toggled, c.fg)));
+    enter(env, key, div().w_full().flex().py(px(pad)).child(head))
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -431,7 +632,7 @@ fn describe_step_raw(step: Option<&Item>) -> String {
                     } else if !title.is_empty() {
                         format!("Running agent · {}", truncate_chars(title, 34))
                     } else {
-                        "Running subagent".into()
+                        "Running sub-agent".into()
                     }
                 }
                 "websearch" | "codesearch" => if title.is_empty() { "Searching the web".into() } else { format!("Searching web · {}", truncate_chars(title, 34)) },
@@ -479,6 +680,21 @@ fn row_signature(row: &DisplayRow, items: &[Item], env_flipped: &HashSet<String>
     match row {
         DisplayRow::Item(ix) => items.get(*ix).map_or(0, |i| signature(i, env_flipped, env_toggled, now)),
         DisplayRow::Working => u64::MAX,
+        DisplayRow::Turn { key, ms, steps } => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (key, ms, steps, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
+            h.finish()
+        }
+        DisplayRow::Changes { key, card } => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (key, &card.title, card.summary.files(), card.summary.insertions, card.summary.deletions, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
+            h.finish()
+        }
+        DisplayRow::SubThreads { key, card } => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (key, card.as_ref(), env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
+            h.finish()
+        }
         DisplayRow::Events { key, events } => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (key, events, env_flipped.contains(key), env_toggled.get(key)).hash(&mut h);
@@ -529,7 +745,7 @@ fn row_signature(row: &DisplayRow, items: &[Item], env_flipped: &HashSet<String>
                         _ => {}
                     }
                 }
-                (tool_count, group_duration_ms(items, *start, *end)).hash(&mut h);
+                tool_count.hash(&mut h);
                 if *active {
                     describe_step(last_work).hash(&mut h);
                 }
@@ -569,7 +785,6 @@ fn signature(item: &Item, env_flipped: &HashSet<String>, env_toggled: &HashMap<S
         Item::Handoff { from_model, from_actual, to_model, .. } => {
             (from_model.as_str(), from_actual.as_deref(), to_model.as_str(), model_name(from_model, from_actual.as_deref()), model_name(to_model, None)).hash(&mut h);
         }
-        Item::Worked { ms, .. } => ms.hash(&mut h),
     }
     h.finish()
 }
@@ -638,11 +853,27 @@ pub(super) fn attachment_from_clipboard_image(img: &Image, existing: usize) -> O
 
 impl CodeView {
     pub fn new(model: Entity<CodeModel>, app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let home = crate::voice::home_pane(&model.read(cx).pane_id) == Some(crate::voice::HomePane::Conductor);
+        let (home, initial_draft, initial_rev) = {
+            let m = model.read(cx);
+            (crate::voice::home_pane(&m.pane_id) == Some(crate::voice::HomePane::Conductor), m.draft.clone(), m.draft_rev)
+        };
         let placeholder = if home { "Ask Home…  (@ for workspaces, / for commands)" } else { "Message WinferCode…  (/ for commands, @ for files)" };
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 3).soft_wrap(true).submit_on_enter(true).placeholder(placeholder));
-        cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
+        if !initial_draft.is_empty() {
+            input.update(cx, |s, cx| s.set_value(initial_draft, window, cx));
+        }
+        let view_id = cx.entity_id();
+        cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| match event {
             InputEvent::Focus => {
+                if let Some(tile_id) = this.host_tile_id.clone() {
+                    this.app.update(cx, |s, cx| {
+                        if s.focused_pane_id.as_deref() != Some(tile_id.as_str()) {
+                            s.focus_pane(&tile_id);
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
                 let pane_id = this.model.read(cx).pane_id.clone();
                 // Home's chats run under ids no workspace lists: claiming the pane focus for one
                 // would make Root's focus sync hand the keyboard to a terminal for that id.
@@ -650,9 +881,8 @@ impl CodeView {
                     return;
                 }
                 this.app.update(cx, |s, cx| {
-                    if s.focused_pane_id.as_deref() != Some(pane_id.as_str())
-                        || s.pane(&pane_id).is_some_and(|p| p.workspace_id != s.active_workspace_id)
-                    {
+                    let switch_ws = s.pane(&pane_id).is_some_and(|p| p.workspace_id != crate::model::NO_PROJECT_WORKSPACE_ID && p.workspace_id != s.active_workspace_id);
+                    if s.focused_pane_id.as_deref() != Some(pane_id.as_str()) || switch_ws {
                         s.focus_pane(&pane_id);
                         cx.notify();
                     }
@@ -661,7 +891,7 @@ impl CodeView {
             InputEvent::PressEnter { shift: false, secondary: false } => this.enter(window, cx),
             InputEvent::Change => {
                 let text = input.read(cx).value().to_string();
-                this.model.update(cx, |m, _| m.set_draft(text.clone()));
+                this.model.update(cx, |m, cx| m.set_draft_from(text.clone(), Some(view_id), cx));
                 this.popup = 0;
                 this.popup_closed_at = None;
                 this.popup_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -684,7 +914,9 @@ impl CodeView {
         let list = ListState::new(0, ListAlignment::Bottom, px(800.0));
         list.set_follow_mode(FollowMode::Tail);
         let sky = cx.new(|cx| SpaceSkyView::new(model.clone(), app.clone(), cx));
-        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: 0, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, hint: None }
+        let me = cx.entity_id();
+        cx.on_release(move |_, _| super::live_html::forget(me)).detach();
+        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -716,7 +948,7 @@ impl CodeView {
     }
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
-        if self.has_blocking_modal(cx) {
+        if self.has_blocking_modal(cx) || self.sub.is_some() {
             self.focus.focus(window, cx);
             return;
         }
@@ -748,6 +980,20 @@ impl CodeView {
         }
     }
 
+    pub(super) fn set_changes(&mut self, changes: &[winfer_core::change_summary::ChangeCard], cx: &mut Context<Self>) {
+        if !self.changes.iter().map(|c| &**c).eq(changes) {
+            self.changes = changes.iter().cloned().map(Rc::new).collect();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_sub_threads(&mut self, card: Option<super::root::thread_view::SubThreadsCard>, cx: &mut Context<Self>) {
+        if self.sub_threads.as_deref() != card.as_ref() {
+            self.sub_threads = card.map(Rc::new);
+            cx.notify();
+        }
+    }
+
     /// The composer's hint, e.g. who it talks to when Home shows a task's agent.
     pub(super) fn set_placeholder(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.hint.as_deref() != Some(text) {
@@ -755,6 +1001,21 @@ impl CodeView {
             let text = text.to_string();
             self.input.update(cx, |i, cx| i.set_placeholder(text, window, cx));
         }
+    }
+
+    /// Restores the default composer hint when a view returns to a standalone pane tile.
+    pub(super) fn reset_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hint.take().is_some() {
+            let home = crate::voice::home_pane(&self.model.read(cx).pane_id) == Some(crate::voice::HomePane::Conductor);
+            let placeholder = if home { "Ask Home…  (@ for workspaces, / for commands)" } else { "Message WinferCode…  (/ for commands, @ for files)" };
+            self.input.update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
+        }
+    }
+
+    /// Associates this view with a host Overview thread tile (`"thread:<task_id>"`) so focusing
+    /// the composer keeps tile focus on the thread tile rather than a headless pane id.
+    pub(super) fn set_host_tile(&mut self, tile_id: Option<String>) {
+        self.host_tile_id = tile_id;
     }
 
     fn set_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -803,9 +1064,11 @@ impl CodeView {
         if t.is_empty() && model.read(cx).attachments.is_empty() {
             return;
         }
-        let effect = model.update(cx, |m, cx| m.run(&t, cx));
+        // Cleared first: a message that can't go yet (its files still uploading) comes back into it.
         self.set_input("", window, cx);
-        self.model.update(cx, |m, _| m.set_draft(String::new()));
+        let view_id = cx.entity_id();
+        self.model.update(cx, |m, cx| m.set_draft_from(String::new(), Some(view_id), cx));
+        let effect = model.update(cx, |m, cx| m.run(&t, cx));
         if let Some(Effect::Copy(text)) = effect {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.model.update(cx, |m, cx| {
@@ -905,6 +1168,148 @@ impl CodeView {
 
     /// PageUp/PageDown/Home/End scroll the transcript. Home/End only do so while the composer is
     /// empty, so they still move the caret in a draft (on macOS they always scroll, as in Cocoa).
+    /// Shows a subagent's read-only chat (None: back to the conversation, where it was left).
+    pub(super) fn open_sub(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if id == self.sub {
+            return;
+        }
+        if self.sub.is_none() {
+            let place = (!self.list.is_following_tail()).then(|| self.list.logical_scroll_top());
+            self.main_place = Some((place, self.visible, self.seen_items));
+        }
+        self.sub = id;
+        self.sigs.clear();
+        self.list.reset(0);
+        self.hidden = 0;
+        self.load_pending = false;
+        (self.visible, self.seen_items) = (PAGE_ROWS, 0);
+        self.scroll_end_pending = true;
+        match self.sub.clone() {
+            Some(id) => {
+                self.model.update(cx, |m, cx| {
+                    m.state.load_sub(&id);
+                    m.flush(cx);
+                });
+                self.popup = 0;
+                self.focus.focus(window, cx);
+            }
+            None => {
+                if let Some((place, visible, seen)) = self.main_place.take() {
+                    (self.visible, self.seen_items) = (visible, seen);
+                    self.scroll_end_pending = place.is_none();
+                    self.scroll_restore = place;
+                }
+                self.focus_composer(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// One step back from a subagent's chat: to the one that started it, else the conversation.
+    pub(super) fn sub_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.sub_parent(cx).map(|(id, _)| id);
+        self.open_sub(parent, window, cx);
+    }
+
+    /// Approves a subagent's request from its row: only the very request the row showed, and only
+    /// one that needs no closer look. Anything else opens the subagent to show it.
+    pub(super) fn approve_sub(&mut self, task: &str, approval_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let safe = self.model.read(cx).state.sub_approval(task).is_some_and(|a| a.id == approval_id && a.questions.is_empty() && !super::root::thread_view::is_destructive_approval(a));
+        if safe {
+            self.send(Cmd::Approve { id: approval_id.to_string(), decision: Decision::Allow }, cx);
+        } else {
+            self.open_sub(Some(task.to_string()), window, cx);
+        }
+    }
+
+    /// Answers a subagent's one-choice question from its row, if it still asks that question.
+    pub(super) fn answer_sub(&mut self, task: &str, ask_key: &str, answer: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self
+            .model
+            .read(cx)
+            .state
+            .sub_approval(task)
+            .filter(|a| format!("chat:{}:0", a.id) == ask_key && matches!(&a.questions[..], [q] if !q.multi && q.options.iter().any(|o| o.label == answer)))
+            .map(|a| a.id.clone());
+        match id {
+            Some(id) => self.send(Cmd::Answer { id, answers: vec![answer.to_string()] }, cx),
+            None => self.open_sub(Some(task.to_string()), window, cx),
+        }
+    }
+
+    /// The shown subagent's parent, with its name.
+    fn sub_parent(&self, cx: &App) -> Option<(String, String)> {
+        let st = &self.model.read(cx).state;
+        let id = self.sub.as_deref()?;
+        let parent = st.tasks.iter().find(|t| t.ev.id == id)?.ev.parent.as_deref()?;
+        st.tasks.iter().find(|t| t.ev.id == parent && t.ev.id != id).map(|t| (t.ev.id.clone(), t.ev.description.clone().or_else(|| t.ev.agent.clone()).unwrap_or_default()))
+    }
+
+    /// A subagent's chat is open here and has the keyboard.
+    pub(super) fn sub_focused(&self, window: &Window, cx: &App) -> bool {
+        self.sub.is_some() && self.focus.contains_focused(window, cx)
+    }
+
+    /// Esc or ⌘[ in a subagent's chat steps back; an open sheet or image closes first.
+    pub(super) fn back_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let k = &e.keystroke;
+        let cmd_bracket = k.key == "[" && k.modifiers.platform && !k.modifiers.shift && !k.modifiers.alt && !k.modifiers.control;
+        let esc = k.key == "escape" && !k.modifiers.modified();
+        if self.sub.is_none() || !(cmd_bracket || esc) || self.preview.is_some() || self.model.read(cx).state.sheet.is_some() {
+            return false;
+        }
+        self.sub_back(window, cx);
+        true
+    }
+
+    /// What a header says about the subagent chat open here.
+    pub(super) fn sub_crumb(&self, c: Colors, cx: &App) -> Option<SubCrumb> {
+        let id = self.sub.clone()?;
+        let st = &self.model.read(cx).state;
+        let task = st.tasks.iter().find(|t| t.ev.id == id);
+        let kind = task.and_then(|t| t.ev.agent.clone()).unwrap_or_default();
+        let name = task.and_then(|t| t.ev.description.clone().or_else(|| t.ev.title.clone())).filter(|n| !n.is_empty()).unwrap_or_else(|| kind.clone());
+        let running = task.is_some_and(|t| t.active());
+        let (state, color) = match task.and_then(|t| t.ev.status.as_deref()) {
+            _ if st.sub_approval(&id).is_some() => ("asks", c.warning),
+            _ if running => ("running", c.accent),
+            Some("failed") => ("failed", c.danger),
+            Some("stopped") => ("stopped", c.subtle),
+            _ => ("done", c.success),
+        };
+        let time = task.map(|t| t.elapsed_ms(now_ms())).filter(|ms| running || *ms >= 1000).map(elapsed).unwrap_or_default();
+        let role = if name == kind { String::new() } else { kind };
+        Some(SubCrumb { parent: self.sub_parent(cx), role, name, state, color, time, stop: running.then_some(id) })
+    }
+
+    /// The header for a chat whose host has none to show the breadcrumb in.
+    fn render_sub_header(view: &Entity<CodeView>, crumb: SubCrumb, c: Colors) -> AnyElement {
+        let back = crumb.parent.as_ref().map_or_else(|| "Main".to_string(), |(_, name)| name.clone());
+        let target = view.clone();
+        div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().h(px(34.0)).border_b_1().border_color(c.border).text_size(px(12.0))
+            .child(
+                div().id("cw-sub-back").debug_selector(|| "cw-sub-back".to_string()).flex_shrink_0().max_w(relative(0.35)).flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().cursor_pointer().text_color(c.muted)
+                    .hover(move |d| d.text_color(c.fg))
+                    .tooltip(tip("Back (⌘[ or Esc)"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| target.update(cx, |v, cx| v.sub_back(window, cx)))
+                    .child(Icon::new(IconName::ArrowLeft).size(px(13.0)))
+                    .child(div().min_w_0().truncate().child(back)),
+            )
+            .child(div().text_color(c.subtle).child("/"))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(crumb.name.clone()))
+            .child(div().flex_shrink_0().text_color(c.subtle).child(crumb.role.clone()))
+            .child(div().flex_1())
+            .child(sub_status(view, &crumb, c))
+            .into_any_element()
+    }
+
+    /// Back to the end of the chat, where what it asks is.
+    pub(super) fn show_latest(&mut self, cx: &mut Context<Self>) {
+        self.list.scroll_to_end();
+        cx.notify();
+    }
+
     fn scroll_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let state = &self.model.read(cx).state;
         if state.items.is_empty() || state.sheet.is_some() || self.preview.is_some() {
@@ -1214,7 +1619,7 @@ impl CodeView {
     /// Something on screen counts time: a running turn, a subagent still running in the background, or dictation.
     fn live(&self, cx: &App) -> bool {
         let st = &self.model.read(cx).state;
-        let tree = st.tree_agents(now_ms());
+        let tree = if st.swarm_board().is_some() { st.tree_agents(now_ms()) } else { Vec::new() };
         let tree_needs_tick = !tree.is_empty() && !tree.iter().all(|t| t.waiting());
         st.busy || st.tasks.iter().any(|t| t.ev.agent.is_some() && t.running()) || st.live_log_task().is_some() || self.dictation.is_some() || tree_needs_tick
     }
@@ -1272,11 +1677,19 @@ impl CodeView {
     }
 
     /// Splices what changed since the last frame into the list state.
-    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_times: &HashMap<String, Option<u64>>, cards: Vec<super::root::thread_view::TurnCard>) {
         let mut rows = build_display_rows(items, busy, compact_tools);
         if home {
             rows = super::home_events::fold(items, rows);
+            rows = super::home_events::place_changes(items, rows, &self.changes);
+            if compact_tools {
+                rows = collapse_turns(items, rows, busy, turn_times, &self.flipped);
+            }
+        } else {
+            rows = collapse_turns(items, rows, busy, turn_times, &self.flipped);
         }
+        rows = place_sub_rows(items, rows, cards);
         if items.len() != self.seen_items {
             self.seen_items = items.len();
             self.visible = PAGE_ROWS;
@@ -1331,8 +1744,87 @@ impl CodeView {
     }
 }
 
-/// The transcript and composer share one centered column.
+/// The centered column's width, and the sheets' (`code_sheets`).
 pub(super) const COLUMN: f32 = 780.0;
+/// The wide column's width.
+pub(super) const COLUMN_WIDE: f32 = 960.0;
+
+/// How wide the transcript and the composer are, set in Settings → WinferCode (`codeWeb.viewWidth`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ViewWidth {
+    /// The whole pane.
+    #[default]
+    Full,
+    /// One column of `COLUMN` px.
+    Centered,
+    /// One column of `COLUMN_WIDE` px.
+    Wide,
+}
+
+impl ViewWidth {
+    pub(super) const ALL: [ViewWidth; 3] = [ViewWidth::Full, ViewWidth::Centered, ViewWidth::Wide];
+
+    /// An unknown or missing value is full width.
+    pub(super) fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("centered") => Self::Centered,
+            Some("wide") => Self::Wide,
+            _ => Self::Full,
+        }
+    }
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Centered => "centered",
+            Self::Wide => "wide",
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full width",
+            Self::Centered => "Centered",
+            Self::Wide => "Wide",
+        }
+    }
+
+    pub(super) fn sub(self) -> &'static str {
+        match self {
+            Self::Full => "Pane width",
+            Self::Centered => "780px",
+            Self::Wide => "960px",
+        }
+    }
+
+    pub(super) fn max_width(self) -> Option<f32> {
+        match self {
+            Self::Full => None,
+            Self::Centered => Some(COLUMN),
+            Self::Wide => Some(COLUMN_WIDE),
+        }
+    }
+
+    /// The widest the composer (and the heading over it) gets: an empty chat has its own fixed
+    /// width, whatever the setting; once something is said it follows the setting.
+    pub(super) fn composer_max_width(self, fresh: bool) -> Option<f32> {
+        if fresh { Some(FRESH_COLUMN) } else { self.max_width() }
+    }
+
+    /// The width a row's content really gets: the pane less its padding (never under 240), capped
+    /// at the column. A narrow pane fills itself.
+    pub(super) fn content_width(self, pane: f32, pad: f32) -> f32 {
+        let avail = (pane - pad).max(240.0);
+        self.max_width().map_or(avail, |m| avail.min(m))
+    }
+
+    pub(super) fn from_settings(rest: &serde_json::Map<String, serde_json::Value>) -> Self {
+        Self::parse(rest.get("codeWeb").and_then(|v| v["viewWidth"].as_str()))
+    }
+}
+
+/// The width of the composer on an empty chat (the composer card, not counting its margin).
+pub(super) const FRESH_COLUMN: f32 = 740.0;
 
 fn mix_color(base: Hsla, over: Hsla, t: f32) -> Hsla {
     let (a, b) = (Rgba::from(base), Rgba::from(over));
@@ -1368,7 +1860,28 @@ pub(super) fn spinner(color: Hsla, size: f32, id: impl Into<ElementId>) -> Anima
         .with_animation(id, Animation::new(Duration::from_millis(900)).repeat().with_max_fps(30.0), |i, t| i.rotate(radians(t * std::f32::consts::TAU)))
 }
 
-/// A column-width wrapper: content centered, never wider than `COLUMN`.
+/// A status dot that is busy: a three-quarter arc spinning in the dot's own size and color. Only
+/// a mounted one asks for frames, so nothing redraws once the work is over.
+pub(super) fn dot_spinner(color: Hsla, size: f32, id: impl Into<ElementId>) -> impl IntoElement {
+    div().size(px(size)).flex_shrink_0().with_animation(id, Animation::new(Duration::from_millis(900)).repeat().with_max_fps(30.0), move |d, t| {
+        d.child(canvas(|_, _, _| {}, move |bounds, _, window, _| {
+            const STROKE: f32 = 1.5;
+            const STEPS: usize = 32;
+            let (center, radius) = (bounds.center(), px((size - STROKE) / 2.0));
+            let mut path = PathBuilder::stroke(px(STROKE));
+            for i in 0..=STEPS {
+                let angle = (t + 0.75 * i as f32 / STEPS as f32) * std::f32::consts::TAU;
+                let p = point(center.x + radius * angle.cos(), center.y + radius * angle.sin());
+                if i == 0 { path.move_to(p) } else { path.line_to(p) }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        }).size_full())
+    })
+}
+
+/// A padded, centered wrapper (the width cap is applied by the caller's column).
 fn col(el: impl IntoElement) -> Div {
     col_inset(el, false)
 }
@@ -1385,7 +1898,7 @@ fn dock_inset(el: impl IntoElement, tight: bool) -> Div {
     div().w_full().min_w_0().px(edge).child(el)
 }
 
-fn pill(c: Colors, id: impl Into<ElementId>, icon: Option<AnyElement>, label: Option<SharedString>, h: f32) -> Stateful<Div> {
+pub(super) fn pill(c: Colors, id: impl Into<ElementId>, icon: Option<AnyElement>, label: Option<SharedString>, h: f32) -> Stateful<Div> {
     let icon_only = label.is_none();
     let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded_lg().text_size(px(12.0)).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
     d = if icon_only { d.px_1p5() } else { d.gap_1p5().px_2() };
@@ -1479,8 +1992,6 @@ fn composer_layout(w: f32, h: f32) -> ComposerLayout {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct WelcomeLayout {
     compact: bool,
-    show_cwd: bool,
-    short_cwd: bool,
     suggestions: usize,
     two_col: bool,
     compact_cards: bool,
@@ -1506,8 +2017,6 @@ fn welcome_layout(w: f32, h: f32) -> WelcomeLayout {
     };
     WelcomeLayout {
         compact,
-        show_cwd: h >= 260.0,
-        short_cwd: w < 460.0 || h < 440.0,
         suggestions,
         two_col,
         compact_cards,
@@ -2023,14 +2532,6 @@ fn handoff_row(env: &Env, key: &str, from_model: &str, from_actual: Option<&str>
     )
 }
 
-fn worked_row(env: &Env, key: &str, ms: u64) -> AnyElement {
-    let c = env.c;
-    enter(env, key, div().w_full().flex().items_center().gap_3().pt_3().pb_1().text_size(px(11.0)).text_color(c.subtle)
-        .child(div().h(px(1.0)).flex_1().bg(c.border))
-        .child(div().flex().items_center().gap_1().child(Icon::new(IconName::Check).size(px(11.0)).text_color(c.success)).child(format!("Worked for {}", elapsed(ms.max(1000)))))
-        .child(div().h(px(1.0)).flex_1().bg(c.border)))
-}
-
 fn working_row(env: &Env) -> AnyElement {
     let pad = if env.compact { 1.5 } else { 3.0 };
     div()
@@ -2137,11 +2638,6 @@ pub(crate) fn paint_edge_fades(bounds: Bounds<Pixels>, top_strength: f32, bottom
             ));
         }
     }
-}
-
-/// Paint a full-strength eased bottom edge fade inside `bounds`.
-pub(crate) fn paint_bottom_edge_fade(bounds: Bounds<Pixels>, color: Hsla, fade: EdgeFade, window: &mut Window) {
-    paint_edge_fades(bounds, 0.0, 1.0, color, fade, window);
 }
 
 pub(crate) fn paint_scroll_edge_fades_with(bounds: Bounds<Pixels>, handle: &ScrollHandle, color: Hsla, fade: EdgeFade, window: &mut Window) {
@@ -2341,10 +2837,7 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
             (false, true) => "step",
             (false, false) => "steps",
         };
-        let label = match group_duration_ms(items, start, end) {
-            Some(ms) => format!("Worked for {} · {count} {unit}", elapsed(ms.max(1000))),
-            None => format!("Worked · {count} {unit}"),
-        };
+        let label = format!("{count} {unit}");
         div()
             .flex()
             .child(
@@ -2413,11 +2906,10 @@ pub(super) fn render_item(env: &Env, item: &Item, first: bool, prev: Option<&Ite
         Item::Reasoning { key, text, streaming, started, ended } => reasoning_row(env, key, text, *streaming, *started, *ended),
         Item::Tool { key, .. } if is_chart(item) => report_row(env, key, std::iter::once(item)),
         Item::Tool { key, name, input, output, ok, .. } if let Some(shown) = crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()).filter(|_| !env.remote) => super::media::image_row(env, key, &shown),
-        Item::Tool { key, name, input, ok, ended, .. } if let Some(spec) = crate::code::media::html_of(name, input, *ok) => super::media::html_row(env, key, &spec, *ok == Some(true) || ended.is_some()),
+        Item::Tool { key, name, input, output, ok, ended, .. } if let Some(spec) = crate::code::media::html_of(name, input, output, *ok) => super::media::html_row(env, key, &spec, *ok == Some(true) || ended.is_some()),
         Item::Tool { key, name, title, input, output, ok, diff, started, ended } => tool_row(env, key, name, title, input, output, *ok, diff.as_deref(), *started, *ended, link_up, link_down),
         Item::Notice { key, text, error, .. } => notice_row(env, key, text, *error),
         Item::Handoff { key, from_model, from_actual, to_model } => handoff_row(env, key, from_model, from_actual.as_deref(), to_model),
-        Item::Worked { key, ms, .. } => worked_row(env, key, *ms),
     }
 }
 
@@ -2427,13 +2919,6 @@ const HOME_SUGGESTIONS: [(IconName, &str, &str); 4] = [
     (IconName::GitMerge, "What changed today?", "Summarize what changed today in each workspace: commits, merged work and what the agents did."),
     (IconName::Sparkles, "Build something", "I want to build something. Ask me what and where, then start it as a task."),
     (IconName::ListTodo, "Status of my tasks", "Give me the status of every open task and what's next for each."),
-];
-
-const SUGGESTIONS: [(IconName, &str, &str); 4] = [
-    (IconName::Compass, "Explore this codebase", "Give me a tour of this project: structure, entry points and how it fits together."),
-    (IconName::Bug, "Find and fix a bug", "Look for a likely bug in this project and fix it, explaining what was wrong."),
-    (IconName::FlaskConical, "Write tests", "Find the least-tested important code here and add good tests for it."),
-    (IconName::Lightbulb, "Suggest improvements", "Review this project and suggest the three most valuable improvements."),
 ];
 
 /// Deterministic scatter matching `Welcome.tsx` so stars never jump between frames.
@@ -2489,13 +2974,18 @@ pub struct SpaceSkyView {
     model: Entity<CodeModel>,
     app: Entity<AppState>,
     ticking: bool,
+    /// Ticks since it was last drawn.
+    unseen: u8,
 }
+
+/// A hidden sky stops animating after this many ticks (about a second).
+const SKY_UNSEEN_TICKS: u8 = 20;
 
 impl SpaceSkyView {
     pub fn new(model: Entity<CodeModel>, app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self { model, app, ticking: false }
+        Self { model, app, ticking: false, unseen: 0 }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -2507,13 +2997,14 @@ impl SpaceSkyView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(45)).await;
                 let keep = this.update(cx, |this, cx| {
-                    let empty = this.model.read(cx).state.items.is_empty();
-                    if empty {
+                    this.unseen = this.unseen.saturating_add(1);
+                    let animate = this.model.read(cx).state.items.is_empty() && this.unseen <= SKY_UNSEEN_TICKS;
+                    if animate {
                         cx.notify();
                     } else {
                         this.ticking = false;
                     }
-                    empty
+                    animate
                 });
                 if !keep.unwrap_or(false) {
                     break;
@@ -2529,6 +3020,7 @@ impl Render for SpaceSkyView {
         if !self.model.read(cx).state.items.is_empty() {
             return div().into_any_element();
         }
+        self.unseen = 0;
         self.tick(cx);
         let c = theme::colors(&self.app.read(cx).theme);
         render_space_sky(c, now_ms())
@@ -2676,38 +3168,65 @@ fn render_space_sky(c: Colors, now: u64) -> AnyElement {
         .into_any_element()
 }
 
+/// The workspace a pane's chat is about, by its name (never its worktree folder's); None
+/// without a project.
+fn pane_project(s: &AppState, pane_id: &str) -> Option<String> {
+    let pane = s.pane(pane_id)?;
+    let ws = s.workspaces.iter().find(|w| w.id == pane.workspace_id && !w.is_no_project())?;
+    // Another machine's workspace is called "name · machine" here.
+    let name = if ws.remote.is_some() { ws.name.rsplit_once(" · ").map_or(ws.name.as_str(), |n| n.0) } else { &ws.name };
+    Some(name.to_string())
+}
+
+/// What a fresh chat asks, and where in it the project's name is.
+fn fresh_question(project: Option<&str>) -> (String, Option<std::ops::Range<usize>>) {
+    const LEAD: &str = "What should we build";
+    match project {
+        Some(name) => (format!("{LEAD} in {name}?"), Some(LEAD.len() + 4..LEAD.len() + 4 + name.len())),
+        None => (format!("{LEAD}?"), None),
+    }
+}
+
 impl CodeView {
+    /// The heading above a fresh chat's composer, the project's name standing out.
+    fn fresh_heading(&self, c: Colors, cx: &App) -> Div {
+        let m = self.model.read(cx);
+        let (text, name) = fresh_question(pane_project(self.app.read(cx), &m.pane_id).as_deref());
+        let w = self.pane_size.width / px(1.0);
+        let lay = welcome_layout(w, self.pane_size.height / px(1.0));
+        let size = if w > 1.0 && w < 300.0 { 13.0 } else if lay.compact { 15.0 } else { 20.0 };
+        let rest = if name.is_some() { c.muted } else { c.fg };
+        let highlight = HighlightStyle { color: Some(c.fg), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+        // Clipped, never over the composer, in a pane with no room for it.
+        div().w_full().min_w_0().min_h_0().overflow_hidden().px_4().pb_3().text_center().text_size(px(size)).font_weight(FontWeight::SEMIBOLD).text_color(rest)
+            .debug_selector(|| "cw-fresh-heading".to_string())
+            .child(StyledText::new(text).with_highlights(name.map(|r| (r, highlight))))
+    }
+
+    /// An empty chat: nothing, except that it's starting (why it stopped shows above the
+    /// composer). Home's also offers what to ask it.
     fn welcome(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let lay = welcome_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
         let m = self.model.read(cx);
         let home = crate::voice::home_pane(&m.pane_id) == Some(crate::voice::HomePane::Conductor);
         let st = &m.state;
+        let ready = st.session.is_some() && st.exited.is_none();
+        let has_setup = self.app.read(cx).pane_setups.get(&m.pane_id).is_some_and(|s| s.should_display());
+        let starting = (st.session.is_none() && st.exited.is_none() && !has_setup).then(|| "Starting…".to_string());
+        let note_line = |text: String| div().w_full().min_w_0().text_center().truncate().text_size(px(if lay.compact { 11.5 } else { 12.5 })).child(text);
+        if !home {
+            return div().size_full().overflow_hidden().flex().items_end().justify_center().px_4().pb_3().text_color(c.subtle).children(starting.map(note_line)).into_any_element();
+        }
         let spec = &st.model;
         let name = if spec.is_empty() { "…".to_string() } else { model_name(spec, st.actual_model.as_deref()) };
         let backend = backend_of(spec).map_or("", |b| b.1);
-        let ready = st.session.is_some() && st.exited.is_none();
-        let status = if let Some(e) = st.exited.clone() {
-            e
-        } else if st.session.is_none() {
-            "Starting…".to_string()
-        } else if lay.compact || backend.is_empty() {
-            format!("{name} · {}", st.mode.label())
-        } else {
-            format!("{name} · {backend} · {}", st.mode.label())
-        };
-        let cwd_full = st.cwd.clone().filter(|_| st.session.is_some());
-        let cwd_label = cwd_full.as_deref().map(|dir| {
-            let shown = if lay.short_cwd {
-                std::path::Path::new(dir).file_name().and_then(|n| n.to_str()).unwrap_or(dir)
+        let status = st.exited.clone().or(starting).unwrap_or_else(|| {
+            if lay.compact || backend.is_empty() {
+                format!("{name} · {}", st.mode.label())
             } else {
-                dir
-            };
-            match &st.branch {
-                Some(b) => format!("{shown}  ⎇ {b}"),
-                None => shown.to_string(),
+                format!("{name} · {backend} · {}", st.mode.label())
             }
         });
-        let mono = fonts::mono(cx);
 
         let suggestions = (lay.suggestions > 0).then(|| {
             let mut grid = div()
@@ -2716,7 +3235,7 @@ impl CodeView {
                 .flex()
                 .when(lay.two_col, |d| d.flex_wrap().justify_center().gap_2())
                 .when(!lay.two_col, |d| d.flex_col().items_center().gap_1p5());
-            for (i, (icon, title, prompt)) in (if home { HOME_SUGGESTIONS } else { SUGGESTIONS }).into_iter().take(lay.suggestions).enumerate() {
+            for (i, (icon, title, prompt)) in HOME_SUGGESTIONS.into_iter().take(lay.suggestions).enumerate() {
                 let icon_box = if lay.compact_cards { 20.0 } else { 24.0 };
                 let icon_sz = if lay.compact_cards { 11.5 } else { 13.0 };
                 let card = div()
@@ -2752,27 +3271,6 @@ impl CodeView {
             grid
         });
 
-        let cwd_pill = if lay.show_cwd && !home {
-            cwd_label.map(|label| {
-                let full_tip = cwd_full.clone().unwrap_or_else(|| label.clone());
-                div()
-                    .id("wl-cwd")
-                    .mt_1()
-                    .max_w_full()
-                    .overflow_hidden()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(c.raised)
-                    .text_size(px(if lay.compact { 10.5 } else { 11.0 }))
-                    .font_family(mono)
-                    .tooltip(tip(full_tip))
-                    .child(div().truncate().child(label))
-            })
-        } else {
-            None
-        };
-
         let header_block = rise(
             div()
                 .w_full()
@@ -2781,9 +3279,8 @@ impl CodeView {
                 .flex_col()
                 .items_center()
                 .gap_1()
-                .child(div().w_full().text_center().text_size(px(if lay.compact { 16.0 } else { 22.0 })).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(if home { "What's next?" } else { "What should we build?" }))
-                .child(div().w_full().min_w_0().text_center().truncate().text_size(px(if lay.compact { 11.5 } else { 12.5 })).child(status))
-                .children(cwd_pill),
+                .child(div().w_full().text_center().text_size(px(if lay.compact { 16.0 } else { 22.0 })).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("What's next?"))
+                .child(note_line(status)),
             "wl-title",
             80,
             8.0,
@@ -2874,35 +3371,42 @@ impl CodeView {
         Some(dock_inset(div().mb_2().rounded_xl().bg(c.raised).overflow_hidden().child(row), false).into_any_element())
     }
 
-    /// The live subagent / swarm tree above the composer: the main agent (or swarm coordinator)
-    /// and the subagents/workers it started, each with its status, type/name, model, tool count
-    /// and time. A row opens its live output; its chevron shows what it did last.
+    /// The live subagents (or swarm workers) above the composer, in the sub-threads row's calm
+    /// style: a borderless header (provider discs, "N subagents", the colored state, time), and
+    /// when open a clean row per agent: status dot, name and description, tool count and time, stop
+    /// while it runs, a chevron into its output. The step it is on shows under its name.
     fn render_agent_tree(&self, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::ui::root::model_badge::{Family, model_badge};
+        use crate::ui::root::thread_view::{agent_state_line, card_head, render_model_stack, sub_state_color};
         let st = &self.model.read(cx).state;
         let now = now_ms();
-        let agents = st.tree_agents(now);
+        // Subagents have their rows in the transcript; only a swarm keeps its tree up here.
         let board = st.swarm_board();
+        board?;
+        let agents = st.tree_agents(now);
         if agents.is_empty() {
             return None;
         }
-        let is_swarm = board.is_some();
+        let scale = if self.pane_size.width / px(1.0) < 440.0 { 0.92 } else { 1.0 };
         let running = agents.iter().filter(|t| t.running()).count();
         let waiting = agents.iter().filter(|t| t.waiting()).count();
         let failed = agents.iter().filter(|t| t.ev.status.as_deref() == Some("failed")).count();
         let stopped = agents.iter().filter(|t| t.ev.status.as_deref() == Some("stopped")).count();
         let finished = agents.len().saturating_sub(running + waiting + failed + stopped);
-        let open = !self.flipped.contains("agent-tree");
-        let mut counts = Vec::new();
-        if running > 0 { counts.push(format!("{running} {}", if is_swarm { "working" } else { "running" })); }
-        if waiting > 0 { counts.push(format!("{waiting} waiting")); }
-        if finished > 0 { counts.push(format!("{finished} done")); }
-        if stopped > 0 { counts.push(format!("{stopped} stopped")); }
-        if failed > 0 { counts.push(format!("{failed} failed")); }
-        let heading = match board.and_then(|b| b.ev.title.as_deref()).filter(|t| !t.is_empty() && *t != "Swarm") {
+        // Collapsed until the user opens it (`flipped` holds the opened ones); a subagent's own
+        // permission request or question is in the approval area above the composer either way.
+        let open = self.flipped.contains("agent-tree");
+        let (state_text, tone) = agent_state_line(running, waiting, finished, stopped, failed, true);
+        let n = agents.len();
+        let title = match board.and_then(|b| b.ev.title.as_deref()).filter(|t| !t.is_empty() && *t != "Swarm") {
             Some(title) => format!("Swarm · {title}"),
-            None if is_swarm => "Swarm".to_string(),
-            None => "Subagents".to_string(),
+            None => format!("{n} worker{}", if n == 1 { "" } else { "s" }),
         };
+        // An agent without its own model runs on the main one.
+        let family_of = |model: Option<&str>| model_badge("winfer", model.or(Some(st.model.as_str())), None).map(|b| b.family);
+        let families: Vec<Option<Family>> = agents.iter().map(|t| family_of(t.ev.model.as_deref())).collect();
+        let first = agents.iter().map(|t| t.started_at).min().unwrap_or(now);
+        let end = if agents.iter().any(|t| t.active()) { now } else { agents.iter().filter_map(|t| t.ended_at).max().unwrap_or(now) };
         let board_btn = board.map(|b| {
             let bid = b.ev.id.clone();
             let posts = b.ev.tools.unwrap_or(0);
@@ -2932,21 +3436,16 @@ impl CodeView {
                 }))
                 .child(Icon::new(IconName::MessageSquareText).size(px(11.0)).text_color(c.accent))
                 .child(label)
+                .into_any_element()
         });
-        let head = div().id("cw-agents-head").flex().items_center().gap_2().h(px(34.0)).px_3().cursor_pointer().text_size(px(12.0)).text_color(c.muted)
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle("agent-tree", open, cx)))
-            .child(Icon::new(if is_swarm { IconName::Network } else { IconName::Workflow }).size(px(13.0)).text_color(c.accent))
-            .child(div().max_w(px(220.0)).truncate().text_color(c.fg).child(heading))
-            .child(div().flex_1().min_w_0().truncate().text_color(c.subtle).child(counts.join(" · ")))
-            .children(board_btn)
-            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronUp }).size(px(12.0)).text_color(c.subtle));
+        let head = card_head("cw-agents-head".into(), c, scale, render_model_stack(&families, 22.0, c.raised, c), title, state_text, sub_state_color(tone, c), &elapsed(end.saturating_sub(first)), open, board_btn)
+            .debug_selector(|| "cw-agents-head".to_string())
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle("agent-tree", open, cx)));
+        let mut wrap = div().mb_2().w_full().flex().flex_col().gap_0p5().child(head);
         if !open {
-            return Some(dock_inset(div().mb_2().rounded_xl().bg(c.raised).overflow_hidden().child(head), false).into_any_element());
+            return Some(dock_inset(wrap, false).into_any_element());
         }
-        let branch = |last: bool| div().w(px(14.0)).flex_shrink_0().font_family(mono.clone()).text_color(alpha(c.subtle, 0.7)).child(if last { "└" } else { "├" });
-        let rail = |last: bool| div().w(px(14.0)).flex_shrink_0().font_family(mono.clone()).text_color(alpha(c.subtle, 0.7)).child(if last { " " } else { "│" });
-        let main_model = model_name(&st.model, None);
-        let mut list = div().flex().flex_col().px_3().pb_2p5().text_size(px(12.0));
+        let mut list = div().w_full().pl(px(30.0)).pr_1().flex().flex_col();
         if let Some(b) = board {
             if let Some(last_post) = b.ev.last.clone().filter(|s| !s.is_empty()) {
                 let bid = b.ev.id.clone();
@@ -2960,7 +3459,6 @@ impl CodeView {
                         .mb_1()
                         .px_2()
                         .rounded_md()
-                        .bg(alpha(c.hover, 0.75))
                         .cursor_pointer()
                         .hover(move |d| d.bg(c.hover))
                         .tooltip(tip("Open live swarm message board"))
@@ -2973,77 +3471,60 @@ impl CodeView {
                 );
             }
         }
-        list = list.child(div().flex().items_center().gap_1p5().h(px(22.0))
-            .child(Icon::new(IconName::Bot).size(px(13.0)).text_color(c.accent))
-            .child(div().text_color(c.fg).child(if is_swarm { "Coordinator" } else { "Main agent" }))
-            .child(div().text_color(c.subtle).child(main_model)));
-        let n = agents.len();
         for (i, t) in agents.iter().enumerate() {
-            let last = i + 1 == n;
             let id = t.ev.id.clone();
-            let key = format!("agt-{id}");
-            let expanded = self.flipped.contains(&key);
             let live = t.running();
-            let waiting = t.waiting();
-            // Only a task that really runs spins; waiting workers show a calm clock; any other status is finished.
-            let glyph: AnyElement = match t.ev.status.as_deref() {
-                _ if live => spinner(c.accent, 13.0, SharedString::from(format!("agt-sp-{id}"))).into_any_element(),
-                Some("waiting") => Icon::new(IconName::Clock).size(px(13.0)).text_color(c.subtle).into_any_element(),
-                Some("failed") => Icon::new(IconName::CircleX).size(px(13.0)).text_color(c.danger).into_any_element(),
-                Some("stopped") => Icon::new(IconName::CircleSlash).size(px(13.0)).text_color(c.subtle).into_any_element(),
-                _ => Icon::new(IconName::CircleCheck).size(px(13.0)).text_color(c.success).into_any_element(),
+            // Only a task that really runs spins in its disc's place; the dot says the rest.
+            let dot = match t.ev.status.as_deref() {
+                _ if live => c.accent,
+                Some("waiting") => c.warning,
+                Some("failed") => c.danger,
+                Some("stopped") => c.subtle,
+                _ => c.success,
             };
             let kind = t.ev.agent.clone().unwrap_or_default();
-            let title = t.ev.description.clone().or(t.ev.title.clone()).unwrap_or_else(|| kind.clone());
+            let description = t.ev.description.clone().or(t.ev.title.clone()).filter(|d| *d != kind).unwrap_or_default();
             let mut meta = Vec::new();
-            if waiting { meta.push("waiting".to_string()); }
-            if let Some(m) = &t.ev.model { meta.push(model_name(m, None)); }
+            if t.waiting() { meta.push("waiting".to_string()); }
             if let Some(n) = t.ev.tools { meta.push(format!("{n} tool{}", if n == 1 { "" } else { "s" })); }
             meta.push(elapsed(t.elapsed_ms(now)));
-            let has_lines = !t.recent_lines.is_empty();
-            let (id_log, id_stop, key_toggle) = (id.clone(), id.clone(), key.clone());
-            let row = div().id(SharedString::from(format!("agt-row-{id}"))).flex().items_center().gap_1p5().h(px(24.0)).rounded_md().cursor_pointer().hover(move |d| d.bg(c.hover))
-                .tooltip(tip("Open its output"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let id = id_log.clone();
-                    this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
-                }))
-                .child(branch(last))
-                .child(glyph)
-                .child(div().flex_shrink_0().text_color(if live { c.fg } else { c.muted }).child(kind))
-                .child(div().flex_1().min_w_0().truncate().text_color(c.subtle).child(title))
-                .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(meta.join(" · ")))
-                .when(live && !is_swarm, |d| d.child(div().id(SharedString::from(format!("agt-stop-{id}"))).flex_shrink_0().p_0p5().rounded_md().hover(move |d| d.bg(alpha(c.danger, 0.14)))
-                    .tooltip(tip("Stop this subagent"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.send(Cmd::StopTask(id_stop.clone()), cx); }))
-                    .child(Icon::new(IconName::CircleStop).size(px(12.0)).text_color(c.danger))))
-                .when(has_lines, |d| d.child(div().id(SharedString::from(format!("agt-more-{id}"))).flex_shrink_0().p_0p5().rounded_md().hover(move |d| d.bg(c.hover))
-                    .tooltip(tip(if expanded { "Hide its recent steps" } else { "Show its recent steps" }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); this.toggle(&key_toggle, expanded, cx); }))
-                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.subtle))));
-            list = list.child(row);
-            // Collapsed, a running subagent (or waiting swarm worker) shows the step it's on; expanded, its last few.
-            let lines: Vec<String> = if expanded {
-                t.recent_lines.clone()
-            } else if live || (is_swarm && waiting) {
-                t.recent_lines.last().cloned().into_iter().collect()
-            } else {
-                Vec::new()
-            };
-            let k = lines.len();
-            for (j, line) in lines.into_iter().enumerate() {
-                let current = live && j + 1 == k;
-                list = list.child(div().flex().items_center().gap_1p5().h(px(20.0)).text_size(px(11.0))
-                    .child(rail(last))
-                    .child(div().w(px(13.0)).flex_shrink_0().text_color(alpha(c.subtle, 0.7)).child("·"))
-                    .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_color(if current { c.muted } else { c.subtle }).child(line)));
-            }
+            // The step it is on (or the last it took), also nested tool calls.
+            let step = t.recent_lines.last().cloned();
+            let id_log = id.clone();
+            let family = family_of(t.ev.model.as_deref());
+            list = list.child(
+                div().id(SharedString::from(format!("agt-row-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-row-{id}") }).w_full().flex().items_center().justify_between().gap_2().px_2().py_1p5().rounded_md()
+                    .when(i + 1 < n, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
+                    .cursor_pointer().hover(move |d| d.bg(c.hover))
+                    .tooltip(tip("Open its output"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = id_log.clone();
+                        this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
+                    }))
+                    .child(
+                        div().flex_1().min_w_0().flex().items_center().gap_2()
+                            .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(dot))
+                            .child(crate::ui::root::model_badge::calm_disc(c, family.unwrap_or(Family::Other), c.raised, 16.0))
+                            .child(
+                                div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
+                                    .child(
+                                        div().flex().items_center().gap_1p5().min_w_0()
+                                            .child(div().flex_shrink_0().max_w(relative(0.5)).truncate().text_size(px(12.5 * scale)).font_weight(FontWeight::MEDIUM).text_color(if live { c.fg } else { c.muted }).child(kind))
+                                            .child(div().flex_1().min_w_0().truncate().text_size(px(11.5 * scale)).text_color(c.subtle).child(description)),
+                                    )
+                                    .children(step.map(|line| div().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.0 * scale)).text_color(if live { c.muted } else { c.subtle }).child(line))),
+                            ),
+                    )
+                    .child(
+                        div().flex().items_center().gap_1p5().flex_shrink_0()
+                            .child(div().font_family(mono.clone()).text_size(px(10.5 * scale)).text_color(c.subtle).child(meta.join(" · ")))
+                            .child(Icon::new(IconName::ChevronRight).size(px(13.0)).text_color(c.subtle)),
+                    ),
+            );
         }
         let cap = (self.pane_size.height / px(1.0) * 0.35).clamp(96.0, 280.0);
-        let body = div().id("cw-agents-body").max_h(px(cap)).overflow_y_scroll().child(list);
-        Some(dock_inset(rise(div().mb_2().rounded_xl().bg(c.raised).overflow_hidden().child(head).child(body), "cw-agents", 0, 6.0), false).into_any_element())
+        wrap = wrap.child(div().id("cw-agents-body").max_h(px(cap)).overflow_y_scroll().child(list));
+        Some(dock_inset(rise(wrap, "cw-agents", 0, 6.0), false).into_any_element())
     }
 
     fn render_approval(&mut self, a: &Approval, c: Colors, mono: SharedString, cx: &mut Context<Self>) -> AnyElement {
@@ -3225,6 +3706,10 @@ impl CodeView {
         let st = &m.state;
         let busy = st.busy;
         let attachments = m.attachments.clone();
+        let uploading = m.uploading.map(|(sent, total)| {
+            let machine = m.remote_peer.as_deref().and_then(crate::connect::peer_name).unwrap_or_else(|| "the other machine".into());
+            (machine, if total > 0 { (sent as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 })
+        });
         let animate_send = self.app.read(cx).rest.get("codeWeb").and_then(|v| v["sendAnimation"].as_bool()).unwrap_or(true);
         // Fast mode: the model's fast twin, on the backends that list one (Codex, Cursor, Anthropic API).
         // Codex lists a twin only for models with a fast tier; the button still shows on every Codex
@@ -3389,6 +3874,14 @@ impl CodeView {
         } else {
             card.border_1().rounded_2xl()
         };
+        if let Some((machine, done)) = uploading {
+            // The last message's files on their way to the machine the chat runs on.
+            card = card.child(
+                div().w_full().px_3().pt_2().flex().flex_col().gap_1().debug_selector(|| "cw-uploading".to_string())
+                    .child(div().text_xs().text_color(c.muted).child(format!("Sending files to {machine}… {}%", (done * 100.0).round() as u32)))
+                    .child(div().h(px(3.0)).w_full().rounded_full().bg(c.hover).child(div().h_full().rounded_full().bg(c.accent).w(relative(done)))),
+            );
+        }
         if !attachments.is_empty() {
             let thumb_sz = if lay.compact_v { 40.0 } else { 48.0 };
             let chip_max = if lay.tight_x { 150.0 } else { 220.0 };
@@ -3626,15 +4119,26 @@ impl Render for CodeView {
         let mono = fonts::mono(cx);
         let (scale, compact, expand_thinking, expand_shell, _, _, _, show_plan, _) = self.prefs(cx);
         let now = now_ms();
-        // Text typed from outside (send_to_pane, broadcast) shows up in the composer.
-        let (rev, draft) = { let m = self.model.read(cx); (m.draft_rev, m.draft.clone()) };
+        // Text typed from outside (send_to_pane, broadcast, or a sibling CodeView on the same model)
+        // shows up in the composer without disturbing the view that initiated the edit.
+        let (rev, draft, source) = { let m = self.model.read(cx); (m.draft_rev, m.draft.clone(), m.draft_source) };
         if rev != self.seen_rev {
             self.seen_rev = rev;
-            self.set_input(&draft, window, cx);
+            if source != Some(cx.entity_id()) {
+                self.set_input(&draft, window, cx);
+            }
         }
-        let (items, approvals, busy, exited, sheet) = {
-            let m = self.model.read(cx);
-            (m.state.items.clone(), m.state.approvals.clone(), m.state.busy, m.state.exited.clone(), m.state.sheet)
+        if self.sub.as_ref().is_some_and(|id| { let st = &self.model.read(cx).state; !st.subs.contains_key(id) && !st.tasks.iter().any(|t| t.ev.id == *id) }) {
+            self.open_sub(None, window, cx);
+        }
+        let shown_sub = self.sub.clone();
+        let (items, approvals, busy, exited, sheet, cards) = {
+            let st = &self.model.read(cx).state;
+            let (items, busy, cards) = match &shown_sub {
+                Some(id) => (st.sub_transcript(id), st.tasks.iter().any(|t| t.ev.id == *id && t.running()), super::root::thread_view::nested_card(st, id, now).into_iter().collect()),
+                None => (st.items.clone(), st.busy, super::root::thread_view::turn_cards(st, self.sub_threads.as_deref(), now)),
+            };
+            (items, st.approvals.clone(), busy, st.exited.clone(), st.sheet, cards)
         };
         if !self.picks.is_empty() {
             self.picks.retain(|id, _| approvals.iter().any(|a| a.id == *id));
@@ -3653,10 +4157,16 @@ impl Render for CodeView {
             self.focus_composer(window, cx);
         }
         let compact_tools = self.compact_tools(cx);
+        let view_width = ViewWidth::from_settings(&self.app.read(cx).rest);
         // Rows index into this list, so the transcript draws from it too, not from the model's.
         let items = Rc::new(if self.prefs(cx).8 { items } else { items.into_iter().filter(|i| !matches!(i, Item::Notice { text, error: false, .. } if crate::code::bg_note::parse(text).is_some())).collect() });
-        let home = crate::voice::home_pane(&self.model.read(cx).pane_id).is_some();
-        self.sync_list(&items, busy, compact_tools, now, home);
+        let home = shown_sub.is_none() && crate::voice::home_pane(&self.model.read(cx).pane_id).is_some();
+        let st = &self.model.read(cx).state;
+        let turn_times = match &shown_sub {
+            Some(id) => st.sub_turn_times(id),
+            None => st.turn_times.clone(),
+        };
+        self.sync_list(&items, busy, compact_tools, now, home, &turn_times, cards);
         // A newly sent message resumes following the bottom, even when scrolled up.
         let last_user = items.iter().rev().find(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string());
         if last_user != self.last_user {
@@ -3668,18 +4178,24 @@ impl Render for CodeView {
         if std::mem::take(&mut self.scroll_end_pending) {
             self.list.scroll_to_end();
         }
+        if let Some(at) = self.scroll_restore.take() {
+            self.list.scroll_to(at);
+        }
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
         let pane_id = self.model.read(cx).pane_id.clone();
         let remote = self.app.read(cx).pane(&pane_id).is_some_and(|p| p.remote.is_some());
-        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: (self.pane_size.width / px(1.0) - 32.0).max(240.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()) };
+        let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()) };
         self.request_snapshots(&items, env.width, super::media::page_theme(&c, &fonts::sans(cx), &mono), cx);
         let covered = self.has_blocking_modal(cx) || self.popup != 0;
         super::live_html::set_state(cx.entity_id(), covered, self.list.viewport_bounds());
         let rows = self.rows.clone();
-        let transcript: AnyElement = if items.is_empty() {
+        // A fresh chat has its composer in the middle (Home's keeps its intro above a docked one).
+        let fresh = items.is_empty() && rows.is_empty() && crate::voice::home_pane(&pane_id) != Some(crate::voice::HomePane::Conductor);
+        let transcript: AnyElement = if items.is_empty() && rows.is_empty() {
             self.welcome(c, cx)
         } else {
             let list_env = env.clone();
+            let max_w = view_width.max_width();
             let hidden = self.hidden;
             let lm = (hidden > 0) as usize;
             let count = rows.len() + lm;
@@ -3702,7 +4218,10 @@ impl Render for CodeView {
                 };
                 let inner: AnyElement = match row {
                     DisplayRow::Working => working_row(&list_env),
+                    DisplayRow::Turn { key, ms, steps } => turn_row(&list_env, key, *ms, *steps),
                     DisplayRow::Events { key, events } => super::home_events::events_row(&list_env, items, key, events),
+                    DisplayRow::Changes { key, card } => super::home_events::changes_card(&list_env, key, card),
+                    DisplayRow::SubThreads { key, card } => super::root::thread_view::render_inline_sub_threads_card(&list_env, key, card),
                     DisplayRow::Report { key, items: charts } => report_row(&list_env, key, charts.iter().filter_map(|ix| items.get(*ix))),
                     DisplayRow::WorkGroup { key, start, end, active } => {
                         work_group_row(&list_env, items, key, *start, *end, *active)
@@ -3715,7 +4234,7 @@ impl Render for CodeView {
                         }
                     }
                 };
-                div().w_full().flex().justify_center().px_4().debug_selector(move || format!("cw-row-{ix}")).child(div().w_full().pt(px(if ix == 0 && lm == 0 { 16.0 } else { 0.0 })).pb(px(if ix + lm + 1 == count { 12.0 } else { 0.0 })).child(inner)).into_any_element()
+                div().w_full().flex().justify_center().px_4().debug_selector(move || format!("cw-row-{ix}")).child(div().w_full().when_some(max_w, |d, m| d.max_w(px(m))).pt(px(if ix == 0 && lm == 0 { 16.0 } else { 0.0 })).pb(px(if ix + lm + 1 == count { 12.0 } else { 0.0 })).child(inner)).into_any_element()
             }).size_full().into_any_element()
         };
         let jump = away.then(|| {
@@ -3748,11 +4267,22 @@ impl Render for CodeView {
         let plan = if show_plan { self.render_plan(c, cx) } else { None };
         let agent_tree = self.render_agent_tree(c, mono.clone(), cx);
         let limit_wait = self.render_limit_wait(c, cx);
-        let approval_cards: Vec<AnyElement> = approvals.iter().take(1).map(|a| self.render_approval(a, c, mono.clone(), cx)).collect();
+        let shown = self.model.read(cx).state.shown_approval(shown_sub.as_deref()).cloned();
+        let approval_cards: Vec<AnyElement> = shown.iter().map(|a| self.render_approval(a, c, mono.clone(), cx)).collect();
         let more_approvals = approvals.len().saturating_sub(1);
         let status = self.render_status(c, cx);
         let dictating = self.render_dictation(c, cx);
-        let composer = self.render_composer(c, cx);
+        let composer = shown_sub.is_none().then(|| self.render_composer(c, cx));
+        // A subagent's chat is read only: what it asks stays answerable, nothing else sits below.
+        let this = cx.entity();
+        let sub_header = self.sub_crumb(c, cx).filter(|_| !self.host_header).map(|crumb| Self::render_sub_header(&this, crumb, c));
+        let setup_block = shown_sub.is_none().then(|| {
+            let setup = self.app.read(cx).pane_setups.get(&pane_id).cloned()?;
+            let max_w = if fresh { Some(FRESH_COLUMN) } else { view_width.max_width() };
+            let compact_setup = self.host_tile_id.is_some() || (self.pane_size.width > px(1.0) && self.pane_size.width < px(520.0));
+            super::setup_view::render_setup_block(&pane_id, &setup, c, mono.clone(), max_w, compact_setup, cx)
+        }).flatten();
+        let in_main = shown_sub.is_none();
         let preview = self.preview.clone().map(|image| {
             div()
                 .id("cw-lightbox")
@@ -3829,7 +4359,7 @@ impl Render for CodeView {
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 let m = e.keystroke.modifiers;
                 let primary = if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform };
-                if !this.has_blocking_modal(cx) && primary && !m.alt && !m.shift && e.keystroke.key.eq_ignore_ascii_case("v") && this.paste_attachments(cx) {
+                if !this.has_blocking_modal(cx) && this.sub.is_none() && primary && !m.alt && !m.shift && e.keystroke.key.eq_ignore_ascii_case("v") && this.paste_attachments(cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -3897,6 +4427,8 @@ impl Render for CodeView {
                     }
                 } else if k == "escape" && this.preview.take().is_some() {
                     cx.notify();
+                } else if this.back_key(e, window, cx) {
+                    cx.stop_propagation();
                 } else if k == "escape" {
                     if this.model.read(cx).state.sheet.is_some() {
                         this.set_sheet(None, cx);
@@ -3919,7 +4451,7 @@ impl Render for CodeView {
                     this.toggle_ultracode(cx);
                     cx.stop_propagation();
                 } else if this.model.read(cx).state.sheet.is_none() && this.preview.is_none() && this.draft(cx).is_empty() {
-                    let first = this.model.read(cx).state.approvals.first().filter(|a| a.questions.is_empty()).map(|a| a.id.clone());
+                    let first = this.model.read(cx).state.shown_approval(this.sub.as_deref()).filter(|a| a.questions.is_empty()).map(|a| a.id.clone());
                     if let Some(id) = first {
                         let decision = match k { "y" => Some(Decision::Allow), "a" => Some(Decision::Always), "n" => Some(Decision::Deny), _ => None };
                         if let Some(decision) = decision {
@@ -3931,29 +4463,43 @@ impl Render for CodeView {
             }))
             .drag_over::<ExternalPaths>(move |d, _, _, _| d.border_2().border_color(alpha(c.accent, 0.55)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if this.has_blocking_modal(cx) {
+                if this.has_blocking_modal(cx) || this.sub.is_some() {
                     return;
                 }
                 this.attach_paths(paths.paths().to_vec(), cx);
                 this.focus_composer(window, cx);
             }))
+            .children(sub_header)
+            .children(setup_block)
             .child(div().flex_1().min_h_0().relative().overflow_hidden().debug_selector(|| "cw-transcript".to_string()).child(transcript)
                 // After the rows: pages whose rows weren't laid out this frame (scrolled away) are hidden.
                 .child({
                     let pane = cx.entity_id();
-                    canvas(move |_, _, _| super::live_html::end_frame(pane), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+                    canvas(move |_, window, _| super::live_html::end_frame(pane, window.window_handle().window_id()), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
                 })
                 .children(jump))
-            .children(status)
-            .children(plan)
-            .children(agent_tree)
-            .children(limit_wait)
-            .children(approval_cards)
-            .when(more_approvals > 0, |d| d.child(col(div().pb_2().px_1().text_size(px(11.0)).text_color(c.subtle).child(format!("{more_approvals} more waiting")))))
-            .children(exited_note)
-            .children(popup)
-            .children(dictating)
-            .child(composer)
+            .children(fresh.then(|| div().w_full().min_h_0().flex().justify_center().child(self.fresh_heading(c, cx).max_w(px(FRESH_COLUMN + 16.0)))))
+            // The composer and the strips attached to it share the transcript's column.
+            .child(div().w_full().flex_shrink_0().flex().justify_center().child(
+                div().w_full().min_w_0().when_some(view_width.composer_max_width(fresh), |d, m| d.max_w(px(m + 16.0))).flex().flex_col()
+                    .children(status.filter(|_| in_main))
+                    .children(plan.filter(|_| in_main))
+                    .children(agent_tree.filter(|_| in_main))
+                    .children(limit_wait.filter(|_| in_main))
+                    .children(approval_cards)
+                    .when(more_approvals > 0, |d| d.child(col(div().pb_2().px_1().text_size(px(11.0)).text_color(c.subtle).child(format!("{more_approvals} more waiting")))))
+                    .children(exited_note)
+                    .children(popup.filter(|_| in_main))
+                    .children(dictating.filter(|_| in_main))
+                    .children(composer),
+            ))
+            // Fixed below, so what opens above the composer doesn't move it. It gives way first
+            // when the pane is short.
+            .when(fresh, |d| {
+                let mut below = div().h(relative(0.4)).min_h_0();
+                below.style().flex_shrink = Some(1000.0);
+                d.child(below)
+            })
             .children(sheet_el)
             .children(preview)
     }
@@ -3961,8 +4507,37 @@ impl Render for CodeView {
 
 #[cfg(test)]
 mod tests {
-    use super::{attachment_from_clipboard_image, attachment_from_path, composer_layout, display_user_text, welcome_layout};
+    use super::{attachment_from_clipboard_image, attachment_from_path, composer_layout, display_user_text, welcome_layout, ViewWidth};
     use gpui_kit::{Image, ImageFormat};
+
+    #[::core::prelude::v1::test]
+    fn view_width_parses_defaults_and_caps() {
+        assert_eq!(ViewWidth::parse(None), ViewWidth::Full);
+        assert_eq!(ViewWidth::parse(Some("bogus")), ViewWidth::Full);
+        assert_eq!(ViewWidth::parse(Some("centered")), ViewWidth::Centered);
+        assert_eq!(ViewWidth::parse(Some("wide")), ViewWidth::Wide);
+        for w in ViewWidth::ALL {
+            assert_eq!(ViewWidth::parse(Some(w.key())), w);
+        }
+        assert_eq!(ViewWidth::Full.max_width(), None);
+        assert_eq!(ViewWidth::Centered.max_width(), Some(780.0));
+        assert_eq!(ViewWidth::Wide.max_width(), Some(960.0));
+        // Wide pane: capped to the column; narrow pane: fills itself.
+        assert_eq!(ViewWidth::Full.content_width(1400.0, 32.0), 1368.0);
+        assert_eq!(ViewWidth::Centered.content_width(1400.0, 32.0), 780.0);
+        assert_eq!(ViewWidth::Wide.content_width(1400.0, 32.0), 960.0);
+        assert_eq!(ViewWidth::Wide.content_width(700.0, 32.0), 668.0);
+        // An empty chat's composer ignores the setting; a started one follows it.
+        for w in ViewWidth::ALL {
+            assert_eq!(w.composer_max_width(true), Some(740.0));
+            assert_eq!(w.composer_max_width(false), w.max_width());
+        }
+        assert_eq!(ViewWidth::Centered.content_width(100.0, 32.0), 240.0);
+        let mut rest = serde_json::Map::new();
+        assert_eq!(ViewWidth::from_settings(&rest), ViewWidth::Full);
+        rest.insert("codeWeb".into(), serde_json::json!({ "viewWidth": "wide" }));
+        assert_eq!(ViewWidth::from_settings(&rest), ViewWidth::Wide);
+    }
 
     #[::core::prelude::v1::test]
     fn voice_marker_is_hidden_from_user_bubbles_only() {
@@ -4037,19 +4612,19 @@ mod tests {
     #[::core::prelude::v1::test]
     fn welcome_compacts_when_narrow_or_short() {
         let wide = welcome_layout(720.0, 640.0);
-        assert!(!wide.compact && wide.show_cwd && !wide.short_cwd && wide.two_col && wide.suggestions == 4 && !wide.compact_cards && wide.show_hint);
+        assert!(!wide.compact && wide.two_col && wide.suggestions == 4 && !wide.compact_cards && wide.show_hint);
 
         let narrow_tall = welcome_layout(250.0, 640.0);
-        assert!(narrow_tall.compact && narrow_tall.short_cwd && !narrow_tall.two_col && narrow_tall.compact_cards && narrow_tall.suggestions == 4 && !narrow_tall.show_hint);
+        assert!(narrow_tall.compact && !narrow_tall.two_col && narrow_tall.compact_cards && narrow_tall.suggestions == 4 && !narrow_tall.show_hint);
 
         let narrow_mid = welcome_layout(250.0, 440.0);
         assert!(narrow_mid.compact && narrow_mid.suggestions == 2 && narrow_mid.compact_cards);
 
         let short = welcome_layout(500.0, 320.0);
-        assert!(short.compact && short.show_cwd && short.suggestions == 0 && !short.show_hint);
+        assert!(short.compact && short.suggestions == 0 && !short.show_hint);
 
         let tiny = welcome_layout(240.0, 220.0);
-        assert!(tiny.compact && !tiny.show_cwd && tiny.suggestions == 0 && !tiny.show_hint);
+        assert!(tiny.compact && tiny.suggestions == 0 && !tiny.show_hint);
     }
 
     #[test]
@@ -4115,8 +4690,80 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn finished_turns_collapse_into_one_row() {
+        use super::{DisplayRow, build_display_rows, collapse_turns, turn_label};
+        use crate::code::state::Item;
+        use serde_json::Value;
+        use std::collections::{HashMap, HashSet};
+
+        let user = |k: &str| Item::User { key: k.into(), text: "hi".into(), at: 1000, images: vec![] };
+        let text = |k: &str| Item::Text { key: k.into(), text: "hello".into(), streaming: false };
+        let tool = |k: &str| Item::Tool { key: k.into(), name: "Bash".into(), title: "ls".into(), input: Value::Null, output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
+        let notice = |k: &str, error: bool| Item::Notice { key: k.into(), text: "note".into(), error };
+        let ends: HashMap<String, Option<u64>> = [("u1".to_string(), Some(134_000))].into();
+        let rows = |items: &[Item], busy: bool, open: &[&str]| {
+            let open: HashSet<String> = open.iter().map(|k| k.to_string()).collect();
+            collapse_turns(items, build_display_rows(items, busy, true), busy, &ends, &open)
+        };
+        let turn = |k: &str, ms: Option<u64>, steps: usize| DisplayRow::Turn { key: format!("turn-{k}"), ms, steps };
+        use DisplayRow::Item as Row;
+
+        let done = [user("u1"), tool("t1"), tool("t2"), text("a1"), tool("t3"), text("a2")];
+        assert_eq!(rows(&done, false, &[]), vec![Row(0), turn("u1", Some(134_000), 3), Row(5)]);
+        assert_eq!(turn_label(Some(134_000), 3), "Worked for 2m 14s · 3 steps");
+        // Expanded: the whole middle follows, groups still groups.
+        let open = rows(&done, false, &["turn-u1"]);
+        assert_eq!(open[2], DisplayRow::WorkGroup { key: "wg-t1".into(), start: 1, end: 2, active: false });
+        assert_eq!(open[3..], [Row(3), Row(4), Row(5)]);
+
+        // Running: unchanged.
+        assert_eq!(rows(&done, true, &[]), build_display_rows(&done, true, true));
+        // No middle: no row.
+        assert_eq!(rows(&[user("u1"), text("a1")], false, &[]), vec![Row(0), Row(1)]);
+        // No assistant text: the row only.
+        assert_eq!(rows(&[user("u1"), tool("t1")], false, &[]), vec![Row(0), turn("u1", Some(134_000), 1)]);
+        // Errors stay visible; other notices fold unless they follow the answer.
+        let noted = [user("u1"), tool("t1"), notice("n1", false), notice("e1", true), text("a1"), notice("n2", false)];
+        assert_eq!(rows(&noted, false, &[]), vec![Row(0), turn("u1", Some(134_000), 1), Row(3), Row(4), Row(5)]);
+        // Older turns stay folded while a new one runs; each shows its own recorded time.
+        let two = [user("u0"), tool("t0"), text("a0"), user("u1"), tool("t1"), text("a1"), user("u2"), tool("t2")];
+        let ends: HashMap<String, Option<u64>> = [("u0".to_string(), Some(2000)), ("u1".to_string(), Some(3000))].into();
+        let live = collapse_turns(&two, build_display_rows(&two, true, true), true, &ends, &HashSet::new());
+        assert_eq!(live[..6], [Row(0), turn("u0", Some(2000), 1), Row(2), Row(3), turn("u1", Some(3000), 1), Row(5)]);
+        assert!(!live[6..].iter().any(|r| matches!(r, DisplayRow::Turn { .. })));
+        // A message steered into the running turn keeps what came before it live.
+        let steered = [user("u8"), tool("t1"), text("a1"), user("u9"), tool("t2")];
+        assert_eq!(rows(&steered, true, &[]), build_display_rows(&steered, true, true));
+        assert_eq!(turn_label(None, 1), "Worked · 1 step");
+        // Finished without a recorded time (or restored): folded, and no time is made up.
+        for times in [HashMap::from([("u1".to_string(), None)]), HashMap::new()] {
+            let out = collapse_turns(&done, build_display_rows(&done, false, true), false, &times, &HashSet::new());
+            assert_eq!(out[1], turn("u1", None, 3));
+        }
+
+        // Charts and images stay visible after the row, in order; a turn of only those has no row.
+        let viz = Item::Tool { key: "v1".into(), name: "mcp__winfer__visualize".into(), title: "T".into(), input: serde_json::json!({"blocks": [{"type": "text", "markdown": "x"}]}), output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
+        let img = Item::Tool { key: "i1".into(), name: "mcp__winfer__show_image".into(), title: "p".into(), input: Value::Null, output: String::new(), ok: Some(true), diff: None, started: 1, ended: Some(2) };
+        let vis = [user("u1"), tool("t1"), viz.clone(), tool("t2"), img.clone(), text("a1")];
+        let out = rows(&vis, false, &[]);
+        assert!(out.iter().any(|r| matches!(r, DisplayRow::Report { .. })) && out.contains(&Row(4)) && out.contains(&Row(5)));
+        assert_eq!(out.iter().filter(|r| matches!(r, DisplayRow::Turn { .. })).count(), 1);
+        assert!(!out.iter().any(|r| matches!(r, DisplayRow::WorkGroup { .. })));
+        assert_eq!(rows(&[user("u1"), viz, img], false, &[]).iter().filter(|r| matches!(r, DisplayRow::Turn { .. })).count(), 0);
+
+        // Home: an app-event turn starts at its `Events` row, which stays; its work folds.
+        let home = [user("u0"), tool("t0"), text("a0"), user("e1"), tool("t1"), text("a1")];
+        let ends: HashMap<String, Option<u64>> = [("u0".to_string(), Some(2000)), ("e1".to_string(), Some(4000))].into();
+        let mut hr = build_display_rows(&home, false, true);
+        hr[3] = DisplayRow::Events { key: "ev-e1".into(), events: vec![(3, false)] };
+        let out = collapse_turns(&home, hr, false, &ends, &HashSet::new());
+        let ev = DisplayRow::Events { key: "ev-e1".into(), events: vec![(3, false)] };
+        assert_eq!(out, vec![Row(0), turn("u0", Some(2000), 1), Row(2), ev, turn("e1", Some(4000), 1), Row(5)]);
+    }
+
+    #[::core::prelude::v1::test]
     fn display_rows_compact_tools_into_updating_work_group() {
-        use super::{DisplayRow, build_display_rows, group_duration_ms};
+        use super::{DisplayRow, build_display_rows};
         use crate::code::state::Item;
         use serde_json::Value;
 
@@ -4125,7 +4772,6 @@ mod tests {
         let reason = |k: &str, started: u64, ended: Option<u64>| Item::Reasoning { key: k.into(), text: "hmm".into(), streaming: ended.is_none(), started, ended };
         let tool = |k: &str, ok: Option<bool>, started: u64, ended: Option<u64>| Item::Tool { key: k.into(), name: "Bash".into(), title: "ls".into(), input: Value::Null, output: String::new(), ok, diff: None, started, ended };
         let notice = |k: &str| Item::Notice { key: k.into(), text: "note".into(), error: false };
-        let worked = |k: &str, ms: u64| Item::Worked { key: k.into(), ms };
 
         // Right after sending a message while busy: "Working…"
         assert_eq!(build_display_rows(&[user("u1")], true, true), vec![DisplayRow::Item(0), DisplayRow::Working]);
@@ -4145,8 +4791,8 @@ mod tests {
         // Between finished text and the next step, "Working…" keeps the turn visibly alive.
         assert_eq!(build_display_rows(&live[..4], true, true).last(), Some(&DisplayRow::Working));
 
-        // Finished turn: a one-step run shows directly, and the total "Worked" row stays.
-        let done = vec![user("u1"), reason("r1", 1000, Some(2000)), tool("t1", Some(true), 2000, Some(4000)), text("a1", false), tool("t2", Some(true), 4000, Some(8000)), text("a2", false), worked("w1", 92_000)];
+        // Finished turn: a one-step run shows directly.
+        let done = vec![user("u1"), reason("r1", 1000, Some(2000)), tool("t1", Some(true), 2000, Some(4000)), text("a1", false), tool("t2", Some(true), 4000, Some(8000)), text("a2", false)];
         assert_eq!(
             build_display_rows(&done, false, true),
             vec![
@@ -4155,13 +4801,11 @@ mod tests {
                 DisplayRow::Item(3),
                 DisplayRow::Item(4),
                 DisplayRow::Item(5),
-                DisplayRow::Item(6),
             ]
         );
-        assert_eq!(group_duration_ms(&done, 1, 2), Some(3000));
 
         // Notice stays outside work groups
-        let with_notice = vec![user("u1"), tool("t1", Some(true), 1000, Some(2000)), tool("t2", Some(true), 2000, Some(3000)), notice("n1"), text("a2", false), worked("w1", 5000)];
+        let with_notice = vec![user("u1"), tool("t1", Some(true), 1000, Some(2000)), tool("t2", Some(true), 2000, Some(3000)), notice("n1"), text("a2", false)];
         assert_eq!(
             build_display_rows(&with_notice, false, true),
             vec![
@@ -4169,7 +4813,6 @@ mod tests {
                 DisplayRow::WorkGroup { key: "wg-t1".into(), start: 1, end: 2, active: false },
                 DisplayRow::Item(3),
                 DisplayRow::Item(4),
-                DisplayRow::Item(5),
             ]
         );
 
@@ -4181,12 +4824,8 @@ mod tests {
             vec![DisplayRow::Item(0), DisplayRow::Item(1), DisplayRow::Item(2), DisplayRow::Item(3), DisplayRow::Item(4)]
         );
 
-        // Restored session without timestamps yields None duration
-        let restored = vec![tool("t1", Some(true), 0, Some(0))];
-        assert_eq!(group_duration_ms(&restored, 0, 0), None);
-
         // Compact disabled preserves flat rows
-        assert_eq!(build_display_rows(&with_notice, false, false).len(), 6);
+        assert_eq!(build_display_rows(&with_notice, false, false).len(), 5);
 
         // Active compact row uses short subtle descriptions rather than full tool cards
         use super::describe_step;
@@ -4296,6 +4935,30 @@ mod tests {
             assert!(x_off + sub_w <= tile_w as i32 - SKY_PAD as i32, "right margin for {bw}x{bh}");
             assert!(y_off + sub_h <= tile_h as i32 - SKY_PAD as i32, "bottom margin for {bw}x{bh}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_hidden_sky_stops_animating(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| CodeModel::for_test(app.clone()));
+            CodeView::new(model, app, window, cx)
+        });
+        // The view alone draws no sky: ticking it stands for one that left the screen.
+        let sky = view.read_with(vcx, |v, _| v.sky_view());
+        sky.update(vcx, |s, cx| s.tick(cx));
+        assert!(sky.read_with(vcx, |s, _| s.ticking));
+        for _ in 0..30 {
+            vcx.executor().advance_clock(std::time::Duration::from_millis(45));
+            vcx.run_until_parked();
+        }
+        assert!(!sky.read_with(vcx, |s, _| s.ticking));
     }
 
     #[gpui_kit::test]
@@ -4595,6 +5258,7 @@ mod tests {
         // Open both the 22-tool group ("wg-t0") and the 2-tool group ("wg-s0").
         vcx.update(|_, cx| {
             view.update(cx, |v, cx| {
+                v.flipped.extend(["turn-u0", "turn-u1", "turn-u2"].map(String::from));
                 v.flipped.insert("wg-t0".into());
                 v.flipped.insert("wg-s0".into());
                 cx.notify();
@@ -4694,6 +5358,221 @@ mod tests {
         assert!(list_y(vcx) > top_before, "transcript should scroll up past the group's start: {top_before:?} -> {:?}", list_y(vcx));
     }
 
+    #[test]
+    fn a_fresh_chats_question_names_the_workspace_not_the_worktree() {
+        use super::{fresh_question, pane_project};
+        use crate::model::{AddPane, AppState, WorktreeInfo};
+
+        let mut s = AppState::new();
+        let ws = s.workspace_for_folder("/r/quizzy", "quizzy");
+        let worktree = WorktreeInfo { repo: "/r/quizzy".into(), path: "/wt/quizzy-1".into(), branch: "agent/quizzy-1".into(), base: "main".into() };
+        let pane = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), existing_worktree: Some(worktree), ..Default::default() });
+        let ask = |s: &AppState, id: &str| fresh_question(pane_project(s, id).as_deref());
+        let (text, name) = ask(&s, &pane);
+        assert_eq!(text, "What should we build in quizzy?");
+        assert_eq!(&text[name.unwrap()], "quizzy");
+        s.rename_workspace(&ws, "Quiz App");
+        assert_eq!(ask(&s, &pane).0, "What should we build in Quiz App?");
+
+        let theirs = s.remote_workspace("peer", "w1", "api · box");
+        let remote = s.add_pane("winfer", AddPane { workspace_id: Some(theirs), ..Default::default() });
+        assert_eq!(ask(&s, &remote).0, "What should we build in api?");
+        assert!(s.follow_remote_workspace_names("peer", &[("w1".into(), "backend".into())]));
+        assert_eq!(ask(&s, &remote).0, "What should we build in backend?");
+
+        let none = s.ensure_no_project_workspace();
+        let chore = s.add_pane("winfer", AddPane { workspace_id: Some(none), ..Default::default() });
+        assert_eq!(ask(&s, &chore), ("What should we build?".to_string(), None));
+    }
+
+    #[gpui_kit::test]
+    fn subagents_are_one_row_per_turn_that_opens_a_read_only_chat(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::protocol::parse_line;
+        use crate::code::session::CodeModel;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+        use serde_json::json;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| {
+                let mut m = CodeModel::for_test(app.clone());
+                for line in [
+                    json!({"type":"user","text":"one"}),
+                    json!({"type":"task","id":"a1","agent":"Explore","description":"Map the repo","prompt":"Map it","status":"running","tools":3}),
+                    json!({"type":"task","id":"a2","agent":"Explore","parent":"a1","description":"Read the docs","status":"done"}),
+                    json!({"type":"text","id":"m1","text":"Started them"}),
+                    json!({"type":"user","text":"two"}),
+                    json!({"type":"task","id":"b1","agent":"general","description":"Fix it","status":"done"}),
+                    json!({"type":"sub","task":"a1","event":{"type":"text","id":"s1","text":"Looking around"}}),
+                ] {
+                    m.state.apply(parse_line(&line.to_string()).expect("an event"));
+                }
+                m
+            });
+            CodeView::new(model, app, window, cx)
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+        };
+        draw(vcx);
+        let turns: Vec<String> = view.update(vcx, |v, _| v.rows.iter().filter_map(|r| match r {
+            super::DisplayRow::SubThreads { key, card } => Some(format!("{key}:{}", card.rows.len())),
+            _ => None,
+        }).collect());
+        assert_eq!(turns.len(), 2, "one row per turn that has subagents: {turns:?}");
+        assert!(turns[0].ends_with(":2") && turns[1].ends_with(":1"), "{turns:?}");
+        let rows = view.update(vcx, |v, _| v.rows.iter().map(|r| matches!(r, super::DisplayRow::SubThreads { .. })).collect::<Vec<_>>());
+        assert!(rows.iter().position(|sub| *sub).unwrap() < rows.len() - 2, "the first turn's row stays with its turn: {rows:?}");
+        assert!(vcx.debug_bounds("cw-agents-head").is_none(), "no second card above the composer");
+        assert!(vcx.debug_bounds("sub-row-a1").is_none(), "collapsed until the user opens it");
+
+        let first = turns[0].rsplit_once(':').unwrap().0.to_string();
+        view.update(vcx, |v, cx| v.toggle(&first, false, cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-row-a1").is_some() && vcx.debug_bounds("sub-row-a2").is_some());
+        assert!(vcx.debug_bounds("sub-stop-a1").is_some() && vcx.debug_bounds("sub-stop-a2").is_none(), "only a running one stops");
+
+        // What a subagent asks shows on its row; only the very request it showed is approved there.
+        let ask = |vcx: &mut gpui_kit::VisualTestContext, id: &str, tool: &str, title: &str| {
+            let line = json!({"type":"approval","id":id,"tool":tool,"title":title,"detail":title,"task":"a1"}).to_string();
+            view.update(vcx, |v, cx| v.model.update(cx, |m, cx| { m.state.apply(parse_line(&line).expect("an event")); cx.notify(); }));
+        };
+        let pending = |vcx: &mut gpui_kit::VisualTestContext| view.update(vcx, |v, cx| v.model.read(cx).state.approvals.len());
+        ask(vcx, "p1", "Read", "a.rs");
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-approve-a1").is_some());
+        view.update_in(vcx, |v, window, cx| v.approve_sub("a1", "gone", window, cx));
+        assert_eq!((pending(vcx), view.update(vcx, |v, _| v.sub.clone())), (1, Some("a1".to_string())), "a stale click approves nothing, it shows what is asked");
+        view.update_in(vcx, |v, window, cx| v.open_sub(None, window, cx));
+        view.update_in(vcx, |v, window, cx| v.approve_sub("a1", "p1", window, cx));
+        assert_eq!(pending(vcx), 0);
+        ask(vcx, "p2", "Bash", "rm -rf build");
+        view.update_in(vcx, |v, window, cx| v.approve_sub("a1", "p2", window, cx));
+        assert_eq!((pending(vcx), view.update(vcx, |v, _| v.sub.clone())), (1, Some("a1".to_string())), "a destructive one needs the full card");
+        view.update(vcx, |v, cx| v.model.update(cx, |m, cx| { m.state.approvals.clear(); cx.notify(); }));
+        view.update_in(vcx, |v, window, cx| v.open_sub(None, window, cx));
+
+        view.update_in(vcx, |v, window, cx| v.open_sub(Some("a1".into()), window, cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("cw-sub-back").is_some() && vcx.debug_bounds("cw-sub-stop").is_some());
+        assert!(view.update_in(vcx, |v, window, cx| v.sub_focused(window, cx)), "keys go to the subagent's chat");
+        let nested = view.update(vcx, |v, _| v.rows.iter().any(|r| matches!(r, super::DisplayRow::SubThreads { card, .. } if card.rows.len() == 1)));
+        assert!(nested, "the ones it started are listed inside it");
+
+        // In a host with a breadcrumb the chat has no header of its own, and says what to show.
+        view.update(vcx, |v, cx| { v.host_header = true; cx.notify(); });
+        draw(vcx);
+        assert!(vcx.debug_bounds("cw-sub-back").is_none() && vcx.debug_bounds("cw-sub-stop").is_none());
+        let crumb = view.update(vcx, |v, cx| v.sub_crumb(crate::theme::colors("dark"), cx).map(|s| (s.parent, s.name.is_empty())));
+        assert_eq!(crumb, Some((None, false)));
+        view.update(vcx, |v, cx| { v.host_header = false; cx.notify(); });
+
+        view.update_in(vcx, |v, window, cx| v.open_sub(Some("a2".into()), window, cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("cw-sub-stop").is_none(), "a finished one has nothing to stop");
+        let parent = view.update(vcx, |v, cx| v.sub_crumb(crate::theme::colors("dark"), cx).and_then(|s| s.parent));
+        assert_eq!(parent.map(|p| p.0), Some("a1".to_string()), "a nested one's breadcrumb names its parent");
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(view.update(vcx, |v, _| v.sub.clone()), Some("a1".to_string()), "back to its parent first");
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+        assert_eq!(view.update(vcx, |v, _| v.sub.clone()), None);
+        assert!(vcx.debug_bounds("cw-sub-back").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_sub_threads_card_is_collapsed_until_clicked_and_stays_as_left(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::model::{AgentStatus, AppState};
+        use crate::ui::root::thread_view::{SubThreadRow, SubThreadsCard};
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| CodeModel::for_test(app.clone()));
+            CodeView::new(model, app, window, cx)
+        });
+        let row = |id: &str, status: AgentStatus, asks: bool| SubThreadRow { pane_id: id.into(), name: id.into(), model_name: String::new(), family: None, status, detail: String::new(), asks, diff: None, action: None, sub: None, machine: None };
+        let card = |rows: Vec<SubThreadRow>| SubThreadsCard { task_id: "t1".into(), rows, elapsed: "5s".into(), waiting_line: None, has_asks: false, working_count: 1 };
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        view.update(vcx, |v, cx| v.set_sub_threads(Some(card(vec![row("a", AgentStatus::Working, false), row("b", AgentStatus::NeedsInput, true)])), cx));
+        draw(vcx);
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-threads-t1-head").is_some(), "header");
+        assert!(vcx.debug_bounds("sub-threads-t1-row-0").is_none(), "collapsed, though one is working and one asks");
+        view.update(vcx, |v, cx| v.toggle("sub-threads-t1", false, cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-threads-t1-row-1").is_some(), "opened by the user");
+        view.update(vcx, |v, cx| v.set_sub_threads(Some(card(vec![row("a", AgentStatus::Done, false), row("b", AgentStatus::Working, false), row("c", AgentStatus::Working, false)])), cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-threads-t1-row-2").is_some(), "stays open while it changes");
+        view.update(vcx, |v, cx| v.toggle("sub-threads-t1", true, cx));
+        view.update(vcx, |v, cx| v.set_sub_threads(Some(card(vec![row("a", AgentStatus::Working, false), row("b", AgentStatus::NeedsInput, true)])), cx));
+        draw(vcx);
+        assert!(vcx.debug_bounds("sub-threads-t1-row-0").is_none(), "a new status doesn't open it");
+    }
+
+    #[gpui_kit::test]
+    fn a_fresh_chat_has_its_composer_in_the_middle_until_something_is_said(cx: &mut gpui_kit::TestAppContext) {
+        use super::CodeView;
+        use crate::code::session::CodeModel;
+        use crate::code::state::Item;
+        use crate::model::AppState;
+        use gpui_kit::AppContext;
+
+        cx.update(gpui_kit::init);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|_| AppState::new());
+            let model = cx.new(|_| CodeModel::for_test(app.clone()));
+            CodeView::new(model, app, window, cx)
+        });
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        draw(vcx);
+        draw(vcx);
+        let height = vcx.update(|window, _| window.viewport_size().height);
+        let fresh = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
+        let middle = fresh.top() + fresh.size.height / 2.0;
+        assert!(middle > height * 0.3 && middle < height * 0.65, "centered: {fresh:?} in {height:?}");
+        let wide = vcx.update(|window, _| window.viewport_size().width);
+        assert!(wide > gpui_kit::px(900.0), "a window wider than the cap: {wide:?}");
+        assert!(fresh.size.width <= gpui_kit::px(740.0 + 1.0) && fresh.size.width >= gpui_kit::px(700.0), "fixed width: {fresh:?}");
+        assert!((fresh.center().x - wide / 2.0).abs() < gpui_kit::px(2.0), "centered: {fresh:?}");
+        let heading = vcx.debug_bounds("cw-fresh-heading").expect("heading rendered");
+        assert!(heading.size.height > gpui_kit::px(0.0) && heading.bottom() <= fresh.top(), "above the composer: {heading:?} / {fresh:?}");
+
+        view.update(vcx, |v, cx| {
+            v.model.update(cx, |m, cx| {
+                m.state.items.push(Item::Text { key: "t".into(), text: "Hello".into(), streaming: false });
+                cx.notify();
+            })
+        });
+        draw(vcx);
+        draw(vcx);
+        let docked = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
+        assert!(docked.bottom() > height - gpui_kit::px(40.0), "docked: {docked:?} in {height:?}");
+        assert!(vcx.debug_bounds("cw-fresh-heading").is_none(), "gone once something is said");
+    }
+
     #[gpui_kit::test]
     fn composer_attachments_grow_composer_and_shift_transcript_without_overlap(cx: &mut gpui_kit::TestAppContext) {
         use super::CodeView;
@@ -4714,7 +5593,7 @@ mod tests {
             let app = cx.new(|_| AppState::new());
             let model = cx.new(|_| {
                 let mut m = CodeModel::for_test(app.clone());
-                let mut items = vec![Item::User { key: "u0".into(), text: "earlier prompt".into(), at: 1, images: vec![] }];
+                let mut items = vec![Item::Text { key: "u0".into(), text: "earlier text".into(), streaming: false }];
                 for i in 0..14 {
                     items.push(Item::Text {
                         key: format!("fill-{i}"),

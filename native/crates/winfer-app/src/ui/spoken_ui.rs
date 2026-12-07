@@ -87,7 +87,11 @@ impl Root {
         let home_answers = self.has_orchestrator(cx);
         for t in &self.home.tasks {
             let before = self.spoken.stages.insert(t.id.clone(), t.stage);
-            if !stage_spoken(before, t.stage, home_answers) {
+            // The user's own light thread: its pane's events above already say it.
+            if !t.managed() && t.mode == super::home::TaskMode::Light {
+                continue;
+            }
+            if !stage_spoken(before, t.stage, home_answers && t.managed()) {
                 continue;
             }
             let kind = match t.stage {

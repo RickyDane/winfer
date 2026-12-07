@@ -2,16 +2,166 @@
 //! meter in `UsageMeter.tsx` and `TaskCostChip.tsx`): title and rename, progress, context use,
 //! cost, branch, model, dev server link, the "…" menu and the pane buttons.
 
-use super::super::code_view::spinner;
-use super::commands::{Command, PaneRef};
+use super::super::code_view::{dot_spinner, spinner};
+use super::commands::{Command, PaneRef, force_split_dir};
+use super::home::{HomeTask, TaskMode};
+use super::home_view::machine_chip;
 use super::menu::MenuItem;
 use super::orchestration::{format_cost, format_tokens};
+use super::review::DiffStats;
+use super::thread_overview::thread_merge_targets;
+use super::threads::ThreadItem;
 use super::*;
 use crate::model::Overlay;
+use crate::model::layout::{SplitDir, insert_dwindle};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
 use serde_json::Value;
 use winfer_backend::{usage as usage_backend, usage_history};
+
+/// How the `×` close button behaves in a pane/thread header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderCloseKind {
+    /// Direct pane close (`Command::Close` on a standalone pane or drilled-in sub-thread).
+    Pane,
+    /// Closing a thread tile on Main: must confirm with the sidebar's close-thread dialog.
+    ThreadConfirm,
+    /// Close control is unavailable (e.g. already-settled thread).
+    None,
+}
+
+/// How the Archive/Restore control behaves in a pane/thread header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderArchiveKind {
+    /// Standard pane archive/restore (standalone pane or drilled-in sub-thread).
+    Pane { archived: bool },
+    /// Archiving a thread's main pane: confirms before archiving live pane(s) without cancelling
+    /// the task or killing hidden sub-threads.
+    ThreadConfirm,
+    /// Not applicable (no live backing pane — e.g. Fork orchestrator or offline/pending remote).
+    None,
+}
+
+/// Pure capability flags for a thread tile's header controls so unavailable actions (remote,
+/// unopened, orchestrator-only, settled) are hidden instead of rendered dead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadHeaderCapabilities {
+    pub can_diff: bool,
+    pub can_note: bool,
+    pub can_open_editor: bool,
+    pub can_change_model: bool,
+    pub can_rename: bool,
+    pub can_split: bool,
+    pub can_zoom: bool,
+    pub archive: HeaderArchiveKind,
+    pub close: HeaderCloseKind,
+}
+
+/// Computes which pane header controls are active for an Overview thread tile.
+#[allow(clippy::too_many_arguments)]
+pub fn thread_header_capabilities(
+    mode: TaskMode,
+    task_open: bool,
+    drilled: bool,
+    has_active_pane: bool,
+    active_is_remote: bool,
+    active_archived: bool,
+    has_diff_pane: bool,
+    has_local_folder: bool,
+    provider_has_model_arg: bool,
+) -> ThreadHeaderCapabilities {
+    let is_remote = active_is_remote || (!drilled && mode == TaskMode::Remote);
+    let can_diff = has_diff_pane;
+    // `pane_notes` only persists keys in `AppState::all_panes()`; skip non-pane/ephemeral-remote tiles.
+    let can_note = has_active_pane && !active_is_remote;
+    let can_open_editor = if drilled {
+        has_active_pane && !active_is_remote
+    } else {
+        !is_remote && (has_active_pane || has_local_folder)
+    };
+    let can_change_model = has_active_pane && !active_is_remote && provider_has_model_arg;
+    let can_rename = if drilled { has_active_pane && !active_is_remote } else { true };
+    let can_split = !is_remote;
+    let can_zoom = true;
+    let archive = if drilled {
+        if has_active_pane {
+            HeaderArchiveKind::Pane { archived: active_archived }
+        } else {
+            HeaderArchiveKind::None
+        }
+    } else if !has_active_pane {
+        HeaderArchiveKind::None
+    } else if active_archived {
+        HeaderArchiveKind::Pane { archived: true }
+    } else {
+        HeaderArchiveKind::ThreadConfirm
+    };
+    let close = if drilled {
+        if has_active_pane { HeaderCloseKind::Pane } else { HeaderCloseKind::None }
+    } else if task_open {
+        HeaderCloseKind::ThreadConfirm
+    } else {
+        HeaderCloseKind::None
+    };
+    ThreadHeaderCapabilities {
+        can_diff,
+        can_note,
+        can_open_editor,
+        can_change_model,
+        can_rename,
+        can_split,
+        can_zoom,
+        archive,
+        close,
+    }
+}
+
+/// Confirmation message for closing a thread from its Overview tile header (matches sidebar).
+pub fn close_thread_confirm_detail(title: &str, sub_count: usize) -> String {
+    if sub_count > 0 {
+        format!(
+            "Close thread “{title}” and stop its running agents (including {sub_count} sub-agent{})? Worktrees stay on disk.",
+            if sub_count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("Close thread “{title}” and stop its running agents? Worktrees stay on disk.")
+    }
+}
+
+/// Confirmation message for archiving a thread from its Overview tile header.
+pub fn archive_thread_confirm_detail(title: &str, sub_count: usize, remote_machine: Option<&str>) -> String {
+    if let Some(machine) = remote_machine {
+        format!("Archive “{title}” on {machine}? It keeps running in Archive there and can be restored anytime.")
+    } else if sub_count > 0 {
+        format!(
+            "Archive “{title}” and its {sub_count} sub-agent{}? Agents keep running in Archive and the thread won't be cancelled.",
+            if sub_count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!("Archive “{title}”? Its agent keeps running in Archive and can be restored anytime.")
+    }
+}
+
+/// Data passed from Overview thread tiles to reuse the real Single Spatial Island pane header.
+pub(super) struct ThreadHeaderData<'a> {
+    pub tile_id: &'a str,
+    pub task: &'a HomeTask,
+    pub item: &'a ThreadItem,
+    pub active_pane: Option<&'a Pane>,
+    pub drilled: bool,
+    pub sub_count: usize,
+    pub provider: &'a str,
+    pub status: AgentStatus,
+    pub diff_pane_id: Option<String>,
+    pub diff_stats: Option<DiffStats>,
+    pub bg_pane_id: Option<String>,
+    pub remote_machine: Option<&'a str>,
+}
+
+enum HeaderSubject<'a> {
+    Pane(&'a Pane),
+    Thread(ThreadHeaderData<'a>),
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct BgTask {
@@ -312,7 +462,94 @@ impl Root {
         Some(chip(format!("cost-{}", pane.id), text, format!("· {}", format_tokens(usage["tokens"].as_f64().unwrap_or(0.0))), cost_breakdown(usage, place)))
     }
 
-    /// The "…" menu's actions.
+    /// Confirms closing a thread from an Overview tile (same guard as sidebar close).
+    pub(super) fn confirm_close_thread(
+        &self,
+        task_id: &str,
+        title: &str,
+        sub_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tid = task_id.to_string();
+        let detail = close_thread_confirm_detail(title, sub_count);
+        self.confirm("Close thread", detail, "Close thread", window, cx, move |this, cx| {
+            this.close_task_with(&tid, false, cx);
+        });
+    }
+
+    /// Confirms archiving a thread's main pane(s) from Overview without cancelling the task or
+    /// killing hidden sub-threads (agents remain alive in Archive and return on Restore).
+    pub(super) fn confirm_archive_thread(
+        &self,
+        task_id: &str,
+        title: &str,
+        sub_count: usize,
+        remote_pane: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tid = task_id.to_string();
+        let detail = archive_thread_confirm_detail(title, sub_count, remote_pane.as_ref().map(|(_, m)| m.as_str()));
+        self.confirm("Archive thread", detail, "Archive", window, cx, move |this, cx| {
+            if let Some((mirror_pid, _)) = remote_pane {
+                if let Some(remote) = this.state.read(cx).pane(&mirror_pid).and_then(|p| p.remote.clone()) {
+                    this.remote_archive(&remote.peer, &remote.pane, false, cx);
+                }
+                return;
+            }
+            if let Some((peer, rpane)) = this.task(&tid).and_then(|t| {
+                (t.mode == TaskMode::Remote).then(|| t.machine.clone().zip(t.remote_pane.clone())).flatten()
+            }) {
+                this.remote_archive(&peer, &rpane, false, cx);
+                return;
+            }
+            let live_ids: Vec<(String, String, String)> = {
+                let s = this.state.read(cx);
+                this.task(&tid)
+                    .map(|t| {
+                        t.panes
+                            .iter()
+                            .filter_map(|pid| s.pane(pid).filter(|p| !p.archived))
+                            .map(|p| (p.id.clone(), p.workspace_id.clone(), p.provider.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            if live_ids.is_empty() {
+                return;
+            }
+            this.update_state(cx, |s| {
+                for (pid, ws_id, provider) in &live_ids {
+                    let name = s.provider_name(provider);
+                    s.archive_pane(pid);
+                    s.log_activity(ws_id, format!("Archived {name}"), Some(provider.clone()));
+                }
+            });
+        });
+    }
+
+    /// Splits a new local pane right next to an Overview thread tile without leaving Overview.
+    fn split_from_thread_tile(&mut self, tile_id: &str, workspace_id: Option<&str>, dir: SplitDir, cx: &mut Context<Self>) {
+        let tile = tile_id.to_string();
+        let target_ws = workspace_id.map(str::to_string);
+        self.state.update(cx, |s, cx| {
+            let ws_id = target_ws
+                .filter(|wid| s.workspaces.iter().any(|w| w.id == *wid && w.is_user_workspace()))
+                .unwrap_or_else(|| s.active_workspace_id.clone());
+            let provider = s.default_provider_id();
+            let new_id = s.add_pane(&provider, crate::model::AddPane { workspace_id: Some(ws_id), ..Default::default() });
+            // Insert directly next to the thread tile in Overview so the split lands right beside it.
+            let next_layout = insert_dwindle(s.overview.layout.as_ref(), &new_id, Some(&tile));
+            s.overview.layout = Some(force_split_dir(&next_layout, &new_id, dir));
+            s.overview.zoomed_pane_id = None;
+            s.focus_pane(&new_id);
+            cx.notify();
+        });
+        self.focused_view = None;
+    }
+
+    /// The "…" menu's actions for a normal pane.
     fn header_menu(&self, pane: &Pane) -> Vec<MenuItem> {
         let target = PaneRef::Id(pane.id.clone());
         let rename = pane.id.clone();
@@ -329,170 +566,950 @@ impl Root {
         }
         items.push(MenuItem::command("Open in code editor", Command::EditorOpen { target: Some(target.clone()), editor: None }));
         items.push(MenuItem::commands("Change model…", vec![Command::Focus(target.clone()), Command::Overlay { overlay: Overlay::Model, provider: None }]));
-        if pane.archived {
+        let archived = pane.remote.as_ref().and_then(|r| self.remote_pane_archived(r)).unwrap_or(pane.archived);
+        if archived {
             items.push(MenuItem::command("Restore from archive", Command::Archive { target: target.clone(), restore: true }));
         } else {
             items.push(MenuItem::command("Zoom", Command::Zoom(target.clone())));
-            items.push(MenuItem::commands("Split right", vec![Command::Focus(target.clone()), Command::Split { dir: crate::model::layout::SplitDir::Row }]));
+            items.push(MenuItem::commands("Split right", vec![Command::Focus(target.clone()), Command::Split { dir: SplitDir::Row }]));
             let note = pane.id.clone();
             items.push(MenuItem::run("Pane note…", move |this, window, cx| {
                 let at = window.mouse_position();
                 this.toggle_pane_note(&note, at, window, cx)
             }));
+            if self.can_fold_back(pane) {
+                let fold = pane.id.clone();
+                items.push(MenuItem::run("Fold back into thread", move |this, _, cx| this.fold_back_pane(&fold, cx)));
+            }
             items.push(MenuItem::command("Archive", Command::Archive { target: target.clone(), restore: false }));
         }
         items.push(MenuItem::command("Close", Command::Close(target)));
         items
     }
 
-    /// The Single Spatial Island pane header: one floating frosted capsule inset 8px from the top,
-    /// left, and right edges of the pane. Left: provider badge + live status dot and a two-line
-    /// identity/metadata stack. Right: live bg tasks, dev server launch, unified telemetry pill,
-    /// divider, and action icons.
+    /// The "…" menu's actions for an Overview thread tile, wired to the thread's main pane (or the
+    /// drilled-in sub-thread's pane) with capability filtering and confirmation for destructive Main actions.
+    fn thread_header_menu(
+        &self,
+        task_id: &str,
+        tile_id: &str,
+        title: &str,
+        workspace_id: Option<&str>,
+        active_pane: Option<&Pane>,
+        drilled: bool,
+        sub_count: usize,
+        diff_pane_id: Option<&str>,
+        local_folder: Option<&str>,
+        remote_machine: Option<&str>,
+        caps: ThreadHeaderCapabilities,
+        zoomed: bool,
+        cx: &App,
+    ) -> Vec<MenuItem> {
+        let mut items = Vec::new();
+        let focus_tid = task_id.to_string();
+        items.push(MenuItem::run("Open full thread", move |this, _, cx| {
+            this.focus_thread_from_overview(&focus_tid, cx);
+        }));
+        if drilled {
+            let back_tid = task_id.to_string();
+            items.push(MenuItem::run("Back to Main", move |this, _, cx| {
+                this.exit_overview_sub_thread(&back_tid, cx);
+            }));
+        }
+        items.push(MenuItem::Separator);
+
+        if caps.can_rename {
+            if drilled && let Some(p) = active_pane {
+                let pid = p.id.clone();
+                items.push(MenuItem::run("Rename…", move |this, window, cx| {
+                    this.start_rename(&pid, window, cx);
+                    this.sidebar.rename_in_header = true;
+                }));
+            } else {
+                let tid = task_id.to_string();
+                let main_pid = active_pane.filter(|p| p.remote.is_none()).map(|p| p.id.clone());
+                items.push(MenuItem::run("Rename…", move |this, window, cx| {
+                    this.start_rename_task(&tid, main_pid.clone(), window, cx);
+                }));
+            }
+        }
+
+        // The shown agent's worktree, and on Main the other agents' too.
+        if let Some(task) = self.task(task_id) {
+            let shown = active_pane.map(|p| p.id.as_str());
+            for (id, label) in thread_merge_targets(self.state.read(cx), task, shown) {
+                items.push(MenuItem::command(label, Command::MergeWorktree(PaneRef::Id(id))));
+            }
+        }
+        if let Some(p) = active_pane.filter(|p| p.remote.is_none())
+            && let Some(wt) = &p.worktree
+        {
+            let target = PaneRef::Id(p.id.clone());
+            let path = wt.path.clone();
+            items.push(MenuItem::command("Show changes", Command::ShowChanges(target.clone())));
+            items.push(MenuItem::run(
+                if cfg!(target_os = "macos") { "Reveal worktree in Finder" } else { "Show worktree in Explorer" },
+                move |_, _, _| sidebar::reveal_path(&path),
+            ));
+            items.push(MenuItem::command("Discard worktree", Command::DiscardWorktree(target)).danger());
+        } else if caps.can_diff && let Some(dpid) = diff_pane_id {
+            items.push(MenuItem::command("Show changes", Command::ShowChanges(PaneRef::Id(dpid.to_string()))));
+        }
+
+        if caps.can_open_editor {
+            if let Some(p) = active_pane.filter(|p| p.remote.is_none()) {
+                items.push(MenuItem::command(
+                    "Open in code editor",
+                    Command::EditorOpen { target: Some(PaneRef::Id(p.id.clone())), editor: None },
+                ));
+            } else if let Some(path) = local_folder {
+                let path = path.to_string();
+                items.push(MenuItem::run("Open in code editor", move |this, _, cx| {
+                    let editor = this.state.read(cx).editor.clone();
+                    this.open_in_editor(path.clone(), editor, cx);
+                }));
+            }
+        }
+
+        if caps.can_change_model {
+            let tile_ref = PaneRef::Id(tile_id.to_string());
+            items.push(MenuItem::commands(
+                "Change model…",
+                vec![Command::Focus(tile_ref), Command::Overlay { overlay: Overlay::Model, provider: None }],
+            ));
+        }
+
+        if caps.can_zoom {
+            items.push(MenuItem::command(
+                if zoomed { "Restore tile" } else { "Zoom" },
+                Command::Zoom(PaneRef::Id(tile_id.to_string())),
+            ));
+        }
+        if caps.can_split {
+            let split_tile = tile_id.to_string();
+            let split_ws = workspace_id.map(str::to_string);
+            items.push(MenuItem::run("Split right", move |this, _, cx| {
+                this.split_from_thread_tile(&split_tile, split_ws.as_deref(), SplitDir::Row, cx);
+            }));
+        }
+        if caps.can_note && let Some(p) = active_pane {
+            let note = p.id.clone();
+            items.push(MenuItem::run("Pane note…", move |this, window, cx| {
+                let at = window.mouse_position();
+                this.toggle_pane_note(&note, at, window, cx);
+            }));
+        }
+
+        if drilled && let Some(p) = active_pane {
+            let pid = p.id.clone();
+            if p.headless && !p.archived {
+                items.push(MenuItem::run("Pop out into pane", move |this, window, cx| {
+                    this.pop_out_pane(&pid, window, cx);
+                }));
+            } else if self.can_fold_back(p) {
+                items.push(MenuItem::run("Fold back into thread", move |this, _, cx| {
+                    this.fold_back_pane(&pid, cx);
+                }));
+            }
+        }
+
+        match caps.archive {
+            HeaderArchiveKind::Pane { archived } => {
+                if let Some(p) = active_pane {
+                    let pid = p.id.clone();
+                    let back_tid = task_id.to_string();
+                    if archived {
+                        items.push(MenuItem::command(
+                            "Restore from archive",
+                            Command::Archive { target: PaneRef::Id(pid), restore: true },
+                        ));
+                    } else {
+                        items.push(MenuItem::run(
+                            if drilled { "Archive sub-agent" } else { "Archive" },
+                            move |this, window, cx| {
+                                this.execute(Command::Archive { target: PaneRef::Id(pid.clone()), restore: false }, window, cx);
+                                if drilled {
+                                    this.exit_overview_sub_thread(&back_tid, cx);
+                                }
+                            },
+                        ));
+                    }
+                }
+            }
+            HeaderArchiveKind::ThreadConfirm => {
+                let tid = task_id.to_string();
+                let tname = title.to_string();
+                let remote_info = active_pane
+                    .filter(|p| p.remote.is_some())
+                    .map(|p| (p.id.clone(), remote_machine.unwrap_or("remote machine").to_string()));
+                items.push(MenuItem::run("Archive thread…", move |this, window, cx| {
+                    this.confirm_archive_thread(&tid, &tname, sub_count, remote_info.clone(), window, cx);
+                }));
+            }
+            HeaderArchiveKind::None => {}
+        }
+
+        match caps.close {
+            HeaderCloseKind::Pane => {
+                if let Some(p) = active_pane {
+                    let pid = p.id.clone();
+                    let back_tid = task_id.to_string();
+                    items.push(
+                        MenuItem::run(if drilled { "Close sub-agent" } else { "Close" }, move |this, window, cx| {
+                            this.execute(Command::Close(PaneRef::Id(pid.clone())), window, cx);
+                            if drilled {
+                                this.exit_overview_sub_thread(&back_tid, cx);
+                            }
+                        })
+                        .danger(),
+                    );
+                }
+            }
+            HeaderCloseKind::ThreadConfirm => {
+                let tid = task_id.to_string();
+                let tname = title.to_string();
+                items.push(MenuItem::Separator);
+                items.push(
+                    MenuItem::run("Close thread…", move |this, window, cx| {
+                        this.confirm_close_thread(&tid, &tname, sub_count, window, cx);
+                    })
+                    .danger(),
+                );
+            }
+            HeaderCloseKind::None => {}
+        }
+
+        items
+    }
+
+    /// The Single Spatial Island pane header for a normal pane tile.
     pub(super) fn render_header(&self, pane: &Pane, width: f32, zoomed: bool, c: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        self.render_header_subject(HeaderSubject::Pane(pane), width, zoomed, c, cx)
+    }
+
+    /// The Single Spatial Island pane header reused identically for an Overview thread tile.
+    pub(super) fn render_thread_header(
+        &self,
+        data: ThreadHeaderData<'_>,
+        width: f32,
+        zoomed: bool,
+        c: &Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_header_subject(HeaderSubject::Thread(data), width, zoomed, c, cx)
+    }
+
+    /// Shared Single Spatial Island pane header: one floating frosted capsule inset 8px from the top,
+    /// left, and right edges of the tile. Left: provider badge + live status dot and a two-line
+    /// identity/metadata stack. Right: live bg tasks, dev server launch, telemetry pill, divider,
+    /// and action icons.
+    fn render_header_subject(
+        &self,
+        subject: HeaderSubject<'_>,
+        width: f32,
+        zoomed: bool,
+        c: &Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let c = *c;
-        // Collapse by pane width: <340 secondary actions go to the "…" menu, <230 the title and the
+        // A subagent's chat open in this header's view, or a thread's drilled sub-thread, turns
+        // the title into a breadcrumb.
+        let sub_view = match &subject {
+            HeaderSubject::Pane(pane) => self.code_views.get(&pane.id).cloned(),
+            HeaderSubject::Thread(t) => self.overview_tile_active_code_view(&t.task.id, cx),
+        };
+        if let Some(v) = &sub_view {
+            v.update(cx, |v, _| v.host_header = true);
+        }
+        let sub_crumb = sub_view.as_ref().and_then(|v| v.read(cx).sub_crumb(c, cx).map(|s| (v.clone(), s)));
+        let root = cx.entity();
+        // Collapse by tile width: <340 secondary actions go to the "…" menu, <230 the title and the
         // rest of the actions too, <150 nothing more: avatar, "…" and close stay.
         let (compact, narrow) = (width < 340.0, width < 230.0);
         let s = self.state.read(cx);
-        let label = s.pane_label(pane);
-        let name = s.provider_name(&pane.provider);
-        let workspace_name = (s.view() == View::Overview).then(|| s.workspaces.iter().find(|w| w.id == pane.workspace_id).map(|w| w.name.clone())).flatten();
         let keys = |cmd: Command| commands::keys_for(&cmd, s).map_or(String::new(), |k| format!(" ({k})"));
-        let (zoom_keys, split_keys, close_keys) = (keys(Command::Zoom(PaneRef::Focused)), keys(Command::Split { dir: crate::model::layout::SplitDir::Row }), keys(Command::Close(PaneRef::Focused)));
-        let focused = s.focused_pane_id.as_deref() == Some(&pane.id);
-        let progress = (pane.provider != "shell").then(|| s.progress.get(&pane.id).filter(|p| p.percent.is_some()).cloned()).flatten();
+        let (zoom_keys, split_keys, close_keys) = (
+            keys(Command::Zoom(PaneRef::Focused)),
+            keys(Command::Split { dir: SplitDir::Row }),
+            keys(Command::Close(PaneRef::Focused)),
+        );
         let mono = crate::fonts::mono(cx);
-        let id = pane.id.clone();
-        let target = PaneRef::Id(id.clone());
-        let status = pane.status;
-        let renaming = self.sidebar.renaming.as_ref().filter(|(r, _)| *r == pane.id && self.sidebar.rename_in_header).map(|(_, i)| i.clone());
-        let title_tip = format!("{}\nDouble-click to rename", if label == name { name.clone() } else { format!("{name}: {label}") });
-        let rename_id = id.clone();
-        let title = match renaming {
-            Some(input) => div().flex_1().min_w_0().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(Input::new(&input)).into_any_element(),
-            None => div().id(SharedString::from(format!("title-{id}"))).flex_1().min_w_0().truncate()
-                .text_size(px(13.0)).font_weight(if focused { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(if focused { c.fg } else { c.muted })
-                .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx))
-                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                    if e.click_count() == 2 {
-                        this.start_rename(&rename_id, window, cx);
-                        this.sidebar.rename_in_header = true;
-                    }
-                }))
-                .child(super::title_swap::title("head", &id, &label))
-                .into_any_element(),
+        let pill_bg = if c.light { Hsla { a: 0.055, ..c.fg } } else { Hsla { a: 0.07, ..c.fg } };
+
+        // Extract unified header model from either a normal Pane or an Overview Thread tile.
+        let (
+            id,
+            rename_key,
+            label,
+            provider,
+            status,
+            focused,
+            archived_drag_lock,
+            workspace_name,
+            remote_badge,
+            progress,
+            active_pane,
+            diff_pane_id,
+            diff_stats,
+            bg_pane_id,
+            caps,
+            thread_ctx,
+        ) = match &subject {
+            HeaderSubject::Pane(pane) => {
+                let id = pane.id.clone();
+                let label = s.pane_label(pane);
+                let workspace_name = (s.view() == View::Overview)
+                    .then(|| s.workspaces.iter().find(|w| w.id == pane.workspace_id && !w.is_no_project()).map(|w| w.name.clone()))
+                    .flatten();
+                let focused = s.focused_pane_id.as_deref() == Some(&pane.id);
+                let progress = (pane.provider != "shell")
+                    .then(|| s.progress.get(&pane.id).filter(|p| p.percent.is_some()).cloned())
+                    .flatten();
+                let archived = pane.remote.as_ref().and_then(|r| self.remote_pane_archived(r)).unwrap_or(pane.archived);
+                let caps = ThreadHeaderCapabilities {
+                    can_diff: pane.remote.is_none() && pane.worktree.is_some(),
+                    can_note: true,
+                    can_open_editor: true,
+                    can_change_model: true,
+                    can_rename: true,
+                    can_split: true,
+                    can_zoom: true,
+                    archive: HeaderArchiveKind::Pane { archived },
+                    close: HeaderCloseKind::Pane,
+                };
+                (
+                    id.clone(),
+                    id.clone(),
+                    label,
+                    pane.provider.clone(),
+                    pane.status,
+                    focused,
+                    pane.archived,
+                    workspace_name,
+                    None,
+                    progress,
+                    Some(*pane),
+                    (pane.remote.is_none() && pane.worktree.is_some()).then(|| pane.id.clone()),
+                    None,
+                    Some(pane.id.clone()),
+                    caps,
+                    None,
+                )
+            }
+            HeaderSubject::Thread(t) => {
+                let id = t.tile_id.to_string();
+                let rename_key = if t.drilled {
+                    t.active_pane.map(|p| p.id.clone()).unwrap_or_else(|| id.clone())
+                } else {
+                    id.clone()
+                };
+                let label = if t.drilled
+                    && let Some(p) = t.active_pane
+                {
+                    s.pane_label(p)
+                } else {
+                    t.item.title.clone()
+                };
+                let workspace_name = (!t.item.is_no_project() && !t.item.workspace.is_empty()).then(|| t.item.workspace.clone());
+                let focused = s.focused_pane_id.as_deref() == Some(t.tile_id);
+                let progress = t
+                    .active_pane
+                    .filter(|p| p.provider != "shell")
+                    .and_then(|p| s.progress.get(&p.id).filter(|pr| pr.percent.is_some()).cloned());
+                let active_is_remote = t.active_pane.is_some_and(|p| p.remote.is_some());
+                let active_archived = t
+                    .active_pane
+                    .map(|p| p.remote.as_ref().and_then(|r| self.remote_pane_archived(r)).unwrap_or(p.archived))
+                    .unwrap_or(false);
+                let local_folder = t
+                    .task
+                    .worktrees
+                    .iter()
+                    .find(|w| std::path::Path::new(w).exists())
+                    .cloned()
+                    .or_else(|| {
+                        t.task
+                            .workspace_id
+                            .as_deref()
+                            .and_then(|wid| s.workspaces.iter().find(|w| w.id == wid && w.is_user_workspace()))
+                            .map(|w| w.root_dir.clone())
+                    });
+                let provider_has_model_arg = t
+                    .active_pane
+                    .and_then(|p| s.providers.iter().find(|pr| pr.id == p.provider))
+                    .is_some_and(|pr| pr.model_arg.is_some());
+                let caps = thread_header_capabilities(
+                    t.task.mode,
+                    t.task.stage.open(),
+                    t.drilled,
+                    t.active_pane.is_some(),
+                    active_is_remote,
+                    active_archived,
+                    t.diff_pane_id.is_some(),
+                    local_folder.is_some(),
+                    provider_has_model_arg,
+                );
+                let thread_ctx = Some((
+                    t.task.id.clone(),
+                    t.item.title.clone(),
+                    t.task.workspace_id.clone(),
+                    t.drilled,
+                    t.sub_count,
+                    t.item.branch.clone(),
+                    t.item.is_no_project(),
+                    local_folder,
+                    t.remote_machine.map(str::to_string),
+                ));
+                (
+                    id,
+                    rename_key,
+                    label,
+                    t.provider.to_string(),
+                    t.status,
+                    focused,
+                    false,
+                    workspace_name,
+                    t.remote_machine.map(str::to_string),
+                    progress,
+                    t.active_pane,
+                    t.diff_pane_id.clone(),
+                    t.diff_stats.clone(),
+                    t.bg_pane_id.clone(),
+                    caps,
+                    thread_ctx,
+                )
+            }
         };
+
+        let name = s.provider_name(&provider);
+        let renaming = self
+            .sidebar
+            .renaming
+            .as_ref()
+            .filter(|(r, _)| *r == rename_key && self.sidebar.rename_in_header)
+            .map(|(_, i)| i.clone());
+        let is_renaming = renaming.is_some();
+
+        let drilled_task = thread_ctx.as_ref().filter(|x| x.3).map(|x| x.0.clone());
+        let crumbs = (sub_crumb.is_some() || drilled_task.is_some()).then(|| {
+            let main = thread_ctx.as_ref().map_or_else(|| label.clone(), |x| x.1.clone());
+            let room = (width * 0.3).clamp(60.0, 260.0);
+            let (view, back_task) = (sub_view.clone(), drilled_task.clone());
+            let to_main = move |window: &mut Window, cx: &mut App| {
+                if let Some(v) = &view {
+                    v.update(cx, |v, cx| v.open_sub(None, window, cx));
+                }
+                if let Some(task) = &back_task {
+                    root.update(cx, |this, cx| this.exit_overview_sub_thread(task, cx));
+                }
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(13.0))
+                .child(crate::ui::code_view::crumb_link(SharedString::from(format!("crumb-main-{id}")), main, c, to_main))
+                // The drilled sub-thread: the end, or a link while one of its subagents is open.
+                .when(drilled_task.is_some(), |d| match &sub_crumb {
+                    Some((v, _)) => {
+                        let v = v.clone();
+                        d.child(div().text_color(c.subtle).child("/")).child(crate::ui::code_view::crumb_link(SharedString::from(format!("crumb-sub-{id}")), label.clone(), c, move |window, cx| v.update(cx, |v, cx| v.open_sub(None, window, cx))))
+                    }
+                    None => d.child(crate::ui::code_view::crumb_end(label.clone(), String::new(), room, c)),
+                })
+                .children(sub_crumb.as_ref().map(|(v, s)| crate::ui::code_view::sub_segments(v, s, room, c)))
+                .when(!compact, |d| d.child(div().flex_1()).children(sub_crumb.as_ref().map(|(v, s)| crate::ui::code_view::sub_status(v, s, c))))
+                .into_any_element()
+        });
+        let title = match renaming {
+            Some(input) => div()
+                .flex_1()
+                .min_w_0()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(Input::new(&input))
+                .into_any_element(),
+            None if crumbs.is_some() => crumbs.unwrap_or_else(|| div().into_any_element()),
+            None => {
+                let is_thread = thread_ctx.is_some();
+                let title_tip = if is_thread {
+                    format!("{label}\nDouble-click to open full thread")
+                } else {
+                    format!("{}\nDouble-click to rename", if label == name { name.clone() } else { format!("{name}: {label}") })
+                };
+                let rename_id = rename_key.clone();
+                let mut el = div()
+                    .id(SharedString::from(format!("title-{id}")))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .font_weight(if focused { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(if focused { c.fg } else { c.muted })
+                    .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx));
+                if !is_thread {
+                    el = el.on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        if e.click_count() == 2 {
+                            this.start_rename(&rename_id, window, cx);
+                            this.sidebar.rename_in_header = true;
+                        }
+                    }));
+                }
+                el.child(super::title_swap::title("head", &id, &label)).into_any_element()
+            }
+        };
+
         let button = move |key: String, icon: IconName, tip: String| {
-            div().id(SharedString::from(key)).size(px(24.0)).flex().items_center().justify_center().rounded_md().text_color(c.subtle).cursor_pointer()
+            div()
+                .id(SharedString::from(key))
+                .size(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .text_color(c.subtle)
+                .cursor_pointer()
                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(Icon::new(icon).size(px(13.0)))
         };
-        let pill_bg = if c.light { Hsla { a: 0.055, ..c.fg } } else { Hsla { a: 0.07, ..c.fg } };
-        let cost = if compact { None } else { self.pane_cost(pane, c, cx) };
-        let branch = pane.worktree.as_ref().map(|t| (t.branch.trim_start_matches("winfer/").to_string(), t.path.clone()));
-        let (t1, t3, t4, t5, t6, t7) = (target.clone(), target.clone(), target.clone(), target.clone(), target.clone(), target.clone());
-        let menu_pane = pane.clone();
-        // A paired machine's pane: its worktree is there (no changes to show here).
-        let remote_branch = pane.remote.as_ref().map(|r| {
-            self.connect.mirrors.get(&r.peer).and_then(|m| m.panes.iter().find(|p| p.id == r.pane)).and_then(|p| p.branch.clone())
+
+        let cost = if compact { None } else { active_pane.and_then(|p| self.pane_cost(p, c, cx)) };
+
+        // Branch / worktree subtitle (same pill style as normal panes).
+        let remote_branch = active_pane.and_then(|p| {
+            p.remote.as_ref().map(|r| {
+                self.connect
+                    .mirrors
+                    .get(&r.peer)
+                    .and_then(|m| m.panes.iter().find(|mp| mp.id == r.pane))
+                    .and_then(|mp| mp.branch.clone())
+            })
         });
-        let branch_el = match (remote_branch, branch) {
+        let local_wt = active_pane
+            .filter(|p| p.remote.is_none())
+            .and_then(|p| p.worktree.as_ref().map(|t| (t.branch.trim_start_matches("winfer/").to_string(), t.path.clone())));
+        let thread_branch = thread_ctx.as_ref().and_then(|(_, _, _, _, _, b, _, _, _)| b.clone());
+        let is_no_project = thread_ctx.as_ref().is_some_and(|(_, _, _, _, _, _, np, _, _)| *np);
+        let teal = crate::theme::hex(if c.light { "#0f766e" } else { "#5eead4" });
+
+        let branch_el: Option<AnyElement> = match (remote_branch, local_wt) {
             (Some(remote), _) => {
-                let teal = crate::theme::hex(if c.light { "#0f766e" } else { "#5eead4" });
-                let (label, tip) = match remote {
+                let b = remote.or(thread_branch);
+                let (b_label, tip) = match b {
                     Some(b) => (b.trim_start_matches("winfer/").to_string(), "Its own worktree on that machine"),
                     None => ("shared folder".to_string(), "Works in the project folder there, not its own worktree"),
                 };
-                div().id(SharedString::from(format!("remote-branch-{id}"))).flex().max_w(px(176.0)).items_center().gap_1().text_size(px(10.5)).font_family(mono.clone()).text_color(if label == "shared folder" { c.subtle } else { teal })
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0())
-                    .child(div().min_w_0().truncate().child(label))
-                    .into_any_element()
+                Some(
+                    div()
+                        .id(SharedString::from(format!("remote-branch-{id}")))
+                        .flex()
+                        .max_w(px(176.0))
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(10.5))
+                        .font_family(mono.clone())
+                        .text_color(if b_label == "shared folder" { c.subtle } else { teal })
+                        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                        .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0())
+                        .child(div().min_w_0().truncate().child(b_label))
+                        .into_any_element(),
+                )
             }
-            (None, branch) => match branch {
-            Some((b, path)) => {
-                let teal = crate::theme::hex(if c.light { "#0f766e" } else { "#5eead4" });
-                div().id(SharedString::from(format!("branch-{id}"))).flex().max_w(px(176.0)).items_center().gap_1().rounded_full().bg(Hsla { a: 0.11, ..teal }).px_1p5().py(px(0.5)).font_family(mono.clone()).text_size(px(10.5)).text_color(teal).cursor_pointer()
-                    .hover(move |d| d.bg(Hsla { a: 0.20, ..teal }))
-                    .tooltip(move |window, cx| Tooltip::new(format!("{path}\nClick to show changes")).build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::ShowChanges(t1.clone()), window, cx)))
-                    .child(Icon::new(IconName::FolderGit2).size(px(11.0)).flex_shrink_0())
-                    .child(div().min_w_0().truncate().child(b))
-                    .into_any_element()
+            (None, Some((b, path))) => {
+                let dtarget = PaneRef::Id(diff_pane_id.clone().unwrap_or_else(|| id.clone()));
+                Some(
+                    div()
+                        .id(SharedString::from(format!("branch-{id}")))
+                        .flex()
+                        .max_w(px(176.0))
+                        .items_center()
+                        .gap_1()
+                        .rounded_full()
+                        .bg(Hsla { a: 0.11, ..teal })
+                        .px_1p5()
+                        .py(px(0.5))
+                        .font_family(mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(teal)
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(Hsla { a: 0.20, ..teal }))
+                        .tooltip(move |window, cx| Tooltip::new(format!("{path}\nClick to show changes")).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.execute(Command::ShowChanges(dtarget.clone()), window, cx);
+                        }))
+                        .child(Icon::new(IconName::FolderGit2).size(px(11.0)).flex_shrink_0())
+                        .child(div().min_w_0().truncate().child(b))
+                        .into_any_element(),
+                )
             }
-            None => div().id(SharedString::from(format!("shared-{id}"))).flex().flex_shrink_0().items_center().gap_1().text_size(px(11.0)).text_color(c.subtle)
-                .tooltip(|window, cx| Tooltip::new("Works in the project folder, not its own worktree").build(window, cx))
-                .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0())
-                .child("shared folder")
-                .into_any_element(),
-            },
+            (None, None) => {
+                if let Some(dpid) = diff_pane_id.clone()
+                    && let Some(b) = thread_branch.as_deref()
+                {
+                    let clean = b.trim_start_matches("winfer/").to_string();
+                    let dtarget = PaneRef::Id(dpid);
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("branch-{id}")))
+                            .flex()
+                            .max_w(px(176.0))
+                            .items_center()
+                            .gap_1()
+                            .rounded_full()
+                            .bg(Hsla { a: 0.11, ..teal })
+                            .px_1p5()
+                            .py(px(0.5))
+                            .font_family(mono.clone())
+                            .text_size(px(10.5))
+                            .text_color(teal)
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(Hsla { a: 0.20, ..teal }))
+                            .tooltip(|window, cx| Tooltip::new("Click to show changes").build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.execute(Command::ShowChanges(dtarget.clone()), window, cx);
+                            }))
+                            .child(Icon::new(IconName::FolderGit2).size(px(11.0)).flex_shrink_0())
+                            .child(div().min_w_0().truncate().child(clean))
+                            .into_any_element(),
+                    )
+                } else if let Some(b) = thread_branch {
+                    let clean = b.trim_start_matches("winfer/").to_string();
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("branch-{id}")))
+                            .flex()
+                            .max_w(px(176.0))
+                            .items_center()
+                            .gap_1()
+                            .font_family(mono.clone())
+                            .text_size(px(10.5))
+                            .text_color(c.subtle)
+                            .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0())
+                            .child(div().min_w_0().truncate().child(clean))
+                            .into_any_element(),
+                    )
+                } else if is_no_project {
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("shared-{id}")))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .font_family(mono.clone())
+                            .text_size(px(10.5))
+                            .text_color(c.subtle)
+                            .child("~")
+                            .into_any_element(),
+                    )
+                } else {
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("shared-{id}")))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.0))
+                            .text_color(c.subtle)
+                            .tooltip(|window, cx| Tooltip::new("Works in the project folder, not its own worktree").build(window, cx))
+                            .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0())
+                            .child("shared folder")
+                            .into_any_element(),
+                    )
+                }
+            }
         };
-        let url_el = pane.dev_url.clone().map(|u| {
+
+        let url_el = active_pane.and_then(|p| p.dev_url.clone()).map(|u| {
             let open = u.clone();
-            div().id(SharedString::from(format!("url-{id}"))).flex().flex_shrink_0().items_center().gap_1().h(px(24.0)).rounded_full().border_1().border_color(Hsla { a: 0.28, ..c.accent }).bg(Hsla { a: 0.14, ..c.accent }).px_2().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.accent).cursor_pointer()
+            div()
+                .id(SharedString::from(format!("url-{id}")))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .h(px(24.0))
+                .rounded_full()
+                .border_1()
+                .border_color(Hsla { a: 0.28, ..c.accent })
+                .bg(Hsla { a: 0.14, ..c.accent })
+                .px_2()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c.accent)
+                .cursor_pointer()
                 .hover(move |d| d.bg(Hsla { a: 0.22, ..c.accent }))
                 .tooltip(move |window, cx| Tooltip::new(format!("Open {u} in the browser panel")).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::BrowserOpen { url: open.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.execute(Command::BrowserOpen { url: open.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
+                }))
                 .child("Launch")
                 .child(Icon::new(IconName::ExternalLink).size(px(10.0)))
         });
-        let menu_button = button(format!("menu-{id}"), IconName::Ellipsis, "More".into()).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-            let items = this.header_menu(&menu_pane);
-            let at = point(e.position().x - px(240.0), e.position().y + px(10.0));
-            this.open_menu(at, None, items, cx);
-        }));
+
+        // Menu button ("…")
+        let menu_button = match &subject {
+            HeaderSubject::Pane(pane) => {
+                let menu_pane = (*pane).clone();
+                button(format!("menu-{id}"), IconName::Ellipsis, "More".into()).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    let items = this.header_menu(&menu_pane);
+                    let at = point(e.position().x - px(240.0), e.position().y + px(10.0));
+                    this.open_menu(at, None, items, cx);
+                }))
+            }
+            HeaderSubject::Thread(_) => {
+                let (m_tid, m_title, m_ws, m_drilled, m_subs, _, _, m_folder, m_remote) = thread_ctx.clone().unwrap();
+                let m_tile = id.clone();
+                let m_active = active_pane.cloned();
+                let m_diff = diff_pane_id.clone();
+                button(format!("menu-{id}"), IconName::Ellipsis, "More".into()).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    let items = this.thread_header_menu(
+                        &m_tid,
+                        &m_tile,
+                        &m_title,
+                        m_ws.as_deref(),
+                        m_active.as_ref(),
+                        m_drilled,
+                        m_subs,
+                        m_diff.as_deref(),
+                        m_folder.as_deref(),
+                        m_remote.as_deref(),
+                        caps,
+                        zoomed,
+                        cx,
+                    );
+                    let at = point(e.position().x - px(240.0), e.position().y + px(10.0));
+                    this.open_menu(at, None, items, cx);
+                }))
+            }
+        };
+
+        // Right-side action icons (exact same width collapse order as normal panes:
+        // <340 hides note & archive; <230 also hides zoom & split; menu + close always stay).
         let workspace = workspace_name.clone();
         let restore_tip = format!("Put back into {}", workspace.clone().unwrap_or_else(|| "its workspace".into()));
-        let actions: Vec<AnyElement> = if pane.archived {
-            vec![div().id(SharedString::from(format!("restore-{id}"))).flex().items_center().gap_1().h(px(24.0)).rounded_full().border_1().border_color(c.border).bg(pill_bg).px_2p5().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).cursor_pointer()
-                .hover(move |d| d.bg(c.hover))
-                .tooltip(move |window, cx| Tooltip::new(restore_tip.clone()).build(window, cx))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::Archive { target: t3.clone(), restore: true }, window, cx)))
-                .child(Icon::new(IconName::ArchiveRestore).size(px(11.5)))
-                .child("Restore")
-                .into_any_element()]
-        } else {
-            let note_pane = id.clone();
-            let has_note = self.state.read(cx).pane_notes.contains_key(&id);
-            let mut v = vec![
-                button(format!("note-{id}"), IconName::StickyNote, if has_note { "Edit pane note".into() } else { "Add pane note".into() })
-                    .when(has_note, |d| d.text_color(c.accent))
-                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| this.toggle_pane_note(&note_pane, e.position(), window, cx))).into_any_element(),
-                button(format!("archive-{id}"), IconName::Archive, "Archive: keep it running, out of the way".into())
-                    .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::Archive { target: t4.clone(), restore: false }, window, cx))).into_any_element(),
-                button(format!("zoom-{id}"), if zoomed { IconName::Minimize2 } else { IconName::Maximize2 }, format!("{}{zoom_keys}", if zoomed { "Restore" } else { "Zoom" }))
-                    .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::Zoom(t5.clone()), window, cx))).into_any_element(),
-                button(format!("split-{id}"), IconName::Plus, format!("Split right{split_keys}"))
+        let actions: Vec<AnyElement> = if matches!(caps.archive, HeaderArchiveKind::Pane { archived: true })
+            && let Some(p) = active_pane
+        {
+            let restore_target = PaneRef::Id(p.id.clone());
+            vec![
+                div()
+                    .id(SharedString::from(format!("restore-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(24.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(pill_bg)
+                    .px_2p5()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.fg)
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(c.hover))
+                    .tooltip(move |window, cx| Tooltip::new(restore_tip.clone()).build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.execute(Command::Focus(t6.clone()), window, cx);
-                        this.execute(Command::Split { dir: crate::model::layout::SplitDir::Row }, window, cx);
-                    })).into_any_element(),
-            ];
-            // The last two go first, then archive and the note: the order the width asks for.
-            if narrow { v.drain(2..); }
-            if compact { v.drain(..v.len().min(2)); }
+                        cx.stop_propagation();
+                        this.execute(Command::Archive { target: restore_target.clone(), restore: true }, window, cx);
+                    }))
+                    .child(Icon::new(IconName::ArchiveRestore).size(px(11.5)))
+                    .child("Restore")
+                    .into_any_element(),
+            ]
+        } else {
+            let mut v: Vec<AnyElement> = Vec::new();
+            if !compact && caps.can_note && let Some(p) = active_pane {
+                let note_pane = p.id.clone();
+                let has_note = s.pane_notes.contains_key(&note_pane);
+                v.push(
+                    button(format!("note-{id}"), IconName::StickyNote, if has_note { "Edit pane note".into() } else { "Add pane note".into() })
+                        .when(has_note, |d| d.text_color(c.accent))
+                        .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_pane_note(&note_pane, e.position(), window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+            if !compact {
+                match caps.archive {
+                    HeaderArchiveKind::Pane { archived: false } => {
+                        if let Some(p) = active_pane {
+                            let arch_target = PaneRef::Id(p.id.clone());
+                            let drilled_tid = thread_ctx.as_ref().filter(|x| x.3).map(|x| x.0.clone());
+                            v.push(
+                                button(format!("archive-{id}"), IconName::Archive, "Archive: keep it running, out of the way".into())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.execute(Command::Archive { target: arch_target.clone(), restore: false }, window, cx);
+                                        if let Some(tid) = drilled_tid.as_deref() {
+                                            this.exit_overview_sub_thread(tid, cx);
+                                        }
+                                    }))
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                    HeaderArchiveKind::ThreadConfirm => {
+                        if let Some((tid, ttitle, _, _, sub_count, _, _, _, r_machine)) = thread_ctx.clone() {
+                            let remote_info = active_pane
+                                .filter(|p| p.remote.is_some())
+                                .map(|p| (p.id.clone(), r_machine.unwrap_or_else(|| "remote machine".into())));
+                            v.push(
+                                button(format!("archive-{id}"), IconName::Archive, "Archive thread…".into())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.confirm_archive_thread(&tid, &ttitle, sub_count, remote_info.clone(), window, cx);
+                                    }))
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                    HeaderArchiveKind::Pane { archived: true } | HeaderArchiveKind::None => {}
+                }
+            }
+            if !narrow && caps.can_zoom {
+                let zoom_target = PaneRef::Id(id.clone());
+                v.push(
+                    button(
+                        format!("zoom-{id}"),
+                        if zoomed { IconName::Minimize2 } else { IconName::Maximize2 },
+                        format!("{}{zoom_keys}", if zoomed { "Restore" } else { "Zoom" }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.execute(Command::Zoom(zoom_target.clone()), window, cx);
+                    }))
+                    .into_any_element(),
+                );
+            }
+            if !narrow && caps.can_split {
+                if let Some((_, _, ws_id, _, _, _, _, _, _)) = thread_ctx.clone() {
+                    let split_tile = id.clone();
+                    v.push(
+                        button(format!("split-{id}"), IconName::Plus, format!("Split right{split_keys}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.split_from_thread_tile(&split_tile, ws_id.as_deref(), SplitDir::Row, cx);
+                            }))
+                            .into_any_element(),
+                    );
+                } else {
+                    let split_target = PaneRef::Id(id.clone());
+                    v.push(
+                        button(format!("split-{id}"), IconName::Plus, format!("Split right{split_keys}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.execute(Command::Focus(split_target.clone()), window, cx);
+                                this.execute(Command::Split { dir: SplitDir::Row }, window, cx);
+                            }))
+                            .into_any_element(),
+                    );
+                }
+            }
             v
         };
-        let close = div().id(SharedString::from(format!("close-{id}"))).size(px(24.0)).flex().items_center().justify_center().rounded_md().text_color(c.subtle).cursor_pointer()
-            .hover(move |d| d.bg(Hsla { a: 0.14, ..c.danger }).text_color(c.danger))
-            .tooltip(move |window, cx| Tooltip::new(format!("Close{close_keys}")).build(window, cx))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::Close(t7.clone()), window, cx)))
-            .child(Icon::new(IconName::X).size(px(13.0)));
+
+        let close: Option<AnyElement> = match caps.close {
+            HeaderCloseKind::Pane => {
+                let close_id = active_pane.map(|p| p.id.clone()).unwrap_or_else(|| id.clone());
+                let drilled_tid = thread_ctx.as_ref().filter(|x| x.3).map(|x| x.0.clone());
+                let tip = if drilled_tid.is_some() {
+                    "Close sub-agent".to_string()
+                } else {
+                    format!("Close{close_keys}")
+                };
+                Some(
+                    div()
+                        .id(SharedString::from(format!("close-{id}")))
+                        .size(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .text_color(c.subtle)
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(Hsla { a: 0.14, ..c.danger }).text_color(c.danger))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.execute(Command::Close(PaneRef::Id(close_id.clone())), window, cx);
+                            if let Some(tid) = drilled_tid.as_deref() {
+                                this.exit_overview_sub_thread(tid, cx);
+                            }
+                        }))
+                        .child(Icon::new(IconName::X).size(px(13.0)))
+                        .into_any_element(),
+                )
+            }
+            HeaderCloseKind::ThreadConfirm => {
+                thread_ctx.as_ref().map(|(tid, ttitle, _, _, sub_count, _, _, _, _)| {
+                    let tid = tid.clone();
+                    let ttitle = ttitle.clone();
+                    let sub_count = *sub_count;
+                    div()
+                        .id(SharedString::from(format!("close-{id}")))
+                        .size(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .text_color(c.subtle)
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(Hsla { a: 0.14, ..c.danger }).text_color(c.danger))
+                        .tooltip(move |window, cx| Tooltip::new(format!("Close thread…{close_keys}")).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.confirm_close_thread(&tid, &ttitle, sub_count, window, cx);
+                        }))
+                        .child(Icon::new(IconName::X).size(px(13.0)))
+                        .into_any_element()
+                })
+            }
+            HeaderCloseKind::None => None,
+        };
+
         let drag_id = id.clone();
-        let archived = pane.archived;
         let workspace_chip = workspace_name.map(|w| {
-            div().max_w(px(120.0)).flex_shrink_0().truncate().rounded_full().bg(pill_bg).px_1p5().py(px(0.5)).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(w)
+            div()
+                .max_w(px(120.0))
+                .flex_shrink_0()
+                .truncate()
+                .rounded_full()
+                .bg(pill_bg)
+                .px_1p5()
+                .py(px(0.5))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c.fg)
+                .child(w)
         });
         let bar = progress.as_ref().map(|p| {
             // Inset past the rounded corners (radius 12) so the track sits inside the header instead of poking out of it.
-            div().absolute().left(px(14.0)).right(px(14.0)).bottom(px(3.0)).h(px(2.0))
+            div()
+                .absolute()
+                .left(px(14.0))
+                .right(px(14.0))
+                .bottom(px(3.0))
+                .h(px(2.0))
                 .child(progress::progress_bar(Some(p), status, &c).h_full().bg(Hsla { a: if c.light { 0.08 } else { 0.10 }, ..c.fg }))
         });
         let fill = match status {
@@ -500,7 +1517,7 @@ impl Root {
             AgentStatus::Error => crate::theme::blend(c.raised, c.danger, if c.light { 0.12 } else { 0.13 }),
             _ => c.raised,
         };
-        let badge_tint = match pane.provider.as_str() {
+        let badge_tint = match provider.as_str() {
             "claude" => c.claude,
             "agy" => crate::theme::hex("#4f8cff"),
             "opencode" => crate::theme::hex("#f5b544"),
@@ -511,16 +1528,69 @@ impl Root {
             _ => c.muted,
         };
         let meta_row = match status {
-            AgentStatus::NeedsInput => div().flex().min_w_0().items_center().gap_1p5().overflow_hidden().text_size(px(11.0))
+            AgentStatus::NeedsInput => div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .overflow_hidden()
+                .text_size(px(11.0))
                 .children(workspace_chip)
                 .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(10.5)).text_color(c.warning).child("Waiting for your input")),
-            AgentStatus::Error => div().flex().min_w_0().items_center().gap_1p5().overflow_hidden().text_size(px(11.0))
+            AgentStatus::Error => div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .overflow_hidden()
+                .text_size(px(11.0))
                 .children(workspace_chip)
                 .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(10.5)).text_color(c.danger).child("The process stopped with an error")),
-            _ => div().flex().min_w_0().items_center().gap_1p5().overflow_hidden().text_size(px(11.0)).text_color(c.subtle)
+            _ => div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .overflow_hidden()
+                .text_size(px(11.0))
+                .text_color(c.subtle)
                 .children(workspace_chip)
-                .child(branch_el),
+                .children(branch_el),
         };
+
+        let diff_chip: Option<AnyElement> = (!compact)
+            .then(|| diff_stats.filter(|d| d.adds > 0 || d.dels > 0))
+            .flatten()
+            .map(|st| {
+                let chip = div()
+                    .id(SharedString::from(format!("diff-stat-{id}")))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .h(px(24.0))
+                    .px_2()
+                    .rounded_full()
+                    .bg(pill_bg)
+                    .font_family(mono.clone())
+                    .text_size(px(10.5))
+                    .child(div().text_color(c.success).child(format!("+{}", st.adds)))
+                    .child(div().text_color(c.danger).child(format!("-{}", st.dels)));
+                if caps.can_diff && let Some(dpid) = diff_pane_id.clone() {
+                    chip.cursor_pointer()
+                        .hover(move |d| d.bg(c.hover))
+                        .tooltip(|window, cx| Tooltip::new("Show worktree changes").build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.execute(Command::ShowChanges(PaneRef::Id(dpid.clone())), window, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    chip.into_any_element()
+                }
+            });
+
         let telemetry = cost.map(|cost| div().flex().flex_shrink_0().items_center().h(px(24.0)).px_2().rounded_full().bg(pill_bg).child(cost));
         let island_shadow = if c.light {
             vec![
@@ -535,9 +1605,12 @@ impl Root {
                 BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.20), offset: point(px(0.0), px(1.0)), blur_radius: px(2.0), spread_radius: px(0.0), inset: false },
             ]
         };
-        let bg_chip = self.render_bg_chip(&id, c, cx);
+        let bg_chip = bg_pane_id.as_deref().and_then(|pid| self.render_bg_chip(pid, c, cx));
         let group_id = SharedString::from(format!("hdr-grp-{id}"));
         let dragging = matches!(&self.drag, Some(Drag::Pane { id: drag_id, .. }) if *drag_id == id);
+        let focus_on_drag = thread_ctx.is_some();
+        let dbl_focus_tid = (!is_renaming).then(|| thread_ctx.as_ref().map(|x| x.0.clone())).flatten();
+
         div()
             .id(SharedString::from(format!("header-{id}")))
             .group(group_id.clone())
@@ -556,53 +1629,99 @@ impl Root {
             .border_1()
             .border_color(c.edge)
             .shadow(island_shadow)
-            .when_some(pane_header_cursor(archived, dragging), |d, cursor| d.cursor(cursor))
-            .when(!archived, |d| {
+            .when_some(pane_header_cursor(archived_drag_lock, dragging), |d, cursor| d.cursor(cursor))
+            .when(!archived_drag_lock, |d| {
                 d.on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     gpui_kit::base::GlobalState::suppress_text_selection(cx);
+                    if focus_on_drag {
+                        this.update_state(cx, |s| s.focus_pane(&drag_id));
+                    }
                     this.drag = Some(Drag::Pane { id: drag_id.clone(), start: e.position, at: e.position, active: false });
                     cx.notify();
                 }))
             })
-            .when(archived, |d| {
+            .when(archived_drag_lock, |d| {
                 d.on_mouse_down(MouseButton::Left, |_, _, cx| {
                     gpui_kit::base::GlobalState::suppress_text_selection(cx);
                 })
             })
+            .when_some(dbl_focus_tid, |d, tid| {
+                d.on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    if e.click_count() >= 2 {
+                        cx.stop_propagation();
+                        this.focus_thread_from_overview(&tid, cx);
+                    }
+                }))
+            })
             .children(bar)
             // Left: Provider avatar + live status dot
             .child(
-                div().relative().size(px(30.0)).flex_shrink_0().flex().items_center().justify_center().rounded_lg()
+                div()
+                    .relative()
+                    .size(px(30.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_lg()
                     .bg(Hsla { a: if c.light { 0.14 } else { 0.20 }, ..badge_tint })
-                    .child(crate::ui::code_pickers::mark(c, &pane.provider, 14.0, 1.0))
+                    .child(crate::ui::code_pickers::mark(c, &provider, 14.0, 1.0))
                     .child(
-                        div().absolute().right(px(-3.0)).bottom(px(-3.0)).rounded_full().bg(fill).p(px(2.0))
-                            .child(div().size(px(6.0)).rounded_full().bg(status_color(status, &c))),
+                        div()
+                            .absolute()
+                            .right(px(-3.0))
+                            .bottom(px(-3.0))
+                            .rounded_full()
+                            .bg(fill)
+                            .p(px(2.0))
+                            .child(match status {
+                                AgentStatus::Working => dot_spinner(status_color(status, &c), 6.0, SharedString::from(format!("head-sp-{id}"))).into_any_element(),
+                                _ => div().size(px(6.0)).rounded_full().bg(status_color(status, &c)).into_any_element(),
+                            }),
                     ),
             )
-            // Center: Identity two-line stack (#index + title, then branch/model/alert)
+            // Center: Identity two-line stack (title + remote chip, then workspace + branch/alert)
             .child(
-                div().flex_1().min_w_0().flex().flex_col()
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
                     .when(narrow, |d| d.invisible().w(px(0.0)))
                     .child(
-                        div().flex().min_w_0().items_center().gap_1p5().line_height(px(16.0))
-                            .child(title),
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .line_height(px(16.0))
+                            .child(title)
+                            .children(remote_badge.as_deref().map(|m| machine_chip(m, c))),
                     )
                     .child(meta_row.line_height(px(14.0))),
             )
-            // Right: Live bg tasks, dev launch, telemetry pill, divider, actions
+            // Right: Live bg tasks, dev launch, diff/cost telemetry, divider, actions
             .child(
-                div().flex().flex_shrink_0().items_center().gap_1p5()
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
                     .children(bg_chip)
                     .children(url_el)
+                    .children(diff_chip)
                     .children(telemetry)
                     .when(!narrow, |d| d.child(div().w(px(1.0)).h(px(16.0)).bg(c.border)))
                     .child(
-                        div().flex().flex_shrink_0().items_center().gap(px(1.0))
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(1.0))
                             .when(!focused, |d| d.opacity(0.48).group_hover(group_id, |d| d.opacity(1.0)))
                             .child(menu_button)
                             .children(actions)
-                            .child(close),
+                            .children(close),
                     ),
             )
             .into_any_element()
@@ -785,7 +1904,7 @@ impl Root {
         let open = self.bg_popover.as_ref().is_some_and(|(p, _)| p == pane_id);
         let mut parts = Vec::new();
         if agents > 0 {
-            parts.push(format!("{agents} subagent{}", if agents == 1 { "" } else { "s" }));
+            parts.push(format!("{agents} sub-agent{}", if agents == 1 { "" } else { "s" }));
         }
         if shells > 0 {
             parts.push(format!("{shells} background shell{}", if shells == 1 { "" } else { "s" }));
@@ -1048,7 +2167,89 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{bg_log_last_line, bg_log_tail, cost_breakdown, pane_header_cursor, strip_ansi, tail_lines};
+    use super::super::home::TaskMode;
+    use super::{
+        HeaderArchiveKind, HeaderCloseKind, archive_thread_confirm_detail, bg_log_last_line,
+        bg_log_tail, close_thread_confirm_detail, cost_breakdown, pane_header_cursor, strip_ansi,
+        tail_lines, thread_header_capabilities,
+    };
+
+    #[test]
+    fn thread_header_capabilities_gate_destructive_remote_and_unopened_controls() {
+        // Local Light thread on Main with live worktree pane: close & archive require confirmation.
+        let light = thread_header_capabilities(TaskMode::Light, true, false, true, false, false, true, true, true);
+        assert!(light.can_diff);
+        assert!(light.can_note);
+        assert!(light.can_open_editor);
+        assert!(light.can_change_model);
+        assert!(light.can_rename);
+        assert!(light.can_split);
+        assert!(light.can_zoom);
+        assert_eq!(light.archive, HeaderArchiveKind::ThreadConfirm);
+        assert_eq!(light.close, HeaderCloseKind::ThreadConfirm);
+
+        // Fork orchestrator on Main (no backing pane): note/archive/model hidden, close still confirms.
+        let fork = thread_header_capabilities(TaskMode::Fork, true, false, false, false, false, true, true, false);
+        assert!(fork.can_diff);
+        assert!(!fork.can_note);
+        assert!(fork.can_open_editor);
+        assert!(!fork.can_change_model);
+        assert!(fork.can_rename);
+        assert!(fork.can_split);
+        assert!(fork.can_zoom);
+        assert_eq!(fork.archive, HeaderArchiveKind::None);
+        assert_eq!(fork.close, HeaderCloseKind::ThreadConfirm);
+
+        // Remote thread online (mirror pane attached): local-only controls hidden; archive/close confirm.
+        let remote_on = thread_header_capabilities(TaskMode::Remote, true, false, true, true, false, false, false, true);
+        assert!(!remote_on.can_diff);
+        assert!(!remote_on.can_note);
+        assert!(!remote_on.can_open_editor);
+        assert!(!remote_on.can_change_model);
+        assert!(!remote_on.can_split);
+        assert!(remote_on.can_zoom);
+        assert_eq!(remote_on.archive, HeaderArchiveKind::ThreadConfirm);
+        assert_eq!(remote_on.close, HeaderCloseKind::ThreadConfirm);
+
+        // Remote thread offline/pending (no pane yet): archive hidden too, no dead controls.
+        let remote_off = thread_header_capabilities(TaskMode::Remote, true, false, false, false, false, false, false, false);
+        assert!(!remote_off.can_diff);
+        assert!(!remote_off.can_note);
+        assert!(!remote_off.can_open_editor);
+        assert!(!remote_off.can_split);
+        assert_eq!(remote_off.archive, HeaderArchiveKind::None);
+        assert_eq!(remote_off.close, HeaderCloseKind::ThreadConfirm);
+
+        // Drilled into local sub-thread: archive/close operate on that sub-thread pane directly.
+        let sub = thread_header_capabilities(TaskMode::Fork, true, true, true, false, false, true, true, false);
+        assert!(sub.can_diff);
+        assert!(sub.can_note);
+        assert!(sub.can_open_editor);
+        assert!(!sub.can_change_model);
+        assert!(sub.can_rename);
+        assert!(sub.can_split);
+        assert_eq!(sub.archive, HeaderArchiveKind::Pane { archived: false });
+        assert_eq!(sub.close, HeaderCloseKind::Pane);
+
+        // Settled task on Main: close hidden.
+        let settled = thread_header_capabilities(TaskMode::Light, false, false, false, false, false, false, false, false);
+        assert_eq!(settled.close, HeaderCloseKind::None);
+        assert_eq!(settled.archive, HeaderArchiveKind::None);
+    }
+
+    #[test]
+    fn thread_confirmation_copy_mentions_sub_threads_and_remote_machine() {
+        assert_eq!(
+            close_thread_confirm_detail("Auth fix", 0),
+            "Close thread “Auth fix” and stop its running agents? Worktrees stay on disk."
+        );
+        assert_eq!(
+            close_thread_confirm_detail("Auth fix", 2),
+            "Close thread “Auth fix” and stop its running agents (including 2 sub-agents)? Worktrees stay on disk."
+        );
+        assert!(archive_thread_confirm_detail("Auth fix", 1, None).contains("1 sub-agent"));
+        assert!(archive_thread_confirm_detail("Auth fix", 0, Some("Studio")).contains("on Studio"));
+    }
 
     #[test]
     fn a_background_rows_output_is_the_logs_tail_as_a_terminal_shows_it() {

@@ -79,18 +79,36 @@ export interface Pane {
 
 export type TaskStage = "planning" | "running" | "checking" | "needs-you" | "ready" | "merged" | "failed" | "cancelled";
 
+export interface TaskOrchestratorState {
+  status: AgentStatus;
+  message: string | null;
+  request: PaneRequest | null;
+  reply: string | null;
+  config?: PaneConfig | null;
+  background?: BgItem[];
+  updatedAt?: number;
+}
+
 export interface HomeTask {
   id: string;
   number: number;
   goal: string;
+  /** Short title smart naming gave it, when set. Older desktops don't send it. */
+  name?: string;
   stage: TaskStage;
   /** As the desktop names it: "api", or "mac-mini/web" on another machine. */
   workspace: string;
+  /** This desktop's workspace id (light and fork tasks). Older desktops don't send it. */
+  workspaceId?: string;
   summary: string;
   /** One agent or a few, its own orchestrator, or running on another machine. */
   mode: "light" | "fork" | "remote";
   /** Its agent panes on the desktop. */
   panes: string[];
+  /** A forked task's orchestrator pane id (e.g. `home-task-<id>`). Older desktops don't send it. */
+  orchestrator?: string | null;
+  /** Live state of a forked task's orchestrator. Older desktops don't send it. */
+  orchestratorState?: TaskOrchestratorState | null;
   /** A remote task's machine (the desktop's name for it) and its orchestrator's pane id there. */
   machine: string | null;
   remotePane: string | null;
@@ -140,8 +158,10 @@ export interface Message {
   /** Short human-readable tool description (e.g. Bash/Agent `description`), used in compact rows. */
   desc?: string | null;
   ts: number | null;
-  /** Tool completion timestamp (ms epoch), when known. */
+  /** Tool completion timestamp (ms epoch), when known. Your messages: when their turn ended. */
   ended?: number | null;
+  /** Your messages: part of the turn that is still running. */
+  live?: boolean;
   /** Tools: whether the call is still running, when the session says. */
   state?: "running" | "done" | "failed";
   /** Tools: a background shell or subagent, which keeps running after its call returns. */
@@ -233,13 +253,21 @@ export interface Provider {
   name: string;
 }
 
+/** A file the phone uploaded to the pane's machine, as `send` names it. */
+export interface UploadedFile {
+  key: string;
+  name: string;
+}
+
 export type ThreadSource = "claude" | "codex" | "opencode" | "winfer" | "screen";
 
 export type PhoneMsg =
   | { t: "hello"; device: string; ua: string }
   | { t: "panes.get" }
   | { t: "thread.get"; paneId: string; limit?: number }
-  | { t: "send"; paneId: string; text: string }
+  | { t: "send"; paneId: string; text: string; files?: UploadedFile[] }
+  // A chunk of a file to attach (upload.ts); `send` then names it in `files`.
+  | { t: "upload"; paneId: string; key: string; name: string; offset: number; size: number; data: string; last: boolean }
   | { t: "approve" | "decline" | "interrupt"; paneId: string }
   | { t: "choose"; paneId: string; option: number; text?: string }
   | { t: "config.get"; paneId: string }
@@ -264,7 +292,7 @@ export type PhoneMsg =
 
 export type BrowserOp = "state" | "tabs" | "install" | "select" | "watch" | "unwatch" | "input" | "newTab" | "closeTab" | "navigate" | "history";
 export type AndroidOp = "state" | "watch" | "unwatch" | "select" | "startAvd" | "startSim" | "touch" | "scroll" | "key" | "text";
-export type FilesOp = "docs" | "list" | "read" | "write" | "comment" | "open" | "close";
+export type FilesOp = "docs" | "list" | "read" | "write" | "comment" | "open" | "close" | "download_stat" | "download_chunk";
 
 /** `panel.get`: a workspace's terminals (its side terminal first, then its terminal panes). */
 export interface PanelInfo {
@@ -337,12 +365,32 @@ export interface FileEntry {
   name: string;
   dir: boolean;
   size: number;
+  /** Last change (ms since the epoch); older desktops leave it out. */
+  modified?: number | null;
 }
 
-export type FileData =
+/** `files.call` `download_stat`: what a download is before its bytes come. */
+export interface DownloadStat {
+  name: string;
+  size: number;
+  mime: string;
+  modified?: number | null;
+}
+
+/** `files.call` `download_chunk` (`offset`, `len` ≤ 256 KB): standard base64 bytes from `offset`. */
+export interface DownloadChunk {
+  data: string;
+  offset: number;
+  size: number;
+  eof: boolean;
+}
+
+/** `readOnly`: a paired machine's file (the phone can't edit those). */
+export type FileData = (
   | { path: string; kind: "text" | "markdown"; text: string; size: number; modified: number }
   | { path: string; kind: "image"; mime: string; data: string; size: number; modified: number }
-  | { path: string; kind: "binary" | "large"; size: number; modified: number };
+  | { path: string; kind: "binary" | "large"; size: number; modified: number }
+) & { readOnly?: boolean };
 
 /** Streamed to the phone (no `id`): terminal output and panel frames. */
 export type StreamMsg =
@@ -361,7 +409,7 @@ export type DesktopMsg =
   | { t: "config"; id?: string; paneId: string; models: ModelOption[] }
   | { t: "models"; id?: string; provider: string; models: ModelOption[]; defaultModel?: string | null; defaultEffort?: string | null; defaultEfforts?: string[] }
   | { t: "usage"; id?: string; providers: UsageProvider[]; tokens?: UsageTokens | null; now: number }
-  | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown }
+  | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown; received?: number }
   | { t: "error"; id?: string; error: string }
   | StreamMsg;
 

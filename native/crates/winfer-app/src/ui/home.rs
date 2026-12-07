@@ -23,10 +23,13 @@ use crate::model::{Pane, Workspace};
 use crate::listen::Authority;
 use crate::voice::stream::{Origin, VOICE_PREFIX};
 use crate::voice::{CONDUCTOR, HomePane, home_pane, task_pane};
+use winfer_core::change_summary::{self, ChangeCard};
 use winfer_core::proactive::Level;
 use winfer_core::quota::is_quota_stop;
 use serde::{Deserialize, Serialize};
 use crate::local_tier::{saved_session, set_session};
+#[path = "home_direct.rs"]
+mod direct;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -162,6 +165,14 @@ pub struct HomeTask {
     pub model_note: String,
     pub created: u64,
     pub updated: u64,
+    /// Whether Home's conductor follows it: false for threads the user started themselves; None
+    /// only in tasks saved before this (classified once they load).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_by_home: Option<bool>,
+    /// True once the user explicitly renamed this thread locally (prevents remote title sync
+    /// from overwriting their custom name).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_name: bool,
 }
 
 impl HomeTask {
@@ -178,6 +189,9 @@ impl HomeTask {
         }
     }
 }
+
+/// Change cards kept (with their patch files).
+const MAX_CHANGE_CARDS: usize = 40;
 
 pub(super) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -370,11 +384,15 @@ pub fn remote_pane_open(t: &HomeTask, mirror: Option<&Mirror>, starting: bool) -
 }
 
 /// The tasks Home's panel lists (and the phones): open ones first (newest first), then the done
-/// ones that still have something to clean up.
+/// ones that still have something to clean up. Capped at 12 cards, except any task that still
+/// lists a live pane is kept past the cap so headless sub-threads stay reachable.
 pub fn listed_tasks(tasks: &[HomeTask]) -> Vec<&HomeTask> {
     let mut list: Vec<&HomeTask> = tasks.iter().collect();
     list.sort_by_key(|t| (!t.stage.open(), std::cmp::Reverse(t.updated)));
-    list.truncate(12);
+    if list.len() > 12 {
+        let tail = list.split_off(12);
+        list.extend(tail.into_iter().filter(|t| !t.panes.is_empty()));
+    }
     list
 }
 
@@ -388,8 +406,28 @@ pub fn free_number(tasks: &[HomeTask]) -> u32 {
     n
 }
 
+/// What a task's first agent gets besides the prompt (the welcome screen's attachments and mode).
+#[derive(Default)]
+pub(super) struct FirstMessage {
+    pub attachments: Vec<crate::code::state::Attachment>,
+    /// A winfer code mode id.
+    pub mode: Option<String>,
+}
+
+/// A short one-line goal from a prompt: its first non-empty line, cut at a word boundary.
+pub(super) fn goal_from_prompt(prompt: &str) -> String {
+    const MAX: usize = 80;
+    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    if line.chars().count() <= MAX {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(MAX).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    format!("{}…", cut.trim_end_matches([',', '.', ';', ':']))
+}
+
 /// Numbers are reused, so a task's id carries more than its number.
-fn new_task_id(number: u32) -> String {
+pub(super) fn new_task_id(number: u32) -> String {
     crate::model::new_id(&format!("t{number}"))
 }
 
@@ -430,9 +468,14 @@ pub(super) struct Home {
     /// Forked tasks' orchestrators on this machine, by task id.
     forks: HashMap<String, Orch>,
     pub tasks: Vec<HomeTask>,
+    /// The "what changed" cards in the conductor's chat, oldest first (kept as `home.changes`).
+    pub(super) changes: Vec<ChangeCard>,
     pub(super) loaded: bool,
     /// The thread the Home chat shows: None for the conductor, else the task drilled into.
     pub thread: Option<String>,
+    /// The focused thread as last seen: (task, still open then, its workspace), to tell it
+    /// closing from the user leaving it.
+    pub(super) watch: Option<(String, bool, Option<String>)>,
     /// The task card whose × turned into "Remove agents | Keep agents".
     pub closing_card: Option<String>,
     /// The open picker of a task's threads.
@@ -456,7 +499,7 @@ pub(super) struct Home {
     /// When the conductor last changed (ms), for the phones' list.
     pub touched_ms: u64,
     /// A task whose orchestrator was asked to start on a paired machine, waiting to see it there.
-    pending_remote: HashMap<String, Instant>,
+    pub(super) pending_remote: HashMap<String, Instant>,
     /// Tool calls sent to paired machines for remote tasks: request id → task id.
     remote_calls: HashMap<String, String>,
     /// Panes on paired machines the conductor started or messaged.
@@ -465,6 +508,8 @@ pub(super) struct Home {
     poked: HashMap<String, Instant>,
     /// Forked tasks whose orchestrator stopped with an error, until it starts again.
     failed_forks: HashSet<String>,
+    /// Panes of threads the user started themselves, also closed ones (kept in `home.direct`).
+    direct: Vec<String>,
     /// Agents stopped at a quota: for how many ticks (told to their orchestrator once).
     stops: HashMap<String, u8>,
     /// What the cards showed at the last tick, to repaint when it changes.
@@ -480,6 +525,8 @@ struct Orch {
     /// Approvals and questions already answered.
     handled: HashSet<String>,
     /// The tool it's running, for the voice HUD and the task card.
+    /// Whether its turn ran when last seen.
+    busy: bool,
     step: Option<String>,
     /// The session its process had last, to notice the user starting a new chat.
     session: Option<String>,
@@ -650,11 +697,9 @@ pub fn home_tools(conductor: bool, agent: Option<&str>) -> Vec<Value> {
     tools
 }
 
-/// Pane ids in the order agents number them: tiled, then archived.
+/// Pane ids in the order agents number them: tiled, then headless, then archived.
 pub(super) fn numbered(ws: &Workspace) -> Vec<String> {
-    let mut ids = ws.layout.as_ref().map(leaves).unwrap_or_default();
-    ids.extend(ws.panes.iter().filter(|p| p.archived).map(|p| p.id.clone()));
-    ids
+    ws.ordered_pane_ids()
 }
 
 /// Lowercase words (3+ letters/digits) of a text, minus filler words, sorted and unique.
@@ -739,7 +784,51 @@ pub(super) fn home_settings(s: &AppState) -> HomeSettings {
     }
 }
 
+/// Headless panes that are not listed by any task still on Home (open or settled) and are not
+/// under a live remote task orchestrator pane in their workspace: must be popped back out so they
+/// never become unreachable when a task card is dropped or detached.
+pub(super) fn orphan_headless_panes(workspaces: &[Workspace], tasks: &[HomeTask]) -> Vec<String> {
+    let mut out = Vec::new();
+    for ws in workspaces {
+        let has_remote_task_orch = ws.panes.iter().any(|o| {
+            !o.archived
+                && !o.headless
+                && o.provider != "shell"
+                && (o.custom_title.as_deref().is_some_and(crate::model::is_task_title)
+                    || o.orchestrator_title.as_deref().is_some_and(crate::model::is_task_title))
+        });
+        for p in &ws.panes {
+            if !p.headless || p.archived || p.remote.is_some() {
+                continue;
+            }
+            if super::home_nav::owning_task(tasks, &p.id, None).is_some() {
+                continue;
+            }
+            if has_remote_task_orch {
+                continue;
+            }
+            out.push(p.id.clone());
+        }
+    }
+    out
+}
+
 impl Root {
+    /// Pops out any headless pane whose owning task is gone or closed so it never becomes unreachable.
+    pub(super) fn reconcile_orphan_headless(&mut self, cx: &mut Context<Self>) {
+        if !self.home.loaded {
+            return;
+        }
+        let orphans = orphan_headless_panes(&self.state.read(cx).workspaces, &self.home.tasks);
+        if orphans.is_empty() {
+            return;
+        }
+        self.update_state(cx, |s| {
+            for id in &orphans {
+                s.pop_out(id);
+            }
+        });
+    }
     // ---- tasks: load, save ----
 
     /// Reads the tasks from the saved state, once it's loaded.
@@ -751,6 +840,17 @@ impl Root {
         let s = self.state.read(cx);
         self.home.tasks = s.rest.get("home").and_then(|h| serde_json::from_value(h["tasks"].clone()).ok()).unwrap_or_default();
         self.home.models = s.rest.get("home").and_then(|h| serde_json::from_value(h["models"].clone()).ok()).unwrap_or_default();
+        self.home.changes = s.rest.get("home").and_then(|h| serde_json::from_value(h["changes"].clone()).ok()).unwrap_or_default();
+        self.home.direct = s.rest.get("home").and_then(|h| serde_json::from_value(h["direct"].clone()).ok()).unwrap_or_default();
+        let mut classified = Vec::new();
+        for t in self.home.tasks.iter_mut().filter(|t| t.managed_by_home.is_none()) {
+            let briefed: Vec<bool> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| p.task_goal.is_some() || p.orchestrator_title.is_some()).collect();
+            let managed = direct::legacy_managed(t, &briefed);
+            t.managed_by_home = Some(managed);
+            if !managed {
+                classified.extend(t.panes.clone());
+            }
+        }
         // Panes that closed while winfer was off.
         let live: HashSet<String> = s.workspaces.iter().flat_map(|w| w.panes.iter().map(|p| p.id.clone())).collect();
         for t in &mut self.home.tasks {
@@ -760,7 +860,11 @@ impl Root {
         if s.view() == View::Home || home_settings(s).open_on_launch {
             self.home.left_at = None;
         }
+        for p in classified {
+            self.note_direct_pane(&p);
+        }
         self.settle_home_tasks(cx);
+        self.reconcile_orphan_headless(cx);
     }
 
     // ---- tasks: finishing ----
@@ -805,6 +909,7 @@ impl Root {
         }
         if changed || !gone.is_empty() {
             self.save_home(cx);
+            self.reconcile_orphan_headless(cx);
             cx.notify();
         }
     }
@@ -835,13 +940,19 @@ impl Root {
     }
 
     pub(super) fn save_home(&mut self, cx: &mut Context<Self>) {
+        // Never overwrite persisted tasks on disk before `load_home` has hydrated `self.home.tasks`.
+        if !self.home.loaded {
+            return;
+        }
         let tasks = serde_json::to_value(&self.home.tasks).unwrap_or_default();
+        let direct = serde_json::to_value(&self.home.direct).unwrap_or_default();
         self.update_state(cx, |s| {
             let entry = s.rest.entry("home".to_string()).or_insert_with(|| json!({}));
             if !entry.is_object() {
                 *entry = json!({});
             }
             entry["tasks"] = tasks;
+            entry["direct"] = direct;
         });
         self.mobile_home_status(cx);
     }
@@ -859,7 +970,7 @@ impl Root {
         self.home.tasks.iter().find(|t| t.id == id)
     }
 
-    fn task_mut(&mut self, id: &str) -> Option<&mut HomeTask> {
+    pub(super) fn task_mut(&mut self, id: &str) -> Option<&mut HomeTask> {
         self.home.tasks.iter_mut().find(|t| t.id == id)
     }
 
@@ -881,10 +992,87 @@ impl Root {
         if changed {
             t.updated = now_secs();
             self.save_home(cx);
+            if stage == Some(Stage::Ready) {
+                // Before settling: a task with nothing left to merge is removed there.
+                self.post_change_card(id, None, cx);
+            }
             self.settle_home_tasks(cx);
             cx.notify();
         }
         changed
+    }
+
+    /// Adds a "what changed" card for the task's worktrees to the conductor's chat, once git (off
+    /// the UI thread) found changes. `anchor`: the event it follows; None: the latest message.
+    fn post_change_card(&mut self, task_id: &str, anchor: Option<String>, cx: &mut Context<Self>) {
+        let anchor = anchor.or_else(|| {
+            let items = &self.home.conductor.as_ref()?.model.read(cx).state.items;
+            items.iter().rev().find_map(|i| match i {
+                Item::User { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        });
+        let (Some(anchor), Some(t)) = (anchor, self.task(task_id).filter(|t| t.managed())) else { return };
+        let s = self.state.read(cx);
+        let live: Vec<_> = t.panes.iter().filter_map(|p| s.pane(p)).filter(|p| p.remote.is_none()).filter_map(|p| p.worktree.as_ref()).collect();
+        let mut worktrees: Vec<(String, Option<String>)> = Vec::new();
+        for path in live.iter().map(|w| &w.path).chain(&t.worktrees) {
+            if !worktrees.iter().any(|(p, _)| p == path) {
+                let base = s.workspaces.iter().flat_map(|w| &w.panes).filter_map(|p| p.worktree.as_ref()).find(|w| w.path == *path).map(|w| w.base.clone());
+                worktrees.push((path.clone(), base));
+            }
+        }
+        if worktrees.is_empty() {
+            return;
+        }
+        let title = if t.name.is_empty() {
+            let g = super::home_nav::one_line(&t.goal);
+            if g.is_empty() { t.title() } else { g }
+        } else {
+            t.name.clone()
+        };
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let mut card = ChangeCard { id: format!("{}-{ms}", t.id), anchor, task_id: t.id.clone(), task: t.number, title: title.chars().take(120).collect(), ..Default::default() };
+        let dir = crate::backend::app().path().app_data_dir().ok().map(|d| d.join("change-diffs"));
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async move {
+                let (summary, patch) = change_summary::summarize(&worktrees)?;
+                card.summary = summary;
+                card.patch = dir.and_then(|dir| {
+                    let file = dir.join(format!("task-{}-{ms}.diff", card.task));
+                    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, patch)).ok()?;
+                    Some(file.to_string_lossy().into_owned())
+                });
+                Some(card)
+            });
+            if let Some(card) = found.await {
+                let _ = this.update(cx, |this, cx| this.add_change_card(card, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The same changes reported again (finished, then ready) move the card down instead; a task
+    /// reporting again right after its own card (no other card, no typed message between) updates it.
+    fn add_change_card(&mut self, card: ChangeCard, cx: &mut Context<Self>) {
+        let items: Vec<Item> = self.home.conductor.as_ref().map(|o| o.model.read(cx).state.items.clone()).unwrap_or_default();
+        let mut dropped = merge_change_card(&mut self.home.changes, card, &|old| typed_after_anchor(&items, &old.anchor));
+        let over = self.home.changes.len().saturating_sub(MAX_CHANGE_CARDS);
+        dropped.extend(self.home.changes.drain(..over));
+        for patch in dropped.into_iter().filter_map(|c| c.patch) {
+            let _ = std::fs::remove_file(patch);
+        }
+        let changes = serde_json::to_value(&self.home.changes).unwrap_or_default();
+        self.update_state(cx, |s| {
+            let entry = s.rest.entry("home".to_string()).or_insert_with(|| json!({}));
+            if entry.is_object() {
+                entry["changes"] = changes;
+            }
+        });
+        if let Some(view) = self.home.views.get(CONDUCTOR) {
+            view.update(cx, |v, cx| v.set_changes(&self.home.changes, cx));
+        }
+        cx.notify();
     }
 
     // ---- orchestrator sessions ----
@@ -899,7 +1087,7 @@ impl Root {
     /// Agent panes Home's orchestrators follow (they tell the user themselves, through the task).
     pub(super) fn orchestrated_panes(&self) -> HashSet<String> {
         let orchs = self.home.conductor.iter().chain(self.home.forks.values());
-        orchs.flat_map(|o| o.owned.keys().cloned()).chain(self.home.tasks.iter().flat_map(|t| t.panes.iter().cloned())).collect()
+        orchs.flat_map(|o| o.owned.keys().cloned()).chain(direct::reported_panes(&self.home.tasks)).collect()
     }
 
     fn orch_mut(&mut self, pane_id: &str) -> Option<&mut Orch> {
@@ -950,7 +1138,7 @@ impl Root {
                 CodeEvent::Switched { from, to } => this.on_code_switched(&turn, from, to, cx),
             }),
         ];
-        let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, session: None, local, told: None, _subscriptions: subscriptions };
+        let orch = Orch { model: model.clone(), queue: Vec::new(), owned: HashMap::new(), handled: HashSet::new(), step: None, busy: false, session: None, local, told: None, _subscriptions: subscriptions };
         match home_pane(pane_id) {
             Some(HomePane::Task(t)) => {
                 self.home.failed_forks.remove(t);
@@ -984,8 +1172,7 @@ impl Root {
         let model = self.start_orch(CONDUCTOR, cwd, String::new(), chosen, CONDUCTOR_ROLE, resume, cx)?;
         self.sync_home_mentions(cx);
         // Its light tasks' agents: it hears of them again.
-        let panes: Vec<String> = self.home.tasks.iter().filter(|t| t.mode == TaskMode::Light && t.stage.open()).flat_map(|t| t.panes.clone()).collect();
-        for p in panes {
+        for p in direct::conductor_panes(&self.home.tasks) {
             self.home_owns(CONDUCTOR, &p, cx);
         }
         Ok(model)
@@ -1034,6 +1221,7 @@ impl Root {
         for task in forks {
             self.stop_fork(&task, cx);
         }
+        self.thread_ui.lazy_fork_errors.clear();
     }
 
     fn close_conductor(&mut self, cx: &mut Context<Self>) {
@@ -1047,7 +1235,7 @@ impl Root {
         cx.notify();
     }
 
-    fn stop_fork(&mut self, task_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn stop_fork(&mut self, task_id: &str, cx: &mut Context<Self>) {
         let pane = task_pane(task_id);
         if self.home.forks.remove(task_id).is_some() {
             terminal::close(&pane);
@@ -1057,6 +1245,7 @@ impl Root {
         if self.home.thread.as_deref() == Some(task_id) {
             self.home.thread = None;
         }
+        self.mobile_home_status(cx);
         cx.notify();
     }
 
@@ -1122,9 +1311,21 @@ impl Root {
         o.model.read(cx).state.busy.then(|| o.step.clone().unwrap_or_else(|| "thinking".into()))
     }
 
-    /// Whether the user sees `pane_id`'s chat right now.
+    /// Whether the user sees `pane_id`'s chat right now (in Home or in an Overview thread tile).
     fn home_thread_on_screen(&self, pane_id: &str, cx: &App) -> bool {
-        !self.main_window_hidden() && self.state.read(cx).view() == View::Home && status::window_focused() && self.home_thread_pane() == pane_id
+        if self.main_window_hidden() || !status::window_focused() {
+            return false;
+        }
+        match self.state.read(cx).view() {
+            View::Home => self.home_thread_pane() == pane_id,
+            View::Overview => match home_pane(pane_id) {
+                Some(HomePane::Task(tid)) => {
+                    self.task(tid).is_some_and(|t| t.stage.open()) && !self.thread_ui.tile_drill.contains_key(tid)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// The Home session on screen: the conductor or a fork's orchestrator (a task's agent pane
@@ -1188,6 +1389,11 @@ impl Root {
         if step_changed {
             o.step = step;
         }
+        // A turn starting or ending shows on its task's row, with or without a step.
+        let busy = o.model.read(cx).state.busy;
+        if std::mem::replace(&mut o.busy, busy) != busy {
+            cx.notify();
+        }
         if asked && !on_screen {
             let text = if pane_id == CONDUCTOR { "Home's orchestrator has a question for you." } else { "I have a question for you." };
             self.orchestrator_says(pane_id, text, cx);
@@ -1201,7 +1407,7 @@ impl Root {
             }
             self.mobile_home_changed(cx);
         } else {
-            self.mobile_home_asking(pane_id, cx);
+            self.mobile_orch_changed(pane_id, cx);
         }
         if step_changed {
             cx.notify();
@@ -1281,6 +1487,11 @@ impl Root {
         let stage = text.trim().strip_prefix("Stage:").and_then(|r| Stage::parse(r.split(['.', '\n', ',']).next().unwrap_or_default()));
         let first: String = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("Stage:")).unwrap_or_default().chars().take(200).collect();
         self.set_task(task_id, stage, (!first.is_empty()).then_some(first.as_str()), cx);
+        // The user's own thread: they hear of it, Home doesn't.
+        if !task.managed() {
+            self.spoken_task_report(&task, text, cx);
+            return;
+        }
         let note = HomeEvent::report(&task.title(), &task.workspace, &text.chars().take(MAX_SPOKEN).collect::<String>()).raw;
         // Home's conductor answers it (and that is spoken); the rewrite only when it can't.
         let home_answers = self.home.conductor.is_some() || self.conductor(cx).is_ok();
@@ -1367,6 +1578,9 @@ impl Root {
         let (status, hidden) = self.state.read(cx).pane(pane_id).map_or((AgentStatus::Idle, false), |p| (p.status, p.local_only));
         // Its answers would go into a cloud orchestrator's chat.
         if hidden && !self.orch(orch_pane).is_some_and(|o| o.local) {
+            return;
+        }
+        if orch_pane == CONDUCTOR && self.is_users_pane(pane_id) {
             return;
         }
         if let Some(o) = self.orch_mut(orch_pane) {
@@ -1488,6 +1702,19 @@ impl Root {
         if !Shown::Stage(t.stage).spins() {
             return Shown::Stage(t.stage);
         }
+        let units = self.task_units(t, cx);
+        let starting = self.home.pending_remote.get(&t.id).is_some_and(|at| at.elapsed() <= Duration::from_secs(120));
+        let poked = self.home.poked.get(&t.id).is_some_and(|at| at.elapsed() < STARTUP_GRACE);
+        shown_stage(t.stage, &units, starting || poked)
+    }
+
+    /// Whether anything of a task works right now (its orchestrator too), whatever its stage says.
+    pub(super) fn task_working(&self, t: &HomeTask, cx: &App) -> bool {
+        self.task_units(t, cx).contains(&Activity::Working)
+    }
+
+    /// What each of a task's agents and its orchestrator are doing now.
+    fn task_units(&self, t: &HomeTask, cx: &App) -> Vec<Activity> {
         let s = self.state.read(cx);
         let mut units: Vec<Activity> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| self.agent_activity(p, cx)).collect();
         match t.mode {
@@ -1509,9 +1736,7 @@ impl Root {
                 }));
             }
         }
-        let starting = self.home.pending_remote.get(&t.id).is_some_and(|at| at.elapsed() <= Duration::from_secs(120));
-        let poked = self.home.poked.get(&t.id).is_some_and(|at| at.elapsed() < STARTUP_GRACE);
-        shown_stage(t.stage, &units, starting || poked)
+        units
     }
 
     /// What the agent in `pane_id` (a pane here, or a Home orchestrator) is doing; None when
@@ -1570,6 +1795,8 @@ impl Root {
         };
         o.owned.retain(|id, _| s.pane(id).is_some());
         let mut events = Vec::new();
+        // Light tasks whose agent just finished, with the event that says so.
+        let mut finished_light: Vec<(String, String)> = Vec::new();
         for (id, watch) in o.owned.iter_mut() {
             let Some(pane) = s.pane(id) else { continue };
             let Some(what) = watch.tick(pane.status) else { continue };
@@ -1581,7 +1808,16 @@ impl Root {
             let place = if conductor { address(ws, id) } else { format!("pane {}", numbered(ws).iter().position(|p| p == id).map_or(0, |n| n + 1)) };
             let task = conductor.then(|| tasks.iter().find(|t| t.panes.contains(id))).flatten();
             let message = questions.get(id).or_else(|| s.status_messages.get(id)).map(String::as_str);
-            events.push(pane_event(task, &place, &s.provider_name(&pane.provider), pane.worktree.as_ref().map(|t| t.branch.as_str()), what, message));
+            let event = pane_event(task, &place, &s.provider_name(&pane.provider), pane.worktree.as_ref().map(|t| t.branch.as_str()), what, message);
+            if what == "finished"
+                && let Some(t) = task.filter(|t| t.mode == TaskMode::Light)
+            {
+                finished_light.push((t.id.clone(), event.clone()));
+            }
+            events.push(event);
+        }
+        for (task, event) in finished_light {
+            self.post_change_card(&task, Some(event), cx);
         }
         events
     }
@@ -1596,7 +1832,9 @@ impl Root {
             units.extend(o.owned.keys().map(|id| (id.clone(), CONDUCTOR.to_string())));
         }
         for (task, o) in &self.home.forks {
-            units.push((task_pane(task), CONDUCTOR.to_string()));
+            if self.task(task).is_some_and(HomeTask::managed) {
+                units.push((task_pane(task), CONDUCTOR.to_string()));
+            }
             units.extend(o.owned.keys().map(|id| (id.clone(), task_pane(task))));
         }
         self.home.stops.retain(|id, _| units.iter().any(|(u, _)| u == id));
@@ -1637,22 +1875,26 @@ impl Root {
             let mine = HomeEvent::quota(None, &local, &what).raw;
             let home = HomeEvent::quota(task.as_deref(), &global, &format!("{what} {note}")).raw;
             self.queue_for(&task_pane(&fork), mine, cx);
-            self.queue_for(CONDUCTOR, home, cx);
+            if self.task(&fork).is_some_and(HomeTask::managed) {
+                self.queue_for(CONDUCTOR, home, cx);
+            }
         }
     }
 
     /// Light tasks' cards follow their agent: running while it works, needs-you when it asks.
-    /// (Checking and ready are the conductor's call, through update_task.)
+    /// (Checking and ready are the conductor's call, through update_task, except in the user's
+    /// own threads.)
     fn tick_light_stages(&mut self, cx: &mut Context<Self>) {
         let s = self.state.read(cx);
         let updates: Vec<(String, Stage)> = self
             .home
             .tasks
             .iter()
-            .filter(|t| t.mode == TaskMode::Light && t.stage.open() && t.stage != Stage::Ready)
+            .filter(|t| t.mode == TaskMode::Light && t.stage.open() && (t.stage != Stage::Ready || !t.managed()))
             .filter_map(|t| {
                 let statuses: Vec<AgentStatus> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| p.status).collect();
-                light_stage(t.stage, &statuses).map(|next| (t.id.clone(), next))
+                let next = if t.managed() { light_stage(t.stage, &statuses) } else { direct::direct_stage(t.stage, &statuses) };
+                next.map(|next| (t.id.clone(), next))
             })
             .collect();
         for (id, stage) in updates {
@@ -1696,6 +1938,10 @@ impl Root {
             let Some(what) = what else { continue };
             match what {
                 "finished" => {
+                    // Nobody checks the user's own thread: done is ready.
+                    if !task.managed() {
+                        self.set_task(&task.id, Some(Stage::Ready), None, cx);
+                    }
                     let report = pane.reply.clone().or(pane.message.clone()).unwrap_or_default();
                     if report.trim().is_empty() || report.trim().trim_end_matches('.').eq_ignore_ascii_case(SILENT) {
                         continue;
@@ -1708,7 +1954,9 @@ impl Root {
                     let name = crate::connect::peer_name(&peer).unwrap_or_else(|| "the other machine".into());
                     let detail = pane.request_text.clone().or(pane.message.clone());
                     let event = pane_event(Some(&task), &format!("its orchestrator on {name}"), "winfer", None, other, detail.as_deref());
-                    self.queue_for(CONDUCTOR, event, cx);
+                    if task.managed() {
+                        self.queue_for(CONDUCTOR, event, cx);
+                    }
                 }
             }
         }
@@ -1750,7 +1998,7 @@ impl Root {
             text
         };
         let mut out: Vec<Mention> = Vec::new();
-        for w in s.workspaces.iter().filter(|w| w.remote.is_none()) {
+        for w in s.workspaces.iter().filter(|w| w.is_user_workspace()) {
             let count = agents(&mut w.panes.iter().filter(|p| !p.archived && p.provider != "shell").map(|p| p.status));
             let open = self.home.tasks.iter().filter(|t| t.stage.open() && t.workspace_id.as_deref() == Some(w.id.as_str())).map(HomeTask::title).collect::<Vec<_>>();
             let tasks = if open.is_empty() { String::new() } else { format!("; open: {}", open.join(", ")) };
@@ -2071,7 +2319,7 @@ impl Root {
         };
         let me = crate::connect::get().map(|c| c.status().name).filter(|n| !n.is_empty()).unwrap_or_else(|| "this machine".into());
         let mut out = vec![format!("{me} (this machine):")];
-        for w in s.workspaces.iter().filter(|w| w.remote.is_none()) {
+        for w in s.workspaces.iter().filter(|w| w.is_user_workspace()) {
             let active = if w.id == s.active_workspace_id { " · the user is in it" } else { "" };
             out.push(format!("- {} · {} · {}{active}", w.name, w.root_dir, count(&mut w.panes.iter().filter(|p| !p.archived).map(|p| p.status))));
         }
@@ -2114,8 +2362,8 @@ impl Root {
         if away.is_some_and(|a| a.elapsed() < Duration::from_secs(20 * 60)) {
             return;
         }
-        let waiting = s.workspaces.iter().flat_map(|w| &w.panes).filter(|p| p.status == AgentStatus::NeedsInput).count();
-        let open_tasks = self.home.tasks.iter().filter(|t| t.stage.open()).count();
+        let waiting = s.workspaces.iter().flat_map(|w| &w.panes).filter(|p| p.status == AgentStatus::NeedsInput && !self.is_users_pane(&p.id)).count();
+        let open_tasks = self.home.tasks.iter().filter(|t| t.stage.open() && t.managed()).count();
         let reviews = self.review.reviews.len();
         if waiting + open_tasks + reviews == 0 {
             return;
@@ -2240,9 +2488,20 @@ impl Root {
             "start_task" if conductor => self.start_task(a, cx),
             "list_models" => Ok(self.models_text(pane_id, cx)),
             "failover_agent" => self.tool_failover(pane_id, a, cx),
-            "set_task_model" => pick(self).and_then(|t| self.set_task_model(&t, a, conductor, cx)),
-            "fork_task" if conductor => pick(self).and_then(|t| self.fork_task(&t.id, a["context"].as_str().unwrap_or_default(), cx)),
-            "task_say" if conductor => pick(self).and_then(|t| self.task_say(&t, a["text"].as_str().unwrap_or_default(), cx)),
+            "set_task_model" => pick(self).and_then(|t| {
+                if conductor {
+                    self.conductor_takes(&t.id, cx)?;
+                }
+                self.set_task_model(&t, a, conductor, cx)
+            }),
+            "fork_task" if conductor => pick(self).and_then(|t| {
+                self.conductor_takes(&t.id, cx)?;
+                self.fork_task(&t.id, a["context"].as_str().unwrap_or_default(), cx)
+            }),
+            "task_say" if conductor => pick(self).and_then(|t| {
+                self.conductor_takes(&t.id, cx)?;
+                self.task_say(&t, a["text"].as_str().unwrap_or_default(), cx)
+            }),
             "close_task" if conductor => pick(self).map(|t| {
                 let stage = if a["stage"] == "cancelled" { Stage::Cancelled } else { Stage::Merged };
                 self.close_task(&t.id, stage, cx);
@@ -2266,13 +2525,15 @@ impl Root {
         self.settle_home_tasks(cx);
         // Merged or cancelled: its idle agents close and their landed worktrees go.
         self.cleanup_worktrees(cx);
+        self.reconcile_orphan_headless(cx);
     }
 
     /// Closes a task from its menu (cancelled). `keep_agents`: its agents stay as agents of no
     /// task (the sidebar lists them under "Other agents", and closing it doesn't tidy them away);
     /// else their panes close too. Their worktrees stay either way, uncommitted work included.
     pub(super) fn close_task_with(&mut self, id: &str, keep_agents: bool, cx: &mut Context<Self>) {
-        let panes = self.task(id).map(|t| t.panes.clone()).unwrap_or_default();
+        let task_snapshot = self.task(id).cloned();
+        let panes = task_snapshot.as_ref().map(|t| t.panes.clone()).unwrap_or_default();
         if keep_agents {
             // Out of the task first: cleanup only closes a finished task's own agents.
             if let Some(t) = self.task_mut(id) {
@@ -2287,13 +2548,46 @@ impl Root {
                 }
             }
             self.save_home(cx);
+            self.reconcile_orphan_headless(cx);
         } else {
-            let local: Vec<String> = {
+            let (local, remote_stubs): (Vec<String>, Vec<(String, String, String)>) = {
                 let s = self.state.read(cx);
-                panes.into_iter().filter(|p| s.pane(p).is_some_and(|p| p.remote.is_none())).collect()
+                let mut local = Vec::new();
+                let mut remote_stubs = Vec::new();
+                for p in &panes {
+                    if let Some(pane) = s.pane(p) {
+                        if let Some(r) = &pane.remote {
+                            remote_stubs.push((pane.id.clone(), r.peer.clone(), r.pane.clone()));
+                        } else {
+                            local.push(pane.id.clone());
+                        }
+                    }
+                }
+                if let Some(t) = &task_snapshot
+                    && t.mode == TaskMode::Remote
+                    && let (Some(peer), Some(rpane)) = (t.machine.as_deref(), t.remote_pane.as_deref())
+                    && !remote_stubs.iter().any(|(_, pr, rp)| pr == peer && rp == rpane)
+                {
+                    let stub_id = s
+                        .all_panes()
+                        .find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == rpane))
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default();
+                    remote_stubs.push((stub_id, peer.to_string(), rpane.to_string()));
+                }
+                (local, remote_stubs)
             };
             for p in local {
                 self.close_pane(&p, cx);
+            }
+            for (stub_id, peer, rpane) in remote_stubs {
+                self.connect.dismissed.insert((peer.clone(), rpane.clone()));
+                if crate::connect::get().is_some_and(|c| c.is_up(&peer)) {
+                    self.remote_action(&peer, &rpane, "pane.close", None, cx);
+                }
+                if !stub_id.is_empty() {
+                    self.close_pane(&stub_id, cx);
+                }
             }
         }
         cx.notify();
@@ -2329,7 +2623,9 @@ impl Root {
                 if !agents.is_empty() {
                     line.push_str(&format!(" · agents: {}", agents.join(", ")));
                 }
-                if t.stage.open() {
+                if !t.managed() {
+                    line.push_str(" · the user's own thread: you don't follow it; act on it only if they ask");
+                } else if t.stage.open() {
                     let statuses: Vec<&str> = t.panes.iter().filter_map(|p| s.pane(p)).map(|p| super::agent_api::status_name(p.status)).collect();
                     if let Some(note) = reuse_note(&statuses) {
                         line.push_str(&format!(" · {note}"));
@@ -2365,7 +2661,7 @@ impl Root {
         {
             self.check_model(m, effort.as_deref(), cx)?;
         }
-        let mut task = HomeTask { id: new_task_id(number), number, goal: goal.clone(), agent: agent.clone(), model: model.clone(), effort: effort.clone(), model_note: text("reason").unwrap_or_default(), created: now_secs(), updated: now_secs(), ..Default::default() };
+        let mut task = HomeTask { id: new_task_id(number), number, goal: goal.clone(), agent: agent.clone(), model: model.clone(), effort: effort.clone(), model_note: text("reason").unwrap_or_default(), created: now_secs(), updated: now_secs(), managed_by_home: Some(true), ..Default::default() };
         let place = self.find_workspace(target, cx)?;
         if a["new"] != true {
             let ws_name = match &place {
@@ -2377,7 +2673,7 @@ impl Root {
                 .home
                 .tasks
                 .iter()
-                .filter(|t| t.stage.open() && t.workspace == ws_name && topics_overlap(&goal, &format!("{} {}", t.goal, t.summary)))
+                .filter(|t| t.managed() && t.stage.open() && t.workspace == ws_name && topics_overlap(&goal, &format!("{} {}", t.goal, t.summary)))
                 .map(|t| {
                     let idle = t
                         .panes
@@ -2414,12 +2710,7 @@ impl Root {
                     if prompt.is_empty() {
                         return Err("A light task needs the agent's prompt.".into());
                     }
-                    task.mode = TaskMode::Light;
-                    task.stage = Stage::Running;
-                    let pane = self.spawn_for_task(&ws_id, provider, &prompt, a["worktree"].as_bool().or(Some(true)), model.as_deref(), effort.as_deref(), text("agent_name"), &task, cx)?;
-                    task.panes.push(pane.clone());
-                    self.add_task(task.clone(), cx);
-                    self.home_owns(CONDUCTOR, &pane, cx);
+                    let pane = self.begin_light_task(&ws_id, &name, &mut task, provider, &prompt, a["worktree"].as_bool().or(Some(true)), text("agent_name"), FirstMessage::default(), cx)?;
                     let s = self.state.read(cx);
                     let at = s.workspaces.iter().find(|w| w.id == ws_id).map_or_else(String::new, |w| address(w, &pane));
                     format!("{} started: {} as {at}. You follow it; keep its stage current with update_task.", task.title(), s.provider_name(provider))
@@ -2459,11 +2750,103 @@ impl Root {
         Ok(reply)
     }
 
+    /// Registers a light task (one agent, in its own worktree unless `worktree` says otherwise) on
+    /// Home and starts that agent in `ws_id`; the pane's id. Home's start_task and the user's own
+    /// threads both start here; the conductor follows only the former.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin_light_task(&mut self, ws_id: &str, ws_name: &str, task: &mut HomeTask, provider: &str, prompt: &str, worktree: Option<bool>, name: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<String, String> {
+        task.workspace = ws_name.to_string();
+        task.workspace_id = Some(ws_id.to_string());
+        task.mode = TaskMode::Light;
+        task.stage = Stage::Running;
+        let (model, effort) = (task.model.clone(), task.effort.clone());
+        let pane = self.spawn_for_task(ws_id, provider, prompt, worktree, model.as_deref(), effort.as_deref(), name, first, task, cx)?;
+        task.panes.push(pane.clone());
+        if !task.managed() {
+            self.note_direct_pane(&pane);
+        }
+        self.add_task(task.clone(), cx);
+        self.home_owns(CONDUCTOR, &pane, cx);
+        Ok(pane)
+    }
+
+    /// A new light Home task for a prompt typed on the welcome screen or the New Thread dialog:
+    /// never matches or reuses an open task. Returns the task and its pane.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_direct_light_task(&mut self, ws_id: &str, ws_name: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<String>, effort: Option<String>, first: FirstMessage, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
+        self.load_home(cx);
+        let number = free_number(&self.home.tasks);
+        let mut task = HomeTask { id: new_task_id(number), number, goal: goal_from_prompt(prompt), agent: Some(provider.to_string()), model, effort, created: now_secs(), updated: now_secs(), managed_by_home: Some(false), ..Default::default() };
+        let pane = self.begin_light_task(ws_id, ws_name, &mut task, provider, prompt, worktree, None, first, cx)?;
+        crate::telemetry::home_task_started("light", Some(provider), task.model.as_deref());
+        Ok((task, pane))
+    }
+
+    /// A new remote Home task started directly from Welcome, New Thread, or remote workspace `+`
+    /// on a paired machine: honors the user's selected provider, model, effort, worktree, and plain
+    /// prompt (never forces `"role": "task"`, orchestrator model, or `fork_brief` wrapping).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_direct_remote_task(
+        &mut self,
+        peer: &str,
+        machine: &str,
+        workspace: &str,
+        provider: &str,
+        prompt: &str,
+        worktree: Option<bool>,
+        model: Option<String>,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<HomeTask, String> {
+        self.load_home(cx);
+        if !crate::connect::get().is_some_and(|c| c.is_up(peer)) {
+            return Err(format!("{machine} is offline."));
+        }
+        let ws_id = self
+            .connect
+            .mirrors
+            .get(peer)
+            .and_then(|m| {
+                m.workspaces
+                    .iter()
+                    .find(|(id, name)| id == workspace || name == workspace)
+                    .or_else(|| m.workspaces.first())
+                    .map(|(id, _)| id.clone())
+            })
+            .ok_or_else(|| format!("{machine} has no matching workspace “{workspace}”."))?;
+        let number = free_number(&self.home.tasks);
+        let goal = goal_from_prompt(prompt);
+        let task = HomeTask {
+            id: new_task_id(number),
+            number,
+            goal,
+            workspace: format!("{machine}/{workspace}"),
+            machine: Some(peer.to_string()),
+            mode: TaskMode::Remote,
+            stage: Stage::Running,
+            agent: Some(provider.to_string()),
+            model,
+            effort,
+            created: now_secs(),
+            updated: now_secs(),
+            managed_by_home: Some(false),
+            ..Default::default()
+        };
+        let msg = direct_remote_pane_new_msg(&ws_id, provider, prompt, worktree, task.model.as_deref(), task.effort.as_deref());
+        let call = self.connect_request(peer, msg, Some(format!("Couldn't start a thread on {machine}")));
+        self.connect.remote_thread_requests.insert(call, task.id.clone());
+        self.home.pending_remote.insert(task.id.clone(), Instant::now());
+        self.add_task(task.clone(), cx);
+        crate::telemetry::home_task_started("remote", Some(provider), task.model.as_deref());
+        Ok(task)
+    }
+
     pub(super) fn task_goal(&self, id: &str) -> Option<String> {
         self.task(id).map(|t| t.goal.clone())
     }
 
     fn add_task(&mut self, task: HomeTask, cx: &mut Context<Self>) {
+        self.load_home(cx);
         self.home.poked.insert(task.id.clone(), Instant::now());
         self.home.tasks.push(task);
         self.save_home(cx);
@@ -2473,17 +2856,21 @@ impl Root {
     fn drop_task(&mut self, id: &str, cx: &mut Context<Self>) {
         self.home.tasks.retain(|t| t.id != id);
         self.save_home(cx);
+        self.reconcile_orphan_headless(cx);
     }
 
     /// Starts an agent pane for a task in a workspace here; its id.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn spawn_for_task(&mut self, ws_id: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<&str>, effort: Option<&str>, name: Option<String>, task: &HomeTask, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(super) fn spawn_for_task(&mut self, ws_id: &str, provider: &str, prompt: &str, worktree: Option<bool>, model: Option<&str>, effort: Option<&str>, name: Option<String>, first: FirstMessage, task: &HomeTask, cx: &mut Context<Self>) -> Result<String, String> {
         let s = self.state.read(cx);
         let Some(p) = s.providers.iter().find(|p| p.id == provider && p.installed).cloned() else {
             let available: Vec<&str> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.as_str()).collect();
             return Err(format!("Unknown or uninstalled provider “{provider}”. Available: {}.", available.join(", ")));
         };
-        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt: Some(prompt.to_string()), worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal: Some(task.goal.clone()), orchestrator_title: name, ..Default::default() };
+        let headless = p.id != "shell" && !s.open_sub_threads_as_panes();
+        let prompt = (!prompt.trim().is_empty()).then(|| prompt.to_string());
+        let task_goal = (!task.goal.trim().is_empty()).then(|| task.goal.clone());
+        let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt, worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal, orchestrator_title: name, attachments: first.attachments, mode: first.mode, headless, ..Default::default() };
         let title = task.title();
         let id = self.state.update(cx, |s, cx| {
             let id = s.add_pane(&p.id, opts);
@@ -2492,7 +2879,7 @@ impl Root {
             id
         });
         let s = self.state.read(cx);
-        if ws_id != s.active_workspace_id || s.view() != View::Workspace {
+        if headless || ws_id != s.active_workspace_id || s.view() != View::Workspace {
             self.start_detached(&id, cx);
         }
         Ok(id)
@@ -2592,7 +2979,7 @@ impl Root {
         }
         // An @mention token: "my-app", "mac-mini/web".
         let wanted = target.to_lowercase();
-        if let Some(w) = s.workspaces.iter().filter(|w| w.remote.is_none()).find(|w| slug(&w.name) == wanted) {
+        if let Some(w) = s.workspaces.iter().filter(|w| w.is_user_workspace()).find(|w| slug(&w.name) == wanted) {
             return Ok(Place::Local(w.id.clone(), w.name.clone()));
         }
         if let Some((m, n)) = wanted.split_once('/')
@@ -2657,10 +3044,83 @@ pub(super) enum Place {
     Remote { peer: String, machine: String, workspace: String },
 }
 
+/// Maps a remote session's mirror status to the corresponding open `HomeTask::stage`.
+pub(super) fn stage_from_remote_status(status: AgentStatus, current: Option<Stage>) -> Stage {
+    match status {
+        AgentStatus::Working => Stage::Running,
+        AgentStatus::NeedsInput => Stage::NeedsYou,
+        AgentStatus::Error => Stage::Failed,
+        AgentStatus::Done => Stage::Ready,
+        AgentStatus::Idle => match current {
+            Some(Stage::Ready) => Stage::Ready,
+            _ => Stage::Running,
+        },
+    }
+}
+
+/// Builds the `pane.new` request for a direct user-started remote thread (Welcome / `+ New thread` /
+/// remote workspace `+`). Preserves the user's provider, model, effort, worktree, and plain prompt
+/// without adding `"role": "task"` or `fork_brief`.
+pub(super) fn direct_remote_pane_new_msg(
+    workspace_id: &str,
+    provider: &str,
+    prompt: &str,
+    worktree: Option<bool>,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Value {
+    let mut msg = json!({
+        "t": "pane.new",
+        "workspaceId": workspace_id,
+        "provider": provider,
+    });
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        msg["text"] = json!(trimmed);
+    }
+    if let Some(wt) = worktree {
+        msg["worktree"] = json!(wt);
+    }
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        msg["model"] = json!(m);
+    }
+    if let Some(e) = effort.map(str::trim).filter(|e| !e.is_empty() && *e != "default") {
+        msg["effort"] = json!(e);
+    }
+    msg
+}
+
+/// Builds the `spawn_agent` args for a Home-orchestrated remote task (`start_task`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn remote_spawn_args(task: &HomeTask, prompt: &str, workspace: &str, orch_model: Option<&str>) -> Value {
+    let trimmed = prompt.trim();
+    let title = if task.goal.trim().is_empty() {
+        format!("{} · New thread", task.title())
+    } else {
+        format!("{} · {}", task.title(), task.goal)
+    };
+    let mut args = json!({
+        "provider": "winfer",
+        "worktree": false,
+        "workspace": workspace,
+        "role": "task",
+        "title": title,
+        "model": orch_model,
+    });
+    if !trimmed.is_empty() {
+        args["prompt"] = json!(fork_brief(task, trimmed));
+    }
+    args
+}
+
 /// The first message a task's orchestrator gets.
 fn fork_brief(task: &HomeTask, context: &str) -> String {
     let context = context.trim();
-    let mut text = format!("[Home] {}: {}", task.title(), task.goal);
+    let mut text = if task.goal.trim().is_empty() {
+        format!("[Home] {}", task.title())
+    } else {
+        format!("[Home] {}: {}", task.title(), task.goal)
+    };
     if let Some(agent) = &task.agent {
         text.push_str(&format!("\n\nStart this task's agents with provider \"{agent}\" (the user's choice)."));
     }
@@ -2724,9 +3184,42 @@ pub(super) fn scope_to_workspace(s: &mut AppState, ws_id: &str) -> UserFocus {
     saved
 }
 
+/// Whether the user typed a message (not an app event) after the message a card is anchored to.
+/// An anchor that isn't found counts as typed: the card then stays and a new one is added.
+fn typed_after_anchor(items: &[Item], anchor: &str) -> bool {
+    let Some(from) = items.iter().rposition(|i| matches!(i, Item::User { text, .. } if text.contains(anchor))) else { return true };
+    items[from + 1..].iter().any(|i| matches!(i, Item::User { text, .. } if !text.starts_with("[winfer]")))
+}
+
+/// Adds `card`; returns the cards dropped (their patch files are to be deleted). Identical
+/// summary: the old card goes and the new one is added last. Otherwise the task's latest card,
+/// if it is the newest card and `typed_after(it)` is false, is updated in place (id kept).
+fn merge_change_card(changes: &mut Vec<ChangeCard>, card: ChangeCard, typed_after: &dyn Fn(&ChangeCard) -> bool) -> Vec<ChangeCard> {
+    let mut dropped = Vec::new();
+    changes.retain(|c| {
+        let same = c.task_id == card.task_id && c.summary == card.summary;
+        if same {
+            dropped.push(c.clone());
+        }
+        !same
+    });
+    match changes.last_mut() {
+        Some(last) if dropped.is_empty() && last.task_id == card.task_id && !typed_after(last) => {
+            let old = std::mem::replace(&mut last.patch, card.patch);
+            last.summary = card.summary;
+            last.anchor = card.anchor;
+            last.title = card.title;
+            last.task = card.task;
+            dropped.extend(old.map(|patch| ChangeCard { patch: Some(patch), ..Default::default() }));
+        }
+        _ => changes.push(card),
+    }
+    dropped
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AppState, saved_session, session_to_keep, set_session, AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, CONDUCTOR_ROLE, END_VOICE_MODE, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
+    use super::{merge_change_card, typed_after_anchor, ChangeCard, AppState, saved_session, session_to_keep, set_session, AgentStatus, HomeTask, Item, Mirror, Origin, Stage, TaskMode, Watch, all_merged, answer_of, ended_answer, speaks_reply, finished, free_number, new_task_id, CONDUCTOR_ROLE, END_VOICE_MODE, remote_pane_open, reopen, current_step, Activity, Shown, chat_activity, ended_activity, pane_activity, shown_stage, find_task, fork_brief, home_tools, light_stage, listed_tasks, pane_event, ui_tools};
     use serde_json::json;
 
     fn user(text: &str) -> Item {
@@ -2737,6 +3230,60 @@ mod tests {
     }
     fn tool(title: &str, ended: Option<u64>) -> Item {
         Item::Tool { key: String::new(), name: "Bash".into(), title: title.into(), input: json!({}), output: String::new(), ok: None, diff: None, started: 0, ended }
+    }
+    fn card(id: &str, task: &str, ins: u64, anchor: &str) -> ChangeCard {
+        ChangeCard { id: id.into(), anchor: anchor.into(), task_id: task.into(), summary: winfer_core::change_summary::Summary { insertions: ins, ..Default::default() }, patch: Some(format!("{id}.diff")), ..Default::default() }
+    }
+    #[test]
+    fn same_task_back_to_back_updates_one_card() {
+        let mut v = vec![card("a", "t2", 194, "e1")];
+        let dropped = merge_change_card(&mut v, card("b", "t2", 241, "e2"), &|_| false);
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].id.as_str(), v[0].summary.insertions, v[0].anchor.as_str(), v[0].patch.as_deref()), ("a", 241, "e2", Some("b.diff")));
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].patch.as_deref(), Some("a.diff"));
+    }
+    #[test]
+    fn other_task_or_typed_message_in_between_adds_a_card() {
+        let mut v = vec![card("a", "t2", 1, "e1"), card("c", "t3", 5, "e2")];
+        merge_change_card(&mut v, card("b", "t2", 2, "e3"), &|_| false);
+        assert_eq!(v.len(), 3);
+        let mut v = vec![card("a", "t2", 1, "e1")];
+        merge_change_card(&mut v, card("b", "t2", 2, "e3"), &|_| true);
+        assert_eq!(v.len(), 2);
+    }
+    #[test]
+    fn identical_summary_moves_the_card() {
+        let mut v = vec![card("a", "t2", 1, "e1"), card("c", "t3", 5, "e2")];
+        let dropped = merge_change_card(&mut v, card("b", "t2", 1, "e3"), &|_| false);
+        assert_eq!(v.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["c", "b"]);
+        assert_eq!(dropped.len(), 1);
+    }
+    #[test]
+    fn typed_message_detection_ignores_app_events() {
+        let items = [user("[winfer] Task 2 finished."), said("ok"), user("[winfer] Task 2 finished again.")];
+        assert!(!typed_after_anchor(&items, "Task 2 finished."));
+        let items = [user("[winfer] Task 2 finished."), user("more please")];
+        assert!(typed_after_anchor(&items, "Task 2 finished."));
+        assert!(typed_after_anchor(&items, "missing"));
+    }
+    #[test]
+    fn a_welcome_prompt_gets_a_short_one_line_goal() {
+        use super::goal_from_prompt;
+        assert_eq!(goal_from_prompt("  Fix the login redirect\n\nIt loops after logout."), "Fix the login redirect");
+        assert_eq!(goal_from_prompt("\n\nsecond line wins"), "second line wins");
+        let long = "word ".repeat(40);
+        let g = goal_from_prompt(&long);
+        assert!(g.chars().count() <= 81 && g.ends_with("word…"), "{g}");
+    }
+    #[test]
+    fn a_welcome_task_is_new_even_when_an_open_task_has_the_same_goal() {
+        // It takes the next free number and a fresh id; nothing matches the open task on topic.
+        let open = HomeTask { id: new_task_id(1), number: 1, goal: "Fix login redirect".into(), stage: Stage::Running, ..Default::default() };
+        let tasks = [open];
+        let number = free_number(&tasks);
+        assert_eq!(number, 2);
+        assert_ne!(new_task_id(number), tasks[0].id);
     }
     #[test]
     fn keeps_the_chat_to_resume_after_a_restart() {
@@ -3079,7 +3626,7 @@ mod tests {
         assert!(remote_pane_open(&t, None, false), "offline: unknown");
         let mut mirror = Mirror { loaded: true, ..Default::default() };
         assert!(!remote_pane_open(&t, Some(&mirror), false));
-        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false };
+        let pane = super::super::connect_ui::RemotePane { id: "r".into(), title: "Task 3 · fix it".into(), workspace: "web".into(), workspace_id: "w".into(), archived: false, cwd: String::new(), provider: "winfer".into(), status: AgentStatus::Idle, message: None, request_kind: None, request_text: None, reply: None, branch: None, local_only: false, head: None, parent: None, setup: None };
         mirror.panes.push(pane);
         assert!(remote_pane_open(&t, Some(&mirror), false));
         // Not seen yet: found by its title, or still starting.
@@ -3148,7 +3695,7 @@ mod tests {
         use super::{navigates, scope_to_workspace};
         use winfer_core::model::{AddPane, AppState, View};
         let mut s = AppState::new();
-        s.hydrate(json!({ "workspaces": [], "ui": null }));
+        s.seed_home_workspace();
         let mine = s.active_workspace_id.clone();
         let other = s.create_workspace("other", "/tmp/other");
         s.set_active_workspace(&mine);
@@ -3183,5 +3730,100 @@ mod tests {
             assert!(navigates(t, true), "{t}");
         }
         assert!(!navigates("switch_workspace", false));
+    }
+
+    #[test]
+    fn empty_thread_omits_remote_prompt_handles_fork_brief_and_survives_restart() {
+        use super::{RemotePane, fork_brief, goal_from_prompt, remote_spawn_args};
+
+        let empty = HomeTask {
+            id: "t5-empty".into(),
+            number: 5,
+            goal: goal_from_prompt(""),
+            workspace: "mac-studio/api".into(),
+            mode: TaskMode::Remote,
+            stage: Stage::Running,
+            ..Default::default()
+        };
+        assert_eq!(empty.goal, "");
+        assert_eq!(empty.title(), "Task 5");
+
+        // Remote spawn with no prompt omits "prompt" (never starts a model turn or spends usage)
+        // and titles the pane so `orchestrated_by` still discovers it.
+        let args = remote_spawn_args(&empty, "", "api", Some("claude/sonnet"));
+        assert!(args.get("prompt").is_none());
+        assert_eq!(args["title"], "Task 5 · New thread");
+        let rp = RemotePane {
+            id: "rp-1".into(),
+            title: args["title"].as_str().unwrap().into(),
+            workspace: "api".into(),
+            workspace_id: "rws-1".into(),
+            archived: false,
+            cwd: "/api".into(),
+            provider: "winfer".into(),
+            status: AgentStatus::Idle,
+            message: None,
+            request_kind: None,
+            request_text: None,
+            reply: None,
+            branch: None,
+            local_only: false,
+            head: None,
+            parent: None,
+            setup: None,
+        };
+        assert!(empty.orchestrated_by(&rp));
+
+        // Non-empty prompt still includes the brief.
+        let non_empty = HomeTask { goal: "Add health check".into(), ..empty.clone() };
+        let args2 = remote_spawn_args(&non_empty, "Add health check", "api", None);
+        assert!(args2["prompt"].as_str().is_some_and(|p| p.contains("Add health check")));
+        assert_eq!(args2["title"], "Task 5 · Add health check");
+
+        // Fork brief with empty goal never emits a dangling colon.
+        assert_eq!(fork_brief(&empty, ""), "[Home] Task 5");
+        assert!(fork_brief(&non_empty, "extra").starts_with("[Home] Task 5: Add health check"));
+
+        // Empty HomeTask round-trips through JSON unchanged (restart persistence).
+        let round: HomeTask = serde_json::from_value(serde_json::to_value(&empty).unwrap()).unwrap();
+        assert_eq!(round.id, "t5-empty");
+        assert_eq!(round.goal, "");
+        assert_eq!(round.name, "");
+        assert_eq!(round.stage, Stage::Running);
+    }
+
+    #[test]
+    fn direct_remote_pane_new_honors_user_selection_without_task_role_or_fork_brief() {
+        use super::{direct_remote_pane_new_msg, stage_from_remote_status};
+        let msg = direct_remote_pane_new_msg(
+            "ws-1",
+            "claude",
+            "Fix the cache race",
+            Some(true),
+            Some("claude/opus"),
+            Some("high"),
+        );
+        assert_eq!(msg["t"], "pane.new");
+        assert_eq!(msg["workspaceId"], "ws-1");
+        assert_eq!(msg["provider"], "claude");
+        assert_eq!(msg["text"], "Fix the cache race");
+        assert_eq!(msg["worktree"], true);
+        assert_eq!(msg["model"], "claude/opus");
+        assert_eq!(msg["effort"], "high");
+        assert!(msg.get("role").is_none(), "direct remote threads must not force role=task");
+
+        // Empty prompt omits text and default effort omits effort.
+        let empty = direct_remote_pane_new_msg("ws-1", "winfer", "   ", Some(false), None, Some("default"));
+        assert!(empty.get("text").is_none());
+        assert!(empty.get("effort").is_none());
+        assert!(empty.get("model").is_none());
+        assert_eq!(empty["worktree"], false);
+
+        // Remote status maps cleanly to open task stages.
+        assert_eq!(stage_from_remote_status(AgentStatus::Working, None), Stage::Running);
+        assert_eq!(stage_from_remote_status(AgentStatus::NeedsInput, None), Stage::NeedsYou);
+        assert_eq!(stage_from_remote_status(AgentStatus::Error, None), Stage::Failed);
+        assert_eq!(stage_from_remote_status(AgentStatus::Done, None), Stage::Ready);
+        assert_eq!(stage_from_remote_status(AgentStatus::Idle, Some(Stage::Ready)), Stage::Ready);
     }
 }
