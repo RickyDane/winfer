@@ -1351,11 +1351,21 @@ impl Root {
         }
     }
 
-    /// Opens Home at launch when the user wants it (Settings → Home).
+    /// What winfer starts on: the welcome screen, or Home when the user wants it (Settings → Home).
     pub(super) fn home_on_launch(&mut self, cx: &mut Context<Self>) {
         let s = self.state.read(cx);
-        if home_settings(s).open_on_launch && s.view() == View::Workspace {
-            self.update_state(cx, |s| s.set_view(View::Home));
+        if home_settings(s).open_on_launch {
+            if s.view() == View::Workspace {
+                self.update_state(cx, |s| s.set_view(View::Home));
+            }
+            return;
         }
+        // Development aids ask for a view or panes of their own.
+        let aids = ["WINFER_NATIVE_VIEW", "WINFER_NATIVE_SPAWN", "WINFER_NATIVE_HOME_DEMO", "WINFER_NATIVE_CODE_DEMO"];
+        if cfg!(debug_assertions) && aids.iter().any(|v| std::env::var_os(v).is_some()) {
+            return;
+        }
+        let last = s.active_workspace_id.clone();
+        self.show_welcome_after(Some(last), cx);
     }
 }

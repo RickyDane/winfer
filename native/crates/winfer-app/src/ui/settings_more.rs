@@ -736,7 +736,7 @@ impl Root {
                 .child(card_row(c, "Memory files", Some("Plain Markdown you can edit; your edits win. Say \"forget that\" to delete. Which machines it syncs with is set in Settings → Connect.".into()), btn(c, "home-memory", Some(IconName::FileText), "Open memory", Btn::Plain, true).on_click(cx.listener(|this, _, _, cx| this.open_memory(cx))))))
             .child(section(c, "Home", None))
             .child(panel(c).overflow_hidden()
-                .child(card_row(c, "Open on Home", Some("Start winfer on Home instead of the last workspace.".into()), launch_toggle))
+                .child(card_row(c, "Open on Home", Some("Start winfer on Home instead of the welcome screen.".into()), launch_toggle))
                 .child(card_row(c, "Brief when I'm back", Some("When you open Home after a while away and something happened, the orchestrator sums it up (uses a little of its model's usage).".into()), brief_toggle).border_t_1().border_color(c.border)))
     }
 

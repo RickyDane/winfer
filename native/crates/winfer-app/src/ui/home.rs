@@ -779,7 +779,7 @@ pub(super) fn home_settings(s: &AppState) -> HomeSettings {
             Some(a) => Some(a),
             None => s.providers.iter().any(|p| p.id == "winfer" && p.installed).then(|| "winfer".to_string()),
         },
-        open_on_launch: home.and_then(|h| h["openOnLaunch"].as_bool()).unwrap_or(true),
+        open_on_launch: home.and_then(|h| h["openOnLaunch"].as_bool()).unwrap_or(false),
         brief: home.and_then(|h| h["brief"].as_bool()).unwrap_or(true),
     }
 }
