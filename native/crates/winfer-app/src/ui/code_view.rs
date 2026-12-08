@@ -3172,8 +3172,8 @@ impl CodeView {
         }
         let (done, total) = plan_counts(&st.todos);
         let open = !self.flipped.contains("plan");
-        // Inline like the limit block: no card, the steps indented under the header.
-        let mut list = div().flex().flex_col().gap_1p5().pl(px(22.0)).pr(SP_2).pb_2().pt_0p5();
+        // Inline like the limit block: no card, the step icons line up under the header icon.
+        let mut list = div().flex().flex_col().gap_1p5().px(SP_2).pb_2().pt_0p5();
         // Several steps can be in progress at once, so each spinner is keyed by its place.
         for (i, t) in st.todos.iter().enumerate() {
             let (icon, color) = match t.status.as_str() {
