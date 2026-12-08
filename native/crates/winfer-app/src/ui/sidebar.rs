@@ -4,12 +4,12 @@
 //!   Lifecycle mode project filter: a button next to `+` opening a popover (`All projects`,
 //!   `No project`, per workspace).
 //! - Body: 100% threads (one calm row each, never expanding into pane trees), grouped either by
-//!   Lifecycle (`Ready` / `Working` / collapsible `Settled`) or by Workspace (+ `Settled`),
+//!   Lifecycle (`Needs you` / `Ready` / `Working` / collapsible `Settled`) or by Workspace (+ `Settled`),
 //!   followed by quiet collapsible `Archived` panes and paired remote machines when present.
 //! - Footer: quiet Sessions / Review / History / Add workspace utility strip above the brand row.
 //! Collapsed, it is a 60 px icon rail.
 
-use crate::theme::{R_MD, R_SM, T_MD, T_SM, T_XS};
+use crate::theme::{H_BTN, H_BTN_SM, H_INPUT, H_NAV, ICON, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Stage, TaskMode};
 use super::menu::{Badge, MenuChoice, MenuItem};
@@ -519,25 +519,14 @@ pub(super) fn filter_archived_panes<'a>(
     out
 }
 
-/// Compact 15×15 project badge for a thread row (`>_` for shell, sparkles for No project, colored
-/// monogram for a workspace).
+/// The workspace avatar of a thread row (mockup `.wsav`): the project's letter on a quiet 16 px tile,
+/// sparkles for No project.
 fn project_badge(item: &ThreadItem, c: Colors) -> Div {
-    if item.is_shell() {
-        let fg = crate::theme::hex(if c.light { "#207245" } else { "#86d9a8" });
-        return div().size(px(15.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
-            .bg(Hsla { a: 0.16, ..fg })
-            .child(Icon::new(IconName::SquareTerminal).size(px(9.5)).text_color(fg));
-    }
+    let tile = div().size(ICON).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(c.active).text_color(c.muted);
     if item.is_no_project() {
-        return div().size(px(15.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
-            .bg(c.hover)
-            .child(Icon::new(IconName::Sparkles).size(px(9.5)).text_color(c.muted));
+        return tile.child(Icon::new(IconName::Sparkles).size(px(10.0)));
     }
-    let color = hsla(name_hue(&item.workspace) / 360.0, 0.65, 0.62, 1.0);
-    div().size(px(15.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
-        .bg(Hsla { a: 0.18, ..color })
-        .text_size(px(9.0)).font_weight(FontWeight::BOLD).text_color(color)
-        .child(monogram(&item.workspace))
+    tile.text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).child(monogram(&item.workspace))
 }
 
 /// Purple pill for remote paired machines on thread rows and remote workspace headers.
@@ -568,99 +557,104 @@ fn remote_icon(row: &str, machine: &str, c: Colors) -> Stateful<Div> {
         .child(Icon::new(IconName::Server).size(px(11.0)).text_color(c.muted))
 }
 
-/// "#123" on a row, colored by the pull request's state; opens it in the browser panel.
-fn pr_chip(row: &str, pr: super::pull_requests::Pr, c: Colors, cx: &mut Context<Root>) -> Stateful<Div> {
-    use super::pull_requests::PrState;
-    let (icon, color) = match pr.state {
-        PrState::Draft => (IconName::GitPullRequestDraft, c.muted),
-        PrState::Open => (IconName::GitPullRequest, c.success),
-        PrState::Merged => (IconName::GitMerge, crate::theme::hex(if c.light { "#6d48d6" } else { "#c4b5fd" })),
-        PrState::Closed => (IconName::GitPullRequestClosed, c.danger),
+/// What a pull request link says about itself: its icon, the colour of its checks (muted when
+/// unknown, merged or closed) and its tooltip.
+fn pr_look(pr: &super::pull_requests::Pr, c: Colors) -> (AnyElement, Hsla, String) {
+    use super::pull_requests::{Checks, PrState};
+    let size = px(11.0);
+    let icon = match pr.state {
+        PrState::Draft => Icon::new(crate::assets::AppIcon::PrDraft).size(size).into_any_element(),
+        PrState::Open => Icon::new(crate::assets::AppIcon::Pr).size(size).into_any_element(),
+        PrState::Merged => Icon::new(IconName::GitMerge).size(size).into_any_element(),
+        PrState::Closed => Icon::new(IconName::GitPullRequestClosed).size(size).into_any_element(),
     };
-    let tip = format!("Open pull request #{} ({}): {}", pr.number, pr.state.word(), pr.title);
+    let color = match pr.checks {
+        Some(Checks::Passed) => c.success,
+        Some(Checks::Running) => c.warning,
+        Some(Checks::Failed) => c.danger,
+        None => c.muted,
+    };
+    let kind = if pr.state == PrState::Draft { "draft pull request".to_string() } else { format!("{} pull request", pr.state.word()) };
+    let checks = pr.checks.map(|k| format!(" · {}", k.word())).unwrap_or_default();
+    let tip = format!("Open {kind} #{}{checks}: {}", pr.number, pr.title);
+    (icon, color, tip)
+}
+
+/// "#123" top right on a row (mockup `.r1 .prl`): no frame, its colour shows the checks; opens it in
+/// the browser panel.
+fn pr_chip(row: &str, pr: super::pull_requests::Pr, c: Colors, mono: SharedString, cx: &mut Context<Root>) -> Stateful<Div> {
+    let (icon, color, tip) = pr_look(&pr, c);
+    let draft = pr.state == super::pull_requests::PrState::Draft;
     let url = pr.url;
     div()
         .id(SharedString::from(format!("pr-{row}")))
+        .debug_selector(|| "thread-pr".into())
         .flex()
         .flex_shrink_0()
         .items_center()
-        .gap(px(2.5))
-        .px_1()
-        .rounded(px(4.0))
+        .gap(px(3.0))
+        .px(SP_1)
+        .font_family(mono)
+        .text_size(px(10.5))
         .text_color(color)
+        .when(draft, |d| d.opacity(0.75))
         .cursor_pointer()
-        .hover(move |d| d.bg(Hsla { a: 0.16, ..color }))
+        .hover(|d| d.underline())
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
             // The link, not the row.
             cx.stop_propagation();
             this.execute(Command::BrowserOpen { url: url.clone(), mode: crate::ui::browser::OpenMode::ReuseSite }, window, cx);
         }))
-        .child(Icon::new(icon).size(px(10.5)).text_color(color))
+        .child(icon)
         .child(format!("#{}", pr.number))
 }
 
-/// Overlapping model discs (up to 3 + "+N") or a shell disc for a calm thread row.
-fn thread_model_discs(item: &ThreadItem, ring: Hsla, c: Colors) -> Div {
+/// The agents' provider marks of a row (mockup `.pv`): up to 3, then "+N"; a terminal for a shell.
+fn thread_model_discs(item: &ThreadItem, size: f32, c: Colors) -> Div {
+    let row = div().flex().items_center().gap(SP_1).flex_shrink_0();
     if item.is_shell() {
-        let fg = crate::theme::hex(if c.light { "#207245" } else { "#a7f3c8" });
-        return div().size(px(15.0)).flex_shrink_0().rounded_full().bg(Hsla { a: 0.18, ..fg })
-            .flex().items_center().justify_center()
-            .child(Icon::new(IconName::SquareTerminal).size(px(9.0)).text_color(fg));
+        return row.child(crate::ui::code_pickers::mark(c, "shell", size, 1.0));
     }
-    let mut row = div().flex().items_center().flex_shrink_0();
     let models: &[ThreadModel] = &item.models;
-    for (i, m) in models.iter().take(THREAD_DISCS_MAX).enumerate() {
-        let disc = match &m.badge {
-            Some(b) => model_badge::sized_disc(c, b.family, ring, 12.0),
-            None => div().size(px(16.0)).rounded_full().bg(ring).flex().items_center().justify_center()
-                .child(div().size(px(12.0)).rounded_full().bg(c.hover).flex().items_center().justify_center()
-                    .child(crate::ui::code_pickers::mark(c, &m.provider, 8.0, 1.0))),
-        };
-        row = row.child(disc.when(i > 0, |d| d.ml(px(-5.0))));
+    let mut seen: Vec<&str> = Vec::new();
+    for m in models {
+        if !seen.contains(&m.provider.as_str()) {
+            seen.push(&m.provider);
+        }
     }
-    row.when(models.len() > THREAD_DISCS_MAX, |d| {
-        d.child(div().ml_0p5().text_size(px(9.5)).text_color(c.subtle).child(format!("+{}", models.len() - THREAD_DISCS_MAX)))
-    })
+    row.children(seen.iter().take(THREAD_DISCS_MAX).map(|p| crate::ui::code_pickers::mark(c, p, size, 1.0)))
+        .when(seen.len() > THREAD_DISCS_MAX, |d| {
+            d.child(div().text_size(px(10.0)).text_color(c.subtle).child(format!("+{}", seen.len() - THREAD_DISCS_MAX)))
+        })
 }
 
-/// Status pill on the right of a thread row (needs you / working spinner / ✓ ready / failed /
-/// merged / cancelled / shell / elapsed).
-fn thread_status_pill(item: &ThreadItem, c: Colors) -> Div {
-    let running_color = crate::theme::hex(if c.light { "#2f6bd8" } else { "#7aa7ff" });
-    let merged_color = crate::theme::hex(if c.light { "#6d56d6" } else { "#9a8cff" });
-    let base = div().flex().items_center().gap_1().flex_shrink_0().text_size(px(10.5)).font_weight(FontWeight::MEDIUM);
+/// Status top right on a thread row (mockup `.st`): quiet text, a spinner while working. `sectioned`:
+/// its section already names it (Lifecycle mode), so Needs you and Ready say nothing.
+fn thread_status_pill(item: &ThreadItem, sectioned: bool, c: Colors) -> Option<Div> {
+    let base = div().flex().items_center().gap(SP_2).flex_shrink_0().text_size(T_XS).text_color(c.subtle);
     if item.bucket == LifecycleBucket::Settled {
-        return match item.status_label {
-            "merged" => base.text_color(merged_color).child("Merged"),
-            "cancelled" => base.text_color(c.subtle).child("Cancelled"),
-            _ => base.text_color(c.subtle).child(item.summary.elapsed.clone()),
-        };
+        return Some(match item.status_label {
+            "merged" => base.text_color(c.muted).child(Icon::new(IconName::GitMerge).size(ICON_XS)).child("Merged"),
+            "cancelled" => base.child("Cancelled"),
+            _ => base.child(item.summary.elapsed.clone()),
+        });
     }
     if item.is_shell() {
-        return base.text_color(c.subtle).child("Shell");
+        return Some(base.child("Shell"));
     }
+    let elapsed = (item.summary.elapsed != "live").then(|| item.summary.elapsed.clone());
     match item.status {
-        ThreadStatus::NeedsYou => base.text_color(c.warning)
-            .child(div().size(px(6.0)).rounded_full().bg(c.warning))
-            .child("Needs you"),
-        ThreadStatus::Failed => base.text_color(c.danger)
-            .child(div().size(px(6.0)).rounded_full().bg(c.danger))
-            .child("Failed"),
+        ThreadStatus::NeedsYou if sectioned => None,
+        ThreadStatus::NeedsYou => Some(base.text_color(c.warning).child(div().size(px(6.0)).rounded_full().bg(c.warning)).child("Needs you")),
+        ThreadStatus::Failed => Some(base.text_color(c.danger).child(Icon::new(IconName::CircleAlert).size(ICON_XS)).child("Failed")),
         ThreadStatus::Working => {
-            let label = if item.summary.elapsed == "live" { "Working".to_string() } else { item.summary.elapsed.clone() };
             let spin_id = SharedString::from(format!("th-sp-{}", item.id.as_str()));
-            base.text_color(running_color)
-                .child(super::updates_ui::spinning_icon(IconName::LoaderCircle, 10.0, Some(running_color), spin_id))
-                .child(label)
+            Some(base.children(elapsed).child(super::updates_ui::spinning_icon(IconName::LoaderCircle, 13.0, Some(c.muted), spin_id)))
         }
-        ThreadStatus::Ready => base.text_color(c.success)
-            .child(Icon::new(IconName::Check).size(px(10.5)).text_color(c.success))
-            .child("Ready"),
-        ThreadStatus::Idle => {
-            let label = if item.summary.elapsed == "live" { "Idle".to_string() } else { item.summary.elapsed.clone() };
-            base.text_color(c.subtle).child(label)
-        }
+        ThreadStatus::Ready if sectioned => None,
+        ThreadStatus::Ready => Some(base.text_color(c.success).child(Icon::new(IconName::Check).size(ICON_XS)).child("Ready")),
+        ThreadStatus::Idle => Some(base.child(elapsed.unwrap_or_else(|| "Idle".to_string()))),
     }
 }
 
@@ -1266,11 +1260,9 @@ impl Root {
     fn render_thread_row(&self, item: &ThreadItem, show_workspace: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let active = thread_row_active(item, s.view(), self.home.thread.as_deref(), s.focused_pane_id.as_deref());
-        let ring = if active { c.active } else { c.panel };
         let mono = crate::fonts::mono(cx);
         let tip = self.thread_tooltip(item, cx);
-        let status_pill = thread_status_pill(item, c);
-        let discs = thread_model_discs(item, ring, c);
+        let status_pill = thread_status_pill(item, show_workspace, c);
 
         let pane_id_for_rename = item.id.pane_id();
         let renaming = pane_id_for_rename.and_then(|pid| {
@@ -1312,10 +1304,13 @@ impl Root {
         let pr = super::pull_requests::pr_targets(s, item, &self.sidebar.heads)
             .iter()
             .find_map(|(dir, branch)| self.sidebar.prs.get(dir, branch))
-            .cloned();
-        let foot = has_foot_line(&foot_left, branch_pending) || pr.is_some();
-        let discs = div().debug_selector(|| "thread-discs".into()).flex_shrink_0().child(discs);
-        let (title_discs, foot_discs) = if foot { (None, Some(discs)) } else { (Some(discs), None) };
+            .cloned()
+            .or_else(|| super::pull_requests::demo_pr(item.id.as_str()));
+        let foot = has_foot_line(&foot_left, branch_pending);
+        // Its own worktree's branch, else the folder's checkout.
+        let foot_icon = if item.branch.is_some() { Icon::new(crate::assets::AppIcon::Worktree) } else { Icon::new(IconName::GitBranch) };
+        let discs = |size: Pixels| div().debug_selector(|| "thread-discs".into()).flex_shrink_0().child(thread_model_discs(item, f32::from(size), c));
+        let (title_discs, foot_discs) = if foot { (None, Some(discs(px(13.0)))) } else { (Some(discs(ICON_SM)), None) };
         let remote = item.remote_machine.as_deref().map(|machine| remote_icon(item.id.as_str(), machine, c));
         // Next to the project's name, else (its section names the project) next to the title.
         let (project_remote, title_remote) = if show_workspace { (remote, None) } else { (None, remote) };
@@ -1330,8 +1325,8 @@ impl Root {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.5))
-                .line_height(px(16.0))
+                .text_size(T_MD)
+                .line_height(px(18.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if item.bucket == LifecycleBucket::Settled && !active { c.muted } else { c.fg })
                 .child(super::title_swap::title("side", &title_key, &item.title))
@@ -1363,13 +1358,14 @@ impl Root {
             .id(SharedString::from(format!("thread-{}", item.id.as_str())))
             .flex()
             .flex_col()
-            .gap(px(2.5))
-            .px_2p5()
-            .py(px(6.5))
+            .gap(px(3.0))
+            .px(SP_5)
+            .pt(px(7.0))
+            .pb(SP_4)
             .rounded(px(9.0))
             .border_1()
             .cursor_pointer()
-            .when(active, |d| d.bg(c.active).border_color(c.edge))
+            .when(active, |d| d.bg(c.raised).border_color(c.border))
             .when(!active, |d| d.border_color(gpui_kit::transparent_black()).hover(move |d| d.bg(c.hover)))
             .when(settled_dim, |d| d.opacity(0.75))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -1403,35 +1399,38 @@ impl Root {
                 }),
             );
 
+        let pr_chip = pr.map(|pr| pr_chip(item.id.as_str(), pr, c, mono.clone(), cx));
         if show_workspace {
             row = row
                 .child(
-                    div().flex().items_center().justify_between().gap_1p5().text_size(T_XS).text_color(c.muted)
-                        .child(
-                            div().flex().items_center().gap_1().min_w_0()
-                                .child(project_badge(item, c))
-                                .child(div().truncate().child(item.workspace.clone()))
-                                .children(project_remote),
-                        )
-                        .child(status_pill),
+                    div().flex().items_center().gap(SP_3).min_w_0().text_size(T_XS).text_color(c.subtle)
+                        .child(project_badge(item, c))
+                        .child(div().min_w_0().truncate().child(item.workspace.clone()))
+                        .children(project_remote)
+                        .child(div().flex_1())
+                        .children(pr_chip)
+                        .children(status_pill.map(|p| p.ml(SP_1))),
                 )
-                .child(div().flex().items_center().gap_1p5().min_w_0().child(title_el).children(title_discs));
+                .child(div().flex().items_center().gap(SP_3).min_w_0().child(title_el).children(title_discs));
         } else {
             row = row.child(
-                div().flex().items_center().justify_between().gap_1p5().min_w_0()
+                div().flex().items_center().gap(SP_3).min_w_0()
                     .child(title_el)
                     .children(title_remote)
+                    .children(pr_chip)
                     .children(title_discs)
-                    .child(status_pill),
+                    .children(status_pill),
             );
         }
 
-        let pr_chip = pr.map(|pr| pr_chip(item.id.as_str(), pr, c, cx));
         if let Some(discs) = foot_discs {
             row = row.child(
-                div().flex().items_center().justify_between().gap_1p5().min_w_0().text_size(px(10.5)).text_color(c.subtle)
-                    .child(div().flex_1().min_w_0().truncate().font_family(mono).child(foot_left))
-                    .children(pr_chip)
+                div().flex().items_center().gap(SP_3).min_w_0().min_h(px(14.0)).mt(px(1.0)).text_size(px(10.5)).text_color(c.subtle)
+                    .child(
+                        div().flex_1().min_w_0().flex().items_center().gap(px(3.0)).font_family(mono)
+                            .when(!foot_left.is_empty(), |d| d.child(foot_icon.size(px(11.0)).flex_shrink_0()))
+                            .child(div().min_w_0().truncate().child(foot_left)),
+                    )
                     .child(discs),
             );
         }
@@ -1518,9 +1517,10 @@ impl Root {
             .flex()
             .items_center()
             .justify_between()
-            .px_1p5()
-            .pt(px(section_header_top_pad(first)))
-            .pb(px(3.0))
+            .h(px(28.0))
+            .pl(SP_5)
+            .pr(SP_3)
+            .mt(px(section_header_top_pad(first)))
             .rounded(R_SM)
             .text_size(T_XS)
             .font_weight(FontWeight::SEMIBOLD)
@@ -1535,15 +1535,15 @@ impl Root {
             }))
             .child(label)
             .child(
-                div().flex().items_center().gap_1().text_size(px(10.5)).font_weight(FontWeight::NORMAL)
+                div().flex().items_center().gap(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM)
                     .child(count.to_string())
-                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.5))),
+                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(ICON_XS).opacity(0.7)),
             )
             .into_any_element()
     }
 
     fn count_badge(n: usize, c: Colors) -> Div {
-        div().min_w(px(16.0)).h(px(16.0)).px_1().flex().items_center().justify_center().rounded_full().bg(c.accent).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.on_accent).child(n.to_string())
+        div().min_w(px(15.0)).h(px(15.0)).px(SP_1).flex().items_center().justify_center().rounded_full().bg(c.accent).border_2().border_color(c.app).text_size(px(9.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.on_accent).child(n.to_string())
     }
 
     /// Agents waiting for you, in every workspace (used by collapsed rail).
@@ -1583,45 +1583,46 @@ impl Root {
             .flex()
             .items_center()
             .justify_between()
-            .gap_2()
-            .px_2p5()
-            .h(px(34.0))
+            .gap(SP_5)
+            .px(SP_5)
+            .h(H_NAV)
             .rounded(px(9.0))
             .border_1()
             .cursor_pointer()
             .text_size(T_MD)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(c.fg)
-            .when(home_on, |d| d.bg(c.active).border_color(c.border_strong))
-            .when(!home_on, |d| d.bg(card_bg(c)).border_color(c.edge).hover(move |d| d.bg(c.hover)))
+            .when(home_on, |d| d.bg(c.raised).border_color(c.border).text_color(c.fg))
+            .when(!home_on, |d| d.border_color(gpui_kit::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
             .tooltip(move |window, cx| Tooltip::new(home_tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_home_chat(window, cx);
             }))
             .child(
-                div().flex().items_center().gap_2()
-                    .child(Icon::new(IconName::LayoutDashboard).size(px(14.0)).text_color(if home_on { c.fg } else { c.muted }))
+                div().flex().items_center().gap(SP_5)
+                    .child(Icon::new(IconName::House).size(ICON))
                     .child("Home"),
             )
             .when(needs_you > 0, |d| {
                 d.child(
                     div()
                         .id("nav-home-needs-you")
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(Hsla { a: 0.18, ..c.warning })
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .gap(SP_2)
+                        .px(SP_3)
+                        .h(px(20.0))
+                        .rounded(R_SM)
+                        .text_size(T_XS)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(c.warning)
                         .cursor_pointer()
-                        .hover(move |d| d.bg(Hsla { a: 0.28, ..c.warning }))
+                        .hover(move |d| d.bg(c.hover))
                         .tooltip(|window, cx| Tooltip::new("Jump to next thread needing your input").build(window, cx))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
                             this.execute(Command::NextAttention, window, cx);
                         }))
+                        .child(div().size(px(6.0)).rounded_full().bg(c.warning))
                         .child(format!("{needs_you} needs you")),
                 )
             });
@@ -1648,14 +1649,14 @@ impl Root {
             let on = active_filter.is_some();
             div()
                 .id("sidebar-filter")
-                .size(px(24.0))
+                .size(H_BTN_SM)
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(R_SM)
                 .cursor_pointer()
-                .when(on, |d| d.bg(Hsla { a: 0.16, ..c.accent }).text_color(c.accent).hover(move |d| d.bg(Hsla { a: 0.26, ..c.accent })))
+                .when(on, |d| d.bg(c.accent_soft).text_color(c.accent).hover(move |d| d.bg(c.active)))
                 .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .tooltip(move |window, cx| Tooltip::new(filter_tip.clone()).build(window, cx))
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1670,7 +1671,7 @@ impl Root {
                     let at = e.position();
                     this.open_thread_filter(point(at.x - px(6.0), at.y + px(16.0)), cx)
                 }))
-                .child(Icon::new(IconName::ListFilter).size(px(14.0)))
+                .child(Icon::new(IconName::ListFilter).size(ICON_SM))
         });
 
         // Top row 2: borderless "Search threads…" with the folder (add workspace), the project filter
@@ -1679,10 +1680,17 @@ impl Root {
         let search_row = div()
             .flex()
             .items_center()
-            .gap_1()
-            .px_1()
-            .py(px(2.0))
-            .child(Icon::new(IconName::Search).size(px(13.0)).flex_shrink_0().text_color(c.subtle))
+            .gap(SP_4)
+            .h(H_INPUT)
+            .pl(SP_5)
+            .pr(SP_2)
+            .mt(SP_3)
+            .mb(SP_1)
+            .rounded(R_MD)
+            .border_1()
+            .border_color(c.border)
+            .text_color(c.subtle)
+            .child(Icon::new(IconName::Search).size(ICON_SM).flex_shrink_0().text_color(c.subtle))
             .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).text_size(T_SM)))
             .when(!query.is_empty(), |d| {
                 d.child(
@@ -1707,7 +1715,7 @@ impl Root {
             .child(
                 div()
                     .id("new-workspace")
-                    .size(px(24.0))
+                    .size(H_BTN_SM)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1718,13 +1726,13 @@ impl Root {
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .tooltip(|window, cx| Tooltip::new("Add workspace…").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.execute(Command::WorkspaceCreate, window, cx)))
-                    .child(Icon::new(IconName::FolderOpen).size(px(14.0))),
+                    .child(Icon::new(IconName::Folder).size(ICON_SM)),
             )
             .children(filter_button)
             .child(
                 div()
                     .id("sidebar-new-thread")
-                    .size(px(24.0))
+                    .size(H_BTN_SM)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1737,18 +1745,14 @@ impl Root {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.execute(Command::NewThread { workspace_id: None }, window, cx);
                     }))
-                    .child(Icon::new(IconName::Plus).size(px(14.0))),
+                    .child(Icon::new(IconName::Plus).size(ICON_SM)),
             );
 
         let top = div()
             .flex()
             .flex_col()
-            .gap_1p5()
-            .px_2()
-            .pt_2p5()
-            .pb_2()
-            .border_b_1()
-            .border_color(c.edge)
+            .gap(SP_1)
+            .pt(SP_2)
             .child(home_row)
             .child(search_row);
 
@@ -1764,24 +1768,39 @@ impl Root {
                 let sections = threads::lifecycle_sections(threads, &query, active_filter.as_deref());
                 let ready_open = searching || section_open(s, "ready", true);
                 let working_open = searching || section_open(s, "working", true);
+                let needs_open = searching || section_open(s, "needs", true);
                 if let Some(strip) = self.render_machine_strip(active_filter.as_deref(), c, cx) {
                     body = body.child(strip);
                 }
 
-                if !sections.ready.is_empty() {
-                    body = body.child(self.render_section_header("sec-ready", "Ready", sections.ready.len(), ready_open, "ready", true, !has_leading_content, c, cx));
+                // Threads waiting for you get a section of their own, above the rest.
+                let waits = |t: &&&ThreadItem| t.status == ThreadStatus::NeedsYou;
+                let needs: Vec<&ThreadItem> = sections.ready.iter().chain(&sections.working).filter(waits).copied().collect();
+                let ready: Vec<&ThreadItem> = sections.ready.iter().filter(|t| !waits(t)).copied().collect();
+                let working: Vec<&ThreadItem> = sections.working.iter().filter(|t| !waits(t)).copied().collect();
+                if !needs.is_empty() {
+                    body = body.child(self.render_section_header("sec-needs", "Needs you", needs.len(), needs_open, "needs", true, !has_leading_content, c, cx));
                     has_leading_content = true;
-                    if ready_open {
-                        for item in &sections.ready {
+                    if needs_open {
+                        for item in &needs {
                             body = body.child(self.render_thread_row(item, true, c, cx));
                         }
                     }
                 }
-                if !sections.working.is_empty() || sections.ready.is_empty() {
-                    body = body.child(self.render_section_header("sec-working", "Working", sections.working.len(), working_open, "working", true, !has_leading_content, c, cx));
+                if !ready.is_empty() {
+                    body = body.child(self.render_section_header("sec-ready", "Ready", ready.len(), ready_open, "ready", true, !has_leading_content, c, cx));
+                    has_leading_content = true;
+                    if ready_open {
+                        for item in &ready {
+                            body = body.child(self.render_thread_row(item, true, c, cx));
+                        }
+                    }
+                }
+                if !working.is_empty() || (ready.is_empty() && needs.is_empty()) {
+                    body = body.child(self.render_section_header("sec-working", "Working", working.len(), working_open, "working", true, !has_leading_content, c, cx));
                     has_leading_content = true;
                     if working_open {
-                        if sections.working.is_empty() && sections.ready.is_empty() {
+                        if working.is_empty() && ready.is_empty() && needs.is_empty() {
                             let empty = match (&active_filter, searching) {
                                 (Some(key), true) => format!("No matching threads in {}", self.filter_label(key)),
                                 (Some(key), false) => format!("No threads in {}", self.filter_label(key)),
@@ -1805,7 +1824,7 @@ impl Root {
                                     }),
                             );
                         } else {
-                            for item in &sections.working {
+                            for item in &working {
                                 body = body.child(self.render_thread_row(item, true, c, cx));
                             }
                         }
@@ -1818,7 +1837,6 @@ impl Root {
                                 .id("sidebar-settled-dock")
                                 .debug_selector(|| "sidebar-settled-dock".to_string())
                                 .flex_shrink_0()
-                                .px(px(SIDEBAR_LIST_INSET))
                                 .pt_1p5()
                                 .pb_1p5()
                                 .child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), false, "settled", false, true, c, cx))
@@ -2079,10 +2097,6 @@ impl Root {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded_2xl()
-            .border_1()
-            .border_color(c.edge)
-            .bg(c.panel)
             .child(top)
             .child(
                 div()
@@ -2091,7 +2105,6 @@ impl Root {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.sidebar.list_scroll)
-                    .px(px(SIDEBAR_LIST_INSET))
                     .pt(px(SIDEBAR_LIST_INSET))
                     .pb_3()
                     .child(body),
@@ -2103,7 +2116,6 @@ impl Root {
     /// Quiet utility strip (Sessions · Review · History · Add workspace) above logo, version,
     /// update button, theme toggle and settings.
     fn render_sidebar_footer(&self, rail: bool, review_count: usize, settings_tip: &str, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mono = crate::fonts::mono(cx);
         let s = self.state.read(cx);
         let keys = |cmd: Command| commands::keys_for(&cmd, s);
         let overlay = |o: Overlay| Command::Overlay { overlay: o, provider: None };
@@ -2119,7 +2131,7 @@ impl Root {
         let installing = self.updates.is_installing();
         let install_pct = self.updates.install_percent();
         let settings_tip = settings_tip.to_string();
-        let icon_button = move |id: &'static str| div().id(id).size(px(26.0)).flex().items_center().justify_center().rounded_md().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
+        let icon_button = move |id: &'static str| crate::ui::kit::icon_button(c, id, true);
         let update_button = update.map(|version| {
             let tip = if installing {
                 match install_pct {
@@ -2161,58 +2173,59 @@ impl Root {
                 let next = theme::theme_by_id(&this.state.read(cx).theme).pair.clone();
                 this.execute(Command::Theme(next), window, cx);
             }))
-            .child(Icon::new(if dark { IconName::Sun } else { IconName::Moon }).size(px(14.0)));
+            .child(Icon::new(if dark { IconName::Sun } else { IconName::Moon }).size(ICON_SM));
         let settings_button = icon_button("settings-button")
             .tooltip(move |window, cx| Tooltip::new(settings_tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(None), window, cx)))
             .child(Icon::new(crate::assets::AppIcon::Gear).size(crate::theme::ICON_SM));
-        let logo = img(LOGO.clone()).size(px(26.0)).flex_shrink_0().rounded(px(7.0)).object_fit(ObjectFit::Cover);
+        let logo = img(LOGO.clone()).size(H_BTN).flex_shrink_0().rounded(R_MD).object_fit(ObjectFit::Cover);
         if rail {
             return div().flex().flex_col().items_center().gap_1().py_2()
                 .child(logo).children(update_button).child(settings_button);
         }
+        // Three equal-width icon buttons (mockup `.foot .icons`).
+        let strip_button = move |id: &'static str| icon_button(id).flex_1().w_auto();
         let quiet_strip = div()
             .flex()
             .items_center()
-            .gap_0p5()
-            .px_2()
-            .pt_1p5()
-            .pb_0p5()
-            .border_t_1()
-            .border_color(c.edge)
+            .gap(SP_1)
+            .px(SP_1)
             .child(
-                icon_button("nav-sessions")
+                strip_button("nav-sessions")
                     .tooltip(move |window, cx| Tooltip::new(progress_tip.clone()).build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Progress, provider: None }, window, cx)))
-                    .child(Icon::new(IconName::Activity).size(px(13.5))),
+                    .child(Icon::new(IconName::Activity).size(ICON_SM)),
             )
             .child(
-                icon_button("nav-review")
+                strip_button("nav-review")
                     .relative()
                     .tooltip(move |window, cx| Tooltip::new(review_tip.clone()).build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::Review, provider: None }, window, cx)))
-                    .child(Icon::new(IconName::Inbox).size(px(13.5)))
-                    .when(review_count > 0, |d| {
-                        d.child(div().absolute().top(px(-2.0)).right(px(-2.0)).child(Self::count_badge(review_count, c)))
-                    }),
+                    .child(div().relative().child(Icon::new(IconName::Inbox).size(ICON_SM)).when(review_count > 0, |d| {
+                        d.child(div().absolute().top(px(-6.0)).left(px(8.0)).child(Self::count_badge(review_count, c)))
+                    })),
             )
             .child(
-                icon_button("nav-history")
+                strip_button("nav-history")
                     .tooltip(move |window, cx| Tooltip::new(history_tip.clone()).build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Overlay { overlay: Overlay::History, provider: None }, window, cx)))
-                    .child(Icon::new(IconName::Clock).size(px(13.5))),
+                    .child(Icon::new(IconName::Clock).size(ICON_SM)),
             );
         div()
             .flex()
             .flex_col()
+            .gap(SP_3)
+            .pt(SP_4)
+            .border_t_1()
+            .border_color(c.border)
             .child(quiet_strip)
             .child(
-                div().flex().items_center().gap_2().pl_3().pr_2().py_2()
-                    .child(logo)
+                div().flex().items_center().gap(SP_1).px(SP_2).pt(SP_3).pb(SP_1)
+                    .child(div().mr(SP_4).child(logo))
                     .child(div().flex().flex_col().min_w_0()
-                        .child(div().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("winfer"))
-                        .child(div().truncate().font_family(mono).text_size(px(10.0)).text_color(c.subtle).child(env!("CARGO_PKG_VERSION"))))
-                    .children(update_button)
+                        .child(div().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("winfer"))
+                        .child(div().truncate().text_size(T_XS).text_color(c.subtle).child(env!("CARGO_PKG_VERSION"))))
+                    .children(update_button.map(|b| b.ml(SP_3)))
                     .child(div().flex_1())
                     .child(theme_button)
                     .child(settings_button),

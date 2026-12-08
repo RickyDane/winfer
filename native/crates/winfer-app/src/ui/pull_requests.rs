@@ -40,12 +40,64 @@ impl PrState {
     }
 }
 
+/// A pull request's checks, summed up: any failed, else any still running, else all passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Checks {
+    Passed,
+    Running,
+    Failed,
+}
+
+impl Checks {
+    pub fn word(self) -> &'static str {
+        match self {
+            Checks::Passed => "checks passed",
+            Checks::Running => "checks running",
+            Checks::Failed => "checks failed",
+        }
+    }
+}
+
+/// Sums up `statusCheckRollup` (check runs and commit statuses); None without any.
+fn rollup(items: &[serde_json::Value]) -> Option<Checks> {
+    let mut running = false;
+    for item in items {
+        let text = |k: &str| item[k].as_str().unwrap_or_default().to_ascii_uppercase();
+        // A check run has a status and, once completed, a conclusion; a commit status a state.
+        let (status, conclusion, state) = (text("status"), text("conclusion"), text("state"));
+        let failed = matches!(conclusion.as_str(), "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE")
+            || matches!(state.as_str(), "FAILURE" | "ERROR");
+        if failed {
+            return Some(Checks::Failed);
+        }
+        running |= (!status.is_empty() && status != "COMPLETED") || matches!(state.as_str(), "PENDING" | "EXPECTED");
+    }
+    if items.is_empty() { None } else { Some(if running { Checks::Running } else { Checks::Passed }) }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Checked {
+    number: u64,
+    #[serde(default)]
+    status_check_rollup: Vec<serde_json::Value>,
+}
+
+/// What `gh pr list --json number,statusCheckRollup` printed: each pull request's checks.
+fn parse_checks(json: &str) -> Option<HashMap<u64, Checks>> {
+    let listed: Vec<Checked> = serde_json::from_str(json).ok()?;
+    Some(listed.into_iter().filter_map(|l| Some((l.number, rollup(&l.status_check_rollup)?))).collect())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Pr {
     pub number: u64,
     pub url: String,
     pub title: String,
     pub state: PrState,
+    /// Its checks, as GitHub sums them up; None when it has none or they couldn't be read
+    /// (only open pull requests are asked).
+    pub checks: Option<Checks>,
     branch: String,
     /// Opened from a fork.
     fork: bool,
@@ -81,7 +133,7 @@ fn parse_prs(json: &str) -> Option<Vec<Pr>> {
                     _ if l.is_draft => PrState::Draft,
                     _ => PrState::Open,
                 };
-                Pr { number: l.number, url: l.url, title: l.title, state, branch: l.head_ref_name, fork: l.is_cross_repository }
+                Pr { number: l.number, url: l.url, title: l.title, state, checks: None, branch: l.head_ref_name, fork: l.is_cross_repository }
             })
             .collect(),
     )
@@ -149,6 +201,18 @@ impl PrCache {
     }
 }
 
+/// `WINFER_NATIVE_PR_DEMO=1` (debug builds): every row shows a made-up pull request, cycling
+/// through open/draft and passed/running/failed checks, to check the links' look without GitHub.
+pub(super) fn demo_pr(row: &str) -> Option<Pr> {
+    if !cfg!(debug_assertions) || std::env::var_os("WINFER_NATIVE_PR_DEMO").is_none() {
+        return None;
+    }
+    let n = row.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
+    let checks = [Some(Checks::Passed), Some(Checks::Running), Some(Checks::Failed), None][(n % 4) as usize];
+    let state = if n % 3 == 0 { PrState::Draft } else { PrState::Open };
+    Some(Pr { number: 400 + n % 100, url: "https://github.com/".into(), title: "Demo".into(), state, checks, branch: String::new(), fork: false })
+}
+
 /// Where a pane works and on which branch, when that is on this machine.
 fn pane_target(p: &Pane, heads: &HashMap<String, Option<String>>) -> Option<(String, String)> {
     if p.remote.is_some() {
@@ -198,11 +262,27 @@ pub(super) fn pr_targets(s: &AppState, item: &ThreadItem, heads: &HashMap<String
     out
 }
 
-/// `gh pr list` in `root`; None when there's no `gh`, it fails or takes too long. Blocks.
+/// `gh pr list` in `root`, then the open ones' checks (asked apart: a list with every check of
+/// 200 pull requests is slow and big, and without checks the links still show); None when there's
+/// no `gh`, it fails or takes too long. Blocks.
 fn list(root: &str) -> Option<Vec<Pr>> {
+    let mut prs = parse_prs(&gh(root, &["pr", "list", "--state", "all", "--limit", "200", "--json", "number,url,title,state,isDraft,headRefName,isCrossRepository"])?)?;
+    if prs.iter().any(|p| matches!(p.state, PrState::Open | PrState::Draft))
+        && let Some(checks) = gh(root, &["pr", "list", "--state", "open", "--limit", "100", "--json", "number,statusCheckRollup"]).as_deref().and_then(parse_checks)
+    {
+        for pr in &mut prs {
+            pr.checks = checks.get(&pr.number).copied();
+        }
+    }
+    Some(prs)
+}
+
+/// Runs `gh` with `args` in `root` and returns what it printed; None when there's no `gh`, it
+/// fails or takes too long. Blocks.
+fn gh(root: &str, args: &[&str]) -> Option<String> {
     let gh = winfer_backend::env::find_command("gh")?;
     let mut cmd = std::process::Command::new(gh);
-    cmd.args(["pr", "list", "--state", "all", "--limit", "200", "--json", "number,url,title,state,isDraft,headRefName,isCrossRepository"])
+    cmd.args(args)
         .current_dir(root)
         .envs(winfer_backend::env::login_env())
         .env("GH_PROMPT_DISABLED", "1")
@@ -231,7 +311,7 @@ fn list(root: &str) -> Option<Vec<Pr>> {
         std::thread::sleep(Duration::from_millis(50));
     };
     let text = reader.join().ok()?.ok()?;
-    status.success().then(|| parse_prs(&text))?
+    status.success().then_some(text)
 }
 
 impl Root {
@@ -294,6 +374,27 @@ mod tests {
         assert_eq!(shown("feat/none"), None);
         assert_eq!(shown("feat/bad"), None, "only web links are kept");
         assert_eq!(parse_prs("gh: not signed in"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn checks_sum_up_to_failed_else_running_else_passed() {
+        let checks = parse_checks(r#"[
+            {"number":1,"statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"StatusContext","state":"SUCCESS"},{"status":"COMPLETED","conclusion":"SKIPPED"}]},
+            {"number":2,"statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":""},{"status":"COMPLETED","conclusion":"SUCCESS"}]},
+            {"number":3,"statusCheckRollup":[{"status":"IN_PROGRESS"},{"status":"COMPLETED","conclusion":"FAILURE"}]},
+            {"number":4,"statusCheckRollup":[{"__typename":"StatusContext","state":"PENDING"}]},
+            {"number":5,"statusCheckRollup":[{"__typename":"StatusContext","state":"ERROR"}]},
+            {"number":6,"statusCheckRollup":[]},
+            {"number":7}
+        ]"#).unwrap();
+        assert_eq!(checks.get(&1), Some(&Checks::Passed));
+        assert_eq!(checks.get(&2), Some(&Checks::Running));
+        assert_eq!(checks.get(&3), Some(&Checks::Failed));
+        assert_eq!(checks.get(&4), Some(&Checks::Running));
+        assert_eq!(checks.get(&5), Some(&Checks::Failed));
+        assert_eq!(checks.get(&6), None, "no checks, no colour");
+        assert_eq!(checks.get(&7), None);
+        assert_eq!(parse_checks("gh: not signed in"), None);
     }
 
     #[::core::prelude::v1::test]

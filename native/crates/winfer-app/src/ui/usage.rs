@@ -750,41 +750,60 @@ impl Root {
         Ok(format!("Paused. winfer will type this into your pane {reason}, at {}: “{message}”\nStop working now: finish your reply without starting anything new, and winfer will wake you.", at_text(due, now)))
     }
 
+    /// The title bar's usage button (mockup `.usg`): a ring per agent showing what's left, its
+    /// accounts counted on a badge; the numbers are in each ring's tooltip, a click opens its popup.
     pub(super) fn render_usage_meter(&self, c: Colors, cx: &mut Context<Self>) -> Div {
+        use crate::theme::{H_BTN, R_SM, SP_2, SP_3};
         let now = now_ms();
-        let mut row = div().flex().items_center().gap_1();
+        let open = self.usage.popover.is_some();
+        let mut row = div().h(H_BTN).flex().items_center().gap(SP_2).px(SP_3).rounded(R_SM).when(open, |d| d.bg(c.hover)).hover(move |d| d.bg(c.hover));
+        let mut any = false;
         for provider in ["claude", "codex", "agy"] {
             let Some(meter) = self.usage.provider_meter_state(provider, now) else { continue };
+            any = true;
+            let accounts = self.usage.accounts.iter().filter(|a| a.provider == provider && a.signed_in).count();
             let toggle = provider.to_string();
-            let pill = div()
-                .id(SharedString::from(format!("usage-{provider}")))
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .rounded_md()
-                .px_1p5()
-                .py_1()
-                .cursor_pointer()
-                .hover(move |d| d.bg(c.hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.usage.popover = if this.usage.popover.as_ref() == Some(&toggle) { None } else { Some(toggle.clone()) };
-                    cx.notify();
-                }));
-            row = row.child(match meter {
+            let name = match provider {
+                "claude" => "Claude",
+                "codex" => "Codex",
+                _ => "Gemini",
+            };
+            let several = (accounts > 1).then(|| format!(" · {accounts} accounts")).unwrap_or_default();
+            let (left, color, alert, tip) = match meter {
                 MeterState::Reading { left, has_error } => {
-                    let color = level_color(left, &c);
-                    let label_color = if left < 40.0 { color } else { c.muted };
-                    pill.child(usage_ring(provider, left, color, 22.0, c))
-                        .child(div().text_size(T_XS).text_color(label_color).child(format!("{:.0}%", left.round())))
-                        .when(has_error, |d| d.child(Icon::new(IconName::TriangleAlert).size(px(10.0)).text_color(c.warning)))
+                    let color = if left <= 10.0 { c.danger } else if left < 30.0 { c.warning } else { crate::theme::alpha(c.fg, 0.75) };
+                    let warn = if has_error { " · couldn't refresh" } else { "" };
+                    (left, color, has_error, format!("{name}: {:.0}% left{several}{warn}", left.round()))
                 }
                 MeterState::Unavailable { error_kind } => {
-                    let tip = error_kind.map(error_short_label).unwrap_or("usage expired — click to refresh").to_string();
-                    pill.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                        .child(usage_ring(provider, 0.0, c.warning, 22.0, c))
-                        .child(Icon::new(IconName::TriangleAlert).size(px(11.0)).text_color(c.warning))
+                    let why = error_kind.map(error_short_label).unwrap_or("usage expired — click to refresh");
+                    (0.0, c.warning, true, format!("{name}: {why}"))
                 }
-            });
+            };
+            let badge = if alert {
+                Some(div().child(Icon::new(IconName::TriangleAlert).size(px(9.0)).text_color(c.warning)))
+            } else {
+                (accounts > 1).then(|| {
+                    div().min_w(px(12.0)).h(px(12.0)).px(px(2.0)).flex().items_center().justify_center().rounded_full().bg(c.raised).border_1().border_color(c.app)
+                        .text_size(px(8.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(accounts.to_string())
+                })
+            };
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("usage-{provider}")))
+                    .relative()
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.usage.popover = if this.usage.popover.as_ref() == Some(&toggle) { None } else { Some(toggle.clone()) };
+                        cx.notify();
+                    }))
+                    .child(meter_ring(provider, left, color, c))
+                    .children(badge.map(|b| div().absolute().right(px(-3.0)).bottom(px(-3.0)).child(b))),
+            );
+        }
+        if !any {
+            return div();
         }
         row
     }
@@ -1108,13 +1127,15 @@ impl Root {
 }
 
 /// A ring that drains as the limit is used up, with the provider's mark inside.
-pub(super) fn usage_ring(provider: &str, left: f64, color: Hsla, size: f32, c: Colors) -> impl IntoElement {
+/// A title bar ring (mockup `.ring`): 24 px, a quiet track and the part left in `color` (a red
+/// track once it's empty), the agent's mark inside.
+fn meter_ring(provider: &str, left: f64, color: Hsla, c: Colors) -> Div {
     let fraction = (left / 100.0).clamp(0.0, 1.0) as f32;
-    let stroke = (size / 9.0).max(2.0);
+    let (size, stroke) = (24.0, 2.0);
+    let track = if fraction == 0.0 { crate::theme::alpha(color, 0.35) } else { c.active };
     let ring = canvas(|_, _, _| {}, move |bounds, _, window, _| {
         let center = bounds.center();
         let radius = (bounds.size.width.min(bounds.size.height) - px(stroke)) / 2.0;
-        // The track (a full circle), then the arc from 12 o'clock, clockwise.
         let mut arc = |from: f32, to: f32, color: Hsla| {
             let steps = (((to - from).abs() * 64.0).ceil() as usize).max(2);
             let mut path = PathBuilder::stroke(px(stroke));
@@ -1128,14 +1149,14 @@ pub(super) fn usage_ring(provider: &str, left: f64, color: Hsla, size: f32, c: C
                 window.paint_path(path, color);
             }
         };
-        arc(0.0, 1.0, if fraction == 0.0 { Hsla { a: 0.45, ..color } } else { c.border_strong });
+        arc(0.0, 1.0, track);
         if fraction > 0.0 {
             arc(0.0, fraction, color);
         }
     }).absolute().size_full();
     div().relative().size(px(size)).flex_shrink_0().flex().items_center().justify_center()
         .child(ring)
-        .child(crate::ui::code_pickers::mark(c, provider, size * 0.45, 1.0))
+        .child(crate::ui::code_pickers::mark(c, provider, 12.0, 1.0))
 }
 
 #[cfg(test)]

@@ -1561,6 +1561,7 @@ impl Root {
 
     /// The workspace tab: its main part toggles the pane view, the chevron picks a workspace.
     fn render_workspace_tab(&self, name: SharedString, active: bool, no_workspace: bool, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_SM, SP_1, SP_3, SP_4, SP_5, T_SM};
         let keys = commands::keys_for(&Command::WorkspaceTab, self.state.read(cx));
         let main_tip = match (active, self.welcome_showing(cx)) {
             (true, false) => "Show the welcome screen",
@@ -1568,44 +1569,47 @@ impl Root {
             _ => "Show the panes of this workspace",
         };
         let main_tip = keys.map_or(main_tip.to_string(), |k| format!("{main_tip} ({k})"));
-        let part = move |d: Stateful<Div>| d.flex().items_center().py_1().cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
+        let part = move |d: Stateful<Div>| d.h_full().flex().items_center().cursor_pointer().when(!active, |d| d.hover(move |d| d.text_color(c.fg)));
+        // A title bar segment (mockup `.seg`) in two parts: the name toggles, the chevron picks.
         div()
             .id("workspace-tab")
+            .h(H_BTN_SM)
             .flex()
             .items_center()
             .min_w_0()
-            .rounded_md()
-            .text_xs()
+            .rounded(R_SM)
+            .text_size(T_SM)
             .text_color(if active { c.fg } else { c.muted })
             .when(active, |d| d.bg(c.active))
             .child(
                 part(div().id("tab-workspace"))
-                    .gap_1p5()
+                    .gap(SP_3)
                     .min_w_0()
-                    .pl_2p5()
-                    .pr_1p5()
-                    .rounded_l_md()
+                    .pl(SP_5)
+                    .pr(SP_1)
                     .tooltip(crate::ui::code_view::tip(main_tip))
                     .on_click(cx.listener(|this, _, _, cx| this.workspace_tab(cx)))
-                    .child(Icon::new(IconName::LayoutGrid).size(px(12.0)).flex_shrink_0())
+                    .child(Icon::new(IconName::LayoutGrid).size(ICON_SM).flex_shrink_0())
                     .child(div().min_w_0().max_w(px(220.0)).truncate().child(name)),
             )
             .child(
                 part(div().id("tab-workspace-menu"))
                     .flex_shrink_0()
-                    .px_1()
-                    .rounded_r_md()
+                    .pl(SP_1)
+                    .pr(SP_4)
+                    .text_color(c.subtle)
                     .when(no_workspace, |d| d.opacity(0.5))
                     .tooltip(crate::ui::code_view::tip("Switch workspace"))
                     .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
                         let at = e.position();
                         this.open_workspace_tab_menu(point(at.x - px(12.0), at.y + px(18.0)), cx);
                     }))
-                    .child(Icon::new(IconName::ChevronDown).size(px(11.0))),
+                    .child(Icon::new(IconName::ChevronDown).size(ICON_XS)),
             )
     }
 
     fn render_title_bar(&self, live_count: usize, c: &Colors, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::theme::{H_TITLEBAR, ICON, ICON_SM, R_MD, R_SM, SP_1, SP_3, SP_5, SP_7};
         // Room for macOS's traffic lights; elsewhere the window controls sit at the right edge.
         let mac = cfg!(target_os = "macos");
         let controls = self.render_window_controls(c, window);
@@ -1625,49 +1629,39 @@ impl Root {
         let c = *c;
         let workspace_tab = self.render_workspace_tab(name, workspace_tab::tab_active(&view, self.welcome.forced), no_workspace, c, cx);
         let tab = move |id: &'static str, icon: IconName, label: SharedString, active: bool| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .rounded_md()
-                .px_2p5()
-                .py_1()
-                .text_xs()
-                .text_color(if active { c.fg } else { c.muted })
-                .when(active, |d| d.bg(c.active))
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .cursor_pointer()
-                .child(Icon::new(icon).size(px(12.0)))
-                .child(label)
+            crate::ui::kit::segment(c, id, active).rounded(R_SM).child(Icon::new(icon).size(ICON_SM)).child(label)
         };
+        // Mockup `.seg .c`: a quiet count after the label.
+        let count = move |n: usize| div().text_size(T_XS).text_color(c.subtle).child(n.to_string());
+        // Mockup `.btn.i`: the title bar's icon buttons.
+        let icon_btn = move |id: &'static str, icon: IconName| crate::ui::kit::icon_button(c, id, false).child(Icon::new(icon).size(ICON));
         let set = |v: View| cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| this.state.update(cx, |s, cx| { s.set_view(v.clone()); cx.notify(); }));
         div()
             .id("title-bar")
-            .h(px(40.0))
+            .h(H_TITLEBAR)
             .flex_shrink_0()
             .flex()
             .items_center()
-            .pl_3()
-            .when(controls.is_none(), |d| d.pr_3())
-            .gap_2()
-            .text_color(c.subtle)
+            .pl(SP_7)
+            .when(controls.is_none(), |d| d.pr(SP_5))
+            .gap(SP_3)
+            .text_color(c.muted)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             .child(
                 div().flex_1().h_full().flex().items_center().pl(px(if mac { 68.0 } else { 0.0 }))
                     .child(
-                        div().id("toggle-sidebar").rounded_sm().p_1().hover(move |d| d.bg(c.hover).text_color(c.fg)).cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::ToggleSidebar, window, cx)))
-                            .child(Icon::new(IconName::PanelLeft).size(px(15.0))),
+                        icon_btn("toggle-sidebar", IconName::PanelLeft)
+                            .tooltip(crate::ui::code_view::tip("Toggle sidebar"))
+                            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::ToggleSidebar, window, cx))),
                     )
                     .child(drag()),
             )
             .child(
-                div().flex().items_center().min_w_0().gap_0p5().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_0p5()
+                div().flex().items_center().min_w_0().gap(SP_1).rounded(R_MD).bg(c.hover).p(SP_1)
                     .child(workspace_tab)
                     .child(
                         tab("tab-overview", IconName::Layers, "Overview".into(), view == View::Overview)
-                            .child(div().text_size(px(10.0)).text_color(c.subtle).child(sessions.to_string()))
+                            .child(count(sessions))
                             .when(waiting, |d| d.child(div().size_1p5().rounded_full().bg(c.warning)))
                             .tooltip(crate::ui::code_view::tip(if view == View::Overview {
                                 "Exit Overview (⇧⌘O)"
@@ -1681,38 +1675,36 @@ impl Root {
                     .when(archived > 0 || view == View::Archive, |d| {
                         d.child(
                             tab("tab-archive", IconName::Archive, "Archive".into(), view == View::Archive)
-                                .child(div().text_size(px(10.0)).text_color(c.subtle).child(archived.to_string()))
+                                .child(count(archived))
                                 .on_click(set(View::Archive)),
                         )
                     })
                     .children(self.render_page_tabs(c, cx)),
             )
             .child(
-                div().flex_1().h_full().flex().items_center().justify_end().gap_2()
+                div().flex_1().h_full().flex().items_center().justify_end().gap(SP_3)
                     .child(drag())
                     // Persistent watchers whose pane is gone.
                     .children(self.render_bg_chip(schedule::ORPHANS, c, cx))
                     .child(self.render_usage_meter(c, cx))
                     .children(self.render_wake_badge(c, cx))
                     .child(
-                        div().id("live-voice").rounded_md().border_1().px_1p5().py_1().cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
-                            .text_color(if live_on { c.accent } else { c.subtle })
+                        icon_btn("live-voice", IconName::AudioLines)
+                            .when(live_on, |d| d.text_color(c.accent))
                             .tooltip(crate::ui::code_view::tip(if self.voice_facts().listening { "Send voice request" } else if live_on { "Talk to Jarvis (steer)" } else { "Start live voice conversation" }))
-                            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::LiveVoice, window, cx)))
-                            .child(Icon::new(IconName::AudioLines).size(px(13.0))),
+                            .on_click(cx.listener(|this, _, window, cx| this.execute(Command::LiveVoice, window, cx))),
                     )
                     .child(
-                        div().id("new-pane").flex().items_center().gap_1().rounded_md().border_1().border_color(c.edge).px_2().py_1().text_xs().cursor_pointer()
-                            .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                        crate::ui::kit::button(c, "new-pane", crate::ui::kit::Look::Line)
                             .tooltip(crate::ui::code_view::tip("New pane"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_new_menu(cx)))
-                            .child(Icon::new(IconName::Plus).size(px(13.0)))
+                            .child(Icon::new(IconName::Plus).size(ICON_SM))
                             .child("New"),
                     )
                     .child(
-                        div().id("toggle-side").rounded_sm().p_1().hover(move |d| d.bg(c.hover).text_color(c.fg)).cursor_pointer()
-                            .on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(ToggleSidePanel), cx)))
-                            .child(Icon::new(IconName::PanelRight).size(px(15.0))),
+                        icon_btn("toggle-side", IconName::PanelRight)
+                            .tooltip(crate::ui::code_view::tip("Toggle side panel"))
+                            .on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(ToggleSidePanel), cx))),
                     ),
             )
             // `.children` of an Option: nothing on macOS.
