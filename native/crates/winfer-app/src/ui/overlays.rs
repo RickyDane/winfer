@@ -1,7 +1,7 @@
 //! Modal layers: command palette, shortcut sheet, agents' questions, toasts
 //! (port of `features/palette`, `QuestionDialog.tsx` and `Toaster.tsx`).
 
-use crate::theme::{R_LG, R_SM, T_LG, T_MD, T_SM, T_XS};
+use crate::theme::{ICON, R_LG, R_MD, R_SM, SP_3, SP_5, SP_6, SP_7, T_LG, T_MD, T_SM, T_XS};
 use super::commands::{BINDINGS, Command, PaneRef, ViewTarget, chord_for, format_chord, keys_for};
 use super::*;
 use crate::model::Overlay;
@@ -187,6 +187,11 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
         .collect()
 }
 
+/// A key cap in the palette's rows and footer.
+fn key(c: Colors, text: impl Into<SharedString>) -> Div {
+    div().px(SP_3).py(px(1.0)).rounded(px(4.0)).border_1().border_color(c.border_strong).text_size(T_XS).text_color(c.muted).child(text.into())
+}
+
 impl Root {
     pub(super) fn open_palette(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
@@ -242,7 +247,7 @@ impl Root {
         let c = *c;
         let results = self.palette_results(cx);
         let selected = self.palette_selected.min(results.len().saturating_sub(1));
-        let mut list = div().id("palette-list").overflow_y_scroll().p_1p5().flex().flex_col();
+        let mut list = div().id("palette-list").overflow_y_scroll().p(SP_3).flex().flex_col();
         if results.is_empty() {
             list = list.child(div().px_3().py_6().text_center().text_xs().text_color(c.subtle).child("No matching commands"));
         }
@@ -254,16 +259,15 @@ impl Root {
                 [Command::Overlay { overlay: Overlay::NewPane, provider: Some(p) }] if p == "winfer"
             );
             list = list.child(
-                div().id(("palette-row", i)).flex().items_center().gap_2p5().rounded_lg().px_2p5().h(px(34.0)).flex_shrink_0().text_size(T_MD).cursor_pointer()
-                    .text_color(if i == selected { c.fg } else { c.muted })
+                div().id(("palette-row", i)).flex().items_center().gap(SP_6).rounded(R_MD).px(SP_5).h(px(38.0)).flex_shrink_0().text_size(T_MD).cursor_pointer()
+                    .text_color(c.fg)
                     .when(i == selected, |d| d.bg(c.active))
-                    .child(div().size(px(24.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md()
-                        .bg(if waiting { Hsla { a: 0.14, ..c.warning } } else { c.hover })
-                        .text_color(if waiting { c.warning } else if i == selected { c.accent } else { c.subtle })
+                    .child(div().size(ICON).flex_shrink_0().flex().items_center().justify_center()
+                        .text_color(if waiting { c.warning } else { c.muted })
                         .child(if is_winfer_new {
-                            crate::ui::code_pickers::mark(c, "winfer", 13.5, 1.0)
+                            crate::ui::code_pickers::mark(c, "winfer", 14.0, 1.0)
                         } else {
-                            Icon::new(palette_icon(&e.title)).size(px(13.0)).into_any_element()
+                            Icon::new(palette_icon(&e.title)).size(ICON).into_any_element()
                         }))
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if this.palette_selected != i {
@@ -274,7 +278,7 @@ impl Root {
                     .on_click(cx.listener(move |this, _, window, cx| this.run_palette(i, window, cx)))
                     .child(div().flex_1().truncate().child(e.title.clone()))
                     .when(is_winfer_new, |d| d.child(crate::ui::code_pickers::recommended_badge(c, true)))
-                    .when_some(e.keys.clone(), |d, k| d.child(div().rounded_sm().border_1().border_color(c.edge).bg(c.panel).px_1p5().py(px(1.0)).text_size(px(10.5)).text_color(c.subtle).child(k))),
+                    .when_some(e.keys.clone(), |d, k| d.child(key(c, k))),
             );
         }
         let total = results.len();
@@ -286,7 +290,7 @@ impl Root {
                 .child(
                     div()
                         .id("palette")
-                        .w(px(620.0)).max_h(px(540.0)).flex().flex_col().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.edge).bg(c.raised).shadow_2xl()
+                        .w(px(620.0)).max_h(px(540.0)).flex().flex_col().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.float).shadow_2xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
                             this.palette_selected = (this.palette_selected + 1).min(total.saturating_sub(1));
@@ -298,12 +302,15 @@ impl Root {
                             cx.stop_propagation();
                             cx.notify();
                         }))
-                        .child(div().flex().items_center().gap_2p5().px_4().h(px(50.0)).flex_shrink_0()
-                            .child(Icon::new(IconName::Search).size(px(16.0)).text_color(c.subtle))
+                        .child(div().flex().items_center().gap(SP_6).px(px(18.0)).h(px(54.0)).flex_shrink_0().border_b_1().border_color(c.edge)
+                            .child(Icon::new(IconName::Search).size(ICON).text_color(c.subtle))
                             .child(div().flex_1().child(Input::new(&input).appearance(false).text_size(T_LG))))
                         .child(list.flex_1().min_h_0())
-                        .child(div().flex().items_center().gap_3().px_4().h(px(34.0)).flex_shrink_0().text_size(T_XS).text_color(c.subtle)
-                            .child("↑↓ choose").child("↵ run").child("esc close").child(div().flex_1()).child(format!("{total} commands"))),
+                        .child({
+                            let hint = |k: &'static str, what: &'static str| div().flex().items_center().gap(SP_3).child(key(c, k)).child(what);
+                            div().flex().items_center().gap(SP_7).px(px(16.0)).h(px(38.0)).flex_shrink_0().border_t_1().border_color(c.edge).text_size(T_XS).text_color(c.subtle)
+                                .child(hint("↑↓", "choose")).child(hint("↵", "run")).child(hint("esc", "close")).child(div().flex_1()).child(format!("{total} commands"))
+                        }),
                 )
                 .into_any_element(),
         )
