@@ -235,6 +235,18 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps[2] = (1500, Type("Find why login.spec.ts fails about 1 in 8 runs on CI and fix it, no retries.\r"));
             steps.truncate(15);
         }
+        // Questions taking over the composer: three steps, the last one multi-select.
+        "ask" => {
+            steps.truncate(2);
+            steps.push((300, Type("Sweep the icons across the app\r")));
+            steps.push((300, Ev(json!({ "type": "turn_start" }))));
+            steps.push((300, Ev(json!({ "type": "text", "id": "q0", "text": "Before I touch the icons, three quick decisions." }))));
+            steps.push((300, Ev(json!({ "type": "approval", "id": "aq1", "tool": "", "title": "", "detail": "", "questions": [
+                { "header": "Logos", "question": "Should provider logos keep their brand colour, or be monochrome like the other icons?", "multi": false, "options": [{ "label": "Brand colour (Recommended)", "description": "Easier to tell providers apart" }, { "label": "Monochrome", "description": "Quieter, harder to tell apart at 14 px" }] },
+                { "header": "Icon size", "question": "Which size should icons use in rows and buttons?", "multi": false, "options": [{ "label": "14 px", "description": "Denser, matches 12 px text" }, { "label": "16 px", "description": "Current sidebar and toolbar size" }, { "label": "Follow the text size", "description": "Scales with the terminal text setting" }] },
+                { "header": "Scope", "question": "Which views should the icon sweep cover in this pass?", "multi": true, "options": [{ "label": "Sidebar", "description": "Thread cards, footer, search row" }, { "label": "Pane headers", "description": "Tile and actions" }, { "label": "Command palette", "description": "" }, { "label": "Settings", "description": "" }] }
+            ] }))));
+        }
         // The pickers open right after the model list arrives, so they can be checked on their own.
         "model" | "mode" | "effort" => {
             steps.truncate(2);
