@@ -1,7 +1,8 @@
 //! Panels that open over the chat: model, effort, mode, sessions, usage, tasks and the rest
 //! (port of `features/code/Sheets.tsx`).
 
-use super::code_view::{CodeView, alpha, ease_out, elapsed, rise, spinner, tip};
+use crate::theme::{T_MD, T_SM, T_XS};
+use super::code_view::{CodeView, ease_out, elapsed, rise, spinner, tip};
 use crate::code::names::{BACKENDS, ModelTier, backend_of, base_spec, fast_spec, is_fast, model_name, model_tier};
 use crate::code::protocol::*;
 use crate::code::state::{Sheet, now_ms};
@@ -278,7 +279,7 @@ impl CodeView {
                         .bg(c.raised)
                         .border_1()
                         .border_color(c.border)
-                        .shadow(vec![BoxShadow { color: alpha(black(), if c.light { 0.12 } else { 0.4 }), offset: point(px(0.0), px(6.0)), blur_radius: px(18.0), spread_radius: px(0.0), inset: false }])
+                        .shadow(vec![BoxShadow { color: c.shadow, offset: point(px(0.0), px(6.0)), blur_radius: px(18.0), spread_radius: px(0.0), inset: false }])
                         .hover(move |d| d.bg(c.hover))
                         .tooltip(tip("Jump to latest"))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -325,7 +326,7 @@ impl CodeView {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(13.0))
+                    .text_size(T_MD)
                     .when(is_task_log, |d| d.line_height(px(16.0)))
                     .text_color(c.fg)
                     .child(title),
@@ -413,7 +414,7 @@ impl CodeView {
                     }))
                     .child(div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().bg(if selected || on_fast { Hsla { a: 0.18, ..c.accent } } else { c.hover })
                         .child(Icon::new(match tier { ModelTier::Fast => IconName::Zap, ModelTier::Frontier => IconName::Sparkles, ModelTier::Balanced => IconName::Cpu }).size(px(14.0)).text_color(if selected || on_fast { c.accent } else { c.muted })))
-                    .child(div().flex().flex_col().flex_1().min_w_0().child(div().truncate().text_color(c.fg).child(name)).child(div().truncate().text_size(px(11.0)).text_color(c.subtle).child(info.detail.clone())));
+                    .child(div().flex().flex_col().flex_1().min_w_0().child(div().truncate().text_color(c.fg).child(name)).child(div().truncate().text_size(T_XS).text_color(c.subtle).child(info.detail.clone())));
                 if !tier_label.is_empty() {
                     let tint = if matches!(tier, ModelTier::Frontier) { c.accent } else { c.warning };
                     row = row.child(div().text_size(px(10.0)).px_1p5().py_0p5().rounded_full().bg(Hsla { a: 0.14, ..tint }).text_color(tint).child(tier_label));
@@ -439,7 +440,7 @@ impl CodeView {
                 for level in std::iter::once("default").chain(EFFORTS) {
                     let on = (level == "default" && effort.is_empty()) || effort == level;
                     let (model, level_s) = (st.sub_model.clone(), level.to_string());
-                    row = row.child(div().id(SharedString::from(format!("se-{level}"))).px_2().h(px(22.0)).flex().items_center().rounded_md().border_1().text_size(px(11.0)).cursor_pointer()
+                    row = row.child(div().id(SharedString::from(format!("se-{level}"))).px_2().h(px(22.0)).flex().items_center().rounded_md().border_1().text_size(T_XS).cursor_pointer()
                         .text_color(if on { c.fg } else { c.muted })
                         .on_click(cx.listener(move |this, _, _, cx| this.send(Cmd::SetSubagent { model: model.clone(), effort: if level_s == "default" { None } else { Some(level_s.clone()) } }, cx)))
                         .child(effort_label(level)));
@@ -474,7 +475,7 @@ impl CodeView {
                 div().w(px(3.5)).h(px(5.0 + b as f32 * 2.2)).rounded_full().bg(if filled { if on { c.accent } else { c.muted } } else { c.border_strong })
             }));
             let glyph: AnyElement = if rank.is_some() { bars.into_any_element() } else { div().h(px(18.0)).flex().items_center().child(Icon::new(IconName::Sparkles).size(px(15.0)).text_color(if on { c.accent } else { c.muted })).into_any_element() };
-            strip = strip.child(div().id(SharedString::from(format!("e-{level}"))).flex_1().min_w(px(88.0)).flex().flex_col().items_center().gap_2().py_3().rounded_xl().border_1().cursor_pointer().text_size(px(12.0))
+            strip = strip.child(div().id(SharedString::from(format!("e-{level}"))).flex_1().min_w(px(88.0)).flex().flex_col().items_center().gap_2().py_3().rounded_xl().border_1().cursor_pointer().text_size(T_SM)
                 .when(on, |d| d.bg(Hsla { a: 0.12, ..c.accent }).text_color(c.fg))
                 .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -485,7 +486,7 @@ impl CodeView {
                 .child(effort_label(level)));
         }
         let ultra = ultra_backend.map(|b| self.ultracode_toggle(c, b, ultra_on, false, "sheet", cx));
-        div().flex().flex_col().gap_3().child(strip).children(ultra).child(div().flex().items_center().gap_2().px_1().text_size(px(12.0)).text_color(c.muted).child(Icon::new(IconName::Info).size(px(13.0)).text_color(c.subtle)).child(effort_hint(&current))).into_any_element()
+        div().flex().flex_col().gap_3().child(strip).children(ultra).child(div().flex().items_center().gap_2().px_1().text_size(T_SM).text_color(c.muted).child(Icon::new(IconName::Info).size(px(13.0)).text_color(c.subtle)).child(effort_hint(&current))).into_any_element()
     }
 
     fn sheet_mode(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
@@ -549,7 +550,7 @@ impl CodeView {
         let mut out = div().flex().flex_col().gap_3();
         let mut k = div().flex().flex_col().gap_1();
         for (key, d) in keys {
-            k = k.child(div().flex().gap_3().text_size(px(12.0)).child(div().w(px(90.0)).flex_shrink_0().font_family(mono.clone()).text_color(c.fg).child(key)).child(div().text_color(c.muted).child(d)));
+            k = k.child(div().flex().gap_3().text_size(T_SM).child(div().w(px(90.0)).flex_shrink_0().font_family(mono.clone()).text_color(c.fg).child(key)).child(div().text_color(c.muted).child(d)));
         }
         out = out.child(k);
         let mut cmds = div().flex().flex_col();
@@ -621,13 +622,13 @@ impl CodeView {
             meta.push(elapsed(now.saturating_sub(t.started_at)));
             out = out.child(div().flex().flex_col().gap_0p5().rounded_md().border_1().border_color(c.edge).px_2().py_1p5()
                 .child(div().flex().items_center().gap_1p5().child(glyph).child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c.fg).child(title))
-                    .when(has_log, |d| d.child(div().id(SharedString::from(format!("log-{id_log}"))).px_1p5().rounded_md().cursor_pointer().text_size(px(11.0)).text_color(c.muted).hover(move |d| d.bg(c.hover)).on_click(cx.listener(move |this, _, _, cx| {
+                    .when(has_log, |d| d.child(div().id(SharedString::from(format!("log-{id_log}"))).px_1p5().rounded_md().cursor_pointer().text_size(T_XS).text_color(c.muted).hover(move |d| d.bg(c.hover)).on_click(cx.listener(move |this, _, _, cx| {
                         let id = id_log.clone();
                         this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
                     })).child("Output")))
-                    .when(running, |d| d.child(div().id(SharedString::from(format!("stop-{id_stop}"))).px_1p5().rounded_md().cursor_pointer().text_size(px(11.0)).text_color(c.danger).hover(move |d| d.bg(c.hover)).on_click(cx.listener(move |this, _, _, cx| this.send(Cmd::StopTask(id_stop.clone()), cx))).child("Stop"))))
+                    .when(running, |d| d.child(div().id(SharedString::from(format!("stop-{id_stop}"))).px_1p5().rounded_md().cursor_pointer().text_size(T_XS).text_color(c.danger).hover(move |d| d.bg(c.hover)).on_click(cx.listener(move |this, _, _, cx| this.send(Cmd::StopTask(id_stop.clone()), cx))).child("Stop"))))
                 .child(dim(c, meta.join(" · ")))
-                .when_some(t.recent_lines.last().cloned(), |d, l| d.child(div().truncate().text_size(px(11.0)).text_color(c.subtle).child(l))));
+                .when_some(t.recent_lines.last().cloned(), |d, l| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(l))));
         }
         out.into_any_element()
     }
@@ -717,7 +718,7 @@ impl CodeView {
                 details = details.child(
                     div()
                         .min_w_0()
-                        .text_size(px(11.0))
+                        .text_size(T_XS)
                         .line_height(px(14.0))
                         .text_color(c.subtle)
                         .child(f.clone()),
@@ -730,7 +731,7 @@ impl CodeView {
         if let Some(t) = task {
             let is_board = t.is_swarm_board();
             if !is_board && t.ev.agent.is_some() && !t.recent_lines.is_empty() {
-                let mut steps = div().flex().flex_col().gap_0p5().font_family(mono.clone()).text_size(px(11.0));
+                let mut steps = div().flex().flex_col().gap_0p5().font_family(mono.clone()).text_size(T_XS);
                 let n = t.recent_lines.len();
                 for (i, l) in t.recent_lines.iter().enumerate() {
                     let current = t.running() && i + 1 == n;

@@ -1,5 +1,6 @@
 //! Settings → winfer code and Mobile (port of `HarnessSettings` and `MobileSettings`).
 
+use crate::theme::{R_LG, T_MD, T_SM, T_XS};
 use super::settings_kit::{alpha, badge, empty_state, icon_tile, panel, section};
 use super::settings_system::{Look, button, result_banner};
 use super::*;
@@ -622,7 +623,7 @@ impl Root {
             list = list.child(div().flex().items_center().gap_3().px_3p5().py_2p5().when(i > 0, |d| d.border_t_1().border_color(c.border))
                 .child(icon_tile(c.muted, IconName::Server, 30.0))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone()))
+                    .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone()))
                     .child(div().text_size(px(11.5)).text_color(c.subtle).child("A phone paired with it follows its agents with this machine off.")))
                 .child(button(c, SharedString::from(format!("server-pair-{peer}")), Some(IconName::QrCode), "Pair a phone", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.pair_phone_with(&target, cx)))));
             // Its phones, each with Unpair.
@@ -650,7 +651,7 @@ impl Root {
                         .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.warning).child(Icon::new(IconName::KeyRound).size(px(12.0))).child("The code holds the key to its agents: don't share it. It works once."))
                         .child(div().flex_1())
                         .child(div().flex().items_center().gap_2()
-                            .child(div().flex_1().text_size(px(11.0)).text_color(c.subtle).child(if left > 0 { format!("expires in {}:{:02}", left / 60, left % 60) } else { "expired: make a new one".into() }))
+                            .child(div().flex_1().text_size(T_XS).text_color(c.subtle).child(if left > 0 { format!("expires in {}:{:02}", left / 60, left % 60) } else { "expired: make a new one".into() }))
                             .child(button(c, "server-pair-copy", Some(IconName::Link), "Copy link", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                                 this.toast("Pairing link copied", cx);
@@ -713,11 +714,11 @@ impl Root {
             };
             let left = ((p["expiresAt"].as_f64().unwrap_or(0.0) - now) / 1000.0).max(0.0) as u64;
             let step = |n: &str, title: &str, sub: Option<&str>| div().flex().items_start().gap_2p5()
-                .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(c.accent, 0.16)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(n.to_string()))
+                .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(c.accent, 0.16)).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(n.to_string()))
                 .child(div().flex().flex_col().gap_0p5().pt(px(1.0))
                     .child(div().text_size(px(12.5)).text_color(c.fg).child(title.to_string()))
                     .when_some(sub, |d, s| d.child(div().text_size(px(11.5)).text_color(c.subtle).child(s.to_string()))));
-            div().flex().gap_4().p_4().rounded(px(12.0)).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
+            div().flex().gap_4().p_4().rounded(R_LG).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
                 .child(div().size(px(184.0)).flex_shrink_0().overflow_hidden().rounded_lg().bg(gpui_kit::white()).p_2().children(self.harness_page.qr.clone().map(|q| img(q).size_full())))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_3()
                     .child(step("1", "Scan the code with your phone's camera", None))
@@ -725,10 +726,10 @@ impl Root {
                     .child(step("3", "Allow notifications", Some("On iPhone they need iOS 16.4 or later and the Home Screen app.")))
                     .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.warning).child(Icon::new(IconName::KeyRound).size(px(12.0))).child("The code holds the key to your agents: don't share it. It works once."))
                     .child(div().flex_1())
-                    .child(div().flex().items_center().gap_2().px_3().py_2().rounded_lg().bg(c.app).text_size(px(12.0)).text_color(c.muted)
+                    .child(div().flex().items_center().gap_2().px_3().py_2().rounded_lg().bg(c.app).text_size(T_SM).text_color(c.muted)
                         .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(dot))
                         .child(div().flex_1().min_w_0().truncate().child(waiting))
-                        .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(format!("expires in {}:{:02}", left / 60, left % 60)))
+                        .child(div().flex_shrink_0().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(format!("expires in {}:{:02}", left / 60, left % 60)))
                         .child(button(c, "mobile-copy", Some(IconName::Link), "Copy link", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                             this.toast("Pairing link copied", cx);
@@ -754,7 +755,7 @@ impl Root {
                 list = list.child(div().flex().items_center().gap_3().px_3p5().py_2p5().when(i > 0, |d| d.border_t_1().border_color(c.border))
                     .child(icon_tile(c.muted, IconName::Smartphone, 30.0))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                        .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
+                        .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
                         .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle)
                             .child(div().size(px(7.0)).rounded_full().bg(if open { c.success } else if connected { c.subtle } else { c.danger }))
                             .child(seen)
@@ -791,8 +792,8 @@ impl Root {
         };
         let relay_card = panel(c).flex_row().items_start().gap_4().px_4().py_3p5()
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Relay URL"))
-                .child(div().text_size(px(12.0)).text_color(c.subtle).child(card_description("Relay"))))
+                .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Relay URL"))
+                .child(div().text_size(T_SM).text_color(c.subtle).child(card_description("Relay"))))
             .child(div().w(px(300.0)).flex_shrink_0().flex().flex_col().gap_2()
                 .child(div().font_family(mono).child(Input::new(&relay)))
                 .child(div().flex().items_center().justify_end().gap_2()
@@ -819,7 +820,7 @@ impl Root {
             .child(section(c, "Paired phones", Some(format!("{count} phone{}", if count == 1 { "" } else { "s" }))))
             .child(phones)
             .when_some(servers, |d, list| d.child(section(c, "Your servers", Some("phones paired with a server directly".into()))).child(list))
-            .child(div().flex().items_center().gap_2().mx(px(2.0)).mb(px(-6.0)).text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child("Relay").child(div().flex_1()).children(relay_state))
+            .child(div().flex().items_center().gap_2().mx(px(2.0)).mb(px(-6.0)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child("Relay").child(div().flex_1()).children(relay_state))
             .child(relay_card)
             .children(relay_result)
     }

@@ -82,15 +82,14 @@ pub(in crate::ui) fn mark(c: Colors, provider: Option<&str>, model: Option<&str>
     let of_agent = [("claude", Family::Claude), ("codex", Family::OpenAi), ("gemini", Family::Gemini), ("antigravity", Family::Gemini), ("agy", Family::Gemini), ("grok", Family::Grok), ("cursor", Family::Cursor)]
         .into_iter().find(|(id, _)| name.starts_with(id)).map(|(_, f)| f);
     let family = model.and_then(|m| model_badge(name, None, Some(m))).map(|b| b.family).filter(|f| *f != Family::Other).or(of_agent)?;
-    let hex = crate::theme::hex;
-    let mono = hex(if c.light { "#1f1f1f" } else { "#e6e6e6" });
+    let (hex, mono) = (crate::theme::hex, c.fg);
     Some(match family {
-        Family::Claude => (hex("#d97757"), "claude"),
+        Family::Claude => (hex(crate::theme::brand::CLAUDE), "claude"),
         Family::OpenAi => (mono, "openai"),
-        Family::Gemini => (hex("#5b8def"), "agy"),
+        Family::Gemini => (hex(crate::theme::brand::GEMINI), "agy"),
         Family::Grok => (mono, "grok"),
-        Family::Muse => (hex("#fb7185"), "muse"),
-        Family::Cursor => (hex("#a0a0ff"), "cursor"),
+        Family::Muse => (hex(crate::theme::brand::MUSE), "muse"),
+        Family::Cursor => (hex(crate::theme::brand::CURSOR), "cursor"),
         Family::MiniMax | Family::Other => return None,
     })
 }
@@ -103,19 +102,19 @@ pub(super) fn disc(c: Colors, family: Family, ring: Hsla) -> Div {
 /// [`disc`] at another size: `size` across, inside a 2px ring.
 pub(super) fn sized_disc(c: Colors, family: Family, ring: Hsla, size: f32) -> Div {
     let hex = crate::theme::hex;
-    let dark = hex("#151515");
+    let dark = c.ink;
     let (fill, file) = match family {
-        Family::Claude => (hex("#d97757"), Some("claude")),
+        Family::Claude => (hex(crate::theme::brand::CLAUDE), Some("claude")),
         // Near-white would vanish on a light sidebar: inverted there.
-        Family::OpenAi => (hex(if c.light { "#1f1f1f" } else { "#e6e6e6" }), Some("openai")),
-        Family::Gemini => (hex("#5b8def"), Some("agy")),
-        Family::MiniMax => (hex("#f2545b"), None),
-        Family::Grok => (hex(if c.light { "#1f1f1f" } else { "#e6e6e6" }), Some("grok")),
-        Family::Muse => (hex("#fb7185"), Some("muse")),
-        Family::Cursor => (hex("#a0a0ff"), Some("cursor")),
-        Family::Other => (hex("#7ee787"), Some("local")),
+        Family::OpenAi => (c.fg, Some("openai")),
+        Family::Gemini => (hex(crate::theme::brand::GEMINI), Some("agy")),
+        Family::MiniMax => (hex(crate::theme::brand::MINIMAX), None),
+        Family::Grok => (c.fg, Some("grok")),
+        Family::Muse => (hex(crate::theme::brand::MUSE), Some("muse")),
+        Family::Cursor => (hex(crate::theme::brand::CURSOR), Some("cursor")),
+        Family::Other => (hex(crate::theme::brand::LOCAL), Some("local")),
     };
-    let glyph = if c.light && matches!(family, Family::OpenAi | Family::Grok) { hex("#ffffff") } else { dark };
+    let glyph = if c.light && matches!(family, Family::OpenAi | Family::Grok) { gpui_kit::white() } else { dark };
     let inner = div().size(px(size)).rounded_full().bg(fill).flex().items_center().justify_center();
     let inner = match file {
         Some(f) => inner.child(svg().path(SharedString::from(format!("providers/{f}.svg"))).size(px(size * 0.6)).flex_shrink_0().text_color(glyph)),
@@ -128,15 +127,15 @@ pub(super) fn sized_disc(c: Colors, family: Family, ring: Hsla, size: f32) -> Di
 /// in `ring`) with the provider mark inside — avoids loud solid bright circles in dark & light themes.
 pub(in crate::ui) fn calm_disc(c: Colors, family: Family, ring: Hsla, size: f32) -> Div {
     let hex = crate::theme::hex;
-    let mono = if c.light { hex("#1f1f1f") } else { hex("#e6e6e6") };
+    let mono = c.fg;
     let (glyph_color, file) = match family {
-        Family::Claude => (hex("#d97757"), Some("claude")),
+        Family::Claude => (hex(crate::theme::brand::CLAUDE), Some("claude")),
         Family::OpenAi => (mono, Some("openai")),
-        Family::Gemini => (hex("#5b8def"), Some("agy")),
+        Family::Gemini => (hex(crate::theme::brand::GEMINI), Some("agy")),
         Family::MiniMax => (c.muted, None),
         Family::Grok => (mono, Some("grok")),
-        Family::Muse => (hex("#fb7185"), Some("muse")),
-        Family::Cursor => (hex("#a0a0ff"), Some("cursor")),
+        Family::Muse => (hex(crate::theme::brand::MUSE), Some("muse")),
+        Family::Cursor => (hex(crate::theme::brand::CURSOR), Some("cursor")),
         Family::Other => (c.muted, Some("local")),
     };
     let inner = div()

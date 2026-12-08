@@ -1,6 +1,7 @@
 //! Plan usage: live numbers, title-bar rings, and the agent tools `usage_status` and
 //! `wait_for_usage_reset` (port of `features/usage/usage.ts`, `agentUsage.ts`, `accounts.ts`).
 
+use crate::theme::{R_LG, T_SM, T_XS};
 use super::*;
 
 use winfer_backend::{accounts, usage};
@@ -774,7 +775,7 @@ impl Root {
                     let color = level_color(left, &c);
                     let label_color = if left < 40.0 { color } else { c.muted };
                     pill.child(usage_ring(provider, left, color, 22.0, c))
-                        .child(div().text_size(px(11.0)).text_color(label_color).child(format!("{:.0}%", left.round())))
+                        .child(div().text_size(T_XS).text_color(label_color).child(format!("{:.0}%", left.round())))
                         .when(has_error, |d| d.child(Icon::new(IconName::TriangleAlert).size(px(10.0)).text_color(c.warning)))
                 }
                 MeterState::Unavailable { error_kind } => {
@@ -813,11 +814,11 @@ impl Root {
         let row = |title: String, detail: String| {
             div().flex().items_center().gap_2()
                 .child(div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().text_size(px(12.0)).text_color(c.fg).child(title))
-                    .when(!detail.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c.subtle).child(detail))))
+                    .child(div().text_size(T_SM).text_color(c.fg).child(title))
+                    .when(!detail.is_empty(), |d| d.child(div().text_size(T_XS).text_color(c.subtle).child(detail))))
         };
         let mut card = div().flex().flex_col().gap_2().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_3()
-            .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("BANKED RESETS"));
+            .child(div().text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("BANKED RESETS"));
         if claude {
             let mut buttons = div().flex().flex_wrap().gap_2();
             for &key in &keys {
@@ -830,7 +831,7 @@ impl Root {
                     .on_click(cx.listener(move |this, _, window, cx| this.execute(super::commands::Command::ClaudeLimitReset(open.clone()), window, cx))));
             }
             let hint = if multi { "Claude only shows these to its own apps. Open /limit-reset in Claude Code for:" } else { "Claude only shows these to its own apps. Check and use them in Claude Code." };
-            return Some(card.child(div().text_size(px(11.0)).text_color(c.subtle).child(hint)).child(buttons));
+            return Some(card.child(div().text_size(T_XS).text_color(c.subtle).child(hint)).child(buttons));
         }
         let mut shown = false;
         for &key in &keys {
@@ -838,7 +839,7 @@ impl Root {
             let Some(snapshot) = self.usage.snapshots.get(key).filter(|s| s.reset_credits.is_some()) else { continue };
             shown = true;
             if let Some(account) = account {
-                card = card.child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.muted).child(account));
+                card = card.child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.muted).child(account));
             }
             let banked = snapshot.banked_resets(now);
             if banked == 0 {
@@ -897,7 +898,7 @@ impl Root {
                     .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.warning)
                         .child(Icon::new(IconName::TriangleAlert).size(px(12.0)))
                         .child(heading))
-                    .child(div().text_size(px(11.0)).text_color(c.muted).child(err.message.clone())),
+                    .child(div().text_size(T_XS).text_color(c.muted).child(err.message.clone())),
             );
         }
         if let Some((snapshot, multi)) = &active_snapshot {
@@ -905,7 +906,7 @@ impl Root {
             for (group_title, items) in group_windows(&snapshot.windows) {
                 let mut card = div().flex().flex_col().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_3();
                 if let Some(title) = group_title {
-                    card = card.child(div().pb_2().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()));
+                    card = card.child(div().pb_2().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()));
                 }
                 for (idx, (label, w)) in items.into_iter().enumerate() {
                     if idx > 0 {
@@ -923,12 +924,12 @@ impl Root {
                         Some(left) => {
                             let color = level_color(left, &c);
                             div().flex().items_baseline().gap_2()
-                                .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(c.muted).child(label.to_string()))
+                                .child(div().flex_1().min_w_0().truncate().text_size(T_SM).text_color(c.muted).child(label.to_string()))
                                 .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(format!("{left:.0}%")))
-                                .child(div().text_size(px(11.0)).text_color(c.subtle).child("left"))
+                                .child(div().text_size(T_XS).text_color(c.subtle).child("left"))
                         }
                         None => div().flex().items_baseline().gap_2()
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(c.muted).child(label.to_string()))
+                            .child(div().flex_1().min_w_0().truncate().text_size(T_SM).text_color(c.muted).child(label.to_string()))
                             .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.warning).child("—")),
                     };
                     let bar = match view.left {
@@ -943,8 +944,8 @@ impl Root {
                         div().flex().flex_col().gap_1p5()
                             .child(header_row)
                             .child(bar)
-                            .when_some(view.subtitle, |d, t| d.child(div().text_size(px(11.0)).text_color(subtitle_color).child(t)))
-                            .when_some(out, |d, t| d.child(div().flex().items_center().gap_1p5().mt_0p5().rounded_md().bg(Hsla { a: 0.1, ..c.warning }).px_2().py_1().text_size(px(11.0)).text_color(c.warning)
+                            .when_some(view.subtitle, |d, t| d.child(div().text_size(T_XS).text_color(subtitle_color).child(t)))
+                            .when_some(out, |d, t| d.child(div().flex().items_center().gap_1p5().mt_0p5().rounded_md().bg(Hsla { a: 0.1, ..c.warning }).px_2().py_1().text_size(T_XS).text_color(c.warning)
                                 .child(Icon::new(IconName::TriangleAlert).size(px(11.0))).child(t))),
                     );
                 }
@@ -963,7 +964,7 @@ impl Root {
         let accounts: Vec<&Account> = self.usage.accounts.iter().filter(|a| a.provider == provider).collect();
         if accounts.len() > 1 {
             let mut rows = div().flex().flex_col().gap_2().pt_1()
-                .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("ACCOUNTS"));
+                .child(div().text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("ACCOUNTS"));
             for a in accounts {
                 let key = usage_key(&a.id);
                 let snapshot = self.usage.snapshots.get(&key);
@@ -992,7 +993,7 @@ impl Root {
                 let status_el = div()
                     .id(SharedString::from(format!("usage-acct-status-{}", a.id)))
                     .flex_shrink_0()
-                    .text_size(px(11.0))
+                    .text_size(T_XS)
                     .text_color(status_color)
                     .when_some(status_tip, |d, tip| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
                     .child(status_text);
@@ -1001,7 +1002,7 @@ impl Root {
                         .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(color))
                         .child(div().flex().flex_1().min_w_0().flex_col()
                             .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(a.label.clone()))
-                            .when_some(a.email.clone(), |d, e| d.child(div().truncate().text_size(px(11.0)).text_color(c.subtle).child(e))))
+                            .when_some(a.email.clone(), |d, e| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(e))))
                         .child(status_el));
                 if unusable {
                     card = card.child(div().pl(px(14.0)).text_size(px(10.5)).text_color(c.warning).child("Previous reading expired — refresh to update"));
@@ -1021,7 +1022,7 @@ impl Root {
                             };
                             (wl, wc, format!("{wl:.0}% left"), reset, c.subtle)
                         };
-                        card = card.child(div().flex().flex_col().pl(px(14.0)).text_size(px(11.0))
+                        card = card.child(div().flex().flex_col().pl(px(14.0)).text_size(T_XS)
                             .child(div().flex().items_baseline().gap_2()
                                 .child(div().w(px(46.0)).flex_shrink_0().truncate().text_color(c.muted).child(w.label.clone()))
                                 .child(div().flex_1().h(px(3.0)).rounded_full().bg(c.active)
@@ -1048,7 +1049,7 @@ impl Root {
             .when(busy, |d| d.opacity(0.6))
             .child(Icon::new(IconName::RefreshCw).size(px(12.0)).with_animation("usage-refresh-spin", Animation::new(Duration::from_millis(900)).repeat(), move |i, t| if busy { i.transform(Transformation::rotate(percentage(t))) } else { i }))
             .child(if busy { "Refreshing…" } else { "Refresh" });
-        let settings = div().id("usage-settings").flex().items_center().gap_1p5().pt_2().text_size(px(12.0)).text_color(c.accent).cursor_pointer()
+        let settings = div().id("usage-settings").flex().items_center().gap_1p5().pt_2().text_size(T_SM).text_color(c.accent).cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| {
                 this.usage.popover = None;
                 this.execute(super::commands::Command::Settings(Some("usage".into())), window, cx);
@@ -1061,7 +1062,7 @@ impl Root {
                     cx.notify();
                 }))
                 .child(
-                    div().id("usage-popover").absolute().top(px(40.0)).right(px(120.0)).w(px(340.0)).max_h(relative(0.94)).overflow_y_scroll().flex().flex_col().gap_3().rounded(px(12.0)).border_1().border_color(c.edge).bg(c.raised).shadow_2xl().p_4()
+                    div().id("usage-popover").absolute().top(px(40.0)).right(px(120.0)).w(px(340.0)).max_h(relative(0.94)).overflow_y_scroll().flex().flex_col().gap_3().rounded(R_LG).border_1().border_color(c.edge).bg(c.raised).shadow_2xl().p_4()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().flex().items_center().gap_2()
                             .child(div().size(px(26.0)).flex().items_center().justify_center().rounded_lg().bg(c.hover).child(crate::ui::code_pickers::mark(c, &provider, 14.0, 1.0)))

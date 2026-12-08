@@ -1,5 +1,6 @@
 //! The main window (port of `src/app/AppShell.tsx`): title bar, sidebar, tiled panes, side panel.
 
+use crate::theme::T_XS;
 use crate::backend;
 use crate::code::session::{CodeEvent, CodeModel};
 use crate::ui::code_view::{CodeView, OpenLink};
@@ -1315,7 +1316,7 @@ impl Root {
             .child(
                 div().flex().items_center().gap_2().px_3().py_1p5().text_xs().text_color(c.subtle)
                     .child(Icon::new(IconName::FolderOpen).size(px(12.0)))
-                    .child(div().flex_1().min_w_0().truncate().font_family(mono).text_size(px(11.0)).child(cwd))
+                    .child(div().flex_1().min_w_0().truncate().font_family(mono).text_size(T_XS).child(cwd))
                     .child(
                         div().id("side-restart").rounded_sm().p_1().cursor_pointer().hover(move |d| d.bg(c.hover))
                             .on_click(cx.listener(move |this, _, _, cx| {

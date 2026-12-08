@@ -1,6 +1,7 @@
 //! A desktop card's window: borderless floating content (report, picture, live HTML, live web
 //! page, or text) draggable by holding right-click, with minimal top-right corner controls on hover.
 
+use crate::theme::{T_LG, T_MD, T_SM};
 use super::{Act, Link};
 use crate::code::media::Shown;
 use crate::desktop::cards::{CardBriefing, Content, Kind, PADDING, card_briefing};
@@ -362,7 +363,7 @@ impl CardView {
                 .absolute()
                 .size_full(),
             )
-            .when_some(self.web.failed.clone(), |d, e| d.p_3().text_size(px(12.0)).text_color(c.danger).child(e))
+            .when_some(self.web.failed.clone(), |d, e| d.p_3().text_size(T_SM).text_color(c.danger).child(e))
             .into_any_element()
     }
 
@@ -424,7 +425,7 @@ impl CardView {
                 .border_1()
                 .border_color(c.edge)
                 .bg(alpha(c.panel, 0.82))
-                .text_size(px(12.0))
+                .text_size(T_SM)
                 .text_color(c.muted)
                 .child(Icon::new(IconName::Image).size(px(14.0)))
                 .child(format!("{} isn't available any more", shown.label))
@@ -447,7 +448,7 @@ impl CardView {
                         .py_0p5()
                         .rounded_md()
                         .bg(alpha(c.panel, 0.72))
-                        .text_size(px(12.0))
+                        .text_size(T_SM)
                         .line_height(relative(1.4))
                         .text_color(c.fg)
                         .child(caption),
@@ -477,7 +478,7 @@ impl CardView {
         });
         let title_row = briefing.title.as_ref().map(|title| {
             div()
-                .text_size(px(15.0))
+                .text_size(T_LG)
                 .line_height(relative(1.25))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(HUD_TITLE)
@@ -511,7 +512,7 @@ impl CardView {
                         .child(
                             div()
                                 .font_family(mono.clone())
-                                .text_size(px(12.0))
+                                .text_size(T_SM)
                                 .line_height(relative(1.25))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(hud_cyan(0.98))
@@ -523,7 +524,7 @@ impl CardView {
         let body = has_body.then(|| {
             div()
                 .w_full()
-                .text_size(px(13.0))
+                .text_size(T_MD)
                 .line_height(relative(1.48))
                 .text_color(HUD_BODY)
                 .child(TextView::markdown(SharedString::from(key), SharedString::from(briefing.text.clone())).style(hud_md_style()).selectable(true))
@@ -572,12 +573,12 @@ impl CardView {
             Body::Html(_) | Body::Web(_) => div().into_any_element(),
             Body::Text(markdown) => {
                 let heading = self.model.content.spec["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-                div().w_full().rounded_lg().px_2p5().py_2().bg(alpha(c.panel, 0.72)).text_size(px(13.0)).text_color(c.fg)
+                div().w_full().rounded_lg().px_2p5().py_2().bg(alpha(c.panel, 0.72)).text_size(T_MD).text_color(c.fg)
                     .when_some(heading, |d, t| d.child(div().pb_1().font_weight(FontWeight::SEMIBOLD).child(t)))
                     .child(TextView::markdown(SharedString::from(key), markdown.clone()).style(crate::ui::code_view::md_style(c)).selectable(true))
                     .into_any_element()
             }
-            Body::Broken(why) => div().rounded_lg().px_2p5().py_2().bg(alpha(c.panel, 0.72)).text_size(px(12.0)).text_color(c.muted).child(why.clone()).into_any_element(),
+            Body::Broken(why) => div().rounded_lg().px_2p5().py_2().bg(alpha(c.panel, 0.72)).text_size(T_SM).text_color(c.muted).child(why.clone()).into_any_element(),
         }
     }
 

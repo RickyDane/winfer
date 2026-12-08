@@ -3,6 +3,7 @@
 //! overview `LayoutNode` tree so resize, zoom, presets, drag, keyboard focus, and pane numbering
 //! shortcuts keep working seamlessly.
 
+use crate::theme::T_SM;
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, TaskMode};
 use super::home_view::{DEMO_PEER, machine_name};
@@ -988,7 +989,7 @@ impl Root {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.0))
+                                    .text_size(T_SM)
                                     .line_height(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c.fg)
@@ -1183,7 +1184,7 @@ impl Root {
                 .justify_center()
                 .gap_2p5()
                 .p_4()
-                .text_size(px(12.0))
+                .text_size(T_SM)
                 .text_color(c.muted)
                 .child(div().text_center().child(text))
         };
@@ -1232,7 +1233,7 @@ impl Root {
                         .justify_center()
                         .gap_2()
                         .p_4()
-                        .text_size(px(12.0))
+                        .text_size(T_SM)
                         .text_color(c.muted)
                         .child(spinner(c.accent, 14.0, SharedString::from(format!("ov-fork-sp-{}", task.id))))
                         .child(div().text_center().child("Loading orchestrator…"))
@@ -1258,7 +1259,7 @@ impl Root {
                             .border_1()
                             .border_color(c.edge)
                             .bg(c.raised)
-                            .text_size(px(12.0))
+                            .text_size(T_SM)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c.fg)
                             .cursor_pointer()
@@ -1386,7 +1387,7 @@ impl Root {
                     .justify_center()
                     .gap_2()
                     .p_4()
-                    .text_size(px(12.0))
+                    .text_size(T_SM)
                     .text_color(c.muted)
                     .child(spinner(c.accent, 14.0, SharedString::from(format!("ov-rem-sp-{}", task.id))))
                     .child(div().text_center().child(format!("Starting {}'s orchestrator on {machine}…", task.title())))
@@ -1434,7 +1435,7 @@ impl Root {
                             .text_size(px(10.5))
                             .font_weight(if primary { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                             .cursor_pointer()
-                            .when(primary, |d| d.bg(c.warning).text_color(crate::theme::hex("#151008")).hover(|d| d.opacity(0.9)))
+                            .when(primary, |d| d.bg(c.warning).text_color(c.ink).hover(|d| d.opacity(0.9)))
                             .when(!primary, |d| d.border_1().border_color(c.edge).bg(c.raised).text_color(c.fg).hover(move |d| d.bg(c.hover)))
                             .tooltip({
                                 let full = opt.clone();
@@ -1461,7 +1462,7 @@ impl Root {
                         .items_center()
                         .rounded_md()
                         .bg(c.warning)
-                        .text_color(crate::theme::hex("#151008"))
+                        .text_color(c.ink)
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()

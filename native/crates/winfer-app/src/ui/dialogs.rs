@@ -1,6 +1,7 @@
 //! Dialogs for starting and inspecting agents: new pane, model picker, worktree changes
 //! (port of `NewPaneDialog.tsx`, `ModelPicker.tsx` and `DiffView.tsx`).
 
+use crate::theme::{T_LG, T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef};
 use crate::ui::diff_view::{DiffView, DiffViewEvent};
 use super::*;
@@ -324,7 +325,7 @@ impl Root {
         let mut list = div().id("new-pane-list").max_h(px(460.0)).min_h(px(96.0)).overflow_y_scroll().p_2().flex().flex_col();
         for (i, row) in rows.iter().enumerate() {
             let target = row.clone();
-            let mut item = div().id(("new-pane-row", i)).flex().items_center().gap_2p5().rounded_lg().px_2p5().h(px(34.0)).flex_shrink_0().text_size(px(13.0)).cursor_pointer()
+            let mut item = div().id(("new-pane-row", i)).flex().items_center().gap_2p5().rounded_lg().px_2p5().h(px(34.0)).flex_shrink_0().text_size(T_MD).cursor_pointer()
                 .text_color(if i == current { c.fg } else { c.muted })
                 .when(i == current, |d| d.bg(c.active))
                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -345,14 +346,14 @@ impl Root {
                     .child(div().flex_1().child(if is_repo { "New worktree, auto-named branch" } else { "New pane" })),
                 Row::New(name) => item
                     .child(Icon::new(IconName::Plus).size(px(12.0)).text_color(c.accent))
-                    .child(div().flex_1().truncate().child("New branch ").child(div().font_family(mono.clone()).text_size(px(12.0)).text_color(c.fg).child(name.clone()))),
+                    .child(div().flex_1().truncate().child("New branch ").child(div().font_family(mono.clone()).text_size(T_SM).text_color(c.fg).child(name.clone()))),
                 Row::Branch(index) => {
                     let b = &dialog.branches.as_ref().unwrap()[*index];
                     item.child(Icon::new(IconName::GitBranch).size(px(12.0)).text_color(c.subtle))
-                        .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(px(12.0)).child(b.name.clone()))
+                        .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(T_SM).child(b.name.clone()))
                         .when(b.remote, |d| d.child(div().rounded_sm().bg(c.hover).px_1().text_size(px(10.0)).text_color(c.subtle).child("remote")))
                         .when_some(b.checked_out_at.clone(), |d, at| d.child(div().max_w(px(160.0)).truncate().text_size(px(10.0)).text_color(c.subtle).child(folder_name(&at))))
-                        .when_some(b.last_commit_at, |d, at| d.child(div().text_size(px(11.0)).text_color(c.subtle).child(relative_time(at))))
+                        .when_some(b.last_commit_at, |d, at| d.child(div().text_size(T_XS).text_color(c.subtle).child(relative_time(at))))
                 }
             };
             list = list.child(item);
@@ -405,7 +406,7 @@ impl Root {
                             div().flex().flex_col().gap_3().px_5().pt_4().pb_3p5()
                                 .child(div().flex().items_center().gap_2()
                                     .child(div().size(px(26.0)).flex().items_center().justify_center().rounded_lg().bg(Hsla { a: 0.14, ..c.accent }).text_color(c.accent).child(Icon::new(IconName::Plus).size(px(14.0))))
-                                    .child(div().flex_1().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("New {agent}")))
+                                    .child(div().flex_1().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("New {agent}")))
                                     .child(div().rounded_md().bg(c.hover).px_2().py_0p5().text_size(px(11.5)).text_color(c.muted).truncate().child(ws_name)))
                                 .child(picker),
                         )
@@ -416,7 +417,7 @@ impl Root {
                         .child(
                             div().flex().flex_col().gap_1p5().px_5().py_2p5()
                                 .when_some(dialog.error.clone(), |d, e| d.child(div().text_xs().text_color(c.danger).child(e)))
-                                .child(div().flex().items_center().gap_3().text_size(px(11.0)).text_color(c.subtle)
+                                .child(div().flex().items_center().gap_3().text_size(T_XS).text_color(c.subtle)
                                     .child(hint("↑↓", "choose")).child(hint("↩", "open")).child(hint(if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+↩" }, "without worktree")).child(hint("esc", "cancel"))),
                         ),
                 )
@@ -500,12 +501,12 @@ impl Root {
                 for (i, (label, id, active)) in rows.into_iter().enumerate() {
                     let pick = id.clone();
                     list = list.child(
-                        div().id(("model-row", i)).flex().items_center().gap_2().rounded_md().px_3().py_1p5().text_size(px(13.0)).cursor_pointer()
+                        div().id(("model-row", i)).flex().items_center().gap_2().rounded_md().px_3().py_1p5().text_size(T_MD).cursor_pointer()
                             .text_color(if active { c.fg } else { c.muted })
                             .hover(move |d| d.bg(c.hover))
                             .on_click(cx.listener(move |this, _, window, cx| this.choose_model(pick.clone(), window, cx)))
                             .child(div().flex_1().truncate().child(label.clone()))
-                            .when_some(id.filter(|x| *x != label), |d, x| d.child(div().truncate().text_size(px(11.0)).text_color(c.subtle).child(x)))
+                            .when_some(id.filter(|x| *x != label), |d, x| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(x)))
                             .when(active, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent))),
                     );
                 }
@@ -706,8 +707,8 @@ impl Root {
                                 .child(Icon::new(IconName::GitBranch).size(px(15.0)).text_color(c.accent))
                                 .child(
                                     div().flex_1().min_w_0().flex().flex_col().font_family(mono.clone())
-                                        .child(div().text_size(px(13.0)).child(format!("{} → {}", info.branch, info.base)))
-                                        .child(div().text_size(px(11.0)).text_color(c.subtle).truncate().child(info.path.clone())),
+                                        .child(div().text_size(T_MD).child(format!("{} → {}", info.branch, info.base)))
+                                        .child(div().text_size(T_XS).text_color(c.subtle).truncate().child(info.path.clone())),
                                 )
                                 .when_some(summary, |d, t| d.child(div().text_xs().text_color(c.muted).child(t)))
                                 .child(button("diff-files-toggle", IconName::PanelLeft).on_click(cx.listener(move |_, _, window, cx| view.update(cx, |v, cx| v.toggle_list(window, cx)))))
@@ -724,7 +725,7 @@ impl Root {
                                 }))))
                                 .child(button("diff-close", IconName::X).on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.diff_pane_id = None)))),
                         )
-                        .child(div().flex_1().min_h_0().font_family(mono.clone()).text_size(px(12.0)).child(body)),
+                        .child(div().flex_1().min_h_0().font_family(mono.clone()).text_size(T_SM).child(body)),
                 )
                 .into_any_element(),
         )

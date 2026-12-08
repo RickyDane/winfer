@@ -2,6 +2,7 @@
 //! plus the user's, kept by the desktop helper and changed only from here), the helper's
 //! permissions with the System Settings pane for each, the known limits, and the action log.
 
+use crate::theme::{T_MD, T_SM};
 use super::settings_kit::{badge, banner, panel, section};
 use super::settings_more::{Btn, btn};
 use super::*;
@@ -32,8 +33,8 @@ const LOG_ROWS: usize = 40;
 fn row(c: Colors, label: impl Into<SharedString>, hint: Option<String>, control: impl IntoElement) -> Div {
     div().flex().items_center().gap_4().px_4().py(px(10.0))
         .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.into()))
-            .when_some(hint, |d, h| d.child(div().text_size(px(12.0)).text_color(c.subtle).whitespace_normal().child(h))))
+            .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.into()))
+            .when_some(hint, |d, h| d.child(div().text_size(T_SM).text_color(c.subtle).whitespace_normal().child(h))))
         .child(div().flex_shrink_0().flex().items_center().gap_2().child(control))
 }
 
@@ -301,13 +302,13 @@ impl Root {
         log.truncate(LOG_ROWS);
         let mut log_panel = panel(c).overflow_hidden();
         if log.is_empty() {
-            log_panel = log_panel.child(div().px_4().py(px(10.0)).text_size(px(12.0)).text_color(c.subtle).child("Nothing yet. What Jarvis does in desktop mode, and what it was refused, shows here."));
+            log_panel = log_panel.child(div().px_4().py(px(10.0)).text_size(T_SM).text_color(c.subtle).child("Nothing yet. What Jarvis does in desktop mode, and what it was refused, shows here."));
         }
         for (i, e) in log.iter().enumerate() {
             let place = if e.place.is_empty() { String::new() } else { format!(" · {}", e.place) };
             let why = e.intent.as_ref().map(|w| format!(" · why: {w}")).unwrap_or_default();
             log_panel = log_panel.child(
-                div().flex().gap_3().px_4().py(px(7.0)).text_size(px(12.0)).when(i > 0, |d| d.border_t_1().border_color(c.border))
+                div().flex().gap_3().px_4().py(px(7.0)).text_size(T_SM).when(i > 0, |d| d.border_t_1().border_color(c.border))
                     .child(div().w(px(70.0)).flex_shrink_0().text_color(c.subtle).child(super::dialogs::relative_time(e.at_ms as f64)))
                     .child(div().flex_1().min_w_0().text_color(c.fg).whitespace_normal().child(format!("{} — {}{place}{why}", e.tool, e.what)))
                     .child(div().flex_shrink_0().text_color(c.muted).child(decision_text(&e.decision))),
@@ -323,7 +324,7 @@ impl Root {
         let auto_toggle = if info.running {
             self.toggle("jarvis-auto-approve", auto, c, cx, move |this, cx| this.jarvis_set_auto_approve(!auto, cx))
         } else {
-            div().text_size(px(12.0)).text_color(c.subtle).child("helper not running").into_any_element()
+            div().text_size(T_SM).text_color(c.subtle).child("helper not running").into_any_element()
         };
         let pause = self.pause_on_input(cx);
         let pause_toggle = self.toggle("jarvis-pause-on-input", pause, c, cx, move |this, cx| this.set_pause_on_input(!pause, cx));

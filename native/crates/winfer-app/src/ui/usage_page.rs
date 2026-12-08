@@ -2,6 +2,7 @@
 //! `history.ts`, `toolStats.ts` and the Limits list in `UsageMeter.tsx`): token use and API cost
 //! over time, per model and per task; the plan limits; the agents' tool calls.
 
+use crate::theme::{T_SM, T_XS};
 use super::dialogs::relative_time;
 use super::orchestration::{format_cost, format_tokens};
 use winfer_core::usage::*;
@@ -209,7 +210,7 @@ impl Root {
         let here = if cfg!(target_os = "macos") { "This Mac" } else { "This machine" };
         let label = self.usage_page.machine.as_deref().map_or_else(|| here.to_string(), |p| crate::connect::peer_name(p).unwrap_or_else(|| "Server".into()));
         let icon = if self.usage_page.machine.is_some() { IconName::Server } else { IconName::Monitor };
-        Some(div().id("usage-machine").flex().items_center().gap_1p5().h(px(28.0)).px_2p5().rounded_md().border_1().border_color(c.edge).bg(c.raised).text_size(px(12.0)).text_color(c.fg).cursor_pointer()
+        Some(div().id("usage-machine").flex().items_center().gap_1p5().h(px(28.0)).px_2p5().rounded_md().border_1().border_color(c.edge).bg(c.raised).text_size(T_SM).text_color(c.fg).cursor_pointer()
             .hover(move |d| d.bg(c.hover))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
@@ -391,7 +392,7 @@ impl Root {
 
     /// The text of a tab's first line, with the longer explanation behind an info icon.
     fn usage_intro(c: Colors, id: &'static str, text: &'static str, more: &'static str, right: Option<AnyElement>) -> Div {
-        div().flex().items_center().gap_2().mx(px(2.0)).text_size(px(12.0)).text_color(c.subtle)
+        div().flex().items_center().gap_2().mx(px(2.0)).text_size(T_SM).text_color(c.subtle)
             .child(text)
             .child(div().id(id).text_color(c.subtle).hover(move |d| d.text_color(c.fg)).tooltip(move |window, cx| Tooltip::new(more).build(window, cx)).child(Icon::new(IconName::Info).size(px(13.0))))
             .child(div().flex_1())
@@ -411,7 +412,7 @@ impl Root {
         let pane_cost = self.state.read(cx).show_pane_cost;
         let option = div().flex().items_center().gap_2()
             .children(self.reset_mark("usage.cost", c, cx))
-            .child(div().id("pane-cost").flex().items_center().gap_2().h(px(28.0)).pl_2p5().pr_2().rounded_md().border_1().border_color(c.edge).bg(c.raised).text_size(px(12.0)).text_color(c.fg).cursor_pointer()
+            .child(div().id("pane-cost").flex().items_center().gap_2().h(px(28.0)).pl_2p5().pr_2().rounded_md().border_1().border_color(c.edge).bg(c.raised).text_size(T_SM).text_color(c.fg).cursor_pointer()
                 .hover(move |d| d.bg(c.hover))
                 .tooltip(|window, cx| Tooltip::new("Each agent shows what its task has cost so far, at API prices.").build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.show_pane_cost = !s.show_pane_cost)))
@@ -442,12 +443,12 @@ impl Root {
         for (p, v) in &shares {
             if *v > 0.0 && share_total > 0.0 {
                 share_bar = share_bar.child(div().h_full().bg(series_color(p, &c)).flex_grow((*v / share_total) as f32).flex_basis(px(0.0)));
-                share_legend = share_legend.child(div().flex().items_center().gap_1p5().text_size(px(11.0)).text_color(c.muted).child(div().size_2().rounded_sm().bg(series_color(p, &c))).child(format!("{} {}%", series_name(p), (v / share_total * 100.0).round())));
+                share_legend = share_legend.child(div().flex().items_center().gap_1p5().text_size(T_XS).text_color(c.muted).child(div().size_2().rounded_sm().bg(series_color(p, &c))).child(format!("{} {}%", series_name(p), (v / share_total * 100.0).round())));
             }
         }
         let by_agent = panel(c).flex_1().min_w_0().gap_2().px_3p5().py_3()
             .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle).child(Icon::new(IconName::ChartColumn).size(px(12.0))).child(if by_cost { "By agent" } else { "By agent (tokens)" }))
-            .child(if share_total > 0.0 { share_bar.into_any_element() } else { div().text_size(px(12.0)).text_color(c.subtle).child("No usage in this range").into_any_element() })
+            .child(if share_total > 0.0 { share_bar.into_any_element() } else { div().text_size(T_SM).text_color(c.subtle).child("No usage in this range").into_any_element() })
             .child(share_legend);
         page = page.child(div().flex().gap_2p5()
             .child(Self::stat(c, "Estimated API cost", Some(IconName::Coins), format_cost(total_cost), c.fg, (unpriced > 0).then(|| (format!("{unpriced} model{} without a known price", if unpriced > 1 { "s" } else { "" }), c.warning))))
@@ -457,7 +458,7 @@ impl Root {
         let kind_toggle = self.seg_control("usage-kind", vec![(true, "Bars"), (false, "Line")], kind == "bars", c, cx, |this, bars, cx| this.save("chart", if bars { "bars" } else { "line" }, cx));
         let mut legend = div().flex().flex_1().justify_end().gap_3();
         for p in &providers {
-            legend = legend.child(div().flex().items_center().gap_1p5().text_size(px(11.0)).text_color(c.muted).child(div().size_2().rounded_sm().bg(series_color(p, &c))).child(series_name(p).to_string()));
+            legend = legend.child(div().flex().items_center().gap_1p5().text_size(T_XS).text_color(c.muted).child(div().size_2().rounded_sm().bg(series_color(p, &c))).child(series_name(p).to_string()));
         }
         page = page.child(panel(c).gap_3().p_3p5()
             .child(div().flex().items_center().gap_2().child(metric_toggle).child(kind_toggle).child(legend))
@@ -467,7 +468,7 @@ impl Root {
             page = page.child(panel(c).child(super::settings_kit::empty_state(c, IconName::ChartColumn, "No agent usage in this range.")));
         } else {
             let head = |t: &'static str, right: bool| div().flex_1().when(right, |d| d.text_right()).child(t);
-            let mut table = panel(c).overflow_hidden().text_size(px(12.0))
+            let mut table = panel(c).overflow_hidden().text_size(T_SM)
                 .child(div().flex().px_3p5().py_2().bg(alpha(c.app, 0.5)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
                     .child(head("MODEL", false).flex_grow(2.0)).child(head("INPUT", true)).child(head("OUTPUT", true)).child(head("CACHE READ", true)).child(head("CACHE WRITE", true)).child(head("COST", true)));
             for m in &models {
@@ -601,7 +602,7 @@ impl Root {
         let mono = crate::fonts::mono(cx);
         let s = self.state.read(cx);
         let panes: Vec<&Pane> = s.all_panes().collect();
-        let mut table = super::settings_kit::panel(c).overflow_hidden().text_size(px(12.0)).child(div().flex().px_3p5().py_2().bg(super::settings_kit::alpha(c.app, 0.5)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
+        let mut table = super::settings_kit::panel(c).overflow_hidden().text_size(T_SM).child(div().flex().px_3p5().py_2().bg(super::settings_kit::alpha(c.app, 0.5)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
             .child(div().flex_1().flex_grow(3.0).child("TASK")).child(div().w(px(64.0)).child("AGENTS")).child(div().w(px(80.0)).text_right().child("LAST ACTIVE")).child(div().w(px(64.0)).text_right().child("TOKENS")).child(div().w(px(64.0)).text_right().child("COST")));
         for (i, d) in rows.iter().take(if all { rows.len() } else { 8 }).enumerate() {
             let dir = d["dir"].as_str().unwrap_or_default().to_string();
@@ -814,7 +815,7 @@ impl Root {
                 }
             }
         }
-        let footer = div().flex().items_center().gap_1p5().mx(px(2.0)).text_size(px(12.0)).text_color(c.subtle)
+        let footer = div().flex().items_center().gap_1p5().mx(px(2.0)).text_size(T_SM).text_color(c.subtle)
             .child(Icon::new(IconName::Users).size(px(13.0)))
             .child("Extra accounts and the order agents fail over in are under")
             .child(div().id("limits-accounts-link").text_color(c.accent).cursor_pointer().hover(|d| d.underline())
@@ -1097,7 +1098,7 @@ fn pooled_reset_line(series: &PooledSeries, out: Option<f64>, now: f64, c: Color
         (Some(&first), _) => format!("resets in {}", duration(first - now)),
         (None, _) => "all reset — full again".to_string(),
     };
-    div().flex().flex_col().gap_0p5().text_size(px(11.0)).text_color(c.subtle)
+    div().flex().flex_col().gap_0p5().text_size(T_XS).text_color(c.subtle)
         .child(text)
         .when_some(out, |d, o| d.child(div().flex().items_start().gap_1().text_color(c.warning)
             .child(div().pt(px(1.0)).flex_shrink_0().child(Icon::new(IconName::TriangleAlert).size(px(11.0))))
@@ -1112,9 +1113,9 @@ fn compact_account_window(label: &str, w: &UsageWindow, now: f64, c: Colors, mon
     let reset = w.resets_at.map(|r| if r > now { duration(r - now) } else { "full".into() });
     div().flex().flex_col().gap_1()
         .child(div().flex().items_baseline().gap_1p5()
-            .child(div().flex_1().min_w_0().truncate().text_size(px(11.0)).text_color(c.muted).child(label.to_string()))
+            .child(div().flex_1().min_w_0().truncate().text_size(T_XS).text_color(c.muted).child(label.to_string()))
             .when_some(reset, |d, r| d.child(div().flex_shrink_0().text_size(px(10.0)).text_color(c.subtle).child(r)))
-            .child(div().flex_shrink_0().font_family(mono).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(pct_color).child(format!("{}%", left.round()))))
+            .child(div().flex_shrink_0().font_family(mono).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(pct_color).child(format!("{}%", left.round()))))
         .child(super::settings_kit::meter(c, (left / 100.0) as f32, bar_color, 4.0))
 }
 
@@ -1124,15 +1125,15 @@ fn limit_pct_color(left: f64, c: Colors) -> Hsla {
 
 fn window_top(label: &str, left: f64, pct_color: Hsla, c: Colors) -> Div {
     div().flex().items_baseline().gap_2()
-        .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.muted).child(label.to_string()))
+        .child(div().flex_1().min_w_0().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.muted).child(label.to_string()))
         .child(div().flex_shrink_0().flex().items_baseline().gap_0p5()
             .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(pct_color).child(format!("{}%", left.round())))
-            .child(div().text_size(px(11.0)).text_color(c.subtle).child("left")))
+            .child(div().text_size(T_XS).text_color(c.subtle).child("left")))
 }
 
 fn reset_line(w: &UsageWindow, out: Option<f64>, now: f64, c: Colors) -> Div {
     let reset = w.resets_at.map(|r| if r > now { format!("resets in {}", duration(r - now)) } else { "reset — full again".into() }).unwrap_or_default();
-    div().flex().flex_col().gap_0p5().text_size(px(11.0)).text_color(c.subtle)
+    div().flex().flex_col().gap_0p5().text_size(T_XS).text_color(c.subtle)
         .child(reset)
         .when_some(out, |d, o| d.child(div().flex().items_start().gap_1().text_color(c.warning)
             .child(div().pt(px(1.0)).flex_shrink_0().child(Icon::new(IconName::TriangleAlert).size(px(11.0))))
@@ -1231,7 +1232,7 @@ impl Root {
         let all = self.usage_page.all_tools.get(key).copied().unwrap_or(false);
         let max = rows.iter().map(|s| sort.key(s)).fold(1.0, f64::max);
         let head = |t: &'static str, w: f32| div().w(px(w)).text_right().child(t);
-        let mut table = panel(c).overflow_hidden().text_size(px(12.0))
+        let mut table = panel(c).overflow_hidden().text_size(T_SM)
             .child(div().flex().px_3p5().py_2().bg(alpha(c.app, 0.5)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
                 .child(div().flex_1().child("NAME")).child(head("CALLS", 56.0)).child(head("FAILED", 76.0)).child(head("TIME · AVG", 104.0)).child(head("MAX", 58.0)).child(head("TOKENS", 64.0)));
         for s in rows.iter().take(if all { rows.len() } else { 12 }) {
@@ -1285,12 +1286,12 @@ impl Root {
                 .child(div().flex().items_center().gap_2()
                     .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.subtle).flex_shrink_0())
                     .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c.danger).child(f["tool"].as_str().unwrap_or_default().to_string()))
-                    .child(div().min_w_0().flex_1().truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.muted).child(f["input"].as_str().unwrap_or_default().to_string()))
+                    .child(div().min_w_0().flex_1().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.muted).child(f["input"].as_str().unwrap_or_default().to_string()))
                     .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(meta)))
                 .when(open, |d| d.child(div().mt_1p5().ml_5().flex().flex_col().gap_1()
-                    .child(div().rounded(px(7.0)).bg(c.app).px_2p5().py_2().font_family(mono.clone()).text_size(px(11.0)).text_color(c.muted).child(if error.is_empty() { "No output.".to_string() } else { error.clone() }))
+                    .child(div().rounded(px(7.0)).bg(c.app).px_2p5().py_2().font_family(mono.clone()).text_size(T_XS).text_color(c.muted).child(if error.is_empty() { "No output.".to_string() } else { error.clone() }))
                     .child(div().text_size(px(10.5)).text_color(c.subtle).child(format!("{}{}", if f["provider"] == "codex" { "Codex" } else { "Claude Code" }, f["cwd"].as_str().map_or(String::new(), |d| format!(" · {d}")))))))
-                .when(!open && !first_line.is_empty(), |d| d.child(div().ml_5().mt_0p5().truncate().text_size(px(11.0)).text_color(c.subtle).child(first_line))));
+                .when(!open && !first_line.is_empty(), |d| d.child(div().ml_5().mt_0p5().truncate().text_size(T_XS).text_color(c.subtle).child(first_line))));
         }
         Some(div().flex().flex_col().gap_4().child(section(c, "Failed calls", note)).child(rows))
     }

@@ -1,5 +1,6 @@
 //! The panel's sheet for a page's JavaScript dialog (`alert`/`confirm`/`prompt`/`beforeunload`).
 
+use crate::theme::{T_MD, T_SM};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -91,8 +92,8 @@ pub fn render_js_dialog<V: 'static>(
                 cx.stop_propagation();
             }
         }))
-        .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(title))
-        .child(div().id("js-dialog-message").max_h(px(180.0)).overflow_y_scroll().text_size(px(12.0)).text_color(c.muted).whitespace_normal().child(body))
+        .child(div().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(div().id("js-dialog-message").max_h(px(180.0)).overflow_y_scroll().text_size(T_SM).text_color(c.muted).whitespace_normal().child(body))
         .when_some(dlg.prompt_input.clone(), |d, input| {
             d.child(
                 div()
@@ -120,7 +121,7 @@ pub fn render_js_dialog<V: 'static>(
                             .rounded_md()
                             .border_1()
                             .border_color(c.border_strong)
-                            .text_size(px(12.0))
+                            .text_size(T_SM)
                             .text_color(c.fg)
                             .cursor_pointer()
                             .hover(move |s| s.bg(c.hover))
@@ -137,7 +138,7 @@ pub fn render_js_dialog<V: 'static>(
                         .py_1()
                         .rounded_md()
                         .bg(c.accent)
-                        .text_size(px(12.0))
+                        .text_size(T_SM)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c.on_accent)
                         .cursor_pointer()

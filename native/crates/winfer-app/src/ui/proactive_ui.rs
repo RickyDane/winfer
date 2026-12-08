@@ -3,6 +3,7 @@
 //! tools and Settings → Voice's parts. The logic is in `winfer_core::proactive`, the gate and the
 //! system's side in `crate::proactive`.
 
+use crate::theme::{T_SM, T_XS};
 use super::settings_kit::{panel, section};
 use super::settings_more::card_row;
 use super::settings_system::{Look, button};
@@ -350,7 +351,7 @@ impl Root {
         if s.quiet_hours {
             let from = time(self, "quietFrom", s.quiet_from, cx);
             let to = time(self, "quietTo", s.quiet_to, cx);
-            let range = div().flex().items_center().gap_2().child(div().w(px(90.0)).child(from)).child(div().text_size(px(12.0)).text_color(c.subtle).child("to")).child(div().w(px(90.0)).child(to));
+            let range = div().flex().items_center().gap_2().child(div().w(px(90.0)).child(from)).child(div().text_size(T_SM).text_color(c.subtle).child("to")).child(div().w(px(90.0)).child(to));
             quiet = quiet.child(line(card_row(c, "Window", None, range)));
         }
         let dnd = self.quiet_switch("quietDnd", "Quiet during Do Not Disturb or a Focus", "Best effort: macOS only lets winfer see it with Full Disk Access.", s.quiet_dnd, c, cx);
@@ -400,7 +401,7 @@ impl Root {
         let now = now_ms();
         let recent: Vec<Div> = self.proactive.history.newest().take(10).map(|e| {
             let what = format!("{} · {} · {}", words(e.at, now, &local_offset), e.source.label(), e.level.key());
-            div().flex().flex_col().px_4().py(px(7.0)).child(div().text_size(px(11.0)).text_color(c.subtle).child(what)).child(div().text_size(px(12.0)).text_color(c.fg).truncate().child(e.text.replace('\n', " ")))
+            div().flex().flex_col().px_4().py(px(7.0)).child(div().text_size(T_XS).text_color(c.subtle).child(what)).child(div().text_size(T_SM).text_color(c.fg).truncate().child(e.text.replace('\n', " ")))
         }).collect();
 
         div().flex().flex_col().gap_3()

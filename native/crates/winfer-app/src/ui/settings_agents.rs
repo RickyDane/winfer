@@ -1,6 +1,7 @@
 //! Settings → Agents in five tabs: Your agents (one table for every installed agent), New panes,
 //! System prompt, Tools and Review & progress (mockups/settings-overhaul/agents.html).
 
+use crate::theme::{R_MD, R_SM, T_MD, T_SM, T_XS};
 use super::settings::plain_button;
 use super::settings_kit::{PageTab, alpha, badge, mini_switch, panel, tab_count, tab_dot};
 use super::*;
@@ -26,13 +27,8 @@ pub(super) fn tab_for_label(label: &str) -> &'static str {
 fn provider_tint(c: Colors, id: &str) -> Hsla {
     match id {
         "claude" => c.claude,
-        "agy" => crate::theme::hex("#4f8cff"),
-        "opencode" => crate::theme::hex("#f5b544"),
-        "cursor" => crate::theme::hex("#a0a0ff"),
-        "pi" => crate::theme::hex("#7ee787"),
-        "muse" => crate::theme::hex("#fb7185"),
         "winfer" => c.accent,
-        _ => c.fg,
+        _ => crate::theme::brand::tint(id).unwrap_or(c.fg),
     }
 }
 
@@ -61,7 +57,7 @@ fn optional_tool_meta(name: &'static str) -> (&'static str, &'static str, &'stat
 /// A heading over a tab's content with controls (a reset mark, a link) next to the title and a
 /// note on the right.
 fn heading(c: Colors, title: &str, marks: Vec<AnyElement>, right: Option<AnyElement>) -> Div {
-    div().flex().items_center().gap_2().mx(px(2.0)).mb(px(-6.0)).text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted)
+    div().flex().items_center().gap_2().mx(px(2.0)).mb(px(-6.0)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.muted)
         .child(title.to_string()).children(marks).child(div().flex_1())
         .children(right.map(|r| div().flex().items_center().gap_1p5().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(r)))
 }
@@ -78,7 +74,7 @@ fn option_row(c: Colors, icon: IconName, label: &str, mark: Option<AnyElement>, 
         .child(Icon::new(icon).size(px(14.0)).flex_shrink_0().text_color(c.subtle))
         .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
             .child(div().flex().items_center().gap_2().text_size(px(12.5)).text_color(c.fg).child(label.to_string()).children(mark))
-            .when_some(hint, |d, h| d.child(div().text_size(px(11.0)).text_color(c.subtle).child(h.to_string()))))
+            .when_some(hint, |d, h| d.child(div().text_size(T_XS).text_color(c.subtle).child(h.to_string()))))
         .child(control)
 }
 
@@ -169,7 +165,7 @@ impl Root {
         let default_id = s.default_provider_id();
 
         // Count and actions.
-        let summary = div().flex().items_center().gap_1().text_size(px(12.0)).text_color(c.subtle)
+        let summary = div().flex().items_center().gap_1().text_size(T_SM).text_color(c.subtle)
             .child(div().font_weight(FontWeight::MEDIUM).text_color(c.muted).child(format!("{} installed", listed.len())))
             .when(!to_update.is_empty(), |d| d.child(format!("· {} update{}", to_update.len(), if to_update.len() == 1 { "" } else { "s" })));
         let check = plain_button(c, "agents-check", if checking { "Checking…" } else { "Check for updates" })
@@ -177,7 +173,7 @@ impl Root {
             .on_click(cx.listener(|this, _, _, cx| this.check_versions(cx)));
         let n_updates = to_update.len();
         let update_all = (n_updates > 0).then(|| {
-            div().id("agents-update-all").h(px(28.0)).flex().items_center().gap_1p5().px_2p5().rounded_md().bg(c.accent).text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.on_accent).cursor_pointer()
+            div().id("agents-update-all").h(px(28.0)).flex().items_center().gap_1p5().px_2p5().rounded_md().bg(c.accent).text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.on_accent).cursor_pointer()
                 .hover(|d| d.opacity(0.9))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     for id in to_update.clone() {
@@ -208,10 +204,10 @@ impl Root {
             let is_winfer = p.id == "winfer";
 
             let name = div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
-                .child(div().flex().items_center().gap_2().child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
+                .child(div().flex().items_center().gap_2().child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
                     .when(is_winfer, |d| d.child(crate::ui::code_pickers::recommended_badge(c, true))))
                 .when(is_winfer, |d| d.child(
-                    div().id("winfer-code-open-settings").flex().items_center().gap_0p5().text_size(px(11.0)).text_color(c.accent).cursor_pointer().hover(|d| d.opacity(0.8))
+                    div().id("winfer-code-open-settings").flex().items_center().gap_0p5().text_size(T_XS).text_color(c.accent).cursor_pointer().hover(|d| d.opacity(0.8))
                         .tooltip(|window, cx| Tooltip::new("Open WinferCode interface, model & context settings").build(window, cx))
                         .on_click(cx.listener(|this, _, window, cx| this.open_settings_page("winfer-code", window, cx)))
                         .child("Interface, models & context")
@@ -248,7 +244,7 @@ impl Root {
             } else {
                 None
             };
-            let version = col(118.0).flex_col().items_start().gap(px(3.0)).text_size(px(11.0))
+            let version = col(118.0).flex_col().items_start().gap(px(3.0)).text_size(T_XS)
                 .when(!v.current.is_empty(), |d| d.child(div().font_family(mono.clone()).text_color(c.muted).child(v.current.clone())))
                 .children(status);
 
@@ -270,11 +266,11 @@ impl Root {
                     });
                 })
             } else {
-                div().w_full().text_center().text_size(px(11.0)).text_color(c.subtle).child("picks its own").into_any_element()
+                div().w_full().text_center().text_size(T_XS).text_color(c.subtle).child("picks its own").into_any_element()
             };
 
             let auto: AnyElement = if p.auto_approve_args.is_empty() {
-                div().text_size(px(11.0)).text_color(c.subtle).child("—").into_any_element()
+                div().text_size(T_XS).text_color(c.subtle).child("—").into_any_element()
             } else {
                 let (id, on) = (p.id.clone(), s.auto_approve.contains(&p.id));
                 let tip = if on { "Auto-approve is on — runs tools and edits without asking. Click to turn off." } else { "Auto-approve — skip permission prompts on start. Only for sandboxes or work you can undo." };
@@ -320,7 +316,7 @@ impl Root {
             );
         }
 
-        let note = panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(px(12.0)).text_color(c.muted)
+        let note = panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
             .child(Icon::new(IconName::ShieldQuestionMark).size(px(15.0)).flex_shrink_0().text_color(c.accent))
             .child(div().flex_1().min_w_0().child(
                 "Auto-approve (⚡) skips permission prompts when the agent starts: use it only in sandboxes or on work you can undo. ★ sets the agent new panes start with; the start model is what an agent's new panes begin on.",
@@ -348,7 +344,7 @@ impl Root {
             grid = grid.child(div().w(relative(0.5)).p(px(4.0)).child(tile));
         }
         let plugins_tile = div().id("agents-more-plugins").flex().items_center().justify_center().gap_2().h(px(40.0)).rounded(px(9.0)).border_1().border_dashed().border_color(c.border_strong)
-            .text_size(px(12.0)).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
+            .text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
             .on_click(cx.listener(|this, _, window, cx| this.open_settings_page("plugins", window, cx)))
             .child(Icon::new(IconName::Puzzle).size(px(14.0)))
             .child("More agents come from plugins")
@@ -388,7 +384,7 @@ impl Root {
                     this.update_state(cx, |s| s.default_provider = if id == "winfer" { None } else { Some(id) });
                 }))
                 .child(mark_tile(c, &p.id, 30.0))
-                .child(div().max_w_full().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
+                .child(div().max_w_full().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
                 .child(div().text_size(px(10.5)).text_color(if on && p.id == "winfer" { c.accent } else { c.subtle }).child(status));
             grid = grid.child(div().w(relative(0.2)).p(px(4.0)).child(tile));
         }
@@ -404,7 +400,7 @@ impl Root {
             if i > 0 {
                 chain = chain.child(Icon::new(IconName::ArrowRight).size(px(13.0)).text_color(c.subtle));
             }
-            chain = chain.child(div().flex().items_center().gap_1p5().pl_1().pr_2().py_1().rounded_full().bg(c.app).border_1().border_color(c.edge).text_size(px(12.0)).text_color(c.muted)
+            chain = chain.child(div().flex().items_center().gap_1p5().pl_1().pr_2().py_1().rounded_full().bg(c.app).border_1().border_color(c.edge).text_size(T_SM).text_color(c.muted)
                 .child(mark_tile(c, id, 20.0)).child(s.provider_name(id)));
         }
         let fallback = panel(c).gap_2p5().px_3p5().py_3()
@@ -423,7 +419,7 @@ impl Root {
                 }
             }));
             div().flex().flex_col().gap_4()
-                .child(heading(c, "This workspace", vec![], Some(div().flex().items_center().gap_1().px_1p5().rounded_full().bg(c.hover).text_size(px(11.0))
+                .child(heading(c, "This workspace", vec![], Some(div().flex().items_center().gap_1().px_1p5().rounded_full().bg(c.hover).text_size(T_XS)
                     .child(Icon::new(IconName::FolderOpen).size(px(11.0))).child(name).into_any_element())))
                 .child(panel(c).child(option_row(c, IconName::GitBranch, "Always open new agents in their own worktree", None,
                     Some("Each new agent gets its own git worktree, so agents can't overwrite each other's files. Saved for this workspace only."), toggle, true)))
@@ -454,11 +450,11 @@ impl Root {
         };
         let _ = window;
         // Default puts the built-in prompt back, None saves an empty one; Custom is any other text.
-        let mut pick = div().flex_shrink_0().flex().gap(px(2.0)).p(px(2.0)).rounded(px(8.0)).bg(c.app).border_1().border_color(c.edge);
+        let mut pick = div().flex_shrink_0().flex().gap(px(2.0)).p(px(2.0)).rounded(R_MD).bg(c.app).border_1().border_color(c.edge);
         for (value, label, tip) in [("default", "Default", "Use winfer's built-in prompt"), ("custom", "Custom", "Edit the text below and save"), ("none", "None", "Start agents without a system prompt")] {
             let on = value == state;
             pick = pick.child(
-                div().id(SharedString::from(format!("prompt-mode-{value}"))).h(px(24.0)).flex().items_center().px_2p5().rounded(px(6.0)).text_size(px(12.0)).cursor_pointer()
+                div().id(SharedString::from(format!("prompt-mode-{value}"))).h(px(24.0)).flex().items_center().px_2p5().rounded(R_SM).text_size(T_SM).cursor_pointer()
                     .when(on, |d| d.bg(c.active).text_color(c.fg))
                     .when(!on, |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
@@ -495,7 +491,7 @@ impl Root {
             }
         });
         let editor = panel(c).overflow_hidden()
-            .child(div().flex().items_center().gap_2().px_3().py_2().border_b_1().border_color(c.border).text_size(px(12.0)).text_color(c.muted)
+            .child(div().flex().items_center().gap_2().px_3().py_2().border_b_1().border_color(c.border).text_size(T_SM).text_color(c.muted)
                 .child(Icon::new(IconName::FileText).size(px(14.0)))
                 .child("System prompt")
                 .child(badge(state_color, state_badge))
@@ -503,7 +499,7 @@ impl Root {
                 .child(div().flex_1())
                 .child(pick))
             .child(div().p_2p5().bg(c.app).font_family(mono.clone()).child(Textarea::new(&prompt).h(px(280.0)).appearance(false).text_size(px(12.5))))
-            .child(div().flex().items_center().gap_2().px_3().py_2().border_t_1().border_color(c.border).font_family(mono).text_size(px(11.0)).text_color(c.subtle)
+            .child(div().flex().items_center().gap_2().px_3().py_2().border_t_1().border_color(c.border).font_family(mono).text_size(T_XS).text_color(c.subtle)
                 .child(format!("{lines} line{} · {} characters", if lines == 1 { "" } else { "s" }, text.trim().chars().count()))
                 .child(div().flex_1())
                 .when(dirty, |d| d
@@ -574,7 +570,7 @@ impl Root {
         let card_head = |icon: IconName, title: &str, sub: AnyElement, right: Option<AnyElement>| {
             div().flex().items_center().gap_2p5().px_3p5().pt_3().pb_2p5()
                 .child(super::settings_kit::icon_tile(c.accent, icon, 28.0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0)).child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string())).child(sub))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0)).child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string())).child(sub))
                 .children(right)
         };
 

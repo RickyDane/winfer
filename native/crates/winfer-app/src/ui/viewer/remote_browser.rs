@@ -3,6 +3,7 @@
 //! `~`, click any breadcrumb, filter, sort, show dotfiles, open a file in the viewer, drill into
 //! folders, and download remote files to this machine.
 
+use crate::theme::T_XS;
 use super::file_list::{self, FsEntry, Listing, SortKey, ViewOptions};
 use super::{IMAGE, ViewerPanel, download, extension, video};
 use crate::theme::Colors;
@@ -506,7 +507,7 @@ impl ViewerPanel {
 
         // Root chips: home + this source's workspaces.
         let norm_cur = super::normalized(&abs_path);
-        let mut root_row = div().flex().flex_wrap().items_center().gap_1().px_2p5().pt_1p5().text_size(px(11.0));
+        let mut root_row = div().flex().flex_wrap().items_center().gap_1().px_2p5().pt_1p5().text_size(T_XS);
         let home_on = display == "~";
         root_row = root_row.child(chip(home_on).id("rb-jump-home").on_click(cx.listener(|this, _, window, cx| this.browser_go("~".into(), window, cx))).child(Icon::new(IconName::House).size(px(10.0))).child("Home"));
         for (i, (name, root)) in roots.into_iter().enumerate() {
@@ -541,7 +542,7 @@ impl ViewerPanel {
         // Breadcrumb: every ancestor is clickable.
         let crumbs = file_list::breadcrumbs(&abs_path, &display);
         let last = crumbs.len().saturating_sub(1);
-        let mut trail = div().flex_1().min_w_0().flex().flex_wrap().items_center().gap_0p5().text_size(px(11.0));
+        let mut trail = div().flex_1().min_w_0().flex().flex_wrap().items_center().gap_0p5().text_size(T_XS);
         for (i, crumb) in crumbs.into_iter().enumerate() {
             if i > 0 {
                 trail = trail.child(Icon::new(IconName::ChevronRight).size(px(10.0)).text_color(c.subtle));

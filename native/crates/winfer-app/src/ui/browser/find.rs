@@ -1,6 +1,7 @@
 //! The find-in-page bar (⌘F / Ctrl+F): Enter and Shift+Enter step through the matches, Escape
 //! closes it.
 
+use crate::theme::{R_SM, T_XS};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::assets::IconName;
@@ -112,7 +113,7 @@ impl BrowserPanel {
             None => format!("{} / {}", find.index + 1, find.count),
         };
         let button = |id: &'static str, icon: IconName| {
-            div().id(id).size(px(24.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(6.0)).cursor_pointer()
+            div().id(id).size(px(24.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
                 .text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)).child(Icon::new(icon).size(px(13.0)))
         };
         Some(
@@ -135,7 +136,7 @@ impl BrowserPanel {
                     }
                 }))
                 .child(div().flex_1().min_w_0().child(Input::new(&find.input).small()))
-                .child(div().max_w(px(220.0)).truncate().text_size(px(11.0)).text_color(c.muted).child(status))
+                .child(div().max_w(px(220.0)).truncate().text_size(T_XS).text_color(c.muted).child(status))
                 .child(button("find-prev", IconName::ChevronUp).on_click(cx.listener(|this, _, _, cx| this.find_step(-1, cx))))
                 .child(button("find-next", IconName::ChevronDown).on_click(cx.listener(|this, _, _, cx| this.find_step(1, cx))))
                 .child(button("find-close", IconName::X).on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))))

@@ -2,6 +2,7 @@
 //! tools and context excerpt, sync with paired desktops, and its Settings parts. The logic is in
 //! `winfer_core::memory` and `winfer_connect::caps`.
 
+use crate::theme::T_XS;
 use super::settings_kit::{panel, section};
 use super::settings_system::{Look, button};
 use super::*;
@@ -304,7 +305,7 @@ impl Root {
             let take = choose("other", "Keep other", ConflictResolution::KeepLoser, cx);
             list = list.child(div().flex().items_center().gap_3().px_3p5().py_2p5().when(i > 0, |d| d.border_t_1().border_color(c.border))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().text_size(px(11.0)).text_color(c.subtle).child(area))
+                    .child(div().text_size(T_XS).text_color(c.subtle).child(area))
                     .child(div().text_size(px(12.5)).text_color(c.fg).child(format!("This: {mine}")))
                     .child(div().text_size(px(12.5)).text_color(c.muted).child(format!("Other: {other}"))))
                 .child(keep)

@@ -10,6 +10,7 @@ mod selection;
 pub mod shortcuts;
 pub mod zoom;
 
+use crate::theme::{T_SM, T_XS};
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
 use dialogs::JsDialogState;
@@ -3200,7 +3201,7 @@ impl BrowserPanel {
                 let group = SharedString::from(format!("tab-group-{}-{}", workspace, tab.id));
                 strip = strip.child(
                     div().id(SharedString::from(format!("tab-{}-{}", workspace, tab.id))).group(group.clone()).flex().items_center().gap(px(7.0)).min_w_0().flex_basis(px(160.0)).flex_shrink(1.0)
-                        .h(px(30.0)).pl_2p5().pr_1p5().rounded_tl_lg().rounded_tr_lg().rounded_bl(px(0.0)).rounded_br(px(0.0)).text_size(px(12.0)).cursor_pointer()
+                        .h(px(30.0)).pl_2p5().pr_1p5().rounded_tl_lg().rounded_tr_lg().rounded_bl(px(0.0)).rounded_br(px(0.0)).text_size(T_SM).cursor_pointer()
                         .shadow(if is_active { active_shadow.clone() } else { idle_shadow.clone() })
                         .border_1().border_b_0().border_color(if is_active { edge } else { idle_edge })
                         .when(is_active, |d| d.bg(active_bg).font_weight(FontWeight::MEDIUM).text_color(c.fg))
@@ -3339,7 +3340,7 @@ impl BrowserPanel {
             .child(omni)
             .when(self.zoom() != 1.0 && !mobile && !sized, |d| d.child(
                 div().id("zoom").h(px(28.0)).px(px(6.0)).flex_shrink_0().flex().items_center().rounded(px(7.0)).cursor_pointer()
-                    .text_size(px(11.0)).text_color(c.accent).bg(Hsla { a: 0.14, ..c.accent })
+                    .text_size(T_XS).text_color(c.accent).bg(Hsla { a: 0.14, ..c.accent })
                     .tooltip(tip("Reset zoom"))
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_page(zoom::ZoomAction::Reset, cx)))
                     .child(format!("{}%", (self.zoom() * 100.0).round() as u32)),
@@ -3363,11 +3364,11 @@ impl BrowserPanel {
         let (_, tab) = self.active()?;
         let at = self.agent_tabs.get(&tab.id)?;
         (Instant::now().duration_since(*at) < AGENT_LINGER).then(|| {
-            div().flex().items_center().gap_2().px_3().py_1p5().text_size(px(12.0)).text_color(c.muted)
+            div().flex().items_center().gap_2().px_3().py_1p5().text_size(T_SM).text_color(c.muted)
                 .bg(Hsla { a: 0.08, ..c.accent })
                 .child(Icon::new(IconName::Bot).size(px(13.0)).text_color(c.accent))
                 .child(div().flex_1().truncate().child(div().text_color(c.fg).child("An agent is using this tab")))
-                .child(div().text_size(px(11.0)).text_color(c.subtle).child("its cursor shows on the page"))
+                .child(div().text_size(T_XS).text_color(c.subtle).child("its cursor shows on the page"))
                 .into_any_element()
         })
     }
@@ -3376,7 +3377,7 @@ impl BrowserPanel {
         let (_, tab) = self.active()?;
         let entries = self.console.get(&tab.id).cloned().unwrap_or_default();
         let mono = crate::fonts::mono(cx);
-        let mut list = div().id("console-list").flex_1().min_h_0().overflow_y_scroll().px_2p5().pb_2().font_family(mono).text_size(px(11.0)).flex().flex_col();
+        let mut list = div().id("console-list").flex_1().min_h_0().overflow_y_scroll().px_2p5().pb_2().font_family(mono).text_size(T_XS).flex().flex_col();
         if entries.is_empty() {
             list = list.child(div().text_color(c.subtle).child("Nothing logged yet."));
         }
@@ -3389,7 +3390,7 @@ impl BrowserPanel {
         }
         let small = |id: &'static str, icon: IconName, label: &'static str| div().id(id).flex().items_center().gap_1().rounded_sm().px_1p5().py_0p5().cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).child(Icon::new(icon).size(px(11.0))).child(label);
         Some(div().h(px(190.0)).flex_shrink_0().flex().flex_col().bg(c.panel)
-            .child(div().flex().items_center().gap_2().px_2p5().py_1p5().text_size(px(11.0)).text_color(c.subtle)
+            .child(div().flex().items_center().gap_2().px_2p5().py_1p5().text_size(T_XS).text_color(c.subtle)
                 .child(div().flex_1().child(format!("Console · {} entries", entries.len())))
                 .child(small("console-send", IconName::Send, "Send errors to agent").on_click(cx.listener(|this, _, _, cx| this.send_console(cx))))
                 .child(small("console-clear", IconName::Trash, "").on_click(cx.listener(|this, _, _, cx| this.clear_console(cx)))))
@@ -3456,7 +3457,7 @@ impl BrowserPanel {
             .border_1()
             .border_color(c.border_strong)
             .bg(c.raised)
-            .text_size(px(12.0))
+            .text_size(T_SM)
             .text_color(c.fg)
             .shadow_lg()
             .occlude()
@@ -3565,7 +3566,7 @@ impl BrowserPanel {
             .rounded_sm()
             .bg(c.accent)
             .text_color(c.on_accent)
-            .text_size(px(11.0))
+            .text_size(T_XS)
             .whitespace_nowrap()
             .overflow_hidden()
             .text_ellipsis()
@@ -3948,7 +3949,7 @@ impl Render for BrowserPanel {
             .children(find_bar)
             .children(self.render_agent_bar(c))
             .when(certs_off || self.cert_prompt, |d| d.child(
-                div().flex_shrink_0().px_3().py_2().flex().flex_wrap().items_center().gap_2().text_size(px(11.0)).text_color(c.danger).bg(Hsla { a: 0.1, ..c.danger })
+                div().flex_shrink_0().px_3().py_2().flex().flex_wrap().items_center().gap_2().text_size(T_XS).text_color(c.danger).bg(Hsla { a: 0.1, ..c.danger })
                     .child(if certs_off { "HTTPS certificate checks are off for all tabs in this workspace's browser for this browser session." } else { "Allow untrusted, expired or self-signed HTTPS certificates for all tabs in this workspace's browser? Only use this for sites you trust." })
                     .child(
                         div().id("tls-change").underline().cursor_pointer().when(self.cert_busy, |d| d.opacity(0.5))
@@ -3961,10 +3962,10 @@ impl Render for BrowserPanel {
                     })).child("Cancel")))
                     .child("Reload the page after changing this setting."),
             ))
-            .when(picking, |d| d.child(div().flex_shrink_0().px_3().py_1().text_size(px(11.0)).text_color(c.accent).bg(Hsla { a: 0.12, ..c.accent }).child("Click an element to send it to the agent · Esc to cancel")))
+            .when(picking, |d| d.child(div().flex_shrink_0().px_3().py_1().text_size(T_XS).text_color(c.accent).bg(Hsla { a: 0.12, ..c.accent }).child("Click an element to send it to the agent · Esc to cancel")))
             .when_some(self.workspace.clone().and_then(|ws| self.downloads.get(&ws).map(|(_, text)| (ws.clone(), text.clone()))), |d, (ws, text)| {
                 d.child(
-                    div().flex_shrink_0().px_3().py_1().flex().items_center().gap_2().text_size(px(11.0)).text_color(c.fg).bg(c.raised)
+                    div().flex_shrink_0().px_3().py_1().flex().items_center().gap_2().text_size(T_XS).text_color(c.fg).bg(c.raised)
                         .child(div().flex_1().min_w_0().truncate().child(text))
                         .child(div().id("download-dismiss").cursor_pointer().text_color(c.muted).child("✕").on_click(cx.listener(move |this, _, _, cx| {
                             this.downloads.remove(&ws);
@@ -3972,7 +3973,7 @@ impl Render for BrowserPanel {
                         }))),
                 )
             })
-            .when_some(notice, |d, t| d.child(div().flex_shrink_0().px_3().py_1().text_size(px(11.0)).text_color(c.fg).bg(c.raised).child(t)))
+            .when_some(notice, |d, t| d.child(div().flex_shrink_0().px_3().py_1().text_size(T_XS).text_color(c.fg).bg(c.raised).child(t)))
             .children(console)
             .child(div().flex_1().min_h_0().relative().when(!undocked, |d| d.rounded_b(px(15.0)).overflow_hidden()).bg(if own.is_some() { c.app } else { hsla(0.0, 0.0, 1.0, 1.0) }).child(body))
     }

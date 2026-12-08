@@ -3,6 +3,7 @@
 //! shows what it's doing in the title bar. Listening continuously uses the same listener
 //! (`listen_ui` decides about what it hears).
 
+use crate::theme::T_XS;
 use super::*;
 use crate::listen::Mode;
 use crate::wake::{self, Event, detect};
@@ -218,7 +219,7 @@ impl Root {
     pub(super) fn render_wake_badge(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         if crate::voice::mic::muted() {
             return Some(
-                div().id("mute-badge").flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().text_size(px(11.0)).text_color(c.warning).cursor_pointer()
+                div().id("mute-badge").flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().text_size(T_XS).text_color(c.warning).cursor_pointer()
                     .hover(move |d| d.bg(c.hover))
                     .tooltip(crate::ui::code_view::tip("winfer doesn't open the microphone. Click to unmute."))
                     .on_click(cx.listener(|this, _, window, cx| this.set_mic_muted(false, window, cx)))
@@ -256,7 +257,7 @@ impl Root {
 }
 
 fn badge(c: Colors, label: String, tip: String, color: Hsla, dot: Hsla, cx: &mut Context<Root>) -> AnyElement {
-    div().id("wake-badge").flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().text_size(px(11.0)).text_color(color).cursor_pointer()
+    div().id("wake-badge").flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().text_size(T_XS).text_color(color).cursor_pointer()
         .hover(move |d| d.bg(c.hover).text_color(c.fg))
         .tooltip(crate::ui::code_view::tip(tip))
         .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(Some("voice".into())), window, cx)))

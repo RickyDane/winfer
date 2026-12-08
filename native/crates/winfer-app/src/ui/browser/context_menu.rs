@@ -1,6 +1,7 @@
 //! Full browser context menu (navigation, links, images, clipboard & selection) replacing the
 //! image-only menu.
 
+use crate::theme::T_SM;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -234,7 +235,7 @@ pub fn render_context_menu<V: 'static>(
         .border_1()
         .border_color(c.border_strong)
         .bg(c.raised)
-        .text_size(px(12.0))
+        .text_size(T_SM)
         .text_color(c.fg)
         .shadow_lg()
         .occlude()

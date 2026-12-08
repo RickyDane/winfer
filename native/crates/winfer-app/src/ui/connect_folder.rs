@@ -1,6 +1,7 @@
 //! "New workspace on ‹machine›": browse a paired machine's folders (`fs.list`) and open one as a
 //! workspace there (`workspace.new`), or clone a git URL into the folder shown (`git.clone`).
 
+use crate::theme::{T_MD, T_SM};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
@@ -167,7 +168,7 @@ impl Root {
         let mut list = div().id("folder-list").overflow_y_scroll().max_h(px(340.0)).p_1p5().flex().flex_col();
         if let Some(parent) = d.parent.clone().filter(|_| !url) {
             list = list.child(
-                div().id("folder-up").flex().items_center().gap_2().rounded_md().px_3().py_1p5().text_size(px(13.0)).cursor_pointer().text_color(c.muted).hover(move |s| s.bg(c.hover))
+                div().id("folder-up").flex().items_center().gap_2().rounded_md().px_3().py_1p5().text_size(T_MD).cursor_pointer().text_color(c.muted).hover(move |s| s.bg(c.hover))
                     .on_click(cx.listener(move |this, _, window, cx| this.folder_go(&parent, window, cx)))
                     .child(Icon::new(IconName::ArrowUp).size(px(13.0)).text_color(c.subtle)).child(".."),
             );
@@ -177,7 +178,7 @@ impl Root {
             // A private repo over ssh needs the server's own key.
             if query.starts_with("git@") || query.starts_with("ssh://") {
                 let name = d.name.clone();
-                list = list.child(div().flex().items_center().gap_2().px_3().py_1p5().text_size(px(12.0)).text_color(c.subtle)
+                list = list.child(div().flex().items_center().gap_2().px_3().py_1p5().text_size(T_SM).text_color(c.subtle)
                     .child(div().flex_1().child(format!("Private? Add {name}'s deploy key to the repository first.")))
                     .child(div().id("folder-key").px_2().h(px(22.0)).flex().items_center().gap_1().rounded_md().border_1().border_color(c.border).cursor_pointer().text_color(c.fg).hover(move |s| s.bg(c.hover))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -196,7 +197,7 @@ impl Root {
             for (i, (name, git)) in d.dirs.iter().flatten().filter(|(n, _)| q.is_empty() || n.to_lowercase().contains(&q)).enumerate().take(300) {
                 let path = join(&d.path, name);
                 list = list.child(
-                    div().id(("folder-row", i)).flex().items_center().gap_2().rounded_md().px_3().py_1p5().text_size(px(13.0)).cursor_pointer().text_color(c.fg).hover(move |s| s.bg(c.hover))
+                    div().id(("folder-row", i)).flex().items_center().gap_2().rounded_md().px_3().py_1p5().text_size(T_MD).cursor_pointer().text_color(c.fg).hover(move |s| s.bg(c.hover))
                         .on_click(cx.listener(move |this, _, window, cx| this.folder_go(&path, window, cx)))
                         .child(Icon::new(IconName::Folder).size(px(13.0)).text_color(if *git { c.accent } else { c.subtle }))
                         .child(div().flex_1().truncate().child(name.clone()))
@@ -209,7 +210,7 @@ impl Root {
         let footer = div().flex().items_center().gap_2().px_3().py_2p5().border_t_1().border_color(c.border)
             .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(if d.error.is_some() { c.danger } else { c.subtle })
                 .child(d.error.clone().unwrap_or_else(|| if busy { "Working on it…".into() } else { format!("{} on {}", d.path, d.name) })))
-            .child(div().id("folder-open").px_2p5().h(px(26.0)).flex().items_center().rounded_md().text_size(px(12.0)).cursor_pointer()
+            .child(div().id("folder-open").px_2p5().h(px(26.0)).flex().items_center().rounded_md().text_size(T_SM).cursor_pointer()
                 .bg(c.accent).text_color(c.on_accent).when(busy, |s| s.opacity(0.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.connect.folder.as_ref().is_none_or(|d| d.busy.is_some()) {
@@ -221,7 +222,7 @@ impl Root {
         let content = div().flex().flex_col()
             .child(div().px_4().pt_3().pb_1().flex().items_center().gap_2()
                 .child(Icon::new(IconName::Server).size(px(13.0)).text_color(c.accent))
-                .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(format!("New workspace on {}", d.name))))
+                .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(format!("New workspace on {}", d.name))))
             // The field stands out from the list: a darker well with a search icon.
             .child(div().mx_3().mt_2().mb_1().h(px(38.0)).px_2p5().flex().items_center().gap_2().rounded_lg()
                 .bg(if c.light { hsla(0.0, 0.0, 0.0, 0.05) } else { hsla(0.0, 0.0, 0.0, 0.28) }).border_1().border_color(c.edge)

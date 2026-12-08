@@ -1,6 +1,7 @@
 //! Overhauled Context & Usage sheet ("Compact Tabbed"): persistent capacity header with
 //! compaction threshold pins, and three focused tabs (Overview, Breakdown, Compaction).
 
+use crate::theme::{R_LG, R_MD, R_SM, T_SM, T_XS};
 use super::code_view::{CodeView, tip, tokens};
 use crate::code::names::model_name;
 use crate::code::protocol::{Cmd, ContextPart};
@@ -209,7 +210,7 @@ impl CodeView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.0))
+                    .rounded(R_MD)
                     .bg(alpha(c.accent, 0.14))
                     .child(Icon::new(IconName::Gauge).size(px(14.0)).text_color(c.accent)),
             )
@@ -235,7 +236,7 @@ impl CodeView {
                                 .border_1()
                                 .border_color(c.border)
                                 .overflow_hidden()
-                                .text_size(px(11.0))
+                                .text_size(T_XS)
                                 .text_color(c.muted)
                                 .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(c.claude))
                                 .child(div().min_w_0().truncate().child(model_label.clone())),
@@ -281,7 +282,7 @@ impl CodeView {
                             .items_baseline()
                             .gap_1p5()
                             .child(div().font_family(mono.clone()).text_size(px(18.0)).font_weight(FontWeight::BOLD).text_color(c.fg).child(tokens(u.context)))
-                            .child(div().font_family(mono.clone()).text_size(px(12.0)).text_color(c.subtle).child(format!("/ {} · {pct_int}%", tokens(u.window)))),
+                            .child(div().font_family(mono.clone()).text_size(T_SM).text_color(c.subtle).child(format!("/ {} · {pct_int}%", tokens(u.window)))),
                     )
                     .child(chip(
                         if hot { alpha(c.danger, 0.16) } else { alpha(c.accent, 0.15) },
@@ -360,7 +361,7 @@ impl CodeView {
         let footer_bg = blend(c.raised, c.panel, 0.65);
         let next_tab = if tab == UsageTab::Compaction { UsageTab::Overview } else { UsageTab::Compaction };
         let cta_bg = if hot { c.danger } else { c.accent };
-        let cta_fg = if hot { theme::hex("#111111") } else { c.on_accent };
+        let cta_fg = if hot { c.ink } else { c.on_accent };
         let compact_btn = div()
             .id("cw-usage-compact-now")
             .h(px(30.0))
@@ -368,9 +369,9 @@ impl CodeView {
             .flex()
             .items_center()
             .gap_1p5()
-            .rounded(px(8.0))
+            .rounded(R_MD)
             .bg(if busy { c.hover } else { cta_bg })
-            .text_size(px(12.0))
+            .text_size(T_SM)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if busy { c.subtle } else { cta_fg })
             .when(!busy, |d| {
@@ -385,7 +386,7 @@ impl CodeView {
             .child(Icon::new(IconName::Shrink).size(px(13.0)))
             .child("Compact now")
             .when(conv_tokens >= 500, |d| {
-                d.child(div().font_family(mono.clone()).text_size(px(11.0)).font_weight(FontWeight::NORMAL).opacity(0.8).child(format!("~{}", tokens(conv_tokens))))
+                d.child(div().font_family(mono.clone()).text_size(T_XS).font_weight(FontWeight::NORMAL).opacity(0.8).child(format!("~{}", tokens(conv_tokens))))
             });
 
         let footer = div()
@@ -453,7 +454,7 @@ impl CodeView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(Hsla { a: 0.5, ..black() })
+            .bg(c.scrim)
             .p_4()
             .occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.set_sheet(None, cx)))
@@ -484,7 +485,7 @@ impl CodeView {
             .items_center()
             .gap_1p5()
             .cursor_pointer()
-            .text_size(px(12.0))
+            .text_size(T_SM)
             .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
             .text_color(if on { c.fg } else { c.muted })
             .when(!on, |d| d.hover(move |d| d.text_color(c.fg)))
@@ -635,7 +636,7 @@ impl CodeView {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(12.0))
+                            .text_size(T_SM)
                             .text_color(c.fg)
                             .whitespace_normal()
                             .child(format!("{pct_int}% of context used — {} left.{reclaim_note}", tokens(free))),
@@ -656,11 +657,11 @@ impl CodeView {
 
         // Top context consumers card
         let consumers = if u.context == 0 {
-            div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(px(12.0)).text_color(c.subtle).child("Send a message to inspect what fills the context window.")
+            div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(T_SM).text_color(c.subtle).child("Send a message to inspect what fills the context window.")
         } else if breakdown.is_none() {
-            div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(px(12.0)).text_color(c.subtle).child("Reading the context…")
+            div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(T_SM).text_color(c.subtle).child("Reading the context…")
         } else if parts.is_empty() {
-            div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(px(12.0)).text_color(c.subtle).child("This session's log can't be read, so there's no breakdown.")
+            div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(T_SM).text_color(c.subtle).child("This session's log can't be read, so there's no breakdown.")
         } else {
             let mut top: Vec<&ContextPart> = parts.iter().collect();
             top.sort_by(|a, b| b.tokens.cmp(&a.tokens));
@@ -689,12 +690,12 @@ impl CodeView {
                                 .id("cw-usage-see-all")
                                 .px_1p5()
                                 .py(px(2.0))
-                                .rounded(px(6.0))
+                                .rounded(R_SM)
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .text_size(px(11.0))
+                                .text_size(T_XS)
                                 .text_color(c.accent)
                                 .hover(move |d| d.bg(c.hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -765,7 +766,7 @@ impl CodeView {
                     .child(div().font_family(mono.clone()).text_size(px(11.5)).text_color(c.subtle).child(pct_label(total_tokens, parts_total))),
             )
             .child(strip)
-            .child(div().text_size(px(11.0)).text_color(c.subtle).truncate().child(desc))
+            .child(div().text_size(T_XS).text_color(c.subtle).truncate().child(desc))
     }
 
     fn session_telemetry_card(
@@ -792,7 +793,7 @@ impl CodeView {
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(div().text_size(px(11.0)).text_color(c.subtle).child(label))
+                .child(div().text_size(T_XS).text_color(c.subtle).child(label))
                 .child(div().font_family(mono.clone()).text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(value))
         };
 
@@ -881,13 +882,13 @@ impl CodeView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if context == 0 {
-            return div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(px(12.0)).text_color(c.subtle).child("Send a message to inspect the context breakdown.").into_any_element();
+            return div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(T_SM).text_color(c.subtle).child("Send a message to inspect the context breakdown.").into_any_element();
         }
         if breakdown.is_none() {
-            return div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(px(12.0)).text_color(c.subtle).child("Reading the context…").into_any_element();
+            return div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(T_SM).text_color(c.subtle).child("Reading the context…").into_any_element();
         }
         if parts.is_empty() {
-            return div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(px(12.0)).text_color(c.subtle).child("This session's log can't be read, so there's no breakdown.").into_any_element();
+            return div().rounded(px(10.0)).border_1().border_color(c.border).bg(c.panel).p_3().text_size(T_SM).text_color(c.subtle).child("This session's log can't be read, so there's no breakdown.").into_any_element();
         }
 
         let filter_btn = |id: &'static str, label: String, target: UsageFilter| {
@@ -900,7 +901,7 @@ impl CodeView {
                 .items_center()
                 .rounded(px(5.0))
                 .cursor_pointer()
-                .text_size(px(11.0))
+                .text_size(T_XS)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if on { c.fg } else { c.subtle })
                 .when(on, |d| d.bg(c.active))
@@ -930,7 +931,7 @@ impl CodeView {
         let mut ribbon = div()
             .h(px(14.0))
             .w_full()
-            .rounded(px(6.0))
+            .rounded(R_SM)
             .bg(c.app)
             .p(px(2.0))
             .border_1()
@@ -1038,11 +1039,11 @@ impl CodeView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_size(px(12.0))
+                    .text_size(T_SM)
                     .child(div().size(px(7.0)).flex_shrink_0().rounded(px(2.5)).bg(color))
                     .child(div().flex_1().min_w_0().truncate().text_color(c.fg).child(p.label.clone()))
                     .child(div().font_family(mono.clone()).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(tokens(p.tokens)))
-                    .child(div().w(px(32.0)).text_right().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(pct_label(p.tokens, parts_total))),
+                    .child(div().w(px(32.0)).text_right().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(pct_label(p.tokens, parts_total))),
             )
             .child(
                 div()
@@ -1125,7 +1126,7 @@ impl CodeView {
                 .justify_center()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_size(px(11.0))
+                .text_size(T_XS)
                 .text_color(color)
                 .when_some(bg, |d, bg| d.bg(bg))
                 .child(label.to_string())
@@ -1136,7 +1137,7 @@ impl CodeView {
         let mut inner = div()
             .relative()
             .h(px(38.0))
-            .rounded(px(8.0))
+            .rounded(R_MD)
             .bg(c.app)
             .border_1()
             .border_color(c.edge)
@@ -1288,7 +1289,7 @@ impl CodeView {
                 .gap_2p5()
                 .px(px(11.0))
                 .py(px(9.0))
-                .rounded(px(8.0))
+                .rounded(R_MD)
                 .bg(c.app)
                 .child(div().size(px(10.0)).flex_shrink_0().rounded(px(3.0)).bg(color))
                 .child(
@@ -1298,7 +1299,7 @@ impl CodeView {
                         .flex()
                         .flex_col()
                         .gap(px(1.0))
-                        .child(div().whitespace_nowrap().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label))
+                        .child(div().whitespace_nowrap().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label))
                         .child(div().text_size(px(10.5)).text_color(c.subtle).whitespace_normal().child(sub)),
                 )
                 .child(toggle_switch(id, on, is_trim, default))
@@ -1318,11 +1319,11 @@ impl CodeView {
                     .justify_between()
                     .px_0p5()
                     .child(section_label(c, "CONTEXT COMPACTION"))
-                    .child(div().text_size(px(11.0)).text_color(c.subtle).child("Drag the markers to adjust")),
+                    .child(div().text_size(T_XS).text_color(c.subtle).child("Drag the markers to adjust")),
             )
             .child(
                 div()
-                    .rounded(px(12.0))
+                    .rounded(R_LG)
                     .border_1()
                     .border_color(c.edge)
                     .bg(c.panel)
@@ -1331,7 +1332,7 @@ impl CodeView {
                     .pb_3p5()
                     .child(drag_area)
                     .child(ticks)
-                    .child(div().flex().justify_center().text_size(px(11.0)).text_color(c.subtle).child("How full the context window is"))
+                    .child(div().flex().justify_center().text_size(T_XS).text_color(c.subtle).child("How full the context window is"))
                     .child(div().flex().flex_wrap().gap_2().mt_2p5().child(l1).child(l2))
                     .when(overlap, |d| {
                         d.child(div().mt_2().text_size(px(11.5)).text_color(c.warning).child("At or below micro-compact's level, so micro-compact never runs."))

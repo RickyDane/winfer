@@ -4,6 +4,7 @@
 //! long Home's chats are kept, and the Settings → Jarvis section. The rules are in
 //! `winfer_core::observe`; nothing here sends what was seen anywhere.
 
+use crate::theme::{T_MD, T_SM};
 use super::settings_kit::{banner, panel, section};
 use super::settings_more::{Btn, btn};
 use super::*;
@@ -561,8 +562,8 @@ impl Root {
         let row = |label: &'static str, hint: String, control: AnyElement| {
             div().flex().items_center().gap_4().px_4().py(px(10.0))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label))
-                    .child(div().text_size(px(12.0)).text_color(c.subtle).whitespace_normal().child(hint)))
+                    .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label))
+                    .child(div().text_size(T_SM).text_color(c.subtle).whitespace_normal().child(hint)))
                 .child(div().flex_shrink_0().flex().items_center().gap_2().child(control))
         };
         let levels = self.seg_control("observe-level", Level::ALL.iter().map(|l| (*l, l.name())).collect(), s.level, c, cx, |this, l, cx| this.set_observe_level(l, cx));
@@ -611,7 +612,7 @@ impl Root {
         let mut suggestions = panel(c).overflow_hidden();
         let pending = self.screen_suggestions();
         if pending.is_empty() {
-            suggestions = suggestions.child(div().px_4().py(px(10.0)).text_size(px(12.0)).text_color(c.subtle).child("Nothing waits. What Jarvis would remember from the screen shows here and is only remembered if you keep it."));
+            suggestions = suggestions.child(div().px_4().py(px(10.0)).text_size(T_SM).text_color(c.subtle).child("Nothing waits. What Jarvis would remember from the screen shows here and is only remembered if you keep it."));
         }
         for (i, x) in pending.into_iter().enumerate() {
             let (keep_id, drop_id) = (x.id.clone(), x.id);
@@ -626,7 +627,7 @@ impl Root {
         let total = today.len();
         let mut timeline = panel(c).overflow_hidden();
         if today.is_empty() {
-            timeline = timeline.child(div().px_4().py(px(10.0)).text_size(px(12.0)).text_color(c.subtle).child("Nothing observed today."));
+            timeline = timeline.child(div().px_4().py(px(10.0)).text_size(T_SM).text_color(c.subtle).child("Nothing observed today."));
         }
         for (i, (id, text)) in today.into_iter().rev().take(ROWS).enumerate() {
             let remove = btn(c, ("observe-delete", i), Some(IconName::Trash), "Delete", Btn::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
@@ -636,11 +637,11 @@ impl Root {
                 cx.notify();
             }));
             timeline = timeline.child(div().flex().items_center().gap_3().px_4().py(px(4.0)).when(i > 0, |d| d.border_t_1().border_color(c.border))
-                .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(c.fg).whitespace_normal().child(text))
+                .child(div().flex_1().min_w_0().text_size(T_SM).text_color(c.fg).whitespace_normal().child(text))
                 .child(remove));
         }
         if total > ROWS {
-            timeline = timeline.child(div().px_4().py(px(8.0)).border_t_1().border_color(c.border).text_size(px(12.0)).text_color(c.subtle).child(format!("{} earlier ones aren't listed.", total - ROWS)));
+            timeline = timeline.child(div().px_4().py(px(8.0)).border_t_1().border_color(c.border).text_size(T_SM).text_color(c.subtle).child(format!("{} earlier ones aren't listed.", total - ROWS)));
         }
 
         let why = self.observing.status.clone().filter(|_| s.watching(now)).map(|w| banner(c.warning, IconName::Eye, w));

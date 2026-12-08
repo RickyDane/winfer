@@ -2,6 +2,7 @@
 //! utterances of continuous listening, offers in the bubble, "not you", auto-mute during calls,
 //! and holding a turn Jarvis took up unasked to answering and reading.
 
+use crate::theme::{T_SM, T_XS};
 use super::*;
 use crate::code::protocol::{Cmd, Mode as Permission};
 use crate::code::state::Item;
@@ -486,12 +487,12 @@ impl Root {
     pub(super) fn render_listen_offer(&mut self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (text, shadow) = self.listen_offer()?;
         let c = *c;
-        let button = |id: &'static str, label: &'static str| div().id(id).px_2().py_1().rounded_md().cursor_pointer().text_size(px(12.0)).hover(move |d| d.bg(c.hover)).child(label);
+        let button = |id: &'static str, label: &'static str| div().id(id).px_2().py_1().rounded_md().cursor_pointer().text_size(T_SM).hover(move |d| d.bg(c.hover)).child(label);
         Some(
             div().absolute().bottom(px(if self.voice_on() { 140.0 } else { 16.0 })).left_0().right_0().flex().justify_center()
                 .child(
                     div().id("listen-offer").w(px(400.0)).flex().flex_col().gap_1().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg().px_3().py_2().occlude()
-                        .child(div().text_size(px(11.0)).text_color(c.subtle).child(offer_title(shadow)))
+                        .child(div().text_size(T_XS).text_color(c.subtle).child(offer_title(shadow)))
                         .child(div().text_size(px(12.5)).text_color(c.fg).whitespace_normal().child(text.chars().take(280).collect::<String>()))
                         .child(div().flex().justify_end().gap_1()
                             .child(button("listen-offer-no", "Not for you").text_color(c.muted).on_click(cx.listener(|this, _, _, cx| this.listen_dismiss_offer(cx))))

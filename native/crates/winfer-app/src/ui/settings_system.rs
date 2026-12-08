@@ -1,6 +1,7 @@
 //! Settings → Backup & transfer and Diagnostics, in tabs (mockups/settings-overhaul/data.html and
 //! diagnostics.html): Export / Import, and Overview / Logs / Crashes.
 
+use crate::theme::{T_MD, T_SM, T_XL, T_XS};
 use super::settings_kit::{PageTab, alpha, badge, banner, empty_state, icon_tile, intro, meter, panel, section, small_label, tab_count, tab_dot};
 use super::*;
 use gpui_kit::component::input::{Input, InputState};
@@ -21,7 +22,7 @@ pub(super) enum Look {
 
 /// A 28px button with an optional icon; dimmed and inert-looking when not `enabled`.
 pub(super) fn button(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, look: Look, enabled: bool) -> Stateful<Div> {
-    let d = div().id(id).h(px(28.0)).flex().flex_shrink_0().items_center().gap_1p5().rounded_md().px_2p5().text_size(px(12.0));
+    let d = div().id(id).h(px(28.0)).flex().flex_shrink_0().items_center().gap_1p5().rounded_md().px_2p5().text_size(T_SM);
     let d = match look {
         Look::Plain => d.border_1().border_color(c.edge).bg(c.raised).text_color(c.fg).when(enabled, |d| d.hover(move |d| d.bg(c.hover))),
         Look::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
@@ -223,9 +224,9 @@ impl Root {
                 }))
                 .on_click(cx.listener(|this, _, _, cx| this.pick_import(cx)))
                 .child(icon_tile(c.accent, IconName::FileDown, 34.0))
-                .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Drop a .winfer file here"))
+                .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Drop a .winfer file here"))
                 .child(div().flex().gap_1().text_size(px(11.5)).text_color(c.subtle).child("or").child(div().text_color(c.accent).child("choose one…")).child("· made with Export on this or another machine"));
-            let note = panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(px(12.0)).text_color(c.muted)
+            let note = panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
                 .child(Icon::new(IconName::Lightbulb).size(px(15.0)).text_color(c.accent).flex_shrink_0())
                 .child("An export is also a backup: make one before big changes and import it to go back. Importing never merges; it replaces.");
             return body.child(drop).children(error.map(|e| result_banner(c, &e, None))).child(note);
@@ -251,7 +252,7 @@ impl Root {
             .child(div().flex().items_center().gap_3().px_3p5().py_3()
                 .child(icon_tile(c.accent, IconName::FileArchive, 34.0))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().truncate().font_family(mono).text_size(px(13.0)).text_color(c.fg).child(name))
+                    .child(div().truncate().font_family(mono).text_size(T_MD).text_color(c.fg).child(name))
                     .child(div().truncate().text_size(px(11.5)).text_color(c.subtle).child(facts.join(" · "))))
                 .child(button(c, "import-choose", Some(IconName::FolderOpen), "Change…", Look::Plain, true).on_click(cx.listener(|this, _, _, cx| this.pick_import(cx)))))
             .child(div().flex().flex_wrap().gap_1p5().px_3p5().pb_3()
@@ -441,8 +442,8 @@ impl Root {
             div().flex().items_start().gap_2p5().px_3p5().py_3().rounded(px(10.0)).bg(alpha(c.warning, 0.12))
                 .child(Icon::new(IconName::TriangleAlert).size(px(16.0)).text_color(c.warning).mt(px(1.0)))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.warning).child("The last run didn't exit cleanly"))
-                    .child(div().text_size(px(12.0)).text_color(c.muted).child("Probably a crash or an out-of-memory kill. Its last memory samples are at the end of winfer.log; export a report and attach it to a bug.")))
+                    .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.warning).child("The last run didn't exit cleanly"))
+                    .child(div().text_size(T_SM).text_color(c.muted).child("Probably a crash or an out-of-memory kill. Its last memory samples are at the end of winfer.log; export a report and attach it to a bug.")))
                 .when(!crash.is_empty(), |d| d.child(button(c, "diag-see-crash", None, "See crash", Look::Plain, true).on_click(cx.listener(|this, _, _, cx| this.set_page_tab("diagnostics", "crashes", cx)))))
         });
 
@@ -450,16 +451,16 @@ impl Root {
             panel(c).flex_1().min_w_0().gap_1().px_3p5().py_3()
                 .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle).child(Icon::new(icon).size(px(12.0))).child(label.to_string()))
                 .child(div().flex().items_baseline().gap_1()
-                    .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(value))
-                    .child(div().text_size(px(12.0)).text_color(c.subtle).child(unit.to_string())))
+                    .child(div().text_size(T_XL).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(value))
+                    .child(div().text_size(T_SM).text_color(c.subtle).child(unit.to_string())))
                 .child(div().truncate().text_size(px(11.5)).text_color(c.subtle).child(detail))
         };
         let (avail, total) = (mem("systemAvailableBytes"), mem("systemTotalBytes"));
         let free_tile = panel(c).flex_1().min_w_0().gap_1().px_3p5().py_3()
             .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle).child(Icon::new(IconName::Cpu).size(px(12.0))).child("System free"))
             .child(div().flex().items_baseline().gap_1()
-                .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(gb(avail)))
-                .child(div().text_size(px(12.0)).text_color(c.subtle).child(format!("of {:.0} GB", total / 1073741824.0))))
+                .child(div().text_size(T_XL).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(gb(avail)))
+                .child(div().text_size(T_SM).text_color(c.subtle).child(format!("of {:.0} GB", total / 1073741824.0))))
             .child(div().pt_1().child(meter(c, if total > 0.0 { (avail / total) as f32 } else { 0.0 }, c.success, 5.0)));
         let peak_bytes = num("sessionPeakRssBytes").max(mem("rssBytes"));
         let tiles = div().flex().gap_2p5()
@@ -473,7 +474,7 @@ impl Root {
         let peak = (peak_bytes / 1048576.0) as f32;
         let chart = memory_chart(c, mono.clone(), values, peak);
 
-        let facts = div().flex().items_center().gap_4().px_3p5().py_2p5().rounded(px(10.0)).border_1().border_color(c.edge).bg(c.panel).text_size(px(12.0)).text_color(c.muted)
+        let facts = div().flex().items_center().gap_4().px_3p5().py_2p5().rounded(px(10.0)).border_1().border_color(c.edge).bg(c.panel).text_size(T_SM).text_color(c.muted)
             .child(div().flex().items_center().gap_1p5().child(Icon::new(IconName::Tag).size(px(13.0)).text_color(c.subtle)).child("winfer").child(div().font_family(mono.clone()).text_color(c.fg).child(info["version"].as_str().unwrap_or_default().to_string())))
             .child(div().flex().items_center().gap_1p5().child(Icon::new(IconName::Monitor).size(px(13.0)).text_color(c.subtle)).child(format!("{} · {}", os_name(info["os"].as_str().unwrap_or_default()), info["arch"].as_str().unwrap_or_default())))
             .child(div().flex().items_center().gap_1p5().child(Icon::new(IconName::Clock).size(px(13.0)).text_color(c.subtle)).child(format!("up {}", uptime(num("uptimeSecs")))))
@@ -564,7 +565,7 @@ impl Root {
         }
         let folder = panel(c).flex_row().items_center().gap_3().px_3().py_2p5()
             .child(icon_tile(c.muted, IconName::Folder, 28.0))
-            .child(div().flex_1().min_w_0().truncate().px_2p5().py_1p5().rounded_md().bg(c.app).font_family(mono).text_size(px(12.0)).text_color(c.muted).child(log_dir))
+            .child(div().flex_1().min_w_0().truncate().px_2p5().py_1p5().rounded_md().bg(c.app).font_family(mono).text_size(T_SM).text_color(c.muted).child(log_dir))
             .child(button(c, "diag-open", Some(IconName::FolderOpen), "Show in Finder", Look::Plain, true).on_click(cx.listener(move |_, _, _, _| sidebar::reveal_path(&reveal_dir))));
         let verbose = self.settings.as_ref().is_some_and(|s| s.verbose);
         let verbose_toggle = self.toggle("verbose-log", verbose, c, cx, |this, cx| {
@@ -600,7 +601,7 @@ impl Root {
         } else {
             let copy = crash.clone();
             let file = crash_file.clone();
-            let mut lines = div().id("crash-tail").max_h(px(260.0)).overflow_y_scroll().flex().flex_col().px_3p5().py_3().bg(c.app).rounded_b(px(10.0)).font_family(mono.clone()).text_size(px(11.0));
+            let mut lines = div().id("crash-tail").max_h(px(260.0)).overflow_y_scroll().flex().flex_col().px_3p5().py_3().bg(c.app).rounded_b(px(10.0)).font_family(mono.clone()).text_size(T_XS);
             for line in crash.lines() {
                 let color = if line.contains("panicked") { c.danger } else if line.trim_start().starts_with("at ") || line.contains("stack backtrace") { c.subtle } else if line.contains("::") { c.fg } else { c.muted };
                 lines = lines.child(div().text_color(color).child(line.to_string()));
@@ -666,7 +667,7 @@ fn memory_chart(c: Colors, mono: SharedString, values: Vec<f32>, peak: f32) -> D
         .child("sampled every 5 s");
     let head = div().flex().items_center().gap_2().child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Memory, last 2 minutes")).child(div().flex_1()).child(legend);
     if values.len() < 2 {
-        return panel(c).gap_2().px_3p5().py_3().child(head).child(div().h(px(90.0)).flex().items_center().justify_center().text_size(px(12.0)).text_color(c.subtle).child("Collecting samples…"));
+        return panel(c).gap_2().px_3p5().py_3().child(head).child(div().h(px(90.0)).flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Collecting samples…"));
     }
     let span_secs = (values.len() - 1) * 5;
     let lo = values.iter().cloned().fold(f32::MAX, f32::min);
@@ -794,10 +795,10 @@ impl Root {
             .child(div().mt(px(1.0)).child(Icon::new(IconName::ShieldCheck).size(px(15.0)).text_color(c.success)))
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                 .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Never sent"))
-                .child(div().text_size(px(12.0)).text_color(c.muted).child(USAGE_DATA_NEVER))));
+                .child(div().text_size(T_SM).text_color(c.muted).child(USAGE_DATA_NEVER))));
         let footer = div().flex().items_center().gap_3().px_5().py_3().border_t_1().border_color(c.border)
             .child(div().flex_1().text_size(px(11.5)).text_color(c.subtle).child("Turn it off with the switch, or set DO_NOT_TRACK=1."))
-            .child(div().id("usage-info-ok").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().text_size(px(12.0)).cursor_pointer().hover(|d| d.opacity(0.9))
+            .child(div().id("usage-info-ok").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().text_size(T_SM).cursor_pointer().hover(|d| d.opacity(0.9))
                 .on_click(cx.listener(move |this, _, _, cx| close(this, cx))).child("Got it"));
         Some(
             div().id("usage-info-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
@@ -809,7 +810,7 @@ impl Root {
                             .child(div().mt(px(2.0)).child(Icon::new(IconName::ChartColumn).size(px(16.0)).text_color(c.accent)))
                             .child(div().flex_1().min_w_0().flex().flex_col()
                                 .child(div().text_size(px(14.0)).text_color(c.fg).child("Anonymous usage data"))
-                                .child(div().text_size(px(12.0)).text_color(c.subtle).child("What winfer sends to help improve the app. Nothing here identifies you."))))
+                                .child(div().text_size(T_SM).text_color(c.subtle).child("What winfer sends to help improve the app. Nothing here identifies you."))))
                         .child(body)
                         .child(footer),
                 )

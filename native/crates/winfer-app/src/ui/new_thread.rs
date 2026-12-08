@@ -4,6 +4,7 @@
 //! collapsed `"Other harnesses ▸"` list (WinferCode is shown by default). Starting opens the
 //! focused thread immediately with its composer (or terminal) focused and sends no initial turn.
 
+use crate::theme::{T_SM, T_XS};
 use super::home::FirstMessage;
 use super::sidebar::monogram_tile;
 use super::*;
@@ -488,7 +489,7 @@ impl Root {
                     .rounded(px(PILL_RADIUS))
                     .border_1()
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_size(T_SM)
                     .when(on, |d| d.bg(c.active).border_color(c.accent).text_color(c.fg).font_weight(FontWeight::MEDIUM))
                     .when(!on, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
@@ -523,7 +524,7 @@ impl Root {
                     .rounded(px(PILL_RADIUS))
                     .border_1()
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_size(T_SM)
                     .when(on, |d| d.bg(c.active).border_color(c.accent).text_color(c.fg).font_weight(FontWeight::MEDIUM))
                     .when(!on, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                     .tooltip(move |window, cx| Tooltip::new(remote_tip.clone()).build(window, cx))
@@ -555,7 +556,7 @@ impl Root {
                 .rounded(px(PILL_RADIUS))
                 .border_1()
                 .cursor_pointer()
-                .text_size(px(12.0))
+                .text_size(T_SM)
                 .when(no_project_selected, |d| d.bg(c.active).border_color(c.accent).text_color(c.fg).font_weight(FontWeight::MEDIUM))
                 .when(!no_project_selected, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .tooltip(tip("Standalone chore in ~ without a git worktree (Ask mode)"))
@@ -586,7 +587,7 @@ impl Root {
                 .rounded(px(PILL_RADIUS))
                 .border_1()
                 .border_color(c.edge)
-                .text_size(px(12.0))
+                .text_size(T_SM)
                 .text_color(c.muted)
                 .cursor_pointer()
                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -784,7 +785,7 @@ impl Root {
                                 .flex()
                                 .flex_col()
                                 .gap_1p5()
-                                .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Where"))
+                                .child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Where"))
                                 .child(ws_row),
                         )
                         .when(show_local_options, |d| {
@@ -793,7 +794,7 @@ impl Root {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Harness"))
+                                    .child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Harness"))
                                     .child(primary_row)
                                     .children(other_row),
                             )
@@ -824,7 +825,7 @@ impl Root {
                                                 .flex()
                                                 .items_center()
                                                 .rounded_lg()
-                                                .text_size(px(12.0))
+                                                .text_size(T_SM)
                                                 .text_color(c.muted)
                                                 .cursor_pointer()
                                                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -843,7 +844,7 @@ impl Root {
                                                 .gap_1p5()
                                                 .rounded_lg()
                                                 .bg(c.accent)
-                                                .text_size(px(12.0))
+                                                .text_size(T_SM)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(c.on_accent)
                                                 .cursor_pointer()

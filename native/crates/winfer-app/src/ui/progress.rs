@@ -1,6 +1,7 @@
 //! Progress estimates (port of `features/progress`): an LLM periodically reads each working
 //! agent's task and output, for the bars in pane headers, the sidebar and the Sessions overlay.
 
+use crate::theme::{R_LG, R_MD, R_SM, T_LG, T_MD, T_SM, T_XS};
 use super::dialogs::relative_time;
 use super::commands::worktree_info;
 use super::review::{reply_language, small_button, wrong_script};
@@ -356,7 +357,7 @@ impl Root {
         let stat = |label: &'static str, value: String, color: Hsla| {
             div().flex_1().flex().flex_col().gap_0p5().p_2p5().rounded_lg().border_1().border_color(c.edge).bg(c.panel)
                 .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(value))
-                .child(div().text_size(px(11.0)).text_color(c.subtle).child(label))
+                .child(div().text_size(T_XS).text_color(c.subtle).child(label))
         };
         let totals = div().flex().gap_2()
             .child(stat("working", working.to_string(), c.fg))
@@ -365,7 +366,7 @@ impl Root {
             .child(stat("avg progress", average.map_or("—".into(), |a| format!("{a}%")), c.fg));
         let tab = |id: &'static str, label: String, value: SessionFilter, cx: &mut Context<Self>| {
             let on = filter == value;
-            div().id(id).flex_1().h(px(26.0)).flex().items_center().justify_center().rounded(px(6.0)).text_size(px(12.0)).cursor_pointer()
+            div().id(id).flex_1().h(px(26.0)).flex().items_center().justify_center().rounded(R_SM).text_size(T_SM).cursor_pointer()
                 .text_color(if on { c.fg } else { c.muted }).when(on, |d| d.bg(c.active)).hover(move |d| d.text_color(c.fg))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.progress_ui.filter = value;
@@ -373,7 +374,7 @@ impl Root {
                 }))
                 .child(label)
         };
-        let tabs = div().flex().gap_0p5().p(px(2.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(c.app)
+        let tabs = div().flex().gap_0p5().p(px(2.0)).rounded(R_MD).border_1().border_color(c.edge).bg(c.app)
             .child(tab("sessions-all", format!("All {}", all.len()), SessionFilter::All, cx))
             .child(tab("sessions-working", format!("Working {working}"), SessionFilter::Working, cx))
             .child(tab("sessions-waiting", format!("Needs you {waiting}"), SessionFilter::Waiting, cx))
@@ -441,8 +442,8 @@ impl Root {
                     .child(Self::agent_tile(&pane.id, &pane.provider, status, c))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                         .child(div().flex().items_center().gap_2()
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
-                            .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.0)).text_color(c.muted).child(percent.map_or("—".into(), |p| format!("{p}%")))))
+                            .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
+                            .child(div().flex_shrink_0().font_family(mono.clone()).text_size(T_XS).text_color(c.muted).child(percent.map_or("—".into(), |p| format!("{p}%")))))
                         .when(!task.is_empty(), |d| d.child(div().truncate().text_size(px(11.5)).text_color(c.subtle).child(format!("{workspace_name} · {task}"))))
                         .child(progress_bar(progress, status, &c).h(px(3.0)).bg(c.hover))
                         .child(div().flex().items_center().gap_2().text_size(px(11.5))
@@ -454,7 +455,7 @@ impl Root {
         if all.is_empty() {
             body = body.child(div().py_10().flex().flex_col().items_center().gap_1().text_color(c.subtle)
                 .child(Icon::new(IconName::Activity).size(px(20.0)))
-                .child(div().text_size(px(13.0)).text_color(c.fg).child("No agent is working right now"))
+                .child(div().text_size(T_MD).text_color(c.fg).child("No agent is working right now"))
                 .child(div().text_xs().child("Started agents show up here with how far they are.")));
         }
         let refresh = small_button(c, "sessions-refresh", "Estimate again").on_click(cx.listener(|this, _, _, cx| {
@@ -470,12 +471,12 @@ impl Root {
             div().id("sessions-backdrop").absolute().size_full().flex().justify_end().p_2().bg(hsla(0.0, 0.0, 0.0, 0.25)).occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.dismiss_overlay(cx)))
                 .child(
-                    div().id("sessions").w(px(440.0)).max_w(relative(0.9)).h_full().flex().flex_col().overflow_hidden().rounded(px(12.0)).border_1().border_color(c.edge).bg(c.raised).shadow_2xl()
+                    div().id("sessions").w(px(440.0)).max_w(relative(0.9)).h_full().flex().flex_col().overflow_hidden().rounded(R_LG).border_1().border_color(c.edge).bg(c.raised).shadow_2xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().flex().flex_col().gap_3().px_4().pt_4().pb_3()
                             .child(div().flex().items_center().gap_2()
                                 .child(Icon::new(IconName::Activity).size(px(15.0)).text_color(c.accent))
-                                .child(div().flex_1().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Sessions"))
+                                .child(div().flex_1().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Sessions"))
                                 .when_some(keys, |d, k| d.child(div().rounded_sm().border_1().border_color(c.edge).px_1().text_size(px(10.5)).text_color(c.subtle).child(k)))
                                 .child(refresh))
                             .child(totals)

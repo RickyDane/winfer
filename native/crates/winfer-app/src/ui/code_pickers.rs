@@ -2,6 +2,7 @@
 //! buttons on the composer's bottom bar. The model picker has a backend rail, a search field,
 //! favourites and a reasoning column; the effort picker is its own component (`EffortPicker`).
 
+use crate::theme::{T_MD, T_SM, T_XS};
 use super::code_view::{CodeView, rise};
 use super::nebula;
 use crate::code::names::{BACKENDS, ModelTier, backend_of, base_spec, fast_spec, is_fast, model_name, model_tier, supports_ultracode};
@@ -97,7 +98,7 @@ impl RenderOnce for EffortPicker {
             let on = level == self.current;
             let pick = self.on_pick.clone();
             let l = level.clone();
-            div().id(("effort", i)).flex().items_center().gap_2p5().h(px(34.0)).px_2p5().rounded_lg().cursor_pointer().text_size(px(13.0))
+            div().id(("effort", i)).flex().items_center().gap_2p5().h(px(34.0)).px_2p5().rounded_lg().cursor_pointer().text_size(T_MD)
                 .when(on, |d| d.bg(alpha(c.accent, 0.12)).text_color(c.fg))
                 .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .on_click(move |_, window, cx| pick(l.clone(), window, cx))
@@ -365,7 +366,7 @@ fn ultra_aurora_layer(
                 // Subtle softly twinkling pinpoint stars strictly inside the rounded corners.
                 let (x0, y0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                 let star_count = if w > 180.0 { 12usize } else { 5usize };
-                let star_col = if light { theme::hex("#ffffff") } else { theme::hex("#e0e7ff") };
+                let star_col = if light { gpui_kit::white() } else { theme::hex(theme::brand::FX_STAR) };
                 let phi = t * std::f32::consts::TAU;
                 for k in 0..star_count {
                     let sx = (0.08 + ultra_noise(k, 101) * 0.84) * w;
@@ -441,9 +442,9 @@ pub(super) fn ultracode_composer_aurora(
 /// and card rim on ignition (graceful concave `✦` glints + buoyant embers, zero harsh confetti).
 fn ultra_ignition_burst(id: SharedString, seq: u64, light: bool, radius_scale: f32, priority: usize) -> AnyElement {
     let palette = if light {
-        [theme::hex("#6366f1"), theme::hex("#7c3aed"), theme::hex("#0284c7"), theme::hex("#c026d3")]
+        [theme::hex(theme::brand::FX_INDIGO), theme::hex(theme::brand::FX_PURPLE), theme::hex(theme::brand::FX_OCEAN), theme::hex(theme::brand::FX_MAGENTA)]
     } else {
-        [theme::hex("#f8fafc"), theme::hex("#bae6fd"), theme::hex("#e9d5ff"), theme::hex("#c084fc")]
+        [theme::hex(theme::brand::FX_SNOW), theme::hex(theme::brand::FX_ICE), theme::hex(theme::brand::FX_LILAC), theme::hex(theme::brand::FX_MAUVE)]
     };
     div()
         .absolute()
@@ -522,9 +523,9 @@ fn ultra_ignition_burst(id: SharedString, seq: u64, light: bool, radius_scale: f
 /// Narrow chromatic light-blade that glides smoothly left-to-right inside the card without
 /// overflowing the rounded corners or flooding the rest of the card.
 fn ultra_sweep_blade(id: SharedString, light: bool, inset: Pixels, radius: Pixels) -> AnyElement {
-    let lead = theme::hex("#38bdf8");
+    let lead = theme::hex(theme::brand::FX_CYAN);
     let core = gpui_kit::white();
-    let trail = theme::hex("#e879f9");
+    let trail = theme::hex(theme::brand::FX_ORCHID);
     let r_f = f32::from(radius);
     div()
         .absolute()
@@ -578,10 +579,10 @@ fn ultra_sweep_blade(id: SharedString, light: bool, inset: Pixels, radius: Pixel
 /// 2) a gentle rounded perimeter border glow pulse + top-edge prismatic light sweep, and
 /// 3) a few whisper-subtle rising starlight glints & motes lifting off the composer's top edge.
 pub(super) fn ultracode_composer_ignite(seq: u64, light: bool, inner_radius: Pixels) -> AnyElement {
-    let cyan = theme::hex("#38bdf8");
-    let violet = theme::hex("#a855f7");
-    let orchid = theme::hex("#e879f9");
-    let starlight = if light { theme::hex("#7c3aed") } else { theme::hex("#e0f2fe") };
+    let cyan = theme::hex(theme::brand::FX_CYAN);
+    let violet = theme::hex(theme::brand::FX_VIOLET);
+    let orchid = theme::hex(theme::brand::FX_ORCHID);
+    let starlight = if light { theme::hex(theme::brand::FX_PURPLE) } else { theme::hex(theme::brand::FX_MIST) };
     let r_f = f32::from(inner_radius);
     let sheen = div()
         .absolute()
@@ -795,8 +796,8 @@ impl CodeView {
         let seq = self.picker.ultra_seq;
         let igniting = on && self.picker.ultra_flash.is_some_and(|(at, dir)| dir && at.elapsed() < Duration::from_millis(ULTRA_IGNITE_MS));
         let cooling = !on && self.picker.ultra_flash.is_some_and(|(at, dir)| !dir && at.elapsed() < Duration::from_millis(ULTRA_COOL_MS));
-        let violet = theme::hex("#a855f7");
-        let cyan = theme::hex("#38bdf8");
+        let violet = theme::hex(theme::brand::FX_VIOLET);
+        let cyan = theme::hex(theme::brand::FX_CYAN);
         let subtitle = match (backend, compact) {
             ("codex", true) => "Multi-agent · Ultra",
             ("codex", false) => "Multi-agent v2 · Ultra effort",
@@ -806,12 +807,12 @@ impl CodeView {
             (_, false) => "Dynamic multi-agent workflows",
         };
         let title_col = if on {
-            if c.light { theme::hex("#2e1065") } else { gpui_kit::white() }
+            if c.light { theme::hex(theme::brand::FX_NIGHT) } else { gpui_kit::white() }
         } else {
             c.fg
         };
         let sub_col = if on {
-            if c.light { theme::hex("#5b21b6") } else { alpha(gpui_kit::white(), 0.78) }
+            if c.light { theme::hex(theme::brand::FX_DEEP) } else { alpha(gpui_kit::white(), 0.78) }
         } else {
             c.subtle
         };
@@ -1126,7 +1127,7 @@ impl CodeView {
                 )
             });
         let panel = div().w(px(292.0)).flex().flex_col()
-            .child(div().flex().items_center().justify_between().h(px(40.0)).px_3().text_size(px(12.0)).text_color(c.subtle).child("Reasoning").child(div().truncate().child(model_label)))
+            .child(div().flex().items_center().justify_between().h(px(40.0)).px_3().text_size(T_SM).text_color(c.subtle).child("Reasoning").child(div().truncate().child(model_label)))
             .child(effort_list)
             .children(ultra_section)
             .child(foot);
@@ -1146,10 +1147,10 @@ impl CodeView {
                     this.set_sheet(None, cx);
                 }))
                 .child(mode_glyph(if on { c.accent } else { c.muted }, mode, 18.0))
-                .child(div().flex_1().flex().flex_col().child(div().text_size(px(13.0)).text_color(c.fg).child(mode.label())).child(div().text_size(px(11.5)).text_color(c.subtle).child(mode.hint())))
+                .child(div().flex_1().flex().flex_col().child(div().text_size(T_MD).text_color(c.fg).child(mode.label())).child(div().text_size(px(11.5)).text_color(c.subtle).child(mode.hint())))
                 .when(on, |d| d.child(Icon::new(IconName::Check).size(px(14.0)).text_color(c.accent))));
         }
-        let panel = div().w(px(330.0)).flex().flex_col().child(list).child(div().px_3().pb_2().text_size(px(11.0)).text_color(c.subtle).child("⇧⇥ cycles the mode"));
+        let panel = div().w(px(330.0)).flex().flex_col().child(list).child(div().px_3().pb_2().text_size(T_XS).text_color(c.subtle).child("⇧⇥ cycles the mode"));
         self.popover(Sheet::Mode, c, panel, cx)
     }
 }
@@ -1250,7 +1251,7 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
     let mut list = div().id("pk-list").flex_1().min_h_0().overflow_y_scroll().p_2().flex().flex_col().gap_0p5();
     if rows.is_empty() {
         let text = if !query.is_empty() { "No model matches" } else if tab == FAVORITES { "Star a model to keep it here" } else { "No models listed yet. They appear once the session has started." };
-        list = list.child(div().px_3().py_4().text_size(px(12.0)).text_color(c.subtle).child(text));
+        list = list.child(div().px_3().py_4().text_size(T_SM).text_color(c.subtle).child(text));
     }
     for (i, info) in rows.iter().enumerate() {
         let spec = info.spec.clone();
@@ -1264,7 +1265,7 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
         let tier = model_tier(&spec, &info.detail);
         let group = SharedString::from(format!("pk-row-{i}"));
         let (pick, star, zap) = (spec.clone(), spec.clone(), twin.clone().map(|t| if on_fast { spec.clone() } else { t }));
-        list = list.child(div().id(("pk-row", i)).group(group.clone()).h(px(36.0)).flex().items_center().gap_2p5().px_2p5().rounded_lg().cursor_pointer().text_size(px(13.0)).text_color(c.fg)
+        list = list.child(div().id(("pk-row", i)).group(group.clone()).h(px(36.0)).flex().items_center().gap_2p5().px_2p5().rounded_lg().cursor_pointer().text_size(T_MD).text_color(c.fg)
             .when(active, |d| d.bg(alpha(c.accent, 0.12)))
             .when(!active && selected_row == Some(i), |d| d.bg(c.hover))
             .hover(move |d| if active { d.bg(alpha(c.accent, 0.16)) } else { d.bg(c.hover) })
@@ -1282,10 +1283,10 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
                 .when(!is_fav, |d| d.opacity(0.0).group_hover(group.clone(), |d| d.opacity(1.0)))
                 .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); (a.favorite)(this, &star, cx); }))
                 .child(star_icon(if is_fav { c.warning } else { c.subtle }, 13.0)))
-            .when(shortcuts && i < 9, |d| d.child(div().min_w(px(30.0)).h(px(20.0)).flex().items_center().justify_center().rounded_md().bg(c.hover).text_size(px(11.0)).text_color(c.subtle).child(format!("⌘{}", i + 1)))));
+            .when(shortcuts && i < 9, |d| d.child(div().min_w(px(30.0)).h(px(20.0)).flex().items_center().justify_center().rounded_md().bg(c.hover).text_size(T_XS).text_color(c.subtle).child(format!("⌘{}", i + 1)))));
     }
     if total > SHOWN && query.is_empty() {
-        list = list.child(div().id("pk-more").px_2p5().py_1p5().cursor_pointer().text_size(px(12.0)).text_color(c.subtle).hover(move |d| d.text_color(c.fg))
+        list = list.child(div().id("pk-more").px_2p5().py_1p5().cursor_pointer().text_size(T_SM).text_color(c.subtle).hover(move |d| d.text_color(c.fg))
             .on_click(cx.listener(move |this, _, _, cx| (a.more)(this, cx)))
             .child(if show_all && !capped { "Show less".to_string() } else { format!("Show {} more", total - SHOWN) }));
     }
@@ -1299,7 +1300,7 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
     let view = cx.entity();
     let ultra_section = ultra.map(|card| div().p_2().border_t_1().border_color(c.edge).child(card));
     let reasoning = div().w(px(196.0)).flex_shrink_0().flex().flex_col()
-        .child(div().flex().items_center().justify_between().h(px(44.0)).px_3().text_size(px(12.0)).text_color(c.subtle).child("Reasoning").child(div().truncate().child(model_label)))
+        .child(div().flex().items_center().justify_between().h(px(44.0)).px_3().text_size(T_SM).text_color(c.subtle).child("Reasoning").child(div().truncate().child(model_label)))
         .child(div().id("pk-effort").flex_1().min_h_0().overflow_y_scroll().p_2().child(EffortPicker::new(c, levels, effort, move |level, _, cx| {
             let _ = view.update(cx, |this, cx| (a.effort)(this, level, cx));
         })))

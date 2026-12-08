@@ -2,6 +2,7 @@
 //! worktree parts of `sidebarMenus.ts`): a new worktree from a branch, and the sidebar's list of
 //! the project folder and the worktrees no pane uses.
 
+use crate::theme::{T_MD, T_SM, T_XS};
 use super::commands::{Command, ToastKind};
 use super::dialogs::relative_time;
 use super::menu::MenuItem;
@@ -503,7 +504,7 @@ impl Root {
                         let title = t_menu["info"]["path"].as_str().map(str::to_string);
                         this.open_menu(e.position, title, items, cx);
                     }))
-                    .child(div().id(SharedString::from(format!("wt-row-{}-{i}", ws.id))).flex().min_w_0().flex_1().items_start().gap_2().py_1().pr_1().text_size(px(13.0)).text_color(c.muted).cursor_pointer()
+                    .child(div().id(SharedString::from(format!("wt-row-{}-{i}", ws.id))).flex().min_w_0().flex_1().items_start().gap_2().py_1().pr_1().text_size(T_MD).text_color(c.muted).cursor_pointer()
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some((_, set)) = this.worktrees.selecting.as_mut() {
@@ -518,7 +519,7 @@ impl Root {
                         .child(icon)
                         .child(div().min_w_0().flex_1()
                             .child(div().flex().items_center().gap_1p5()
-                                .child(div().truncate().font_family(mono.clone()).text_size(px(12.0)).when(prunable, |d| d.line_through()).child(branch.trim_start_matches("winfer/").to_string()))
+                                .child(div().truncate().font_family(mono.clone()).text_size(T_SM).when(prunable, |d| d.line_through()).child(branch.trim_start_matches("winfer/").to_string()))
                                 .when(is_main, |d| d.child(div().flex_shrink_0().rounded_sm().bg(Hsla { a: 0.15, ..c.accent }).px_1().text_size(px(9.0)).text_color(c.accent).child("PROJECT"))))
                             .child(state)))
                     .when(!is_main && picked.is_none() && !removing, |d| d.child(div().id(SharedString::from(format!("wt-del-{}-{i}", ws.id))).rounded_sm().p_0p5().text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.danger))
@@ -678,7 +679,7 @@ impl Root {
                     let pick = b.clone();
                     let checked = b["checkedOutAt"].as_str().map(|p| p.to_string());
                     list = list.child(
-                        div().id(("branch", i)).flex().items_center().gap_2().rounded_md().px_2p5().py_1p5().text_size(px(13.0)).cursor_pointer()
+                        div().id(("branch", i)).flex().items_center().gap_2().rounded_md().px_2p5().py_1p5().text_size(T_MD).cursor_pointer()
                             .when(on, |d| d.bg(Hsla { a: 0.15, ..c.accent }).text_color(c.fg))
                             .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -689,13 +690,13 @@ impl Root {
                                 cx.notify();
                             }))
                             .child(Icon::new(IconName::GitBranch).size(px(12.0)).text_color(c.subtle))
-                            .child(div().min_w_0().flex_1().truncate().font_family(mono.clone()).text_size(px(12.0)).child(name))
+                            .child(div().min_w_0().flex_1().truncate().font_family(mono.clone()).text_size(T_SM).child(name))
                             .when(b["remote"] == true, |d| d.child(div().flex_shrink_0().rounded_sm().bg(c.hover).px_1().text_size(px(10.0)).text_color(c.subtle).child("remote")))
                             .when_some(checked, |d, p| {
                                 let folder = p.split(['/', '\\']).filter(|s| !s.is_empty()).last().unwrap_or(&p).to_string();
                                 d.child(div().max_w(px(160.0)).flex_shrink_0().truncate().text_size(px(10.0)).text_color(c.warning).child(format!("in {folder}")))
                             })
-                            .when_some(b["lastCommitAt"].as_f64(), |d, at| d.child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child(relative_time(at)))),
+                            .when_some(b["lastCommitAt"].as_f64(), |d, at| d.child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(relative_time(at)))),
                     );
                 }
             }
@@ -761,8 +762,8 @@ impl Root {
                         }
                         cx.notify();
                     }))))
-                .when_some(upstream.clone().filter(|_| pull), |d, u| d.child(div().truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(u)))
-                .when(latest && self.worktrees.dialog.as_ref().is_some_and(|d| d.selected.is_some()) && !can_pull, |d| d.child(div().text_size(px(11.0)).text_color(c.subtle).child("No remote branch: using the local one"))))
+                .when_some(upstream.clone().filter(|_| pull), |d, u| d.child(div().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(u)))
+                .when(latest && self.worktrees.dialog.as_ref().is_some_and(|d| d.selected.is_some()) && !can_pull, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child("No remote branch: using the local one"))))
             .when_some(blocked, |d, folder| d.child(div().text_xs().text_color(c.warning).child(format!("Already checked out in {folder}: open that one from the sidebar, or start a new branch from it."))))
             .when_some(self.worktrees.dialog.as_ref().and_then(|d| d.error.clone()), |d, e| d.child(div().text_xs().text_color(c.danger).child(e)))
             .child(div().flex().items_center().justify_end().gap_2()

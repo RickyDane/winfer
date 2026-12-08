@@ -2,6 +2,7 @@
 //! what needs the user, the tasks, the reviews, every machine's workspaces and usage left.
 //! The rail is built from app state; no model is involved.
 
+use crate::theme::{R_MD, T_MD, T_SM, T_XS};
 use crate::ui::code_view::spinner;
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Shown, Stage, TaskMode, home_settings};
@@ -66,7 +67,7 @@ fn section(c: Colors, title: &str, count: Option<usize>) -> Div {
         .h(px(26.0))
         .mt_3()
         .px_1()
-        .text_size(px(11.0))
+        .text_size(T_XS)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(c.subtle)
         .child(title.to_string())
@@ -234,12 +235,12 @@ impl Root {
 
         let body: AnyElement = match started.and_then(|_| self.home_view_for(CONDUCTOR, window, cx).ok_or_else(|| "Couldn't open the chat.".to_string())) {
             Ok(view) => div().flex_1().min_h_0().child(view).into_any_element(),
-            Err(e) => div().flex_1().flex().items_center().justify_center().p_6().text_size(px(13.0)).text_color(c.muted).child(e).into_any_element(),
+            Err(e) => div().flex_1().flex().items_center().justify_center().p_6().text_size(T_MD).text_color(c.muted).child(e).into_any_element(),
         };
         let step = self.orchestrator_step(cx);
         // The conductor's running subagents and background shells (e.g. a release it watches), as on agent panes.
         let bg_chip = self.render_bg_chip(CONDUCTOR, c, cx);
-        let title = div().flex().items_center().gap_2().px_1p5().flex_shrink_0().text_size(px(13.0)).text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child(home_mark(c)).child("Home");
+        let title = div().flex().items_center().gap_2().px_1p5().flex_shrink_0().text_size(T_MD).text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child(home_mark(c)).child("Home");
         let header = div()
             .flex()
             .items_center()
@@ -525,12 +526,12 @@ impl Root {
         let border = if open.is_some() { Hsla { a: 0.45, ..c.accent } } else { c.edge };
         let task_id = t.id.clone();
         let tip = format!("{} threads · click or type to switch", threads.len());
-        let trigger = div().id("home-thread-combo").w(px(360.0)).max_w_full().h(px(30.0)).flex().items_center().gap_2().rounded_md().border_1().border_color(border).bg(c.raised).px_2().text_size(px(12.0)).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))
+        let trigger = div().id("home-thread-combo").w(px(360.0)).max_w_full().h(px(30.0)).flex().items_center().gap_2().rounded_md().border_1().border_color(border).bg(c.raised).px_2().text_size(T_SM).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.toggle_thread_combo(&task_id, window, cx)))
             .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(status_color(dot, &c)))
             .child(div().flex_shrink_0().max_w(px(160.0)).truncate().font_weight(FontWeight::MEDIUM).child(name))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(11.0)).text_color(if sub_warn { c.warning } else { c.subtle }).child(sub))
+            .child(div().flex_1().min_w_0().truncate().text_size(T_XS).text_color(if sub_warn { c.warning } else { c.subtle }).child(sub))
             .when(asking > 0, |d| d.child(div().flex_shrink_0().px_1p5().rounded(px(5.0)).bg(Hsla { a: 0.16, ..c.warning }).text_size(px(10.5)).text_color(c.warning).child(format!("{asking} more ask{}", if asking == 1 { "s" } else { "" }))))
             .child(Icon::new(IconName::ChevronDown).size(px(12.0)).flex_shrink_0().text_color(c.subtle));
         let combo = div().relative().child(trigger);
@@ -565,7 +566,7 @@ impl Root {
         }
         let search = div().flex().items_center().gap_2().h(px(34.0)).px_2p5().border_b_1().border_color(c.edge)
             .child(Icon::new(IconName::Search).size(px(13.0)).flex_shrink_0().text_color(c.subtle))
-            .child(div().flex_1().min_w_0().child(Input::new(&search_state).appearance(false).text_size(px(12.0))))
+            .child(div().flex_1().min_w_0().child(Input::new(&search_state).appearance(false).text_size(T_SM)))
             .when(!query.is_empty(), |d| d.child(div().id("home-thread-combo-clear").rounded_sm().p_0p5().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
                 .on_click(cx.listener(|this, _, window, cx| {
                     let Some(search) = this.home.thread_combo.as_ref().map(|o| o.search.clone()) else { return };
@@ -609,7 +610,7 @@ impl Root {
     ) -> AnyElement {
         let drilled = self.is_drilled_sub_thread(t, who, cx).is_some();
         let hint = if drilled { format!("Steer {label}…") } else { format!("Message {label} ({})…", t.title()) };
-        let note = |text: String| div().flex_1().flex().flex_col().items_center().justify_center().gap_3().p_6().text_size(px(13.0)).text_color(c.muted).child(text);
+        let note = |text: String| div().flex_1().flex().flex_col().items_center().justify_center().gap_3().p_6().text_size(T_MD).text_color(c.muted).child(text);
         match who {
             Who::Orchestrator => {
                 // A closed task with a chat opens it, to show its history.
@@ -901,7 +902,7 @@ impl Root {
                 div().id(SharedString::from(format!("home-task-{key}-{id}"))).h(px(22.0)).px_2().flex().items_center().rounded_md().border_1()
                     .border_color(if danger { Hsla { a: 0.4, ..c.danger } } else { c.edge })
                     .bg(if danger { Hsla { a: 0.08, ..c.danger } } else { c.panel })
-                    .text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(color).cursor_pointer()
+                    .text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(color).cursor_pointer()
                     .hover(move |d| d.bg(if danger { Hsla { a: 0.16, ..c.danger } } else { c.hover }))
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1042,7 +1043,7 @@ impl Root {
                 .border_1()
                 .border_color(Hsla { a: 0.35, ..c.warning })
                 .bg(Hsla { a: 0.06, ..c.warning })
-                .text_size(px(12.0))
+                .text_size(T_SM)
                 .child(Icon::new(IconName::ShieldQuestionMark).size(px(14.0)).text_color(c.warning))
                 .child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(c.warning).child(format!("{} waiting", waiting.len())))
                 .child(row),
@@ -1150,7 +1151,7 @@ impl Root {
         let open = self.home.tasks.iter().filter(|t| t.stage.open()).count();
         let mut sec = div().w_full().min_w_0().flex().flex_col().gap_1().child(section(c, "Tasks", Some(open)));
         if tasks.is_empty() {
-            return sec.child(div().px_1().text_size(px(12.0)).text_color(c.subtle).child("Ask Home for something to build: it becomes a task here."));
+            return sec.child(div().px_1().text_size(T_SM).text_color(c.subtle).child("Ask Home for something to build: it becomes a task here."));
         }
         for t in tasks {
             let status = self.task_status(&t, cx);
@@ -1237,7 +1238,7 @@ impl Root {
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
                     .when(!done && !summary.is_empty(), |d| d.child(div().w_full().min_w_0().truncate().text_size(px(11.5)).text_color(c.muted).child(summary)))
-                    .children(step.filter(|_| !done).map(|s| div().w_full().min_w_0().flex().items_center().gap_1().text_size(px(11.0)).text_color(c.accent).child(div().flex_shrink_0().size(px(5.0)).rounded_full().bg(c.accent)).child(div().flex_1().min_w_0().truncate().child(s)))),
+                    .children(step.filter(|_| !done).map(|s| div().w_full().min_w_0().flex().items_center().gap_1().text_size(T_XS).text_color(c.accent).child(div().flex_shrink_0().size(px(5.0)).rounded_full().bg(c.accent)).child(div().flex_1().min_w_0().truncate().child(s)))),
             );
         }
         sec
@@ -1305,7 +1306,7 @@ impl Root {
             .flex()
             .items_center()
             .cursor_pointer()
-            .rounded(px(8.0))
+            .rounded(R_MD)
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| this.open_home_chat(window, cx)))
             .when(on, |d| d.bg(c.active).text_color(c.fg))
@@ -1317,7 +1318,7 @@ impl Root {
         base.gap_2()
             .h(px(32.0))
             .px_2p5()
-            .text_size(px(13.0))
+            .text_size(T_MD)
             .font_weight(FontWeight::MEDIUM)
             .child(Icon::new(IconName::LayoutDashboard).size(px(14.0)))
             .child(div().flex_1().child("Home"))

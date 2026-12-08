@@ -3,6 +3,7 @@
 //! Chromium, sandboxed) to an image; clicking it opens the page interactive in the file viewer.
 //! See docs/plans/inline-images-html.md.
 
+use crate::theme::{T_SM, T_XS};
 use super::code_view::{CodeView, Env, OpenLink, OpenWith, alpha, enter, spinner, tip};
 use crate::code::media::{self as calc, Shown};
 use crate::code::state::Item;
@@ -121,7 +122,7 @@ fn corner_button(c: Colors, id: SharedString, icon: IconName, label: &'static st
 }
 
 fn caption(c: Colors, text: Option<&str>) -> Option<Div> {
-    text.map(|t| div().text_size(px(12.0)).line_height(relative(1.45)).text_color(c.muted).child(t.to_string()))
+    text.map(|t| div().text_size(T_SM).line_height(relative(1.45)).text_color(c.muted).child(t.to_string()))
 }
 
 /// Where a clicked picture or page of `env`'s goes: its own way, else the chat's viewer.
@@ -167,7 +168,7 @@ pub(super) fn image_row(env: &Env, key: &str, s: &Shown) -> AnyElement {
                 .child(img(SharedUri::from(url.clone())).size_full().object_fit(ObjectFit::Contain))
                 .into_any_element()
         }
-        _ => div().flex().items_center().gap_2().px_3().py_2().rounded_lg().border_1().border_color(c.edge).bg(c.raised).text_size(px(12.0)).text_color(c.muted)
+        _ => div().flex().items_center().gap_2().px_3().py_2().rounded_lg().border_1().border_color(c.edge).bg(c.raised).text_size(T_SM).text_color(c.muted)
             .child(Icon::new(IconName::Image).size(px(14.0)))
             .child(format!("{} isn't available any more", s.label))
             .into_any_element(),
@@ -216,12 +217,12 @@ pub(super) fn html_row(env: &Env, key: &str, spec: &HtmlSpec, done: bool) -> Any
             let (dw, dh) = calc::fit((w as f32, h as f32), (max_w, f32::MAX));
             div().w(px(dw)).h(px(dh)).child(img(file).size_full().object_fit(ObjectFit::Contain))
         }
-        Snap::Loading => div().w(px(max_w)).h(px(placeholder_h)).flex().items_center().justify_center().gap_2().text_size(px(12.0)).text_color(c.muted)
+        Snap::Loading => div().w(px(max_w)).h(px(placeholder_h)).flex().items_center().justify_center().gap_2().text_size(T_SM).text_color(c.muted)
             .child(spinner(c.muted, 14.0, SharedString::from(format!("cw-html-spin-{key}"))))
             .child(if done { "Rendering…" } else { "Writing the page…" }),
-        Snap::Failed(e, _) => div().w(px(max_w)).h(px(placeholder_h)).flex().flex_col().items_center().justify_center().gap_1().px_4().text_size(px(12.0)).text_color(c.muted)
+        Snap::Failed(e, _) => div().w(px(max_w)).h(px(placeholder_h)).flex().flex_col().items_center().justify_center().gap_1().px_4().text_size(T_SM).text_color(c.muted)
             .child("No preview here: use \"Open in side panel\".")
-            .child(div().text_size(px(11.0)).text_color(c.subtle).child(e)),
+            .child(div().text_size(T_XS).text_color(c.subtle).child(e)),
     };
     let title = spec.title.clone().unwrap_or_else(|| "HTML".into());
     // The page itself takes no clicks from us: only the header's button opens it in the side panel.

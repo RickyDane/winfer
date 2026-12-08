@@ -1,6 +1,7 @@
 //! Settings → Plugins in three tabs (mockups/settings-overhaul/plugins.html): Installed (with
 //! updates), Discover (the store) and Options (title-bar names, your own plugins).
 
+use crate::theme::{R_MD, R_SM, T_MD, T_SM, T_XS};
 use super::plugins::matches_search;
 use super::settings_kit::{PageTab, alpha, badge, empty_state, icon_tile, panel, tab_count, tab_dot};
 use super::*;
@@ -110,7 +111,7 @@ pub(super) fn search_field(c: Colors, input: &Entity<InputState>, right: Option<
 
 /// A note with an icon (the trust warnings).
 pub(super) fn note(c: Colors, icon: IconName, text: impl Into<SharedString>) -> Div {
-    panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(px(12.0)).text_color(c.muted)
+    panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
         .child(Icon::new(icon).size(px(15.0)).flex_shrink_0().mt(px(1.0)).text_color(c.accent))
         .child(div().flex_1().min_w_0().child(text.into()))
 }
@@ -125,7 +126,7 @@ pub(super) fn update_banner(c: Colors, text: String, action: Stateful<Div>) -> D
 
 /// A chip that filters a list (tags).
 fn filter_chip(c: Colors, id: SharedString, label: String, on: bool) -> Stateful<Div> {
-    div().id(id).flex().h(px(24.0)).items_center().rounded(px(6.0)).px_2().text_size(px(11.5)).cursor_pointer()
+    div().id(id).flex().h(px(24.0)).items_center().rounded(R_SM).px_2().text_size(px(11.5)).cursor_pointer()
         .when(on, |d| d.bg(c.accent).text_color(c.on_accent))
         .when(!on, |d| d.border_1().border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
         .child(label)
@@ -332,7 +333,7 @@ impl Root {
             return out.child(panel(c).items_center().gap_2().py_6().px_4()
                 .child(Icon::new(IconName::CloudOff).size(px(22.0)).text_color(c.subtle))
                 .child(div().text_size(px(12.5)).text_color(c.muted).child("Couldn't load the plugin store"))
-                .child(div().text_size(px(11.0)).text_color(c.subtle).font_family(crate::fonts::mono(cx)).child(e))
+                .child(div().text_size(T_XS).text_color(c.subtle).font_family(crate::fonts::mono(cx)).child(e))
                 .child(button(c, "catalog-retry", Some(IconName::RefreshCw), "Retry", Btn::Plain, true, false).on_click(cx.listener(|this, _, _, cx| this.load_catalog(cx)))));
         }
         if self.plugin_page.catalog.is_none() {
@@ -399,9 +400,9 @@ impl Root {
                 .child(div().flex().items_center().gap_2p5()
                     .child(icon_tile(tint_of(&id), IconName::Puzzle, 30.0))
                     .child(div().flex_1().min_w_0().flex().flex_col()
-                        .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(str_of(&e["name"]).to_string()))
-                        .child(div().truncate().text_size(px(11.0)).text_color(c.subtle).child(format!("{author}{version}")))))
-                .child(div().id(SharedString::from(format!("desc-{id}"))).text_size(px(12.0)).text_color(if description.is_some() { c.muted } else { c.subtle }).cursor_pointer().when(!open, |d| d.line_clamp(3))
+                        .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(str_of(&e["name"]).to_string()))
+                        .child(div().truncate().text_size(T_XS).text_color(c.subtle).child(format!("{author}{version}")))))
+                .child(div().id(SharedString::from(format!("desc-{id}"))).text_size(T_SM).text_color(if description.is_some() { c.muted } else { c.subtle }).cursor_pointer().when(!open, |d| d.line_clamp(3))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.plugin_page.expanded = if open { None } else { Some(toggle.clone()) };
                         cx.notify();
@@ -460,7 +461,7 @@ impl Root {
             let mut adds = div().flex().flex_wrap().gap_1p5();
             for (icon, label) in adds_of(p) {
                 let label = if label == "code" { "runs code".to_string() } else { label };
-                adds = adds.child(div().flex().items_center().gap_1().h(px(20.0)).px_1p5().rounded(px(5.0)).bg(c.app).text_size(px(11.0)).text_color(c.muted).child(Icon::new(icon).size(px(11.0)).text_color(c.subtle)).child(label));
+                adds = adds.child(div().flex().items_center().gap_1().h(px(20.0)).px_1p5().rounded(px(5.0)).bg(c.app).text_size(T_XS).text_color(c.muted).child(Icon::new(icon).size(px(11.0)).text_color(c.subtle)).child(label));
             }
             let side: AnyElement = if busy.as_ref() == Some(&id) {
                 busy_label(c, "Working…").into_any_element()
@@ -482,11 +483,11 @@ impl Root {
                 .child(div().when(dim, |d| d.opacity(0.55)).child(icon_tile(tint_of(&id), plugin_icon(p), 30.0)))
                 .child(div().min_w_0().flex_1().flex().flex_col().gap_1().when(dim, |d| d.opacity(0.6))
                     .child(div().flex().min_w_0().items_center().gap_1p5()
-                        .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
-                        .when_some(current, |d, v| d.child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(v)))
+                        .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
+                        .when_some(current, |d, v| d.child(div().flex_shrink_0().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(v)))
                         .when(local, |d| d.child(badge(c.subtle, "local")))
                         .when_some(latest, |d, l| d.child(badge(c.accent, format!("↑ {}", str_of(&l["version"]))))))
-                    .when_some(description, |d, t| d.child(div().line_clamp(2).text_size(px(12.0)).text_color(c.muted).child(t)))
+                    .when_some(description, |d, t| d.child(div().line_clamp(2).text_size(T_SM).text_color(c.muted).child(t)))
                     .child(adds)
                     .when_some(error, |d, e| d.child(div().mt_1().flex().items_start().gap_1p5().rounded_md().bg(alpha(c.danger, 0.1)).px_2().py_1p5().text_size(px(11.5)).text_color(c.danger)
                         .child(Icon::new(IconName::CircleAlert).size(px(12.0)).flex_shrink_0().mt(px(1.0)))
@@ -547,8 +548,8 @@ impl Root {
             div().flex().items_center().gap_3()
                 .child(icon)
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()).children(mark))
-                    .child(div().text_size(px(12.0)).text_color(c.subtle).child(sub.to_string())))
+                    .child(div().flex().items_center().gap_2().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()).children(mark))
+                    .child(div().text_size(T_SM).text_color(c.subtle).child(sub.to_string())))
                 .child(right)
         };
         // How the title bar's plugin tabs look: the installed plugins that are on, by name.
@@ -556,7 +557,7 @@ impl Root {
         if pages.is_empty() {
             pages.push("Plugin".into());
         }
-        let mut bar = div().flex().items_center().gap_1().h(px(34.0)).px_2p5().rounded(px(8.0)).bg(c.app)
+        let mut bar = div().flex().items_center().gap_1().h(px(34.0)).px_2p5().rounded(R_MD).bg(c.app)
             .child(div().flex().gap_1().mr_2().children((0..3).map(|_| div().size(px(8.0)).rounded_full().bg(c.active))))
             .child(div().flex().items_center().gap_1p5().h(px(24.0)).px_2().rounded_md().text_size(px(11.5)).text_color(c.muted).child(Icon::new(IconName::LayoutDashboard).size(px(12.0))).child("Panes"));
         for (i, name) in pages.into_iter().enumerate() {
@@ -571,7 +572,7 @@ impl Root {
         let shown_dir = std::env::var("HOME").ok().filter(|h| !h.is_empty() && dir.starts_with(h.as_str())).map_or(dir.clone(), |h| format!("~{}", &dir[h.len()..]));
         let local = self.plugins.infos.iter().filter(|p| p["fromStore"] != true).count();
         let step = |n: &str, text: &str| {
-            div().flex_1().min_w_0().flex().items_start().gap_2().px_2p5().py_2().rounded(px(8.0)).bg(c.app).text_size(px(12.0)).text_color(c.muted)
+            div().flex_1().min_w_0().flex().items_start().gap_2().px_2p5().py_2().rounded(R_MD).bg(c.app).text_size(T_SM).text_color(c.muted)
                 .child(div().size(px(18.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(c.accent, 0.16)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(n.to_string()))
                 .child(div().flex_1().min_w_0().child(text.to_string()))
         };
@@ -591,7 +592,7 @@ impl Root {
                 .child(bar))
             .child(panel(c).gap_3().p_3p5()
                 .child(head(icon_tile(c.muted, IconName::FolderCode, 30.0), "Your own plugins", None, "Build one, or try a plugin that isn't in the store.", buttons.into_any_element()))
-                .child(div().flex().items_center().gap_2().h(px(32.0)).px_2p5().rounded(px(8.0)).bg(c.app).text_color(c.subtle)
+                .child(div().flex().items_center().gap_2().h(px(32.0)).px_2p5().rounded(R_MD).bg(c.app).text_color(c.subtle)
                     .child(Icon::new(IconName::Folder).size(px(13.0)))
                     .child(div().flex_1().min_w_0().truncate().font_family(mono).text_size(px(11.5)).text_color(c.muted).child(shown_dir))
                     .when(local > 0, |d| d.child(badge(c.subtle, format!("{local} local")))))

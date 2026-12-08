@@ -1,6 +1,7 @@
 //! Settings → Voice → Speak: who speaks (Fish Audio or the voice on this computer), and the local
 //! voices: download, size, licence, test and delete.
 
+use crate::theme::T_XS;
 use super::settings_kit::{badge, meter, panel};
 use super::settings_more::{Btn, btn, card_row, card_row_marked, result_badge};
 use super::*;
@@ -97,7 +98,7 @@ impl Root {
             cx.notify();
         })));
         let row = card_row(c, voice.name, Some(format!("{size} · {}", voice.licence)), control);
-        div().flex().flex_col().child(row).when(open, |d| d.child(div().px_4().pb(px(11.0)).text_size(px(11.0)).text_color(c.subtle).child(voice.attribution)))
+        div().flex().flex_col().child(row).when(open, |d| d.child(div().px_4().pb(px(11.0)).text_size(T_XS).text_color(c.subtle).child(voice.attribution)))
     }
 
     /// Redraws while a voice downloads.

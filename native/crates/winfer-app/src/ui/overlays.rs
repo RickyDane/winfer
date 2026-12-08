@@ -1,6 +1,7 @@
 //! Modal layers: command palette, shortcut sheet, agents' questions, toasts
 //! (port of `features/palette`, `QuestionDialog.tsx` and `Toaster.tsx`).
 
+use crate::theme::{R_LG, R_SM, T_LG, T_MD, T_SM, T_XS};
 use super::commands::{BINDINGS, Command, PaneRef, ViewTarget, chord_for, format_chord, keys_for};
 use super::*;
 use crate::model::Overlay;
@@ -252,7 +253,7 @@ impl Root {
                 [Command::Overlay { overlay: Overlay::NewPane, provider: Some(p) }] if p == "winfer"
             );
             list = list.child(
-                div().id(("palette-row", i)).flex().items_center().gap_2p5().rounded_lg().px_2p5().h(px(34.0)).flex_shrink_0().text_size(px(13.0)).cursor_pointer()
+                div().id(("palette-row", i)).flex().items_center().gap_2p5().rounded_lg().px_2p5().h(px(34.0)).flex_shrink_0().text_size(T_MD).cursor_pointer()
                     .text_color(if i == selected { c.fg } else { c.muted })
                     .when(i == selected, |d| d.bg(c.active))
                     .child(div().size(px(24.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md()
@@ -298,9 +299,9 @@ impl Root {
                         }))
                         .child(div().flex().items_center().gap_2p5().px_4().h(px(50.0)).flex_shrink_0()
                             .child(Icon::new(IconName::Search).size(px(16.0)).text_color(c.subtle))
-                            .child(div().flex_1().child(Input::new(&input).appearance(false).text_size(px(15.0)))))
+                            .child(div().flex_1().child(Input::new(&input).appearance(false).text_size(T_LG))))
                         .child(list.flex_1().min_h_0())
-                        .child(div().flex().items_center().gap_3().px_4().h(px(34.0)).flex_shrink_0().text_size(px(11.0)).text_color(c.subtle)
+                        .child(div().flex().items_center().gap_3().px_4().h(px(34.0)).flex_shrink_0().text_size(T_XS).text_color(c.subtle)
                             .child("↑↓ choose").child("↵ run").child("esc close").child(div().flex_1()).child(format!("{total} commands"))),
                 )
                 .into_any_element(),
@@ -431,12 +432,12 @@ impl Root {
         let input = self.question_input.clone()?;
         let typed = input.read(cx).value().trim().to_string();
         let multi = q.multi;
-        let mut body = div().id("question-body").flex().flex_col().gap_2().overflow_y_scroll().px_5().py_4().child(div().text_size(px(13.0)).text_color(c.fg).child(q.question.clone()));
+        let mut body = div().id("question-body").flex().flex_col().gap_2().overflow_y_scroll().px_5().py_4().child(div().text_size(T_MD).text_color(c.fg).child(q.question.clone()));
         for (i, option) in q.options.iter().enumerate() {
             let picked = self.question_picked.contains(&i);
             let label = option.label.clone();
             body = body.child(
-                div().id(("question-option", i)).flex().items_start().gap_2().rounded_md().border_1().px_3().py_2().text_size(px(13.0)).cursor_pointer()
+                div().id(("question-option", i)).flex().items_start().gap_2().rounded_md().border_1().px_3().py_2().text_size(T_MD).cursor_pointer()
                     .hover(move |d| d.bg(c.hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if multi {
@@ -568,7 +569,7 @@ impl Root {
                 .style(super::super::code_view::md_style(c))
                 .on_link_click(|href, _, _, cx| cx.open_url(href))
         };
-        let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(md("t", &t.title)));
+        let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(md("t", &t.title)));
         if let Some(detail) = &t.detail {
             body = body.child(if t.kind == ToastKind::Error {
                 let shown: String = if detail.chars().count() > 400 { detail.chars().take(400).chain("…".chars()).collect() } else { detail.to_string() };
@@ -576,7 +577,7 @@ impl Root {
                     .mt_0p5()
                     .px(px(7.0))
                     .py(px(5.0))
-                    .rounded(px(6.0))
+                    .rounded(R_SM)
                     .bg(Hsla { a: 0.07, ..c.danger })
                     .border_1()
                     .border_color(Hsla { a: 0.15, ..c.danger })
@@ -587,7 +588,7 @@ impl Root {
                     .child(shown)
                     .into_any_element()
             } else {
-                div().text_size(px(12.0)).text_color(c.muted).child(md("d", detail)).into_any_element()
+                div().text_size(T_SM).text_color(c.muted).child(md("d", detail)).into_any_element()
             });
         }
         if !t.chips.is_empty() {
@@ -711,9 +712,9 @@ fn toast_deck(cards: Vec<AnyElement>, spread: bool, dim: Hsla) -> Div {
                     .right(inset)
                     .h_full()
                     .overflow_hidden()
-                    .rounded(px(12.0))
+                    .rounded(R_LG)
                     .child(card)
-                    .child(div().absolute().inset_0().rounded(px(12.0)).bg(Hsla { a: if depth == 1 { 0.45 } else { 0.7 }, ..dim })),
+                    .child(div().absolute().inset_0().rounded(R_LG).bg(Hsla { a: if depth == 1 { 0.45 } else { 0.7 }, ..dim })),
             )
         };
     }
@@ -730,9 +731,9 @@ fn toast_button(id: ElementId, label: SharedString, primary: bool, c: &Colors) -
         .px(px(9.0))
         .flex()
         .items_center()
-        .rounded(px(6.0))
+        .rounded(R_SM)
         .bg(bg)
-        .text_size(px(12.0))
+        .text_size(T_SM)
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor_pointer()
@@ -757,7 +758,7 @@ fn toast_card(icon: AnyElement, body: Div, close: Option<AnyElement>, left: Opti
         .flex()
         .items_start()
         .gap(px(10.0))
-        .rounded(px(12.0))
+        .rounded(R_LG)
         .bg(c.raised)
         .border_1()
         .border_color(c.border_strong)

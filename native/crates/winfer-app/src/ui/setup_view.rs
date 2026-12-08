@@ -2,6 +2,7 @@
 //! (focused thread, Overview tile, and drill-in), above the empty-state heading/composer
 //! or transcript.
 
+use crate::theme::T_XS;
 use crate::theme::Colors;
 use crate::ui::code_view::spinner;
 use gpui_kit::assets::IconName;
@@ -191,7 +192,7 @@ pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(11.0))
+                    .text_size(T_XS)
                     .line_height(px(15.0))
                     .text_color(Hsla { a: 0.9, ..c.danger })
                     .child(first_line_preview(error, 220)),
@@ -243,7 +244,7 @@ pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
                     div()
                         .flex_shrink_0()
                         .font_family(mono.clone())
-                        .text_size(px(11.0))
+                        .text_size(T_XS)
                         .line_height(px(17.0))
                         .text_color(right_color)
                         .child(res),
@@ -256,7 +257,7 @@ pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
     let note_el = setup.note.as_ref().map(|note| {
         div()
             .w_full()
-            .text_size(px(11.0))
+            .text_size(T_XS)
             .line_height(px(15.0))
             .text_color(c.muted)
             .child(note.clone())

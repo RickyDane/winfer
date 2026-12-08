@@ -5,6 +5,7 @@
 //! Also the phones, emulators and iOS Simulators of paired machines (Winfer Connect), and this
 //! Mac's simulators: those go through `devices.rs` on the machine they're on (`Hosted`).
 
+use crate::theme::T_SM;
 use crate::backend;
 use crate::model::AppState;
 use crate::theme::{self, Colors};
@@ -1609,7 +1610,7 @@ impl AndroidPanel {
         }
         let search = div().flex().items_center().gap_2().h(px(34.0)).px_2p5().border_b_1().border_color(c.edge)
             .child(Icon::new(IconName::Search).size(px(13.0)).flex_shrink_0().text_color(c.subtle))
-            .child(div().flex_1().min_w_0().child(Input::new(&open.search).appearance(false).text_size(px(12.0))))
+            .child(div().flex_1().min_w_0().child(Input::new(&open.search).appearance(false).text_size(T_SM)))
             .when(!query.is_empty(), |d| d.child(div().id(("device-combo-clear", key)).rounded_sm().p_0p5().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
                 .on_click(cx.listener(|this, _, window, cx| {
                     let Some(search) = this.combo.as_ref().map(|o| o.search.clone()) else { return };

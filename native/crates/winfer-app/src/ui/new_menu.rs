@@ -2,6 +2,7 @@
 //! `features/panes/NewPaneMenu.tsx`). The star marks (and sets) the default agent, the chevron
 //! lists a provider's models, and each row shows how much of its usage limit is left.
 
+use crate::theme::{T_MD, T_XS};
 use super::*;
 use crate::ui::code_pickers::mark;
 
@@ -62,7 +63,7 @@ impl Root {
             let expanded = self.new_menu.expanded.as_deref() == Some(id.as_str());
             let installed = p.installed;
             let open_id = id.clone();
-            let mut row = div().id(SharedString::from(format!("new-{id}"))).flex_1().min_w_0().flex().items_center().gap_2().rounded_md().px_2().py_1p5().text_size(px(13.0))
+            let mut row = div().id(SharedString::from(format!("new-{id}"))).flex_1().min_w_0().flex().items_center().gap_2().rounded_md().px_2().py_1p5().text_size(T_MD)
                 .when(installed, |d| d.text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover)))
                 .when(!installed, |d| d.text_color(c.subtle))
                 .child(mark(c, backend_key(&id), 15.0, if installed { 1.0 } else { 0.4 }))
@@ -72,7 +73,7 @@ impl Root {
                         .when(is_winfer && installed, |d| d.child(crate::ui::code_pickers::recommended_badge(c, true))),
                 );
             if !installed {
-                row = row.child(div().flex_shrink_0().text_size(px(11.0)).child("not installed"));
+                row = row.child(div().flex_shrink_0().text_size(T_XS).child("not installed"));
             } else {
                 if let Some(model) = s.agent_models.get(&id) {
                     row = row.child(div().flex_shrink_0().font_family(crate::fonts::mono(cx)).text_size(px(10.0)).text_color(c.subtle).child(model.clone()));

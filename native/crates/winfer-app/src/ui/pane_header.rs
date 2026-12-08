@@ -2,6 +2,7 @@
 //! meter in `UsageMeter.tsx` and `TaskCostChip.tsx`): title and rename, progress, context use,
 //! cost, branch, model, dev server link, the "…" menu and the pane buttons.
 
+use crate::theme::{T_MD, T_SM, T_XS};
 use super::super::code_view::{dot_spinner, spinner};
 use super::commands::{Command, PaneRef, force_split_dir};
 use super::home::{HomeTask, TaskMode};
@@ -423,7 +424,7 @@ impl Root {
         }
         let mono = crate::fonts::mono(cx);
         let chip = |id: String, text: String, sub: String, tip: String| {
-            div().id(SharedString::from(id)).flex().flex_shrink_0().items_center().gap_1().font_family(mono.clone()).text_size(px(11.0)).text_color(c.muted)
+            div().id(SharedString::from(id)).flex().flex_shrink_0().items_center().gap_1().font_family(mono.clone()).text_size(T_XS).text_color(c.muted)
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .child(Icon::new(IconName::Coins).size(px(11.0)).text_color(c.subtle))
                 .child(text)
@@ -1010,7 +1011,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .text_size(px(13.0))
+                .text_size(T_MD)
                 .child(crate::ui::code_view::crumb_link(SharedString::from(format!("crumb-main-{id}")), main, c, to_main))
                 // The drilled sub-thread: the end, or a link while one of its subagents is open.
                 .when(drilled_task.is_some(), |d| match &sub_crumb {
@@ -1045,7 +1046,7 @@ impl Root {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(13.0))
+                    .text_size(T_MD)
                     .font_weight(if focused { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                     .text_color(if focused { c.fg } else { c.muted })
                     .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx));
@@ -1218,7 +1219,7 @@ impl Root {
                             .flex_shrink_0()
                             .items_center()
                             .gap_1()
-                            .text_size(px(11.0))
+                            .text_size(T_XS)
                             .text_color(c.subtle)
                             .tooltip(|window, cx| Tooltip::new("Works in the project folder, not its own worktree").build(window, cx))
                             .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0())
@@ -1243,7 +1244,7 @@ impl Root {
                 .border_color(Hsla { a: 0.28, ..c.accent })
                 .bg(Hsla { a: 0.14, ..c.accent })
                 .px_2()
-                .text_size(px(11.0))
+                .text_size(T_XS)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(c.accent)
                 .cursor_pointer()
@@ -1317,7 +1318,7 @@ impl Root {
                     .border_color(c.border)
                     .bg(pill_bg)
                     .px_2p5()
-                    .text_size(px(11.0))
+                    .text_size(T_XS)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c.fg)
                     .cursor_pointer()
@@ -1519,13 +1520,8 @@ impl Root {
         };
         let badge_tint = match provider.as_str() {
             "claude" => c.claude,
-            "agy" => crate::theme::hex("#4f8cff"),
-            "opencode" => crate::theme::hex("#f5b544"),
-            "cursor" => crate::theme::hex("#8b5cf6"),
-            "pi" | "local" => crate::theme::hex("#22c55e"),
-            "muse" => crate::theme::hex("#fb7185"),
             "winfer" => c.accent,
-            _ => c.muted,
+            id => crate::theme::brand::tint(id).unwrap_or(c.muted),
         };
         let meta_row = match status {
             AgentStatus::NeedsInput => div()
@@ -1534,7 +1530,7 @@ impl Root {
                 .items_center()
                 .gap_1p5()
                 .overflow_hidden()
-                .text_size(px(11.0))
+                .text_size(T_XS)
                 .children(workspace_chip)
                 .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(10.5)).text_color(c.warning).child("Waiting for your input")),
             AgentStatus::Error => div()
@@ -1543,7 +1539,7 @@ impl Root {
                 .items_center()
                 .gap_1p5()
                 .overflow_hidden()
-                .text_size(px(11.0))
+                .text_size(T_XS)
                 .children(workspace_chip)
                 .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(10.5)).text_color(c.danger).child("The process stopped with an error")),
             _ => div()
@@ -1552,7 +1548,7 @@ impl Root {
                 .items_center()
                 .gap_1p5()
                 .overflow_hidden()
-                .text_size(px(11.0))
+                .text_size(T_XS)
                 .text_color(c.subtle)
                 .children(workspace_chip)
                 .children(branch_el),
@@ -1929,7 +1925,7 @@ impl Root {
             .border_1()
             .border_color(Hsla { a: if open { 0.36 } else { 0.26 }, ..c.accent })
             .bg(Hsla { a: if open { 0.22 } else { 0.13 }, ..c.accent })
-            .text_size(px(11.0))
+            .text_size(T_XS)
             .font_weight(FontWeight::MEDIUM)
             .text_color(if open { c.fg } else { c.muted })
             .cursor_pointer()
@@ -2068,7 +2064,7 @@ impl Root {
         let top = (anchor.y / px(1.0) + 14.0).max(40.0);
 
         let mut head = div().flex().items_center().gap_2().px_3().py_2()
-            .child(div().flex_1().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("In the background"));
+            .child(div().flex_1().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("In the background"));
         if agents > 0 {
             head = head.child(div().flex().items_center().gap_1().rounded_full().bg(Hsla { a: 0.14, ..c.accent }).px_2().py(px(1.0)).text_size(px(10.5)).font_family(mono.clone()).text_color(c.accent)
                 .child(Icon::new(IconName::Bot).size(px(10.5)))
@@ -2140,7 +2136,7 @@ impl Root {
                         )
                         .child(Icon::new(if expanded { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(11.0)).flex_shrink_0().text_color(c.subtle)),
                 )
-                .when(!expanded, |d| d.child(div().pl(px(28.0)).truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(sub_line)));
+                .when(!expanded, |d| d.child(div().pl(px(28.0)).truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(sub_line)));
             let mut row = div().flex().flex_col().child(header);
             if expanded {
                 row = row.child(self.render_bg_output(&pane_id, &item, c, mono.clone(), cx));
@@ -2474,7 +2470,7 @@ impl Root {
             div().absolute().top(px(36.0)).right(px(12.0)).flex().items_center().gap_1().rounded_md().border_1().border_color(c.edge).bg(c.raised).px_2().py_1().occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().w(px(176.0)).child(Input::new(&search.input).appearance(false)))
-                .child(div().min_w(px(40.0)).text_right().font_family(mono).text_size(px(11.0)).text_color(c.subtle).child(count))
+                .child(div().min_w(px(40.0)).text_right().font_family(mono).text_size(T_XS).text_color(c.subtle).child(count))
                 .child(button("search-prev", IconName::ChevronUp, "Previous (Shift+Enter)").on_click(cx.listener(|this, _, _, cx| this.step_search(false, cx))))
                 .child(button("search-next", IconName::ChevronDown, "Next (Enter)").on_click(cx.listener(|this, _, _, cx| this.step_search(true, cx))))
                 .child(button("search-close", IconName::X, "Close (Esc)").on_click(cx.listener(|this, _, _, cx| {

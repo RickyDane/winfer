@@ -2,6 +2,7 @@
 //! (SKILL.md folders) from GitHub repos into each agent's skills folder. "Install for" sits above
 //! both tabs, as it drives installs and "Add to…".
 
+use crate::theme::{R_SM, T_MD, T_SM, T_XS};
 use super::plugins::matches_search;
 use super::settings_kit::{PageTab, alpha, badge, checkbox, empty_state, icon_tile, panel, tab_count, tab_dot};
 use super::settings_plugins::{Btn, busy_label, button, note, search_field, tint_of, update_banner};
@@ -71,9 +72,9 @@ pub fn is_outdated(skill: &Value, listing: Option<&Value>) -> bool {
 fn target_mark(c: Colors, id: &str, size: f32) -> Div {
     let (color, letter) = match id {
         "claude" => (c.claude, "C"),
-        "codex" => (crate::theme::hex("#10a37f"), "X"),
-        "gemini" => (crate::theme::hex("#4f8cff"), "A"),
-        "pi" => (crate::theme::hex("#7ee787"), "π"),
+        "codex" => (crate::theme::hex(crate::theme::brand::OPENAI), "X"),
+        "gemini" => (crate::theme::hex(crate::theme::brand::GEMINI), "A"),
+        "pi" => (crate::theme::hex(crate::theme::brand::LOCAL), "π"),
         _ => (c.muted, ""),
     };
     let d = div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().rounded(px(size * 0.28)).bg(alpha(color, 0.16)).text_color(color);
@@ -294,7 +295,7 @@ impl Root {
             let found = t["detected"] == true;
             let current = selected.to_vec();
             let mark = target_mark(c, &id, 18.0);
-            chips = chips.child(div().id(SharedString::from(format!("target-{id}"))).flex().items_center().gap_1p5().h(px(28.0)).pl_1().pr_2p5().rounded(px(7.0)).text_size(px(12.0)).cursor_pointer()
+            chips = chips.child(div().id(SharedString::from(format!("target-{id}"))).flex().items_center().gap_1p5().h(px(28.0)).pl_1().pr_2p5().rounded(px(7.0)).text_size(T_SM).cursor_pointer()
                 .when(on, |d| d.bg(alpha(c.accent, 0.14)).border_1().border_color(alpha(c.accent, 0.5)).text_color(c.fg))
                 .when(!on, |d| d.bg(c.app).border_1().border_color(c.edge).text_color(c.muted).hover(move |d| d.text_color(c.fg)))
                 .when(!found, |d| d.opacity(0.6))
@@ -320,7 +321,7 @@ impl Root {
         };
         div().flex().flex_col().gap_2()
             .child(panel(c).flex_row().items_center().gap_2p5().pl_3p5().pr_2p5().py_2()
-                .child(div().flex_shrink_0().flex().items_center().gap_1p5().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(Icon::new(IconName::Download).size(px(13.0)).text_color(c.accent)).child("Install for"))
+                .child(div().flex_shrink_0().flex().items_center().gap_1p5().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(Icon::new(IconName::Download).size(px(13.0)).text_color(c.accent)).child("Install for"))
                 .child(chips))
             .child(hint.mx_1().text_size(px(11.5)))
     }
@@ -334,7 +335,7 @@ impl Root {
         let refresh = source.clone();
         let head = div().flex().items_center().gap_2p5().px_0p5()
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().flex().items_center().gap_1p5().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(Icon::new(IconName::Github).size(px(14.0))).child(div().truncate().child(source.clone())))
+                .child(div().flex().items_center().gap_1p5().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(Icon::new(IconName::Github).size(px(14.0))).child(div().truncate().child(source.clone())))
                 .child(div().text_size(px(11.5)).text_color(c.subtle).child(featured.map_or("Added by you".to_string(), |f| f.2.to_string()))))
             .child(button(c, "skills-refresh", Some(IconName::RefreshCw), "Refresh", Btn::Plain, true, true).on_click(cx.listener(move |this, _, _, cx| this.load_listing(refresh.clone(), true, cx))));
         let all = listing.as_ref().and_then(|l| l["skills"].as_array().cloned());
@@ -345,7 +346,7 @@ impl Root {
             panel(c).items_center().gap_1p5().py_6().px_4()
                 .child(Icon::new(IconName::CloudOff).size(px(22.0)).text_color(c.subtle))
                 .child(div().text_size(px(12.5)).text_color(c.muted).child(format!("Couldn't load {source}")))
-                .child(div().text_center().font_family(crate::fonts::mono(cx)).text_size(px(11.0)).text_color(c.subtle).child(e))
+                .child(div().text_center().font_family(crate::fonts::mono(cx)).text_size(T_XS).text_color(c.subtle).child(e))
         } else if let (Some(listing), Some(all)) = (listing.as_ref(), all.as_ref()) {
             if all.is_empty() {
                 state_box(IconName::FolderX, format!("{source} has no skills. No folder in it has a SKILL.md."))
@@ -404,9 +405,9 @@ impl Root {
         }
         let error = self.skill_page.repo_error;
         list.child(div().mt_1().pt_1p5().px_0p5().border_t_1().border_color(c.border).flex().items_center().gap_1()
-                .child(div().flex_1().min_w_0().h(px(26.0)).flex().items_center().px_2().rounded(px(6.0)).bg(c.app).border_1().border_color(if error { alpha(c.danger, 0.6) } else { c.edge })
+                .child(div().flex_1().min_w_0().h(px(26.0)).flex().items_center().px_2().rounded(R_SM).bg(c.app).border_1().border_color(if error { alpha(c.danger, 0.6) } else { c.edge })
                     .child(Input::new(&new_repo).appearance(false).text_size(px(11.5))))
-                .child(div().id("skills-add-source").size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(6.0)).bg(c.raised).border_1().border_color(c.edge).text_color(c.fg).cursor_pointer()
+                .child(div().id("skills-add-source").size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).bg(c.raised).border_1().border_color(c.edge).text_color(c.fg).cursor_pointer()
                     .hover(move |d| d.bg(c.hover))
                     .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Add source").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.add_source(window, cx)))
@@ -460,12 +461,12 @@ impl Root {
                         cx.notify();
                     }))
                     .child(description.unwrap_or_else(|| "No description.".into())))
-                .when(have.is_some() && !same, |d| d.child(div().flex().items_start().gap_1p5().rounded_md().bg(alpha(c.warning, 0.12)).px_2().py_1p5().text_size(px(11.0)).text_color(c.warning)
+                .when(have.is_some() && !same, |d| d.child(div().flex().items_start().gap_1p5().rounded_md().bg(alpha(c.warning, 0.12)).px_2().py_1p5().text_size(T_XS).text_color(c.warning)
                     .child(Icon::new(IconName::TriangleAlert).size(px(12.0)).flex_shrink_0().mt(px(1.0)))
                     .child(div().flex_1().min_w_0().child(format!("A different “{name}” is installed; installing replaces it.")))))
                 .child(div().flex_1())
                 .child(div().min_h(px(24.0)).flex().items_center().gap_1p5()
-                    .when_some(status, |d, t| d.child(div().min_w_0().flex().items_center().gap_1().text_size(px(11.0)).text_color(c.success).child(Icon::new(IconName::Check).size(px(12.0))).child(div().truncate().child(t))))
+                    .when_some(status, |d, t| d.child(div().min_w_0().flex().items_center().gap_1().text_size(T_XS).text_color(c.success).child(Icon::new(IconName::Check).size(px(12.0))).child(div().truncate().child(t))))
                     .child(div().flex_1())
                     .children(action))));
         }
@@ -516,15 +517,15 @@ impl Root {
             };
             let mut pills = div().flex().flex_wrap().items_center().gap(px(5.0)).mt_0p5();
             for copy in &copies {
-                pills = pills.child(div().flex().items_center().gap_1().h(px(21.0)).pl(px(3.0)).pr(px(7.0)).rounded(px(5.0)).bg(c.app).text_size(px(11.0)).text_color(c.muted)
+                pills = pills.child(div().flex().items_center().gap_1().h(px(21.0)).pl(px(3.0)).pr(px(7.0)).rounded(px(5.0)).bg(c.app).text_size(T_XS).text_color(c.muted)
                     .child(target_mark(c, s(&copy["target"]), 15.0))
                     .child(copy_label(copy))
                     .when(copy["link"] == true, |d| d.child(Icon::new(IconName::Link).size(px(10.0)).text_color(c.subtle))));
             }
             for t in &missing {
-                pills = pills.child(div().flex().items_center().h(px(21.0)).px(px(7.0)).rounded(px(5.0)).border_1().border_color(c.border_strong).text_size(px(11.0)).text_color(c.subtle).child(format!("+ {}", self.target_names(std::slice::from_ref(t)))));
+                pills = pills.child(div().flex().items_center().h(px(21.0)).px(px(7.0)).rounded(px(5.0)).border_1().border_color(c.border_strong).text_size(T_XS).text_color(c.subtle).child(format!("+ {}", self.target_names(std::slice::from_ref(t)))));
             }
-            pills = pills.child(div().ml_1().flex().items_center().gap_1().text_size(px(11.0)).text_color(c.subtle).child(Icon::new(source_icon).size(px(11.0))).child(source));
+            pills = pills.child(div().ml_1().flex().items_center().gap_1().text_size(T_XS).text_color(c.subtle).child(Icon::new(source_icon).size(px(11.0))).child(source));
             let (up, add, rm) = (skill.clone(), skill.clone(), skill.clone());
             let missing_names = self.target_names(&missing);
             let missing_copy = missing.clone();
@@ -572,8 +573,8 @@ impl Root {
             list = list.child(div().flex().items_start().gap_3().px_3p5().py(px(11.0)).when(i > 0, |d| d.border_t_1().border_color(c.border))
                 .child(div().mt(px(1.0)).child(icon_tile(c.accent, IconName::WandSparkles, 26.0)))
                 .child(div().min_w_0().flex_1().flex().flex_col().gap_1()
-                    .child(div().flex().items_center().gap_1p5().child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone())).when(is_old, |d| d.child(badge(c.accent, "update available"))))
-                    .when_some(description, |d, t| d.child(div().line_clamp(2).text_size(px(12.0)).text_color(c.muted).child(t)))
+                    .child(div().flex().items_center().gap_1p5().child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone())).when(is_old, |d| d.child(badge(c.accent, "update available"))))
+                    .when_some(description, |d, t| d.child(div().line_clamp(2).text_size(T_SM).text_color(c.muted).child(t)))
                     .child(pills))
                 .child(div().flex_shrink_0().pt(px(2.0)).child(actions)));
         }

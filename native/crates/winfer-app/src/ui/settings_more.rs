@@ -2,6 +2,7 @@
 //! its own) and AI (mockups/settings-overhaul/ai.html), plus the buttons and cards those pages and
 //! Accounts share.
 
+use crate::theme::{T_MD, T_SM, T_XS};
 use crate::listen::{Mode, Sensitivity};
 use super::settings_kit::{alpha, badge, icon_tile, panel, radio, section};
 use super::*;
@@ -47,7 +48,7 @@ pub(super) enum Btn {
 
 /// A button: bordered, filled with the accent, or quiet; with an optional icon.
 pub(super) fn btn(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, kind: Btn, enabled: bool) -> Stateful<Div> {
-    let d = div().id(id).flex_shrink_0().h(px(26.0)).flex().items_center().gap_1p5().px_2p5().rounded_md().text_size(px(12.0));
+    let d = div().id(id).flex_shrink_0().h(px(26.0)).flex().items_center().gap_1p5().px_2p5().rounded_md().text_size(T_SM);
     let d = match kind {
         Btn::Plain => d.border_1().border_color(c.edge).bg(c.raised).text_color(c.fg).when(enabled, |d| d.hover(move |d| d.bg(c.hover))),
         Btn::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
@@ -60,7 +61,7 @@ pub(super) fn btn(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, l
 pub(super) fn note_tile(c: Colors, icon: IconName, title: &str, text: &str) -> Div {
     panel(c).flex_1().min_w_0().flex_row().items_start().gap_2p5().px_3().py_2p5()
         .child(div().pt(px(1.0)).text_color(c.accent).child(Icon::new(icon).size(px(15.0))))
-        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().text_size(px(12.0)).line_height(px(17.0))
+        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().text_size(T_SM).line_height(px(17.0))
             .child(div().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
             .child(div().text_color(c.muted).child(text.to_string())))
 }
@@ -82,8 +83,8 @@ pub(super) fn card_row(c: Colors, label: &str, hint: Option<String>, control: im
 pub(super) fn card_row_marked(c: Colors, label: &str, mark: Option<AnyElement>, hint: Option<String>, control: impl IntoElement) -> Div {
     div().flex().items_center().gap_4().px_4().py(px(11.0))
         .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-            .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.to_string()).children(mark))
-            .when_some(hint, |d, h| d.child(div().text_size(px(12.0)).text_color(c.subtle).child(h))))
+            .child(div().flex().items_center().gap_2().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.to_string()).children(mark))
+            .when_some(hint, |d, h| d.child(div().text_size(T_SM).text_color(c.subtle).child(h))))
         .child(div().flex_shrink_0().flex().items_center().gap_2().child(control))
 }
 
@@ -92,7 +93,7 @@ fn card_head(c: Colors, lead: impl IntoElement, title: &str, sub: &str) -> Div {
     div().flex().items_center().gap_2p5().px_4().py_3()
         .child(lead)
         .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
+            .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
             .child(div().text_size(px(11.5)).text_color(c.subtle).child(sub.to_string())))
 }
 
@@ -359,7 +360,7 @@ impl Root {
             .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| pick(this, cx))))
             .child(div().flex().items_center().gap_2()
                 .child(lead)
-                .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
+                .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
                 .child(radio(c, on)))
             .child(div().flex_1().text_size(px(11.5)).line_height(px(16.0)).text_color(c.subtle).child(text.to_string()))
             .child(div().flex().flex_wrap().gap_1().children(badges))
@@ -424,8 +425,8 @@ impl Root {
                     .children(self.local_badge(c))
                     .child(div().size(px(7.0)).rounded_full().bg(dot))
                     .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(dot).child(state)))
-                .child(div().text_size(px(12.0)).text_color(c.subtle).child("Hears you, answers aloud and operates winfer."))
-                .child(div().flex().flex_wrap().items_center().gap_1().text_size(px(12.0)).text_color(c.subtle)
+                .child(div().text_size(T_SM).text_color(c.subtle).child("Hears you, answers aloud and operates winfer."))
+                .child(div().flex().flex_wrap().items_center().gap_1().text_size(T_SM).text_color(c.subtle)
                     .child("Start it with")
                     .when(wake, |d| d.child(div().text_color(c.fg).child(format!("“{phrase}”"))).child(","))
                     .child("the wave button in the title bar")
@@ -466,7 +467,7 @@ impl Root {
         }
         let mic = div().flex().flex_col().gap_2().px_4().py(px(11.0))
             .child(div().flex().items_center().gap_3()
-                .child(div().flex_1().min_w_0().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Microphone"))
+                .child(div().flex_1().min_w_0().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Microphone"))
                 .child(div().w(px(260.0)).child(mic_select))
                 .child(btn(c, "mic-test", Some(IconName::AudioWaveform), if testing { "Listening…" } else { "Test" }, Btn::Plain, !testing).on_click(cx.listener(move |this, _, _, cx| {
                     if !testing {
@@ -474,7 +475,7 @@ impl Root {
                     }
                 }))))
             .child(div().flex().items_center().gap_3()
-                .child(div().w(px(70.0)).text_size(px(11.0)).text_color(c.subtle).child(if testing { "speak now" } else { "input level" }))
+                .child(div().w(px(70.0)).text_size(T_XS).text_color(c.subtle).child(if testing { "speak now" } else { "input level" }))
                 .child(bars)
                 .when_some(self.more.mic_result.as_ref(), |d, r| d.child(result_badge(c, r))))
             .when(missing, |d| d.child(div().text_size(px(11.5)).text_color(c.subtle).child("Not plugged in: the system default is used until it's back.")));
@@ -537,7 +538,7 @@ impl Root {
             .child(card_row_marked(c, "Pause before sending", self.reset_mark("voice.endPause", c, cx), Some("How long you can stop to think before a spoken request is sent.".into()), div().w(px(110.0)).child(pause_select)).border_t_1().border_color(c.border))
             .child(card_row(c, "Shortcut", Some("Starts or stops a conversation from anywhere in winfer.".into()), match keys {
                 Some(k) => super::settings_kit::kbd(c, &mono, &k).into_any_element(),
-                None => div().text_size(px(12.0)).text_color(c.subtle).child("none").into_any_element(),
+                None => div().text_size(T_SM).text_color(c.subtle).child("none").into_any_element(),
             }).border_t_1().border_color(c.border))
     }
 
@@ -698,7 +699,7 @@ impl Root {
                 .when(!installed, |d| d.opacity(0.5))
                 .when(installed, |d| d.on_click(cx.listener(move |this, _, _, cx| this.set_rest("home", "taskAgent", json!(key.clone()), cx))))
                 .child(lead)
-                .child(div().max_w_full().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
+                .child(div().max_w_full().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
                 .child(div().text_size(px(10.5)).text_color(if on { c.accent } else { c.subtle }).child(status));
             grid = grid.child(div().w(relative(0.2)).p(px(4.0)).child(tile));
         }
@@ -821,9 +822,9 @@ impl Root {
                 let account = if signed_in {
                     let initial = email.as_deref().and_then(|e| e.chars().next()).map_or("C".to_string(), |ch| ch.to_uppercase().to_string());
                     div().flex().items_center().gap_2p5().px_4().py_2p5().border_t_1().border_color(c.border)
-                        .child(div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(c.success, 0.9)).text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.on_accent).child(initial))
+                        .child(div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(c.success, 0.9)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.on_accent).child(initial))
                         .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                            .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(email.clone().unwrap_or_else(|| "ChatGPT account".into())))
+                            .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(email.clone().unwrap_or_else(|| "ChatGPT account".into())))
                             .child(div().text_size(px(11.5)).text_color(c.subtle).child("signed in")))
                         .when_some(self.more.ai_result.as_ref(), |d, r| d.child(result_badge(c, r)))
                         .child(btn(c, "ai-test", Some(IconName::Activity), if busy == Some("test") { "Testing…" } else { "Test connection" }, Btn::Plain, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("test", cx) })))
@@ -834,7 +835,7 @@ impl Root {
                     let sub = if waiting { "Finish signing in in your browser…".to_string() } else if let Some(f) = fallback { format!("Until you sign in, {f} writes them.") } else { "Until you sign in, nothing writes them.".to_string() };
                     div().flex().items_center().gap_2p5().px_4().py_2p5().border_t_1().border_color(c.border)
                         .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Not signed in"))
+                            .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Not signed in"))
                             .child(div().text_size(px(11.5)).text_color(c.subtle).child(sub)))
                         .when_some(self.more.ai_result.as_ref(), |d, r| d.child(result_badge(c, r)))
                         .when(waiting, |d| d.child(btn(c, "ai-cancel", None, "Cancel", Btn::Ghost, true).on_click(cx.listener(|_, _, _, _| chatgpt::chatgpt_cancel_sign_in()))))
@@ -863,7 +864,7 @@ impl Root {
                     .child(card_head(c, agent_mark(c, id, 30.0), title, sub))
                     .child(card_row(c, "Model", Some("Empty uses the CLI's default model.".into()), div().w(px(224.0)).child(Input::new(&writer_input))).border_t_1().border_color(c.border))
             }
-            _ => panel(c).flex_row().items_center().gap_2p5().px_3().py_2p5().text_size(px(12.0)).text_color(c.muted)
+            _ => panel(c).flex_row().items_center().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
                 .child(Icon::new(IconName::Info).size(px(15.0)).text_color(c.accent))
                 .child(div().flex_1().min_w_0().child("Panes show no progress estimates and review cards no summaries until you pick a model above.")),
         };

@@ -1,6 +1,7 @@
 //! Settings → Connect: pair with other winfer instances (desktops and servers), see their links,
 //! unpair, and this instance's name and relay (docs/plans/winfer-connect.md).
 
+use crate::theme::{R_LG, T_MD, T_SM, T_XS};
 use super::settings_harness::ago;
 use super::settings_kit::{alpha, badge, banner, empty_state, icon_tile, panel, section};
 use super::settings_system::{Look, button, result_banner};
@@ -193,7 +194,7 @@ impl Root {
             .child(icon_tile(c.accent, IconName::Network, 40.0))
             .child(div().flex_1().min_w_0().flex().flex_col().gap_2()
                 .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Your other machines, here"))
-                .child(div().text_size(px(12.0)).text_color(c.subtle).child("Pair another winfer (a desktop or a server) to open its sessions here, and yours there. Both sides get full control."))
+                .child(div().text_size(T_SM).text_color(c.subtle).child("Pair another winfer (a desktop or a server) to open its sessions here, and yours there. Both sides get full control."))
                 .child(div().flex().flex_wrap().gap_1p5()
                     .child(feature(IconName::SquareTerminal, "Live terminals"))
                     .child(feature(IconName::MessageSquare, "Chats"))
@@ -210,8 +211,8 @@ impl Root {
                 let join_from = paste.clone();
                 panel(c).flex_row().gap_4().px_4().py_3p5()
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_2()
-                        .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Pair from here"))
-                        .child(div().text_size(px(12.0)).text_color(c.subtle).child("Make a one-time link and paste it into Settings → Connect on the other machine."))
+                        .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Pair from here"))
+                        .child(div().text_size(T_SM).text_color(c.subtle).child("Make a one-time link and paste it into Settings → Connect on the other machine."))
                         .child(div().flex().gap_2()
                             .child(button(c, "connect-create", Some(IconName::Link), "Create pair link", Look::Primary, status.enabled).on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(connect) = crate::connect::get() {
@@ -233,8 +234,8 @@ impl Root {
                             })))))
                     .child(div().w(px(1.0)).bg(c.border))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_2()
-                        .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Got a link?"))
-                        .child(div().text_size(px(12.0)).text_color(c.subtle).child("Paste the pair link the other machine made, or its address on this network."))
+                        .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Got a link?"))
+                        .child(div().text_size(T_SM).text_color(c.subtle).child("Paste the pair link the other machine made, or its address on this network."))
                         .child(div().flex().items_center().gap_2()
                             .child(div().flex_1().min_w_0().font_family(mono.clone()).child(Input::new(&paste)))
                             .child(button(c, "connect-join", None, "Pair", Look::Primary, status.enabled && !typed.is_empty()).on_click(cx.listener(move |this, _, _, cx| {
@@ -244,7 +245,7 @@ impl Root {
             }
             Some(PairStatus::Waiting { side, link, expires_at }) => {
                 let left = expires_at.map(|x| x.saturating_sub(now) / 1000).unwrap_or(0);
-                let countdown = div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(format!("expires in {}:{:02}", left / 60, left % 60));
+                let countdown = div().flex_shrink_0().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(format!("expires in {}:{:02}", left / 60, left % 60));
                 let cancel = button(c, "connect-cancel", None, "Cancel", Look::Plain, true).on_click(cx.listener(|_, _, _, cx| {
                     if let Some(connect) = crate::connect::get() {
                         connect.pair_cancel();
@@ -257,7 +258,7 @@ impl Root {
                     let command = server_command(&link.unwrap_or_default(), docker);
                     let copy = command.clone();
                     let tab = |id: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>| {
-                        div().id(id).px_2p5().h(px(24.0)).flex().items_center().rounded_md().cursor_pointer().text_size(px(12.0))
+                        div().id(id).px_2p5().h(px(24.0)).flex().items_center().rounded_md().cursor_pointer().text_size(T_SM)
                             .when(on, |d| d.bg(c.app).text_color(c.fg)).when(!on, |d| d.text_color(c.subtle))
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -265,14 +266,14 @@ impl Root {
                                 cx.notify();
                             }))
                     };
-                    div().flex().flex_col().gap_3().p_4().rounded(px(12.0)).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
+                    div().flex().flex_col().gap_3().p_4().rounded(R_LG).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
                         .child(div().flex().items_center().gap_2()
                             .child(Icon::new(IconName::Server).size(px(14.0)).text_color(c.accent))
-                            .child(div().flex_1().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Add a server"))
+                            .child(div().flex_1().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Add a server"))
                             .child(div().flex().gap_1().p_0p5().rounded_lg().bg(c.raised)
                                 .child(tab("server-script", "Linux / macOS", !docker, cx))
                                 .child(tab("server-docker", "Docker", docker, cx))))
-                        .child(div().text_size(px(12.0)).text_color(c.subtle).child(if docker {
+                        .child(div().text_size(T_SM).text_color(c.subtle).child(if docker {
                             "Run this on the server. It pairs by itself; `docker logs winferd` shows the code. Add -e WINFERD_AGENTS=claude,codex to install agents."
                         } else {
                             "Run this on the server (over SSH). It installs winferd to ~/.local/bin, runs it as your user's service and prints the same code as here."
@@ -283,7 +284,7 @@ impl Root {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                                 this.toast("Command copied", cx);
                             }))))
-                        .child(div().flex().items_center().gap_2().text_size(px(12.0)).text_color(c.muted)
+                        .child(div().flex().items_center().gap_2().text_size(T_SM).text_color(c.muted)
                             .child(div().size(px(7.0)).rounded_full().bg(c.warning))
                             .child(div().flex_1().child("Waiting for the server…"))
                             .child(countdown)
@@ -292,16 +293,16 @@ impl Root {
                 } else if side == "host" {
                     let link = link.unwrap_or_default();
                     let copy = link.clone();
-                    div().flex().flex_col().gap_3().p_4().rounded(px(12.0)).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
-                        .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Paste this link on the other machine"))
-                        .child(div().text_size(px(12.0)).text_color(c.subtle).child("Settings → Connect → Got a link?, or on a server: winferd pair '<link>'. Both screens then show a code to compare."))
+                    div().flex().flex_col().gap_3().p_4().rounded(R_LG).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
+                        .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Paste this link on the other machine"))
+                        .child(div().text_size(T_SM).text_color(c.subtle).child("Settings → Connect → Got a link?, or on a server: winferd pair '<link>'. Both screens then show a code to compare."))
                         .child(div().flex().items_center().gap_2().px_3().py_2().rounded_lg().bg(c.app)
                             .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).child(link))
                             .child(button(c, "connect-copy", Some(IconName::Copy), "Copy", Look::Primary, true).on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                                 this.toast("Pair link copied", cx);
                             }))))
-                        .child(div().flex().items_center().gap_2().text_size(px(12.0)).text_color(c.muted)
+                        .child(div().flex().items_center().gap_2().text_size(T_SM).text_color(c.muted)
                             .child(div().size(px(7.0)).rounded_full().bg(c.warning))
                             .child(div().flex_1().child("Waiting for the other machine…"))
                             .child(countdown)
@@ -318,11 +319,11 @@ impl Root {
             Some(PairStatus::Code { code, peer_name, peer_kind, confirmed, incoming }) => {
                 let what = if peer_kind == Kind::Server { "server" } else { "machine" };
                 let title = if incoming { format!("The {what} {peer_name} wants to pair") } else { format!("Pair with the {what} {peer_name}?") };
-                div().flex().items_center().gap_5().p_4().rounded(px(12.0)).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
+                div().flex().items_center().gap_5().p_4().rounded(R_LG).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
                     .child(div().px_4().py_3().rounded_lg().bg(c.app).font_family(mono.clone()).text_size(px(30.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(code))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                        .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
-                        .child(div().text_size(px(12.0)).text_color(c.subtle).child(if peer_kind == Kind::Server {
+                        .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
+                        .child(div().text_size(T_SM).text_color(c.subtle).child(if peer_kind == Kind::Server {
                             "Check that the server printed the same code."
                         } else {
                             "Check that the other screen shows the same code, then confirm on both."
@@ -402,7 +403,7 @@ impl Root {
                     .child(icon_tile(if up { c.accent } else { c.muted }, icon, 30.0))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                         .child(div().flex().items_center().gap_2()
-                            .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone()))
+                            .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone()))
                             .when(peer.kind == Kind::Server, |d| d.child(badge(c.muted, "Server"))))
                         .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle)
                             .child(div().size(px(7.0)).rounded_full().bg(if up { c.success } else { c.subtle }))

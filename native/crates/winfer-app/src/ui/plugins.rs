@@ -3,6 +3,7 @@
 //! they registered (palette tools, pages, agent tools, panel buttons), answers their API calls
 //! and runs the Command Bus commands they send.
 
+use crate::theme::T_MD;
 use super::commands::{Command, Direction, PaneRef, ViewTarget};
 use super::review::small_button;
 use super::*;
@@ -1139,7 +1140,7 @@ impl Root {
                     .child(div().flex().items_start().gap_3().px_5().py_3()
                         .child(Icon::new(if approval.warning { IconName::TriangleAlert } else { IconName::Info }).size(px(16.0)).text_color(if approval.warning { c.warning } else { c.accent }))
                         .child(div().min_w_0().flex_1().child(div().text_sm().text_color(c.fg).child(approval.title.clone())).child(div().text_xs().text_color(c.subtle).child(subtitle))))
-                    .child(div().id("approval-message").overflow_y_scroll().px_5().py_4().text_size(px(13.0)).text_color(c.fg).child(approval.message.clone()))
+                    .child(div().id("approval-message").overflow_y_scroll().px_5().py_4().text_size(T_MD).text_color(c.fg).child(approval.message.clone()))
                     .child(div().flex().items_center().gap_2().px_5().py_3()
                         .when(waiting > 0, |d| d.child(div().text_xs().text_color(c.subtle).child(format!("{waiting} more waiting"))))
                         .child(div().flex_1())

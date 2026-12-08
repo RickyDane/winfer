@@ -1,6 +1,7 @@
 //! Update checks and installs, the "What's new" dialog and Settings → Updates (port of
 //! `features/updates/updater.ts`, `WhatsNew.tsx` and the update footer of `SettingsModal.tsx`).
 
+use crate::theme::{T_LG, T_MD, T_SM, T_XS};
 use super::commands::{Command, Toast, ToastKind};
 use super::*;
 use crate::backend;
@@ -884,33 +885,33 @@ impl Root {
         );
         let mut body = div().id("whats-new-body").flex().flex_col().gap_4().overflow_y_scroll().px_5().py_4();
         if shown.is_empty() {
-            body = body.child(div().text_size(px(13.0)).text_color(c.muted).child("No notes for this release."));
+            body = body.child(div().text_size(T_MD).text_color(c.muted).child("No notes for this release."));
         }
         for r in shown {
             let mut list = div().flex().flex_col().gap_2();
             for change in &r.changes {
                 list = list.child(change_row(c, change, 13.0));
             }
-            body = body.child(div().flex().flex_col().gap_2().when(several, |d| d.child(div().text_size(px(11.0)).text_color(c.subtle).child(r.version.to_uppercase()))).child(list));
+            body = body.child(div().flex().flex_col().gap_2().when(several, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child(r.version.to_uppercase()))).child(list));
         }
         let installing = self.updates.is_installing();
         let footer = if upcoming {
             let install_btn = if installing {
-                div().id("notes-install").flex().items_center().gap_1p5().rounded_md().bg(c.accent).text_color(c.on_accent).px_2p5().py_1().text_size(px(12.0)).opacity(0.75)
+                div().id("notes-install").flex().items_center().gap_1p5().rounded_md().bg(c.accent).text_color(c.on_accent).px_2p5().py_1().text_size(T_SM).opacity(0.75)
                     .child(spinning_icon(IconName::LoaderCircle, 12.0, None, "notes-install-spin"))
                     .child("Installing…")
             } else {
-                div().id("notes-install").flex().items_center().gap_1p5().rounded_md().bg(c.accent).text_color(c.on_accent).px_2p5().py_1().text_size(px(12.0)).cursor_pointer().hover(|d| d.opacity(0.9))
+                div().id("notes-install").flex().items_center().gap_1p5().rounded_md().bg(c.accent).text_color(c.on_accent).px_2p5().py_1().text_size(T_SM).cursor_pointer().hover(|d| d.opacity(0.9))
                     .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
                     .child(Icon::new(IconName::Download).size(px(12.0)))
                     .child("Install and restart")
             };
             div().flex().items_center().justify_end().gap_2()
-                .child(div().id("notes-later").rounded_md().px_2p5().py_1().text_size(px(12.0)).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Later"))
+                .child(div().id("notes-later").rounded_md().px_2p5().py_1().text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Later"))
                 .child(install_btn)
         } else {
             div().flex().items_center().justify_end()
-                .child(div().id("notes-ok").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().text_size(px(12.0)).cursor_pointer().hover(|d| d.opacity(0.9)).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Got it"))
+                .child(div().id("notes-ok").rounded_md().bg(c.accent).text_color(c.on_accent).px_3().py_1().text_size(T_SM).cursor_pointer().hover(|d| d.opacity(0.9)).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child("Got it"))
         };
         Some(
             div().id("whats-new-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.4)).occlude()
@@ -922,7 +923,7 @@ impl Root {
                             .child(div().mt(px(2.0)).child(Icon::new(IconName::Sparkles).size(px(16.0)).text_color(c.accent)))
                             .child(div().flex_1().min_w_0().flex().flex_col()
                                 .child(div().text_size(px(14.0)).text_color(c.fg).child(if upcoming { format!("winfer {version} is available") } else { format!("What's new in winfer {version}") }))
-                                .child(div().text_size(px(12.0)).text_color(c.subtle).child(subtitle)))
+                                .child(div().text_size(T_SM).text_color(c.subtle).child(subtitle)))
                             .child(div().id("notes-x").rounded_sm().p_0p5().cursor_pointer().hover(move |d| d.bg(c.hover)).on_click(cx.listener(|this, _, _, cx| { this.close_release_notes(cx); })).child(Icon::new(IconName::X).size(px(14.0)).text_color(c.subtle))))
                         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
                         .child(div().px_5().py_3().child(footer)),
@@ -1000,8 +1001,8 @@ impl Root {
         let top = div().flex().items_center().gap_3p5()
             .child(update_hero_tile(tint, checking, progress, icon, status_seq))
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title))
-                .child(div().truncate().text_size(px(12.0)).text_color(if error.is_some() && !checking { c.danger } else { c.muted }).child(subtitle)))
+                .child(div().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title))
+                .child(div().truncate().text_size(T_SM).text_color(if error.is_some() && !checking { c.danger } else { c.muted }).child(subtitle)))
             .children(action);
         let bar = progress.map(|(got, total)| {
             let phase = install_phase(got, total);
@@ -1063,15 +1064,15 @@ impl Root {
                 }))
                 .child(icon_tile(tint, icon, 30.0))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title).when(preview, |d| d.child(badge(c.accent, "preview"))))
-                    .child(div().text_size(px(12.0)).text_color(c.subtle).child(text)))
+                    .child(div().flex().items_center().gap_2().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title).when(preview, |d| d.child(badge(c.accent, "preview"))))
+                    .child(div().text_size(T_SM).text_color(c.subtle).child(text)))
                 .child(radio(c, on))
         };
         let channels = div().flex().gap_3()
             .child(choice("channel-stable", Channel::Stable, IconName::ShieldCheck, c.success, "Stable", false, "Tested releases."))
             .child(choice("channel-nebula", Channel::Nebula, IconName::Sparkles, c.accent, "Nebula", true, "Every change as soon as it lands. Newest features, rougher edges."));
         let leaving_nebula = (channel == Channel::Stable && version.contains('-')).then(|| {
-            div().flex().items_start().gap_2p5().px_3().py_2p5().rounded(px(9.0)).border_1().border_color(c.edge).bg(c.panel).text_size(px(12.0)).text_color(c.muted)
+            div().flex().items_start().gap_2p5().px_3().py_2p5().rounded(px(9.0)).border_1().border_color(c.edge).bg(c.panel).text_size(T_SM).text_color(c.muted)
                 .child(Icon::new(IconName::Info).size(px(14.0)).text_color(c.accent).flex_shrink_0())
                 .child(div().flex_1().min_w_0().child(format!("This is a Nebula build ({version}). Stable releases are older, so winfer stays on it until the next stable release, then moves over on its own.")))
         });
@@ -1085,7 +1086,7 @@ impl Root {
             let mut list = panel(c).overflow_hidden();
             for (i, r) in notes.iter().filter(|r| !r.changes.is_empty()).enumerate() {
                 let mut block = div().flex().flex_col().gap_1p5().px_4().py_3().when(i > 0, |d| d.border_t_1().border_color(c.border))
-                    .child(div().font_family(mono.clone()).text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(r.version.clone()));
+                    .child(div().font_family(mono.clone()).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(r.version.clone()));
                 for change in &r.changes {
                     block = block.child(change_row(c, change, 12.5));
                 }

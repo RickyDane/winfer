@@ -2,6 +2,7 @@
 //! the pane header's "…" menu and the worktree list. Where a menu goes is `place_menu`; one
 //! taller than the window scrolls.
 
+use crate::theme::T_XS;
 use super::commands::Command;
 use crate::ui::menu_place::{place_menu, step_row};
 use super::*;
@@ -313,7 +314,7 @@ impl Root {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         if let Some(title) = &menu.title {
-            list = list.child(div().h(px(TITLE_H)).flex_shrink_0().px_2().py_1().text_size(px(11.0)).text_color(c.subtle).truncate().child(title.clone()));
+            list = list.child(div().h(px(TITLE_H)).flex_shrink_0().px_2().py_1().text_size(T_XS).text_color(c.subtle).truncate().child(title.clone()));
         }
         for (i, item) in menu.items.iter().enumerate() {
             list = match item {
@@ -331,7 +332,7 @@ impl Root {
                             .when(!off, |d| d.cursor_pointer().on_mouse_move(cx.listener(move |this, _, _, cx| this.hover_menu_row(i, cx))))
                             .when_some(badge, |d, b| d.child(b))
                             .child(div().flex_1().truncate().child(label.clone()))
-                            .when_some(hint.clone(), |d, h| d.child(div().text_size(px(11.0)).text_color(c.subtle).child(h)))
+                            .when_some(hint.clone(), |d, h| d.child(div().text_size(T_XS).text_color(c.subtle).child(h)))
                             .when(checked, |d| d.child(Icon::new(IconName::Check).size(px(12.0)).flex_shrink_0().text_color(c.accent)))
                             .when_some(tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
                             .on_click(cx.listener(move |this, _, window, cx| {

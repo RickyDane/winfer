@@ -2,6 +2,7 @@
 //! pane header opens a small popover to jot down what the task is about. It's only for the user,
 //! never shown to the agent, and saves as you type.
 
+use crate::theme::T_XS;
 use super::*;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 
@@ -68,7 +69,7 @@ impl Root {
                                 ),
                         )
                         .child(div().rounded_md().border_1().border_color(c.edge).bg(c.panel).p_1p5().text_xs().child(Textarea::new(&note.input).appearance(false)))
-                        .child(div().text_size(px(11.0)).text_color(c.subtle).child("Only for you. Not shared with the agent. Saves automatically.")),
+                        .child(div().text_size(T_XS).text_color(c.subtle).child("Only for you. Not shared with the agent. Saves automatically.")),
                 )
                 .into_any_element(),
         )

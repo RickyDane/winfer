@@ -2,6 +2,7 @@
 //! breadcrumb navigation ("workspace / Thread title / Sub-thread name", the title going back to Main),
 //! and inline quick-answer / Approve routing.
 
+use crate::theme::{R_SM, T_MD, T_SM, T_XS};
 use super::answer::Via;
 use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
@@ -752,10 +753,10 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                     .flex()
                                     .items_center()
                                     .rounded_md()
-                                    .text_size(px(11.0))
+                                    .text_size(T_XS)
                                     .font_weight(if primary { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                     .cursor_pointer()
-                                    .when(primary, |d| d.bg(c.warning).text_color(crate::theme::hex("#151008")).hover(|d| d.opacity(0.9)))
+                                    .when(primary, |d| d.bg(c.warning).text_color(c.ink).hover(|d| d.opacity(0.9)))
                                     .when(!primary, |d| d.border_1().border_color(c.edge).bg(c.panel).text_color(c.fg).hover(move |d| d.bg(c.hover)))
                                     .tooltip({
                                         let full = opt.clone();
@@ -791,8 +792,8 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                 .items_center()
                                 .rounded_md()
                                 .bg(c.warning)
-                                .text_color(crate::theme::hex("#151008"))
-                                .text_size(px(11.0))
+                                .text_color(c.ink)
+                                .text_size(T_XS)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .hover(|d| d.opacity(0.9))
@@ -828,7 +829,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                 .border_1()
                                 .border_color(Hsla { a: 0.45, ..c.warning })
                                 .text_color(c.warning)
-                                .text_size(px(11.0))
+                                .text_size(T_XS)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .hover(move |d| d.bg(Hsla { a: 0.25, ..c.warning }))
@@ -1171,7 +1172,7 @@ impl Root {
                 .items_center()
                 .h(px(24.0))
                 .px_1p5()
-                .rounded(px(6.0))
+                .rounded(R_SM)
                 .cursor_pointer()
                 .min_w_0()
                 .gap_1p5()
@@ -1208,7 +1209,7 @@ impl Root {
             .items_center()
             .min_w_0()
             .overflow_hidden()
-            .text_size(px(13.0))
+            .text_size(T_MD)
             .child(ws_and_title)
             .when_some(crumb_data.sub_thread, |d, (sub_name, sub_status)| {
                 // The sub-thread itself is a link while one of its subagents is open.
@@ -1311,7 +1312,7 @@ impl Root {
                         .border_color(c.edge)
                         .bg(c.raised)
                         .font_family(mono.clone())
-                        .text_size(px(11.0))
+                        .text_size(T_XS)
                         .when(target.is_some(), |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
                         .tooltip(|window, cx| Tooltip::new("Show worktree changes").build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1370,7 +1371,7 @@ impl Root {
                 .border_1()
                 .border_color(Hsla { a: 0.30, ..c.accent })
                 .bg(Hsla { a: 0.08, ..c.accent })
-                .text_size(px(12.0))
+                .text_size(T_SM)
                 .text_color(c.muted)
                 .child(
                     div()
@@ -1388,7 +1389,7 @@ impl Root {
                                         .items_center()
                                         .gap_1()
                                         .font_family(mono.clone())
-                                        .text_size(px(11.0))
+                                        .text_size(T_XS)
                                         .child(div().text_color(c.success).child(format!("+{}", stats.adds)))
                                         .child(div().text_color(c.danger).child(format!("-{}", stats.dels))),
                                 )
@@ -1412,7 +1413,7 @@ impl Root {
                                     .border_1()
                                     .border_color(c.edge)
                                     .bg(c.panel)
-                                    .text_size(px(11.0))
+                                    .text_size(T_XS)
                                     .text_color(c.muted)
                                     .cursor_pointer()
                                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -1432,7 +1433,7 @@ impl Root {
                                     .border_1()
                                     .border_color(c.edge)
                                     .bg(c.panel)
-                                    .text_size(px(11.0))
+                                    .text_size(T_XS)
                                     .text_color(c.muted)
                                     .cursor_pointer()
                                     .hover(move |d| d.bg(c.hover).text_color(c.fg))

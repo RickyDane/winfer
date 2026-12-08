@@ -1,6 +1,7 @@
 //! Building blocks shared by the tabbed settings pages (the "visual + tabs" design of
 //! mockups/settings-overhaul/): the tab bar under the page header, small controls and tiles.
 
+use crate::theme::{R_MD, R_SM, T_SM};
 use super::*;
 
 /// One tab of a page: its id (what [`Root::page_tab`] returns), label, icon and an optional dot or
@@ -122,12 +123,12 @@ impl Root {
 
     /// Two to five choices side by side.
     pub(super) fn seg_control<T: Clone + PartialEq + 'static>(&self, id: &str, options: Vec<(T, &'static str)>, current: T, c: Colors, cx: &mut Context<Self>, pick: impl Fn(&mut Self, T, &mut Context<Self>) + Clone + 'static) -> Div {
-        let mut seg = div().flex_shrink_0().flex().gap(px(2.0)).p(px(2.0)).rounded(px(8.0)).bg(c.app).border_1().border_color(c.edge);
+        let mut seg = div().flex_shrink_0().flex().gap(px(2.0)).p(px(2.0)).rounded(R_MD).bg(c.app).border_1().border_color(c.edge);
         for (i, (value, label)) in options.into_iter().enumerate() {
             let on = value == current;
             let pick = pick.clone();
             seg = seg.child(
-                div().id(SharedString::from(format!("{id}-{i}"))).h(px(24.0)).flex().items_center().gap_1p5().px_2p5().rounded(px(6.0)).text_size(px(12.0)).cursor_pointer()
+                div().id(SharedString::from(format!("{id}-{i}"))).h(px(24.0)).flex().items_center().gap_1p5().px_2p5().rounded(R_SM).text_size(T_SM).cursor_pointer()
                     .when(on, |d| d.bg(c.active).text_color(c.fg))
                     .when(!on, |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
                     .on_click(cx.listener(move |this, _, _, cx| pick(this, value.clone(), cx)))
@@ -167,12 +168,12 @@ pub(super) fn kbd(c: Colors, mono: &SharedString, text: &str) -> Div {
 
 /// A line above a tab's content, with shortcuts or a control on the right.
 pub(super) fn intro(c: Colors, text: &str, right: Option<AnyElement>) -> Div {
-    div().flex().items_center().gap_2p5().mx(px(2.0)).text_size(px(12.0)).text_color(c.subtle).child(text.to_string()).child(div().flex_1()).children(right)
+    div().flex().items_center().gap_2p5().mx(px(2.0)).text_size(T_SM).text_color(c.subtle).child(text.to_string()).child(div().flex_1()).children(right)
 }
 
 /// A small heading over a group of cards, with a note on the right.
 pub(super) fn section(c: Colors, title: &str, right: Option<String>) -> Div {
-    div().flex().items_center().gap_2().mx(px(2.0)).mb(px(-6.0)).text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(title.to_string()).child(div().flex_1())
+    div().flex().items_center().gap_2().mx(px(2.0)).mb(px(-6.0)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(title.to_string()).child(div().flex_1())
         .when_some(right, |d, r| d.child(div().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(r)))
 }
 
@@ -210,5 +211,5 @@ pub(super) fn empty_state(c: Colors, icon: IconName, text: impl Into<SharedStrin
     } else {
         Icon::new(icon).size(px(22.0)).into_any_element()
     };
-    div().flex().flex_col().items_center().gap_1p5().px_4().py(px(26.0)).text_size(px(12.0)).text_color(c.subtle).child(glyph).child(div().text_center().child(text))
+    div().flex().flex_col().items_center().gap_1p5().px_4().py(px(26.0)).text_size(T_SM).text_color(c.subtle).child(glyph).child(div().text_center().child(text))
 }

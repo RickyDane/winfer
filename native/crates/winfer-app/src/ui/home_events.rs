@@ -2,6 +2,7 @@
 //! user bubbles (clicking one opens it in the file viewer), runs of 3+ folded into one summary row, the app's own prompts as muted dividers, and "[silent]" answers hidden
 //! (their event shows "handled"). Only the rendering changes: the orchestrator got the raw text.
 
+use crate::theme::{T_SM, T_XS};
 use super::code_view::{DisplayRow, Env, OpenLink, enter, link_chips, md_style, toggle_body, toggle_chevron};
 use super::root::home_nav::{RowStatus, TaskInfo, one_line};
 use super::root::model_badge;
@@ -9,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use crate::code::home_event::{self, EventKind, HomeEvent};
 use crate::code::state::Item;
-use crate::theme::{Colors, hex};
+use crate::theme::Colors;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::text::TextView;
@@ -388,7 +389,7 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
     let text = row_text(e, info);
     let status = row_status(e, handled, latest, info.map(|i| i.status));
     let dot = match status {
-        RowStatus::Running => hex("#5b9dff"),
+        RowStatus::Running => c.accent,
         RowStatus::Ready | RowStatus::Handled => c.success,
         RowStatus::NeedsYou => c.warning,
         RowStatus::Failed => c.danger,
@@ -412,7 +413,7 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
         .when(!show, |d| d.child(div().w_full().truncate().text_size(px(12.5 * env.scale)).text_color(c.muted).child(text.summary.clone())));
     // Answer: the agent's pane ("api/2" → winfer://pane/api/2).
     let answer = e.place.as_deref().filter(|p| needs && e.kind == EventKind::NeedsInput && p.contains('/') && e.machine().is_none())
-        .map(|p| link(env, format!("eva-{id}"), "Answer".into(), format!("winfer://pane/{p}"), false).text_size(px(12.0)));
+        .map(|p| link(env, format!("eva-{id}"), "Answer".into(), format!("winfer://pane/{p}"), false).text_size(T_SM));
     let time = div().flex_shrink_0().w(px(40.0)).flex().justify_end().font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)]))).child(hhmm(at));
     let chevron = Icon::new(if show { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.subtle);
     let head = div().id(SharedString::from(format!("evr-{id}"))).w_full().flex().items_center().gap_3().px_2().py(px(8.0)).rounded(px(9.0)).cursor_pointer()
@@ -455,7 +456,7 @@ fn divider(env: &Env, id: &str, e: &HomeEvent) -> AnyElement {
     let c = env.c;
     let (icon, _) = kind_style(c, e);
     let raw = e.raw.clone();
-    div().w_full().flex().items_center().gap_3().py_1p5().text_size(px(11.0)).text_color(c.subtle)
+    div().w_full().flex().items_center().gap_3().py_1p5().text_size(T_XS).text_color(c.subtle)
         .child(div().h(px(1.0)).flex_1().bg(c.border))
         .child(div().id(SharedString::from(format!("evd-{id}"))).flex().items_center().gap_1().child(Icon::new(icon).size(px(11.0)).text_color(c.subtle)).child(e.summary())
             .tooltip(move |window, cx| Tooltip::new(raw.chars().take(600).collect::<String>()).build(window, cx)))
@@ -508,7 +509,7 @@ pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize
         .child(dots)
         .child(div().min_w_0().truncate().text_color(if urgent > 0 { c.fg } else { c.muted }).child(summary(&refs)))
         .child(div().flex_1())
-        .child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child(span));
+        .child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(span));
     let show = open || matches!(toggled, Some((_, false)));
     enter(env, key, wrap.child(head).when(show, |d| {
         let body = div().ml(px(14.0)).pl_2().border_l_1().border_color(c.border).flex().flex_col().gap(px(3.0)).children(lines(&evs));

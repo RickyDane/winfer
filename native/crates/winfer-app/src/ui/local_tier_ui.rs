@@ -1,6 +1,7 @@
 //! "Alles lokal" in the app: switching the tier, what the local conductor may call, the badge,
 //! and Settings → Voice's section (the rules are `crate::local_tier`).
 
+use crate::theme::T_XS;
 use super::settings_kit::{badge, banner, panel};
 use super::settings_more::card_row_marked;
 use super::*;
@@ -169,7 +170,7 @@ impl Root {
         let refused = winfer_backend::net_lock::refused();
         if on && !refused.is_empty() {
             let last: Vec<String> = refused.iter().rev().take(4).cloned().collect();
-            card = card.child(div().border_t_1().border_color(c.border).px_3().py_2().text_size(px(11.0)).text_color(c.subtle).child(format!("Refused: {}", last.join("; "))));
+            card = card.child(div().border_t_1().border_color(c.border).px_3().py_2().text_size(T_XS).text_color(c.subtle).child(format!("Refused: {}", last.join("; "))));
         }
         card
     }

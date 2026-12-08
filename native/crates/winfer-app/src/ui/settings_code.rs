@@ -2,6 +2,7 @@
 //! MCP servers (the "Visual + tabs" design in mockups/winfer-code-settings/d-visual-tabs.html).
 //! The settings themselves load and save in `settings_harness.rs`.
 
+use crate::theme::{R_LG, R_MD, R_SM, T_LG, T_MD, T_SM, T_XS};
 use crate::ui::code_view::ViewWidth;
 use super::settings::{plain_button, row};
 use super::settings_kit::{alpha, badge, intro, kbd, mini_switch, panel, radio, section, small_label};
@@ -274,8 +275,8 @@ impl Root {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_rest("codeWeb", "web", json!(id == "style-web"), cx)))
                 .child(preview)
                 .child(div().flex().items_center().gap_2()
-                    .child(div().flex_shrink_0().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(c.subtle).child(sub))
+                    .child(div().flex_shrink_0().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
+                    .child(div().flex_1().min_w_0().truncate().text_size(T_SM).text_color(c.subtle).child(sub))
                     .child(radio(c, on)))
         };
         let bar = |w: f32, h: f32, color: Hsla| div().h(px(h)).w(relative(w)).rounded_full().bg(color);
@@ -314,7 +315,7 @@ impl Root {
                     .child(Icon::new(icon).size(px(14.0)).text_color(if on { c.accent } else { c.subtle }))
                     .child(div().flex_1().min_w_0().flex().flex_col()
                         .child(div().text_size(px(12.5)).text_color(c.fg).child(label))
-                        .child(div().text_size(px(11.0)).text_color(c.subtle).child(sub)))
+                        .child(div().text_size(T_XS).text_color(c.subtle).child(sub)))
                     .child(mini_switch(c, on)),
             );
         }
@@ -348,13 +349,13 @@ impl Root {
             .child(div().flex_shrink_0().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Text size"))
             .child(div().text_size(px(10.0)).text_color(c.subtle).child("A"))
             .child(div().flex_1().child(Slider::new(&slider)))
-            .child(div().text_size(px(15.0)).text_color(c.subtle).child("A"))
-            .child(div().w(px(40.0)).flex().justify_end().font_family(mono.clone()).text_size(px(12.0)).text_color(c.muted).child(format!("{}%", (scale * 100.0).round())))
+            .child(div().text_size(T_LG).text_color(c.subtle).child("A"))
+            .child(div().w(px(40.0)).flex().justify_end().font_family(mono.clone()).text_size(T_SM).text_color(c.muted).child(format!("{}%", (scale * 100.0).round())))
             .child(plain_button(c, "text-reset", "Reset").when(scale == 1.0, |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| this.set_rest("codeWeb", "textScale", json!(1.0), cx))))
             .child(div().flex().gap_1().child(kbd(c, &mono, if cfg!(target_os = "macos") { "⌘ +" } else { "Ctrl +" })).child(kbd(c, &mono, if cfg!(target_os = "macos") { "⌘ −" } else { "Ctrl −" })));
         let seg = div().flex().gap_1().children(ViewWidth::ALL.map(|w| {
             let on = w == view_width;
-            div().id(SharedString::from(format!("view-width-{}", w.key()))).flex().items_center().gap_1p5().px(px(11.0)).py(px(5.0)).rounded_lg().cursor_pointer().text_size(px(12.0))
+            div().id(SharedString::from(format!("view-width-{}", w.key()))).flex().items_center().gap_1p5().px(px(11.0)).py(px(5.0)).rounded_lg().cursor_pointer().text_size(T_SM)
                 .when(on, |d| d.bg(alpha(c.accent, 0.16)).text_color(c.fg).border_1().border_color(c.accent))
                 .when(!on, |d| d.text_color(c.muted).border_1().border_color(c.edge).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_rest("codeWeb", "viewWidth", json!(w.key()), cx)))
@@ -417,11 +418,11 @@ impl Root {
         let select = self.select_button_flex("harness-model", current, options, 320.0, false, c, cx, |this, v, cx| this.save_harness("model", json!(v), cx));
 
         let effort = st["effort"].as_str().unwrap_or_default().to_string();
-        let mut pills = div().flex().gap(px(2.0)).p(px(2.0)).rounded(px(8.0)).bg(c.app).border_1().border_color(c.edge);
+        let mut pills = div().flex().gap(px(2.0)).p(px(2.0)).rounded(R_MD).bg(c.app).border_1().border_color(c.edge);
         for (value, label) in EFFORTS {
             let on = effort == value;
             pills = pills.child(
-                div().id(SharedString::from(format!("effort-{label}"))).flex_1().h(px(24.0)).flex().items_center().justify_center().rounded(px(6.0)).text_size(px(11.0)).cursor_pointer()
+                div().id(SharedString::from(format!("effort-{label}"))).flex_1().h(px(24.0)).flex().items_center().justify_center().rounded(R_SM).text_size(T_XS).cursor_pointer()
                     .when(on, |d| d.bg(c.accent).text_color(c.on_accent))
                     .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                     .on_click(cx.listener(move |this, _, _, cx| this.save_harness("effort", if value.is_empty() { Value::Null } else { json!(value) }, cx)))
@@ -430,12 +431,12 @@ impl Root {
         }
         let now = if model.is_empty() { self.harness_page.auto_backend.clone().unwrap_or_else(|| "chatgpt".into()) } else { backend_of(&model) };
         let resolved = if model.is_empty() { format!("Automatic → {}", backend_label(&now)) } else { format!("Runs on {}", backend_label(&now)) };
-        let main = div().w(px(324.0)).flex_shrink_0().flex().flex_col().gap_2p5().p(px(14.0)).rounded(px(12.0)).bg(c.panel).border_1().border_color(c.accent)
-            .child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
+        let main = div().w(px(324.0)).flex_shrink_0().flex().flex_col().gap_2p5().p(px(14.0)).rounded(R_LG).bg(c.panel).border_1().border_color(c.accent)
+            .child(div().flex().items_center().gap_2().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
                 .child(div().size(px(26.0)).flex().items_center().justify_center().rounded(px(7.0)).bg(alpha(c.accent, 0.15)).text_color(c.accent).child(Icon::new(IconName::Sparkles).size(px(14.0))))
                 .child("Main model"))
             .child(select)
-            .child(div().text_size(px(11.0)).text_color(c.subtle).mb(px(-4.0)).child("Reasoning effort"))
+            .child(div().text_size(T_XS).text_color(c.subtle).mb(px(-4.0)).child("Reasoning effort"))
             .child(pills)
             .child(div().flex().items_center().gap_1p5().px(px(9.0)).py(px(7.0)).rounded(px(7.0)).bg(c.app).text_size(px(11.5)).text_color(c.muted)
                 .child(Icon::new(IconName::CircleCheck).size(px(12.0)).text_color(c.success)).child(resolved));
@@ -482,7 +483,7 @@ impl Root {
             });
             let lit = id == now;
             let (tile_bg, tile_fg, tile): (Hsla, Hsla, AnyElement) = match id {
-                "chatgpt" => (alpha(crate::theme::hex("#10a37f"), 0.15), crate::theme::hex("#10a37f"), "GP".into_any_element()),
+                "chatgpt" => (alpha(crate::theme::hex(crate::theme::brand::OPENAI), 0.15), crate::theme::hex(crate::theme::brand::OPENAI), "GP".into_any_element()),
                 "claude" => (alpha(c.claude, 0.15), c.claude, "C".into_any_element()),
                 "codex" => (c.hover, c.muted, "CX".into_any_element()),
                 _ => (alpha(c.accent, 0.15), c.accent, Icon::new(IconName::Server).size(px(13.0)).into_any_element()),
@@ -490,15 +491,15 @@ impl Root {
             subs = subs.child(
                 div().relative().h(px(50.0)).flex().items_center().gap_2().px(px(10.0)).rounded(px(10.0)).bg(c.panel).border_1().border_color(if lit { alpha(c.accent, 0.6) } else { c.edge })
                     .child(div().absolute().left(px(-21.0)).top(px(23.0)).w(px(20.0)).h(px(1.5)).bg(if lit { c.accent } else { c.border_strong }))
-                    .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(7.0)).bg(tile_bg).text_color(tile_fg).text_size(px(11.0)).font_weight(FontWeight::BOLD).child(tile))
+                    .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(7.0)).bg(tile_bg).text_color(tile_fg).text_size(T_XS).font_weight(FontWeight::BOLD).child(tile))
                     .child(div().w(px(78.0)).flex_shrink_0().flex().flex_col()
-                        .child(div().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.replace(" account", "")))
+                        .child(div().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.replace(" account", "")))
                         .child(div().text_size(px(10.5)).text_color(if lit { c.accent } else { c.subtle }).child(if lit { "active backend" } else { "sub-agents" })))
                     .child(div().flex_1().min_w_0().child(model_select))
                     .children(effort_select.map(|e| div().w(px(82.0)).flex_shrink_0().child(e))),
             );
         }
-        let explain = |icon: IconName, title: &str, text: &str| div().flex_1().min_w_0().flex().gap_2p5().p(px(12.0)).rounded(px(9.0)).bg(c.panel).border_1().border_color(c.edge).text_size(px(12.0)).text_color(c.muted)
+        let explain = |icon: IconName, title: &str, text: &str| div().flex_1().min_w_0().flex().gap_2p5().p(px(12.0)).rounded(px(9.0)).bg(c.panel).border_1().border_color(c.edge).text_size(T_SM).text_color(c.muted)
             .child(Icon::new(icon).size(px(15.0)).flex_shrink_0().text_color(c.accent))
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(div().text_color(c.fg).font_weight(FontWeight::MEDIUM).child(title.to_string())).child(text.to_string()));
         div().flex().flex_col().gap_4()
@@ -545,13 +546,13 @@ impl Root {
                     .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
                     .child(div().flex().items_center().gap_1().text_size(px(11.5)).text_color(col).child(Icon::new(i).size(px(12.0))).child(text)))
         };
-        let scale = div().flex().flex_col().p(px(16.0)).pt(px(18.0)).rounded(px(12.0)).bg(c.panel).border_1().border_color(c.edge).when(approve_on, |d| d.opacity(0.4))
+        let scale = div().flex().flex_col().p(px(16.0)).pt(px(18.0)).rounded(R_LG).bg(c.panel).border_1().border_color(c.edge).when(approve_on, |d| d.opacity(0.4))
             .child(track)
             .child(div().flex().gap_2().mt_4()
                 .child(cap_box(IconName::FileSearch, "Read files", caps[0]))
                 .child(cap_box(IconName::FilePenLine, "Edit files", caps[1]))
                 .child(cap_box(IconName::Terminal, "Run commands", caps[2])))
-            .child(div().flex().items_center().gap_2().mt_3().text_size(px(12.0)).text_color(c.muted).child(Icon::new(IconName::Info).size(px(13.0)).text_color(c.accent)).child(what));
+            .child(div().flex().items_center().gap_2().mt_3().text_size(T_SM).text_color(c.muted).child(Icon::new(IconName::Info).size(px(13.0)).text_color(c.accent)).child(what));
 
         let approve = self.toggle("harness-approve", approve_on, c, cx, move |this, cx| this.update_state(cx, |s| {
             if approve_on { s.auto_approve.retain(|p| p != WINFER_PROVIDER); } else { s.auto_approve.push(WINFER_PROVIDER.into()); }
@@ -609,12 +610,12 @@ impl Root {
         let overlap = trim > 0 && compact > 0 && trim >= compact;
         let pct = |v: u64| relative(v as f32 / 100.0);
         let segment = |from: u64, to: u64, bg: Option<Hsla>, label: &str, color: Hsla| {
-            div().absolute().top_0().bottom_0().left(pct(from)).w(pct(to.saturating_sub(from))).flex().items_center().justify_center().overflow_hidden().whitespace_nowrap().text_size(px(11.0)).text_color(color)
+            div().absolute().top_0().bottom_0().left(pct(from)).w(pct(to.saturating_sub(from))).flex().items_center().justify_center().overflow_hidden().whitespace_nowrap().text_size(T_XS).text_color(color)
                 .when_some(bg, |d, bg| d.bg(bg)).child(label.to_string())
         };
         let first = [trim, compact].into_iter().filter(|v| *v > 0).min().unwrap_or(100);
         let bounds = self.harness_page.ui.ctx_bounds.clone();
-        let mut inner = div().relative().h(px(38.0)).rounded(px(8.0)).bg(c.app).border_1().border_color(c.edge).overflow_hidden()
+        let mut inner = div().relative().h(px(38.0)).rounded(R_MD).bg(c.app).border_1().border_color(c.edge).overflow_hidden()
             .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
             .child(segment(0, first, None, "conversation", c.subtle));
         if trim > 0 && (compact == 0 || trim < compact) {
@@ -672,17 +673,17 @@ impl Root {
                 let key = if id == "ctx-trim" { "trimAt" } else { "compactAt" };
                 this.save_harness(key, json!(if on { 0 } else { default }), cx);
             });
-            div().flex_1().flex().items_center().gap_2p5().px(px(11.0)).py(px(9.0)).rounded(px(8.0)).bg(c.app)
+            div().flex_1().flex().items_center().gap_2p5().px(px(11.0)).py(px(9.0)).rounded(R_MD).bg(c.app)
                 .child(div().size(px(10.0)).flex_shrink_0().rounded(px(3.0)).bg(color))
                 .child(small_label(c, label.to_string(), sub.to_string()))
                 .child(toggle)
         };
         let l1 = legend("ctx-trim", "Micro-compact", "Trims old tool output and file contents", c.warning, trim > 0, 60, self, cx);
         let l2 = legend("ctx-full", "Full compact", "Summarizes the conversation", c.accent, compact > 0, 85, self, cx);
-        panel(c).px_4().pt_2().pb_3p5().rounded(px(12.0))
+        panel(c).px_4().pt_2().pb_3p5().rounded(R_LG)
             .child(drag_area)
             .child(ticks)
-            .child(div().flex().justify_center().text_size(px(11.0)).text_color(c.subtle).child("How full the context window is"))
+            .child(div().flex().justify_center().text_size(T_XS).text_color(c.subtle).child("How full the context window is"))
             .child(div().flex().gap_2p5().mt_2p5().child(l1).child(l2))
             .when(overlap, |d| d.child(div().mt_2().text_xs().text_color(c.warning).child(hint("overlap").unwrap_or_default())))
     }
@@ -741,7 +742,7 @@ impl Root {
 
         let add_btn = plain_button(c, "local-add-api", "+ Add API")
             .on_click(cx.listener(|this, _, window, cx| this.add_local_api(window, cx)));
-        let hero = div().flex().items_center().gap(px(14.0)).px_4().py(px(10.0)).rounded(px(12.0)).border_1().border_color(c.edge).bg(alpha(c.accent, 0.06))
+        let hero = div().flex().items_center().gap(px(14.0)).px_4().py(px(10.0)).rounded(R_LG).border_1().border_color(c.edge).bg(alpha(c.accent, 0.06))
             .child(div().size(px(38.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(10.0)).bg(alpha(c.accent, 0.15)).text_color(c.accent).child(Icon::new(IconName::Server).size(px(19.0))))
             .child(small_label(c, "Custom & local APIs", "Configure one or more cloud API providers (Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek, Groq, Mistral, xAI) or local servers (Ollama, LM Studio, oMLX, vLLM, llama.cpp)."))
             .when(enabled_count > 0, |d| {
@@ -764,7 +765,7 @@ impl Root {
                     .flex_col()
                     .items_center()
                     .gap_3()
-                    .child(div().text_size(px(13.0)).text_color(c.muted).child("No custom or local API endpoints configured yet."))
+                    .child(div().text_size(T_MD).text_color(c.muted).child("No custom or local API endpoints configured yet."))
                     .child(plain_button(c, "local-add-first", "+ Add API").on_click(cx.listener(|this, _, window, cx| this.add_local_api(window, cx)))),
             );
         };
@@ -799,7 +800,7 @@ impl Root {
                             .flex_col()
                             .gap_0p5()
                             .child(div().truncate().text_size(px(12.5)).font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(c.fg).child(title))
-                            .child(div().truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(addr)),
+                            .child(div().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(addr)),
                     )
                     .when(count > 0, |d| d.child(badge(c.muted, format!("{count} model{}", if count == 1 { "" } else { "s" }))))
                     .child(badge(if ep.enabled { c.success } else { c.subtle }, if ep.enabled { "Enabled" } else { "Off" })),
@@ -877,7 +878,7 @@ impl Root {
 
         let testing = self.harness_page.local_testing.contains(&ep_id);
         let result = self.harness_page.local_tests.get(&ep_id).cloned();
-        let conn = div().flex_1().min_w_0().h(px(34.0)).flex().items_center().px(px(10.0)).rounded(px(8.0)).bg(c.raised).border_1().border_color(c.edge).overflow_hidden().font_family(mono.clone()).text_size(px(12.5))
+        let conn = div().flex_1().min_w_0().h(px(34.0)).flex().items_center().px(px(10.0)).rounded(R_MD).bg(c.raised).border_1().border_color(c.edge).overflow_hidden().font_family(mono.clone()).text_size(px(12.5))
             .child(div().flex_1().min_w_0().child(Input::new(&endpoint).appearance(false).text_size(px(12.5))));
         let test = plain_button(c, "local-test", if testing { "Testing…" } else { "Test" }).h(px(34.0))
             .on_click(cx.listener(move |this, _, _, cx| if !testing { this.test_local(cx) }));
@@ -892,7 +893,7 @@ impl Root {
                     .border_b_1()
                     .border_color(c.border)
                     .child(div().flex_1().min_w_0().child(Input::new(&name_inp)))
-                    .child(div().flex().items_center().gap_1p5().text_size(px(12.0)).text_color(c.muted).child("Enabled").child(ep_toggle))
+                    .child(div().flex().items_center().gap_1p5().text_size(T_SM).text_color(c.muted).child("Enabled").child(ep_toggle))
                     .child(remove_btn),
             )
             .child(div().flex().items_center().gap_2().px_4().py_3().child(conn).child(div().w(px(150.0)).flex_shrink_0().child(Input::new(&key))).child(test))
@@ -927,9 +928,9 @@ impl Root {
             server = server.child(div().flex().items_center().gap_2().h(px(38.0)).px_4().border_t_1().border_color(c.border).text_color(c.subtle)
                 .child(Icon::new(IconName::Search).size(px(13.0)))
                 .child(div().flex_1().min_w_0().child(Input::new(&query).appearance(false).text_size(px(12.5))))
-                .child(div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.0)).child(if q_text.is_empty() { format!("{total} models") } else { format!("{} of {total}", local_models.len()) })));
+                .child(div().flex_shrink_0().font_family(mono.clone()).text_size(T_XS).child(if q_text.is_empty() { format!("{total} models") } else { format!("{} of {total}", local_models.len()) })));
             if local_models.is_empty() {
-                server = server.child(div().h(px(44.0)).flex().items_center().justify_center().border_t_1().border_color(c.border).text_size(px(12.0)).text_color(c.subtle).child(format!("No model matches “{q_text}”.")));
+                server = server.child(div().h(px(44.0)).flex().items_center().justify_center().border_t_1().border_color(c.border).text_size(T_SM).text_color(c.subtle).child(format!("No model matches “{q_text}”.")));
             }
         }
         // The found models: up to four rows, then the list scrolls.
@@ -1041,7 +1042,7 @@ impl Root {
                     this.set_local_efforts(move |list| list.retain(|l| *l != lv), window, cx);
                 }))
                 .child(Icon::new(IconName::X).size(px(11.0)));
-            let head = div().flex().items_center().justify_between().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(effort_label(level)).child(remove);
+            let head = div().flex().items_center().justify_between().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(effort_label(level)).child(remove);
             let card = div().flex_1().min_w_0().flex().flex_col().gap(px(7.0)).p(px(10.0)).rounded(px(9.0)).bg(c.app).child(head);
             let card = match budgets.get(level) {
                 Some(input) if level != "none" => {
@@ -1114,11 +1115,11 @@ impl Root {
                 Err(e) => div().text_color(c.danger).child(e),
             };
             return page.child(panel(c).p_3().gap_1p5()
-                .child(Textarea::new(&mcp).font_family(mono.clone()).text_size(px(12.0)))
+                .child(Textarea::new(&mcp).font_family(mono.clone()).text_size(T_SM))
                 .child(div().flex().items_center().gap_2().text_xs().child(check).child(div().flex_1()).child(div().text_color(c.subtle).child("Saved when you leave the field."))));
         }
         let card = |icon: IconName, tint: bool| div().flex().items_center().gap_3().px(px(14.0)).py(px(11.0)).rounded(px(10.0)).bg(c.panel).border_1().border_color(c.edge)
-            .child(div().size(px(32.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(8.0)).bg(if tint { alpha(c.accent, 0.15) } else { c.hover }).text_color(if tint { c.accent } else { c.muted }).child(Icon::new(icon).size(px(15.0))));
+            .child(div().size(px(32.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_MD).bg(if tint { alpha(c.accent, 0.15) } else { c.hover }).text_color(if tint { c.accent } else { c.muted }).child(Icon::new(icon).size(px(15.0))));
         let mut list = div().flex().flex_col().gap_2().child(card(IconName::SquareTerminal, true)
             .child(small_label(c, "winfer · built in", "Panes, the browser, secrets and notifications. Added automatically in panes."))
             .child(Icon::new(IconName::Lock).size(px(13.0)).text_color(c.subtle)));

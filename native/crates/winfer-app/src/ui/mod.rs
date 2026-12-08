@@ -16,3 +16,4 @@ mod home_events;
 pub mod viz;
 mod media;
 mod live_html;
+pub mod kit;

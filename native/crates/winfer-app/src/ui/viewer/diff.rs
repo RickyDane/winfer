@@ -2,6 +2,7 @@
 //! side. The committed copy comes from `git show`; the diff itself is computed here and follows the
 //! file as it changes on disk.
 
+use crate::theme::{T_SM, T_XS};
 use super::{Content, ViewerPanel, expand};
 use crate::backend;
 use crate::theme::Colors;
@@ -309,7 +310,7 @@ impl ViewerPanel {
             .flex()
             .flex_col()
             .font_family(font)
-            .text_size(px(12.0))
+            .text_size(T_SM)
             .line_height(px(18.0))
             .when(new_file, |d| d.child(div().px_3().py_1().text_xs().text_color(c.subtle).child("New file: not in the last commit")))
             .child(div().flex_1().min_h_0().child(rows))
@@ -343,7 +344,7 @@ fn text(line: &Line, c: Colors) -> Div {
 }
 
 fn hunk(header: &SharedString, c: Colors) -> AnyElement {
-    div().w_full().px_3().py_0p5().bg(c.raised).text_size(px(11.0)).text_color(c.accent).child(header.clone()).into_any_element()
+    div().w_full().px_3().py_0p5().bg(c.raised).text_size(T_XS).text_color(c.accent).child(header.clone()).into_any_element()
 }
 
 fn inline_row(row: &Row, gutter: Pixels, c: Colors) -> AnyElement {

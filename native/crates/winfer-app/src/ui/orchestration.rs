@@ -1,6 +1,7 @@
 //! Race mode, A/B tests, broadcast, recipes and the agent bar (port of `features/orchestration`,
 //! `features/recipes` and `features/overview/AgentBar.tsx`).
 
+use crate::theme::{T_MD, T_XS};
 use super::commands::{Command, PaneRef, ToastKind, worktree_info};
 use super::review::{self, ReviewStatus, small_button};
 use super::*;
@@ -721,7 +722,7 @@ impl Root {
                 this.open_menu(e.position(), Some(format!("Send to · {summary}")), items, cx);
             }));
 
-        let mode = div().id("bar-mode").flex_shrink_0().h(px(24.0)).px_1p5().flex().items_center().gap_1().rounded_md().cursor_pointer().text_size(px(11.0))
+        let mode = div().id("bar-mode").flex_shrink_0().h(px(24.0)).px_1p5().flex().items_center().gap_1().rounded_md().cursor_pointer().text_size(T_XS)
             .when(type_only, |d| d.bg(Hsla { a: 0.14, ..c.accent }).text_color(c.accent))
             .when(!type_only, move |d| d.text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
             .tooltip(crate::ui::code_view::tip(if type_only { "Enter types without submitting · click to submit too" } else { "Enter sends and submits · click to only type it in" }))
@@ -835,7 +836,7 @@ impl Root {
             let (load, delete) = (r.id.clone(), r.id.clone());
             list = list.child(
                 div().flex().items_center().gap_3().px_3().py_2().text_xs().when(i > 0, |d| d)
-                    .child(div().min_w_0().flex_1().child(div().text_size(px(13.0)).text_color(c.fg).child(r.name.clone())).child(div().truncate().text_color(c.subtle).child(description)))
+                    .child(div().min_w_0().flex_1().child(div().text_size(T_MD).text_color(c.fg).child(r.name.clone())).child(div().truncate().text_color(c.subtle).child(description)))
                     .child(accent_button(c, SharedString::from(format!("recipe-load-{i}")), "Load", true).on_click(cx.listener(move |this, _, window, cx| {
                         this.dismiss_overlay(cx);
                         if let Err(e) = this.load_recipe(&load, window, cx) {
@@ -857,7 +858,7 @@ impl Root {
             backdrop.child(panel
                 .child(div().text_sm().child("Recipes"))
                 .child(list)
-                .when(saved.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c.subtle).child("These are examples (2). Save your own and they replace them.")))
+                .when(saved.is_empty(), |d| d.child(div().text_size(T_XS).text_color(c.subtle).child("These are examples (2). Save your own and they replace them.")))
                 .child(div().flex().items_center().gap_2()
                     .child(div().flex_1().child(Input::new(&input)))
                     .child(small_button(c, "recipe-save", "Save current").when(!can_save, |d| d.opacity(0.4)).on_click(cx.listener(move |this, _, window, cx| {
@@ -945,7 +946,7 @@ impl Root {
         } else {
             "Each agent gets its own git worktree and branch, so they can't overwrite each other."
         };
-        Some(div().flex().flex_col().gap_3().child(Textarea::new(&form.input)).child(row).child(div().text_size(px(11.0)).text_color(c.subtle).child(hint)))
+        Some(div().flex().flex_col().gap_3().child(Textarea::new(&form.input)).child(row).child(div().text_size(T_XS).text_color(c.subtle).child(hint)))
     }
 
     fn render_race_board(&self, race: String, panes: Vec<Pane>, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -985,8 +986,8 @@ impl Root {
                     .child(div().size_1p5().rounded_full().bg(status_color(pane.status, &c)))
                     .child(div().w(px(112.0)).truncate().text_color(c.fg).child(s.provider_name(&pane.provider)))
                     .when(ab, |d| d.child(div().w(px(64.0)).flex_shrink_0().rounded_sm().text_center().text_size(px(10.0)).when(pane.plain, |d| d.bg(c.hover).text_color(c.muted)).when(!pane.plain, |d| d.text_color(c.accent)).child(if pane.plain { "plain" } else { "with tools" })))
-                    .child(div().w(px(128.0)).truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(branch))
-                    .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.0)).child(stats))
+                    .child(div().w(px(128.0)).truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(branch))
+                    .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).child(stats))
                     .child(small_button(c, SharedString::from(format!("focus-{}", pane.id)), "Focus").on_click(cx.listener(move |this, _, window, cx| {
                         this.dismiss_overlay(cx);
                         this.execute(Command::Focus(PaneRef::Id(focus.clone())), window, cx);
@@ -1000,7 +1001,7 @@ impl Root {
             );
         }
         div().flex().flex_col().gap_2().child(header)
-            .when(!isolated, |d| d.child(div().text_size(px(11.0)).text_color(c.warning).child("Some agents have no worktree, so they weren't started: races and A/B tests need the folder to be a git repository.")))
+            .when(!isolated, |d| d.child(div().text_size(T_XS).text_color(c.warning).child("Some agents have no worktree, so they weren't started: races and A/B tests need the folder to be a git repository.")))
             .child(table)
     }
 
@@ -1073,7 +1074,7 @@ impl Root {
         let boards: Vec<Div> = races.into_iter().map(|(race, panes)| self.render_race_board(race, panes, c, cx)).collect();
         let (backdrop, panel) = self.dialog("race", 760.0, c, Self::dismiss_overlay, cx);
         let tab = |label: &'static str, target: Overlay| {
-            div().id(label).rounded_sm().px_1p5().py_0p5().text_size(px(11.0)).cursor_pointer()
+            div().id(label).rounded_sm().px_1p5().py_0p5().text_size(T_XS).cursor_pointer()
                 .when(overlay == target, |d| d.bg(c.hover).text_color(c.fg))
                 .when(overlay != target, |d| d.text_color(c.subtle))
                 .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.overlay = target)))
@@ -1229,8 +1230,8 @@ impl Root {
             .child(table)
             .child(banner)
             .when(!summary.is_empty(), |d| d.child(div().flex().flex_col().gap_0p5().rounded_lg().border_1().border_color(c.edge).bg(c.panel).px_3().py_2().text_xs().text_color(c.muted).children(summary.into_iter().map(|l| format!("• {l}")))))
-            .when(!errors.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c.danger).child(errors.join(" · "))))
-            .child(div().text_size(px(11.0)).text_color(c.subtle).child(note))
+            .when(!errors.is_empty(), |d| d.child(div().text_size(T_XS).text_color(c.danger).child(errors.join(" · "))))
+            .child(div().text_size(T_XS).text_color(c.subtle).child(note))
     }
 
     /// Side-by-side numbers for a race or A/B test.

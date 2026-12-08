@@ -1,6 +1,7 @@
 //! The body of the worktree changes dialog: the changed files on the left, their diffs with a
 //! sticky file header on the right. Both lists only build the rows on screen.
 
+use crate::theme::T_SM;
 use crate::theme::{self, Colors};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -412,7 +413,7 @@ impl Render for DiffView {
             .size_full();
         // Sideways swipes are ours (see `body_row`), not more scrolling down.
         lines.interactivity().base_style.restrict_scroll_to_axis = Some(true);
-        div().size_full().flex().track_focus(&self.focus).on_key_down(cx.listener(Self::on_key)).font_family(self.mono.clone()).text_size(px(12.0))
+        div().size_full().flex().track_focus(&self.focus).on_key_down(cx.listener(Self::on_key)).font_family(self.mono.clone()).text_size(T_SM)
             .children(list)
             .child(
                 div().flex_1().min_w_0().h_full().flex().flex_col()

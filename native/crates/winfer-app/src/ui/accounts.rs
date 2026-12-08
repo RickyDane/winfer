@@ -2,6 +2,7 @@
 //! failover: a terminal pane whose account runs out of usage restarts on the next account once
 //! its agent stops, resumes its session and is told to continue.
 
+use crate::theme::{T_MD, T_SM, T_XS};
 use super::commands::Command;
 use super::usage::{Account, Wake, left_now, overall_left, tightest, usage_key};
 use super::*;
@@ -546,7 +547,7 @@ impl Root {
                 } else {
                     let acc = account.clone();
                     div().flex().items_center().gap_1().min_w_0()
-                        .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(if account.enabled { c.fg } else { c.muted }).child(account.label.clone()))
+                        .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(if account.enabled { c.fg } else { c.muted }).child(account.label.clone()))
                         .child(div().id(SharedString::from(format!("rename-{}", account.id))).flex_shrink_0().size(px(20.0)).flex().items_center().justify_center().rounded_sm().text_color(c.subtle).cursor_pointer()
                             .hover(move |d| d.bg(c.hover).text_color(c.fg))
                             .tooltip(|window, cx| Tooltip::new("Rename").build(window, cx))
@@ -556,7 +557,7 @@ impl Root {
                 let location = if is_default(&account.id) {
                     badge(c.muted, "Default sign-in")
                 } else {
-                    div().truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).child(account.dir.split("/accounts/").last().map_or(account.dir.clone(), |d| format!("accounts/{d}")))
+                    div().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(account.dir.split("/accounts/").last().map_or(account.dir.clone(), |d| format!("accounts/{d}")))
                 };
                 // A copy pushed to another machine that's signed out there.
                 let out_on = {
@@ -568,7 +569,7 @@ impl Root {
                     location
                 } else {
                     div().flex().flex_col().items_start().gap_0p5().child(location)
-                        .child(div().truncate().text_size(px(11.0)).text_color(c.warning).child(format!("Signed out on {}", out_on.join(", "))))
+                        .child(div().truncate().text_size(T_XS).text_color(c.warning).child(format!("Signed out on {}", out_on.join(", "))))
                 };
                 // What the account can do now: its usage, or why it can't be used.
                 let usage = if !account.signed_in {
@@ -594,7 +595,7 @@ impl Root {
                     let left = left_now(w, now);
                     let color = if left <= 10.0 { c.danger } else if left <= 30.0 { c.warning } else { c.success };
                     div().flex().flex_col().gap_1()
-                        .child(div().flex().items_center().text_size(px(11.0)).text_color(c.subtle).child(format!("{} window", w.label.to_lowercase())).child(div().flex_1())
+                        .child(div().flex().items_center().text_size(T_XS).text_color(c.subtle).child(format!("{} window", w.label.to_lowercase())).child(div().flex_1())
                             .child(div().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).text_color(color).child(format!("{}% left", left.round()))))
                         .child(meter(c, (left / 100.0) as f32, color, 5.0))
                 } else {
@@ -615,7 +616,7 @@ impl Root {
                     div().child(
                         div()
                             .id(SharedString::from(format!("acct-usage-status-{}", account.id)))
-                            .text_size(px(11.0))
+                            .text_size(T_XS)
                             .text_color(color)
                             .when_some(tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
                             .child(text),
@@ -702,14 +703,14 @@ impl Root {
                     div().flex().items_center().gap_3().px_3p5().min_h(px(60.0)).py_2()
                         .when(i > 0, |d| d.border_t_1().border_color(c.border))
                         .when(!account.enabled, |d| d.bg(alpha(c.app, 0.35)))
-                        .child(div().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(num_color, 0.14)).font_family(mono.clone()).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(num_color).child(num))
+                        .child(div().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(num_color, 0.14)).font_family(mono.clone()).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(num_color).child(num))
                         .child(div().w(px(160.0)).flex_shrink_0().min_w_0().flex().flex_col().items_start().gap_1().child(name_line).child(location))
                         .child(div().flex_1().min_w_0().child(usage))
                         .child(acts),
                 );
             }
             if list.is_empty() {
-                rows = rows.child(div().px_3p5().py_3().text_size(px(12.0)).text_color(c.subtle).child("No accounts yet. Add one to sign in with another login."));
+                rows = rows.child(div().px_3p5().py_3().text_size(T_SM).text_color(c.subtle).child("No accounts yet. Add one to sign in with another login."));
             } else {
                 let footer = if ready.is_empty() {
                     div().text_color(c.warning).child("No account has usage left — agents wait for the first reset.")
@@ -724,8 +725,8 @@ impl Root {
             let add_provider = provider.to_string();
             let head = div().flex().items_center().gap_2().px_0p5()
                 .child(agent_mark(c, provider, 24.0))
-                .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(name))
-                .child(div().text_size(px(12.0)).text_color(c.subtle).child(format!("{} account{} · {} ready", list.len(), if list.len() == 1 { "" } else { "s" }, ready.len())))
+                .child(div().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(name))
+                .child(div().text_size(T_SM).text_color(c.subtle).child(format!("{} account{} · {} ready", list.len(), if list.len() == 1 { "" } else { "s" }, ready.len())))
                 .child(div().flex_1())
                 .when(pi == 0, |d| d.child(btn(c, "accounts-refresh", Some(IconName::RefreshCw), "Refresh usage", Btn::Ghost, true).on_click(cx.listener(|this, _, _, cx| {
                     this.refresh_usage_manual(cx);
@@ -790,8 +791,8 @@ impl Root {
                     .child(icon_tile(if up { c.accent } else { c.subtle }, if server { IconName::Server } else { IconName::Monitor }, 28.0))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
                         .child(div().flex().items_center().gap_1p5().min_w_0()
-                            .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(if up { c.fg } else { c.muted }).child(peer_name))
-                            .child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child(if server { "server" } else { "desktop" })))
+                            .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(if up { c.fg } else { c.muted }).child(peer_name))
+                            .child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(if server { "server" } else { "desktop" })))
                         .child(div().flex().items_center().gap_1().text_size(px(11.5)).text_color(color)
                             .when_some(icon, |d, i| d.child(Icon::new(i).size(px(11.0))))
                             .child(status)))
@@ -804,8 +805,8 @@ impl Root {
             .child("Sent end-to-end encrypted. The machine can use these sign-ins, so only sync to machines you trust."));
         let head = div().flex().items_center().gap_2().px_0p5()
             .child(icon_tile(c.accent, IconName::Upload, 24.0))
-            .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Other machines"))
-            .child(div().text_size(px(12.0)).text_color(c.subtle).child("Sign them in with your accounts here; refreshes flow both ways"));
+            .child(div().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Other machines"))
+            .child(div().text_size(T_SM).text_color(c.subtle).child("Sign them in with your accounts here; refreshes flow both ways"));
         Some(div().flex().flex_col().gap_2p5().child(head).child(rows))
     }
 

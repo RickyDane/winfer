@@ -2,6 +2,7 @@
 //! text files with line numbers, with live reload, editing and review comments
 //! (port of `src/features/viewer/ViewerPanel.tsx`, `viewer.ts`, `projects.ts` and `comments.ts`).
 
+use crate::theme::{T_SM, T_XS};
 use crate::backend;
 use crate::model::{AppState, Workspace};
 use crate::terminal::SESSIONS;
@@ -1435,7 +1436,7 @@ impl ViewerPanel {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .text_size(px(11.0))
+                    .text_size(T_XS)
                     .text_color(c.muted)
                     .child(Icon::new(IconName::Workflow).size(px(12.0)).text_color(c.subtle))
                     .child("mermaid"),
@@ -1619,7 +1620,7 @@ impl ViewerPanel {
                     .h(relative(1.0))
                     .size_full()
                     .font_family(font)
-                    .text_size(px(12.0)),
+                    .text_size(T_SM),
             )
             .into_any_element()
     }
@@ -1656,7 +1657,7 @@ impl ViewerPanel {
                         .child(machine),
                 )
             })
-            .child(div().flex_1().min_w_0().truncate().mx_1().text_size(px(11.0)).text_color(c.muted).child(shown));
+            .child(div().flex_1().min_w_0().truncate().mx_1().text_size(T_XS).text_color(c.muted).child(shown));
         let row = if editing {
             row.when(self.conflict, |d| d.child(div().text_xs().text_color(c.warning).child("Changed on disk")))
                 .child(
@@ -1674,7 +1675,7 @@ impl ViewerPanel {
             let split = self.diff.split;
             let tip = |id: &'static str, icon: IconName, active: bool, text: &'static str| button(id, icon, active).tooltip(move |window, cx| Tooltip::new(text).build(window, cx));
             row.when_some(self.diff.counts().filter(|_| diffing), |d, (added, removed)| {
-                    d.child(div().flex().gap_1().mr_1().text_size(px(11.0)).child(div().text_color(c.success).child(format!("+{added}"))).child(div().text_color(c.danger).child(format!("−{removed}"))))
+                    d.child(div().flex().gap_1().mr_1().text_size(T_XS).child(div().text_color(c.success).child(format!("+{added}"))).child(div().text_color(c.danger).child(format!("−{removed}"))))
                 })
                 .when(diffing, |d| {
                     d.child(
@@ -1732,7 +1733,7 @@ impl Render for ViewerPanel {
                 let id = g.id.clone();
                 let is_current = current.as_ref().is_some_and(|x| x.id == g.id);
                 projects = projects.child(
-                    div().id(SharedString::from(format!("project-{}", g.id))).flex().items_center().gap_1().rounded_md().px_2().py_0p5().text_size(px(11.0)).cursor_pointer()
+                    div().id(SharedString::from(format!("project-{}", g.id))).flex().items_center().gap_1().rounded_md().px_2().py_0p5().text_size(T_XS).cursor_pointer()
                         .text_color(if is_current { c.fg } else { c.muted }).when(is_current, |d| d.bg(c.active))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.remote_browser = None;
@@ -1908,7 +1909,7 @@ impl Render for ViewerPanel {
             .when_some(composer, |d, editor| {
                 d.child(
                     div().p_2().flex().flex_col().gap_1()
-                        .child(div().text_size(px(11.0)).text_color(c.subtle).child(format!("Comment after line {}", self.comment_line)))
+                        .child(div().text_size(T_XS).text_color(c.subtle).child(format!("Comment after line {}", self.comment_line)))
                         .child(div().h(px(72.0)).child(Editor::new(&editor)))
                         .child(
                             div().flex().justify_end().gap_1()

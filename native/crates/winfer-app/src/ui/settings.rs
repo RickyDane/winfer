@@ -1,5 +1,6 @@
 //! The settings window (port of `src/features/settings/SettingsModal.tsx`).
 
+use crate::theme::{R_MD, R_SM, T_LG, T_MD, T_SM, T_XS};
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
 use super::settings_kit::{panel, section};
 use super::*;
@@ -201,7 +202,7 @@ pub(super) fn row_marked(c: Colors, label: impl Into<SharedString>, mark: Option
         .px_4()
         .py_3()
         .child(
-            div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(div().flex().items_center().gap_2().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.into()).children(mark))
+            div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(div().flex().items_center().gap_2().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.into()).children(mark))
                 .when_some(hint, |d, t| d.child(div().text_xs().text_color(c.subtle).child(t))),
         )
         .child(div().flex().items_center().gap_2().flex_shrink_0().child(control))
@@ -665,7 +666,7 @@ impl Root {
         let effective = |m: &str| s.theme_picks.get(m).cloned().unwrap_or_else(|| if def.mode == m { def.id.clone() } else { def.pair.clone() });
         let (dark_pick, light_pick) = (effective("dark"), effective("light"));
         let mode_button = |id: &'static str, icon: IconName, label: &'static str, on: bool| {
-            div().id(id).h(px(26.0)).px_3().flex().items_center().gap_1p5().rounded(px(6.0)).text_size(px(12.0)).cursor_pointer()
+            div().id(id).h(px(26.0)).px_3().flex().items_center().gap_1p5().rounded(R_SM).text_size(T_SM).cursor_pointer()
                 .text_color(if on { c.fg } else { c.muted }).when(on, |d| d.bg(c.active))
                 .hover(move |d| d.text_color(c.fg))
                 .child(Icon::new(icon).size(px(13.0))).child(label)
@@ -687,7 +688,7 @@ impl Root {
                 s.theme = s.theme_for_system(dark);
             });
         });
-        let mode = div().flex().gap_0p5().p(px(2.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(c.app)
+        let mode = div().flex().gap_0p5().p(px(2.0)).rounded(R_MD).border_1().border_color(c.edge).bg(c.app)
             .child(mode_button("mode-light", IconName::Sun, "Light", !system && !dark).on_click(cx.listener(choose(false))))
             .child(mode_button("mode-dark", IconName::Moon, "Dark", !system && dark).on_click(cx.listener(choose(true))))
             .child(mode_button("mode-system", IconName::Monitor, "System", system).on_click(follow));
@@ -730,7 +731,7 @@ impl Root {
         // How the threads-first sidebar groups threads.
         let grouping = crate::model::ThreadGrouping::read(self.state.read(cx));
         let group_by = |g: crate::model::ThreadGrouping| move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.update_state(cx, |s| g.write(s));
-        let grouping_picker = div().flex().gap_0p5().p(px(2.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(c.app)
+        let grouping_picker = div().flex().gap_0p5().p(px(2.0)).rounded(R_MD).border_1().border_color(c.edge).bg(c.app)
             .child(mode_button("sidebar-group-lifecycle", IconName::ListTodo, "Lifecycle", grouping == crate::model::ThreadGrouping::Lifecycle).on_click(cx.listener(group_by(crate::model::ThreadGrouping::Lifecycle))))
             .child(mode_button("sidebar-group-workspace", IconName::FolderOpen, "Workspace", grouping == crate::model::ThreadGrouping::Workspace).on_click(cx.listener(group_by(crate::model::ThreadGrouping::Workspace))));
         let grouping_mark = self.reset_mark("sidebar.grouping", c, cx);
@@ -750,10 +751,10 @@ impl Root {
             this.update_state(cx, |s| s.auto_settle = !s.auto_settle);
             this.auto_settle_sweep(cx);
         });
-        let settle_after = div().flex().gap_0p5().p(px(2.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(c.app).opacity(if settle_on { 1.0 } else { 0.5 })
+        let settle_after = div().flex().gap_0p5().p(px(2.0)).rounded(R_MD).border_1().border_color(c.edge).bg(c.app).opacity(if settle_on { 1.0 } else { 0.5 })
             .children(AUTO_SETTLE_PRESETS.iter().map(|&(hours, label)| {
                 let on = settle_hours == hours;
-                div().id(SharedString::from(format!("auto-settle-{hours}"))).h(px(26.0)).px_2p5().flex().items_center().rounded(px(6.0)).text_size(px(12.0)).cursor_pointer()
+                div().id(SharedString::from(format!("auto-settle-{hours}"))).h(px(26.0)).px_2p5().flex().items_center().rounded(R_SM).text_size(T_SM).cursor_pointer()
                     .text_color(if on { c.fg } else { c.muted }).when(on, |d| d.bg(c.active))
                     .hover(move |d| d.text_color(c.fg))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -815,7 +816,7 @@ impl Root {
                 let updating_active = pid == "updates" && (self.updates.is_installing() || self.updates.is_checking());
                 let dot = (pid == "updates" && self.updates.available.is_some()) || updating_active || changed_here > 0;
                 list = list.child(
-                    div().id(pid).h(px(30.0)).flex_shrink_0().flex().items_center().gap_2p5().rounded_md().px_2p5().text_size(px(13.0)).cursor_pointer()
+                    div().id(pid).h(px(30.0)).flex_shrink_0().flex().items_center().gap_2p5().rounded_md().px_2p5().text_size(T_MD).cursor_pointer()
                         .text_color(if selected { c.fg } else { c.muted })
                         .when(selected, |d| d.bg(Hsla { a: 0.14, ..c.accent }))
                         .when(searching && matches == 0, |d| d.opacity(0.35))
@@ -852,7 +853,7 @@ impl Root {
         let update = self.updates.available.as_ref().map(|a| a.version.clone());
         let installing = self.updates.is_installing();
         let install_pct = self.updates.install_percent();
-        let foot = div().flex().items_center().justify_between().gap_2().px_3p5().py_2p5().text_size(px(11.0)).text_color(c.subtle)
+        let foot = div().flex().items_center().justify_between().gap_2().px_3p5().py_2p5().text_size(T_XS).text_color(c.subtle)
             .child(div().font_family(mono.clone()).child(format!("winfer {version}")))
             .when_some(update, |d, v| {
                 let tip = if installing { format!("Installing winfer {v}…") } else { format!("winfer {v} is available") };
@@ -887,12 +888,12 @@ impl Root {
         let tabs = if searching { None } else { self.settings_page_tabs(id, c, cx) };
         let (head, content): (Div, AnyElement) = if searching {
             let head = div().flex().items_center().min_w_0()
-                .child(div().truncate().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("Results for “{query}”")));
+                .child(div().truncate().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("Results for “{query}”")));
             let body = if hits.is_empty() {
                 div().flex().flex_col().items_center().gap_1p5().pt(px(80.0)).text_color(c.subtle)
                     .child(Icon::new(IconName::Search).size(px(22.0)))
-                    .child(div().text_size(px(13.0)).text_color(c.fg).child(format!("No settings match “{query}”")))
-                    .child(div().text_size(px(12.0)).child("Try “theme”, “model” or “approve”."))
+                    .child(div().text_size(T_MD).text_color(c.fg).child(format!("No settings match “{query}”")))
+                    .child(div().text_size(T_SM).child("Try “theme”, “model” or “approve”."))
             } else {
                 let mut rows = div().flex().flex_col().gap_1();
                 for (n, (pid, plabel, words)) in hits.into_iter().enumerate() {
@@ -907,9 +908,9 @@ impl Root {
                             }))
                             .child(div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().bg(c.hover).text_color(c.muted).child(Icon::new(page_icon).size(px(14.0))))
                             .child(div().flex_1().min_w_0().flex().flex_col()
-                                .child(div().text_size(px(13.0)).text_color(c.fg).child(plabel))
-                                .when(!words.is_empty(), |d| d.child(div().truncate().text_size(px(12.0)).text_color(c.subtle).child(words))))
-                            .child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child(crumb)),
+                                .child(div().text_size(T_MD).text_color(c.fg).child(plabel))
+                                .when(!words.is_empty(), |d| d.child(div().truncate().text_size(T_SM).text_color(c.subtle).child(words))))
+                            .child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(crumb)),
                     );
                 }
                 rows
@@ -921,10 +922,10 @@ impl Root {
             let head = div().flex().items_center().gap_2p5()
                 .child(div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(Hsla { a: 0.14, ..c.accent }).text_color(c.accent).child(Icon::new(icon).size(px(15.0))))
                 .child(div().flex().items_center().gap_2().min_w_0()
-                    .child(div().flex_shrink_0().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(label))
-                    .child(div().truncate().text_size(px(12.0)).text_color(c.muted).child(description)))
+                    .child(div().flex_shrink_0().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(label))
+                    .child(div().truncate().text_size(T_SM).text_color(c.muted).child(description)))
                 .when(changed_here > 0, |d| d.child(div().flex_1()).child(
-                    div().id("reset-page").flex().flex_shrink_0().items_center().gap_1p5().h(px(28.0)).px_2p5().rounded_md().border_1().border_color(c.edge).text_size(px(12.0)).text_color(c.muted).cursor_pointer()
+                    div().id("reset-page").flex().flex_shrink_0().items_center().gap_1p5().h(px(28.0)).px_2p5().rounded_md().border_1().border_color(c.edge).text_size(T_SM).text_color(c.muted).cursor_pointer()
                         .hover(move |d| d.bg(c.hover).text_color(c.fg))
                         .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Put every changed setting on this page back to its default").build(window, cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1013,7 +1014,7 @@ impl Root {
         changed.then(|| {
             div().flex().items_center().gap_1p5().font_weight(FontWeight::NORMAL)
                 .child(div().size(px(6.0)).rounded_full().bg(c.accent))
-                .child(div().id(SharedString::from(format!("reset-{id}"))).flex().items_center().gap_1().rounded_sm().px_1().text_size(px(11.0)).text_color(c.subtle).cursor_pointer()
+                .child(div().id(SharedString::from(format!("reset-{id}"))).flex().items_center().gap_1().rounded_sm().px_1().text_size(T_XS).text_color(c.subtle).cursor_pointer()
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .tooltip(move |window, cx| Tooltip::new(format!("Put “{label}” back to its default")).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| reset(s))))

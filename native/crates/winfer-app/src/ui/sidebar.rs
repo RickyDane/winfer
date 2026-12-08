@@ -9,6 +9,7 @@
 //! - Footer: quiet Sessions / Review / History / Add workspace utility strip above the brand row.
 //! Collapsed, it is a 60 px icon rail.
 
+use crate::theme::{R_MD, R_SM, T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Stage, TaskMode};
 use super::menu::{Badge, MenuChoice, MenuItem};
@@ -157,8 +158,8 @@ fn workspace_card_framed(expanded: bool, active: bool) -> bool {
 /// A workspace's letter on a tile in its own color.
 pub(super) fn monogram_tile(name: &str) -> Div {
     let color = hsla(name_hue(name) / 360.0, 0.65, 0.62, 1.0);
-    div().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(6.0)).bg(Hsla { a: 0.16, ..color })
-        .text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(monogram(name))
+    div().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).bg(Hsla { a: 0.16, ..color })
+        .text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(color).child(monogram(name))
 }
 
 fn status_urgency(status: AgentStatus) -> u8 {
@@ -1405,7 +1406,7 @@ impl Root {
         if show_workspace {
             row = row
                 .child(
-                    div().flex().items_center().justify_between().gap_1p5().text_size(px(11.0)).text_color(c.muted)
+                    div().flex().items_center().justify_between().gap_1p5().text_size(T_XS).text_color(c.muted)
                         .child(
                             div().flex().items_center().gap_1().min_w_0()
                                 .child(project_badge(item, c))
@@ -1470,7 +1471,7 @@ impl Root {
             .gap(px(1.5))
             .px_2p5()
             .py(px(5.5))
-            .rounded(px(8.0))
+            .rounded(R_MD)
             .cursor_pointer()
             .when(active, |d| d.bg(c.active).text_color(c.fg))
             .when(!active, |d| d.opacity(0.7).text_color(c.muted).hover(move |d| d.bg(c.hover).opacity(1.0).text_color(c.fg)))
@@ -1490,7 +1491,7 @@ impl Root {
             .child(
                 div().flex().items_center().gap_1p5().min_w_0()
                     .child(Icon::new(IconName::Archive).size(px(11.0)).flex_shrink_0().text_color(c.subtle))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).child(label)),
+                    .child(div().flex_1().min_w_0().truncate().text_size(T_SM).child(label)),
             )
             .when(!sub.is_empty(), |d| {
                 d.child(div().pl(px(17.0)).truncate().font_family(mono).text_size(px(10.0)).text_color(c.subtle).child(sub))
@@ -1520,8 +1521,8 @@ impl Root {
             .px_1p5()
             .pt(px(section_header_top_pad(first)))
             .pb(px(3.0))
-            .rounded(px(6.0))
-            .text_size(px(11.0))
+            .rounded(R_SM)
+            .text_size(T_XS)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(c.subtle)
             .cursor_pointer()
@@ -1588,7 +1589,7 @@ impl Root {
             .rounded(px(9.0))
             .border_1()
             .cursor_pointer()
-            .text_size(px(13.0))
+            .text_size(T_MD)
             .font_weight(FontWeight::MEDIUM)
             .text_color(c.fg)
             .when(home_on, |d| d.bg(c.active).border_color(c.border_strong))
@@ -1652,7 +1653,7 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.0))
+                .rounded(R_SM)
                 .cursor_pointer()
                 .when(on, |d| d.bg(Hsla { a: 0.16, ..c.accent }).text_color(c.accent).hover(move |d| d.bg(Hsla { a: 0.26, ..c.accent })))
                 .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
@@ -1682,7 +1683,7 @@ impl Root {
             .px_1()
             .py(px(2.0))
             .child(Icon::new(IconName::Search).size(px(13.0)).flex_shrink_0().text_color(c.subtle))
-            .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).text_size(px(12.0))))
+            .child(div().flex_1().min_w_0().child(Input::new(&search_input).appearance(false).text_size(T_SM)))
             .when(!query.is_empty(), |d| {
                 d.child(
                     div()
@@ -1711,7 +1712,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.0))
+                    .rounded(R_SM)
                     .text_color(c.muted)
                     .cursor_pointer()
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -1728,7 +1729,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.0))
+                    .rounded(R_SM)
                     .text_color(c.muted)
                     .cursor_pointer()
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -1792,8 +1793,8 @@ impl Root {
                                     .child(empty)
                                     .when(active_filter.is_some(), |d| {
                                         d.child(
-                                            div().id("sidebar-filter-show-all").h(px(22.0)).px_2().flex().items_center().rounded(px(6.0)).border_1().border_color(c.edge)
-                                                .text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(c.muted).cursor_pointer()
+                                            div().id("sidebar-filter-show-all").h(px(22.0)).px_2().flex().items_center().rounded(R_SM).border_1().border_color(c.edge)
+                                                .text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.muted).cursor_pointer()
                                                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.sidebar.filter_workspace = None;
@@ -1908,7 +1909,7 @@ impl Root {
                         .when(open, |d| d.rounded_t(px(10.0)))
                         .when(!open, |d| d.rounded(px(10.0)))
                         .cursor_pointer()
-                        .text_size(px(12.0))
+                        .text_size(T_SM)
                         .when(framed, |d| d.text_color(c.fg).font_weight(FontWeight::SEMIBOLD))
                         .when(!framed, |d| d.text_color(c.muted).font_weight(FontWeight::MEDIUM))
                         .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -1947,7 +1948,7 @@ impl Root {
                             div().flex().items_center().gap_1p5().min_w_0()
                                 .child(badge)
                                 .child(match renaming_ws {
-                                    Some(input) => div().flex_1().min_w_0().child(Input::new(&input).appearance(false).text_size(px(12.0))).into_any_element(),
+                                    Some(input) => div().flex_1().min_w_0().child(Input::new(&input).appearance(false).text_size(T_SM)).into_any_element(),
                                     None => div().truncate().child(sec.name.clone()).into_any_element(),
                                 })
                                 .when(is_active_ws, |d| {
@@ -2164,7 +2165,7 @@ impl Root {
         let settings_button = icon_button("settings-button")
             .tooltip(move |window, cx| Tooltip::new(settings_tip.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| this.execute(Command::Settings(None), window, cx)))
-            .child(Icon::new(IconName::Settings).size(px(14.0)));
+            .child(Icon::new(crate::assets::AppIcon::Gear).size(crate::theme::ICON_SM));
         let logo = img(LOGO.clone()).size(px(26.0)).flex_shrink_0().rounded(px(7.0)).object_fit(ObjectFit::Cover);
         if rail {
             return div().flex().flex_col().items_center().gap_1().py_2()
@@ -2209,7 +2210,7 @@ impl Root {
                 div().flex().items_center().gap_2().pl_3().pr_2().py_2()
                     .child(logo)
                     .child(div().flex().flex_col().min_w_0()
-                        .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("winfer"))
+                        .child(div().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("winfer"))
                         .child(div().truncate().font_family(mono).text_size(px(10.0)).text_color(c.subtle).child(env!("CARGO_PKG_VERSION"))))
                     .children(update_button)
                     .child(div().flex_1())

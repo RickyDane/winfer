@@ -4,6 +4,7 @@
 //! Home's conductor as the user's message (shown in its chat at once), acknowledged aloud, and
 //! Home's reply is spoken in the Fish voice while it's written. The HUD shows what it's doing.
 
+use crate::theme::T_SM;
 use super::voice_tools;
 use super::*;
 use crate::backend;
@@ -927,7 +928,7 @@ impl Root {
             Ear::Off => ("Jarvis".to_string(), c.muted),
         };
         let line = |who: &str, text: &str, color: Hsla| {
-            div().flex().gap_1p5().text_size(px(12.0)).child(div().text_color(color).child(who.to_string())).child(div().flex_1().min_w_0().text_color(c.fg).whitespace_normal().child(text.chars().take(280).collect::<String>()))
+            div().flex().gap_1p5().text_size(T_SM).child(div().text_color(color).child(who.to_string())).child(div().flex_1().min_w_0().text_color(c.fg).whitespace_normal().child(text.chars().take(280).collect::<String>()))
         };
         let you = if self.voice.heard.is_empty() { self.voice.asked.as_deref() } else { Some(self.voice.heard.as_str()) };
         let you = you.map(|t| line("You", t, c.subtle));

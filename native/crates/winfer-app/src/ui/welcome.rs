@@ -1,6 +1,7 @@
 //! The empty workspace (Graphite "Welcome"): a task box with backend, model and effort pickers,
 //! the installed agents to switch between, and a few next steps.
 
+use crate::theme::{T_MD, T_SM, T_XL};
 use super::commands::Command;
 use super::dialogs::ModelInfo as ProviderModelInfo;
 use super::*;
@@ -925,7 +926,7 @@ impl Root {
                         cx.notify();
                     }))
                     .child(crate::ui::code_pickers::mode_glyph(if on { c.accent } else { c.muted }, m, 18.0))
-                    .child(div().flex_1().flex().flex_col().child(div().text_size(px(13.0)).text_color(c.fg).child(m.label())).child(div().text_size(px(11.5)).text_color(c.subtle).child(m.hint())))
+                    .child(div().flex_1().flex().flex_col().child(div().text_size(T_MD).text_color(c.fg).child(m.label())).child(div().text_size(px(11.5)).text_color(c.subtle).child(m.hint())))
                     .when(on, |d| d.child(Icon::new(IconName::Check).size(px(14.0)).text_color(c.accent))));
             }
             let panel = div().id("welcome-mode-pop").w(px(330.0)).rounded_xl().bg(c.raised).shadow_lg().occlude()
@@ -1002,7 +1003,7 @@ impl Root {
                     d.child(
                         div().relative()
                             .child(
-                                div().id("welcome-model-btn").flex().items_center().gap_1p5().h(px(26.0)).px_2().rounded_md().cursor_pointer().text_size(px(12.0))
+                                div().id("welcome-model-btn").flex().items_center().gap_1p5().h(px(26.0)).px_2().rounded_md().cursor_pointer().text_size(T_SM)
                                     .text_color(if open == Some(WelcomePicker::Model) { c.fg } else { c.muted })
                                     .when(open == Some(WelcomePicker::Model), |d| d.bg(c.hover))
                                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -1032,7 +1033,7 @@ impl Root {
                     d.child(
                         div().relative()
                             .child(
-                                div().id("welcome-effort-btn").flex().items_center().gap_1p5().h(px(26.0)).px_2().rounded_md().cursor_pointer().text_size(px(12.0))
+                                div().id("welcome-effort-btn").flex().items_center().gap_1p5().h(px(26.0)).px_2().rounded_md().cursor_pointer().text_size(T_SM)
                                     .text_color(if open == Some(WelcomePicker::Effort) { c.fg } else { c.muted })
                                     .when(open == Some(WelcomePicker::Effort), |d| d.bg(c.hover))
                                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -1130,7 +1131,7 @@ impl Root {
             let pick = id.clone();
             div().id(SharedString::from(format!("welcome-{id}"))).flex().items_center().justify_center().gap_2().h(px(36.0)).rounded_lg().font_weight(FontWeight::MEDIUM)
                 .when(big, |d| d.min_w(px(136.0)).px_4().pt(px(2.0)).text_size(px(13.5)))
-                .when(!big, |d| d.min_w(px(80.0)).px_3().text_size(px(13.0)))
+                .when(!big, |d| d.min_w(px(80.0)).px_3().text_size(T_MD))
                 .border_1()
                 .when(on, |d| d.bg(Hsla { a: 0.14, ..c.accent }).border_color(Hsla { a: 0.4, ..c.accent }).text_color(c.fg))
                 .when(!on, |d| d.bg(c.raised).border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
@@ -1183,7 +1184,7 @@ impl Root {
             for (id, name) in other_agents {
                 row = row.child(harness_btn(id, name, false, cx));
             }
-            let more = (missing > 0).then(|| div().id("welcome-more-agents").flex().items_center().text_size(px(12.0)).text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.fg))
+            let more = (missing > 0).then(|| div().id("welcome-more-agents").flex().items_center().text_size(T_SM).text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.fg))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.execute(Command::Settings(Some("agents".into())), window, cx);
                     this.scroll_settings_to_install(cx);
@@ -1201,8 +1202,8 @@ impl Root {
             .child(
                 div().w(px(620.0)).max_w(relative(0.92)).flex().flex_col().items_center().gap_5()
                     .child(div().flex().flex_col().items_center().gap_1()
-                        .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(welcome_heading(&target, &target_name)))
-                        .child(div().text_size(px(13.0)).text_color(c.muted).child(welcome_blurb(&target))))
+                        .child(div().text_size(T_XL).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(welcome_heading(&target, &target_name)))
+                        .child(div().text_size(T_MD).text_color(c.muted).child(welcome_blurb(&target))))
                     .child(task)
                     .child(div().flex().flex_col().items_center().gap_3().w_full().children(picks).children(others)),
             )

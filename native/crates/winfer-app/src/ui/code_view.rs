@@ -2,6 +2,7 @@
 //! (port of `features/code/CodePane.tsx`, `Transcript.tsx` and `Composer.tsx`).
 //! Panels that open over the transcript live in `code_sheets.rs`.
 
+use crate::theme::{T_MD, T_SM, T_XS};
 use crate::code::bg_note::BgNote;
 use crate::code::commands::{self, Effect};
 use crate::code::names::{backend_of, model_name};
@@ -1283,7 +1284,7 @@ impl CodeView {
     fn render_sub_header(view: &Entity<CodeView>, crumb: SubCrumb, c: Colors) -> AnyElement {
         let back = crumb.parent.as_ref().map_or_else(|| "Main".to_string(), |(_, name)| name.clone());
         let target = view.clone();
-        div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().h(px(34.0)).border_b_1().border_color(c.border).text_size(px(12.0))
+        div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().h(px(34.0)).border_b_1().border_color(c.border).text_size(T_SM)
             .child(
                 div().id("cw-sub-back").debug_selector(|| "cw-sub-back".to_string()).flex_shrink_0().max_w(relative(0.35)).flex().items_center().gap_1().px_1p5().h(px(22.0)).rounded_md().cursor_pointer().text_color(c.muted)
                     .hover(move |d| d.text_color(c.fg))
@@ -1897,7 +1898,7 @@ fn dock_inset(el: impl IntoElement, tight: bool) -> Div {
 
 pub(super) fn pill(c: Colors, id: impl Into<ElementId>, icon: Option<AnyElement>, label: Option<SharedString>, h: f32) -> Stateful<Div> {
     let icon_only = label.is_none();
-    let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded_lg().text_size(px(12.0)).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
+    let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded_lg().text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
     d = if icon_only { d.px_1p5() } else { d.gap_1p5().px_2() };
     if let Some(i) = icon {
         d = d.child(i);
@@ -2261,7 +2262,7 @@ pub(crate) fn nebula_send(c: Colors, stop: bool, ready: bool, animate: bool, ico
     let live = ready || stop;
     let light = c.light;
     let kind = if stop { Kind::Stop } else if ready { Kind::Ready } else { Kind::Idle };
-    let glow = if stop { theme::hex("#fb7185") } else if light { theme::hex("#818cf8") } else { theme::hex("#a855f7") };
+    let glow = if stop { theme::hex(theme::brand::FX_ROSE) } else if light { theme::hex(theme::brand::FX_PERIWINKLE) } else { theme::hex(theme::brand::FX_VIOLET) };
     let mut shadows = vec![BoxShadow {
         color: alpha(gpui_kit::white(), if light { if live { 0.35 } else { 0.6 } } else if live { 0.14 } else { 0.05 }),
         offset: point(px(0.0), px(1.0)),
@@ -2343,8 +2344,8 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
         .child(div().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(alpha(tint, 0.14)).child(Icon::new(tool_icon(name)).size(px(13.0)).text_color(tint)))
         .child(div().flex_shrink_0().text_size(env.small()).text_color(c.fg).child(name.to_string()))
         .child(div().flex_1().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(11.5 * env.scale)).text_color(c.muted).child(crate::code::tool_summary::display_title(name, input, title)))
-        .when_some(counts, |d, (a, r)| d.child(div().flex().flex_shrink_0().gap_1().text_size(px(11.0)).font_family(env.mono.clone()).child(div().text_color(c.success).child(format!("+{a}"))).child(div().text_color(c.danger).child(format!("−{r}")))))
-        .when_some(right, |d, r| d.child(div().flex_shrink_0().text_size(px(11.0)).text_color(c.subtle).child(r)))
+        .when_some(counts, |d, (a, r)| d.child(div().flex().flex_shrink_0().gap_1().text_size(T_XS).font_family(env.mono.clone()).child(div().text_color(c.success).child(format!("+{a}"))).child(div().text_color(c.danger).child(format!("−{r}")))))
+        .when_some(right, |d, r| d.child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(r)))
         .child(div().w(px(14.0)).flex_shrink_0().flex().items_center().justify_center().child(status))
         .child(toggle_chevron(key, open, toggled, c.subtle));
     let mut card = div().w_full().rounded_xl().overflow_hidden().child(head);
@@ -3042,8 +3043,8 @@ fn render_space_sky(c: Colors, now: u64) -> AnyElement {
             let sky = super::nebula::sky_backdrop_render(light, c.accent);
             let _ = window.paint_image(bounds, sky_image_bounds(bounds), Corners::all(px(16.0)), sky, 0, false);
             let white_star = hsla(0.0, 0.0, 1.0, 1.0);
-            let cool_star = crate::theme::hex("#b9c8ff");
-            let warm_star = crate::theme::hex("#ffe2b8");
+            let cool_star = crate::theme::hex(crate::theme::brand::FX_STAR_COOL);
+            let warm_star = crate::theme::hex(crate::theme::brand::FX_STAR_WARM);
 
             // Three depths: far dust (110), mid stars (42), near bright stars with glint (7).
             let layers: [(u32, u32, f32, f32, f32, f32, bool); 3] = [
@@ -3284,7 +3285,7 @@ impl CodeView {
         );
 
         let hint = lay.show_hint.then(|| {
-            rise(div().text_center().text_size(px(11.0)).child("Type a message below, or / for commands and @ for files"), "wl-hint", 560, 4.0)
+            rise(div().text_center().text_size(T_XS).child("Type a message below, or / for commands and @ for files"), "wl-hint", 560, 4.0)
         });
 
         div()
@@ -3328,7 +3329,7 @@ impl CodeView {
                 .child(div().flex_1().whitespace_normal().child(t.content.clone())));
         }
         let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
-        let head = div().id("cw-plan-head").flex().items_center().gap_2().h(px(34.0)).px_3().cursor_pointer().text_size(px(12.0)).text_color(c.muted)
+        let head = div().id("cw-plan-head").flex().items_center().gap_2().h(px(34.0)).px_3().cursor_pointer().text_size(T_SM).text_color(c.muted)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle("plan", open, cx)))
             .child(Icon::new(IconName::ListTodo).size(px(13.0)).text_color(c.accent))
             .child(div().text_color(c.fg).child("Plan"))
@@ -3360,7 +3361,7 @@ impl CodeView {
             .tooltip(tip(if st.paused_until.is_some() { "Stop waiting and drop the queued messages (Esc)" } else { "Drop the queued messages (Esc)" }))
             .on_click(cx.listener(|this, _, _, cx| this.send(Cmd::Interrupt, cx)))
             .child(if st.paused_until.is_some() { "Stop waiting" } else { "Drop queue" });
-        let row = div().flex().items_center().gap_2().h(px(34.0)).px_3().text_size(px(12.0)).text_color(c.muted)
+        let row = div().flex().items_center().gap_2().h(px(34.0)).px_3().text_size(T_SM).text_color(c.muted)
             .child(Icon::new(IconName::Clock).size(px(13.0)).text_color(c.warning))
             .child(div().text_color(c.fg).child(title))
             .child(div().flex_1().min_w_0().truncate().text_color(c.subtle).child(info))
@@ -3420,7 +3421,7 @@ impl CodeView {
                 .border_1()
                 .border_color(c.edge)
                 .bg(c.hover)
-                .text_size(px(11.0))
+                .text_size(T_XS)
                 .text_color(c.fg)
                 .cursor_pointer()
                 .hover(move |d| d.border_color(c.accent).text_color(c.accent))
@@ -3464,7 +3465,7 @@ impl CodeView {
                             this.model.update(cx, |m, cx| { m.state.open_task_log(&id); m.flush(cx); cx.notify(); });
                         }))
                         .child(Icon::new(IconName::MessageSquareText).size(px(11.0)).text_color(c.accent))
-                        .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.0)).text_color(c.muted).child(last_post)),
+                        .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.muted).child(last_post)),
                 );
             }
         }
@@ -3541,7 +3542,7 @@ impl CodeView {
         let mut body = div().flex().flex_col().gap_2();
         let actions;
         if a.questions.is_empty() {
-            body = body.child(div().rounded_lg().bg(c.app).border_1().border_color(c.edge).px_3().py_2().font_family(mono.clone()).text_size(px(12.0)).text_color(c.fg).whitespace_normal().child(a.title.clone()));
+            body = body.child(div().rounded_lg().bg(c.app).border_1().border_color(c.edge).px_3().py_2().font_family(mono.clone()).text_size(T_SM).text_color(c.fg).whitespace_normal().child(a.title.clone()));
             if !a.detail.trim().is_empty() && a.detail != a.title {
                 body = body.child(div().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).max_h(px(140.0)).overflow_hidden().whitespace_normal().child(a.detail.clone()));
             }
@@ -3573,9 +3574,9 @@ impl CodeView {
                             cx.notify();
                         }))
                         .child(o.label.clone())
-                        .when(!o.description.is_empty(), |d| d.child(div().min_w_0().whitespace_normal().text_size(px(11.0)).text_color(c.subtle).child(o.description.clone()))));
+                        .when(!o.description.is_empty(), |d| d.child(div().min_w_0().whitespace_normal().text_size(T_XS).text_color(c.subtle).child(o.description.clone()))));
                 }
-                body = body.child(div().flex().flex_col().gap_1p5().child(div().text_size(px(10.5)).text_color(c.subtle).child(q.header.to_uppercase())).child(div().text_size(px(13.0)).text_color(c.fg).whitespace_normal().child(q.question.clone())).child(options));
+                body = body.child(div().flex().flex_col().gap_1p5().child(div().text_size(px(10.5)).text_color(c.subtle).child(q.header.to_uppercase())).child(div().text_size(T_MD).text_color(c.fg).whitespace_normal().child(q.question.clone())).child(options));
             }
             let ready = a.questions.iter().enumerate().all(|(i, _)| picks.get(i).is_some_and(|p| !p.is_empty()));
             let (aid, qs) = (a.id.clone(), a.questions.clone());
@@ -3590,7 +3591,7 @@ impl CodeView {
                         this.send(Cmd::Answer { id, answers }, cx);
                     }))
                     .child("Answer"))
-                .child(div().text_size(px(11.0)).text_color(c.subtle).child("or type an answer below"));
+                .child(div().text_size(T_XS).text_color(c.subtle).child("or type an answer below"));
         }
         // Keep the card compact: content scrolls within a height cap tied to the pane, actions stay pinned.
         let cap = (self.pane_size.height / px(1.0) * 0.4).clamp(120.0, 320.0);
@@ -3794,7 +3795,7 @@ impl CodeView {
         };
         let effort_btn = div().relative().flex_shrink_0().children(effort_pop).child({
             let (glyph, label) = if ultra_on {
-                let bolt_tint = if c.light { theme::hex("#7c3aed") } else { theme::hex("#7dd3fc") };
+                let bolt_tint = if c.light { theme::hex(theme::brand::FX_PURPLE) } else { theme::hex(theme::brand::FX_SKY) };
                 let lbl = lay.show_labels.then(|| {
                     if model_backend == Some("codex") || effort == "default" {
                         SharedString::from("Ultracode")
@@ -3839,10 +3840,10 @@ impl CodeView {
             .flex_col()
             .debug_selector(|| "cw-composer-card".to_string())
             .bg(c.raised)
-            .border_color(if ultra_on { alpha(theme::hex("#a855f7"), if c.light { 0.30 } else { 0.34 }) } else { c.edge })
+            .border_color(if ultra_on { alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.30 } else { 0.34 }) } else { c.edge })
             .shadow(if ultra_on {
                 vec![
-                    gpui::BoxShadow { color: alpha(theme::hex("#a855f7"), if c.light { 0.12 } else { 0.20 }), offset: gpui::point(px(0.0), px(0.0)), blur_radius: px(20.0), spread_radius: px(-2.0), inset: false },
+                    gpui::BoxShadow { color: alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.12 } else { 0.20 }), offset: gpui::point(px(0.0), px(0.0)), blur_radius: px(20.0), spread_radius: px(-2.0), inset: false },
                     gpui::BoxShadow { color: hsla(0.0, 0.0, 0.0, if c.light { 0.14 } else { 0.55 }), offset: gpui::point(px(0.0), px(8.0)), blur_radius: px(24.0), spread_radius: px(-2.0), inset: false },
                 ]
             } else {
@@ -4062,7 +4063,7 @@ impl CodeView {
                 .child(model_btn)
                 .children(fast_btn)
                 .child(effort_btn)
-                .when(lay.show_branch, |d| d.when_some(branch, |d, b| d.child(div().id("cw-branch").h(px(pill_h)).max_w(px(160.0)).flex().items_center().gap_1p5().px_2().rounded_lg().text_size(px(12.0)).text_color(c.subtle)
+                .when(lay.show_branch, |d| d.when_some(branch, |d, b| d.child(div().id("cw-branch").h(px(pill_h)).max_w(px(160.0)).flex().items_center().gap_1p5().px_2().rounded_lg().text_size(T_SM).text_color(c.subtle)
                     .tooltip(tip(format!("Branch {b}")))
                     .child(Icon::new(IconName::GitBranch).size(px(13.0)).flex_shrink_0())
                     .child(div().min_w_0().truncate().child(b)))))
@@ -4079,7 +4080,7 @@ impl CodeView {
                     }
                     let usage_tip = tip_parts.join("\n");
                     d.child(
-                        div().id("cw-usage").h(px(pill_h)).flex_shrink_0().flex().items_center().gap_1p5().px(px(if lay.show_labels { 8.0 } else { 5.0 })).mr_0p5().rounded_lg().cursor_pointer().text_size(px(11.0)).text_color(c.subtle).hover(move |d| d.bg(c.hover))
+                        div().id("cw-usage").h(px(pill_h)).flex_shrink_0().flex().items_center().gap_1p5().px(px(if lay.show_labels { 8.0 } else { 5.0 })).mr_0p5().rounded_lg().cursor_pointer().text_size(T_XS).text_color(c.subtle).hover(move |d| d.bg(c.hover))
                             .tooltip(tip(usage_tip))
                             .on_click(open(Sheet::Usage))
                             .when(has_done_metrics && lay.show_token_metrics, |d| {
@@ -4202,7 +4203,7 @@ impl Render for CodeView {
                     let (view, c) = (list_env.view.clone(), list_env.c);
                     let label = format!("Load more… ({hidden} older hidden)");
                     return div().w_full().flex().justify_center().pt_4().pb_2().child(
-                        div().id("cw-load-more").h(px(28.0)).px_3().flex().items_center().rounded_full().cursor_pointer().border_1().border_color(c.border).bg(c.raised).text_size(px(12.0)).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg))
+                        div().id("cw-load-more").h(px(28.0)).px_3().flex().items_center().rounded_full().cursor_pointer().border_1().border_color(c.border).bg(c.raised).text_size(T_SM).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, _, cx| { let _ = view.update(cx, |v, cx| v.load_more(cx)); })
                             .child(label),
@@ -4247,7 +4248,7 @@ impl Render for CodeView {
                     .bg(c.raised)
                     .border_1()
                     .border_color(c.border)
-                    .shadow(vec![BoxShadow { color: alpha(black(), if c.light { 0.12 } else { 0.4 }), offset: point(px(0.0), px(6.0)), blur_radius: px(18.0), spread_radius: px(0.0), inset: false }])
+                    .shadow(vec![BoxShadow { color: c.shadow, offset: point(px(0.0), px(6.0)), blur_radius: px(18.0), spread_radius: px(0.0), inset: false }])
                     .hover(move |d| d.bg(c.hover))
                     .tooltip(tip("Jump to latest"))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4484,7 +4485,7 @@ impl Render for CodeView {
                     .children(agent_tree.filter(|_| in_main))
                     .children(limit_wait.filter(|_| in_main))
                     .children(approval_cards)
-                    .when(more_approvals > 0, |d| d.child(col(div().pb_2().px_1().text_size(px(11.0)).text_color(c.subtle).child(format!("{more_approvals} more waiting")))))
+                    .when(more_approvals > 0, |d| d.child(col(div().pb_2().px_1().text_size(T_XS).text_color(c.subtle).child(format!("{more_approvals} more waiting")))))
                     .children(exited_note)
                     .children(popup.filter(|_| in_main))
                     .children(dictating.filter(|_| in_main))

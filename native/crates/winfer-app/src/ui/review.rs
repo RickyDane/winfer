@@ -1,5 +1,6 @@
 //! Review inbox, merge queue and history (port of `features/review` and `features/history`).
 
+use crate::theme::{R_MD, R_SM, T_LG, T_MD, T_SM, T_XS};
 use super::commands::{Command, PaneRef, worktree_info};
 use super::*;
 use crate::model::{Overlay, WorktreeInfo};
@@ -791,7 +792,7 @@ impl Root {
             Some(r) => self.render_review_card(r, conflicts.as_ref(), c, mono.clone(), cx).into_any_element(),
             None => div().size_full().flex().flex_col().items_center().justify_center().gap_1p5().text_color(c.subtle)
                 .child(Icon::new(IconName::Inbox).size(px(24.0)))
-                .child(div().text_size(px(13.0)).text_color(c.fg).child("Nothing to review"))
+                .child(div().text_size(T_MD).text_color(c.fg).child("Nothing to review"))
                 .child(div().text_xs().child("When an agent finishes, its work shows up here to merge or send back."))
                 .into_any_element(),
         };
@@ -847,8 +848,8 @@ impl Root {
                         .child(
                             div().flex().items_center().gap_3().px_5().py_3()
                                 .child(Icon::new(IconName::Inbox).size(px(15.0)).text_color(c.accent))
-                                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Review"))
-                                .child(div().flex_1().text_size(px(12.0)).text_color(c.subtle).child(match open.len() { 0 => String::new(), 1 => "1 task finished".into(), n => format!("{n} tasks finished") }))
+                                .child(div().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Review"))
+                                .child(div().flex_1().text_size(T_SM).text_color(c.subtle).child(match open.len() { 0 => String::new(), 1 => "1 task finished".into(), n => format!("{n} tasks finished") }))
                                 .child(
                                     div().id("queue-tests").flex().items_center().gap_1p5().text_xs().text_color(c.muted).cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| { this.review.queue_tests = !this.review.queue_tests; cx.notify(); }))
@@ -921,7 +922,7 @@ impl Root {
             header = header.child(div().text_color(c.subtle).child(format!("{} files", stats.files.len()))).child(div().text_color(c.success).child(format!("+{}", stats.adds))).child(div().text_color(c.danger).child(format!("−{}", stats.dels)));
         }
         let summary: Div = match &r.summary {
-            Load::Done(t) => div().text_size(px(13.0)).text_color(c.fg).child(t.clone()),
+            Load::Done(t) => div().text_size(T_MD).text_color(c.fg).child(t.clone()),
             Load::Loading | Load::Idle => div().text_xs().text_color(c.subtle).child("Summarizing…"),
             Load::Error(e) => div().text_xs().text_color(c.danger).child(format!("Couldn't summarize: {e}")),
             Load::Off => div().text_xs().text_color(c.muted).font_family(mono.clone()).child(r.last_output.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
@@ -950,7 +951,7 @@ impl Root {
         let reply = self.review.replies.get(&r.id).cloned();
         let reply_id = r.id.clone();
         let can_reply = remote || pane.is_some();
-        let section = |label: &'static str| div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(label.to_uppercase());
+        let section = |label: &'static str| div().text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(label.to_uppercase());
         div().flex().flex_col().gap_4()
             .child(header)
             .when_some(r.prompt.clone(), |d, p| d.child(div().flex().flex_col().gap_1().child(section("Task")).child(div().text_size(px(12.5)).text_color(c.muted).child(p))))
@@ -1083,7 +1084,7 @@ impl Root {
                     totals = (totals.0 + 1, totals.1 + files, totals.2 + r["adds"].as_u64().unwrap_or(0), totals.3 + r["dels"].as_u64().unwrap_or(0));
                     let day = day_label(r["mergedAt"].as_f64().unwrap_or(0.0));
                     if last_day.as_ref() != Some(&day) {
-                        list = list.child(div().px_3().pt_3().pb_1().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(day.to_uppercase()));
+                        list = list.child(div().px_3().pt_3().pb_1().text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(day.to_uppercase()));
                         last_day = Some(day);
                     }
                     let id = r["id"].as_str().unwrap_or_default().to_string();
@@ -1098,7 +1099,7 @@ impl Root {
                             .when_some(r["summary"].as_str().map(str::to_string), |d, t| d.child(div().text_color(c.fg).child(t)))
                             .when_some(r["task"].as_str().map(str::to_string), |d, t| d.child(div().child(format!("Task: {t}"))))
                             .when_some(r["tests"].as_str().map(str::to_string), |d, t| d.child(div().child(format!("Tests: {t}"))))
-                            .child(div().font_family(mono.clone()).text_size(px(11.0)).child(r["files"].as_array().map_or(String::new(), |f| f.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("  "))))
+                            .child(div().font_family(mono.clone()).text_size(T_XS).child(r["files"].as_array().map_or(String::new(), |f| f.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("  "))))
                             .when(machine.is_none(), |d| d.child(small_button(c, SharedString::from(format!("history-del-{id}")), "Delete").on_click(cx.listener(move |this, _, _, cx| {
                                 let target = delete.clone();
                                 let _ = store::history_delete(backend::app().state(), target);
@@ -1117,9 +1118,9 @@ impl Root {
                             .child(div().flex().items_center().gap_2p5()
                                 .child(div().size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(Hsla { a: 0.12, ..c.success }).text_color(c.success).child(Icon::new(IconName::GitMerge).size(px(13.0))))
                                 .child(div().flex_1().min_w_0().flex().flex_col()
-                                    .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(c.fg).truncate().child(r["title"].as_str().unwrap_or_default().to_string()))
-                                    .child(div().font_family(mono.clone()).text_size(px(11.0)).text_color(c.subtle).truncate().child(meta)))
-                                .child(div().flex().flex_shrink_0().items_center().gap_1p5().text_size(px(11.0))
+                                    .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).truncate().child(r["title"].as_str().unwrap_or_default().to_string()))
+                                    .child(div().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).truncate().child(meta)))
+                                .child(div().flex().flex_shrink_0().items_center().gap_1p5().text_size(T_XS)
                                     .child(div().text_color(c.subtle).child(format!("{files} files")))
                                     .child(div().text_color(c.success).child(format!("+{adds}")))
                                     .child(div().text_color(c.danger).child(format!("−{dels}")))
@@ -1135,10 +1136,10 @@ impl Root {
         let stat = |label: &'static str, value: String, color: Hsla| {
             div().flex_1().flex().flex_col().gap_0p5().p_2p5().rounded_lg().border_1().border_color(c.edge).bg(c.panel)
                 .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(value))
-                .child(div().text_size(px(11.0)).text_color(c.subtle).child(label))
+                .child(div().text_size(T_XS).text_color(c.subtle).child(label))
         };
         let scope = |id: &'static str, label: &'static str, on: bool, this: bool, cx: &mut Context<Self>| {
-            div().id(id).h(px(24.0)).px_2p5().flex().items_center().rounded(px(6.0)).text_size(px(12.0)).cursor_pointer()
+            div().id(id).h(px(24.0)).px_2p5().flex().items_center().rounded(R_SM).text_size(T_SM).cursor_pointer()
                 .text_color(if on { c.fg } else { c.muted }).when(on, |d| d.bg(c.active)).hover(move |d| d.text_color(c.fg))
                 .on_click(cx.listener(move |this_root, _, _, cx| {
                     if let Some(ui) = this_root.history.as_mut() {
@@ -1159,14 +1160,14 @@ impl Root {
                         .child(div().flex().flex_col().gap_3().px_5().pt_4().pb_3()
                             .child(div().flex().items_center().gap_2()
                                 .child(Icon::new(IconName::Clock).size(px(15.0)).text_color(c.accent))
-                                .child(div().flex_1().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("History"))
-                                .child(div().flex().gap_0p5().p(px(2.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(c.app)
+                                .child(div().flex_1().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("History"))
+                                .child(div().flex().gap_0p5().p(px(2.0)).rounded(R_MD).border_1().border_color(c.edge).bg(c.app)
                                     .child(scope("history-this", "This workspace", this_workspace, true, cx))
                                     .child(scope("history-all", "All workspaces", !this_workspace && machine.is_none(), false, cx))
                                     // Paired servers' merges (their merge queues run there).
                                     .children(servers.into_iter().map(|(peer, name)| {
                                         let on = machine.as_deref() == Some(peer.as_str());
-                                        div().id(SharedString::from(format!("history-server-{peer}"))).h(px(24.0)).px_2p5().flex().items_center().gap_1().rounded(px(6.0)).text_size(px(12.0)).cursor_pointer()
+                                        div().id(SharedString::from(format!("history-server-{peer}"))).h(px(24.0)).px_2p5().flex().items_center().gap_1().rounded(R_SM).text_size(T_SM).cursor_pointer()
                                             .text_color(if on { c.fg } else { c.muted }).when(on, |d| d.bg(c.active)).hover(move |d| d.text_color(c.fg))
                                             .on_click(cx.listener(move |this_root, _, _, cx| {
                                                 if let Some(ui) = this_root.history.as_mut() {

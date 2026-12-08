@@ -2,6 +2,7 @@
 //! docs/mobile/protocol.md), their sessions as threads, requests to them and notifications.
 //! The host side is the mobile bridge itself (`mobile.rs`): peers are devices `connect:<peer>`.
 
+use crate::theme::{R_MD, T_SM};
 use super::commands::{Command, PaneRef};
 use super::menu::MenuItem;
 use gpui_kit::component::tooltip::Tooltip;
@@ -2260,8 +2261,8 @@ impl Root {
         let ready = up && mirror.is_some_and(|m| m.loaded);
         let tip = format!("{name}\n{link}{}", health.map_or(String::new(), |h| format!("\n{h}")));
         Some(
-            div().id("machine-strip").flex().items_center().gap_2().mx_1().mb_1().px_2().h(px(30.0)).rounded(px(8.0)).border_1().border_color(c.edge).bg(super::sidebar::card_bg(c))
-                .text_size(px(12.0)).text_color(if up { c.fg } else { c.muted })
+            div().id("machine-strip").flex().items_center().gap_2().mx_1().mb_1().px_2().h(px(30.0)).rounded(R_MD).border_1().border_color(c.edge).bg(super::sidebar::card_bg(c))
+                .text_size(T_SM).text_color(if up { c.fg } else { c.muted })
                 .when(ready, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
