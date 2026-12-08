@@ -2,7 +2,8 @@
 //! breadcrumb navigation ("workspace / Thread title / Sub-thread name", the title going back to Main),
 //! and inline quick-answer / Approve routing.
 
-use crate::theme::{R_SM, T_MD, T_SM, T_XS};
+use crate::theme::{H_CHIP, R_SM, T_MD, T_SM, T_XS};
+use crate::ui::kit;
 use super::answer::Via;
 use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
@@ -1283,45 +1284,38 @@ impl Root {
             .children(step.map(|s| div().max_w(px(200.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
             .children(bg_chip)
             .children(machine_label.as_deref().map(|m| machine_chip(m, c)))
+            // Remote worktrees report no line counts here: a plain text button opens their changes.
             .when_some(remote_diff_btn, |d, target| {
                 d.child(
-                    ghost("thread-hdr-remote-diff")
-                        .border_1()
-                        .border_color(c.edge)
-                        .bg(c.raised)
+                    kit::button(c, "thread-hdr-remote-diff", kit::Look::Line)
+                        .h(H_CHIP)
+                        .px(px(9.0))
+                        .text_size(T_XS)
                         .tooltip(|window, cx| Tooltip::new("Show remote worktree changes").build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.execute(Command::ShowChanges(PaneRef::Id(target.clone())), window, cx);
                         }))
-                        .child(Icon::new(IconName::GitBranch).size(px(11.5)).text_color(c.muted))
                         .child("Changes"),
                 )
             })
+            // Only "+N −M": no icon, no label (mockup `.btn.line.dstat`).
             .when_some(diff_stat.filter(|d| d.adds > 0 || d.dels > 0), |d, stats| {
                 let target = diff_pane_id.clone();
                 d.child(
-                    div()
-                        .id("thread-hdr-diff")
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .h(px(24.0))
-                        .px_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(c.edge)
-                        .bg(c.raised)
+                    kit::button(c, "thread-hdr-diff", kit::Look::Line)
+                        .h(H_CHIP)
+                        .px(px(9.0))
                         .font_family(mono.clone())
                         .text_size(T_XS)
-                        .when(target.is_some(), |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
-                        .tooltip(|window, cx| Tooltip::new("Show worktree changes").build(window, cx))
+                        .when(target.is_none(), |d| d.cursor_default())
+                        .tooltip(|window, cx| Tooltip::new("Show changes").build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(pid) = target.clone() {
                                 this.execute(Command::ShowChanges(PaneRef::Id(pid)), window, cx);
                             }
                         }))
                         .child(div().text_color(c.success).child(format!("+{}", stats.adds)))
-                        .child(div().text_color(c.danger).child(format!("-{}", stats.dels))),
+                        .child(div().text_color(c.danger).child(format!("\u{2212}{}", stats.dels))),
                 )
             })
             .children(sub_crumb.as_ref().map(|(v, s)| crate::ui::code_view::sub_status(v, s, c)))
