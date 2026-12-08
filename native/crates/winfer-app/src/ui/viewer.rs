@@ -2,7 +2,7 @@
 //! text files with line numbers, with live reload, editing and review comments
 //! (port of `src/features/viewer/ViewerPanel.tsx`, `viewer.ts`, `projects.ts` and `comments.ts`).
 
-use crate::theme::{T_SM, T_XS};
+use crate::theme::{R_MD, R_SM, SP_2, SP_3, SP_4, SP_6, T_SM, T_XS};
 use crate::backend;
 use crate::model::{AppState, Workspace};
 use crate::terminal::SESSIONS;
@@ -1639,7 +1639,7 @@ impl ViewerPanel {
         let reveal = actual_path.to_string();
         let open_in = actual_path.to_string();
         let is_remote = remote_peer.is_some();
-        let row = div().flex().items_center().gap_1().px_2().py_1()
+        let row = div().flex().items_center().gap(SP_2).px(SP_4).h(px(42.0)).flex_shrink_0().bg(c.raised).border_b_1().border_color(c.edge)
             .when_some(remote_label, |d, machine| {
                 d.child(
                     div()
@@ -1745,14 +1745,15 @@ impl Render for ViewerPanel {
             }
             top = top.child(projects);
         }
-        let mut tabs = div().flex().items_center().gap_1().px_2().py_1();
+        // The browser's tab strip: the active file's tab merges into the bar below it.
+        let mut tabs = div().flex().items_end().h(px(38.0)).flex_shrink_0().px(SP_3);
         for path in current.as_ref().map_or_else(Vec::new, |g| g.docs.clone()) {
             let is_active = !browsing && active.as_ref() == Some(&path);
             let label = tab_label(&path, &docs);
             let (select, close, middle) = (path.clone(), path.clone(), path.clone());
             tabs = tabs.child(
-                div().id(SharedString::from(format!("doc-{path}"))).flex().items_center().gap_1p5().max_w(px(180.0)).rounded_md().px_2().py_1().text_xs().cursor_pointer()
-                    .text_color(if is_active { c.fg } else { c.muted }).when(is_active, |d| d.bg(c.active)).hover(move |d| d.bg(c.hover))
+                div().id(SharedString::from(format!("doc-{path}"))).flex().items_center().gap(SP_4).max_w(px(200.0)).h(px(32.0)).rounded_tl(R_MD).rounded_tr(R_MD).pl(SP_6).pr(SP_4).text_size(T_SM).cursor_pointer()
+                    .text_color(if is_active { c.fg } else { c.muted }).when(is_active, |d| d.bg(c.raised)).when(!is_active, |d| d.hover(move |d| d.bg(c.hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.remote_browser = None;
                         let path = select.clone();
@@ -1773,7 +1774,7 @@ impl Render for ViewerPanel {
         }
         tabs = tabs.child(div().flex_1())
             .child(
-                div().id("viewer-browse").rounded_sm().p_1().cursor_pointer()
+                div().id("viewer-browse").mb(SP_3).rounded(R_SM).p_1().cursor_pointer()
                     .text_color(if browsing { c.accent } else { c.subtle })
                     .when(browsing, |d| d.bg(Hsla { a: 0.15, ..c.accent }))
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
@@ -1788,7 +1789,7 @@ impl Render for ViewerPanel {
                     .child(Icon::new(IconName::Folder).size(px(13.0))),
             )
             .child(
-                div().id("viewer-pick").rounded_sm().p_1().cursor_pointer().hover(move |d| d.bg(c.hover))
+                div().id("viewer-pick").mb(SP_3).rounded(R_SM).p_1().cursor_pointer().hover(move |d| d.bg(c.hover))
                     .tooltip(|window, cx| Tooltip::new("Open local file").build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
                     .child(Icon::new(IconName::FolderOpen).size(px(13.0)).text_color(c.subtle)),

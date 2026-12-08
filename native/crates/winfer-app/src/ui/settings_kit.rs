@@ -159,7 +159,7 @@ pub(super) fn checkbox(c: Colors, on: bool) -> Div {
 
 /// A rounded card without a header.
 pub(super) fn panel(c: Colors) -> Div {
-    div().flex().flex_col().rounded(px(10.0)).border_1().border_color(c.edge).bg(c.panel)
+    div().flex().flex_col().rounded(R_MD).border_1().border_color(c.edge).bg(c.raised)
 }
 
 pub(super) fn kbd(c: Colors, mono: &SharedString, text: &str) -> Div {

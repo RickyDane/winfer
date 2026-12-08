@@ -1,6 +1,6 @@
 //! The settings window (port of `src/features/settings/SettingsModal.tsx`).
 
-use crate::theme::{R_MD, R_SM, T_LG, T_MD, T_SM, T_XS};
+use crate::theme::{H_BTN, ICON, ICON_SM, R_MD, R_SM, SP_4, SP_5, SP_6, SP_7, T_LG, T_MD, T_SM, T_XS};
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
 use super::settings_kit::{panel, section};
 use super::*;
@@ -178,15 +178,15 @@ pub(super) fn card(c: Colors, title: &str, description: Option<&str>) -> Div {
 /// A card whose title carries a reset mark (see [`Root::reset_mark`]).
 pub(super) fn card_marked(c: Colors, title: &str, description: Option<&str>, mark: Option<AnyElement>) -> Div {
     let header = div()
-        .px_4()
-        .pt_3()
-        .pb_2()
+        .px(SP_7)
+        .pt(SP_6)
+        .pb(SP_4)
         .flex()
         .flex_col()
         .gap_0p5()
-        .child(div().flex().items_center().gap_2().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title.to_string()).children(mark))
+        .child(div().flex().items_center().gap_2().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title.to_string()).children(mark))
         .when_some(description.map(str::to_string), |d, t| d.child(div().text_xs().text_color(c.subtle).child(t)));
-    div().flex().flex_col().rounded(px(10.0)).border_1().border_color(c.edge).bg(c.panel).child(header)
+    div().flex().flex_col().rounded(R_MD).border_1().border_color(c.edge).bg(c.raised).child(header)
 }
 
 pub(super) fn row(c: Colors, label: impl Into<SharedString>, hint: Option<String>, control: impl IntoElement) -> Div {
@@ -198,12 +198,13 @@ pub(super) fn row_marked(c: Colors, label: impl Into<SharedString>, mark: Option
     div()
         .flex()
         .items_center()
-        .gap_6()
-        .px_4()
-        .py_3()
+        .gap(px(16.0))
+        .min_h(px(52.0))
+        .px(SP_7)
+        .py(SP_4)
         .child(
-            div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(div().flex().items_center().gap_2().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.into()).children(mark))
-                .when_some(hint, |d, t| d.child(div().text_xs().text_color(c.subtle).child(t))),
+            div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(div().flex().items_center().gap_2().text_size(T_MD).text_color(c.fg).child(label.into()).children(mark))
+                .when_some(hint, |d, t| d.child(div().text_size(T_SM).text_color(c.subtle).child(t))),
         )
         .child(div().flex().items_center().gap_2().flex_shrink_0().child(control))
 }
@@ -808,7 +809,7 @@ impl Root {
         // Navigation: search on top, then the pages in their groups.
         let mut list = div().id("settings-nav").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().px_2().pb_2();
         for (g, pages) in GROUPS {
-            list = list.child(div().px_2p5().pt_3().pb_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(g.to_uppercase()));
+            list = list.child(div().px_2p5().pt_3().pb_1().text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(g.to_string()));
             for (pid, plabel, picon, _) in pages.iter().copied() {
                 let selected = !searching && pid == id;
                 let matches = hits.iter().filter(|h| h.0 == pid).count();
@@ -816,13 +817,13 @@ impl Root {
                 let updating_active = pid == "updates" && (self.updates.is_installing() || self.updates.is_checking());
                 let dot = (pid == "updates" && self.updates.available.is_some()) || updating_active || changed_here > 0;
                 list = list.child(
-                    div().id(pid).h(px(30.0)).flex_shrink_0().flex().items_center().gap_2p5().rounded_md().px_2p5().text_size(T_MD).cursor_pointer()
+                    div().id(pid).h(H_BTN).flex_shrink_0().flex().items_center().gap(SP_5).rounded(R_MD).border_1().border_color(gpui_kit::transparent_black()).px(SP_5).text_size(T_MD).cursor_pointer()
                         .text_color(if selected { c.fg } else { c.muted })
-                        .when(selected, |d| d.bg(Hsla { a: 0.14, ..c.accent }))
+                        .when(selected, |d| d.bg(c.raised).border_color(c.edge))
                         .when(searching && matches == 0, |d| d.opacity(0.35))
-                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                        .when(!selected, |d| d.hover(move |d| d.bg(c.hover).text_color(c.fg)))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_settings_page(pid, window, cx)))
-                        .child(Icon::new(picon).size(px(15.0)).when(selected, |i| i.text_color(c.accent)))
+                        .child(Icon::new(picon).size(ICON_SM))
                         .child(div().flex_1().truncate().child(plabel))
                         .when(searching && matches > 0, |d| d.child(div().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(matches.to_string())))
                         .when(dot && !searching, |d| {
@@ -877,7 +878,7 @@ impl Root {
             });
         // GPUI clips children to the window's rectangle, not its rounded shape, so the nav rounds its
         // own left corners (the window's radius less its border).
-        let nav = div().w(px(232.0)).flex_shrink_0().flex().flex_col().rounded_tl(px(13.0)).rounded_bl(px(13.0)).bg(c.panel)
+        let nav = div().w(px(220.0)).flex_shrink_0().flex().flex_col().rounded_tl(px(13.0)).rounded_bl(px(13.0)).bg(c.app).border_r_1().border_color(c.edge)
             .child(div().flex().flex_col().gap_3().px_3().pt_3p5().pb_1()
                 .child(div().flex().items_center().gap_2().px_1().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
                     .child(Icon::new(IconName::Settings).size(px(15.0)).text_color(c.accent)).child("Settings"))
@@ -901,7 +902,7 @@ impl Root {
                     let crumb = if plabel == page_label { pg.to_string() } else { format!("{pg} › {page_label}") };
                     rows = rows.child(
                         div().id(SharedString::from(format!("hit-{n}"))).flex().items_center().gap_3().rounded_lg().px_3().py_2p5().cursor_pointer()
-                            .hover(move |d| d.bg(c.panel))
+                            .hover(move |d| d.bg(c.hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_settings_page(pid, window, cx);
                                 this.open_tab_for_hit(pid, plabel);
@@ -920,7 +921,7 @@ impl Root {
             let changed_here = super::settings_resets::changed_on(self.state.read(cx), id).len();
             let page_id = id;
             let head = div().flex().items_center().gap_2p5()
-                .child(div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(Hsla { a: 0.14, ..c.accent }).text_color(c.accent).child(Icon::new(icon).size(px(15.0))))
+                .child(Icon::new(icon).size(ICON).flex_shrink_0().text_color(c.muted))
                 .child(div().flex().items_center().gap_2().min_w_0()
                     .child(div().flex_shrink_0().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(label))
                     .child(div().truncate().text_size(T_SM).text_color(c.muted).child(description)))
@@ -970,7 +971,7 @@ impl Root {
             div().id("settings-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.55)).occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.settings_open = false)))
                 .child(
-                    div().id("settings").w(px(1000.0)).max_w(relative(0.94)).h(px(700.0)).max_h(relative(0.9)).flex().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.edge).bg(c.raised).shadow_2xl()
+                    div().id("settings").w(px(1000.0)).max_w(relative(0.94)).h(px(700.0)).max_h(relative(0.9)).flex().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.panel).shadow_2xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(nav)
                         .child(

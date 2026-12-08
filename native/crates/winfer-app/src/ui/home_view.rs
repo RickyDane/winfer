@@ -2,7 +2,7 @@
 //! what needs the user, the tasks, the reviews, every machine's workspaces and usage left.
 //! The rail is built from app state; no model is involved.
 
-use crate::theme::{R_MD, T_MD, T_SM, T_XS};
+use crate::theme::{ICON, ICON_SM, R_MD, SP_4, T_MD, T_SM, T_XS};
 use crate::ui::code_view::spinner;
 use super::commands::{Command, PaneRef, ViewTarget};
 use super::home::{HomeTask, Shown, Stage, TaskMode, home_settings};
@@ -103,12 +103,6 @@ pub(super) fn machine_chip(name: &str, c: Colors) -> Div {
 
 fn pill(text: &str, color: Hsla) -> Div {
     div().flex_shrink_0().px_1p5().h(px(18.0)).flex().items_center().rounded(px(5.0)).bg(Hsla { a: 0.14, ..color }).text_color(color).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).child(text.to_string())
-}
-
-/// Home's monogram in the header, before its name.
-pub(super) fn home_mark(c: Colors) -> Div {
-    div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).bg(Hsla { a: 0.16, ..c.accent })
-        .text_size(px(8.5)).font_weight(FontWeight::BOLD).text_color(c.accent).child("HM")
 }
 
 /// Formats the main agent label for a `TaskMode::Remote` thread:
@@ -225,7 +219,7 @@ impl Root {
         }
         // The sidebar's task rows and "Needs you" show what waits when it lists tasks.
         let waiting = if self.sidebar_lists_tasks(cx) { Vec::new() } else { self.home_waiting(cx) };
-        let panel = |d: Div| d.flex_1().min_w_0().h_full().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel);
+        let panel = |d: Div| d.flex_1().min_w_0().h_full().flex().flex_col().overflow_hidden().rounded(crate::theme::R_LG).border_1().border_color(c.edge).bg(c.panel);
         if let Some(task_id) = self.home.thread.clone()
             && let Some(t) = self.task(&task_id).cloned()
         {
@@ -240,37 +234,29 @@ impl Root {
         let step = self.orchestrator_step(cx);
         // The conductor's running subagents and background shells (e.g. a release it watches), as on agent panes.
         let bg_chip = self.render_bg_chip(CONDUCTOR, c, cx);
-        let title = div().flex().items_center().gap_2().px_1p5().flex_shrink_0().text_size(T_MD).text_color(c.fg).font_weight(FontWeight::SEMIBOLD).child(home_mark(c)).child("Home");
+        let title = div().flex().items_center().gap(SP_4).flex_shrink_0().text_size(T_MD).text_color(c.fg).font_weight(FontWeight::SEMIBOLD)
+            .child(Icon::new(IconName::House).size(ICON).text_color(c.muted))
+            .child("Home");
         let header = div()
             .flex()
             .items_center()
-            .gap_2()
-            .h(px(40.0))
+            .gap(SP_4)
+            .h(crate::theme::H_HEADER)
             .flex_shrink_0()
-            .px_2()
+            .pl(px(16.0))
+            .pr(SP_4)
             .border_b_1()
             .border_color(c.edge)
             .child(title)
             .children(self.local_badge(c))
             .child(div().flex_1())
-            .children(step.map(|s| div().max_w(px(260.0)).truncate().text_size(px(11.5)).text_color(c.subtle).child(s)))
+            .children(step.map(|s| div().max_w(px(260.0)).truncate().text_size(T_SM).text_color(c.subtle).child(s)))
             .children(bg_chip)
             .child(
-                div()
-                    .id("home-fresh")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .h(px(24.0))
-                    .px_2()
-                    .rounded_md()
-                    .text_size(px(11.5))
-                    .text_color(c.muted)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                crate::ui::kit::button(c, "home-fresh", crate::ui::kit::Look::Ghost)
                     .tooltip(|window, cx| Tooltip::new("Start a new conversation with Home's orchestrator (tasks stay)").build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| this.stop_conductor(cx)))
-                    .child(Icon::new(IconName::RotateCcw).size(px(12.0)))
+                    .child(Icon::new(IconName::RotateCcw).size(ICON_SM))
                     .child("New chat"),
             );
         panel(div()).child(header).children(self.render_waiting(&waiting, c, cx)).child(body)
@@ -403,7 +389,7 @@ impl Root {
             _ => None,
         };
         if let Some(view) = view {
-            out.insert(0, div().absolute().inset_0().rounded_2xl().overflow_hidden().child(view.read(cx).sky_view()).into_any_element());
+            out.insert(0, div().absolute().inset_0().rounded(crate::theme::R_LG).overflow_hidden().child(view.read(cx).sky_view()).into_any_element());
         }
         out
     }
@@ -1061,7 +1047,7 @@ impl Root {
     fn render_home_rail(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let mut rail = div().id("home-rail").flex_1().min_h_0().overflow_y_scroll().px_2().pb_3();
         rail = rail.child(self.home_tasks(c, cx));
-        div().w(px(RAIL_WIDTH)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded_2xl().border_1().border_color(c.edge).bg(c.panel).child(rail)
+        div().w(px(RAIL_WIDTH)).h_full().flex_shrink_0().flex().flex_col().overflow_hidden().rounded(crate::theme::R_LG).border_1().border_color(c.edge).bg(c.panel).child(rail)
     }
 
     /// A click on an agent that waits for the user (the sidebar's "Needs you", a notification, an

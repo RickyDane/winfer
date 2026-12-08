@@ -10,7 +10,7 @@ mod selection;
 pub mod shortcuts;
 pub mod zoom;
 
-use crate::theme::{T_SM, T_XS};
+use crate::theme::{H_BTN, R_MD, R_SM, SP_2, SP_4, SP_6, T_SM, T_XS};
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
 use dialogs::JsDialogState;
@@ -3118,9 +3118,11 @@ impl BrowserPanel {
 
     /// Browser-style tabs with darker tab surfaces and subtle elevation shadows; tabs an agent is
     /// using carry a small agent badge next to their page icon.
-    fn render_tabs(&mut self, show_all: bool, active_workspace: Option<&str>, workspaces: &[(String, String)], c: Colors, dark: bool, theme_id: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_tabs(&mut self, show_all: bool, active_workspace: Option<&str>, workspaces: &[(String, String)], c: Colors, dark: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // Clipped at the strip's bottom edge so tab shadows never spill onto the toolbar below.
-        let mut strip = div().flex().items_end().gap_1().px_2().pt_2().overflow_hidden();
+        let mut strip = div().flex().items_end().h(px(38.0)).flex_shrink_0().px(SP_4).bg(c.app).overflow_hidden();
+        // Whether the tab before this one was active (no separator next to the active tab).
+        let mut previous_active = None;
         let mut groups = visible_tab_groups(show_all, if show_all { self.workspace.as_deref() } else { active_workspace }, workspaces, &self.tabs);
         if !show_all {
             // The servers' browsers this workspace has tiles of, after its own tabs.
@@ -3134,35 +3136,10 @@ impl BrowserPanel {
         let shown_workspace = self.workspace.clone();
         let now = Instant::now();
         let active_bg = c.raised; // same surface as the toolbar below, so the tab joins it
-        let idle_bg = if c.light { theme::blend(c.panel, c.fg, 0.04) } else {
-            // A fixed step below the panel (about what Winfer Dark gets), not a proportional blend,
-            // so themes with lighter panels keep their tint instead of turning near-black.
-            let p = Rgba::from(c.panel);
-            let step = 0.043;
-            Rgba { r: (p.r - step).max(0.0), g: (p.g - step).max(0.0), b: (p.b - step).max(0.0), a: 1.0 }.into()
-        };
-        // Hover lifts the tab toward the active surface (lighter in both themes).
-        let idle_hover_bg = theme::blend(idle_bg, active_bg, 0.6);
-        // A faint outline keeps tabs readable in dark mode, where a black shadow doesn't show.
-        let edge = hsla(0.0, 0.0, 0.0, 0.0);
-        // Inactive tabs get a faint outline (dark on light, light on dark) so they read as separate tabs.
-        let idle_edge = if c.light { hsla(0.0, 0.0, 0.0, 0.06) } else { hsla(0.0, 0.0, 1.0, 0.06) };
-        let active_shadow = if c.light {
-            vec![BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.14), offset: point(px(0.0), px(0.0)), blur_radius: px(3.0), spread_radius: px(0.0), inset: false }]
-        } else {
-            // Gruvbox Dark's warm panels make the full-strength shadow look heavy.
-            let alpha = if theme_id == "gruvbox-dark" { 0.4 } else { 0.8 };
-            vec![BoxShadow { color: hsla(0.0, 0.0, 0.0, alpha), offset: point(px(0.0), px(0.0)), blur_radius: px(5.0), spread_radius: px(0.0), inset: false }]
-        };
-        // Inactive tabs get a lighter shadow in light mode.
-        let idle_shadow = if c.light {
-            vec![BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.05), offset: point(px(0.0), px(0.0)), blur_radius: px(2.0), spread_radius: px(0.0), inset: false }]
-        } else {
-            active_shadow.clone()
-        };
         for (group_index, (workspace, workspace_name, tabs)) in groups.into_iter().enumerate() {
             if multi && group_index > 0 {
-                strip = strip.child(div().mx_0p5().mb(px(7.0)).h(px(14.0)).w(px(1.0)).flex_shrink_0().bg(c.border));
+                previous_active = None;
+                strip = strip.child(div().mx(SP_2).mb(px(9.0)).h(px(14.0)).w(px(1.0)).flex_shrink_0().bg(c.border_strong));
             }
             if multi && !workspace_name.is_empty() {
                 strip = strip.child(
@@ -3196,16 +3173,17 @@ impl BrowserPanel {
                 } else {
                     Icon::new(IconName::Globe).size(px(13.0)).text_color(c.subtle).into_any_element()
                 };
+                let separator = !is_active && previous_active == Some(false);
+                previous_active = Some(is_active);
                 let (select, close, middle) = (tab.id.clone(), tab.id.clone(), tab.id.clone());
                 let (select_ws, close_ws, middle_ws) = (workspace.clone(), workspace.clone(), workspace.clone());
                 let group = SharedString::from(format!("tab-group-{}-{}", workspace, tab.id));
                 strip = strip.child(
-                    div().id(SharedString::from(format!("tab-{}-{}", workspace, tab.id))).group(group.clone()).flex().items_center().gap(px(7.0)).min_w_0().flex_basis(px(160.0)).flex_shrink(1.0)
-                        .h(px(30.0)).pl_2p5().pr_1p5().rounded_tl_lg().rounded_tr_lg().rounded_bl(px(0.0)).rounded_br(px(0.0)).text_size(T_SM).cursor_pointer()
-                        .shadow(if is_active { active_shadow.clone() } else { idle_shadow.clone() })
-                        .border_1().border_b_0().border_color(if is_active { edge } else { idle_edge })
-                        .when(is_active, |d| d.bg(active_bg).font_weight(FontWeight::MEDIUM).text_color(c.fg))
-                        .when(!is_active, |d| d.bg(idle_bg).text_color(c.muted).hover(move |d| d.bg(idle_hover_bg).text_color(c.fg)))
+                    div().id(SharedString::from(format!("tab-{}-{}", workspace, tab.id))).group(group.clone()).relative().flex().items_center().gap(SP_4).min_w_0().flex_basis(px(200.0)).max_w(px(200.0)).flex_shrink(1.0)
+                        .h(px(32.0)).pl(SP_6).pr(SP_4).rounded_tl(R_MD).rounded_tr(R_MD).text_size(T_SM).cursor_pointer()
+                        .when(is_active, |d| d.bg(active_bg).text_color(c.fg))
+                        .when(!is_active, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                        .when(separator, |d| d.child(div().absolute().left_0().top(px(9.0)).bottom(px(9.0)).w(px(1.0)).bg(c.border_strong)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.workspace = Some(select_ws.clone());
                             this.active_tab.insert(select_ws.clone(), select.clone());
@@ -3234,7 +3212,7 @@ impl BrowserPanel {
             }
         }
         strip.child(
-            div().id("new-tab").size(px(28.0)).ml_0p5().mb_0p5().flex_shrink_0().flex().items_center().justify_center().rounded_md().cursor_pointer().text_color(c.subtle)
+            div().id("new-tab").size(H_BTN).ml(SP_2).mb(SP_2).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer().text_color(c.muted)
                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
                 .tooltip(|window, cx| Tooltip::new("New tab").build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.new_tab(cx)))
@@ -3246,7 +3224,7 @@ impl BrowserPanel {
     /// picker, the console with its error count, and the device toggle.
     fn render_toolbar(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = move |id: &'static str, icon: IconName, on: bool| {
-            div().id(id).relative().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(7.0)).cursor_pointer()
+            div().id(id).relative().size(H_BTN).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
                 .text_color(if on { c.accent } else { c.muted }).when(on, |d| d.bg(Hsla { a: 0.14, ..c.accent }))
                 .hover(move |d| d.bg(c.hover).text_color(c.fg)).child(Icon::new(icon).size(px(15.0)))
         };
@@ -3270,9 +3248,7 @@ impl BrowserPanel {
         } else {
             (IconName::Search, c.subtle, "Search or enter an address")
         };
-        // Lifted well above the toolbar so the field reads as the bright spot of the chrome.
-        let omni_bg = if c.light { theme::blend(c.hover, hsla(0.0, 0.0, 1.0, 1.0), 0.45) } else { theme::blend(c.hover, c.fg, 0.09) };
-        let omni = div().flex_1().min_w_0().h(px(30.0)).flex().items_center().gap_1p5().pl_2().pr_1().rounded_full().bg(omni_bg)
+        let omni = div().flex_1().min_w_0().h(px(30.0)).flex().items_center().gap_1p5().pl_2().pr_1().rounded_full().bg(c.app)
             .hover(move |d| d)
             .child(div().id("connection").size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().text_color(sec_color)
                 .tooltip(tip(sec_tip)).child(Icon::new(sec_icon).size(px(12.0))))
@@ -3302,10 +3278,13 @@ impl BrowserPanel {
         div()
             .flex()
             .items_center()
-            .gap_1()
-            .px_2()
-            .py(px(7.0))
+            .gap(SP_2)
+            .px(SP_4)
+            .h(px(42.0))
+            .flex_shrink_0()
             .bg(c.raised)
+            .border_b_1()
+            .border_color(c.edge)
             .child(
                 button("back", IconName::ArrowLeft, false)
                     .when(!can_back, |d| d.opacity(0.35))
@@ -3941,7 +3920,7 @@ impl Render for BrowserPanel {
                     }
                 }
             }))
-            .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, &theme_id, cx))
+            .child(self.render_tabs(show_all, active_workspace.as_deref(), &workspaces, c, dark, cx))
             .child(self.render_toolbar(c, cx))
             .when(loading, |d| {
                 d.child(div().h(px(2.0)).w_full().flex_shrink_0().bg(Hsla { a: 0.25, ..c.accent }).child(div().h_full().w_1_2().bg(c.accent)))
@@ -3975,7 +3954,7 @@ impl Render for BrowserPanel {
             })
             .when_some(notice, |d, t| d.child(div().flex_shrink_0().px_3().py_1().text_size(T_XS).text_color(c.fg).bg(c.raised).child(t)))
             .children(console)
-            .child(div().flex_1().min_h_0().relative().when(!undocked, |d| d.rounded_b(px(15.0)).overflow_hidden()).bg(if own.is_some() { c.app } else { hsla(0.0, 0.0, 1.0, 1.0) }).child(body))
+            .child(div().flex_1().min_h_0().relative().when(!undocked, |d| d.rounded_b(px(11.0)).overflow_hidden()).bg(if own.is_some() { c.app } else { hsla(0.0, 0.0, 1.0, 1.0) }).child(body))
     }
 }
 
