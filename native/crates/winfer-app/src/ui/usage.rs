@@ -1,7 +1,7 @@
 //! Plan usage: live numbers, title-bar rings, and the agent tools `usage_status` and
 //! `wait_for_usage_reset` (port of `features/usage/usage.ts`, `agentUsage.ts`, `accounts.ts`).
 
-use crate::theme::{H_TITLEBAR, ICON_SM, ICON_XS, R_LG, R_MD, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_SM, T_XS};
+use crate::theme::{H_TITLEBAR, ICON_SM, ICON_XS, R_LG, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_SM, T_XS};
 use super::*;
 use crate::ui::kit;
 
@@ -32,6 +32,8 @@ pub struct UsageStore {
     pub in_flight: std::collections::HashSet<String>,
     /// Usage keys with a banked reset being redeemed.
     pub redeeming: std::collections::HashSet<String>,
+    /// The banked-reset cards are open under their line.
+    pub resets_open: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,7 +164,7 @@ pub(super) fn reset_short(ms: f64, now: f64) -> String {
 
 /// The fill of a compact limit bar (which shows what's used): quiet until it runs low.
 pub(super) fn bar_tone(left: f64, c: &Colors) -> Hsla {
-    if left <= 0.5 { c.danger } else if left < 20.0 { c.warning } else { c.muted }
+    if left <= 10.0 { c.danger } else if left < 30.0 { c.warning } else { c.muted }
 }
 
 /// One compact limit row (popup, and the page's Bars view): label, a bar of what's used, "34% left"
@@ -178,24 +180,6 @@ pub(super) fn limit_row(c: &Colors, label: &str, left: Option<f64>, reset: Strin
         .child(div().flex_1().min_w_0().h(px(4.0)).rounded_full().bg(c.active).overflow_hidden().child(div().h_full().rounded_full().bg(tone).w(relative(used))))
         .child(div().w(pct_w).flex_shrink_0().text_right().text_color(pct_color).child(pct))
         .child(div().w(reset_w).flex_shrink_0().text_right().truncate().text_color(if left.is_none() { c.warning } else { c.subtle }).child(reset))
-}
-
-/// Usage meter color that shifts smoothly from `success` → `warning` → `danger` as quota runs low:
-/// - `>= 60%`: `success` (green)
-/// - `30%..60%`: smooth blend from `warning` (amber) to `success` (green)
-/// - `10%..30%`: smooth blend from `danger` (red) to `warning` (amber)
-/// - `<= 10%`: `danger` (red)
-pub(super) fn level_color(left: f64, c: &Colors) -> Hsla {
-    let left = left.clamp(0.0, 100.0);
-    if left <= 10.0 {
-        c.danger
-    } else if left < 30.0 {
-        theme::blend(c.danger, c.warning, ((left - 10.0) / 20.0) as f32)
-    } else if left < 60.0 {
-        theme::blend(c.warning, c.success, ((left - 30.0) / 30.0) as f32)
-    } else {
-        c.success
-    }
 }
 
 /// "2026-10-15 14:00 (in 1h 48m)": local time, which is what the agent's machine shows too.
@@ -223,7 +207,7 @@ pub(super) fn local_time(ms: f64) -> String {
 }
 
 /// The local calendar time of a Unix time in ms.
-fn local_tm(ms: f64) -> libc::tm {
+pub(super) fn local_tm(ms: f64) -> libc::tm {
     let secs = (ms / 1000.0) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     #[cfg(unix)]
@@ -676,7 +660,7 @@ impl Root {
                 Some(r) => parts.push(format!("resets {}", at_text(r, now))),
                 None => {}
             }
-            if let Some(out) = runs_out_at(key, w, &self.usage.samples, now) {
+            if let Some(out) = runs_out_at(key, w, &self.usage.samples, now).filter(|_| left_now(w, now) > 0.5) {
                 parts.push(format!("at the current pace it runs out {}, before it resets", at_text(out, now)));
             }
             lines.push(parts.join(", "));
@@ -758,7 +742,7 @@ impl Root {
         if minutes.is_none() {
             let current = if key.contains(':') { key.clone() } else { default_account_id(&key) };
             let other = failover_target(&provider, &current, &self.usage.accounts, &self.usage.snapshots, now);
-            if let Some(other) = other {
+            if let Some(other) = other.filter(|_| accounts::auto_switch()) {
                 return Ok(format!("No need to wait: your account still has another one to fall back on (\"{}\"). When this account runs out of usage, winfer moves you to it and resumes your session. Keep working.", other.label));
             }
         }
@@ -838,7 +822,11 @@ impl Root {
                     .cursor_pointer()
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.usage.popover = if this.usage.popover.as_ref() == Some(&toggle) { None } else { Some(toggle.clone()) };
+                        // One popup for every agent, whichever ring opened it.
+                        this.usage.popover = if this.usage.popover.is_some() { None } else { Some(toggle.clone()) };
+                        if this.usage.popover.is_some() {
+                            this.ensure_usage_history(cx);
+                        }
                         cx.notify();
                     }))
                     .child(meter_ring(provider, left, color, c))
@@ -998,67 +986,147 @@ impl Root {
                 .when_some(identity, |d, e| d.child(div().truncate().pl(LABEL_W + SP_3).text_size(T_XS).text_color(c.subtle).opacity(0.8).child(e))))
     }
 
-    pub(super) fn render_usage_popover(&self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let provider = self.usage.popover.clone()?;
-        let c = *c;
+    /// Whether an account still has something left in every limit window.
+    pub(super) fn account_available(&self, key: &str, now: f64) -> bool {
+        self.usage.snapshots.get(key).is_some_and(|s| !is_snapshot_unusable(s, self.usage.poll.get(key), now) && s.windows.iter().all(|w| left_now(w, now) > 0.5))
+    }
+
+    /// Banked resets as a quiet line: Codex's count (opens the list with its Use buttons) and the
+    /// way into Claude Code's /limit-reset. `usage.resets_open` shows the full cards.
+    pub(super) fn banked_line(&self, groups: &[(String, Vec<String>)], remote: bool, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
         let now = now_ms();
-        let name = self.name_of(&provider, cx);
-        let pkeys = pool_keys(&provider, &self.usage.accounts);
-        let single_poll = (pkeys.len() == 1).then(|| self.usage.poll.get(&pkeys[0])).flatten();
-        let errors = self.usage.provider_poll_errors(&provider);
-        // Several accounts count toward the agent's limits: the age is that of the oldest reading.
-        let active_snapshot = pooled(&provider, &self.usage.snapshots, &self.usage.accounts, now)
-            .filter(|(s, multi)| *multi || !is_snapshot_unusable(s, single_poll, now));
-        let expired_at = active_snapshot.is_none().then(|| {
-            pkeys.iter().filter_map(|k| self.usage.snapshots.get(k)).filter(|s| !s.windows.is_empty()).map(|s| s.at).reduce(f64::min)
-        }).flatten();
-        let mut body = div().flex().flex_col().gap(SP_5).px(SP_6).py(SP_5);
-        for err in &errors {
+        let keys_of = |p: &str| groups.iter().find(|(g, _)| g == p).map(|(_, k)| k.clone()).unwrap_or_default();
+        let banked: u64 = keys_of("codex").iter().filter_map(|k| self.usage.snapshots.get(k)).map(|s| s.banked_resets(now) as u64).sum();
+        let claude: Vec<String> = keys_of("claude").into_iter()
+            .filter(|k| !remote && !self.usage.accounts.iter().any(|a| usage_key(&a.id) == *k && !a.signed_in))
+            .filter(|k| !k.contains(':') || self.usage.accounts.iter().any(|a| usage_key(&a.id) == *k))
+            .collect();
+        if banked == 0 && claude.is_empty() {
+            return None;
+        }
+        let toggle = |this: &mut Self, cx: &mut Context<Self>| {
+            this.usage.resets_open = !this.usage.resets_open;
+            cx.notify();
+        };
+        let mut line = div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(c.subtle);
+        if banked > 0 {
+            line = line.child(div().id("banked-count").cursor_pointer().hover(move |d| d.text_color(c.fg))
+                .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+                .child(format!("{banked} banked reset{}", if banked == 1 { "" } else { "s" })));
+        }
+        if !claude.is_empty() {
+            if banked > 0 {
+                line = line.child("·");
+            }
+            let one = (claude.len() == 1).then(|| claude[0].clone());
+            line = line.child(div().id("banked-claude").cursor_pointer().text_color(c.accent).hover(|d| d.underline())
+                .tooltip(kit::tip("Claude only shows banked resets to its own apps: check and use them in Claude Code."))
+                .on_click(cx.listener(move |this, _, window, cx| match &one {
+                    Some(key) => this.execute(super::commands::Command::ClaudeLimitReset(key.clone()), window, cx),
+                    None => toggle(this, cx),
+                }))
+                .child("Open /limit-reset"));
+        }
+        Some(line)
+    }
+
+    /// The full banked-reset cards, while the line above is open.
+    pub(super) fn banked_cards(&self, groups: &[(String, Vec<String>)], remote: bool, c: Colors, cx: &mut Context<Self>) -> Vec<Div> {
+        if !self.usage.resets_open {
+            return Vec::new();
+        }
+        groups.iter().filter_map(|(p, keys)| self.render_banked_resets(p, keys, remote, c, cx)).collect()
+    }
+
+    /// One agent's block in the popup: its logo, name and state, then its limits (numbered per
+    /// account when it has several).
+    fn popup_provider(&self, provider: &str, now: f64, c: Colors, cx: &mut Context<Self>) -> Div {
+        let name = match provider {
+            "claude" => "Claude",
+            "codex" => "Codex",
+            _ => "Gemini",
+        };
+        let accounts: Vec<&Account> = self.usage.accounts.iter().filter(|a| a.provider == provider).collect();
+        let keys = pool_keys(provider, &self.usage.accounts);
+        let several = accounts.len() > 1;
+        let (sub, state, state_color) = if several {
+            let available = accounts.iter().filter(|a| a.enabled && a.signed_in && self.account_available(&usage_key(&a.id), now)).count();
+            (Some(format!("{} accounts", accounts.len())), Some(format!("{available} of {} available", accounts.len())), if available == 0 { c.danger } else { c.fg })
+        } else {
+            let out = keys.first().and_then(|k| self.usage.snapshots.get(k)).is_some_and(|s| s.windows.iter().any(|w| left_now(w, now) <= 0.5));
+            (None, out.then(|| "Limit reached".to_string()), c.danger)
+        };
+        let mut head = div().flex().items_center().gap(SP_3).text_size(T_SM).text_color(c.fg)
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+            .when_some(sub, |d, s| d.child(div().text_size(T_XS).text_color(c.subtle).child(s)))
+            .child(div().flex_1())
+            .when_some(state, |d, s| d.child(div().text_color(state_color).child(s)));
+        if accounts::PROVIDERS.contains(&provider) {
+            let add = provider.to_string();
+            head = head.child(kit::icon_button(c, SharedString::from(format!("usage-add-{provider}")), true)
+                .tooltip(kit::tip(format!("Add a {name} account")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.usage.popover = None;
+                    this.add_account(add.clone(), cx);
+                }))
+                .child(Icon::new(IconName::Plus).size(ICON_XS)));
+        }
+        let mut body = div().flex_1().min_w_0().flex().flex_col().gap(SP_3).child(head);
+        for err in self.usage.provider_poll_errors(provider) {
             let heading = match &err.account_label {
                 Some(acct) => format!("{acct} · {}", error_heading(err.kind)),
                 None => error_heading(err.kind).to_string(),
             };
-            body = body.child(
-                div().flex().flex_col().gap_1().rounded(R_MD).border_1().border_color(Hsla { a: 0.3, ..c.warning }).bg(Hsla { a: 0.1, ..c.warning }).px_3().py_2()
-                    .child(div().flex().items_center().gap_1p5().text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.warning)
-                        .child(Icon::new(IconName::TriangleAlert).size(ICON_XS))
-                        .child(heading))
-                    .child(div().text_size(T_XS).text_color(c.muted).child(err.message.clone())),
-            );
+            body = body.child(div().id(SharedString::from(format!("usage-err-{provider}-{heading}"))).flex().items_center().gap_1p5().text_size(T_XS).text_color(c.warning)
+                .tooltip(kit::tip(err.message.clone()))
+                .child(Icon::new(IconName::TriangleAlert).size(ICON_XS))
+                .child(heading));
         }
-        let accounts: Vec<&Account> = self.usage.accounts.iter().filter(|a| a.provider == provider).collect();
-        if accounts.len() > 1 {
-            let available = accounts.iter().filter(|a| {
-                let key = usage_key(&a.id);
-                a.signed_in && self.usage.snapshots.get(&key).is_some_and(|s| !is_snapshot_unusable(s, self.usage.poll.get(&key), now) && overall_left(Some(s), now).is_none_or(|l| l > 0.0))
-            }).count();
-            body = body.child(div().flex().items_center().text_size(T_XS).text_color(c.subtle)
-                .child(format!("{} accounts", accounts.len())).child(div().flex_1()).child(format!("{available} of {} available", accounts.len())));
-            let mut list = div().flex().flex_col().gap(SP_5);
-            for (i, a) in accounts.into_iter().enumerate() {
-                list = list.child(self.popup_account(Some(i + 1), &usage_key(&a.id), Some(a), now, &c));
+        if several {
+            for (i, a) in accounts.iter().enumerate() {
+                body = body.child(self.popup_account(Some(i + 1), &usage_key(&a.id), Some(a), now, &c));
             }
-            body = body.child(list);
-        } else if active_snapshot.is_some() {
-            body = body.child(self.popup_account(None, &pkeys[0], accounts.first().copied(), now, &c));
-        } else if errors.is_empty() {
-            let msg = if self.usage.is_refreshing() {
-                "Refreshing usage limits…".to_string()
-            } else if let Some(at) = expired_at {
-                format!("Last reading ({} ago) expired. Click Refresh to fetch current limits.", duration((now - at).max(60_000.0)))
-            } else {
-                "No current usage reading. Click Refresh to check.".to_string()
-            };
-            body = body.child(div().text_size(T_SM).text_color(c.muted).child(msg));
+        } else if let Some(key) = keys.first() {
+            body = body.child(self.popup_account(None, key, accounts.first().copied(), now, &c));
         }
-        let keys = group_limit_keys(&self.usage.snapshots, &self.usage.accounts).into_iter().find(|(p, _)| *p == provider).map(|(_, keys)| keys).unwrap_or_default();
-        if let Some(resets) = self.render_banked_resets(&provider, &keys, false, c, cx) {
-            body = body.child(resets);
+        div().flex().gap(SP_5).px(SP_6).py(SP_5)
+            .child(div().pt(SP_1).child(crate::ui::code_pickers::mark(c, provider, 16.0, 1.0)))
+            .child(body)
+    }
+
+    pub(super) fn render_usage_popover(&self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.usage.popover.as_ref()?;
+        let c = *c;
+        let now = now_ms();
+        // The agents with a ring in the title bar.
+        let providers: Vec<&str> = ["claude", "codex", "agy"].into_iter().filter(|p| self.usage.provider_meter_state(p, now).is_some()).collect();
+        let mut body = div().flex().flex_col();
+        for (i, p) in providers.iter().enumerate() {
+            body = body.child(self.popup_provider(p, now, c, cx).when(i > 0, |d| d.border_t_1().border_color(c.border)));
         }
-        let age_meta = active_snapshot
-            .as_ref()
-            .map(|(s, _)| snapshot_age_label(s.at, now))
-            .or_else(|| expired_at.map(|at| (format!("Expired · {} ago", duration((now - at).max(60_000.0))), true)));
+        if providers.is_empty() {
+            let msg = if self.usage.is_refreshing() { "Refreshing usage limits…" } else { "No current usage reading. Click Refresh to check." };
+            body = body.child(div().px(SP_6).py(SP_5).text_size(T_SM).text_color(c.muted).child(msg));
+        }
+        let groups = group_limit_keys(&self.usage.snapshots, &self.usage.accounts);
+        let auto = accounts::auto_switch();
+        let switch = div().id("usage-auto-switch").flex().items_center().gap(SP_4).cursor_pointer()
+            .tooltip(kit::tip("When an agent's account runs out of usage, winfer moves it to the next account and carries on."))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Err(e) = accounts::set_auto_switch(!auto) {
+                    this.toast(e, cx);
+                }
+                cx.notify();
+            }))
+            .child(super::settings_kit::mini_switch(c, auto))
+            .child("Auto-switch agents at a limit");
+        let mut options = div().flex().flex_col().gap(SP_3).px(SP_6).py(SP_5).border_t_1().border_color(c.border).text_size(T_XS).text_color(c.muted)
+            .child(switch)
+            .children(self.banked_line(&groups, false, c, cx));
+        for card in self.banked_cards(&groups, false, c, cx) {
+            options = options.child(card);
+        }
+        let at = providers.iter().filter_map(|p| pooled(p, &self.usage.snapshots, &self.usage.accounts, now)).map(|(s, _)| s.at).reduce(f64::min);
         let busy = self.usage.is_refreshing();
         let refresh = kit::icon_button(c, "usage-refresh", true)
             .when(busy, |d| d.opacity(0.6))
@@ -1066,22 +1134,22 @@ impl Root {
             .tooltip(kit::tip("Refresh"))
             .child(Icon::new(IconName::RefreshCw).size(ICON_SM).with_animation("usage-refresh-spin", Animation::new(Duration::from_millis(900)).repeat(), move |i, t| if busy { i.transform(Transformation::rotate(percentage(t))) } else { i }));
         let header = div().flex().items_center().gap(SP_4).h(H_TITLEBAR).flex_shrink_0().pl(SP_6).pr(SP_4).border_b_1().border_color(c.border)
-            .child(crate::ui::code_pickers::mark(c, &provider, 14.0, 1.0))
-            .child(div().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("{name} usage")))
+            .child(div().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Usage"))
             .child(div().flex_1())
-            .when_some(age_meta, |d, (text, stale)| {
+            .when_some(at.map(|at| snapshot_age_label(at, now)), |d, (text, stale)| {
                 d.child(div().flex().items_center().gap_1().text_size(T_XS).text_color(if stale { c.warning } else { c.subtle })
                     .when(stale, |d| d.child(Icon::new(IconName::Clock).size(ICON_XS)))
                     .child(text))
             })
             .child(refresh);
-        let footer = div().flex().items_center().justify_end().h(H_TITLEBAR).flex_shrink_0().px(SP_4).border_t_1().border_color(c.border)
-            .child(kit::button(c, "usage-settings", kit::Look::Line)
+        let footer = div().flex().items_center().gap(SP_4).h(H_TITLEBAR).flex_shrink_0().pl(SP_6).pr(SP_4).border_t_1().border_color(c.border)
+            .child(div().flex_1().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(self.today_line(now)))
+            .child(kit::button(c, "usage-settings", kit::Look::Ghost)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.usage.popover = None;
                     this.execute(super::commands::Command::Settings(Some("usage".into())), window, cx);
                 }))
-                .child("Usage & limits").child(Icon::new(IconName::ArrowRight).size(ICON_XS)));
+                .child("Usage & limits").child(Icon::new(IconName::ChevronRight).size(ICON_XS)));
         Some(
             div().id("usage-backdrop").absolute().size_full().occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -1089,10 +1157,10 @@ impl Root {
                     cx.notify();
                 }))
                 .child(
-                    div().id("usage-popover").absolute().top(px(40.0)).right(px(120.0)).w(px(360.0)).max_h(relative(0.94)).flex().flex_col().overflow_hidden().rounded(R_LG).border_1().border_color(c.border_strong).bg(c.float).shadow_2xl()
+                    div().id("usage-popover").absolute().top(H_TITLEBAR).right(px(120.0)).w(px(360.0)).max_h(relative(0.94)).flex().flex_col().overflow_hidden().rounded(R_LG).border_1().border_color(c.border_strong).bg(c.float).shadow_2xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(header)
-                        .child(div().id("usage-popover-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+                        .child(div().id("usage-popover-body").flex_1().min_h_0().overflow_y_scroll().child(body).child(options))
                         .child(footer),
                 )
                 .into_any_element(),
@@ -1130,6 +1198,7 @@ impl Root {
             _ => {}
         }
         self.usage.popover = Some("claude".into());
+        self.ensure_usage_history(cx);
         cx.notify();
     }
 
@@ -1176,7 +1245,7 @@ fn meter_ring(provider: &str, left: f64, color: Hsla, c: Colors) -> Div {
 mod tests {
     use super::{
         Account, CLAUDE_POLL_INTERVAL_MS, MeterState, PollState, RATE_LIMIT_BASE_MS, RATE_LIMIT_MAX_MS, Snapshot, TRANSIENT_NO_DATA_RETRY_MS, TRANSIENT_WITH_DATA_RETRY_MS, UsageErrorKind, UsageStore,
-        UsageWindow, apply_poll_error, apply_poll_success, duration, group_windows, left_now, level_color, overall_left, overall_summary, pooled, popover_window_view, prune_samples, runs_out_at,
+        UsageWindow, apply_poll_error, apply_poll_success, duration, group_windows, left_now, bar_tone, overall_left, overall_summary, pooled, popover_window_view, prune_samples, runs_out_at,
         should_auto_poll, snapshot_age_label, start_account, theme, tightest, usage_key,
     };
     use std::collections::HashMap;
@@ -1283,16 +1352,12 @@ mod tests {
     }
 
     #[test]
-    fn level_color_shifts_when_low() {
-        let c = theme::colors("dark");
-        assert_eq!(level_color(100.0, &c), c.success);
-        assert_eq!(level_color(60.0, &c), c.success);
-        assert_ne!(level_color(33.0, &c), c.success);
-        assert_eq!(level_color(30.0, &c), c.warning);
-        assert_ne!(level_color(20.0, &c), c.warning);
-        assert_ne!(level_color(20.0, &c), c.danger);
-        assert_eq!(level_color(10.0, &c), c.danger);
-        assert_eq!(level_color(0.0, &c), c.danger);
+    fn limit_bars_turn_amber_then_red_like_the_rings() {
+        let c = crate::theme::colors("dark");
+        assert_eq!(bar_tone(34.0, &c), c.muted);
+        assert_eq!(bar_tone(18.0, &c), c.warning);
+        assert_eq!(bar_tone(10.0, &c), c.danger);
+        assert_eq!(bar_tone(0.0, &c), c.danger);
     }
 
     #[test]

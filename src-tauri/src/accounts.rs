@@ -41,6 +41,9 @@ struct File {
     /// Account id → when its usage resets (unix ms); 0 when unknown.
     #[serde(default)]
     exhausted: BTreeMap<String, i64>,
+    /// The user turned off moving agents to another account at a usage limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stay_on_account: bool,
     /// Account id → when the agent said it isn't signed in (unix ms). Holds until its sign-in
     /// files change (signed in again).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -397,6 +400,18 @@ pub fn label(id: &str) -> String {
     load().accounts.into_iter().find(|a| a.id == id).map(|a| a.label).unwrap_or_else(|| id.to_string())
 }
 
+/// Whether an agent whose account runs out of usage moves to another by itself (on unless the
+/// user turned it off). Kept with the accounts so the harness processes see it too.
+pub fn auto_switch() -> bool {
+    !load().stay_on_account
+}
+
+pub fn set_auto_switch(on: bool) -> Result<(), String> {
+    let mut file = load();
+    file.stay_on_account = !on;
+    save(&file)
+}
+
 /// Records that an account ran out of usage (until `reset_at`, unix ms, if known).
 pub fn mark_exhausted(id: &str, reset_at: Option<i64>) {
     let mut file = load();
@@ -557,6 +572,19 @@ pub fn accounts_login(id: String) -> Result<Login, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_switch_is_on_until_turned_off() {
+        assert!(!serde_json::from_str::<File>("{}").unwrap().stay_on_account);
+        assert!(auto_switch());
+        set_auto_switch(false).unwrap();
+        assert!(!auto_switch());
+        // The failover entry points of the harness stay put.
+        assert_eq!(crate::harness::backend::next_account("claude", None, None), None);
+        assert_eq!(crate::harness::backend::resume_account("claude", None), None);
+        set_auto_switch(true).unwrap();
+        assert!(auto_switch());
+    }
 
     #[test]
     fn links_shared_state_but_never_credentials() {

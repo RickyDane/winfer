@@ -144,7 +144,7 @@ impl Root {
     /// Agents waiting for a reset move on as soon as another account has usage left.
     pub(super) fn end_waits(&mut self, cx: &mut Context<Self>) {
         let waiting: Vec<String> = self.usage.wakes.iter().filter(|w| w.reset).map(|w| w.pane_id.clone()).collect();
-        if waiting.is_empty() {
+        if waiting.is_empty() || !backend_accounts::auto_switch() {
             return;
         }
         self.read_accounts();

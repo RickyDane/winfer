@@ -225,6 +225,13 @@ pub const LOW_LEFT: f64 = 2.0;
 /// when there's no other account with usage left.
 pub fn next_account(provider: &str, current: Option<&str>, reset_at: Option<i64>) -> Option<String> {
     let current = current.map_or_else(|| crate::accounts::default_id(provider), String::from);
+    if !crate::accounts::auto_switch() {
+        // A real limit is still recorded, so new agents start elsewhere; a merely low one isn't.
+        if reset_at.is_some() {
+            crate::accounts::mark_exhausted(&current, reset_at);
+        }
+        return None;
+    }
     crate::accounts::mark_exhausted(&current, reset_at);
     crate::accounts::pick(provider, &[current.as_str()])
 }
@@ -425,7 +432,7 @@ impl LimitWait {
 /// stays while it has usage): the first other one with usage left.
 pub fn resume_account(provider: &str, current: Option<&str>) -> Option<String> {
     let current = current.map_or_else(|| crate::accounts::default_id(provider), String::from);
-    if !crate::accounts::has_alternatives(provider) || crate::accounts::usable(&current) {
+    if !crate::accounts::auto_switch() || !crate::accounts::has_alternatives(provider) || crate::accounts::usable(&current) {
         return None;
     }
     crate::accounts::pick(provider, &[current.as_str()])

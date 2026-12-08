@@ -162,6 +162,10 @@ impl Root {
             return;
         }
         let reset_at = self.failover.waiting.remove(id).flatten();
+        // "Auto-switch agents at a limit" is off: it stays on its account.
+        if !backend_accounts::auto_switch() {
+            return;
+        }
         self.move_pane(pane, reset_at, None, true, cx);
     }
 
@@ -485,7 +489,7 @@ impl Root {
         cx.notify();
     }
 
-    fn add_account(&mut self, provider: String, cx: &mut Context<Self>) {
+    pub(super) fn add_account(&mut self, provider: String, cx: &mut Context<Self>) {
         if self.failover.adding {
             return;
         }

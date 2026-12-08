@@ -32,6 +32,12 @@ fn series_color(p: &str, c: &Colors) -> Hsla {
     SERIES.iter().position(|s| *s == p).map_or(c.subtle, |i| theme::hex(SERIES_COLORS[i]))
 }
 
+/// The local day's start (ms since the epoch).
+fn local_midnight(now: f64) -> f64 {
+    let tm = super::usage::local_tm(now);
+    ((now / 1000.0).floor() - (tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) as f64) * 1000.0
+}
+
 fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
 }
@@ -241,6 +247,27 @@ impl Root {
 
     fn usage_range(&self, key: &str, fallback: Range, cx: &App) -> Range {
         self.saved(key, cx).and_then(|s| Range::parse(&s)).unwrap_or(fallback)
+    }
+
+    /// Reads the token history in the background unless it was read in the last minute.
+    pub(super) fn ensure_usage_history(&mut self, cx: &mut Context<Self>) {
+        if !self.usage_page.loading && self.usage_page.history_at.is_none_or(|at| now_ms() - at > 60_000.0) {
+            self.load_usage_history(cx);
+        }
+    }
+
+    /// "Today $14.82 · 3.1M tokens" from the agents' logs on this machine, since local midnight.
+    pub(super) fn today_line(&self, now: f64) -> String {
+        match &self.usage_page.rows {
+            Some(rows) => {
+                let models = model_totals(rows, local_midnight(now));
+                let cost: f64 = models.iter().map(|m| m.cost).sum();
+                let tokens: f64 = models.iter().map(ModelTotal::tokens).sum();
+                format!("Today {} · {} tokens", format_cost(cost), format_tokens(tokens))
+            }
+            None if self.usage_page.error.is_some() => "Today's usage couldn't be read".into(),
+            None => "Today …".into(),
+        }
     }
 
     fn load_usage_history(&mut self, cx: &mut Context<Self>) {
