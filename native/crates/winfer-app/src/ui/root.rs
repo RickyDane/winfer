@@ -2129,6 +2129,17 @@ impl Render for Root {
                         })
                         .detach();
                     }
+                    // `WINFER_NATIVE_SETTINGS_SCROLL=<px>`: scrolls the page down by that much (for screenshots).
+                    if let Some(dy) = std::env::var("WINFER_NATIVE_SETTINGS_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_millis(1500)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.scroll_settings_by(dy);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
                 }
                 Ok("new-menu") => {
                     self.new_menu.open = true;

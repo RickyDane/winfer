@@ -599,7 +599,7 @@ impl Root {
     }
 
     /// The context window as a bar, with the two compaction levels as markers to drag.
-    fn compaction_card(&mut self, c: Colors, st: &Value, cx: &mut Context<Self>) -> Div {
+    fn compaction_card(&mut self, c: Colors, st: &Value, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let mono = crate::fonts::mono(cx);
         let (mut trim, mut compact) = (st["trimAt"].as_u64().unwrap_or(0), st["compactAt"].as_u64().unwrap_or(0));
         match self.harness_page.ui.drag {

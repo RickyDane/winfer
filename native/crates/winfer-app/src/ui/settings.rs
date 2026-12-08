@@ -1057,6 +1057,13 @@ impl Root {
         }
     }
 
+    /// Development aid: scrolls the settings page down by `dy` px.
+    pub(super) fn scroll_settings_by(&mut self, dy: f32) {
+        if let Some(s) = self.settings.as_mut() {
+            s.page_scroll.set_offset(point(px(0.0), px(-dy)));
+        }
+    }
+
     /// Opens a settings page (from the navigation or a search result) and clears the search.
     pub(super) fn open_settings_page(&mut self, page: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if page == "local-models" || page == "custom-apis" {

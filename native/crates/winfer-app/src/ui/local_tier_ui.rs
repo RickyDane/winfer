@@ -145,7 +145,7 @@ impl Root {
     }
 
     /// Settings → Voice: the switch, the model, and what the network lock refused.
-    pub(super) fn voice_tier(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    pub(super) fn voice_tier(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let on = crate::local_tier::on();
         let switch = self.seg_control("voice-all-local", vec![(false, "Off"), (true, "On")], on, c, cx, |this, on, cx| this.set_all_local(on, cx));
         let hint = "Speech recognition and Jarvis's voice on this computer, Jarvis on a local model with fewer tools, its own chat history, and winfer refuses requests to the internet. Agents you already started keep running as they are.";

@@ -341,12 +341,12 @@ impl Root {
         let all = listing.as_ref().and_then(|l| l["skills"].as_array().cloned());
         let shown: Vec<Value> = all.iter().flatten().filter(|x| matches_search(query, &[s(&x["name"]), s(&x["description"]), s(&x["path"])])).cloned().collect();
         let count = all.as_ref().filter(|_| !query.is_empty()).map(|a| format!("{} of {}", shown.len(), a.len()));
-        let state_box = |icon: IconName, text: String| panel(c).child(empty_state(c, icon, text));
+        let state_box = |icon: IconName, text: String| panel(c).child(empty_state(c, icon, text)).into_element();
         let body: Div = if let Some(e) = self.skill_page.error.clone() {
             panel(c).items_center().gap_1p5().py_6().px_4()
                 .child(Icon::new(IconName::CloudOff).size(px(22.0)).text_color(c.subtle))
                 .child(div().text_size(px(12.5)).text_color(c.muted).child(format!("Couldn't load {source}")))
-                .child(div().text_center().font_family(crate::fonts::mono(cx)).text_size(T_XS).text_color(c.subtle).child(e))
+                .child(div().text_center().font_family(crate::fonts::mono(cx)).text_size(T_XS).text_color(c.subtle).child(e)).into_element()
         } else if let (Some(listing), Some(all)) = (listing.as_ref(), all.as_ref()) {
             if all.is_empty() {
                 state_box(IconName::FolderX, format!("{source} has no skills. No folder in it has a SKILL.md."))
@@ -412,7 +412,7 @@ impl Root {
                     .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Add source").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.add_source(window, cx)))
                     .child(Icon::new(IconName::Plus).size(px(13.0)))))
-            .when(error, |d| d.child(div().px_1().pb_1().text_size(px(10.5)).text_color(c.danger).child("Enter a GitHub repo as owner/repo or its URL")))
+            .when(error, |d| d.child(div().px_1().pb_1().text_size(px(10.5)).text_color(c.danger).child("Enter a GitHub repo as owner/repo or its URL"))).into_element()
     }
 
     fn skill_grid(&mut self, listing: &Value, shown: Vec<Value>, selected: &[String], c: Colors, cx: &mut Context<Self>) -> Div {

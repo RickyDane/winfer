@@ -157,9 +157,49 @@ pub(super) fn checkbox(c: Colors, on: bool) -> Div {
     if on { d.bg(c.accent).child(Icon::new(IconName::Check).size(px(10.0)).text_color(c.on_accent)) } else { d.border_1().border_color(c.border_strong) }
 }
 
-/// A rounded card without a header.
-pub(super) fn panel(c: Colors) -> Div {
-    div().flex().flex_col().rounded(R_MD).border_1().border_color(c.edge).bg(c.raised)
+/// A rounded card without a header. A thin line (the mockup's `.srow+.srow`) separates its
+/// children, none after the last: add rows as direct children and don't draw your own top border.
+pub(super) fn panel(c: Colors) -> Panel {
+    Panel { base: div().flex().flex_col().rounded(R_MD).border_1().border_color(c.edge).bg(c.raised), line: c.border, children: Vec::new() }
+}
+
+/// The card [`panel`] builds: a column that puts a divider between its children.
+pub(super) struct Panel {
+    base: Div,
+    line: Hsla,
+    children: Vec<AnyElement>,
+}
+
+impl Styled for Panel {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl ParentElement for Panel {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl IntoElement for Panel {
+    type Element = Div;
+
+    fn into_element(self) -> Div {
+        let Panel { mut base, line, children } = self;
+        // A card laid out as one row (icon, label, switch) has nothing to separate.
+        let column = !matches!(base.style().flex_direction, Some(FlexDirection::Row | FlexDirection::RowReverse));
+        for (i, child) in children.into_iter().enumerate() {
+            // The line is drawn over the child's top edge, so a child that already has a top border
+            // in this colour doesn't get a double one.
+            base = base.child(if i > 0 && column {
+                div().relative().flex().flex_col().child(child).child(div().absolute().top_0().left_0().right_0().h(px(1.0)).bg(line)).into_any_element()
+            } else {
+                child
+            });
+        }
+        base
+    }
 }
 
 pub(super) fn kbd(c: Colors, mono: &SharedString, text: &str) -> Div {
