@@ -278,7 +278,7 @@ pub fn pane_activity(status: AgentStatus, chat: Option<Activity>, limited: bool)
     }
 }
 
-fn limit_reply(text: &str) -> bool {
+pub(crate) fn limit_reply(text: &str) -> bool {
     text.chars().count() <= MAX_LIMIT_REPLY && (is_limit_message(text) || is_quota_stop(text))
 }
 

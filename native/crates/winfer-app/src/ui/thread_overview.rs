@@ -875,7 +875,7 @@ impl Root {
             .then(|| self.render_tile_sub_threads_strip(&task, &subs, &item.subagents, &item.summary.elapsed, c, mono.clone(), cx));
 
         // ---- Live body (real CodeView / TerminalView / Resume or Remote state) ----
-        let (sky, live_body) = self.render_tile_live_body(tile_id, &task, &surface, drilled_sub.as_ref(), pane_tile_ids, c, window, cx);
+        let live_body = self.render_tile_live_body(tile_id, &task, &surface, drilled_sub.as_ref(), pane_tile_ids, c, window, cx);
 
         let body_wrap = div()
             .flex_1()
@@ -924,7 +924,6 @@ impl Root {
                         this.update_state(cx, |s| s.focus_pane(&click_tile_id));
                     }
                 }))
-                .children(sky)
                 .child(header)
                 .child(body_wrap)
                 // Paint the rounded border on top so inner scrolling regions never square off corners.
@@ -1176,7 +1175,7 @@ impl Root {
         c: Colors,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Option<AnyElement>, AnyElement) {
+    ) -> AnyElement {
         let note = |text: String| {
             div()
                 .flex_1()
@@ -1190,16 +1189,6 @@ impl Root {
                 .text_size(T_SM)
                 .text_color(c.muted)
                 .child(div().text_center().child(text))
-        };
-
-        let sky_for = |view: &Entity<CodeView>, cx: &App| {
-            div()
-                .absolute()
-                .inset_0()
-                .rounded_2xl()
-                .overflow_hidden()
-                .child(view.read(cx).sky_view())
-                .into_any_element()
         };
 
         match surface {
@@ -1223,8 +1212,7 @@ impl Root {
                         v.set_placeholder(&hint, window, cx);
                         v.set_sub_threads(None, cx);
                     });
-                    let sky = sky_for(&view, cx);
-                    return (Some(sky), div().flex_1().min_h_0().overflow_hidden().child(view).into_any_element());
+                    return div().flex_1().min_h_0().overflow_hidden().child(view).into_any_element();
                 }
                 if !providers_ready {
                     let loading = div()
@@ -1241,7 +1229,7 @@ impl Root {
                         .child(spinner(c.accent, 14.0, SharedString::from(format!("ov-fork-sp-{}", task.id))))
                         .child(div().text_center().child("Loading orchestrator…"))
                         .into_any_element();
-                    return (None, loading);
+                    return loading;
                 }
                 let reason = self
                     .thread_ui
@@ -1280,7 +1268,7 @@ impl Root {
                             .child("Resume orchestrator"),
                     )
                     .into_any_element();
-                (None, card)
+                card
             }
             OverviewTileSurface::MainPane(pid) | OverviewTileSurface::SubThread(pid) => {
                 let (provider, label) = {
@@ -1303,8 +1291,7 @@ impl Root {
                         v.set_placeholder(&hint, window, cx);
                         v.set_sub_threads(None, cx);
                     });
-                    let sky = sky_for(&view, cx);
-                    return (Some(sky), div().flex_1().min_h_0().overflow_hidden().child(view).into_any_element());
+                    return div().flex_1().min_h_0().overflow_hidden().child(view).into_any_element();
                 }
                 if dual {
                     // Never mount two TerminalViews for the same PTY (they would fight over PTY size).
@@ -1361,23 +1348,20 @@ impl Root {
                                 ),
                         )
                         .into_any_element();
-                    return (None, card);
+                    return card;
                 }
                 let term = self.terminal(pid, cx);
                 term.update(cx, |t, _| t.host_tile_id = Some(tile_id.to_string()));
-                (
-                    None,
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .pt_1p5()
-                        .pb_1p5()
-                        .pl_2p5()
-                        .pr_1()
-                        .child(term)
-                        .into_any_element(),
-                )
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .pt_1p5()
+                    .pb_1p5()
+                    .pl_2p5()
+                    .pr_1()
+                    .child(term)
+                    .into_any_element()
             }
             OverviewTileSurface::PendingRemote => {
                 let machine = task.machine.as_deref().and_then(machine_name).unwrap_or_else(|| "the remote machine".into());
@@ -1395,16 +1379,10 @@ impl Root {
                     .child(spinner(c.accent, 14.0, SharedString::from(format!("ov-rem-sp-{}", task.id))))
                     .child(div().text_center().child(format!("Starting {}'s orchestrator on {machine}…", task.title())))
                     .into_any_element();
-                (None, card)
+                card
             }
-            OverviewTileSurface::UnreachableRemote => (
-                None,
-                note(format!("{}'s orchestrator isn't reachable: its machine is offline or the pane closed there.", task.title())).into_any_element(),
-            ),
-            OverviewTileSurface::NoAgent => (
-                None,
-                note(format!("No agent of {} is open anymore.", task.title())).into_any_element(),
-            ),
+            OverviewTileSurface::UnreachableRemote => note(format!("{}'s orchestrator isn't reachable: its machine is offline or the pane closed there.", task.title())).into_any_element(),
+            OverviewTileSurface::NoAgent => note(format!("No agent of {} is open anymore.", task.title())).into_any_element(),
         }
     }
 

@@ -120,8 +120,6 @@ pub mod brand {
     pub const FX_MAUVE: &str = "#c084fc";
     /// Pale sparkle / star tints.
     pub const FX_STAR: &str = "#e0e7ff";
-    pub const FX_STAR_COOL: &str = "#b9c8ff";
-    pub const FX_STAR_WARM: &str = "#ffe2b8";
     pub const FX_SNOW: &str = "#f8fafc";
     pub const FX_ICE: &str = "#bae6fd";
     pub const FX_MIST: &str = "#e0f2fe";

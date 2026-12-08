@@ -38,7 +38,7 @@ fn is_silent_row(row: &DisplayRow, items: &[Item]) -> bool {
 fn says_something(rows: &[DisplayRow], items: &[Item]) -> bool {
     rows.iter().any(|r| match r {
         DisplayRow::Item(i) => matches!(items.get(*i), Some(Item::Text { .. } | Item::Notice { .. } | Item::Handoff { .. })) && !is_silent_row(r, items),
-        DisplayRow::Report { .. } | DisplayRow::Changes { .. } | DisplayRow::SubThreads { .. } | DisplayRow::Working => true,
+        DisplayRow::Report { .. } | DisplayRow::Changes { .. } | DisplayRow::SubThreads { .. } | DisplayRow::Setup { .. } | DisplayRow::Working => true,
         DisplayRow::WorkGroup { active, .. } => *active,
         DisplayRow::Events { .. } | DisplayRow::Turn { .. } => true,
     })
@@ -107,7 +107,7 @@ pub(super) fn place_changes(items: &[Item], mut rows: Vec<DisplayRow>, cards: &[
             DisplayRow::Events { events, .. } => events.first().is_some_and(|e| e.0 >= end),
             DisplayRow::WorkGroup { start, .. } => *start >= end,
             DisplayRow::Report { items, .. } => items.first().is_some_and(|i| *i >= end),
-            DisplayRow::Changes { .. } | DisplayRow::SubThreads { .. } | DisplayRow::Turn { .. } | DisplayRow::Working => false,
+            DisplayRow::Changes { .. } | DisplayRow::SubThreads { .. } | DisplayRow::Turn { .. } | DisplayRow::Setup { .. } | DisplayRow::Working => false,
         });
         rows.insert(at.unwrap_or(rows.len()), DisplayRow::Changes { key: format!("chg-{}", card.id), card: card.clone() });
     }

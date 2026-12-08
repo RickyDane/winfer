@@ -2,8 +2,7 @@
 //! dark rim), used as the send button's face. GPUI can't blur, so the clouds are painted into a
 //! small image once and shown as that.
 
-use gpui_kit::{Hsla, Image, ImageFormat, RenderImage, Rgba};
-use parking_lot::Mutex;
+use gpui_kit::{Image, ImageFormat, RenderImage};
 use smallvec::smallvec;
 use std::sync::{Arc, OnceLock};
 
@@ -340,93 +339,6 @@ pub fn ultracode_sequence(light: bool) -> Arc<RenderImage> {
     } else {
         ULTRA_DARK.get(false)
     }
-}
-
-pub const SKY_INNER_W: u32 = 256;
-pub const SKY_INNER_H: u32 = 160;
-/// Extra texel border around the painted sky so `window.paint_image` can crop strictly inside the
-/// atlas tile on all four edges (preventing bilinear bleed from neighboring atlas tiles) while
-/// still clipping all four corners with GPU SDF `corner_radii`.
-pub const SKY_PAD: u32 = 2;
-const SKY_W: u32 = SKY_INNER_W + SKY_PAD * 2;
-const SKY_H: u32 = SKY_INNER_H + SKY_PAD * 2;
-
-fn paint_sky_bgra(light: bool, accent: Hsla) -> Vec<u8> {
-    let mut out = Vec::with_capacity((SKY_W * SKY_H * 4) as usize);
-    let radial = |u: f32, v: f32, cx: f32, cy: f32, rx: f32, ry: f32| -> f32 {
-        let dx = (u - cx) / rx;
-        let dy = (v - cy) / ry;
-        let d = (dx * dx + dy * dy).sqrt();
-        (1.0 - smooth(0.0, 0.72, d)).powf(1.35)
-    };
-    let (ca, sa) = (25_f32.to_radians().cos(), 25_f32.to_radians().sin());
-    let acc = Rgba::from(accent);
-    for py in 0..SKY_H {
-        for px in 0..SKY_W {
-            let (u, v) = (
-                (px as f32 - SKY_PAD as f32) / SKY_INNER_W as f32,
-                (py as f32 - SKY_PAD as f32) / SKY_INNER_H as f32,
-            );
-            let band = ((u - 0.5) * ca + (v - 0.5) * sa) / 0.17;
-            let (r, g, b, a) = if light {
-                let n1 = radial(u, v, 0.18, 0.12, 0.40, 0.30) * 0.07;
-                let n2 = radial(u, v, 0.85, 0.88, 0.35, 0.28) * 0.05;
-                let n3 = radial(u, v, 0.50, 1.15, 0.60, 0.35) * 0.05;
-                let mw = (-band * band * 2.4).exp() * 0.10;
-                let acc_w = n1 + n2 + mw;
-                let r = acc.r * acc_w + (70.0 / 255.0) * n3;
-                let g = acc.g * acc_w + (110.0 / 255.0) * n3;
-                let b = acc.b * acc_w + (220.0 / 255.0) * n3;
-                (r, g, b, (acc_w + n3).clamp(0.0, 0.42))
-            } else {
-                // Three radial nebula clouds matching `.cw-nebula`.
-                let n1 = radial(u, v, 0.18, 0.12, 0.45, 0.32) * 0.03;
-                let n2 = radial(u, v, 0.85, 0.88, 0.40, 0.30) * 0.027;
-                let n3 = radial(u, v, 0.50, 1.15, 0.65, 0.38) * 0.03;
-                // Soft diagonal Milky Way band along 115deg.
-                let mw = (-band * band * 2.4).exp() * 0.025;
-                let r = (88.0 / 255.0) * n1 + (124.0 / 255.0) * n2 + (40.0 / 255.0) * n3 + (195.0 / 255.0) * mw;
-                let g = (80.0 / 255.0) * n1 + (140.0 / 255.0) * n2 + (70.0 / 255.0) * n3 + (202.0 / 255.0) * mw;
-                let b = (220.0 / 255.0) * n1 + n2 + (160.0 / 255.0) * n3 + mw;
-                (r, g, b, (n1 + n2 + n3 + mw).clamp(0.0, 0.42))
-            };
-            let (sr, sg, sb) = if a > 1e-4 {
-                ((r / a).clamp(0.0, 1.0), (g / a).clamp(0.0, 1.0), (b / a).clamp(0.0, 1.0))
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            // RenderImage expects BGRA byte order.
-            out.extend_from_slice(&[(sb * 255.0) as u8, (sg * 255.0) as u8, (sr * 255.0) as u8, (a * 255.0) as u8]);
-        }
-    }
-    out
-}
-
-fn build_sky_render_image(light: bool, accent: Hsla) -> Arc<RenderImage> {
-    let buf = image::RgbaImage::from_raw(SKY_W, SKY_H, paint_sky_bgra(light, accent)).expect("sky buffer matches size");
-    Arc::new(RenderImage::new(smallvec![image::Frame::new(buf)]))
-}
-
-/// Soft transparent nebula + Milky Way glow painted behind the winfer code welcome screen
-/// (matches `.cw-nebula` and `.cw-milkyway` in `src/features/code/code.css`), ready for
-/// `window.paint_image` with rounded corners and 2-texel atlas bleed padding.
-pub fn sky_backdrop_render(light: bool, accent: Hsla) -> Arc<RenderImage> {
-    if !light {
-        static DARK_SKY: OnceLock<Arc<RenderImage>> = OnceLock::new();
-        return DARK_SKY.get_or_init(|| build_sky_render_image(false, accent)).clone();
-    }
-    static LIGHT_SKY: OnceLock<Mutex<Option<([u8; 3], Arc<RenderImage>)>>> = OnceLock::new();
-    let acc = Rgba::from(accent);
-    let key = [(acc.r * 255.0) as u8, (acc.g * 255.0) as u8, (acc.b * 255.0) as u8];
-    let mut guard = LIGHT_SKY.get_or_init(|| Mutex::new(None)).lock();
-    if let Some((k, img)) = guard.as_ref() {
-        if *k == key {
-            return img.clone();
-        }
-    }
-    let img = build_sky_render_image(true, accent);
-    *guard = Some((key, img.clone()));
-    img
 }
 
 #[cfg(test)]

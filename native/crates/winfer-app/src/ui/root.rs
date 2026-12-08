@@ -138,6 +138,7 @@ mod wake_ui;
 mod listen_ui;
 #[path = "home.rs"]
 mod home;
+pub(crate) use home::limit_reply;
 #[path = "spoken_ui.rs"]
 mod spoken_ui;
 #[path = "proactive_ui.rs"]
@@ -1720,14 +1721,6 @@ impl Root {
     fn render_pane(&mut self, pane: &Pane, _index: usize, zoomed: bool, bounds: Bounds<Pixels>, origin: Point<Pixels>, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let code = if self.uses_code(&pane.provider, &pane.id, cx) { self.code_view(&pane.id, window, cx) } else { None };
         let is_code = code.is_some();
-        let sky = code.as_ref().map(|view| {
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(theme::R_LG)
-                .overflow_hidden()
-                .child(view.read(cx).sky_view())
-        });
         let body: AnyElement = match code {
             Some(view) => {
                 view.update(cx, |v, cx| {
@@ -1746,7 +1739,9 @@ impl Root {
         let header = self.render_header(pane, bounds.size.width / px(1.0), zoomed, c, cx);
         let search = if is_code { None } else { self.render_search(&pane.id, *c, cx) };
         let s = self.state.read(cx);
-        let starting = s.starting.get(&pane.id).map(|p| if *p == "worktree" { "Creating worktree…".to_string() } else { format!("Starting {}…", s.provider_name(&pane.provider)) });
+        // A chat whose setup row says what's going on needs no box over it.
+        let setup_row = is_code && s.pane_setups.get(&pane.id).is_some_and(|st| st.should_display());
+        let starting = s.starting.get(&pane.id).filter(|_| !setup_row).map(|p| if *p == "worktree" { "Creating worktree…".to_string() } else { format!("Starting {}…", s.provider_name(&pane.provider)) });
         let dragged = matches!(&self.drag, Some(Drag::Pane { id, active: true, .. }) if *id == pane.id);
         let focused = s.focused_pane_id.as_deref() == Some(&pane.id);
         let c = *c;
@@ -1791,7 +1786,6 @@ impl Root {
                 d.shadow(vec![BoxShadow { color: theme::alpha(c.accent, 0.35), offset: point(px(0.0), px(0.0)), blur_radius: px(0.0), spread_radius: px(1.0), inset: false }])
             })
             .when(dragged, |d| d.opacity(0.35))
-            .children(sky)
             .child(header)
             .child(body_wrap)
             .children(search)
@@ -1802,7 +1796,7 @@ impl Root {
                     ),
                 )
             })
-            // Paint the rounded border on top so inner views (chat/terminal/sky) can never square off the bottom corners.
+            // Paint the rounded border on top so inner views (chat/terminal) can never square off the bottom corners.
             .child(div().absolute().top_0().left_0().size_full().rounded(theme::R_LG).border_1().border_color(if focused { c.border_strong } else { c.border }))
     }
 

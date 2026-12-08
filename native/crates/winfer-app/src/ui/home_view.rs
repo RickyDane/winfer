@@ -376,21 +376,6 @@ impl Root {
         out.extend(threads_combo.map(IntoElement::into_any_element));
         out.extend(self.render_waiting(waiting, c, cx).map(IntoElement::into_any_element));
         out.push(self.render_task_body(t, &who, &label, sub_card, c, window, cx));
-        // The tiles' sky, first so it lies behind the header, transcript and composer.
-        let view = match &who {
-            Who::Orchestrator => {
-                let pane = task_pane(&t.id);
-                self.home_model(&pane).and_then(|_| self.home.views.get(&pane))
-            }
-            Who::Pane(id) => {
-                let provider = self.state.read(cx).pane(id).map(|p| p.provider.clone()).unwrap_or_default();
-                self.uses_code(&provider, id, cx).then(|| self.code_views.get(id)).flatten()
-            }
-            _ => None,
-        };
-        if let Some(view) = view {
-            out.insert(0, div().absolute().inset_0().rounded(crate::theme::R_LG).overflow_hidden().child(view.read(cx).sky_view()).into_any_element());
-        }
         out
     }
 
