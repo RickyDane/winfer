@@ -81,9 +81,9 @@ pub(super) fn card_row(c: Colors, label: &str, hint: Option<String>, control: im
 
 /// [`card_row`] with a reset mark after the label.
 pub(super) fn card_row_marked(c: Colors, label: &str, mark: Option<AnyElement>, hint: Option<String>, control: impl IntoElement) -> Div {
-    div().flex().items_center().gap_4().px_4().py(px(11.0))
+    div().flex().items_center().gap(px(16.0)).min_h(px(52.0)).px(crate::theme::SP_7).py(crate::theme::SP_4)
         .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-            .child(div().flex().items_center().gap_2().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.to_string()).children(mark))
+            .child(div().flex().items_center().gap_2().text_size(T_MD).text_color(c.fg).child(label.to_string()).children(mark))
             .when_some(hint, |d, h| d.child(div().text_size(T_SM).text_color(c.subtle).child(h))))
         .child(div().flex_shrink_0().flex().items_center().gap_2().child(control))
 }
