@@ -138,6 +138,7 @@ mod wake_ui;
 mod listen_ui;
 #[path = "home.rs"]
 mod home;
+pub(crate) use home::limit_reply;
 #[path = "spoken_ui.rs"]
 mod spoken_ui;
 #[path = "proactive_ui.rs"]

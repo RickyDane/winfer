@@ -673,6 +673,65 @@ fn work_group_max_h(pane_h: f32) -> f32 {
     (h * 0.4).max(80.0).round()
 }
 
+/// winfer's own notices while it waits out a usage limit (the harness's `LimitWait`).
+const PAUSED_NOTE: &str = "Out of usage. Paused:";
+const QUEUED_NOTES: [&str; 2] = ["Queued until the usage limit resets", "Queued behind the messages sent while out of usage"];
+
+fn is_note(item: &Item, prefixes: &[&str]) -> bool {
+    matches!(item, Item::Notice { text, error: false, .. } if prefixes.iter().any(|p| text.starts_with(p)))
+}
+
+/// What the provider said about the limit in the turn that ends in the pause notice at `pause`.
+fn limit_replies(items: &[Item], pause: usize) -> impl Iterator<Item = (usize, &str)> {
+    let from = items[..pause].iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |u| u + 1);
+    (from..pause).filter_map(move |ix| match &items[ix] {
+        Item::Text { text, streaming: false, .. } | Item::Notice { text, error: true, .. } if super::root::limit_reply(text) => Some((ix, text.as_str())),
+        _ => None,
+    })
+}
+
+/// A usage limit is said once. While it holds the session (`paused`, or messages still `queued`)
+/// the block above the composer says it, so what repeats it leaves the transcript. Once the pause
+/// is over the provider's reply is the record and the pause notice (stale by then) stays out,
+/// unless it is the only trace of the limit. Other errors are never touched.
+fn without_limit_repeats(mut items: Vec<Item>, paused: bool, queued: bool) -> Vec<Item> {
+    let live = items.iter().rposition(|i| is_note(i, &[PAUSED_NOTE])).filter(|_| paused);
+    let mut out = HashSet::new();
+    for (ix, item) in items.iter().enumerate() {
+        if is_note(item, &[PAUSED_NOTE]) {
+            let replies: Vec<usize> = limit_replies(&items, ix).map(|r| r.0).collect();
+            if Some(ix) == live {
+                out.extend(replies);
+                out.insert(ix);
+            } else if !replies.is_empty() {
+                out.insert(ix);
+            }
+        } else if (paused || queued) && is_note(item, &QUEUED_NOTES) {
+            out.insert(ix);
+        }
+    }
+    let mut ix = 0;
+    items.retain(|_| {
+        ix += 1;
+        !out.contains(&(ix - 1))
+    });
+    items
+}
+
+/// The limit block's title, and whether the provider named no reset time.
+fn limit_facts(items: &[Item]) -> (&'static str, bool) {
+    let Some(pause) = items.iter().rposition(|i| is_note(i, &[PAUSED_NOTE])) else { return ("Out of usage", false) };
+    let said = limit_replies(items, pause).map(|r| r.1.to_lowercase()).collect::<String>();
+    let title = if said.contains("5-hour") {
+        "Stopped at the 5h limit"
+    } else if said.contains("weekly") {
+        "Stopped at the weekly limit"
+    } else {
+        "Out of usage"
+    };
+    (title, matches!(&items[pause], Item::Notice { text, .. } if text.contains("reset time isn't known")))
+}
+
 /// Changes whenever the setup row's height can: its phase, what's open, and each step's text.
 fn setup_signature(setup: &ThreadSetup) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3122,7 +3181,11 @@ impl CodeView {
             return None;
         }
         let (title, detail) = match st.paused_until {
-            Some(at) => ("Out of usage", format!("continues {}", super::root::usage::short_when(at as f64, now_ms() as f64))),
+            Some(at) => {
+                let (title, unknown) = limit_facts(&st.items);
+                let when = super::root::usage::short_when(at as f64, now_ms() as f64);
+                (title, if unknown { format!("reset time unknown · tries again {when}") } else { format!("continues {when}") })
+            }
             None => ("Sending queued messages", String::new()),
         };
         let queued = match st.queued {
@@ -3142,7 +3205,9 @@ impl CodeView {
             .child(Icon::new(IconName::Clock).size(px(14.0)).text_color(c.warning))
             .child(div().flex_shrink_0().child(title))
             .child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(info));
-        let links = div().flex().items_center().pl(px(22.0)).text_size(T_SM).child(stop).when_some(switch, |d, s| d.child(dot()).child(s));
+        let esc = if st.paused_until.is_some() { "Esc stops waiting" } else { "Esc drops the queue" };
+        let links = div().flex().items_center().pl(px(22.0)).text_size(T_SM).child(stop).when_some(switch, |d, s| d.child(dot()).child(s))
+            .child(dot()).child(div().min_w_0().truncate().text_color(c.subtle).child(esc));
         Some(dock_inset(div().mb_2().px(SP_2).flex().flex_col().gap(SP_3).child(line).child(links), false).into_any_element())
     }
 
@@ -4074,6 +4139,12 @@ impl Render for CodeView {
         }
         let compact_tools = self.compact_tools(cx);
         let view_width = ViewWidth::from_settings(&self.app.read(cx).rest);
+        let items = if shown_sub.is_none() {
+            let st = &self.model.read(cx).state;
+            without_limit_repeats(items, st.paused_until.is_some(), st.queued > 0)
+        } else {
+            items
+        };
         // Rows index into this list, so the transcript draws from it too, not from the model's.
         let items = Rc::new(if self.prefs(cx).8 { items } else { items.into_iter().filter(|i| !matches!(i, Item::Notice { text, error: false, .. } if crate::code::bg_note::parse(text).is_some())).collect() });
         let home = shown_sub.is_none() && crate::voice::home_pane(&self.model.read(cx).pane_id).is_some();
@@ -5342,6 +5413,38 @@ mod tests {
         assert!(card.size.height > first.size.height, "{card:?} / {first:?}");
         assert!(vcx.debug_bounds("cw-row-1").expect("the message").top() >= card.bottom() - px(1.0));
         docked(vcx);
+    }
+
+    #[test]
+    fn a_usage_limit_is_said_once() {
+        use super::{limit_facts, without_limit_repeats};
+        use crate::code::state::Item;
+
+        let user = |k: &str| Item::User { key: k.into(), text: "go".into(), images: Vec::new(), at: 0 };
+        let said = |k: &str, text: &str| Item::Text { key: k.into(), text: text.into(), streaming: false };
+        let note = |k: &str, text: &str, error: bool| Item::Notice { key: k.into(), text: text.into(), error };
+        let keys = |items: Vec<Item>| items.iter().map(|i| i.key().to_string()).collect::<Vec<_>>();
+        let items = vec![
+            user("u"),
+            said("work", "Looking."),
+            said("reply", "You've hit your 5-hour limit · resets 11:30pm"),
+            note("pause", "Out of usage. Paused: the limit resets in 1h 40m, then this session continues.", false),
+            note("queued", "Queued until the usage limit resets (1 waiting).", false),
+            note("other", "API Error: 500", true),
+        ];
+        assert_eq!(keys(without_limit_repeats(items.clone(), true, true)), ["u", "work", "other"], "the block says it");
+        assert_eq!(keys(without_limit_repeats(items.clone(), false, false)), ["u", "work", "reply", "queued", "other"], "afterwards the reply is the record");
+        assert_eq!(limit_facts(&items), ("Stopped at the 5h limit", false));
+
+        // No reply to stand for it: once over, the notice is the only record.
+        let bare = vec![user("u"), note("pause", "Out of usage. Paused: the limit's reset time isn't known, so winfer tries again in 5m.", false)];
+        assert_eq!(keys(without_limit_repeats(bare.clone(), true, false)), ["u"]);
+        assert_eq!(keys(without_limit_repeats(bare.clone(), false, false)), ["u", "pause"]);
+        assert_eq!(limit_facts(&bare), ("Out of usage", true));
+
+        // A limit with no block (not waiting for it) keeps its error.
+        let error = vec![user("u"), note("err", "You've hit your weekly limit", true)];
+        assert_eq!(keys(without_limit_repeats(error, false, false)), ["u", "err"]);
     }
 
     #[gpui_kit::test]

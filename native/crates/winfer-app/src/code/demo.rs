@@ -114,6 +114,19 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps.push((700, Ev(json!({ "type": "task", "id": "s2", "tools": 2, "last": "7 of 20 runs passed so far" }))));
         }
         "welcome" | "setup" | "setup-failed" => steps.truncate(2),
+        // Out of usage, as the harness reports it: the reply, its notice, then the wait.
+        "limit" => {
+            steps.truncate(2);
+            let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) + 100 * 60_000;
+            steps.push((300, Type("Move the settings page to the new layout\r")));
+            steps.push((300, Ev(json!({ "type": "turn_start" }))));
+            steps.push((300, Ev(json!({ "type": "text", "id": "l1", "text": "I'll start with the sidebar." }))));
+            steps.push((300, Ev(json!({ "type": "text", "id": "l2", "text": "You've hit your 5-hour limit · resets 11:30pm" }))));
+            steps.push((100, Ev(json!({ "type": "notice", "text": "Out of usage. Paused: the limit resets in 1h 40m, then this session continues. Messages sent meanwhile are queued; Esc stops waiting." }))));
+            steps.push((100, Ev(json!({ "type": "limit_wait", "until": until, "queued": 1 }))));
+            steps.push((100, Ev(json!({ "type": "notice", "text": "Queued until the usage limit resets (1 waiting)." }))));
+            steps.push((100, Ev(json!({ "type": "turn_done" }))));
+        }
         "draft" => {
             steps.truncate(2);
             steps.push((600, Type("Add a settings window")));
