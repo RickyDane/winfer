@@ -57,14 +57,14 @@ impl Root {
             let on = t.id == current;
             let id = t.id;
             bar = bar.child(
-                div().id(SharedString::from(format!("{page}-tab-{id}"))).relative().h(px(38.0)).flex().items_center().gap(px(7.0)).px(px(9.0)).text_size(px(12.5)).cursor_pointer()
+                div().id(SharedString::from(format!("{page}-tab-{id}"))).relative().h(px(38.0)).flex().items_center().gap(px(6.0)).px(px(7.0)).text_size(px(12.5)).cursor_pointer()
                     .text_color(if on { c.fg } else { c.muted })
                     .hover(move |d| d.text_color(c.fg))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(page, id, cx)))
                     .child(Icon::new(t.icon).size(px(14.0)).when(on, |i| i.text_color(c.accent)))
                     .child(t.label)
                     .children(t.extra)
-                    .when(on, |d| d.child(div().absolute().left(px(7.0)).right(px(7.0)).bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.accent))),
+                    .when(on, |d| d.child(div().absolute().left(px(5.0)).right(px(5.0)).bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.accent))),
             );
         }
         bar

@@ -360,10 +360,9 @@ impl Root {
             .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| pick(this, cx))))
             .child(div().flex().items_center().gap_2()
                 .child(lead)
-                .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
-                .child(radio(c, on)))
+                .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string())))
             .child(div().flex_1().text_size(px(11.5)).line_height(px(16.0)).text_color(c.subtle).child(text.to_string()))
-            .child(div().flex().flex_wrap().gap_1().children(badges))
+            .child(div().flex().items_end().gap_1().child(div().flex_1().min_w_0().flex().flex_wrap().gap_1().children(badges)).child(radio(c, on)))
     }
 
     // ───────────────────────── Voice ─────────────────────────

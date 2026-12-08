@@ -680,7 +680,7 @@ impl Root {
             .child(mode_button("mode-system", IconName::Monitor, "System", system).on_click(follow));
         let mark = self.reset_mark("theme", c, cx);
         let grid_for = |want: &str, picked: &str, cx: &mut Context<Self>| {
-            let mut grid = div().flex().flex_wrap().gap_2p5().p_3();
+            let mut grid = div().grid().grid_cols(4).gap_2p5().p_3();
             for t in THEMES.iter().filter(|t| t.mode == want) {
                 let id = t.id.clone();
                 let selected = t.id == picked;
@@ -697,7 +697,7 @@ impl Root {
                         .child(div().flex_1())
                         .child(div().flex().items_center().justify_between().child(dots).child(div().h(px(6.0)).w(px(16.0)).rounded_full().bg(crate::theme::hex(&t.ui.accent)))));
                 grid = grid.child(
-                    div().id(SharedString::from(format!("theme-{id}"))).w(px(160.0)).overflow_hidden().rounded_lg().border_1().cursor_pointer()
+                    div().id(SharedString::from(format!("theme-{id}"))).min_w_0().overflow_hidden().rounded_lg().border_1().cursor_pointer()
                         .border_color(if selected { c.accent } else { c.edge })
                         .when(!selected, |d| d.hover(move |d| d.border_color(Hsla { a: 0.5, ..c.accent })))
                         .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.pick_theme(&id, system_dark))))
@@ -958,7 +958,7 @@ impl Root {
             div().id("settings-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.55)).occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.settings_open = false)))
                 .child(
-                    div().id("settings").w(px(1000.0)).max_w(relative(0.94)).h(px(700.0)).max_h(relative(0.9)).flex().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.panel).shadow_2xl()
+                    div().id("settings").w(px(900.0)).max_w(relative(0.94)).h(px(640.0)).max_h(relative(0.9)).flex().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.panel).shadow_2xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(nav)
                         .child(

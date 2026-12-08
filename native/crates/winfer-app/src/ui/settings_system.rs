@@ -142,11 +142,14 @@ impl Root {
                     .child(icon_tile(c.muted, icon, 24.0)).child(div().flex_1().min_w_0().truncate().child(title.to_string())).child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.success)))
                 .child(div().text_size(px(11.5)).text_color(c.subtle).child(sub))
         };
-        let tiles = div().flex().gap_2p5()
-            .child(included(IconName::SlidersHorizontal, "Settings", "Every page here, shortcuts and themes".into()))
-            .child(included(IconName::Folder, "Workspaces", if workspaces == 1 { "1 workspace and its panes".into() } else { format!("{workspaces} workspaces and their panes") }))
-            .child(included(IconName::Puzzle, "Plugins", "Plugins with their data".into()))
-            .child(included(IconName::ChartColumn, "Usage history", "The last 90 days".into()));
+        // Two by two: four across leave the titles too little room.
+        let tiles = div().flex().flex_col().gap_2p5()
+            .child(div().flex().gap_2p5()
+                .child(included(IconName::SlidersHorizontal, "Settings", "Every page here, shortcuts and themes".into()))
+                .child(included(IconName::Folder, "Workspaces", if workspaces == 1 { "1 workspace and its panes".into() } else { format!("{workspaces} workspaces and their panes") })))
+            .child(div().flex().gap_2p5()
+                .child(included(IconName::Puzzle, "Plugins", "Plugins with their data".into()))
+                .child(included(IconName::ChartColumn, "Usage history", "The last 90 days".into())));
 
         let check = |ok: bool, text: &str| div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(if ok { c.success } else { c.subtle })
             .child(Icon::new(if ok { IconName::CircleCheck } else { IconName::Circle }).size(px(12.0))).child(text.to_string());
@@ -228,7 +231,7 @@ impl Root {
                 .child(div().flex().gap_1().text_size(px(11.5)).text_color(c.subtle).child("or").child(div().text_color(c.accent).child("choose one…")).child("· made with Export on this or another machine"));
             let note = panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
                 .child(Icon::new(IconName::Lightbulb).size(px(15.0)).text_color(c.accent).flex_shrink_0())
-                .child("An export is also a backup: make one before big changes and import it to go back. Importing never merges; it replaces.");
+                .child(div().flex_1().min_w_0().child("An export is also a backup: make one before big changes and import it to go back. Importing never merges; it replaces."));
             return body.child(drop).children(error.map(|e| result_banner(c, &e, None))).child(note);
         };
         let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();

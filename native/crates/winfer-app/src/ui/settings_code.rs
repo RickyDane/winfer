@@ -1032,7 +1032,7 @@ impl Root {
 
         // Thinking levels as cards, each with its budget and how it compares.
         let max_budget = efforts.iter().filter_map(|l| budgets.get(l)).map(|i| digits(&i.read(cx).value())).max().unwrap_or(0).max(1);
-        let mut levels = div().flex().gap_2().px_4().pt(px(14.0)).pb(px(14.0));
+        let mut levels = div().flex().flex_wrap().gap_2().px_4().pt(px(14.0)).pb(px(14.0));
         for (n, level) in efforts.iter().enumerate() {
             let lv = level.clone();
             let remove = div().id(("level-x", n)).size(px(18.0)).flex().items_center().justify_center().rounded(px(4.0)).text_color(c.subtle).cursor_pointer()
@@ -1043,7 +1043,7 @@ impl Root {
                 }))
                 .child(Icon::new(IconName::X).size(px(11.0)));
             let head = div().flex().items_center().justify_between().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(effort_label(level)).child(remove);
-            let card = div().flex_1().min_w_0().flex().flex_col().gap(px(7.0)).p(px(10.0)).rounded(px(9.0)).bg(c.app).child(head);
+            let card = div().flex_1().min_w(px(96.0)).flex().flex_col().gap(px(7.0)).p(px(10.0)).rounded(px(9.0)).bg(c.app).child(head);
             let card = match budgets.get(level) {
                 Some(input) if level != "none" => {
                     let v = digits(&input.read(cx).value());

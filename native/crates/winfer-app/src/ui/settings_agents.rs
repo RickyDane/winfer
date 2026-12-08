@@ -187,11 +187,11 @@ impl Root {
         let col = |w: f32| div().w(px(w)).flex_shrink_0().flex().items_center();
         let head_cell = |text: &'static str| div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(text);
         let mut table = panel(c).overflow_hidden().child(
-            div().flex().items_center().gap_3().px_3p5().h(px(30.0)).bg(alpha(c.app, 0.35)).border_b_1().border_color(alpha(c.border, 0.6))
+            div().flex().items_center().gap_2p5().px_3p5().h(px(30.0)).bg(alpha(c.app, 0.35)).border_b_1().border_color(alpha(c.border, 0.6))
                 .child(col(26.0))
                 .child(div().flex_1().child(head_cell("AGENT")))
-                .child(col(118.0).child(head_cell("VERSION")))
-                .child(col(210.0).child(head_cell("START MODEL")))
+                .child(col(112.0).child(head_cell("VERSION")))
+                .child(col(148.0).child(head_cell("START MODEL")))
                 .child(col(36.0).justify_center().child(head_cell("AUTO")))
                 .child(col(36.0).justify_center().child(head_cell("★"))),
         );
@@ -242,7 +242,7 @@ impl Root {
             } else {
                 None
             };
-            let version = col(118.0).flex_col().items_start().gap(px(3.0)).text_size(T_XS)
+            let version = col(112.0).flex_col().items_start().gap(px(3.0)).text_size(T_XS)
                 .when(!v.current.is_empty(), |d| d.child(div().font_family(mono.clone()).text_color(c.muted).child(v.current.clone())))
                 .children(status);
 
@@ -302,13 +302,13 @@ impl Root {
                     .child(Icon::new(IconName::Star).size(px(15.0))));
 
             table = table.child(
-                div().flex().items_center().gap_3().px_3p5().min_h(px(54.0)).py_2()
+                div().flex().items_center().gap_2p5().px_3p5().min_h(px(54.0)).py_2()
                     .when(i > 0, |d| d.border_t_1().border_color(alpha(c.border, 0.6)))
                     .when(is_default, |d| d.bg(alpha(c.accent, 0.06)))
                     .child(mark_tile(c, &p.id, 26.0))
                     .child(name)
                     .child(version)
-                    .child(col(210.0).child(model))
+                    .child(col(148.0).child(model))
                     .child(col(36.0).justify_center().child(auto))
                     .child(col(36.0).justify_center().child(star)),
             );
