@@ -1141,6 +1141,37 @@ fn resolve_shown_workspace(
     current.filter(|id| exists(id)).or(active_workspace).map(str::to_string)
 }
 
+/// One of the curved feet that join the active tab to the toolbar below it (mockup
+/// `.btab.on::before/::after`): the corner beside the tab's bottom, filled up to a quarter circle,
+/// on the tab's left (`left`) or right side.
+pub(crate) fn tab_foot(color: Hsla, left: bool) -> impl IntoElement {
+    canvas(|_, _, _| {}, move |b, _, window, _| {
+        const STEPS: usize = 12;
+        let r = b.size.width;
+        // The arc's centre: the square's top corner away from the tab.
+        let (center_x, center_y) = (if left { b.left() } else { b.right() }, b.top());
+        // The side touching the tab.
+        let near = if left { b.right() } else { b.left() };
+        let mut path = PathBuilder::fill();
+        path.move_to(point(near, b.top()));
+        path.line_to(point(near, b.bottom()));
+        path.line_to(point(center_x, b.bottom()));
+        for i in 1..=STEPS {
+            let a = (1.0 - i as f32 / STEPS as f32) * std::f32::consts::FRAC_PI_2;
+            let dx = r * a.cos();
+            path.line_to(point(if left { center_x + dx } else { center_x - dx }, center_y + r * a.sin()));
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    })
+    .absolute()
+    .bottom_0()
+    .size(R_MD)
+    .when(left, |d| d.left(-R_MD))
+    .when(!left, |d| d.right(-R_MD))
+}
+
 /// Which `(workspace_id, workspace_name, tabs)` groups appear in the browser tab strip.
 /// - When `show_all` is true (Overview, etc.): every workspace with open tabs, in workspace order.
 /// - When `show_all` is false (Workspace view): only the active workspace's tabs.
@@ -1606,7 +1637,19 @@ impl BrowserPanel {
                     self.mobile.insert(w);
                 }
             }
-            self.navigate(url, cx);
+            // Several (space-separated) open in tabs of their own, the first one active.
+            let mut urls = url.split_whitespace().map(str::to_string);
+            let first = self.workspace.clone().and_then(|w| self.active_tab.get(&w).cloned().map(|t| (w, t)));
+            if let Some(url) = urls.next() {
+                self.navigate(url, cx);
+            }
+            for url in urls {
+                self.new_tab(cx);
+                self.navigate(url, cx);
+            }
+            if let Some((w, t)) = first {
+                self.active_tab.insert(w, t);
+            }
         }
         cx.notify();
     }
@@ -3184,6 +3227,7 @@ impl BrowserPanel {
                         .when(is_active, |d| d.bg(active_bg).text_color(c.fg))
                         .when(!is_active, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                         .when(separator, |d| d.child(div().absolute().left_0().top(px(9.0)).bottom(px(9.0)).w(px(1.0)).bg(c.border_strong)))
+                        .when(is_active, |d| d.child(tab_foot(active_bg, true)).child(tab_foot(active_bg, false)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.workspace = Some(select_ws.clone());
                             this.active_tab.insert(select_ws.clone(), select.clone());

@@ -2085,6 +2085,10 @@ impl Render for Root {
         }
         #[cfg(debug_assertions)]
         if self.state.read(cx).hydrated && !std::mem::replace(&mut self.dev_layer_opened, true) {
+            // Development aid: start in this theme (`WINFER_NATIVE_THEME=light`).
+            if let Ok(theme) = std::env::var("WINFER_NATIVE_THEME") {
+                self.update_state(cx, |s| s.theme = theme);
+            }
             match std::env::var("WINFER_NATIVE_LAYER").as_deref() {
                 Ok("palette") => self.execute(Command::Palette(None), window, cx),
                 Ok("toasts") => self.toast_demo(cx),
@@ -2171,6 +2175,7 @@ impl Render for Root {
                 Ok("undock") => self.execute(Command::BrowserUndock, window, cx),
                 Ok("browser") => self.execute(Command::SidePanel { panel: SidePanel::Browser, show: true }, window, cx),
                 Ok("side-terminal") => self.execute(Command::SidePanel { panel: SidePanel::Terminal, show: true }, window, cx),
+                Ok("devices") => self.execute(Command::SidePanel { panel: SidePanel::Device, show: true }, window, cx),
                 Ok(other) if other.starts_with("settings-search:") => {
                     self.execute(Command::Settings(Some("general".into())), window, cx);
                     self.settings_ui_for_dev(other["settings-search:".len()..].to_string(), window, cx);
