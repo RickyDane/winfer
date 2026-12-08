@@ -1246,7 +1246,7 @@ mod tests {
     use super::{
         Account, CLAUDE_POLL_INTERVAL_MS, MeterState, PollState, RATE_LIMIT_BASE_MS, RATE_LIMIT_MAX_MS, Snapshot, TRANSIENT_NO_DATA_RETRY_MS, TRANSIENT_WITH_DATA_RETRY_MS, UsageErrorKind, UsageStore,
         UsageWindow, apply_poll_error, apply_poll_success, duration, group_windows, left_now, bar_tone, overall_left, overall_summary, pooled, popover_window_view, prune_samples, runs_out_at,
-        should_auto_poll, snapshot_age_label, start_account, theme, tightest, usage_key,
+        should_auto_poll, snapshot_age_label, start_account, tightest, usage_key,
     };
     use std::collections::HashMap;
 

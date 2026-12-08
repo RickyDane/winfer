@@ -2,7 +2,7 @@
 //! `history.ts`, `toolStats.ts` and the Limits list in `UsageMeter.tsx`): token use and API cost
 //! over time, per model and per task; the plan limits; the agents' tool calls.
 
-use crate::theme::{ICON_XS, SP_1, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
+use crate::theme::{H_INPUT, ICON_XS, R_MD, SP_1, SP_2, T_XL, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
 use crate::ui::kit;
 use super::usage::{limit_row, reset_short, short_window_label};
 use super::dialogs::relative_time;
@@ -15,8 +15,6 @@ use winfer_backend::{tool_stats, usage_history};
 
 /// Agents in chart order.
 pub const SERIES: [&str; 5] = ["claude", "codex", "agy", "opencode", "pi"];
-const SERIES_COLORS: [&str; 5] = ["#cf6e4e", "#6d7cff", "#38bdf8", "#25a28f", "#eab308"];
-
 fn series_name(p: &str) -> &str {
     match p {
         "claude" => "Claude Code",
@@ -29,7 +27,56 @@ fn series_name(p: &str) -> &str {
 }
 
 fn series_color(p: &str, c: &Colors) -> Hsla {
-    SERIES.iter().position(|s| *s == p).map_or(c.subtle, |i| theme::hex(SERIES_COLORS[i]))
+    match p {
+        "claude" => theme::hex(theme::brand::CLAUDE),
+        "agy" => theme::hex(theme::brand::GEMINI),
+        "opencode" => theme::hex(theme::brand::OPENCODE),
+        "pi" => theme::hex(theme::brand::LOCAL),
+        "codex" => theme::alpha(c.fg, 0.75),
+        _ => c.subtle,
+    }
+}
+
+/// One breakdown row.
+#[derive(Default)]
+struct Share {
+    name: String,
+    detail: Option<String>,
+    tip: Option<String>,
+    provider: Option<String>,
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cost: f64,
+    priced: bool,
+}
+
+impl Share {
+    fn add(&mut self, input: f64, output: f64, cache_read: f64, cost: f64, priced: bool) {
+        self.input += input;
+        self.output += output;
+        self.cache_read += cache_read;
+        self.cost += cost;
+        self.priced |= priced;
+    }
+
+    fn tokens(&self) -> f64 {
+        self.input + self.output + self.cache_read
+    }
+}
+
+/// Tokens per (weekday, hour) from the hourly rows since `since`; `slot` places an hour.
+fn hour_grid(rows: &[Value], since: f64, slot: impl Fn(f64) -> (usize, usize)) -> [[f64; 24]; 7] {
+    let mut grid = [[0.0; 24]; 7];
+    for r in rows {
+        let hour = r["hour"].as_f64().unwrap_or(0.0);
+        if hour < since {
+            continue;
+        }
+        let (day, h) = slot(hour);
+        grid[day][h] += ["input", "output", "cacheRead", "cacheWrite"].iter().map(|k| r[*k].as_f64().unwrap_or(0.0)).sum::<f64>();
+    }
+    grid
 }
 
 /// The local day's start (ms since the epoch).
@@ -324,10 +371,10 @@ impl Root {
 
     /// A stat: small label, big value and a detail line.
     fn stat(c: Colors, label: &str, icon: Option<IconName>, value: String, value_color: Hsla, detail: Option<(String, Hsla)>) -> Div {
-        super::settings_kit::panel(c).flex_1().min_w_0().gap_1().px_3p5().py_3()
-            .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle).children(icon.map(|i| Icon::new(i).size(px(12.0)))).child(label.to_string()))
-            .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(value_color).child(value))
-            .when_some(detail, |d, (t, color)| d.child(div().truncate().text_size(px(11.5)).text_color(color).child(t)))
+        div().flex_1().min_w_0().flex().flex_col().gap(SP_1).px(SP_7).py(SP_6).rounded(R_MD).bg(c.raised).border_1().border_color(c.border)
+            .child(div().flex().items_center().gap_1p5().text_size(T_XS).text_color(c.subtle).children(icon.map(|i| Icon::new(i).size(ICON_XS))).child(label.to_string()))
+            .child(div().text_size(T_XL).font_weight(FontWeight::SEMIBOLD).text_color(value_color).child(value))
+            .when_some(detail, |d, (t, color)| d.child(div().text_size(T_XS).text_color(color).child(t)))
     }
 
     /// The open tab: Limits, Spend or Tools (remembered across launches).
@@ -340,7 +387,7 @@ impl Root {
         self.page_tab("usage", saved)
     }
 
-    /// The tab bar, with the range (Spend and Tools share one), the data's age and Refresh on the right.
+    /// The tab bar, with the data's age and Refresh on the right.
     pub(super) fn usage_tabs(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         use super::settings_kit::{PageTab, tab_dot};
         let tab = self.usage_tab(cx);
@@ -373,15 +420,6 @@ impl Root {
                 ago => format!("updated {ago} ago"),
             })
         };
-        let range = (tab != "limits").then(|| {
-            let current = self.usage_range("range", Range::Week, cx);
-            self.seg_control("usage-range", Range::ALL.iter().map(|r| (*r, r.short())).collect(), current, c, cx, |this, r, cx| {
-                this.usage_page.hover = None;
-                this.usage_page.tools_error = None;
-                this.save("range", r.id(), cx);
-            })
-        });
-        let providers = (tab != "tools").then(|| self.provider_filter(c, cx)).flatten();
         let refresh = div().id("usage-refresh").size(px(28.0)).flex().items_center().justify_center().rounded_md().text_color(c.subtle).cursor_pointer()
             .hover(move |d| d.bg(c.hover).text_color(c.fg))
             .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
@@ -404,7 +442,7 @@ impl Root {
             .child(Icon::new(IconName::RefreshCw).size(px(14.0)));
         self.page_tab_bar("usage", tab, tabs, c, cx)
             .child(div().flex_1())
-            .child(div().h(px(38.0)).flex().items_center().gap_2().children(self.usage_machine_picker(c, cx)).children(providers).children(range).child(div().text_size(px(11.5)).text_color(c.subtle).child(age)).child(refresh))
+            .child(div().h(px(38.0)).flex().items_center().gap_2().children(self.usage_machine_picker(c, cx)).child(div().text_size(px(11.5)).text_color(c.subtle).child(age)).child(refresh))
     }
 
     /// Settings → Usage & limits: the open tab (the tab bar is [`Root::usage_tabs`]).
@@ -431,96 +469,274 @@ impl Root {
             .children(right)
     }
 
+    /// Range and agent filter above a tab's figures.
+    fn usage_filters(&mut self, range: bool, providers: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+        let current = self.usage_range("range", Range::Week, cx);
+        let mut row = div().flex().flex_wrap().items_center().gap(SP_4);
+        if range {
+            let mut seg = kit::segmented(c);
+            for r in Range::ALL {
+                seg = seg.child(kit::segment(c, SharedString::from(format!("usage-range-{}", r.id())), r == current).child(r.short()).on_click(cx.listener(move |this, _, _, cx| {
+                    this.usage_page.hover = None;
+                    this.usage_page.tools_error = None;
+                    this.save("range", r.id(), cx);
+                })));
+            }
+            row = row.child(seg);
+        }
+        row.children(if providers { self.provider_filter(c, cx) } else { None })
+    }
+
     fn history_tab(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        use super::settings_kit::{mini_switch, panel, section};
-        if self.usage_page.machine.is_none() && self.usage_page.rows.is_none() && !self.usage_page.loading && self.usage_page.error.is_none() {
+        use super::settings_kit::{mini_switch, panel};
+        let local = self.usage_page.machine.is_none();
+        if local && self.usage_page.rows.is_none() && !self.usage_page.loading && self.usage_page.error.is_none() {
             self.load_usage_history(cx);
         }
         let range = self.usage_range("range", Range::Week, cx);
-        let metric = self.saved("metric", cx).unwrap_or_else(|| "cost".into());
+        let metric = self.saved("metric", cx).unwrap_or_else(|| "tokens".into());
         let kind = self.saved("chart", cx).unwrap_or_else(|| "bars".into());
-        let mono = crate::fonts::mono(cx);
-        // The one setting here sits next to the spend it shows.
-        let pane_cost = self.state.read(cx).show_pane_cost;
-        let option = div().flex().items_center().gap_2()
-            .children(self.reset_mark("usage.cost", c, cx))
-            .child(div().id("pane-cost").flex().items_center().gap_2().h(px(28.0)).pl_2p5().pr_2().rounded_md().border_1().border_color(c.edge).bg(c.raised).text_size(T_SM).text_color(c.fg).cursor_pointer()
-                .hover(move |d| d.bg(c.hover))
-                .tooltip(|window, cx| Tooltip::new("Each agent shows what its task has cost so far, at API prices.").build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.show_pane_cost = !s.show_pane_cost)))
-                .child(Icon::new(IconName::Tag).size(px(13.0)).text_color(c.subtle))
-                .child("Show task cost on panes")
-                .child(mini_switch(c, pane_cost)));
-        let mut page = div().flex().flex_col().gap_4()
-            .child(Self::usage_intro(c, "spend-info", "From Claude Code, Codex, Antigravity, OpenCode and Pi's logs, at API prices.", "On a subscription plan you don't pay this; it shows what the plan saves. History is kept for 90 days.", Some(option.into_any_element())));
+        let mut page = div().flex().flex_col().gap(SP_5).child(self.usage_filters(true, true, c, cx));
         if let Some(e) = &self.usage_page.error {
             page = page.child(super::settings_kit::banner(c.danger, IconName::CircleAlert, e.clone()));
         }
         let Some(mut rows) = self.usage_page.rows.clone() else {
-            return page.child(div().text_xs().text_color(c.subtle).child("Reading usage from the agents' logs…"));
+            return page.child(div().text_size(T_SM).text_color(c.subtle).child("Reading usage from the agents' logs…"));
         };
-        let only = self.usage_provider(cx);
-        if only != "all" && self.usage_providers().contains(&only) {
+        let only = Some(self.usage_provider(cx)).filter(|p| self.usage_providers().contains(p));
+        if let Some(only) = &only {
             rows.retain(|r| r["provider"].as_str() == Some(only.as_str()));
         }
         let now = now_ms();
         let bars = to_bars(&rows, range, now);
-        let models = model_totals(&rows, bars[0].start);
+        let since = bars[0].start;
+        let models = model_totals(&rows, since);
         let sum = |f: fn(&ModelTotal) -> f64| models.iter().map(f).sum::<f64>();
+        let cost = sum(|m| m.cost);
         let unpriced = models.iter().filter(|m| !m.priced).count();
-        let providers: Vec<&str> = SERIES.iter().copied().filter(|p| models.iter().any(|m| m.provider == *p)).collect();
-        // Each agent's share of the cost (of the tokens when nothing has a price).
-        let total_cost = sum(|m| m.cost);
-        let by_cost = total_cost > 0.0;
-        let shares: Vec<(&str, f64)> = providers.iter().map(|p| (*p, models.iter().filter(|m| m.provider == *p).map(|m| if by_cost { m.cost } else { m.tokens() }).sum::<f64>())).collect();
-        let share_total: f64 = shares.iter().map(|s| s.1).sum();
-        let mut share_bar = div().flex().h(px(8.0)).gap(px(2.0)).rounded_full().overflow_hidden().bg(c.active);
-        let mut share_legend = div().flex().flex_wrap().gap_x_3().gap_y_1();
-        for (p, v) in &shares {
-            if *v > 0.0 && share_total > 0.0 {
-                share_bar = share_bar.child(div().h_full().bg(series_color(p, &c)).flex_grow((*v / share_total) as f32).flex_basis(px(0.0)));
-                share_legend = share_legend.child(div().flex().items_center().gap_1p5().text_size(T_XS).text_color(c.muted).child(div().size_2().rounded_sm().bg(series_color(p, &c))).child(format!("{} {}%", series_name(p), (v / share_total * 100.0).round())));
-            }
+
+        // The change against the period before, while the 90 days read still hold all of it.
+        let before = (range.days() * 2 <= 90).then(|| model_totals(&rows, since - (now - since)).iter().map(|m| m.cost).sum::<f64>() - cost).filter(|b| *b > 0.005);
+        let cost_note = if unpriced > 0 {
+            Some((format!("{unpriced} model{} without a known price", if unpriced > 1 { "s" } else { "" }), c.warning))
+        } else {
+            before.map(|b| (format!("{}{:.0}% vs previous {}", if cost >= b { "+" } else { "−" }, ((cost - b) / b * 100.0).abs(), range.short()), c.muted))
+        };
+        let (input, read, write) = (sum(|m| m.input), sum(|m| m.cache_read), sum(|m| m.cache_write));
+        let prompt = input + read + write;
+        // Tool calls come from their own scan of the logs (this machine only, all agents).
+        if local && self.usage_page.tools.as_ref().is_none_or(|(r, _)| *r != range) && !self.usage_page.tools_loading && self.usage_page.tools_error.is_none() {
+            self.load_tools(range, cx);
         }
-        let by_agent = panel(c).flex_1().min_w_0().gap_2().px_3p5().py_3()
-            .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle).child(Icon::new(IconName::ChartColumn).size(px(12.0))).child(if by_cost { "By agent" } else { "By agent (tokens)" }))
-            .child(if share_total > 0.0 { share_bar.into_any_element() } else { div().text_size(T_SM).text_color(c.subtle).child("No usage in this range").into_any_element() })
-            .child(share_legend);
-        page = page.child(div().flex().gap_2p5()
-            .child(Self::stat(c, "Estimated API cost", Some(IconName::Coins), format_cost(total_cost), c.fg, (unpriced > 0).then(|| (format!("{unpriced} model{} without a known price", if unpriced > 1 { "s" } else { "" }), c.warning))))
-            .child(Self::stat(c, "Tokens", Some(IconName::Layers), format_tokens(sum(ModelTotal::tokens)), c.fg, Some((format!("{} in · {} out · {} cached", format_tokens(sum(|m| m.input)), format_tokens(sum(|m| m.output)), format_tokens(sum(|m| m.cache_read))), c.subtle))))
-            .child(by_agent));
-        let metric_toggle = self.seg_control("usage-metric", vec![(true, "Cost"), (false, "Tokens")], metric == "cost", c, cx, |this, cost, cx| this.save("metric", if cost { "cost" } else { "tokens" }, cx));
-        let kind_toggle = self.seg_control("usage-kind", vec![(true, "Bars"), (false, "Line")], kind == "bars", c, cx, |this, bars, cx| this.save("chart", if bars { "bars" } else { "line" }, cx));
-        let mut legend = div().flex().flex_1().justify_end().gap_3();
+        let calls = self.usage_page.tools.as_ref().filter(|(r, _)| local && *r == range).map(|(_, rep)| (rep["calls"].as_f64().unwrap_or(0.0), rep["failed"].as_f64().unwrap_or(0.0)));
+        let mut figures = div().flex().gap(SP_4)
+            .child(Self::stat(c, "Estimated API cost", None, format_cost(cost), c.fg, cost_note))
+            .child(Self::stat(c, "Tokens", None, format_tokens(sum(ModelTotal::tokens)), c.fg, Some((format!("↑ {} in · ↓ {} out", format_tokens(input), format_tokens(sum(|m| m.output))), c.muted))))
+            .child(Self::stat(c, "Cache hit", None, if prompt > 0.0 { format!("{:.0}%", read / prompt * 100.0) } else { "—".into() }, c.fg, Some((format!("{} read · {} written", format_tokens(read), format_tokens(write)), c.muted))));
+        if local {
+            let (value, note) = match calls {
+                Some((n, failed)) => (format_count(n.round() as u64), format!("{} failed{}", format_count(failed.round() as u64), if only.is_some() { " · all agents" } else { "" })),
+                None => ("…".to_string(), "reading the logs".to_string()),
+            };
+            figures = figures.child(Self::stat(c, "Tool calls", None, value, c.fg, Some((note, c.muted))));
+        }
+        page = page.child(figures);
+
+        let providers: Vec<&str> = SERIES.iter().copied().filter(|p| models.iter().any(|m| m.provider == *p)).collect();
+        let seg2 = |ids: [(&'static str, &'static str); 2], current: &str, key: &'static str, cx: &mut Context<Self>| {
+            let mut seg = kit::segmented(c);
+            for (id, label) in ids {
+                seg = seg.child(kit::segment(c, SharedString::from(format!("usage-{key}-{id}")), id == current).child(label).on_click(cx.listener(move |this, _, _, cx| this.save(key, id, cx))));
+            }
+            seg
+        };
+        let title = format!("{} per {}", if metric == "cost" { "Cost" } else { "Tokens" }, if range == Range::Day { "hour" } else { "day" });
+        let mut legend = div().flex().flex_wrap().gap(SP_6);
         for p in &providers {
             legend = legend.child(div().flex().items_center().gap_1p5().text_size(T_XS).text_color(c.muted).child(div().size_2().rounded_sm().bg(series_color(p, &c))).child(series_name(p).to_string()));
         }
-        page = page.child(panel(c).gap_3().p_3p5()
-            .child(div().flex().items_center().gap_2().child(metric_toggle).child(kind_toggle).child(legend))
-            .child(self.usage_chart(&bars, metric == "cost", kind == "bars", range, c, cx)));
-        page = page.child(section(c, "Models", None));
-        if models.is_empty() {
-            page = page.child(panel(c).child(super::settings_kit::empty_state(c, IconName::ChartColumn, "No agent usage in this range.")));
-        } else {
-            let head = |t: &'static str, right: bool| div().flex_1().when(right, |d| d.text_right()).child(t);
-            let mut table = panel(c).overflow_hidden().text_size(T_SM)
-                .child(div().flex().items_center().h(px(36.0)).px_3p5().text_size(T_XS).text_color(c.subtle)
-                    .child(head("Model", false).flex_grow(2.0)).child(head("Input", true)).child(head("Output", true)).child(head("Cache read", true)).child(head("Cache write", true)).child(head("Cost", true)));
-            for m in &models {
-                let cell = |v: String| div().flex_1().text_right().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).child(v);
-                let tip = format!("{} · {}", series_name(&m.provider), m.model);
-                table = table.child(div().flex().items_center().h(px(38.0)).px_3p5().border_t_1().border_color(c.border)
-                    .child(div().id(SharedString::from(format!("model-{}-{}", m.provider, m.model))).flex_1().flex_grow(2.0).min_w_0().flex().items_center().gap_2()
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .child(div().size_2().flex_shrink_0().rounded_sm().bg(series_color(&m.provider, &c)))
-                        .child(div().truncate().text_color(c.fg).child(m.model.clone())))
-                    .child(cell(format_tokens(m.input))).child(cell(format_tokens(m.output))).child(cell(format_tokens(m.cache_read))).child(cell(format_tokens(m.cache_write)))
-                    .child(div().flex_1().text_right().font_family(mono.clone()).text_size(px(11.5)).text_color(if m.priced { c.fg } else { c.subtle }).child(if m.priced { format_cost(m.cost) } else { "—".into() })));
-            }
-            page = page.child(table);
+        page = page.child(panel(c).gap_3().p(SP_7)
+            .child(div().flex().items_center().gap(SP_4)
+                .child(div().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title))
+                .child(div().flex_1())
+                .child(seg2([("tokens", "Tokens"), ("cost", "Cost")], &metric, "metric", cx))
+                .child(seg2([("bars", "Bars"), ("line", "Line")], &kind, "chart", cx)))
+            .child(self.usage_chart(&bars, metric == "cost", kind == "bars", range, c, cx))
+            .child(legend));
+
+        page = page.child(self.breakdown(&models, only.as_deref(), range, c, cx));
+        page = page.child(self.heatmap(&rows, since, range, c));
+
+        let pane_cost = self.state.read(cx).show_pane_cost;
+        page.child(div().flex().items_center().gap(SP_4).text_size(T_XS).text_color(c.subtle)
+            .child("From the agents' logs, at API prices.")
+            .child(div().id("spend-info").hover(move |d| d.text_color(c.fg)).tooltip(kit::tip("Claude Code, Codex, Antigravity, OpenCode and Pi. On a subscription plan you don't pay this; it shows what the plan is worth.")).child(Icon::new(IconName::Info).size(ICON_XS)))
+            .child(div().flex_1())
+            .children(self.reset_mark("usage.cost", c, cx))
+            .child(div().id("pane-cost").flex().items_center().gap(SP_4).cursor_pointer().text_color(c.muted)
+                .tooltip(kit::tip("Each agent shows what its task has cost so far, at API prices."))
+                .on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.show_pane_cost = !s.show_pane_cost)))
+                .child("Show task cost on panes")
+                .child(mini_switch(c, pane_cost))))
+    }
+
+    /// Spend broken down by model, agent, task (worktree) or workspace, each with its share.
+    fn breakdown(&mut self, models: &[ModelTotal], only: Option<&str>, range: Range, c: Colors, cx: &mut Context<Self>) -> Div {
+        // Tasks and workspaces come from this machine's folders only.
+        let local = self.usage_page.machine.is_none();
+        let tabs: &[(&str, &str)] = if local { &[("model", "Model"), ("agent", "Agent"), ("task", "Task"), ("workspace", "Workspace")] } else { &[("model", "Model"), ("agent", "Agent")] };
+        let saved = self.saved("breakdown", cx);
+        let tab = tabs.iter().find(|t| Some(t.0) == saved.as_deref()).map_or("model", |t| t.0);
+        let mut seg = kit::segmented(c);
+        for &(id, label) in tabs {
+            let id: &'static str = match id {
+                "agent" => "agent",
+                "task" => "task",
+                "workspace" => "workspace",
+                _ => "model",
+            };
+            seg = seg.child(kit::segment(c, SharedString::from(format!("breakdown-{id}")), id == tab).child(label.to_string()).on_click(cx.listener(move |this, _, _, cx| {
+                this.usage_page.all_tasks = false;
+                this.save("breakdown", id, cx);
+            })));
         }
-        page.children(self.by_task(range, c, cx))
+        if matches!(tab, "task" | "workspace") && self.usage_page.by_dir.as_ref().is_none_or(|(r, _)| *r != range) {
+            self.usage_page.by_dir = Some((range, Vec::new()));
+            self.load_by_dir(range, cx);
+        }
+        let mut rows: Vec<Share> = match tab {
+            "agent" => {
+                let mut by: Vec<Share> = Vec::new();
+                for m in models {
+                    let name = series_name(&m.provider).to_string();
+                    let i = by.iter().position(|r| r.name == name).unwrap_or_else(|| {
+                        by.push(Share { name, provider: Some(m.provider.clone()), ..Default::default() });
+                        by.len() - 1
+                    });
+                    by[i].add(m.input, m.output, m.cache_read, m.cost, m.priced);
+                }
+                by
+            }
+            "task" | "workspace" => self.dir_shares(tab == "workspace", only, cx),
+            _ => models.iter().map(|m| {
+                let mut r = Share { name: m.model.clone(), provider: Some(m.provider.clone()), ..Default::default() };
+                r.add(m.input, m.output, m.cache_read, m.cost, m.priced);
+                r
+            }).collect(),
+        };
+        rows.sort_by(|a, b| b.cost.total_cmp(&a.cost).then(b.tokens().total_cmp(&a.tokens())));
+        let max = rows.iter().map(|r| r.cost).fold(0.0, f64::max);
+        let cell = |w: f32, v: String| div().w(px(w)).flex_shrink_0().text_right().text_color(c.muted).child(v);
+        let head = |w: f32, v: &'static str| div().w(px(w)).flex_shrink_0().text_right().child(v);
+        let mono = crate::fonts::mono(cx);
+        let mut table = super::settings_kit::panel(c).overflow_hidden().text_size(T_SM)
+            .child(div().flex().items_center().h(H_INPUT).px(SP_7).text_size(T_XS).text_color(c.subtle)
+                .child(div().flex_1().child(tabs.iter().find(|t| t.0 == tab).map_or("Model", |t| t.1).to_string()))
+                .child(head(64.0, "Input")).child(head(64.0, "Output")).child(head(80.0, "Cache read")).child(head(140.0, "Cost")));
+        let all = self.usage_page.all_tasks;
+        for (i, r) in rows.iter().take(if all { rows.len() } else { 8 }).enumerate() {
+            let tip = r.tip.clone();
+            let share = if max > 0.0 { (r.cost / max) as f32 } else { 0.0 };
+            table = table.child(div().id(("breakdown-row", i)).flex().items_center().min_h(px(38.0)).py(SP_2).px(SP_7).border_t_1().border_color(c.border)
+                .when_some(tip, |d, t| d.tooltip(kit::tip(t)))
+                .child(div().flex_1().min_w_0().flex().items_center().gap(SP_4)
+                    .when_some(r.provider.clone(), |d, p| d.child(crate::ui::code_pickers::mark(c, &p, 14.0, 1.0)))
+                    .child(div().min_w_0().flex().flex_col()
+                        .child(div().truncate().text_color(c.fg).child(r.name.clone()))
+                        .when_some(r.detail.clone(), |d, t| d.child(div().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(t)))))
+                .child(cell(64.0, format_tokens(r.input))).child(cell(64.0, format_tokens(r.output))).child(cell(80.0, format_tokens(r.cache_read)))
+                .child(div().w(px(140.0)).flex_shrink_0().flex().items_center().justify_end().gap(SP_4)
+                    .child(div().w(px(56.0)).h(px(3.0)).rounded_full().bg(c.active).child(div().h_full().rounded_full().bg(c.muted).w(relative(share))))
+                    .child(div().w(px(64.0)).text_right().text_color(if r.priced { c.fg } else { c.subtle }).child(if r.priced || r.cost > 0.0 { format_cost(r.cost) } else { "—".into() }))));
+        }
+        if rows.is_empty() {
+            let text = if matches!(tab, "task" | "workspace") { "No folders with agent usage in this range (or still reading)." } else { "No agent usage in this range." };
+            table = table.child(div().border_t_1().border_color(c.border).px(SP_7).py_3().text_color(c.subtle).child(text));
+        }
+        if rows.len() > 8 {
+            table = table.child(div().id("breakdown-more").border_t_1().border_color(c.border).py_2().text_center().text_size(T_XS).text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.usage_page.all_tasks = !this.usage_page.all_tasks;
+                    cx.notify();
+                }))
+                .child(if all { "Show fewer".to_string() } else { format!("Show all {}", rows.len()) }));
+        }
+        div().flex().flex_col().gap(SP_4)
+            .child(div().flex().items_center().mx(px(2.0)).text_size(T_XS).text_color(c.subtle).child("Breakdown").child(div().flex_1()).child(seg))
+            .child(table)
+    }
+
+    /// The folders agents worked in as tasks (one per worktree) or summed per workspace, counting
+    /// only the filtered agent's models.
+    fn dir_shares(&self, by_workspace: bool, only: Option<&str>, cx: &App) -> Vec<Share> {
+        let s = self.state.read(cx);
+        let panes: Vec<&Pane> = s.all_panes().collect();
+        let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
+        let mut out: Vec<Share> = Vec::new();
+        for d in self.usage_page.by_dir.iter().flat_map(|(_, rows)| rows) {
+            let dir = d["dir"].as_str().unwrap_or_default().to_string();
+            let pane = panes.iter().find(|p| p.worktree.as_ref().is_some_and(|t| norm(&t.path) == norm(&dir))).or_else(|| panes.iter().find(|p| p.worktree.is_none() && norm(&p.cwd) == norm(&dir)));
+            let rooted = s.workspaces.iter().find(|w| norm(&w.root_dir) == norm(&dir));
+            let models: Vec<&Value> = d["models"].as_array().into_iter().flatten().filter(|m| only.is_none_or(|p| m["provider"] == p)).collect();
+            if models.is_empty() {
+                continue;
+            }
+            let (name, detail) = if by_workspace {
+                let workspace = pane.and_then(|p| s.workspaces.iter().find(|w| w.id == p.workspace_id))
+                    .or(rooted)
+                    .or_else(|| s.workspaces.iter().find(|w| !w.root_dir.is_empty() && norm(&dir).starts_with(&format!("{}/", norm(&w.root_dir)))));
+                (workspace.map_or_else(|| "Other folders".to_string(), |w| w.name.clone()), None)
+            } else {
+                match (pane, rooted) {
+                    (Some(p), _) => (s.pane_label(p), Some(p.worktree.as_ref().map_or(dir.clone(), |t| t.branch.clone()))),
+                    (None, Some(w)) => (w.name.clone(), Some("project folder".to_string())),
+                    _ => (dir.rsplit('/').find(|p| !p.is_empty()).unwrap_or(&dir).to_string(), Some(dir.clone())),
+                }
+            };
+            let i = by_workspace.then(|| out.iter().position(|r| r.name == name)).flatten().unwrap_or_else(|| {
+                let tip = (!by_workspace).then(|| format!("{dir}\n\n{}", pane_header::cost_breakdown(d, "in this worktree")));
+                out.push(Share { name, detail, tip, ..Default::default() });
+                out.len() - 1
+            });
+            for m in models {
+                let n = |k: &str| m[k].as_f64().unwrap_or(0.0);
+                out[i].add(n("input"), n("output"), n("cacheRead"), n("cost"), m["priced"] == true);
+            }
+        }
+        out
+    }
+
+    /// Weekday × hour of day, darker where more tokens were used.
+    fn heatmap(&self, rows: &[Value], since: f64, range: Range, c: Colors) -> Div {
+        const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        let grid = hour_grid(rows, since, |ms| {
+            let tm = super::usage::local_tm(ms);
+            ((tm.tm_wday as usize + 6) % 7, tm.tm_hour as usize % 24)
+        });
+        let max = grid.iter().flatten().copied().fold(0.0, f64::max);
+        let level = |v: f64| if v <= 0.0 || max <= 0.0 { 0.04 } else { [0.16, 0.28, 0.4, 0.54][((v / max * 4.0).ceil() as usize).clamp(1, 4) - 1] };
+        let cell = |alpha: f32| div().flex_1().min_w_0().h(px(14.0)).rounded(px(3.0)).bg(theme::alpha(c.fg, alpha));
+        let label = |t: &str| div().w(px(28.0)).flex_shrink_0().child(t.to_string());
+        let mut body = super::settings_kit::panel(c).p(SP_7).gap(px(3.0)).text_size(T_XS).text_color(c.subtle);
+        for (d, hours) in grid.iter().enumerate() {
+            let mut row = div().flex().items_center().gap(px(3.0)).child(label(DAYS[d]));
+            for (h, v) in hours.iter().enumerate() {
+                let tip = format!("{} {h:02}:00 · {} tokens", DAYS[d], format_tokens(*v));
+                row = row.child(cell(level(*v)).id(("usage-heat", d * 24 + h)).tooltip(kit::tip(tip)));
+            }
+            body = body.child(row);
+        }
+        let mut axis = div().flex().gap(px(3.0)).child(label(""));
+        for h in 0..8 {
+            axis = axis.child(div().flex_1().child(format!("{:02}", h * 3)));
+        }
+        let mut legend = div().flex().items_center().justify_end().gap(px(3.0)).child("Less");
+        for a in [0.04, 0.16, 0.28, 0.4, 0.54] {
+            legend = legend.child(div().size(px(10.0)).rounded(px(2.0)).bg(theme::alpha(c.fg, a)));
+        }
+        div().flex().flex_col().gap(SP_4)
+            .child(div().mx(px(2.0)).text_size(T_XS).text_color(c.subtle).child(format!("When your agents work · last {}", range.short())))
+            .child(body.child(axis).child(legend.child("More")))
     }
 
     fn usage_chart(&self, bars: &[Bar], cost: bool, stacked: bool, range: Range, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -621,64 +837,6 @@ impl Root {
     }
 
     /// Spend per task: each worktree (or folder) the agents worked in, most expensive first.
-    fn by_task(&mut self, range: Range, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
-        // Only counted for this machine's folders so far.
-        if self.usage_page.machine.is_some() {
-            return None;
-        }
-        if self.usage_page.by_dir.as_ref().is_none_or(|(r, _)| *r != range) {
-            self.usage_page.by_dir = Some((range, Vec::new()));
-            self.load_by_dir(range, cx);
-        }
-        let rows = self.usage_page.by_dir.as_ref().map(|(_, r)| r.clone()).unwrap_or_default();
-        if rows.is_empty() {
-            return None;
-        }
-        let all = self.usage_page.all_tasks;
-        let mono = crate::fonts::mono(cx);
-        let s = self.state.read(cx);
-        let panes: Vec<&Pane> = s.all_panes().collect();
-        let mut table = super::settings_kit::panel(c).overflow_hidden().text_size(T_SM).child(div().flex().px_3p5().py_2().bg(super::settings_kit::alpha(c.app, 0.5)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
-            .child(div().flex_1().flex_grow(3.0).child("TASK")).child(div().w(px(64.0)).child("AGENTS")).child(div().w(px(80.0)).text_right().child("LAST ACTIVE")).child(div().w(px(64.0)).text_right().child("TOKENS")).child(div().w(px(64.0)).text_right().child("COST")));
-        for (i, d) in rows.iter().take(if all { rows.len() } else { 8 }).enumerate() {
-            let dir = d["dir"].as_str().unwrap_or_default().to_string();
-            let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
-            let pane = panes.iter().find(|p| p.worktree.as_ref().is_some_and(|t| norm(&t.path) == norm(&dir))).or_else(|| panes.iter().find(|p| p.worktree.is_none() && norm(&p.cwd) == norm(&dir)));
-            let workspace = s.workspaces.iter().find(|w| norm(&w.root_dir) == norm(&dir));
-            let leaf = dir.rsplit('/').find(|p| !p.is_empty()).unwrap_or(&dir).to_string();
-            let (title, detail) = match (pane, workspace) {
-                (Some(p), _) => (s.pane_label(p), Some(p.worktree.as_ref().map_or(dir.clone(), |t| t.branch.clone()))),
-                (None, Some(w)) => (w.name.clone(), Some("project folder".to_string())),
-                _ => (leaf, Some(dir.clone())),
-            };
-            let mut providers: Vec<String> = Vec::new();
-            for m in d["models"].as_array().into_iter().flatten() {
-                if let Some(p) = m["provider"].as_str().filter(|p| !providers.iter().any(|x| x == p)) {
-                    providers.push(p.to_string());
-                }
-            }
-            let tip = format!("{dir}\n\n{}", pane_header::cost_breakdown(d, "in this worktree"));
-            let cost = d["cost"].as_f64().unwrap_or(0.0);
-            let priced = d["priced"] == true || cost > 0.0;
-            table = table.child(div().id(("task", i)).flex().items_center().px_3p5().py_2().border_t_1().border_color(c.border)
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .child(div().flex_1().flex_grow(3.0).min_w_0().child(div().truncate().text_color(c.fg).child(title)).when_some(detail, |x, t| x.child(div().truncate().font_family(mono.clone()).text_size(px(10.0)).text_color(c.subtle).child(t))))
-                .child(div().w(px(64.0)).flex().gap_1p5().children(providers.iter().map(|p| div().size_2().rounded_sm().bg(series_color(p, &c)))))
-                .child(div().w(px(80.0)).text_right().text_color(c.subtle).child(d["lastAt"].as_f64().map(relative_time).unwrap_or_default()))
-                .child(div().w(px(64.0)).text_right().font_family(mono.clone()).text_color(c.muted).child(format_tokens(d["tokens"].as_f64().unwrap_or(0.0))))
-                .child(div().w(px(64.0)).text_right().font_family(mono.clone()).text_color(if priced { c.fg } else { c.subtle }).child(if priced { format_cost(cost) } else { "—".into() })));
-        }
-        let more = rows.len() > 8;
-        Some(div().flex().flex_col().gap_4()
-            .child(super::settings_kit::section(c, "By task", Some("each worktree an agent worked in: what a feature cost across agents".into())))
-            .child(table.when(more, |d| d.child(div().id("tasks-more").border_t_1().border_color(c.border).py_2().text_center().text_size(px(11.5)).text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.usage_page.all_tasks = !this.usage_page.all_tasks;
-                    cx.notify();
-                }))
-                .child(if all { "Show fewer".to_string() } else { format!("Show all {}", rows.len()) })))))
-    }
-
     /// The provider filter's choice ("all" or an agent id), kept across launches.
     fn usage_provider(&self, cx: &App) -> String {
         self.saved("provider", cx).unwrap_or_else(|| "all".into())
@@ -732,15 +890,19 @@ impl Root {
         let view = kit::segmented(c)
             .child(kit::segment(c, "limits-lines", line).child("Lines").on_click(cx.listener(|this, _, _, cx| this.save("limitsChart", "line", cx))))
             .child(kit::segment(c, "limits-bars", !line).child("Bars").on_click(cx.listener(|this, _, _, cx| this.save("limitsChart", "bars", cx))));
-        let info = "What's left of each plan's limits, like the rings in the title bar. With several accounts the first row is their average (each account counts as 100%); the numbered rows are the accounts. Dashed lines project the current pace to the reset.";
+        let info = "What's left of each plan's limits, like the rings in the title bar. With several accounts the first row is the average of the enabled, signed-in ones (each counts as 100%); the numbered rows are the accounts. Dashed lines project the current pace to the reset.";
+        let mut providers = group_limit_keys(&self.usage.snapshots, &self.usage.accounts);
+        providers.retain(|(p, _)| filter == "all" || *p == filter);
+        let remote = self.usage_page.machine.is_some();
         let mut page = div().flex().flex_col().gap_3()
+            .child(self.usage_filters(false, true, c, cx))
             .child(div().flex().items_center().gap_2().mx(px(2.0)).text_size(T_XS).text_color(c.subtle)
                 .child("Limits")
                 .child(div().id("limits-info").hover(move |d| d.text_color(c.fg)).tooltip(kit::tip(info)).child(Icon::new(IconName::Info).size(ICON_XS)))
+                .children(self.banked_line(&providers, remote, c, cx))
                 .child(div().flex_1())
-                .child(view));
-        let mut providers = group_limit_keys(&self.usage.snapshots, &self.usage.accounts);
-        providers.retain(|(p, _)| filter == "all" || *p == filter);
+                .child(view))
+            .children(self.banked_cards(&providers, remote, c, cx));
         if providers.is_empty() {
             page = page.child(panel(c).child(empty_state(c, IconName::Gauge, "No usage reported yet. Refresh to check your signed-in accounts.")));
         }
@@ -748,11 +910,13 @@ impl Root {
             let name = self.state.read(cx).provider_name(&provider);
             let multi = keys.len() > 1;
             let folded = multi && self.usage_page.folded.contains(&provider);
-            // One account: its own windows. Several: each window's average over the accounts (as
-            // `pooled` does for the rings), resetting with the first account's reset.
-            let agg = if multi { pooled_snapshot(&provider, &keys, &self.usage.snapshots, now) } else { self.usage.snapshots[&keys[0]].clone() };
+            // The accounts that count toward the average are the ones the title bar ring counts
+            // (enabled and signed in); every account still gets its own row.
+            let counted: Vec<String> = pool_keys(&provider, &self.usage.accounts).into_iter().filter(|k| keys.contains(k)).collect();
+            let counted = if counted.is_empty() { keys.clone() } else { counted };
+            let agg = pooled(&provider, &self.usage.snapshots, &self.usage.accounts, now).map_or_else(|| self.usage.snapshots[&counted[0]].clone(), |(s, _)| s);
             let flat = flat_windows(&agg.windows);
-            let available = keys.iter().filter(|k| self.usage.snapshots.get(*k).is_some_and(|s| s.windows.iter().all(|w| left_now(w, now) > 0.5))).count();
+            let available = counted.iter().filter(|k| self.account_available(k, now)).count();
             let sub = if multi {
                 Some(format!("{} accounts · {available} of {} available", keys.len(), keys.len()))
             } else {
@@ -791,7 +955,7 @@ impl Root {
                 for chunk in flat.chunks(2) {
                     let mut row = div().flex().gap_3p5();
                     for (label, w) in chunk {
-                        let cell = if multi { self.render_pooled_window(&provider, &keys, label, w, now, c) } else { self.render_limit_window(&provider, &keys[0], label, w, now, c) };
+                        let cell = if multi { self.render_pooled_window(&provider, &counted, label, w, now, c) } else { self.render_limit_window(&provider, &counted[0], label, w, now, c) };
                         row = row.child(cell.flex_1().min_w_0());
                     }
                     if chunk.len() == 1 && flat.len() > 1 {
@@ -810,8 +974,7 @@ impl Root {
                 }
                 card = card.child(rows);
             }
-            let resets = self.render_banked_resets(&provider, &keys, self.usage_page.machine.is_some(), c, cx);
-            page = page.child(div().flex().flex_col().gap_2().child(card).when_some(resets, |d, r| d.child(r)));
+            page = page.child(card);
         }
         let footer = div().flex().items_center().gap_1p5().mx(px(2.0)).text_size(T_SM).text_color(c.subtle)
             .child(Icon::new(IconName::Users).size(px(13.0)))
@@ -1243,6 +1406,7 @@ impl Root {
             .child(div().text_size(px(11.5)).text_color(c.subtle).child("Sort"))
             .child(sorts);
         let mut page = div().flex().flex_col().gap_4()
+            .child(self.usage_filters(true, false, c, cx))
             .child(Self::usage_intro(c, "tools-info", "Tool calls and shell commands from Claude Code and Codex's logs.", "How often each ran, how many failed, how long they took and roughly how many tokens their input and output added to the context.", Some(sort_bar.into_any_element())));
         if let Some(e) = &self.usage_page.tools_error {
             page = page.child(super::settings_kit::banner(c.danger, IconName::CircleAlert, e.clone()));
@@ -1296,7 +1460,7 @@ impl Root {
             let cell = |w: f32| div().w(px(w)).text_right().font_family(mono.clone()).text_size(px(11.5));
             table = table.child(div().flex().items_center().h(px(38.0)).px_3p5().border_t_1().border_color(c.border)
                 .child(div().relative().flex_1().min_w_0().pr_2()
-                    .child(div().absolute().top(px(-2.0)).bottom(px(-2.0)).left(px(-6.0)).rounded(px(4.0)).bg(alpha(c.accent, 0.14)).w(relative((value / max) as f32)))
+                    .child(div().absolute().top(px(-2.0)).bottom(px(-2.0)).left(px(-6.0)).rounded(px(4.0)).bg(alpha(c.fg, 0.07)).w(relative((value / max) as f32)))
                     .child(div().relative().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(c.fg).child(format!("{prefix}{}", s["name"].as_str().unwrap_or_default()))))
                 .child(cell(56.0).text_color(c.fg).child(format_count(s["calls"].as_u64().unwrap_or(0))))
                 .child(cell(76.0).text_color(if failed > 0.0 { if rate >= 10.0 { c.danger } else { c.muted } } else { c.subtle }).child(if failed > 0.0 { format!("{} · {}%", failed.round() as u64, if rate < 1.0 { "<1".to_string() } else { format!("{}", rate.round()) }) } else { "–".into() }))
@@ -1351,9 +1515,16 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{Account, Range, Snapshot, ToolSort, UsageWindow, account_name, elapsed, group_limit_keys, model_totals, nice_max, pooled_series, sort_stats, to_bars};
+    use super::{Account, Range, hour_grid, Snapshot, ToolSort, UsageWindow, account_name, elapsed, group_limit_keys, model_totals, nice_max, pooled_series, sort_stats, to_bars};
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[test]
+    fn hour_grid_sums_tokens_into_weekday_and_hour() {
+        let row = |hour: f64, input: u64| serde_json::json!({"hour": hour, "input": input, "output": 1, "cacheRead": 0, "cacheWrite": 0});
+        let grid = hour_grid(&[row(1.0, 5), row(2.0, 7), row(2.0, 1), row(0.0, 100)], 1.0, |ms| (0, ms as usize));
+        assert_eq!((grid[0][1], grid[0][2], grid[0][0]), (6.0, 10.0, 0.0));
+    }
 
     #[test]
     fn axis_maxima_are_round() {
