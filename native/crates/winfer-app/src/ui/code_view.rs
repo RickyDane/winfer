@@ -1952,8 +1952,8 @@ fn dock_inset(el: impl IntoElement, tight: bool) -> Div {
 
 pub(super) fn pill(c: Colors, id: impl Into<ElementId>, icon: Option<AnyElement>, label: Option<SharedString>, h: f32) -> Stateful<Div> {
     let icon_only = label.is_none();
-    // Mockup `.chip`: 26px, 6px corners, muted until hovered or open.
-    let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded(R_SM).text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
+    // Mockup `.chip`: 26px, 6px corners, muted until hovered or open. Hover is `active`: `hover` all but vanishes on the composer's raised card.
+    let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded(R_SM).text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.active).text_color(c.fg));
     d = if icon_only { d.px(px(7.0)) } else { d.gap(SP_3).px(px(9.0)) };
     if let Some(i) = icon {
         d = d.child(i);
@@ -3790,7 +3790,7 @@ impl CodeView {
         let send_sz = if lay.ultra_v { 24.0 } else if lay.compact_v { 26.0 } else { 28.0 };
         let attach_sz = if lay.ultra_v { 22.0 } else { 24.0 };
         // Mockup `.btn.i.sm`: a 24px "+" (attach), muted until hovered.
-        let attach_btn = div().id("cw-attach").size(px(attach_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)).tooltip(tip("Attach files or images")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))).child(Icon::new(IconName::Plus).size(px(if lay.ultra_v { 13.0 } else { 14.0 })));
+        let attach_btn = div().id("cw-attach").size(px(attach_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.active).text_color(c.fg)).tooltip(tip("Attach files or images")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))).child(Icon::new(IconName::Plus).size(px(if lay.ultra_v { 13.0 } else { 14.0 })));
         // Icon only (the decision): the mode's name is in the tooltip.
         let mode_btn = div().relative().flex_shrink_0().children(mode_pop).child(
             pill(c, "cw-mode", Some(super::code_pickers::mode_glyph(mode_color, mode, 14.0)), None, pill_h)
@@ -3829,7 +3829,7 @@ impl CodeView {
             let on = self.dictation.as_ref().is_some_and(|d| !d.stopping);
             let mic_sz = attach_sz;
             div().id("cw-mic").size(px(mic_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
-                .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.active).text_color(c.fg)))
                 .when(on, |d| d.text_color(c.danger).bg(alpha(c.danger, 0.16)))
                 .tooltip(tip(if on { "Listening · release to insert" } else { "Hold to dictate" }))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
