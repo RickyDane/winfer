@@ -2,7 +2,7 @@
 //! (port of `features/code/CodePane.tsx`, `Transcript.tsx` and `Composer.tsx`).
 //! Panels that open over the transcript live in `code_sheets.rs`.
 
-use crate::theme::{R_SM, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
+use crate::theme::{R_LG, R_MD, R_SM, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
 use crate::code::bg_note::BgNote;
 use crate::code::commands::{self, Effect};
 use crate::code::names::{backend_of, model_name};
@@ -1885,8 +1885,9 @@ fn dock_inset(el: impl IntoElement, tight: bool) -> Div {
 
 pub(super) fn pill(c: Colors, id: impl Into<ElementId>, icon: Option<AnyElement>, label: Option<SharedString>, h: f32) -> Stateful<Div> {
     let icon_only = label.is_none();
-    let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded_lg().text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
-    d = if icon_only { d.px_1p5() } else { d.gap_1p5().px_2() };
+    // Mockup `.chip`: 26px, 6px corners, muted until hovered or open.
+    let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded(R_SM).text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
+    d = if icon_only { d.px(px(7.0)) } else { d.gap(SP_3).px(px(9.0)) };
     if let Some(i) = icon {
         d = d.child(i);
     }
@@ -3673,19 +3674,28 @@ impl CodeView {
         Some(dock_inset(rise(div().mb_2().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_md().overflow_hidden().child(list), "cw-popup", 0, 6.0), false).into_any_element())
     }
 
-    /// While dictating: a pulsing dot, the time, and how to finish.
+    /// While dictating, in the composer instead of the text (mockup `.crec`): a pulsing red dot, a
+    /// live wave, the time, and how to finish.
     fn render_dictation(&self, c: Colors, cx: &App) -> Option<AnyElement> {
         let d = self.dictation.as_ref()?;
-        let lay = composer_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
-        let dot = div().size(px(7.0)).rounded_full().bg(c.danger)
-            .with_animation("cw-dictate-dot", Animation::new(Duration::from_millis(1200)).repeat(), |d, t| d.opacity(0.35 + 0.65 * breathe(t)));
-        let row = div().h(px(26.0)).flex().items_center().gap_2().px(if lay.tight_x { px(8.0) } else { px(12.0) }).text_size(px(11.5)).text_color(c.subtle)
+        let dot = div().size(px(8.0)).flex_shrink_0().rounded_full().bg(c.danger)
+            .with_animation("cw-dictate-dot", Animation::new(Duration::from_millis(1000)).repeat(), |d, t| d.opacity(0.3 + 0.7 * breathe(t)));
+        let wave = div().flex().items_center().gap(px(2.0)).h(px(22.0)).min_w_0().overflow_hidden().children((0..40usize).map(|i| {
+            let base = 6.0 + (i as f32 * 1.7).sin().abs() * 16.0;
+            let phase = (i % 7) as f32 / 7.0;
+            div().w(px(2.0)).h(px(base)).flex_shrink_0().rounded(px(1.0)).bg(c.muted)
+                .with_animation(("cw-dictate-wave", i), Animation::new(Duration::from_millis(900)).repeat(), move |d, t| {
+                    let k = 0.3 + 0.7 * breathe((t + phase).fract());
+                    d.h(px((base * k).max(2.0)))
+                })
+        }));
+        let row = div().h(px(32.0)).flex().items_center().gap(SP_5).px(SP_3).mb(SP_4)
             .child(dot)
-            .child(div().text_color(c.fg).child(if d.stopping { "Finishing…" } else { "Listening…" }))
-            .child(div().font_family(fonts::mono(cx)).child(elapsed(now_ms().saturating_sub(d.started))))
+            .child(if d.stopping { div().text_size(T_SM).text_color(c.muted).child("Finishing…").into_any_element() } else { wave.into_any_element() })
+            .child(div().flex_shrink_0().font_family(fonts::mono(cx)).text_size(T_SM).text_color(c.fg).child(elapsed(now_ms().saturating_sub(d.started))))
             .child(div().flex_1())
-            .when(!d.stopping, |r| r.child(div().child("release to insert")));
-        Some(dock_inset(rise(row, "cw-dictate", 0, 4.0), lay.compact_v || lay.tight_x).into_any_element())
+            .when(!d.stopping, |r| r.child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child("Release to insert")));
+        Some(row.into_any_element())
     }
 
     /// Spinner row above the composer while a turn runs: elapsed time, token in/out, cached %, tok/s.
@@ -3747,7 +3757,6 @@ impl CodeView {
                 (on, listed, if on { crate::code::names::base_spec(&st.model) } else { twin })
             });
         let model_label = if st.model.is_empty() { "model".to_string() } else { model_name(&st.model, st.actual_model.as_deref()) };
-        let effort = if st.effort.is_empty() || st.effort == "default" { "default".to_string() } else { st.effort.clone() };
         let (mode, branch, cost, pct, window_tokens, context, total_in, total_cached, total_out) = (
             st.mode,
             st.branch.clone(),
@@ -3778,26 +3787,37 @@ impl CodeView {
         let model_pop = (open_sheet == Some(Sheet::Model)).then(|| self.model_popover(c, cx));
         let effort_pop = (open_sheet == Some(Sheet::Effort)).then(|| self.effort_popover(c, cx));
         let mode_pop = (open_sheet == Some(Sheet::Mode)).then(|| self.mode_popover(c, cx));
-        let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.muted };
+        let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.fg };
 
         let lay = composer_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
         let pill_h = if lay.ultra_v { 22.0 } else if lay.compact_v { 24.0 } else { 26.0 };
-        let send_sz = if lay.ultra_v { 24.0 } else if lay.compact_v { 26.0 } else { 32.0 };
-        let attach_sz = if lay.ultra_v { 22.0 } else if lay.compact_v { 24.0 } else { 28.0 };
-        let attach_btn = div().id("cw-attach").size(px(attach_sz)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().cursor_pointer().text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)).tooltip(tip("Attach files or images")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))).child(Icon::new(IconName::Paperclip).size(px(if lay.ultra_v { 13.0 } else { 15.0 })));
+        let send_sz = if lay.ultra_v { 24.0 } else if lay.compact_v { 26.0 } else { 28.0 };
+        let attach_sz = if lay.ultra_v { 22.0 } else { 24.0 };
+        // Mockup `.btn.i.sm`: a 24px "+" (attach), muted until hovered.
+        let attach_btn = div().id("cw-attach").size(px(attach_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)).tooltip(tip("Attach files or images")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))).child(Icon::new(IconName::Plus).size(px(if lay.ultra_v { 13.0 } else { 14.0 })));
+        // Icon only (the decision): the mode's name is in the tooltip.
         let mode_btn = div().relative().flex_shrink_0().children(mode_pop).child(
-            pill(c, "cw-mode", Some(super::code_pickers::mode_glyph(mode_color, mode, 14.0)), lay.show_labels.then(|| SharedString::from(mode.label())), pill_h)
+            pill(c, "cw-mode", Some(super::code_pickers::mode_glyph(mode_color, mode, 14.0)), None, pill_h)
                 .text_color(mode_color)
                 .tooltip(tip(format!("Mode: {} · Shift+Tab to cycle", mode.label())))
-                .when(open_sheet == Some(Sheet::Mode), |d| d.bg(c.hover).text_color(c.fg))
+                .when(open_sheet == Some(Sheet::Mode), |d| d.bg(c.active).text_color(c.fg))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Mode, cx))),
         );
-        let model_tip = format!("Model: {model_label}");
-        let model_btn = div().relative().min_w_0().children(model_pop).child(
-            pill(c, "cw-model", model_backend.map(|b| super::code_pickers::mark(c, b, 14.0, 1.0)), lay.show_model_label.then(|| SharedString::from(model_label)), pill_h)
-                .max_w(px(if lay.show_labels { 200.0 } else { 130.0 }))
+        // Mockup: "Sonnet 5.5 · High" in one chip; the effort is picked in the model picker's Effort column.
+        let effort_short = super::code_pickers::effort_label(&effort_id);
+        let model_tip = format!("Model: {model_label} · Effort: {effort_short}{}", if ultra_on { " · Ultracode on" } else { "" });
+        let ultra_tint = if c.light { theme::hex(theme::brand::FX_PURPLE) } else { theme::hex(theme::brand::FX_MAUVE) };
+        // /effort opens its list from the model chip, which now shows the effort.
+        let model_btn = div().relative().min_w_0().children(model_pop).children(effort_pop).child(
+            pill(c, "cw-model", model_backend.map(|b| super::code_pickers::mark(c, b, 14.0, 1.0)), None, pill_h)
+                .gap(SP_3)
+                .px(px(9.0))
+                .max_w(px(if lay.show_labels { 240.0 } else { 150.0 }))
+                .when(lay.show_model_label, |d| d.child(div().min_w_0().truncate().line_height(px(14.0)).pt(px(1.0)).child(model_label.clone())))
+                .when(ultra_on, |d| d.child(Icon::new(IconName::Sparkles).size(px(12.0)).flex_shrink_0().text_color(ultra_tint)))
+                .when(lay.show_labels && effort_id != "default", |d| d.child(div().flex_shrink_0().line_height(px(14.0)).pt(px(1.0)).text_color(c.subtle).child(format!("· {effort_short}"))))
                 .tooltip(tip(model_tip))
-                .when(open_sheet == Some(Sheet::Model), |d| d.bg(c.hover).text_color(c.fg))
+                .when(open_sheet == Some(Sheet::Model), |d| d.bg(c.active).text_color(c.fg))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Model, cx))),
         );
         let fast_speed = if model_backend == Some("local") { "up to 2.5x speed" } else { "about 2x speed" };
@@ -3809,39 +3829,11 @@ impl CodeView {
                 .tooltip(tip(if on { format!("Fast mode is on: {fast_speed}, higher usage. Click to turn off") } else if listed { format!("Turn on fast mode: {fast_speed}, higher usage") } else { "Try fast mode. Codex doesn't list a fast tier for this model, so it may not apply".to_string() }))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_model(&target, window, cx)))
         });
-        let effort_tip = if ultra_on {
-            match model_backend {
-                Some("codex") => "Ultracode ON · Multi-agent v2 + Ultra reasoning".to_string(),
-                Some("agy") => format!("Reasoning effort: {} · Ultracode ON (Agent swarm)", super::code_pickers::effort_label(&effort_id)),
-                _ => format!("Reasoning effort: {} · Ultracode ON (Dynamic workflows)", super::code_pickers::effort_label(&effort_id)),
-            }
-        } else {
-            format!("Reasoning effort: {}", super::code_pickers::effort_label(&effort_id))
-        };
-        let effort_btn = div().relative().flex_shrink_0().children(effort_pop).child({
-            let (glyph, label) = if ultra_on {
-                let bolt_tint = if c.light { theme::hex(theme::brand::FX_PURPLE) } else { theme::hex(theme::brand::FX_SKY) };
-                let lbl = lay.show_labels.then(|| {
-                    if model_backend == Some("codex") || effort == "default" {
-                        SharedString::from("Ultracode")
-                    } else {
-                        SharedString::from(format!("{effort} · Ultra"))
-                    }
-                });
-                (super::code_pickers::effort_glyph(bolt_tint, "ultra", 14.0), lbl)
-            } else {
-                (super::code_pickers::effort_glyph(c.muted, &effort_id, 14.0), lay.show_labels.then(|| SharedString::from(effort)))
-            };
-            pill(c, "cw-effort", Some(glyph), label, pill_h)
-                .tooltip(tip(effort_tip))
-                .when(open_sheet == Some(Sheet::Effort), |d| d.bg(c.hover).text_color(c.fg))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Effort, cx)))
-        });
         let mic_btn = crate::dictation::supported().then(|| {
             let on = self.dictation.as_ref().is_some_and(|d| !d.stopping);
             let mic_sz = attach_sz;
-            div().id("cw-mic").size(px(mic_sz)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().cursor_pointer()
-                .when(!on, |d| d.text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+            div().id("cw-mic").size(px(mic_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
+                .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .when(on, |d| d.text_color(c.danger).bg(alpha(c.danger, 0.16)))
                 .tooltip(tip(if on { "Listening · release to insert" } else { "Hold to dictate" }))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
@@ -3850,13 +3842,15 @@ impl CodeView {
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.stop_dictation(cx)))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.stop_dictation(cx)))
-                .child(Icon::new(IconName::Mic).size(px(if lay.ultra_v { 13.0 } else { 15.0 })))
+                .child(Icon::new(IconName::Mic).size(px(if lay.ultra_v { 13.0 } else { 14.0 })))
         });
         let send_btn = nebula_send(c, stop, can_send, animate_send, if stop { IconName::Square } else { IconName::ArrowUp }, send_sz)
             .tooltip(tip(if stop { "Interrupt (Esc)" } else if busy { "Steer the running turn (Enter)" } else { "Send (Enter)" }))
             .on_click(cx.listener(move |this, _, window, cx| if stop { this.send(Cmd::Interrupt, cx) } else { this.enter(window, cx) }));
 
-        let composer_inner_r = px(if lay.compact_v { 11.0 } else { 15.0 });
+        // Mockup `.composer`: a raised card with a `--line-2` edge and 12px corners, no drop shadow
+        // (Ultracode keeps its soft violet glow).
+        let composer_inner_r = R_LG - px(1.0);
         let mut card = div()
             .relative()
             .w_full()
@@ -3865,18 +3859,8 @@ impl CodeView {
             .flex_col()
             .debug_selector(|| "cw-composer-card".to_string())
             .bg(c.raised)
-            .border_color(if ultra_on { alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.30 } else { 0.34 }) } else { c.edge })
-            .shadow(if ultra_on {
-                vec![
-                    gpui::BoxShadow { color: alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.12 } else { 0.20 }), offset: gpui::point(px(0.0), px(0.0)), blur_radius: px(20.0), spread_radius: px(-2.0), inset: false },
-                    gpui::BoxShadow { color: hsla(0.0, 0.0, 0.0, if c.light { 0.14 } else { 0.55 }), offset: gpui::point(px(0.0), px(8.0)), blur_radius: px(24.0), spread_radius: px(-2.0), inset: false },
-                ]
-            } else {
-                vec![
-                    gpui::BoxShadow { color: hsla(0.0, 0.0, 0.0, if c.light { 0.14 } else { 0.55 }), offset: gpui::point(px(0.0), px(8.0)), blur_radius: px(24.0), spread_radius: px(-2.0), inset: false },
-                    gpui::BoxShadow { color: hsla(0.0, 0.0, 0.0, if c.light { 0.08 } else { 0.40 }), offset: gpui::point(px(0.0), px(2.0)), blur_radius: px(6.0), spread_radius: px(0.0), inset: false },
-                ]
-            })
+            .border_color(if ultra_on { alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.30 } else { 0.34 }) } else { c.border_strong })
+            .when(ultra_on, |d| d.shadow(vec![gpui::BoxShadow { color: alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.12 } else { 0.20 }), offset: gpui::point(px(0.0), px(0.0)), blur_radius: px(20.0), spread_radius: px(-2.0), inset: false }]))
             .when(ultra_on || ultra_cool_seq.is_some(), |d| {
                 d.child(super::code_pickers::ultracode_composer_aurora(
                     c.light,
@@ -3892,11 +3876,7 @@ impl CodeView {
                 this.focus_composer(window, cx);
                 cx.stop_propagation();
             }));
-        card = if lay.compact_v {
-            card.border_1().rounded_xl()
-        } else {
-            card.border_1().rounded_2xl()
-        };
+        card = card.border_1().rounded(R_LG);
         if let Some((machine, done)) = uploading {
             // The last message's files on their way to the machine the chat runs on.
             card = card.child(
@@ -3906,19 +3886,10 @@ impl CodeView {
             );
         }
         if !attachments.is_empty() {
-            let thumb_sz = if lay.compact_v { 40.0 } else { 48.0 };
-            let chip_max = if lay.tight_x { 150.0 } else { 220.0 };
-            let mut chips = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .px_3()
-                .pt_2p5()
-                .pb_1()
-                .debug_selector(|| "cw-attachments".to_string());
+            // Mockup `.att`: one 40px chip per attachment, a 32px thumbnail or file glyph, the name over a
+            // short detail, and a round ×. Images open their preview on click.
+            let chip_max = if lay.tight_x { 180.0 } else { 240.0 };
+            let mut chips = div().w_full().min_w_0().flex().flex_wrap().items_center().gap(SP_3).px(SP_4).pt(SP_5).debug_selector(|| "cw-attachments".to_string());
             for (i, a) in attachments.iter().enumerate() {
                 let decoded = if a.mime.starts_with("image/") && !a.data.is_empty() {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3937,100 +3908,68 @@ impl CodeView {
                 } else {
                     None
                 };
-
-                if let Some(image) = decoded {
-                    let full = image.clone();
-                    chips = chips.child(
-                        div()
-                            .id(("cw-att", i))
-                            .relative()
-                            .size(px(thumb_sz))
-                            .flex_shrink_0()
-                            .rounded_lg()
-                            .overflow_hidden()
-                            .bg(c.hover)
-                            .border_1()
-                            .border_color(c.border)
-                            .cursor_pointer()
-                            .tooltip(tip(a.name.clone()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                let detail = match a.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).and_then(|d| d.file_name()) {
+                    Some(dir) => format!("…/{}", dir.to_string_lossy()),
+                    None if a.mime.starts_with("image/") => "Image".to_string(),
+                    None => a.mime.rsplit('/').next().unwrap_or("File").to_uppercase(),
+                };
+                let lead: AnyElement = match decoded.clone() {
+                    Some(image) => div().size(px(32.0)).flex_shrink_0().rounded(R_SM).overflow_hidden().bg(c.active).child(gpui_kit::img(image).size(px(32.0)).object_fit(ObjectFit::Cover)).into_any_element(),
+                    None => div().size(px(32.0)).flex_shrink_0().rounded(R_SM).bg(c.active).flex().items_center().justify_center().text_color(c.muted)
+                        .child(Icon::new(if a.mime.starts_with("image/") { IconName::Image } else { IconName::FileText }).size(px(14.0))).into_any_element(),
+                };
+                let tip_text = a.path.clone().unwrap_or_else(|| a.name.clone());
+                chips = chips.child(
+                    div()
+                        .id(("cw-att", i))
+                        .h(px(40.0))
+                        .max_w(px(chip_max))
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(SP_4)
+                        .pl(SP_2)
+                        .pr(SP_3)
+                        .rounded(R_MD)
+                        .bg(c.app)
+                        .border_1()
+                        .border_color(c.border)
+                        .tooltip(tip(tip_text))
+                        .when_some(decoded, |d, full| {
+                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                 this.preview = Some(full.clone());
                                 cx.notify();
                             }))
-                            .child(gpui_kit::img(image).size(px(thumb_sz)).object_fit(ObjectFit::Cover))
-                            .child(
-                                div()
-                                    .id(("cw-att-x", i))
-                                    .absolute()
-                                    .top(px(2.0))
-                                    .right(px(2.0))
-                                    .size(px(16.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(alpha(c.panel, 0.85))
-                                    .text_color(c.fg)
-                                    .cursor_pointer()
-                                    .hover(move |d| d.bg(c.panel))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.model.update(cx, |m, _| {
-                                            if i < m.attachments.len() {
-                                                m.attachments.remove(i);
-                                            }
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::X).size(px(10.0))),
-                            ),
-                    );
-                } else {
-                    let tip_text = a.path.clone().unwrap_or_else(|| a.name.clone());
-                    chips = chips.child(
-                        div()
-                            .id(("cw-att", i))
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .h(px(24.0))
-                            .max_w(px(chip_max))
-                            .min_w_0()
-                            .overflow_hidden()
-                            .pl_2()
-                            .pr_1()
-                            .rounded_lg()
-                            .bg(c.hover)
-                            .border_1()
-                            .border_color(c.border)
-                            .text_size(px(11.5))
-                            .text_color(c.muted)
-                            .tooltip(tip(tip_text))
-                            .child(Icon::new(if a.mime.starts_with("image/") { IconName::Image } else { IconName::FileText }).size(px(12.0)).flex_shrink_0())
-                            .child(div().min_w_0().flex_1().truncate().child(a.name.clone()))
-                            .child(
-                                div()
-                                    .id(("cw-att-x", i))
-                                    .size(px(16.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(move |d| d.bg(c.active))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.model.update(cx, |m, _| {
-                                            if i < m.attachments.len() {
-                                                m.attachments.remove(i);
-                                            }
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::X).size(px(10.0))),
-                            ),
-                    );
-                }
+                        })
+                        .child(lead)
+                        .child(div().min_w_0().flex_1().flex().flex_col()
+                            .child(div().min_w_0().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(a.name.clone()))
+                            .child(div().min_w_0().truncate().text_size(T_XS).text_color(c.muted).child(detail)))
+                        .child(
+                            div()
+                                .id(("cw-att-x", i))
+                                .size(px(18.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .text_color(c.subtle)
+                                .cursor_pointer()
+                                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                .tooltip(tip("Remove"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.model.update(cx, |m, _| {
+                                        if i < m.attachments.len() {
+                                            m.attachments.remove(i);
+                                        }
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::X).size(px(11.0))),
+                        ),
+                );
             }
             card = card.child(chips);
         }
@@ -4057,7 +3996,6 @@ impl CodeView {
                     .child(mode_btn)
                     .child(model_btn)
                     .children(fast_btn)
-                    .child(effort_btn)
                     .children(mic_btn)
                     .child(send_btn),
             );
@@ -4077,17 +4015,19 @@ impl CodeView {
             } else {
                 input_wrap.pr_3().pb_1()
             };
-            card = card.child(input_wrap.child(composer_input));
+            // Dictating takes the text's place (the draft comes back when it ends).
+            card = match self.render_dictation(c, cx) {
+                Some(rec) => card.child(div().pt(SP_5).px(SP_2).child(rec)),
+                None => card.child(input_wrap.child(composer_input)),
+            };
             let bar_h = if lay.ultra_v { 28.0 } else if lay.compact_v { 31.0 } else { 36.0 };
             let send_pb = if lay.ultra_v { 3.5 } else if lay.compact_v { 4.0 } else { 5.0 };
             let controls_pb = if lay.compact_v { 3.0 } else { 4.0 };
             let controls = div().flex_1().min_w_0().flex().items_center().gap_0p5().pb(px(controls_pb))
                 .child(attach_btn)
-                .when(lay.show_labels, |d| d.child(div().w(px(1.0)).h(px(14.0)).mx_1().bg(c.border)))
                 .child(mode_btn)
                 .child(model_btn)
                 .children(fast_btn)
-                .child(effort_btn)
                 .when(lay.show_branch, |d| d.when_some(branch, |d, b| d.child(div().id("cw-branch").h(px(pill_h)).max_w(px(160.0)).flex().items_center().gap_1p5().px_2().rounded_lg().text_size(T_SM).text_color(c.subtle)
                     .tooltip(tip(format!("Branch {b}")))
                     .child(Icon::new(IconName::GitBranch).size(px(13.0)).flex_shrink_0())
@@ -4294,7 +4234,6 @@ impl Render for CodeView {
         let approval_cards: Vec<AnyElement> = shown.iter().map(|a| self.render_approval(a, c, mono.clone(), cx)).collect();
         let more_approvals = approvals.len().saturating_sub(1);
         let status = self.render_status(c, cx);
-        let dictating = self.render_dictation(c, cx);
         let composer = shown_sub.is_none().then(|| self.render_composer(c, cx));
         // A subagent's chat is read only: what it asks stays answerable, nothing else sits below.
         let this = cx.entity();
@@ -4513,7 +4452,6 @@ impl Render for CodeView {
                     .when(more_approvals > 0, |d| d.child(col(div().pb_2().px_1().text_size(T_XS).text_color(c.subtle).child(format!("{more_approvals} more waiting")))))
                     .children(exited_note)
                     .children(popup.filter(|_| in_main))
-                    .children(dictating.filter(|_| in_main))
                     .children(composer),
             ))
             // Fixed below, so what opens above the composer doesn't move it. It gives way first

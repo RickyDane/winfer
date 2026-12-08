@@ -182,16 +182,17 @@ pub(super) fn recommended_badge(c: Colors, compact: bool) -> Div {
         .child("Recommended")
 }
 
-/// A mode's solid glyph in one colour: a question, a pencil, a list, a flag and a bolt.
+/// A mode's line glyph in one colour (mockup `m-*` icons): a question, a pencil, a map, a flag and chevrons.
 pub fn mode_glyph(tint: Hsla, mode: Mode, size: f32) -> AnyElement {
-    let file = match mode {
-        Mode::Ask => "mode-ask",
-        Mode::AutoEdit => "mode-edit",
-        Mode::Plan => "mode-plan",
-        Mode::YoloPlan => "mode-flag",
-        Mode::Yolo => "mode-yolo",
+    use crate::assets::AppIcon;
+    let icon = match mode {
+        Mode::Ask => Icon::new(AppIcon::ModeAsk),
+        Mode::AutoEdit => Icon::new(AppIcon::ModeEdit),
+        Mode::Plan => Icon::new(AppIcon::ModePlan),
+        Mode::YoloPlan => Icon::new(IconName::Flag),
+        Mode::Yolo => Icon::new(AppIcon::ModeYolo),
     };
-    svg().path(SharedString::from(format!("solid/{file}.svg"))).size(px(size)).flex_shrink_0().text_color(tint).into_any_element()
+    icon.size(px(size)).flex_shrink_0().text_color(tint).into_any_element()
 }
 
 /// Picker state that lives while a popover is open.
