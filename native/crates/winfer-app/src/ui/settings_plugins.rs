@@ -3,7 +3,7 @@
 
 use crate::theme::{R_MD, R_SM, T_MD, T_SM, T_XS};
 use super::plugins::matches_search;
-use super::settings_kit::{PageTab, alpha, badge, empty_state, icon_tile, panel, tab_count, tab_dot};
+use super::settings_kit::{PageTab, alpha, badge, empty_state, icon_tile, panel, section_with, tab_count, tab_dot};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::Value;
@@ -544,14 +544,6 @@ impl Root {
         let names = self.toggle("plugin-icons", icons_only, c, cx, |this, cx| this.update_state(cx, |s| s.page_tab_icons_only = !s.page_tab_icons_only));
         let mark = self.reset_mark("plugins.icons", c, cx);
         let mono = crate::fonts::mono(cx);
-        let head = |icon: Div, title: &str, mark: Option<AnyElement>, sub: &str, right: AnyElement| {
-            div().flex().items_center().gap_3()
-                .child(icon)
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().flex().items_center().gap_2().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()).children(mark))
-                    .child(div().text_size(T_SM).text_color(c.subtle).child(sub.to_string())))
-                .child(right)
-        };
         // How the title bar's plugin tabs look: the installed plugins that are on, by name.
         let mut pages: Vec<String> = self.plugins.infos.iter().filter(|p| p["enabled"] == true && p["error"].is_null()).filter_map(|p| p["manifest"]["name"].as_str().map(str::to_string)).take(3).collect();
         if pages.is_empty() {
@@ -587,11 +579,13 @@ impl Root {
                 this.toast("Plugins reloaded", cx);
             })));
         div().flex().flex_col().gap_4()
+            .child(section_with(c, "Hide names on plugin tabs", mark.into_iter().collect(), Some(names.into_any_element())))
             .child(panel(c).gap_3().p_3p5()
-                .child(head(icon_tile(c.accent, IconName::PanelTop, 30.0), "Hide names on plugin tabs", mark, "Plugin pages in the title bar show just their icon. Hover a tab to see its name.", names))
+                .child(div().text_size(T_SM).text_color(c.subtle).child("Plugin pages in the title bar show just their icon. Hover a tab to see its name."))
                 .child(bar))
+            .child(section_with(c, "Your own plugins", vec![], Some(buttons.into_any_element())))
             .child(panel(c).gap_3().p_3p5()
-                .child(head(icon_tile(c.muted, IconName::FolderCode, 30.0), "Your own plugins", None, "Build one, or try a plugin that isn't in the store.", buttons.into_any_element()))
+                .child(div().text_size(T_SM).text_color(c.subtle).child("Build one, or try a plugin that isn't in the store."))
                 .child(div().flex().items_center().gap_2().h(px(32.0)).px_2p5().rounded(R_MD).bg(c.app).text_color(c.subtle)
                     .child(Icon::new(IconName::Folder).size(px(13.0)))
                     .child(div().flex_1().min_w_0().truncate().font_family(mono).text_size(px(11.5)).text_color(c.muted).child(shown_dir))

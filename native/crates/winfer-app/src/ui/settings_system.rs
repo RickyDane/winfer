@@ -665,9 +665,9 @@ fn memory_chart(c: Colors, mono: SharedString, values: Vec<f32>, peak: f32) -> D
         .child(div().flex().items_center().gap_1p5().child(div().w(px(12.0)).h(px(2.0)).rounded_full().bg(c.accent)).child("winfer"))
         .child(div().flex().items_center().gap_1p5().child(div().w(px(12.0)).h(px(2.0)).rounded_full().bg(alpha(c.warning, 0.8))).child(format!("session peak {peak:.0} MB")))
         .child("sampled every 5 s");
-    let head = div().flex().items_center().gap_2().child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Memory, last 2 minutes")).child(div().flex_1()).child(legend);
+    let head = div().flex().flex_col().gap(px(6.0)).child(super::settings_kit::section_with(c, "Memory, last 2 minutes", vec![], Some(legend.into_any_element())).mt_0().mb_0());
     if values.len() < 2 {
-        return panel(c).gap_2().px_3p5().py_3().child(head).child(div().h(px(90.0)).flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Collecting samples…"));
+        return head.child(panel(c).gap_2().px_3p5().py_3().child(div().h(px(90.0)).flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Collecting samples…")));
     }
     let span_secs = (values.len() - 1) * 5;
     let lo = values.iter().cloned().fold(f32::MAX, f32::min);
@@ -712,7 +712,7 @@ fn memory_chart(c: Colors, mono: SharedString, values: Vec<f32>, peak: f32) -> D
     let axis = div().flex().justify_between().font_family(mono).text_size(px(10.5)).text_color(c.subtle)
         .child(format!("-{} min", (span_secs as f32 / 60.0).max(0.1).round().max(1.0)))
         .child("now");
-    panel(c).gap_2().px_3p5().py_3().child(head).child(div().h(px(96.0)).child(plot)).child(axis)
+    head.child(panel(c).gap_2().px_3p5().py_3().child(div().h(px(96.0)).child(plot)).child(axis))
 }
 
 fn fill_quad(bounds: Bounds<Pixels>, color: Hsla) -> PaintQuad {

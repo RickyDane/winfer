@@ -331,7 +331,7 @@ impl Root {
         let acting = panel(c).overflow_hidden()
             .child(row(c, "Act without asking", Some("Actions (browser use, sending, buying, merging, deleting files) run without a card or a spoken yes. It still never touches the apps and sites below.".into()), auto_toggle))
             .child(row(c, "Pause when I use mouse or keyboard", Some("Jarvis waits about 3 s after your own input before it goes on. Off: it keeps going while you work; Esc or Stop still ends it.".into()), pause_toggle).border_t_1().border_color(c.border));
-        div().flex().flex_col().gap_3()
+        div().flex().flex_col().gap_4()
             .children(error)
             .children(tampered)
             .child(watching)

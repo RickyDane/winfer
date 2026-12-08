@@ -57,9 +57,7 @@ fn optional_tool_meta(name: &'static str) -> (&'static str, &'static str, &'stat
 /// A heading over a tab's content with controls (a reset mark, a link) next to the title and a
 /// note on the right.
 fn heading(c: Colors, title: &str, marks: Vec<AnyElement>, right: Option<AnyElement>) -> Div {
-    div().flex().items_center().gap_2().mx(px(2.0)).mb(px(-6.0)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.muted)
-        .child(title.to_string()).children(marks).child(div().flex_1())
-        .children(right.map(|r| div().flex().items_center().gap_1p5().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(r)))
+    super::settings_kit::section_with(c, title, marks, right)
 }
 
 /// A small text link in the accent color.
@@ -403,13 +401,8 @@ impl Root {
             chain = chain.child(div().flex().items_center().gap_1p5().pl_1().pr_2().py_1().rounded_full().bg(c.app).border_1().border_color(c.edge).text_size(T_SM).text_color(c.muted)
                 .child(mark_tile(c, id, 20.0)).child(s.provider_name(id)));
         }
-        let fallback = panel(c).gap_2p5().px_3p5().py_3()
-            .child(div().flex().items_center().gap_2().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg)
-                .child(super::settings_kit::icon_tile(c.muted, IconName::CircleQuestionMark, 26.0))
-                .child("When the default agent isn't installed")
-                .child(div().flex_1())
-                .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle).child("first one installed")))
-            .child(chain);
+        let fallback_title = heading(c, "When the default agent isn't installed", vec![], Some(div().child("first one installed").into_any_element()));
+        let fallback = panel(c).px_3p5().py_3().child(chain);
 
         let workspace = s.active().map(|w| (w.name.clone(), w.use_worktrees));
         let worktree = workspace.map(|(name, on)| {
@@ -432,7 +425,7 @@ impl Root {
             .child(heading(c, "All workspaces", vec![], None))
             .child(panel(c).child(option_row(c, IconName::GitBranch, "Auto-clean merged worktrees", clean_mark, super::settings_harness::hint("Auto-clean merged worktrees").as_deref(), clean_toggle, true)));
 
-        div().flex().flex_col().gap_4().child(head).child(grid).children(fallback_note).child(fallback).children(worktree).child(cleanup)
+        div().flex().flex_col().gap_4().child(head).child(grid).children(fallback_note).child(fallback_title).child(fallback).children(worktree).child(cleanup)
     }
 
     /// System prompt: the editor, always open.
@@ -490,14 +483,8 @@ impl Root {
                 ui.system_prompt.update(cx, |e, cx| e.set_value(text, window, cx));
             }
         });
+        let editor_title = heading(c, "System prompt", [Some(badge(state_color, state_badge).into_any_element()), self.reset_mark("agents.prompt", c, cx)].into_iter().flatten().collect(), Some(pick.into_any_element()));
         let editor = panel(c).overflow_hidden()
-            .child(div().flex().items_center().gap_2().px_3().py_2().border_b_1().border_color(c.border).text_size(T_SM).text_color(c.muted)
-                .child(Icon::new(IconName::FileText).size(px(14.0)))
-                .child("System prompt")
-                .child(badge(state_color, state_badge))
-                .children(self.reset_mark("agents.prompt", c, cx))
-                .child(div().flex_1())
-                .child(pick))
             .child(div().p_2p5().bg(c.app).font_family(mono.clone()).child(Textarea::new(&prompt).h(px(280.0)).appearance(false).text_size(px(12.5))))
             .child(div().flex().items_center().gap_2().px_3().py_2().border_t_1().border_color(c.border).font_family(mono).text_size(T_XS).text_color(c.subtle)
                 .child(format!("{lines} line{} · {} characters", if lines == 1 { "" } else { "s" }, text.trim().chars().count()))
@@ -508,6 +495,7 @@ impl Root {
                 .when(!dirty, |d| d.child(div().flex().items_center().gap_1().child(Icon::new(IconName::Check).size(px(11.0)).text_color(c.success)).child("Saved"))));
         div().flex().flex_col().gap_4()
             .child(super::settings_kit::intro(c, "Given to every agent when it starts or restarts. Changes apply to agents started after saving.", None))
+            .child(editor_title)
             .child(editor)
     }
 
@@ -567,13 +555,6 @@ impl Root {
         let progress_on = self.rest_bool("progress", "enabled", false, cx);
         let interval = s.rest.get("progress").and_then(|p| p["intervalSec"].as_u64()).unwrap_or(60);
 
-        let card_head = |icon: IconName, title: &str, sub: AnyElement, right: Option<AnyElement>| {
-            div().flex().items_center().gap_2p5().px_3p5().pt_3().pb_2p5()
-                .child(super::settings_kit::icon_tile(c.accent, icon, 28.0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0)).child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string())).child(sub))
-                .children(right)
-        };
-
         // When an agent finishes: two checks and what the review card then shows.
         let tests_toggle = self.toggle("review-tests", auto_tests, c, cx, move |this, cx| this.set_rest("review", "autoTests", Value::Bool(!auto_tests), cx));
         let shots_toggle = self.toggle("review-shots", shots, c, cx, move |this, cx| this.set_rest("review", "screenshots", Value::Bool(!shots), cx));
@@ -586,24 +567,21 @@ impl Root {
             .child(line(IconName::FileText, "The diff and a summary", c.subtle))
             .when(auto_tests, |d| d.child(line(IconName::CircleCheck, "Test results", c.success)))
             .when(shots, |d| d.child(line(IconName::Image, "A screenshot of the app", c.accent)));
-        let finishes = panel(c)
-            .child(card_head(IconName::CircleCheck, "When an agent finishes", div().text_size(px(11.5)).text_color(c.subtle).child("Checks that run on their own and land on the agent's review card.").into_any_element(), None))
-            .child(div().flex().gap_3().px_3p5().pb_3p5().child(options).child(preview));
+        let finishes = panel(c).flex_row().gap_3().p_3p5().child(options).child(preview);
+        let finishes_title = heading(c, "When an agent finishes", vec![], Some(div().child("Checks that run on their own and land on the agent's review card.").into_any_element()));
 
         // Progress estimates.
         let on_toggle = self.toggle("progress-on", progress_on, c, cx, move |this, cx| this.set_rest("progress", "enabled", Value::Bool(!progress_on), cx));
         let ai_link = link(c, "progress-ai-link", "AI model").on_click(cx.listener(|this, _, window, cx| this.open_settings_page("ai", window, cx)));
-        let sub = div().flex().items_center().gap_1().text_size(px(11.5)).text_color(c.subtle).child("Asks the").child(ai_link).child("how far each working agent is.").into_any_element();
+        let sub = div().flex().items_center().gap_1().text_size(T_SM).text_color(c.subtle).child("Asks the").child(ai_link).child("how far each working agent is.").into_any_element();
         let every = self.seg_control("progress-every", vec![(30u64, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")], interval, c, cx, |this, v, cx| this.set_rest("progress", "intervalSec", json!(v), cx));
-        let progress = panel(c)
-            .child(card_head(IconName::LoaderCircle, "Estimate how far working agents are", sub, Some(div().flex().items_center().gap_2().children(self.reset_mark("progress.enabled", c, cx)).child(on_toggle).into_any_element())))
-            .child(div().px_3p5().pb_3p5().when(!progress_on, |d| d.opacity(0.45)).child(
-                panel(c).bg(c.raised).px_3p5().py_3().gap_2()
-                    .child(div().flex().items_center().gap_2().text_size(px(12.5)).text_color(c.fg).child("Check every").children(self.reset_mark("progress.interval", c, cx)).child(div().flex_1()).child(every))
-                    .child(div().text_size(px(11.5)).text_color(c.subtle).child("Agents whose output hasn't changed since the last check are skipped, so idle panes cost nothing.")),
-            ));
+        let progress_title = heading(c, "Estimate how far working agents are", self.reset_mark("progress.enabled", c, cx).into_iter().collect(), Some(on_toggle.into_any_element()));
+        let progress = panel(c).gap_2().px_3p5().py_3().when(!progress_on, |d| d.opacity(0.45))
+            .child(sub)
+            .child(div().flex().items_center().gap_2().text_size(T_MD).text_color(c.fg).child("Check every").children(self.reset_mark("progress.interval", c, cx)).child(div().flex_1()).child(every))
+            .child(div().text_size(T_SM).text_color(c.subtle).child("Agents whose output hasn't changed since the last check are skipped, so idle panes cost nothing."));
 
-        div().flex().flex_col().gap_4().child(finishes).child(progress)
+        div().flex().flex_col().gap_4().child(finishes_title).child(finishes).child(progress_title).child(progress)
     }
 }
 

@@ -3,7 +3,7 @@
 //! `winfer_core::memory` and `winfer_connect::caps`.
 
 use crate::theme::T_XS;
-use super::settings_kit::{panel, section};
+use super::settings_kit::panel;
 use super::settings_system::{Look, button};
 use super::*;
 
@@ -312,7 +312,7 @@ impl Root {
                 .child(take));
         }
         Some(div().flex().flex_col().gap_2()
-            .child(section(c, "Memory conflicts", Some("changed on two machines".into())))
+            .child(super::settings_kit::section_tight(c, "Memory conflicts", Some("changed on two machines".into())))
             .child(list))
     }
 }

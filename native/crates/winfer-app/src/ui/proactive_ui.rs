@@ -404,7 +404,7 @@ impl Root {
             div().flex().flex_col().px_4().py(px(7.0)).child(div().text_size(T_XS).text_color(c.subtle).child(what)).child(div().text_size(T_SM).text_color(c.fg).truncate().child(e.text.replace('\n', " ")))
         }).collect();
 
-        div().flex().flex_col().gap_3()
+        div().flex().flex_col().gap_4()
             .child(section(c, "Quiet times", None))
             .child(quiet)
             .child(section(c, "Calendar", None))

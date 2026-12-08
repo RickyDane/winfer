@@ -88,13 +88,13 @@ pub(super) fn card_row_marked(c: Colors, label: &str, mark: Option<AnyElement>, 
         .child(div().flex_shrink_0().flex().items_center().gap_2().child(control))
 }
 
-/// A card's header: icon tile, title and a line under it.
-fn card_head(c: Colors, lead: impl IntoElement, title: &str, sub: &str) -> Div {
-    div().flex().items_center().gap_2p5().px_4().py_3()
-        .child(lead)
-        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-            .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
-            .child(div().text_size(px(11.5)).text_color(c.subtle).child(sub.to_string())))
+/// A group of one agent: its mark and name above the card (the mockup's `.glabel.prov`), then the
+/// card opening with a line about it.
+fn agent_group(c: Colors, provider: &str, title: &str, sub: &str, rows: Vec<AnyElement>) -> Div {
+    div().flex().flex_col().gap(px(6.0))
+        .child(div().flex().items_center().gap_2().mx(px(2.0)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
+            .child(crate::ui::code_pickers::mark(c, provider, 15.0, 1.0)).child(title.to_string()))
+        .child(panel(c).overflow_hidden().child(div().px(crate::theme::SP_7).pt(crate::theme::SP_5).pb(crate::theme::SP_2).text_size(T_SM).text_color(c.subtle).child(sub.to_string())).children(rows))
 }
 
 /// An agent's brand mark on a tile.
@@ -584,7 +584,7 @@ impl Root {
         let cards = div().flex().gap_3()
             .child(self.choice_card(c, "stt-device".into(), stt == "device", true, icon_tile(c.accent, IconName::Laptop, 26.0), "On this device", device_note, vec![badge(c.success, "Default").into_any_element(), badge(c.muted, "No audio leaves the machine").into_any_element()], cx, set_stt("device")))
             .child(self.choice_card(c, "stt-openai".into(), stt == "openai", true, icon_tile(c.muted, IconName::KeyRound, 26.0), "OpenAI transcription", "Your recording goes to OpenAI (gpt-4o-mini-transcribe); better with mixed languages and noise.", vec![badge(c.muted, "Needs an OpenAI API key").into_any_element(), badge(c.muted, "Billed to the API account").into_any_element()], cx, set_stt("openai")));
-        let mut page = div().flex().flex_col().gap_3()
+        let mut page = div().flex().flex_col().gap_4()
             .child(section(c, "Think", Some("understands you and runs winfer's tools".into())))
             .child(brain)
             .child(section(c, "Speech to text", None).children(self.reset_mark("voice.stt", c, cx)))
@@ -720,7 +720,7 @@ impl Root {
         let (launch, brief) = (home.open_on_launch, home.brief);
         let launch_toggle = self.toggle("home-launch", launch, c, cx, move |this, cx| this.set_rest("home", "openOnLaunch", json!(!launch), cx));
         let brief_toggle = self.toggle("home-brief", brief, c, cx, move |this, cx| this.set_rest("home", "brief", json!(!brief), cx));
-        div().flex().flex_col().gap_3()
+        div().flex().flex_col().gap_4()
             .child(section(c, "Orchestrators", Some("winfer code sessions with full access".into())))
             .child(panel(c).overflow_hidden()
                 .child(card_row(c, "What they do", Some("Home's orchestrator answers questions about every workspace and machine and turns coding work into tasks. Small tasks get one agent it follows itself; bigger ones get their own task orchestrator, which plans, runs and checks the work. They act without asking, except to merge, discard or close.".into()), div()))
@@ -841,18 +841,16 @@ impl Root {
                         .when(waiting, |d| d.child(btn(c, "ai-cancel", None, "Cancel", Btn::Ghost, true).on_click(cx.listener(|_, _, _, _| chatgpt::chatgpt_cancel_sign_in()))))
                         .child(btn(c, "ai-signin", None, "Continue with ChatGPT", Btn::Primary, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("signin", cx) })))
                 };
-                let mut card = panel(c).overflow_hidden()
-                    .child(card_head(c, agent_mark(c, "chatgpt", 30.0), "ChatGPT account", "Runs on your ChatGPT plan's usage. Set a weekly limit or disconnect winfer in ChatGPT's settings."))
-                    .child(account);
+                let mut rows = vec![account.into_any_element()];
                 if signed_in && !self.more.models.is_empty() {
                     let chosen = self.voice_str("writerModel", cx).filter(|m| !m.is_empty()).unwrap_or_else(|| "gpt-6-luna".into());
                     let mut models = vec![("gpt-6-luna".to_string(), "gpt-6-luna (default)".to_string())];
                     models.extend(self.more.models.iter().filter(|m| *m != "gpt-6-luna").map(|m| (m.clone(), m.clone())));
                     let label = models.iter().find(|m| m.0 == chosen).map_or(chosen.clone(), |m| m.1.clone());
                     let model_select = self.select_button("llm-model", label, models, c, cx, |this, v, cx| this.set_rest("voice", "writerModel", json!(v), cx));
-                    card = card.child(card_row(c, "Model", Some("From your plan's models.".into()), model_select).border_t_1().border_color(c.border));
+                    rows.push(card_row(c, "Model", Some("From your plan's models.".into()), model_select).border_t_1().border_color(c.border).into_any_element());
                 }
-                card
+                agent_group(c, "chatgpt", "ChatGPT account", "Runs on your ChatGPT plan's usage. Set a weekly limit or disconnect winfer in ChatGPT's settings.", rows)
             }
             id @ ("codex" | "claude") => {
                 let (title, sub) = if id == "claude" {
@@ -860,9 +858,7 @@ impl Root {
                 } else {
                     ("Codex CLI", "Runs Codex headless with your Codex login, read-only and without your Codex config.")
                 };
-                panel(c).overflow_hidden()
-                    .child(card_head(c, agent_mark(c, id, 30.0), title, sub))
-                    .child(card_row(c, "Model", Some("Empty uses the CLI's default model.".into()), div().w(px(224.0)).child(Input::new(&writer_input))).border_t_1().border_color(c.border))
+                agent_group(c, id, title, sub, vec![card_row(c, "Model", Some("Empty uses the CLI's default model.".into()), div().w(px(224.0)).child(Input::new(&writer_input))).border_t_1().border_color(c.border).into_any_element()])
             }
             _ => panel(c).flex_row().items_center().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
                 .child(Icon::new(IconName::Info).size(px(15.0)).text_color(c.accent))
