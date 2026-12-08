@@ -338,7 +338,7 @@ impl Root {
             model,
             mode: st["mode"].as_str().unwrap_or("ask").to_string(),
         };
-        let live = panel(c).w(px(336.0)).flex_shrink_0().p_2()
+        let live = panel(c).w(px(272.0)).flex_shrink_0().p_2()
             .child(div().flex().items_center().px(px(2.0)).pb(px(7.0)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
                 .child("PREVIEW").child(div().flex_1()).child(div().font_family(mono.clone()).font_weight(FontWeight::NORMAL).child(format!("{}%", (scale * 100.0).round()))))
             .child(web_preview(c, mono.clone(), preview));
