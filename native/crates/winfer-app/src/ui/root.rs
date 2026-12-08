@@ -1328,14 +1328,13 @@ impl Root {
         let tab = |this: &Self, cx: &mut Context<Self>, id: &'static str, icon: IconName, label: &'static str, target: SidePanel| {
             let _ = this;
             let active = panel == target;
-            div().id(id).flex().items_center().gap_1p5().rounded_md().px_2().py_1().text_xs().cursor_pointer()
-                .text_color(if active { c.fg } else { c.muted }).when(active, |d| d.bg(c.active)).hover(move |d| d.bg(c.hover).text_color(c.fg))
+            crate::ui::kit::chip(c, id, active)
                 .on_click(cx.listener(move |this, _, window, cx| this.execute(Command::SidePanel { panel: target, show: true }, window, cx)))
-                .child(Icon::new(icon).size(px(13.0)))
+                .child(Icon::new(icon).size(theme::ICON_SM))
                 .child(label)
         };
-        let header = div().flex().items_center().gap_1().pl_1().pr_2().py_1()
-            .child(tab(self, cx, "side-browser", IconName::Globe, "Browser", SidePanel::Browser).rounded_tl_xl())
+        let header = div().flex().items_center().gap(theme::SP_1).h(theme::H_HEADER).flex_shrink_0().px(theme::SP_4).border_b_1().border_color(c.edge)
+            .child(tab(self, cx, "side-browser", IconName::Globe, "Browser", SidePanel::Browser))
             .child(tab(self, cx, "side-device", IconName::Smartphone, "Devices", SidePanel::Device))
             .child(tab(self, cx, "side-terminal", IconName::SquareTerminal, "Terminal", SidePanel::Terminal))
             .child(tab(self, cx, "side-viewer", IconName::FileText, "Files", SidePanel::Viewer))
@@ -1360,7 +1359,7 @@ impl Root {
             SidePanel::Terminal => self.render_side_terminal(&c, cx),
             SidePanel::Device => self.android.clone().into_any_element(),
         };
-        div().size_full().flex().flex_col().child(header).child(div().flex_1().min_h_0().rounded_b(px(15.0)).overflow_hidden().child(body)).into_any_element()
+        div().size_full().flex().flex_col().child(header).child(div().flex_1().min_h_0().rounded_b(px(11.0)).overflow_hidden().bg(c.app).child(body)).into_any_element()
     }
 
     /// Restarts a pane's process in place (a different model), resuming its session.
@@ -2422,11 +2421,11 @@ impl Render for Root {
                                 .min_w(px(MIN_SIDE_PANEL))
                                 .flex_shrink(1.0)
                                 .overflow_hidden()
-                                .rounded_2xl()
+                                .rounded(theme::R_LG)
                                 .bg(c.panel)
                                 .child(side_panel.take().unwrap())
                                 // Paint the rounded border on top so inner views (browser/terminal/files) can never square off the bottom corners.
-                                .child(div().absolute().top_0().left_0().size_full().rounded_2xl().border_1().border_color(c.edge)),
+                                .child(div().absolute().top_0().left_0().size_full().rounded(theme::R_LG).border_1().border_color(c.edge)),
                         )
                     }),
             )
