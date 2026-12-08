@@ -253,6 +253,8 @@ impl Rate {
 }
 
 pub struct CodeState {
+    /// How often the transcript was thrown away (/clear, /new, resuming another chat).
+    pub clears: u32,
     pub session: Option<String>,
     pub model: String,
     /// The model actually answering, when the backend resolved an alias.
@@ -327,6 +329,7 @@ pub struct CodeState {
 impl Default for CodeState {
     fn default() -> Self {
         Self {
+            clears: 0,
             session: None, model: String::new(), actual_model: None, models: Vec::new(), files: None, cwd: None, backend_session: None,
             title: None, branch: None, trim_at: 0, compact_at: 0, mcp: Vec::new(), sessions: None, breakdown: None, btw: Vec::new(),
             sheet: None, rate: None, last_rate: None, backend_timed: false, turn_out_base: 0, log_task: None, task_log: None, mode: Mode::Ask, effort: "high".into(), ultracode: false, sub_model: None, sub_effort: None,
@@ -976,6 +979,7 @@ impl CodeState {
             Ev::User { text, images } => self.push_user(without_note(text), images),
             Ev::Answered { id } => self.approvals.retain(|a| a.id != id),
             Ev::Cleared => {
+                self.clears += 1;
                 self.items.clear();
                 self.turn_times.clear();
                 self.spent.clear();

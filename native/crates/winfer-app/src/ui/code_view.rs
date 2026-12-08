@@ -971,7 +971,20 @@ impl CodeView {
             _ => {}
         })
         .detach();
-        cx.observe(&model, |this, _, cx| {
+        let mut seen_clears = model.read(cx).state.clears;
+        cx.observe(&model, move |this, model, cx| {
+            // A cleared chat starts empty: the finished setup row goes with its messages. One
+            // still running or failed stays, it has buttons to act on.
+            let (clears, pane) = { let m = model.read(cx); (m.state.clears, m.pane_id.clone()) };
+            if clears != seen_clears {
+                seen_clears = clears;
+                this.app.update(cx, |s, cx| {
+                    if s.pane_setups.get(&pane).is_some_and(|st| st.phase == winfer_core::setup::SetupPhase::Done) {
+                        s.pane_setups.remove(&pane);
+                        cx.notify();
+                    }
+                });
+            }
             this.arm_plan_hide(cx);
             cx.notify();
         })
@@ -5399,6 +5412,15 @@ mod tests {
         let first = vcx.debug_bounds("cw-row-0").expect("the setup row");
         assert!(transcript.bottom() - first.bottom() < px(2.0), "messages start from the bottom: {first:?} in {transcript:?}");
         assert!(view.update(vcx, |v, _| matches!(v.rows.as_slice(), [DisplayRow::Setup { .. }])));
+
+        // /clear takes the finished setup with it.
+        view.update(vcx, |v, cx| v.model.update(cx, |m, cx| {
+            m.state.clears += 1;
+            cx.notify();
+        }));
+        draw(vcx);
+        assert!(view.update(vcx, |v, cx| v.app.read(cx).pane_setups.is_empty()));
+        assert!(vcx.debug_bounds("cw-row-0").is_none(), "cleared: no setup row");
 
         // Failed and expanded it is taller; messages follow it.
         setup.phase = SetupPhase::Failed;
