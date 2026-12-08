@@ -89,6 +89,8 @@ pub enum Command {
     BrowserUndock,
     ToggleSidebar,
     ToggleBrowser,
+    /// Shows or hides the agent bar above the panes (message, approve or interrupt a group).
+    ToggleAgentBar,
     /// Shows (true) or hides the sidebar.
     SetSidebar(bool),
     /// Shows (true) or hides the side panel.
@@ -584,8 +586,8 @@ impl Root {
     }
 
     fn pane_in_direction(&self, from: &str, dir: Direction, cx: &App) -> Option<String> {
-        let s = self.state.read(cx);
-        let tree = if s.view() == View::Overview { s.overview.layout.clone() } else { s.active().and_then(|w| w.layout.clone()) }?;
+        // Navigate the panes as they show (stacked while the side panel is open).
+        let (_, tree, _) = self.tile_layout(cx)?;
         let mut rects = Vec::new();
         place(&tree, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
         let origin = rects.iter().find(|r| r.id == from)?.bounds;
@@ -1141,6 +1143,10 @@ impl Root {
             }
             C::ToggleSidebar => self.update_state(cx, |s| s.sidebar_open = !s.sidebar_open),
             C::ToggleBrowser => self.update_state(cx, |s| s.browser_open = !s.browser_open),
+            C::ToggleAgentBar => {
+                self.orchestration.bar_shown = !self.orchestration.bar_shown;
+                cx.notify();
+            }
             C::SetSidebar(show) => self.update_state(cx, |s| s.sidebar_open = show),
             C::SetBrowser(show) => self.update_state(cx, |s| s.browser_open = show),
             C::SidePanel { panel, show } => self.update_state(cx, |s| {

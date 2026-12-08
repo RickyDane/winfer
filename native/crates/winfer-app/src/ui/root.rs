@@ -173,6 +173,8 @@ const GAP: f32 = 8.0;
 const MIN_SIDEBAR: f32 = 180.0;
 const MAX_SIDEBAR: f32 = 520.0;
 const MIN_SIDE_PANEL: f32 = 280.0;
+/// The panes keep at least this width next to the side panel (the panel gives way first).
+const MIN_PANE_COLUMN: f32 = 340.0;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -391,21 +393,11 @@ fn place(node: &LayoutNode, bounds: Bounds<Pixels>, path: &mut Vec<usize>, rects
     }
 }
 
-fn drop_side(bounds: Bounds<Pixels>, at: Point<Pixels>) -> DropSide {
+/// The drop zone for a pane dragged over `bounds`: its nearest edge (stacked panes: top or bottom).
+fn drop_side(bounds: Bounds<Pixels>, at: Point<Pixels>, stacked: bool) -> DropSide {
     let x = (at.x - bounds.left()) / bounds.size.width;
     let y = (at.y - bounds.top()) / bounds.size.height;
-    let edge = 0.25;
-    if x < edge {
-        DropSide::Left
-    } else if x > 1.0 - edge {
-        DropSide::Right
-    } else if y < edge {
-        DropSide::Top
-    } else if y > 1.0 - edge {
-        DropSide::Bottom
-    } else {
-        DropSide::Center
-    }
+    layout::nearest_side(x as f64, y as f64, stacked)
 }
 
 fn status_color(status: AgentStatus, c: &Colors) -> Hsla {
@@ -1472,19 +1464,32 @@ impl Root {
         }
     }
 
+    /// Whether the tiles show stacked in one column: while the side panel is open, so every pane
+    /// keeps its full width next to it. Display only; the saved layout is untouched.
+    fn tiles_stacked(&self, tree: &LayoutNode, cx: &App) -> bool {
+        self.state.read(cx).browser_open && leaves(tree).len() > 1
+    }
+
+    /// The saved layout of the current view, the layout the tiles show for it, and whether that
+    /// is the stacked one.
+    pub(super) fn tile_layout(&self, cx: &App) -> Option<(LayoutNode, LayoutNode, bool)> {
+        let s = self.state.read(cx);
+        let tree = if s.view() == View::Overview { s.overview.layout.clone() } else { s.active().and_then(|w| w.layout.clone()) }?;
+        let stacked = self.tiles_stacked(&tree, cx);
+        let shown = if stacked { layout::stacked(&tree) } else { tree.clone() };
+        Some((tree, shown, stacked))
+    }
+
     fn mouse_released(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let drag = self.drag.take();
         if let Some(Drag::Pane { id, active: true, .. }) = drag {
             let overview = self.state.read(cx).view() == View::Overview;
-            let tree = {
-                let s = self.state.read(cx);
-                if overview { s.overview.layout.clone() } else { s.active().and_then(|w| w.layout.clone()) }
-            };
-            if let Some(tree) = tree {
+            if let Some((tree, shown, stacked)) = self.tile_layout(cx) {
                 let mut rects = Vec::new();
-                place(&tree, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
+                place(&shown, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
                 if let Some(target) = rects.iter().find(|r| r.id != id && r.bounds.contains(&event.position)) {
-                    let moved = layout::move_pane(&tree, &id, &target.id, drop_side(target.bounds, event.position));
+                    // A drop on the stacked view still edits the saved layout (above/below the target).
+                    let moved = layout::move_pane(&tree, &id, &target.id, drop_side(target.bounds, event.position, stacked));
                     self.state.update(cx, |s, cx| {
                         if overview {
                             s.overview.layout = Some(moved);
@@ -1728,7 +1733,7 @@ impl Root {
             div()
                 .absolute()
                 .inset_0()
-                .rounded_2xl()
+                .rounded(theme::R_LG)
                 .overflow_hidden()
                 .child(view.read(cx).sky_view())
         });
@@ -1759,9 +1764,9 @@ impl Root {
         let body_pane_id = pane.id.clone();
         let body_ws_id = pane.workspace_id.clone();
         let body_wrap = if is_code {
-            div().flex_1().min_h_0().rounded_b(px(15.0)).overflow_hidden().child(body)
+            div().flex_1().min_h_0().rounded_b(theme::R_LG).overflow_hidden().child(body)
         } else {
-            div().flex_1().min_h_0().rounded_b(px(15.0)).overflow_hidden().pt_1p5().pb_1p5().pl_2p5().pr_1().child(body)
+            div().flex_1().min_h_0().rounded_b(theme::R_LG).overflow_hidden().pt_1p5().pb_1p5().pl_2p5().pr_1().child(body)
         }
         .capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
             if e.button == MouseButton::Left {
@@ -1788,9 +1793,13 @@ impl Root {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded_2xl()
+            .rounded(theme::R_LG)
             .bg(c.panel)
-            .when(dragged, |d| d.opacity(0.4))
+            // Focus: a faint accent ring just outside the card.
+            .when(focused, |d| {
+                d.shadow(vec![BoxShadow { color: theme::alpha(c.accent, 0.35), offset: point(px(0.0), px(0.0)), blur_radius: px(0.0), spread_radius: px(1.0), inset: false }])
+            })
+            .when(dragged, |d| d.opacity(0.35))
             .children(sky)
             .child(header)
             .child(body_wrap)
@@ -1803,7 +1812,7 @@ impl Root {
                 )
             })
             // Paint the rounded border on top so inner views (chat/terminal/sky) can never square off the bottom corners.
-            .child(div().absolute().top_0().left_0().size_full().rounded_2xl().when(focused, |d| d.border_1().border_color(Hsla { a: 0.75, ..c.accent })).when(!focused, |d| d.border_1().border_color(c.edge)))
+            .child(div().absolute().top_0().left_0().size_full().rounded(theme::R_LG).border_1().border_color(if focused { c.border_strong } else { c.border }))
     }
 
     fn render_tiles(&mut self, tree: Option<LayoutNode>, zoomed: Option<String>, threads: &threads::ThreadList, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -1821,6 +1830,8 @@ impl Root {
         let mut gutters = Vec::new();
         match &zoomed {
             Some(id) if order.contains(id) => rects.push(Rect { id: id.clone(), bounds }),
+            // Stacked beside the side panel: equal heights, no gutters (they'd resize the saved layout).
+            _ if self.tiles_stacked(&tree, cx) => place(&layout::stacked(&tree), bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
             _ => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut gutters),
         }
         let pane_tile_ids: std::collections::HashSet<String> = rects
@@ -1885,12 +1896,11 @@ impl Root {
 
     fn drop_indicator(&self, c: &Colors, cx: &App) -> Option<impl IntoElement + use<>> {
         let Some(Drag::Pane { id, at, active: true, .. }) = &self.drag else { return None };
-        let s = self.state.read(cx);
-        let tree = if s.view() == View::Overview { s.overview.layout.clone() } else { s.active().and_then(|w| w.layout.clone()) }?;
+        let (_, shown, stacked) = self.tile_layout(cx)?;
         let mut rects = Vec::new();
-        place(&tree, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
+        place(&shown, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
         let target = rects.iter().find(|r| r.id != *id && r.bounds.contains(at))?;
-        let side = drop_side(target.bounds, *at);
+        let side = drop_side(target.bounds, *at, stacked);
         let b = target.bounds;
         let (mut origin, mut extent) = (b.origin, b.size);
         match side {
@@ -1907,7 +1917,18 @@ impl Root {
             DropSide::Center => {}
         }
         let tile = self.tile_bounds.origin;
-        Some(div().absolute().left(origin.x - tile.x).top(origin.y - tile.y).w(extent.width).h(extent.height).rounded_md().bg(Hsla { a: 0.2, ..c.accent }).border_1().border_color(c.accent))
+        Some(
+            div()
+                .absolute()
+                .left(origin.x - tile.x)
+                .top(origin.y - tile.y)
+                .w(extent.width)
+                .h(extent.height)
+                .rounded(theme::R_LG)
+                .bg(c.accent_soft)
+                .border(px(1.5))
+                .border_color(theme::alpha(c.accent, 0.7)),
+        )
     }
 }
 
@@ -2366,7 +2387,7 @@ impl Render for Root {
                     .pb_2()
                     .child(sidebar)
                     .child(
-                        div().flex_1().min_w_0().min_h_0().flex().flex_col().children(agent_bar).child(div()
+                        div().flex_1().min_w_0().when(side_open, |d| d.min_w(px(MIN_PANE_COLUMN))).min_h_0().flex().flex_col().children(agent_bar).child(div()
                             .relative()
                             .flex_1()
                             .min_w_0()
@@ -2402,7 +2423,8 @@ impl Render for Root {
                             div()
                                 .relative()
                                 .w(px(side_width.max(MIN_SIDE_PANEL)))
-                                .flex_shrink_0()
+                                .min_w(px(MIN_SIDE_PANEL))
+                                .flex_shrink(1.0)
                                 .overflow_hidden()
                                 .rounded_2xl()
                                 .bg(c.panel)

@@ -286,6 +286,8 @@ pub(super) struct Orchestration {
     bar_target: Target,
     /// Enter types the message into the agents without submitting it.
     bar_type_only: bool,
+    /// The agent bar above the panes is hidden unless asked for (palette: "Agent bar").
+    pub(super) bar_shown: bool,
     /// The race shown in the results dialog.
     results: Option<String>,
     changes: HashMap<String, Result<Changes, String>>,
@@ -673,6 +675,9 @@ impl Root {
     pub(super) fn render_agent_bar(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let view = self.state.read(cx).view();
         let overview = view == View::Overview;
+        if !self.orchestration.bar_shown {
+            return None;
+        }
         let panes = self.bar_panes(cx);
         if !matches!(view, View::Workspace | View::Overview) || (!overview && panes.iter().all(|p| p.provider == "shell")) || (overview && panes.is_empty()) {
             return None;

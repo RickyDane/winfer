@@ -882,7 +882,7 @@ impl Root {
             .min_h_0()
             .flex()
             .flex_col()
-            .rounded_b(px(15.0))
+            .rounded_b(crate::theme::R_LG)
             .overflow_hidden()
             .capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 if e.button == MouseButton::Left
@@ -897,9 +897,9 @@ impl Root {
         let border_color = if needs_you {
             Hsla { a: 0.72, ..c.warning }
         } else if focused {
-            Hsla { a: 0.75, ..c.accent }
+            c.border_strong
         } else {
-            c.edge
+            c.border
         };
 
         Some(
@@ -913,9 +913,12 @@ impl Root {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .rounded_2xl()
+                .rounded(crate::theme::R_LG)
                 .bg(c.panel)
-                .when(dragged, |d| d.opacity(0.4))
+                .when(focused && !needs_you, |d| {
+                    d.shadow(vec![BoxShadow { color: crate::theme::alpha(c.accent, 0.35), offset: point(px(0.0), px(0.0)), blur_radius: px(0.0), spread_radius: px(1.0), inset: false }])
+                })
+                .when(dragged, |d| d.opacity(0.35))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                     if this.state.read(cx).focused_pane_id.as_deref() != Some(click_tile_id.as_str()) {
                         this.update_state(cx, |s| s.focus_pane(&click_tile_id));
@@ -925,7 +928,7 @@ impl Root {
                 .child(header)
                 .child(body_wrap)
                 // Paint the rounded border on top so inner scrolling regions never square off corners.
-                .child(div().absolute().top_0().left_0().size_full().rounded_2xl().border_1().border_color(border_color))
+                .child(div().absolute().top_0().left_0().size_full().rounded(crate::theme::R_LG).border_1().border_color(border_color))
                 .into_any_element(),
         )
     }

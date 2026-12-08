@@ -980,7 +980,11 @@ impl Root {
             deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1p5().child(panel))).with_priority(10)
         });
         let target_btn = div().relative().flex_shrink_0().children(target_menu).child(
-            pill(c, "welcome-target-btn", Some(target_mark(&target, &target_name, c.muted)), Some(SharedString::from(target_name.clone())), 26.0)
+            pill(c, "welcome-target-btn", Some(match &target {
+                // A folder, not the workspace's letter: the chip reads as "where it runs".
+                TargetChoice::Workspace(_) => Icon::new(IconName::Folder).size(crate::theme::ICON_SM).text_color(c.muted).into_any_element(),
+                _ => target_mark(&target, &target_name, c.muted),
+            }), Some(SharedString::from(target_name.clone())), 26.0)
                 .max_w(px(200.0))
                 .tooltip(tip(if cfg!(target_os = "macos") { "Project (⌘P)" } else { "Project (Ctrl+P)" }))
                 .when(open == Some(WelcomePicker::Target), |d| d.bg(c.hover).text_color(c.fg))
@@ -1129,12 +1133,11 @@ impl Root {
         let harness_btn = |id: String, name: String, big: bool, cx: &mut Context<Self>| {
             let on = id == selected_provider;
             let pick = id.clone();
-            div().id(SharedString::from(format!("welcome-{id}"))).flex().items_center().justify_center().gap_2().h(px(36.0)).rounded_lg().font_weight(FontWeight::MEDIUM)
-                .when(big, |d| d.min_w(px(136.0)).px_4().pt(px(2.0)).text_size(px(13.5)))
-                .when(!big, |d| d.min_w(px(80.0)).px_3().text_size(T_MD))
+            div().id(SharedString::from(format!("welcome-{id}"))).flex().items_center().justify_center().gap(crate::theme::SP_3).h(crate::theme::H_BTN).px(crate::theme::SP_5).rounded(crate::theme::R_SM).text_size(T_MD)
+                .when(!big, |d| d.min_w(px(80.0)))
                 .border_1()
-                .when(on, |d| d.bg(Hsla { a: 0.14, ..c.accent }).border_color(Hsla { a: 0.4, ..c.accent }).text_color(c.fg))
-                .when(!on, |d| d.bg(c.raised).border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                .when(on, |d| d.bg(c.active).border_color(c.border_strong).text_color(c.fg))
+                .when(!on, |d| d.border_color(c.border).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     if this.welcome.provider.as_deref() != Some(pick.as_str()) {
@@ -1149,8 +1152,10 @@ impl Root {
                         this.start_welcome_task(window, cx);
                     }
                 }))
-                .child(mark(c, &id, if big { 18.0 } else { 15.0 }, 1.0))
+                .child(mark(c, &id, crate::theme::ICON_SM / px(1.0), 1.0))
                 .child(if big { "WinferCode".to_string() } else { name })
+                // Quiet inline hint instead of a floating badge.
+                .when(big, |d| d.child(div().text_color(c.subtle).child("· recommended")))
         };
 
         let has_winfer = winfer.is_some();
@@ -1158,26 +1163,21 @@ impl Root {
         let (winfer, other_agents, missing) = if remote { (None, Vec::new(), 0) } else { (winfer, other_agents, missing) };
         let expanded = expanded && !remote;
         let picks = winfer.map(|(id, name)| {
-            let btn = harness_btn(id, name, true, cx);
-            // Paint the badge as a sibling after `btn` so `btn`'s border doesn't draw over it.
-            let wrapped = div()
-                .relative()
-                .child(btn)
-                .child(div().absolute().top(px(-9.0)).left_0().right_0().flex().justify_center().child(crate::ui::code_pickers::recommended_badge(c, true)));
+            let wrapped = harness_btn(id, name, true, cx);
             let toggle = (!other_agents.is_empty() || missing > 0).then(|| {
                 let picked = (selected_provider != "winfer").then_some(selected_name.as_str());
                 let marked = picked.is_some() && !expanded;
-                div().id("welcome-other-harnesses").flex().items_center().gap_1().h(px(36.0)).px_3().rounded_lg().border_1().cursor_pointer().text_size(px(12.5))
-                    .when(marked, |d| d.bg(Hsla { a: 0.14, ..c.accent }).border_color(Hsla { a: 0.4, ..c.accent }).text_color(c.fg))
-                    .when(!marked, |d| d.border_color(gpui_kit::transparent_black()).text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                div().id("welcome-other-harnesses").flex().items_center().gap(crate::theme::SP_2).h(crate::theme::H_BTN).px(crate::theme::SP_5).rounded(crate::theme::R_SM).border_1().cursor_pointer().text_size(T_MD)
+                    .when(marked, |d| d.bg(c.active).border_color(c.border_strong).text_color(c.fg))
+                    .when(!marked, |d| d.border_color(gpui_kit::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.welcome.show_others = Some(!expanded);
                         cx.notify();
                     }))
                     .child(other_harnesses_label(expanded, picked))
-                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.0)))
+                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).size(crate::theme::ICON_XS).text_color(c.subtle))
             });
-            div().flex().items_center().justify_center().gap_2p5().w_full().pt_2().child(wrapped).children(toggle)
+            div().flex().items_center().justify_center().gap(crate::theme::SP_4).w_full().child(wrapped).children(toggle)
         });
         let others = expanded.then(|| {
             let mut row = div().flex().flex_wrap().items_stretch().justify_center().gap_2().w_full();
