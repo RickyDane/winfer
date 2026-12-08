@@ -2,7 +2,7 @@
 //! (port of `features/code/CodePane.tsx`, `Transcript.tsx` and `Composer.tsx`).
 //! Panels that open over the transcript live in `code_sheets.rs`.
 
-use crate::theme::{R_LG, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
+use crate::theme::{ICON, ICON_XS, R_LG, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_LG, T_MD, T_SM, T_XL, T_XS};
 use crate::code::bg_note::BgNote;
 use crate::code::commands::{self, Effect};
 use crate::code::names::{backend_of, model_name};
@@ -2909,7 +2909,8 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
         let list = WorkGroupScroll {
             id: ElementId::Name(SharedString::from(format!("wg-scroll-{key}"))),
             max_h: px(cap),
-            fade_color: c.panel,
+            // Home's chat sits on the panel, a pane's on the app colour.
+            fade_color: if env.refs.is_some() { c.panel } else { c.app },
             handle,
             view: env.view.clone(),
             children,
@@ -2972,7 +2973,7 @@ pub(super) fn render_item(env: &Env, item: &Item, first: bool, prev: Option<&Ite
 /// Home's orchestrator starts from what's going on, not from a project.
 const HOME_SUGGESTIONS: [(IconName, &str, &str); 4] = [
     (IconName::Bell, "What needs me?", "What needs me right now across my workspaces and machines: agents waiting, reviews ready, open tasks, usage left?"),
-    (IconName::GitMerge, "What changed today?", "Summarize what changed today in each workspace: commits, merged work and what the agents did."),
+    (IconName::Diff, "What changed today?", "Summarize what changed today in each workspace: commits, merged work and what the agents did."),
     (IconName::Sparkles, "Build something", "I want to build something. Ask me what and where, then start it as a task."),
     (IconName::ListTodo, "Status of my tasks", "Give me the status of every open task and what's next for each."),
 ];
@@ -3269,7 +3270,7 @@ impl CodeView {
         let ready = st.session.is_some() && st.exited.is_none();
         let has_setup = self.app.read(cx).pane_setups.get(&m.pane_id).is_some_and(|s| s.should_display());
         let starting = (st.session.is_none() && st.exited.is_none() && !has_setup).then(|| "Starting…".to_string());
-        let note_line = |text: String| div().w_full().min_w_0().text_center().truncate().text_size(px(if lay.compact { 11.5 } else { 12.5 })).child(text);
+        let note_line = |text: String| div().w_full().min_w_0().text_center().truncate().text_size(if lay.compact { T_SM } else { T_MD }).child(text);
         if !home {
             return div().size_full().overflow_hidden().flex().items_end().justify_center().px_4().pb_3().text_color(c.subtle).children(starting.map(note_line)).into_any_element();
         }
@@ -3289,29 +3290,26 @@ impl CodeView {
                 .w_full()
                 .max_w(px(if lay.two_col { 520.0 } else { 300.0 }))
                 .flex()
-                .when(lay.two_col, |d| d.flex_wrap().justify_center().gap_2())
+                .when(!lay.compact, |d| d.mt(SP_3))
+                .when(lay.two_col, |d| d.flex_wrap().justify_center().gap(SP_4))
                 .when(!lay.two_col, |d| d.flex_col().items_center().gap_1p5());
             for (i, (icon, title, prompt)) in HOME_SUGGESTIONS.into_iter().take(lay.suggestions).enumerate() {
-                let icon_box = if lay.compact_cards { 20.0 } else { 24.0 };
-                let icon_sz = if lay.compact_cards { 11.5 } else { 13.0 };
                 let card = div()
                     .id(("cw-suggest", i))
-                    .when(lay.two_col, |d| d.w(px(250.0)))
+                    .when(lay.two_col, |d| d.w(px(256.0)))
                     .when(!lay.two_col, |d| d.w_full())
                     .min_w_0()
+                    .h(px(if lay.compact_cards { 32.0 } else { 44.0 }))
                     .flex()
                     .items_center()
-                    .gap(px(if lay.compact_cards { 8.0 } else { 10.0 }))
-                    .rounded(px(if lay.compact_cards { 9.0 } else { 12.0 }))
-                    .border_1()
-                    .border_color(c.edge)
-                    .bg(c.raised)
-                    .px(px(if lay.compact_cards { 10.0 } else { 12.0 }))
-                    .py(px(if lay.compact_cards { 6.0 } else { 10.0 }))
+                    .gap(SP_5)
+                    .px(if lay.compact_cards { SP_5 } else { SP_7 })
+                    .rounded(R_MD)
+                    .bg(c.hover)
                     .cursor_pointer()
-                    .text_size(px(if lay.compact_cards { 11.5 } else { 12.5 }))
-                    .text_color(c.muted)
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .text_size(if lay.compact_cards { T_SM } else { T_MD })
+                    .text_color(c.fg)
+                    .hover(move |d| d.bg(c.active))
                     .when(!ready, |d| d.opacity(0.5))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !ready {
@@ -3320,7 +3318,7 @@ impl CodeView {
                         this.set_input(prompt, window, cx);
                         this.enter(window, cx);
                     }))
-                    .child(div().size(px(icon_box)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(alpha(c.accent, 0.13)).child(Icon::new(icon).size(px(icon_sz)).text_color(c.accent)))
+                    .child(Icon::new(icon).size(if lay.compact_cards { ICON_XS } else { ICON }).flex_shrink_0().text_color(c.muted))
                     .child(div().flex_1().min_w_0().truncate().child(title));
                 grid = grid.child(rise(card, SharedString::from(format!("sg-{i}")), 220 + i as u64 * 70, 10.0));
             }
@@ -3334,16 +3332,19 @@ impl CodeView {
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_1()
-                .child(div().w_full().text_center().text_size(px(if lay.compact { 16.0 } else { 22.0 })).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("What's next?"))
-                .child(note_line(status)),
+                .gap(SP_3)
+                .child(div().w_full().text_center().text_size(if lay.compact { T_LG } else { T_XL }).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("What's next?"))
+                .child(note_line(status).text_color(c.muted)),
             "wl-title",
             80,
             8.0,
         );
 
         let hint = lay.show_hint.then(|| {
-            rise(div().text_center().text_size(T_XS).child("Type a message below, or / for commands and @ for files"), "wl-hint", 560, 4.0)
+            let key = |k: &'static str| div().px(SP_2).rounded(px(4.0)).border_1().border_color(c.border_strong).text_size(T_XS).text_color(c.muted).child(k);
+            let line = div().flex().items_center().justify_center().gap(SP_2).text_size(T_SM).when(!lay.compact, |d| d.mt(SP_1))
+                .child("Type below ·").child(key("/")).child("commands ·").child(key("@")).child("files");
+            rise(line, "wl-hint", 560, 4.0)
         });
 
         div()
@@ -3353,7 +3354,7 @@ impl CodeView {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(if lay.compact { 10.0 } else { 16.0 }))
+            .gap(if lay.compact { SP_5 } else { SP_7 })
             .px(px(if lay.compact { 12.0 } else { 16.0 }))
             .py(px(if lay.compact { 8.0 } else { 16.0 }))
             .text_color(c.subtle)

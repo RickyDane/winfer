@@ -914,7 +914,7 @@ impl Root {
                 .flex_col()
                 .overflow_hidden()
                 .rounded(crate::theme::R_LG)
-                .bg(c.panel)
+                .bg(c.app)
                 .when(focused && !needs_you, |d| {
                     d.shadow(vec![BoxShadow { color: crate::theme::alpha(c.accent, 0.35), offset: point(px(0.0), px(0.0)), blur_radius: px(0.0), spread_radius: px(1.0), inset: false }])
                 })

@@ -1786,7 +1786,7 @@ impl Root {
             .flex_col()
             .overflow_hidden()
             .rounded(theme::R_LG)
-            .bg(c.panel)
+            .bg(c.app)
             // Focus: a faint accent ring just outside the card.
             .when(focused, |d| {
                 d.shadow(vec![BoxShadow { color: theme::alpha(c.accent, 0.35), offset: point(px(0.0), px(0.0)), blur_radius: px(0.0), spread_radius: px(1.0), inset: false }])
@@ -2251,6 +2251,8 @@ impl Render for Root {
                 self.home_closed();
             }
         }
+        // Workspace and overview sit on the main card; Home and the pages draw their own.
+        let carded = matches!(view, View::Workspace | View::Overview);
         let tiles = match view {
             View::Home => self.render_home(&threads, &c, window, cx),
             View::Archive => self.render_archive(&c, window, cx),
@@ -2379,7 +2381,9 @@ impl Render for Root {
                     .pb_2()
                     .child(sidebar)
                     .child(
-                        div().flex_1().min_w_0().when(side_open, |d| d.min_w(px(MIN_PANE_COLUMN))).min_h_0().flex().flex_col().children(agent_bar).child(div()
+                        div().flex_1().min_w_0().when(side_open, |d| d.min_w(px(MIN_PANE_COLUMN))).min_h_0().flex().flex_col().children(agent_bar).child(div().flex_1().min_w_0().min_h_0().flex().flex_col()
+                            .when(carded, |d| d.p(px(7.0)).rounded(theme::R_LG).bg(c.panel).border_1().border_color(c.edge))
+                            .child(div()
                             .relative()
                             .flex_1()
                             .min_w_0()
@@ -2400,7 +2404,7 @@ impl Render for Root {
                                 .size_full(),
                             )
                             .child(tiles)
-                            .children(indicator)),
+                            .children(indicator))),
                     )
                     .when(side_open, |d| {
                         d.child(
