@@ -1049,9 +1049,10 @@ impl Root {
                     if let Ok(Ok(Some(paths))) = paths.await {
                         if let Some(dir) = paths.first() {
                             let path = dir.display().to_string();
-                            let name = dir.file_name().map_or(path.clone(), |n| n.to_string_lossy().to_string());
+                            // A folder that's already a workspace is shown, not added again.
                             let _ = this.update(cx, |this, cx| this.update_state(cx, |s| {
-                                s.create_workspace(&name, &path);
+                                let (id, _) = super::new_thread::find_or_create_workspace_for_folder(s, &path);
+                                s.set_active_workspace(&id);
                             }));
                         }
                     }

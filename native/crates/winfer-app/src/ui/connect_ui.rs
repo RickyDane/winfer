@@ -1360,8 +1360,10 @@ impl Root {
         let name = name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| dir.file_name().map_or(root.clone(), |n| n.to_string_lossy().to_string()));
         let mut made = (String::new(), String::new());
         self.update_state(cx, |s| {
-            let id = s.workspace_for_folder(&root, &name);
-            made = (id.clone(), s.workspaces.iter().find(|w| w.id == id).map(|w| w.name.clone()).unwrap_or_default());
+            // The same folder under another spelling (trailing slash, symlink, ~) counts too.
+            let there = s.workspaces.iter().find(|w| w.is_user_workspace() && super::new_thread::same_folder(&w.root_dir, &root)).map(|w| w.id.clone());
+            let id = there.unwrap_or_else(|| s.workspace_for_folder(&root, &name));
+            made =(id.clone(), s.workspaces.iter().find(|w| w.id == id).map(|w| w.name.clone()).unwrap_or_default());
         });
         made
     }
