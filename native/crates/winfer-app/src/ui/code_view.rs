@@ -13,6 +13,7 @@ use crate::code::toolbody::{self, Section};
 use crate::fonts;
 use crate::model::AppState;
 use crate::theme::{self, Colors};
+use winfer_core::setup::ThreadSetup;
 use base64::Engine;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::InteractiveElementExt as _;
@@ -127,7 +128,6 @@ pub struct CodeView {
     ask_prev_hint: Option<Option<String>>,
     asked_files: bool,
     ticking: bool,
-    sky: Entity<SpaceSkyView>,
     born: HashMap<String, u64>,
     seeded: bool,
     pub(super) picker: super::code_pickers::PickerState,
@@ -235,6 +235,8 @@ pub(super) enum DisplayRow {
     Changes { key: String, card: Rc<winfer_core::change_summary::ChangeCard> },
     /// Inline collapsible sub-threads card inside a focused thread's Main conversation.
     SubThreads { key: String, card: Rc<super::root::thread_view::SubThreadsCard> },
+    /// The thread's worktree/setup progress, its first message; `sig` changes with its height.
+    Setup { sig: u64 },
     Working,
     /// Everything between a user message and the final answer of a finished turn, folded into one
     /// header row; its rows follow it when expanded.
@@ -246,6 +248,7 @@ impl DisplayRow {
         match self {
             DisplayRow::Item(ix) => items.get(*ix).map_or("", Item::key),
             DisplayRow::WorkGroup { key, .. } | DisplayRow::Report { key, .. } | DisplayRow::Events { key, .. } | DisplayRow::Changes { key, .. } | DisplayRow::SubThreads { key, .. } | DisplayRow::Turn { key, .. } => key.as_str(),
+            DisplayRow::Setup { .. } => "cw-setup",
             DisplayRow::Working => "cw-working",
         }
     }
@@ -670,9 +673,20 @@ fn work_group_max_h(pane_h: f32) -> f32 {
     (h * 0.4).max(80.0).round()
 }
 
+/// Changes whenever the setup row's height can: its phase, what's open, and each step's text.
+fn setup_signature(setup: &ThreadSetup) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (std::mem::discriminant(&setup.phase), setup.collapsed, setup.details_open, &setup.note).hash(&mut h);
+    for step in &setup.steps {
+        (std::mem::discriminant(&step.status), step.output.len(), step.output_truncated).hash(&mut h);
+    }
+    h.finish()
+}
+
 fn row_signature(row: &DisplayRow, items: &[Item], env_flipped: &HashSet<String>, env_toggled: &HashMap<String, (u64, bool)>, now: u64, wg_max_h: u32) -> u64 {
     match row {
         DisplayRow::Item(ix) => items.get(*ix).map_or(0, |i| signature(i, env_flipped, env_toggled, now)),
+        DisplayRow::Setup { sig } => *sig,
         DisplayRow::Working => u64::MAX,
         DisplayRow::Turn { key, ms, steps } => {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -905,12 +919,12 @@ impl CodeView {
         .detach();
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&model, |_, _, _: &CodeEvent, _| {}).detach();
-        let list = ListState::new(0, ListAlignment::Bottom, px(800.0));
+        // Top-aligned: a short chat starts under the header; a long one follows its tail.
+        let list = ListState::new(0, ListAlignment::Top, px(800.0));
         list.set_follow_mode(FollowMode::Tail);
-        let sky = cx.new(|cx| SpaceSkyView::new(model.clone(), app.clone(), cx));
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
+        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -929,10 +943,6 @@ impl CodeView {
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
-    }
-
-    pub fn sky_view(&self) -> Entity<SpaceSkyView> {
-        self.sky.clone()
     }
 
     /// True when a full-pane modal sheet or image lightbox is covering the chat.
@@ -1674,7 +1684,7 @@ impl CodeView {
 
     /// Splices what changed since the last frame into the list state.
     #[allow(clippy::too_many_arguments)]
-    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_times: &HashMap<String, Option<u64>>, cards: Vec<super::root::thread_view::TurnCard>) {
+    fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_times: &HashMap<String, Option<u64>>, cards: Vec<super::root::thread_view::TurnCard>, setup: Option<&ThreadSetup>) {
         let mut rows = build_display_rows(items, busy, compact_tools);
         if home {
             rows = super::home_events::fold(items, rows);
@@ -1686,6 +1696,9 @@ impl CodeView {
             rows = collapse_turns(items, rows, busy, turn_times, &self.flipped);
         }
         rows = place_sub_rows(items, rows, cards);
+        if let Some(setup) = setup {
+            rows.insert(0, DisplayRow::Setup { sig: setup_signature(setup) });
+        }
         if items.len() != self.seen_items {
             self.seen_items = items.len();
             self.visible = PAGE_ROWS;
@@ -1801,12 +1814,6 @@ impl ViewWidth {
         }
     }
 
-    /// The widest the composer (and the heading over it) gets: an empty chat has its own fixed
-    /// width, whatever the setting; once something is said it follows the setting.
-    pub(super) fn composer_max_width(self, fresh: bool) -> Option<f32> {
-        if fresh { Some(FRESH_COLUMN) } else { self.max_width() }
-    }
-
     /// The width a row's content really gets: the pane less its padding (never under 240), capped
     /// at the column. A narrow pane fills itself.
     pub(super) fn content_width(self, pane: f32, pad: f32) -> f32 {
@@ -1817,15 +1824,6 @@ impl ViewWidth {
     pub(super) fn from_settings(rest: &serde_json::Map<String, serde_json::Value>) -> Self {
         Self::parse(rest.get("codeWeb").and_then(|v| v["viewWidth"].as_str()))
     }
-}
-
-/// The width of the composer on an empty chat (the composer card, not counting its margin).
-pub(super) const FRESH_COLUMN: f32 = 740.0;
-
-fn mix_color(base: Hsla, over: Hsla, t: f32) -> Hsla {
-    let (a, b) = (Rgba::from(base), Rgba::from(over));
-    let inv = 1.0 - t;
-    Rgba { r: a.r * inv + b.r * t, g: a.g * inv + b.g * t, b: a.b * inv + b.b * t, a: a.a * inv + b.a * t }.into()
 }
 
 pub(super) fn alpha(c: Hsla, a: f32) -> Hsla {
@@ -2977,289 +2975,8 @@ const HOME_SUGGESTIONS: [(IconName, &str, &str); 4] = [
     (IconName::ListTodo, "Status of my tasks", "Give me the status of every open task and what's next for each."),
 ];
 
-/// Deterministic scatter matching `Welcome.tsx` so stars never jump between frames.
-fn sky_rand(i: u32, n: u32) -> f32 {
-    let v = ((i as f64 * 12.9898 + n as f64 * 78.233).sin() * 43758.5453).fract();
-    ((v + 1.0).fract()) as f32
-}
-
-/// Keeps painted stars/streaks (plus their `pad` half-extent) strictly inside the pane's rounded
-/// corners on all four corners.
-fn inside_rounded_corners(x: f32, y: f32, w: f32, h: f32, r: f32, pad: f32) -> bool {
-    if x < pad || x > w - pad || y < pad || y > h - pad {
-        return false;
-    }
-    let dy = if y < r {
-        r - y
-    } else if y > h - r {
-        y - (h - r)
-    } else {
-        return true;
-    };
-    let dx = if x < r {
-        r - x
-    } else if x > w - r {
-        x - (w - r)
-    } else {
-        return true;
-    };
-    let max_d = (r - pad).max(0.0);
-    dx * dx + dy * dy <= max_d * max_d
-}
-
-/// Computes `image_bounds` for `window.paint_image` so the inner `SKY_INNER_W x SKY_INNER_H` sky
-/// covers `bounds` (`ObjectFit::Cover`) while the `SKY_PAD`-texel margin sits outside `bounds` on
-/// all four sides, keeping `sub_tile` strictly inside the atlas tile on every edge while letting
-/// GPUI's sprite SDF clip all four corners to `Corners::all(px(16.0))`.
-fn sky_image_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
-    let cover = ObjectFit::Cover.get_bounds(
-        bounds,
-        size(DevicePixels(super::nebula::SKY_INNER_W as i32), DevicePixels(super::nebula::SKY_INNER_H as i32)),
-    );
-    let pad_x = cover.size.width * (super::nebula::SKY_PAD as f32 / super::nebula::SKY_INNER_W as f32);
-    let pad_y = cover.size.height * (super::nebula::SKY_PAD as f32 / super::nebula::SKY_INNER_H as f32);
-    Bounds::new(
-        point(cover.origin.x - pad_x, cover.origin.y - pad_y),
-        size(cover.size.width + pad_x * 2.0, cover.size.height + pad_y * 2.0),
-    )
-}
-
-/// Full-pane animated space welcome sky rendered behind both the floating pane header and
-/// `CodeView` so the nebula and stars span the entire rounded pane without a top/bottom seam.
-pub struct SpaceSkyView {
-    model: Entity<CodeModel>,
-    app: Entity<AppState>,
-    ticking: bool,
-    /// Ticks since it was last drawn.
-    unseen: u8,
-}
-
-/// A hidden sky stops animating after this many ticks (about a second).
-const SKY_UNSEEN_TICKS: u8 = 20;
-
-impl SpaceSkyView {
-    pub fn new(model: Entity<CodeModel>, app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&model, |_, _, cx| cx.notify()).detach();
-        cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self { model, app, ticking: false, unseen: 0 }
-    }
-
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        if self.ticking {
-            return;
-        }
-        self.ticking = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(45)).await;
-                let keep = this.update(cx, |this, cx| {
-                    this.unseen = this.unseen.saturating_add(1);
-                    let animate = this.model.read(cx).state.items.is_empty() && this.unseen <= SKY_UNSEEN_TICKS;
-                    if animate {
-                        cx.notify();
-                    } else {
-                        this.ticking = false;
-                    }
-                    animate
-                });
-                if !keep.unwrap_or(false) {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-}
-
-impl Render for SpaceSkyView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.model.read(cx).state.items.is_empty() {
-            return div().into_any_element();
-        }
-        self.unseen = 0;
-        self.tick(cx);
-        let c = theme::colors(&self.app.read(cx).theme);
-        render_space_sky(c, now_ms())
-    }
-}
-
-/// Space-themed welcome background matching the Tauri web UI: soft nebula + Milky Way glow (dark mode),
-/// three depths of twinkling stars with 4-point glints on bright stars, and periodic shooting stars.
-fn render_space_sky(c: Colors, now: u64) -> AnyElement {
-    let t = (now % 86_400_000) as f32 / 1000.0;
-    let light = c.light;
-    let star_canvas = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let w = bounds.size.width / px(1.0);
-            let h = bounds.size.height / px(1.0);
-            if w <= 4.0 || h <= 4.0 {
-                return;
-            }
-            let ox = bounds.origin.x / px(1.0);
-            let oy = bounds.origin.y / px(1.0);
-            let sky = super::nebula::sky_backdrop_render(light, c.accent);
-            let _ = window.paint_image(bounds, sky_image_bounds(bounds), Corners::all(px(16.0)), sky, 0, false);
-            let white_star = hsla(0.0, 0.0, 1.0, 1.0);
-            let cool_star = crate::theme::hex(crate::theme::brand::FX_STAR_COOL);
-            let warm_star = crate::theme::hex(crate::theme::brand::FX_STAR_WARM);
-
-            // Three depths: far dust (110), mid stars (42), near bright stars with glint (7).
-            let layers: [(u32, u32, f32, f32, f32, f32, bool); 3] = [
-                (110, 0, 0.7, 0.8, if light { 0.42 } else { 0.30 }, 1.0, false),
-                (42, 300, 1.1, 1.2, if light { 0.70 } else { 0.58 }, -1.5, false),
-                (7, 600, 2.0, 1.2, if light { 0.95 } else { 0.92 }, 0.0, true),
-            ];
-            for (count, seed, min_s, spread, peak, drift_dir, near) in layers {
-                let drift_x = if drift_dir != 0.0 { (t * 0.035 * drift_dir).sin() * 7.0 } else { 0.0 };
-                let drift_y = if drift_dir != 0.0 { (t * 0.025 * drift_dir).cos() * 3.0 } else { 0.0 };
-                for k in 0..count {
-                    let i = k + seed;
-                    let sx = sky_rand(i, 1) * w + drift_x;
-                    let sy = sky_rand(i, 2) * h + drift_y;
-                    let sz = min_s + sky_rand(i, 3) * spread;
-                    let pad = if near { 7.0 } else { sz * 0.5 + 1.0 };
-                    if !inside_rounded_corners(sx, sy, w, h, 16.0, pad) {
-                        continue;
-                    }
-                    let delay = sky_rand(i, 4) * 6.0;
-                    let period = 2.5 + sky_rand(i, 5) * 4.0;
-                    let wave = 0.5 - 0.5 * ((t + delay) * std::f32::consts::TAU / period).cos();
-                    let a = wave * peak;
-                    if a < 0.02 {
-                        continue;
-                    }
-                    let base = if light {
-                        mix_color(c.accent, c.fg, 0.45)
-                    } else {
-                        match (sky_rand(i, 6) * 6.0) as u32 {
-                            3 | 4 => cool_star,
-                            5 => warm_star,
-                            _ => white_star,
-                        }
-                    };
-                    let half = sz * 0.5;
-                    window.paint_quad(
-                        fill(Bounds::new(point(px(ox + sx - half), px(oy + sy - half)), size(px(sz), px(sz))), alpha(base, a))
-                            .corner_radii(Corners::all(px(half))),
-                    );
-                    if near {
-                        // Soft halo + 4-point cross glint on the brightest stars.
-                        let halo = sz * 3.0;
-                        window.paint_quad(
-                            fill(Bounds::new(point(px(ox + sx - halo * 0.5), px(oy + sy - halo * 0.5)), size(px(halo), px(halo))), alpha(base, a * 0.20))
-                                .corner_radii(Corners::all(px(halo * 0.5))),
-                        );
-                        let glint_len = 13.0;
-                        let ga = a * 0.48;
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(ox + sx - glint_len * 0.5), px(oy + sy - 0.5)), size(px(glint_len), px(1.0))),
-                            alpha(base, ga),
-                        ));
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(ox + sx - 0.5), px(oy + sy - glint_len * 0.5)), size(px(1.0), px(glint_len))),
-                            alpha(base, ga),
-                        ));
-                    }
-                }
-            }
-
-            // Periodic deterministic shooting star every ~5.4 s.
-            let cycle = 5.4_f32;
-            let shot_idx = (t / cycle).floor() as u32;
-            let phase = t % cycle;
-            let dur = 0.85 + sky_rand(shot_idx + 900, 1) * 0.55;
-            if phase < dur {
-                let p = phase / dur;
-                let fade = if p < 0.14 {
-                    p / 0.14
-                } else if p > 0.65 {
-                    ((1.0 - p) / 0.35).max(0.0)
-                } else {
-                    1.0
-                };
-                let leftward = sky_rand(shot_idx + 900, 2) < 0.5;
-                let tilt = 14.0 + sky_rand(shot_idx + 900, 3) * 26.0;
-                let angle = (if leftward { 180.0 - tilt } else { tilt }).to_radians();
-                let start_x = (if leftward { 0.38 + sky_rand(shot_idx + 900, 4) * 0.55 } else { 0.07 + sky_rand(shot_idx + 900, 4) * 0.55 }) * w;
-                let start_y = (0.06 + sky_rand(shot_idx + 900, 5) * 0.45) * h;
-                let dist = (170.0 + sky_rand(shot_idx + 900, 6) * 220.0).min(w * 0.7);
-                let tail_len = 65.0 + sky_rand(shot_idx + 900, 7) * 75.0;
-                let head_d = p * dist;
-                let (dx, dy) = (angle.cos(), angle.sin());
-                let segs = 22;
-                for s in 0..segs {
-                    let frac = s as f32 / (segs - 1) as f32; // 0 = tail end, 1 = head
-                    let d = head_d - (1.0 - frac) * tail_len * (0.25 + 0.75 * p);
-                    if d < 0.0 {
-                        continue;
-                    }
-                    let px_x = start_x + dx * d;
-                    let px_y = start_y + dy * d;
-                    let dot = 1.2 + frac * 1.4;
-                    if !inside_rounded_corners(px_x, px_y, w, h, 16.0, dot * 0.5 + 1.0) {
-                        continue;
-                    }
-                    let seg_a = fade * frac * frac * if light { 0.55 } else { 0.92 };
-                    let col = if light { c.accent } else if frac > 0.78 { white_star } else { cool_star };
-                    window.paint_quad(
-                        fill(Bounds::new(point(px(ox + px_x - dot * 0.5), px(oy + px_y - dot * 0.5)), size(px(dot), px(dot))), alpha(col, seg_a))
-                            .corner_radii(Corners::all(px(dot * 0.5))),
-                    );
-                }
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full();
-
-    div()
-        .relative()
-        .size_full()
-        .rounded_2xl()
-        .overflow_hidden()
-        .child(star_canvas)
-        .into_any_element()
-}
-
-/// The workspace a pane's chat is about, by its name (never its worktree folder's); None
-/// without a project.
-fn pane_project(s: &AppState, pane_id: &str) -> Option<String> {
-    let pane = s.pane(pane_id)?;
-    let ws = s.workspaces.iter().find(|w| w.id == pane.workspace_id && !w.is_no_project())?;
-    // Another machine's workspace is called "name · machine" here.
-    let name = if ws.remote.is_some() { ws.name.rsplit_once(" · ").map_or(ws.name.as_str(), |n| n.0) } else { &ws.name };
-    Some(name.to_string())
-}
-
-/// What a fresh chat asks, and where in it the project's name is.
-fn fresh_question(project: Option<&str>) -> (String, Option<std::ops::Range<usize>>) {
-    const LEAD: &str = "What should we build";
-    match project {
-        Some(name) => (format!("{LEAD} in {name}?"), Some(LEAD.len() + 4..LEAD.len() + 4 + name.len())),
-        None => (format!("{LEAD}?"), None),
-    }
-}
-
 impl CodeView {
-    /// The heading above a fresh chat's composer, the project's name standing out.
-    fn fresh_heading(&self, c: Colors, cx: &App) -> Div {
-        let m = self.model.read(cx);
-        let (text, name) = fresh_question(pane_project(self.app.read(cx), &m.pane_id).as_deref());
-        let w = self.pane_size.width / px(1.0);
-        let lay = welcome_layout(w, self.pane_size.height / px(1.0));
-        let size = if w > 1.0 && w < 300.0 { 13.0 } else if lay.compact { 15.0 } else { 20.0 };
-        let rest = if name.is_some() { c.muted } else { c.fg };
-        let highlight = HighlightStyle { color: Some(c.fg), font_weight: Some(FontWeight::BOLD), ..Default::default() };
-        // Clipped, never over the composer, in a pane with no room for it.
-        div().w_full().min_w_0().min_h_0().overflow_hidden().px_4().pb_3().text_center().text_size(px(size)).font_weight(FontWeight::SEMIBOLD).text_color(rest)
-            .debug_selector(|| "cw-fresh-heading".to_string())
-            .child(StyledText::new(text).with_highlights(name.map(|r| (r, highlight))))
-    }
-
-    /// An empty chat: nothing, except that it's starting (why it stopped shows above the
+    /// A chat with no rows: nothing, except that it's starting (why it stopped shows above the
     /// composer). Home's also offers what to ask it.
     fn welcome(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let lay = welcome_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
@@ -4365,7 +4082,9 @@ impl Render for CodeView {
             Some(id) => st.sub_turn_times(id),
             None => st.turn_times.clone(),
         };
-        self.sync_list(&items, busy, compact_tools, now, home, &turn_times, cards);
+        let pane_id = self.model.read(cx).pane_id.clone();
+        let setup = shown_sub.is_none().then(|| self.app.read(cx).pane_setups.get(&pane_id).filter(|s| s.should_display()).cloned()).flatten();
+        self.sync_list(&items, busy, compact_tools, now, home, &turn_times, cards, setup.as_ref());
         // A newly sent message resumes following the bottom, even when scrolled up.
         let last_user = items.iter().rev().find(|i| matches!(i, Item::User { .. })).map(|i| i.key().to_string());
         if last_user != self.last_user {
@@ -4381,16 +4100,13 @@ impl Render for CodeView {
             self.list.scroll_to(at);
         }
         let away = !items.is_empty() && !self.list.is_following_tail() && self.list.is_scrolled_to_end() == Some(false);
-        let pane_id = self.model.read(cx).pane_id.clone();
         let remote = self.app.read(cx).pane(&pane_id).is_some_and(|p| p.remote.is_some());
         let env = Env { c, mono: mono.clone(), scale, compact, view: cx.entity().downgrade(), flipped: Rc::new(self.flipped.clone()), toggled: Rc::new(self.toggled.clone()), expand_thinking, expand_shell, images: self.images.clone(), wg_scrolls: self.wg_scrolls.clone(), now, cwd: self.model.read(cx).state.cwd.clone(), remote, born: Rc::new(self.born.clone()), width: view_width.content_width(self.pane_size.width / px(1.0), 32.0), height: self.pane_size.height / px(1.0), refs: self.refs.clone(), open: None, viewport: Some(self.list.clone()) };
         self.request_snapshots(&items, env.width, super::media::page_theme(&c, &fonts::sans(cx), &mono), cx);
         let covered = self.has_blocking_modal(cx) || self.popup != 0;
         super::live_html::set_state(cx.entity_id(), covered, self.list.viewport_bounds());
         let rows = self.rows.clone();
-        // A fresh chat has its composer in the middle (Home's keeps its intro above a docked one).
-        let fresh = items.is_empty() && rows.is_empty() && crate::voice::home_pane(&pane_id) != Some(crate::voice::HomePane::Conductor);
-        let transcript: AnyElement = if items.is_empty() && rows.is_empty() {
+        let transcript: AnyElement = if rows.is_empty() && items.is_empty() {
             self.welcome(c, cx)
         } else {
             let list_env = env.clone();
@@ -4399,7 +4115,9 @@ impl Render for CodeView {
             let lm = (hidden > 0) as usize;
             let count = rows.len() + lm;
             let items = items.clone();
-            list(self.list.clone(), move |ix, _, _| {
+            let compact_setup = self.host_tile_id.is_some() || (self.pane_size.width > px(1.0) && self.pane_size.width < px(520.0));
+            let (setup, setup_pane) = (setup.clone(), pane_id.clone());
+            list(self.list.clone(), move |ix, _, cx| {
                 if lm == 1 && ix == 0 {
                     let (view, c) = (list_env.view.clone(), list_env.c);
                     let label = format!("Load more… ({hidden} older hidden)");
@@ -4416,6 +4134,10 @@ impl Render for CodeView {
                     return div().into_any_element();
                 };
                 let inner: AnyElement = match row {
+                    DisplayRow::Setup { .. } => setup.as_ref()
+                        .and_then(|s| list_env.view.update(cx, |_, cx| super::setup_view::setup_content(&setup_pane, s, list_env.c, list_env.mono.clone(), compact_setup, px(2.0), cx)).ok().flatten())
+                        .map(|el| div().w_full().pb_1().child(el).into_any_element())
+                        .unwrap_or_else(|| div().into_any_element()),
                     DisplayRow::Working => working_row(&list_env),
                     DisplayRow::Turn { key, ms, steps } => turn_row(&list_env, key, *ms, *steps),
                     DisplayRow::Events { key, events } => super::home_events::events_row(&list_env, items, key, events),
@@ -4484,12 +4206,6 @@ impl Render for CodeView {
         // A subagent's chat is read only: what it asks stays answerable, nothing else sits below.
         let this = cx.entity();
         let sub_header = self.sub_crumb(c, cx).filter(|_| !self.host_header).map(|crumb| Self::render_sub_header(&this, crumb, c));
-        let setup_block = shown_sub.is_none().then(|| {
-            let setup = self.app.read(cx).pane_setups.get(&pane_id).cloned()?;
-            let max_w = if fresh { Some(FRESH_COLUMN) } else { view_width.max_width() };
-            let compact_setup = self.host_tile_id.is_some() || (self.pane_size.width > px(1.0) && self.pane_size.width < px(520.0));
-            super::setup_view::render_setup_block(&pane_id, &setup, c, mono.clone(), max_w, compact_setup, cx)
-        }).flatten();
         let in_main = shown_sub.is_none();
         let preview = self.preview.clone().map(|image| {
             div()
@@ -4682,7 +4398,6 @@ impl Render for CodeView {
                 this.focus_composer(window, cx);
             }))
             .children(sub_header)
-            .children(setup_block)
             .child(div().flex_1().min_h_0().relative().overflow_hidden().debug_selector(|| "cw-transcript".to_string()).child(transcript)
                 // After the rows: pages whose rows weren't laid out this frame (scrolled away) are hidden.
                 .child({
@@ -4690,10 +4405,9 @@ impl Render for CodeView {
                     canvas(move |_, window, _| super::live_html::end_frame(pane, window.window_handle().window_id()), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
                 })
                 .children(jump))
-            .children(fresh.then(|| div().w_full().min_h_0().flex().justify_center().child(self.fresh_heading(c, cx).max_w(px(FRESH_COLUMN + 16.0)))))
             // The composer and the strips attached to it share the transcript's column.
             .child(div().w_full().flex_shrink_0().flex().justify_center().child(
-                div().w_full().min_w_0().when_some(view_width.composer_max_width(fresh), |d, m| d.max_w(px(m + 16.0))).flex().flex_col()
+                div().w_full().min_w_0().when_some(view_width.max_width(), |d, m| d.max_w(px(m + 16.0))).flex().flex_col()
                     .children(status.filter(|_| in_main))
                     .children(plan.filter(|_| in_main))
                     .children(agent_tree.filter(|_| in_main))
@@ -4704,13 +4418,6 @@ impl Render for CodeView {
                     .children(popup.filter(|_| in_main))
                     .children(composer),
             ))
-            // Fixed below, so what opens above the composer doesn't move it. It gives way first
-            // when the pane is short.
-            .when(fresh, |d| {
-                let mut below = div().h(relative(0.4)).min_h_0();
-                below.style().flex_shrink = Some(1000.0);
-                d.child(below)
-            })
             .children(sheet_el)
             .children(preview)
     }
@@ -4738,11 +4445,6 @@ mod tests {
         assert_eq!(ViewWidth::Centered.content_width(1400.0, 32.0), 780.0);
         assert_eq!(ViewWidth::Wide.content_width(1400.0, 32.0), 960.0);
         assert_eq!(ViewWidth::Wide.content_width(700.0, 32.0), 668.0);
-        // An empty chat's composer ignores the setting; a started one follows it.
-        for w in ViewWidth::ALL {
-            assert_eq!(w.composer_max_width(true), Some(740.0));
-            assert_eq!(w.composer_max_width(false), w.max_width());
-        }
         assert_eq!(ViewWidth::Centered.content_width(100.0, 32.0), 240.0);
         let mut rest = serde_json::Map::new();
         assert_eq!(ViewWidth::from_settings(&rest), ViewWidth::Full);
@@ -5083,33 +4785,6 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn inside_rounded_corners_clips_all_four_corners() {
-        use super::inside_rounded_corners;
-        let (w, h, r) = (400.0, 300.0, 16.0);
-        // Center and straight edges are inside
-        assert!(inside_rounded_corners(200.0, 150.0, w, h, r, 1.0));
-        assert!(inside_rounded_corners(200.0, 1.0, w, h, r, 1.0));
-        assert!(inside_rounded_corners(200.0, h - 1.0, w, h, r, 1.0));
-        assert!(inside_rounded_corners(1.0, 150.0, w, h, r, 1.0));
-        assert!(inside_rounded_corners(w - 1.0, 150.0, w, h, r, 1.0));
-        // Points right inside each corner arc are inside
-        assert!(inside_rounded_corners(r, r, w, h, r, 1.0));
-        assert!(inside_rounded_corners(w - r, r, w, h, r, 1.0));
-        assert!(inside_rounded_corners(r, h - r, w, h, r, 1.0));
-        assert!(inside_rounded_corners(w - r, h - r, w, h, r, 1.0));
-        // Extreme corner pixels outside the 16px arc on all four corners are excluded
-        assert!(!inside_rounded_corners(1.0, 1.0, w, h, r, 1.0));
-        assert!(!inside_rounded_corners(w - 1.0, 1.0, w, h, r, 1.0));
-        assert!(!inside_rounded_corners(1.0, h - 1.0, w, h, r, 1.0));
-        assert!(!inside_rounded_corners(w - 1.0, h - 1.0, w, h, r, 1.0));
-        // Bright star with 7px glint near a corner arc is also excluded
-        assert!(!inside_rounded_corners(6.0, 6.0, w, h, r, 7.0));
-        assert!(!inside_rounded_corners(w - 6.0, 6.0, w, h, r, 7.0));
-        assert!(!inside_rounded_corners(6.0, h - 6.0, w, h, r, 7.0));
-        assert!(!inside_rounded_corners(w - 6.0, h - 6.0, w, h, r, 7.0));
-    }
-
-    #[::core::prelude::v1::test]
     fn user_bubble_takes_full_width_only_for_wrapping_lists() {
         use super::list_wraps;
         let long = "- Please create the trip yourself with the linde dev cosmos db connection.\n- No historical PDFs\n1. If local.TripReportURL is empty, don't show a QR-Code";
@@ -5117,128 +4792,6 @@ mod tests {
         assert!(!list_wraps("- a\n- b", 13.0, 400.0), "a short list keeps its own width");
         assert!(!list_wraps(&"a long paragraph ".repeat(20), 13.0, 400.0), "paragraphs size themselves fine");
         assert!(list_wraps("12) numbered item that is quite long and keeps on going past the edge", 13.0, 400.0));
-    }
-
-    #[::core::prelude::v1::test]
-    fn sky_image_bounds_insets_atlas_sub_tile_on_all_four_edges() {
-        use super::sky_image_bounds;
-        use crate::ui::nebula::{SKY_INNER_H, SKY_INNER_W, SKY_PAD};
-        use gpui_kit::{Bounds, point, px, size};
-
-        let tile_w = (SKY_INNER_W + SKY_PAD * 2) as f32;
-        let tile_h = (SKY_INNER_H + SKY_PAD * 2) as f32;
-
-        // Test tall/narrow, exact 16:10, and ultra-wide pane shapes
-        for (bw, bh) in [(858.0, 700.0), (800.0, 500.0), (1400.0, 380.0), (260.0, 420.0)] {
-            let bounds = Bounds::new(point(px(12.0), px(20.0)), size(px(bw), px(bh)));
-            let image_bounds = sky_image_bounds(bounds);
-            // visible_bounds must stay equal to the exact pane bounds so corner_radii clip the pane
-            assert_eq!(bounds.intersect(&image_bounds), bounds);
-
-            // Mirror GPUI's paint_image sub_tile math and confirm >= SKY_PAD texels margin on all 4 sides
-            let x_off = ((bounds.origin.x - image_bounds.origin.x) / image_bounds.size.width * tile_w).round() as i32;
-            let y_off = ((bounds.origin.y - image_bounds.origin.y) / image_bounds.size.height * tile_h).round() as i32;
-            let sub_w = ((bounds.size.width / image_bounds.size.width) * tile_w).round() as i32;
-            let sub_h = ((bounds.size.height / image_bounds.size.height) * tile_h).round() as i32;
-
-            assert!(x_off >= SKY_PAD as i32, "left margin {x_off} for {bw}x{bh}");
-            assert!(y_off >= SKY_PAD as i32, "top margin {y_off} for {bw}x{bh}");
-            assert!(x_off + sub_w <= tile_w as i32 - SKY_PAD as i32, "right margin for {bw}x{bh}");
-            assert!(y_off + sub_h <= tile_h as i32 - SKY_PAD as i32, "bottom margin for {bw}x{bh}");
-        }
-    }
-
-    #[gpui_kit::test]
-    fn a_hidden_sky_stops_animating(cx: &mut gpui_kit::TestAppContext) {
-        use super::CodeView;
-        use crate::code::session::CodeModel;
-        use crate::model::AppState;
-        use gpui_kit::AppContext;
-
-        cx.update(gpui_kit::init);
-        let (view, vcx) = cx.add_window_view(|window, cx| {
-            let app = cx.new(|_| AppState::new());
-            let model = cx.new(|_| CodeModel::for_test(app.clone()));
-            CodeView::new(model, app, window, cx)
-        });
-        // The view alone draws no sky: ticking it stands for one that left the screen.
-        let sky = view.read_with(vcx, |v, _| v.sky_view());
-        sky.update(vcx, |s, cx| s.tick(cx));
-        assert!(sky.read_with(vcx, |s, _| s.ticking));
-        for _ in 0..30 {
-            vcx.executor().advance_clock(std::time::Duration::from_millis(45));
-            vcx.run_until_parked();
-        }
-        assert!(!sky.read_with(vcx, |s, _| s.ticking));
-    }
-
-    #[gpui_kit::test]
-    fn space_sky_spans_full_pane_behind_header(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::{AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Pixels, Render, Styled, Window, canvas, div, px};
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        cx.update(gpui_kit::init);
-        let sky_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
-
-        struct ChildSkyView {
-            sky_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-        }
-
-        impl Render for ChildSkyView {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let sb = self.sky_bounds.clone();
-                div()
-                    .relative()
-                    .size_full()
-                    .rounded_2xl()
-                    .overflow_hidden()
-                    .child(canvas(move |b, _, _| { *sb.borrow_mut() = Some(b); }, |_, _, _, _| {}).absolute().size_full())
-            }
-        }
-
-        struct PaneSkyHarness {
-            sky: Entity<ChildSkyView>,
-        }
-
-        impl Render for PaneSkyHarness {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div()
-                    .w(px(600.0))
-                    .h(px(400.0))
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded_2xl()
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded_2xl()
-                            .overflow_hidden()
-                            .child(self.sky.clone()),
-                    )
-                    .child(div().flex_shrink_0().mx_2().mt_2().h(px(48.0)))
-                    .child(div().flex_1().min_h_0())
-            }
-        }
-
-        let sb = sky_bounds.clone();
-        let (_, vcx) = cx.add_window_view(move |_, cx| {
-            let sky = cx.new(|_| ChildSkyView { sky_bounds: sb });
-            PaneSkyHarness { sky }
-        });
-        vcx.run_until_parked();
-        vcx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-
-        let sky = sky_bounds.borrow().expect("sky bounds measured");
-        assert_eq!(sky.origin.x, px(0.0));
-        assert_eq!(sky.origin.y, px(0.0));
-        assert_eq!(sky.size.width, px(600.0));
-        assert_eq!(sky.size.height, px(400.0));
     }
 
     /// An orchestrator's questions take the composer over (mockup "question UI v3"): picking an
@@ -5584,33 +5137,6 @@ mod tests {
         assert!(list_y(vcx) > top_before, "transcript should scroll up past the group's start: {top_before:?} -> {:?}", list_y(vcx));
     }
 
-    #[test]
-    fn a_fresh_chats_question_names_the_workspace_not_the_worktree() {
-        use super::{fresh_question, pane_project};
-        use crate::model::{AddPane, AppState, WorktreeInfo};
-
-        let mut s = AppState::new();
-        let ws = s.workspace_for_folder("/r/quizzy", "quizzy");
-        let worktree = WorktreeInfo { repo: "/r/quizzy".into(), path: "/wt/quizzy-1".into(), branch: "agent/quizzy-1".into(), base: "main".into() };
-        let pane = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), existing_worktree: Some(worktree), ..Default::default() });
-        let ask = |s: &AppState, id: &str| fresh_question(pane_project(s, id).as_deref());
-        let (text, name) = ask(&s, &pane);
-        assert_eq!(text, "What should we build in quizzy?");
-        assert_eq!(&text[name.unwrap()], "quizzy");
-        s.rename_workspace(&ws, "Quiz App");
-        assert_eq!(ask(&s, &pane).0, "What should we build in Quiz App?");
-
-        let theirs = s.remote_workspace("peer", "w1", "api · box");
-        let remote = s.add_pane("winfer", AddPane { workspace_id: Some(theirs), ..Default::default() });
-        assert_eq!(ask(&s, &remote).0, "What should we build in api?");
-        assert!(s.follow_remote_workspace_names("peer", &[("w1".into(), "backend".into())]));
-        assert_eq!(ask(&s, &remote).0, "What should we build in backend?");
-
-        let none = s.ensure_no_project_workspace();
-        let chore = s.add_pane("winfer", AddPane { workspace_id: Some(none), ..Default::default() });
-        assert_eq!(ask(&s, &chore), ("What should we build?".to_string(), None));
-    }
-
     #[gpui_kit::test]
     fn subagents_are_one_row_per_turn_that_opens_a_read_only_chat(cx: &mut gpui_kit::TestAppContext) {
         use super::CodeView;
@@ -5754,12 +5280,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_fresh_chat_has_its_composer_in_the_middle_until_something_is_said(cx: &mut gpui_kit::TestAppContext) {
-        use super::CodeView;
+    fn a_new_chat_is_docked_with_its_setup_as_the_first_message(cx: &mut gpui_kit::TestAppContext) {
+        use super::{CodeView, DisplayRow};
         use crate::code::session::CodeModel;
         use crate::code::state::Item;
         use crate::model::AppState;
-        use gpui_kit::AppContext;
+        use gpui_kit::{AppContext, px};
+        use winfer_core::setup::{SetupPhase, ThreadSetup};
 
         cx.update(gpui_kit::init);
         let (view, vcx) = cx.add_window_view(|window, cx| {
@@ -5768,35 +5295,53 @@ mod tests {
             CodeView::new(model, app, window, cx)
         });
         let draw = |vcx: &mut gpui_kit::VisualTestContext| {
-            vcx.run_until_parked();
-            vcx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
         };
         draw(vcx);
-        draw(vcx);
         let height = vcx.update(|window, _| window.viewport_size().height);
-        let fresh = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
-        let middle = fresh.top() + fresh.size.height / 2.0;
-        assert!(middle > height * 0.3 && middle < height * 0.65, "centered: {fresh:?} in {height:?}");
-        let wide = vcx.update(|window, _| window.viewport_size().width);
-        assert!(wide > gpui_kit::px(900.0), "a window wider than the cap: {wide:?}");
-        assert!(fresh.size.width <= gpui_kit::px(740.0 + 1.0) && fresh.size.width >= gpui_kit::px(700.0), "fixed width: {fresh:?}");
-        assert!((fresh.center().x - wide / 2.0).abs() < gpui_kit::px(2.0), "centered: {fresh:?}");
-        let heading = vcx.debug_bounds("cw-fresh-heading").expect("heading rendered");
-        assert!(heading.size.height > gpui_kit::px(0.0) && heading.bottom() <= fresh.top(), "above the composer: {heading:?} / {fresh:?}");
+        let docked = |vcx: &mut gpui_kit::VisualTestContext| {
+            let card = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
+            assert!(card.bottom() > height - px(40.0), "docked: {card:?} in {height:?}");
+        };
+        docked(vcx);
+        assert!(vcx.debug_bounds("cw-row-0").is_none(), "no setup, no rows");
 
-        view.update(vcx, |v, cx| {
-            v.model.update(cx, |m, cx| {
-                m.state.items.push(Item::Text { key: "t".into(), text: "Hello".into(), streaming: false });
+        let set = |vcx: &mut gpui_kit::VisualTestContext, setup: ThreadSetup| {
+            view.update(vcx, |v, cx| {
+                let pane = v.model.read(cx).pane_id.clone();
+                v.app.update(cx, |s, cx| { s.pane_setups.insert(pane, setup); cx.notify(); });
                 cx.notify();
-            })
-        });
+            });
+        };
+        let mut setup = ThreadSetup::new_worktree("/r/quizzy", 0);
+        setup.phase = SetupPhase::Done;
+        setup.collapsed = true;
+        set(vcx, setup.clone());
         draw(vcx);
+        docked(vcx);
+        let transcript = vcx.debug_bounds("cw-transcript").expect("transcript");
+        let first = vcx.debug_bounds("cw-row-0").expect("the setup row");
+        assert!(first.top() - transcript.top() < px(2.0), "at the top: {first:?} in {transcript:?}");
+        assert!(view.update(vcx, |v, _| matches!(v.rows.as_slice(), [DisplayRow::Setup { .. }])));
+
+        // Failed and expanded it is taller; messages follow it.
+        setup.phase = SetupPhase::Failed;
+        setup.collapsed = false;
+        set(vcx, setup);
+        view.update(vcx, |v, cx| v.model.update(cx, |m, cx| {
+            m.state.items.push(Item::Text { key: "t".into(), text: "Hello".into(), streaming: false });
+            cx.notify();
+        }));
         draw(vcx);
-        let docked = vcx.debug_bounds("cw-composer-card").expect("composer card rendered");
-        assert!(docked.bottom() > height - gpui_kit::px(40.0), "docked: {docked:?} in {height:?}");
-        assert!(vcx.debug_bounds("cw-fresh-heading").is_none(), "gone once something is said");
+        let card = vcx.debug_bounds("cw-row-0").expect("the setup row");
+        assert!(card.size.height > first.size.height, "{card:?} / {first:?}");
+        assert!(vcx.debug_bounds("cw-row-1").expect("the message").top() >= card.bottom() - px(1.0));
+        docked(vcx);
     }
 
     #[gpui_kit::test]

@@ -1,6 +1,5 @@
-//! Calm T3-style worktree/thread setup progress block rendered at the top of a thread
-//! (focused thread, Overview tile, and drill-in), above the empty-state heading/composer
-//! or transcript.
+//! Calm T3-style worktree/thread setup progress: the first row of a chat's transcript, and a
+//! block above a terminal pane's screen.
 
 use crate::theme::T_XS;
 use crate::theme::Colors;
@@ -43,8 +42,7 @@ fn start_anyway_tip(step: SetupStepId) -> &'static str {
     }
 }
 
-/// Renders the setup progress block for `pane_id`, or `None` if nothing should be displayed
-/// (e.g., a shared-folder thread whose agent already started).
+/// The setup block above a terminal, padded and centred in a column of `max_width`.
 pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
     pane_id: &str,
     setup: &ThreadSetup,
@@ -54,12 +52,46 @@ pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
     compact: bool,
     cx: &mut Context<V>,
 ) -> Option<AnyElement> {
+    let content = setup_content(pane_id, setup, c, mono, compact, px(8.0), cx)?;
+    let (top, bottom) = match (setup.phase == SetupPhase::Done && setup.collapsed, compact) {
+        (true, true) => (6.0, 2.0),
+        (true, false) => (10.0, 2.0),
+        (false, true) => (8.0, 4.0),
+        (false, false) => (12.0, 4.0),
+    };
+    Some(
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .justify_center()
+            .font_family(crate::fonts::sans(cx))
+            .text_color(c.fg)
+            .px(px(if compact { 10.0 } else { 16.0 }))
+            .pt(px(top))
+            .pb(px(bottom))
+            .child(div().w_full().min_w_0().when_some(max_width, |d, m| d.max_w(px(m))).child(content))
+            .into_any_element(),
+    )
+}
+
+/// The setup progress for `pane_id` filling its column (`line_px` insets the collapsed line), or
+/// `None` if nothing should be displayed (e.g., a shared-folder thread whose agent already
+/// started).
+pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
+    pane_id: &str,
+    setup: &ThreadSetup,
+    c: Colors,
+    mono: SharedString,
+    compact: bool,
+    line_px: Pixels,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
     if !setup.should_display() {
         return None;
     }
 
     let pid = pane_id.to_string();
-    let outer_px = if compact { px(10.0) } else { px(16.0) };
 
     // Collapsed one-line summary after the agent starts.
     if setup.phase == SetupPhase::Done && setup.collapsed {
@@ -73,7 +105,7 @@ pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
             .flex()
             .items_center()
             .gap_1p5()
-            .px_2()
+            .px(line_px)
             .py_1()
             .rounded_md()
             .cursor_pointer()
@@ -89,20 +121,7 @@ pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
             .child(setup.collapsed_summary())
             .child(Icon::new(IconName::ChevronRight).size(px(12.0)).text_color(c.subtle));
 
-        return Some(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .justify_center()
-                .font_family(crate::fonts::sans(cx))
-                .text_color(c.fg)
-                .px(outer_px)
-                .pt(px(if compact { 6.0 } else { 10.0 }))
-                .pb(px(2.0))
-                .child(div().w_full().min_w_0().when_some(max_width, |d, m| d.max_w(px(m))).child(line))
-                .into_any_element(),
-        );
+        return Some(line.into_any_element());
     }
 
     // Expanded calm card: header + divider + step list + footer actions (+ optional raw details).
@@ -452,7 +471,6 @@ pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
         })
         .w_full()
         .min_w_0()
-        .when_some(max_width, |d, m| d.max_w(px(m)))
         .rounded_xl()
         .border_1()
         .border_color(border_color)
@@ -470,18 +488,5 @@ pub fn render_setup_block<V: EventEmitter<SetupActionEvent> + 'static>(
         .child(footer)
         .children(details_box);
 
-    Some(
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .justify_center()
-            .font_family(crate::fonts::sans(cx))
-            .text_color(c.fg)
-            .px(outer_px)
-            .pt(px(if compact { 8.0 } else { 12.0 }))
-            .pb(px(4.0))
-            .child(card)
-            .into_any_element(),
-    )
+    Some(card.into_any_element())
 }

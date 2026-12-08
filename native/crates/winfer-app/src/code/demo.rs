@@ -2,6 +2,7 @@
 //! (through the same path as the real process), so the styling can be checked without a login.
 
 use serde_json::{Value, json};
+use winfer_core::setup::{SetupPhase, SetupStepId, ThreadSetup};
 
 /// (delay in ms before it, a typed message or a protocol event).
 pub enum Step {
@@ -10,6 +11,29 @@ pub enum Step {
     Type(&'static str),
     OpenTaskLog(&'static str),
     Ev(Value),
+}
+
+/// The worktree setup the `setup` (finished) and `setup-failed` demos show on their new chat.
+pub fn setup(mode: &str) -> Option<ThreadSetup> {
+    let failed = match mode {
+        "setup" => false,
+        "setup-failed" => true,
+        _ => return None,
+    };
+    let mut setup = ThreadSetup::new_worktree("/tmp/web-os-demo", 0);
+    let ids: Vec<_> = setup.steps.iter().map(|s| s.id).collect();
+    for (i, id) in ids.into_iter().enumerate() {
+        if failed && id == SetupStepId::RunSetupScript {
+            setup.fail_step(id, "setup.sh: line 3: pnpm: command not found", 1000, Some("$ ./setup.sh\nsetup.sh: line 3: pnpm: command not found"));
+            return Some(setup);
+        }
+        setup.start_step(id, i as u64 * 200);
+        setup.complete_step(id, i as u64 * 200 + 200, None);
+    }
+    setup.phase = SetupPhase::Done;
+    setup.finished_ms = Some(1000);
+    setup.collapsed = true;
+    Some(setup)
 }
 
 /// `mode` is the value of the variable: `welcome` stops after the ready event, `model` opens the model picker.
@@ -89,7 +113,7 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps.push((700, Ev(json!({ "type": "task", "id": "s3", "tools": 4, "last": "No CI run in the last 30 days", "status": "failed" }))));
             steps.push((700, Ev(json!({ "type": "task", "id": "s2", "tools": 2, "last": "7 of 20 runs passed so far" }))));
         }
-        "welcome" => steps.truncate(1),
+        "welcome" | "setup" | "setup-failed" => steps.truncate(2),
         "draft" => {
             steps.truncate(2);
             steps.push((600, Type("Add a settings window")));

@@ -143,6 +143,11 @@ impl CodeModel {
         if std::env::var_os("WINFER_NATIVE_CODE_DEMO").is_some() {
             let tx = tx.clone();
             let mode = demo_mode(&pane);
+            if let Some(setup) = super::demo::setup(&mode).filter(|_| crate::voice::home_pane(&pane.id).is_none()) {
+                let (app, id) = (model.app.clone(), pane.id.clone());
+                // Once the model is built: the app may be mid-update here.
+                cx.defer(move |cx| app.update(cx, |s, cx| { s.pane_setups.insert(id, setup); cx.notify(); }));
+            }
             cx.spawn(async move |this, cx| {
                 for (delay, step) in super::demo::script(&mode) {
                     cx.background_executor().timer(Duration::from_millis(delay)).await;
