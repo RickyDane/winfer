@@ -1,7 +1,7 @@
 //! Calm T3-style worktree/thread setup progress: the first row of a chat's transcript, and a
 //! block above a terminal pane's screen.
 
-use crate::theme::T_XS;
+use crate::theme::{SP_3, SP_4, SP_7, T_XS};
 use crate::theme::Colors;
 use crate::ui::code_view::spinner;
 use gpui_kit::assets::IconName;
@@ -124,7 +124,7 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
         return Some(line.into_any_element());
     }
 
-    // Expanded calm card: header + divider + step list + footer actions (+ optional raw details).
+    // Expanded, inline like a tool-call group: header, then steps, actions and raw details hung off a thin line.
     let header_icon: AnyElement = match setup.phase {
         SetupPhase::Running => spinner(c.accent, 12.5, SharedString::from(format!("setup-hdr-spin-{pid}"))).into_any_element(),
         SetupPhase::Done => Icon::new(IconName::Check).size(px(12.5)).text_color(c.success).into_any_element(),
@@ -160,13 +160,12 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
         .w_full()
         .flex()
         .items_center()
-        .justify_between()
-        .gap_2()
+        .gap_1p5()
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1p5()
                 .min_w_0()
                 .child(header_icon)
                 .child(
@@ -179,8 +178,6 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
                 ),
         )
         .children(collapse_btn);
-
-    let divider = div().w_full().h(px(1.0)).bg(Hsla { a: 0.45, ..c.edge });
 
     let mut steps_col = div().w_full().flex().flex_col().gap(px(if compact { 3.0 } else { 5.0 }));
     for (idx, step) in setup.steps.iter().enumerate() {
@@ -428,9 +425,6 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
 
     let footer = div()
         .w_full()
-        .pt_1p5()
-        .border_t_1()
-        .border_color(Hsla { a: 0.35, ..c.edge })
         .flex()
         .items_center()
         .justify_between()
@@ -458,10 +452,26 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
             .child(setup.details_text())
     });
 
-    let border_color = match setup.phase {
-        SetupPhase::Failed | SetupPhase::Interrupted => Hsla { a: 0.4, ..c.danger },
-        _ => Hsla { a: 0.5, ..c.edge },
+    let line_color = match setup.phase {
+        SetupPhase::Failed | SetupPhase::Interrupted => Hsla { a: 0.5, ..c.danger },
+        _ => c.border_strong,
     };
+    // Narrow enough that each step's time stays near its name.
+    let body = div()
+        .w_full()
+        .max_w(px(440.0))
+        .min_w_0()
+        .ml(px(5.0))
+        .pl(SP_7)
+        .border_l_1()
+        .border_color(line_color)
+        .flex()
+        .flex_col()
+        .gap(if compact { SP_3 } else { SP_4 })
+        .child(steps_col)
+        .children(note_el)
+        .child(footer)
+        .children(details_box);
 
     let card = div()
         .id(SharedString::from(format!("setup-card-{pid}")))
@@ -471,22 +481,14 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
         })
         .w_full()
         .min_w_0()
-        .rounded_xl()
-        .border_1()
-        .border_color(border_color)
-        .bg(Hsla { a: 0.55, ..c.raised })
-        .px(px(if compact { 10.0 } else { 14.0 }))
-        .py(px(if compact { 8.0 } else { 10.0 }))
+        .px(line_px)
+        .py_1()
         .flex()
         .flex_col()
-        .gap(px(if compact { 6.0 } else { 8.0 }))
+        .gap(if compact { SP_3 } else { SP_4 })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(header)
-        .child(divider)
-        .child(steps_col)
-        .children(note_el)
-        .child(footer)
-        .children(details_box);
+        .child(body);
 
     Some(card.into_any_element())
 }
