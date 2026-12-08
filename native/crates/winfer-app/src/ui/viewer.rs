@@ -1759,7 +1759,7 @@ impl ViewerPanel {
             top = top.child(projects);
         }
         // The browser's tab strip: the active file's tab merges into the bar below it.
-        let mut tabs = div().flex().items_end().h(tree_view::STRIP_H).flex_shrink_0().px(SP_3);
+        let mut tabs = div().flex().items_end().h(tree_view::STRIP_H).flex_shrink_0().px(SP_4);
         for path in current.as_ref().map_or_else(Vec::new, |g| g.docs.clone()) {
             let is_active = !browsing && active.as_ref() == Some(&path);
             let label = tab_label(&path, &docs);
@@ -1767,6 +1767,7 @@ impl ViewerPanel {
             tabs = tabs.child(
                 div().id(SharedString::from(format!("doc-{path}"))).flex().items_center().gap(SP_4).max_w(px(200.0)).h(px(32.0)).rounded_tl(R_MD).rounded_tr(R_MD).pl(SP_6).pr(SP_4).text_size(T_SM).cursor_pointer()
                     .text_color(if is_active { c.fg } else { c.muted }).when(is_active, |d| d.bg(c.raised)).when(!is_active, |d| d.hover(move |d| d.bg(c.hover)))
+                    .relative().when(is_active, |d| d.child(super::browser::tab_foot(c.raised, true)).child(super::browser::tab_foot(c.raised, false)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.remote_browser = None;
                         let path = select.clone();

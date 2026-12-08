@@ -118,7 +118,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_HOME_DEMO=1` with `WINFER_NATIVE_CODE_DEMO=home`: Home with a light, a forked, a remote and a merged task whose chats play scripts (use a throwaway `WINFER_NATIVE_IDENTIFIER`); `WINFER_NATIVE_HOME_TASK=2` (or `2/backend`) opens that task's chat
 - `WINFER_VAULT_FILE=path`: keep the keychain values (paired phones, keys) in a file instead, so a test copy can't touch the real ones
 - `WINFER_NATIVE_LAYER=browser|palette|…`, `WINFER_NATIVE_MOBILE=1`, `WINFER_NATIVE_INSTALL_BROWSER=1`: open a layer, the phone view, or download Chromium at launch
-- `WINFER_NATIVE_URL=https://…`: loads this page in the browser panel
+- `WINFER_NATIVE_URL=https://…`: loads this page in the browser panel (several, space-separated: one tab each, the first active)
 - `WINFER_NATIVE_VIEWER_DIFF=inline|split`: the file viewer starts in its diff mode
 - `WINFER_NATIVE_FILE_TREE=1|0`: the Files panel starts with its file tree shown or hidden (else it hides in a narrow panel)
 - `WINFER_NATIVE_THEME=light`: starts in this theme (any theme id)
