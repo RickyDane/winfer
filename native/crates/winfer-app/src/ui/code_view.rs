@@ -2,7 +2,7 @@
 //! (port of `features/code/CodePane.tsx`, `Transcript.tsx` and `Composer.tsx`).
 //! Panels that open over the transcript live in `code_sheets.rs`.
 
-use crate::theme::{T_MD, T_SM, T_XS};
+use crate::theme::{R_LG, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
 use crate::code::bg_note::BgNote;
 use crate::code::commands::{self, Effect};
 use crate::code::names::{backend_of, model_name};
@@ -119,6 +119,12 @@ pub struct CodeView {
     popup_closed_at: Option<usize>,
     /// Per approval id and question: the picked option indexes.
     picks: HashMap<String, Vec<Vec<usize>>>,
+    /// A question in the composer: which of its questions is shown, per approval id.
+    ask_steps: HashMap<String, usize>,
+    /// Typed answers ("Or type your own answer…") per question, per approval id.
+    ask_other: HashMap<String, Vec<String>>,
+    /// The composer's hint before a question took it over (restored after).
+    ask_prev_hint: Option<Option<String>>,
     asked_files: bool,
     ticking: bool,
     sky: Entity<SpaceSkyView>,
@@ -209,23 +215,6 @@ pub(super) fn elapsed(ms: u64) -> String {
 
 pub(super) fn tokens(n: u64) -> String {
     if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { format!("{:.1}k", n as f64 / 1e3) } else { n.to_string() }
-}
-
-fn tool_icon(name: &str) -> IconName {
-    match name {
-        "Read" => IconName::FileText,
-        "Grep" => IconName::Search,
-        "Glob" => IconName::FolderSearch,
-        "Bash" => IconName::SquareTerminal,
-        "Edit" | "Write" => IconName::FilePen,
-        "Agent" => IconName::Bot,
-        "Swarm" => IconName::Network,
-        "Swarm post" | "Swarm board" => IconName::MessageSquareText,
-        "Swarm wait" => IconName::Clock,
-        "Workflow" => IconName::Workflow,
-        "WebFetch" | "WebSearch" => IconName::Globe,
-        _ => IconName::Wrench,
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -539,17 +528,21 @@ fn turn_row(env: &Env, key: &str, ms: Option<u64>, steps: usize) -> AnyElement {
         .debug_selector(move || selector.clone())
         .flex()
         .items_center()
-        .gap_1p5()
-        .h(px(28.0))
+        .gap(SP_3)
+        .h(px(26.0))
         .cursor_pointer()
-        .text_size(px(12.5 * env.scale))
+        .text_size(px(12.0 * env.scale))
         .text_color(c.muted)
         .hover(move |d| d.text_color(c.fg))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(turn_label(ms, steps))
-        .child(div().flex_shrink_0().flex().items_center().opacity(0.55).child(toggle_chevron(key, open, toggled, c.fg)));
+        // Mockup `.tcol`: "› Worked for 18m 04s  13 steps", the count dimmer.
+        .child(toggle_chevron(key, open, toggled, c.subtle))
+        .map(|d| match turn_label(ms, steps).split_once(" · ") {
+            Some((head, meta)) => d.child(head.to_string()).child(div().ml(SP_2).text_size(px(11.0 * env.scale)).text_color(c.subtle).child(meta.to_string())),
+            None => d.child(turn_label(ms, steps)),
+        });
     enter(env, key, div().w_full().flex().py(px(pad)).child(head))
 }
 
@@ -917,7 +910,7 @@ impl CodeView {
         let sky = cx.new(|cx| SpaceSkyView::new(model.clone(), app.clone(), cx));
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
-        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
+        Self { dictation: None, model, app, list, rows: Rc::new(Vec::new()), sigs: Vec::new(), input, seen_rev: initial_rev, flipped: if cfg!(debug_assertions) && std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "diff") { ["t1", "t2", "t3", "t4"].map(String::from).into() } else { HashSet::new() }, toggled: HashMap::new(), toggle_seq: 0, scroll_end_pending: false, pane_size: Size::default(), zoom_accum: Pixels::ZERO, images: Rc::new(RefCell::new(HashMap::new())), wg_scrolls: Rc::new(RefCell::new(HashMap::new())), popup: 0, popup_scroll: ScrollHandle::new(), popup_closed_at: None, picks: HashMap::new(), ask_steps: HashMap::new(), ask_other: HashMap::new(), ask_prev_hint: None, asked_files: false, ticking: false, sky, born: HashMap::new(), seeded: false, picker: Default::default(), usage_sheet: Default::default(), task_log_scroll: Default::default(), preview: None, last_user: None, composer_rows: 3, visible: PAGE_ROWS, hidden: 0, seen_items: 0, load_pending: false, focus: cx.focus_handle(), restore_composer_focus: false, plan_hide_armed: None, refs: None, changes: Vec::new(), sub_threads: None, sub: None, host_header: false, main_place: None, scroll_restore: None, hint: None, host_tile_id: None }
     }
 
     /// Once the plan is complete, re-render after `PLAN_HIDE_MS` so `render_plan` drops it.
@@ -1055,7 +1048,12 @@ impl CodeView {
             return;
         }
         let model = self.model.clone();
-        // A pending question takes the typed text as its answer.
+        // A question in the composer: Enter takes the typed text as this question's answer and moves on.
+        if let Some(a) = self.composer_ask(cx) {
+            self.ask_advance(&a, window, cx);
+            return;
+        }
+        // One asked from elsewhere (a subagent's chat) still takes the typed text as its answer.
         let question = model.read(cx).state.approvals.iter().find(|a| !a.questions.is_empty()).cloned();
         if let (Some(a), false) = (question, t.is_empty()) {
             model.update(cx, |m, cx| m.send(Cmd::Answer { id: a.id.clone(), answers: vec![t.clone()] }, cx));
@@ -1898,8 +1896,9 @@ fn dock_inset(el: impl IntoElement, tight: bool) -> Div {
 
 pub(super) fn pill(c: Colors, id: impl Into<ElementId>, icon: Option<AnyElement>, label: Option<SharedString>, h: f32) -> Stateful<Div> {
     let icon_only = label.is_none();
-    let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded_lg().text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
-    d = if icon_only { d.px_1p5() } else { d.gap_1p5().px_2() };
+    // Mockup `.chip`: 26px, 6px corners, muted until hovered or open.
+    let mut d = div().id(id).h(px(h)).flex().items_center().justify_center().rounded(R_SM).text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg));
+    d = if icon_only { d.px(px(7.0)) } else { d.gap(SP_3).px(px(9.0)) };
     if let Some(i) = icon {
         d = d.child(i);
     }
@@ -2041,6 +2040,21 @@ impl CodeView {
     }
 }
 
+/// Marks the local "✓ Answered N questions" line left in the thread after a composer takeover.
+pub(super) const ANSWERED_PREFIX: &str = "\u{2063}answered:";
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// An option's label without a trailing "(Recommended)", and whether it had one.
+fn ask_option_label(label: &str) -> (&str, bool) {
+    match label.trim_end().strip_suffix("(Recommended)") {
+        Some(rest) => (rest.trim_end(), true),
+        None => (label, false),
+    }
+}
+
 fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) -> AnyElement {
     let c = env.c;
     let decoded: Vec<Arc<Image>> = {
@@ -2049,10 +2063,13 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
     };
     let top = if first { 0.0 } else if env.compact { 10.0 } else { 22.0 };
     let text = display_user_text(text);
-    let full = list_wraps(text, 13.0 * env.scale, env.width * 0.82 - 30.0);
+    let full = list_wraps(text, 13.0 * env.scale, env.width * 0.78 - 28.0);
     let dbg_key = key.to_string();
     enter(env, key, div().debug_selector(move || format!("cw-user-{dbg_key}")).w_full().flex().flex_col().items_end().pt(px(top)).pb(px(6.0)).child(
-        div().max_w(relative(0.82)).when(full, |d| d.w(relative(0.82))).flex().flex_col().gap_2().rounded_2xl().bg(alpha(c.accent, 0.13)).border_1().border_color(alpha(c.accent, 0.28)).px_3p5().py_2p5().text_size(env.text()).line_height(relative(1.5)).text_color(c.fg)
+        // Mockup `.u`: a raised bubble with a hairline edge, its bottom-right corner tucked in.
+        div().max_w(relative(0.78)).when(full, |d| d.w(relative(0.78))).flex().flex_col().gap_2()
+            .rounded_tl(px(14.0)).rounded_tr(px(14.0)).rounded_bl(px(14.0)).rounded_br(px(4.0))
+            .bg(c.raised).border_1().border_color(c.border).px(px(13.0)).py(px(9.0)).text_size(env.text()).line_height(relative(1.5)).text_color(c.fg)
             // Only add the image row when there are images: an empty row still takes a flex gap and pushes the text down.
             .when(!decoded.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().items_start().gap_1p5().children(decoded.into_iter().enumerate().map(|(i, image)| {
                 let (view, full) = (env.view.clone(), image.clone());
@@ -2325,9 +2342,9 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
     let link_down = link_down && !show_body;
     let tint = if ok == Some(false) { c.danger } else { tool_tint(c, name) };
     let status: AnyElement = match ok {
-        Some(true) => Icon::new(IconName::Check).size(px(13.0)).text_color(c.success).into_any_element(),
-        Some(false) => Icon::new(IconName::X).size(px(13.0)).text_color(c.danger).into_any_element(),
-        None => spinner(c.accent, 13.0, SharedString::from(format!("sp-{key}"))).into_any_element(),
+        Some(true) => Icon::new(IconName::Check).size(px(12.0)).text_color(c.success).into_any_element(),
+        Some(false) => Icon::new(IconName::X).size(px(12.0)).text_color(c.danger).into_any_element(),
+        None => spinner(c.accent, 12.0, SharedString::from(format!("sp-{key}"))).into_any_element(),
     };
     let right = match (ended, started) {
         (Some(e), s) if s > 0 && e >= s => Some(elapsed(e - s)),
@@ -2337,18 +2354,18 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
     let counts = diff.map(diff_counts).filter(|(a, d)| a + d > 0);
     let (view, k) = (env.view.clone(), key.to_string());
     let dbg_k = key.to_string();
-    let head = div().id(SharedString::from(format!("t-{key}"))).debug_selector(move || format!("t-{dbg_k}")).w_full().flex().items_center().gap_2().h(px(34.0)).px_2p5().rounded_t_xl().when(!show_body, |d| d.rounded_b_xl()).cursor_pointer().hover(move |d| d.bg(alpha(c.hover, 0.6)))
+    // Mockup `.tci`: status icon, the tool in the foreground, what it ran in mono, counts and time on the right.
+    let head = div().id(SharedString::from(format!("t-{key}"))).debug_selector(move || format!("t-{dbg_k}")).w_full().flex().items_center().gap(SP_4).h(px(28.0)).px(SP_4).rounded_t(R_SM).when(!show_body, |d| d.rounded_b(R_SM)).cursor_pointer().hover(move |d| d.bg(c.hover))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(div().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(alpha(tint, 0.14)).child(Icon::new(tool_icon(name)).size(px(13.0)).text_color(tint)))
-        .child(div().flex_shrink_0().text_size(env.small()).text_color(c.fg).child(name.to_string()))
-        .child(div().flex_1().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(11.5 * env.scale)).text_color(c.muted).child(crate::code::tool_summary::display_title(name, input, title)))
+        .child(div().w(px(12.0)).flex_shrink_0().flex().items_center().justify_center().child(status))
+        .child(div().min_w(px(42.0)).flex_shrink_0().text_size(env.small()).font_weight(FontWeight::MEDIUM).text_color(if ok == Some(false) { tint } else { c.fg }).child(name.to_string()))
+        .child(div().flex_1().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(12.0 * env.scale)).text_color(c.muted).child(crate::code::tool_summary::display_title(name, input, title)))
         .when_some(counts, |d, (a, r)| d.child(div().flex().flex_shrink_0().gap_1().text_size(T_XS).font_family(env.mono.clone()).child(div().text_color(c.success).child(format!("+{a}"))).child(div().text_color(c.danger).child(format!("−{r}")))))
         .when_some(right, |d, r| d.child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(r)))
-        .child(div().w(px(14.0)).flex_shrink_0().flex().items_center().justify_center().child(status))
         .child(toggle_chevron(key, open, toggled, c.subtle));
-    let mut card = div().w_full().rounded_xl().overflow_hidden().child(head);
+    let mut card = div().w_full().rounded(R_SM).overflow_hidden().child(head);
     if show_body {
         let secs = toolbody::sections(name, input, output, diff);
         let mut body = div().p_2().flex().flex_col().gap_2();
@@ -2378,9 +2395,9 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
     } else {
         card.into_any_element()
     };
-    // Connector segments from the row's edges to the icon badge (22px, centred in the 34px head, 10px in).
-    let pad = if env.compact { 1.5 } else { 3.0 };
-    let (x, gap) = (px(10.0 + 11.0 - 0.5), pad + 6.0);
+    // Connector segments from the row's edges to the status icon (12px, centred in the 28px head, 8px in).
+    let pad = if env.compact { 1.0 } else { 1.5 };
+    let (x, gap) = (px(8.0 + 6.0 - 0.5), pad + 6.0);
     let seg = || div().absolute().left(x).w(px(1.0)).h(px(gap)).bg(c.border);
     enter(env, key, div().relative().w_full().py(px(pad)).child(card)
         .when(link_up, |d| d.child(seg().top_0()))
@@ -2457,12 +2474,23 @@ fn notice_row(env: &Env, key: &str, text: &str, error: bool) -> AnyElement {
         }
     }
     let c = env.c;
-    let (icon, color) = if error { (IconName::TriangleAlert, c.danger) } else { (IconName::Info, c.subtle) };
-    enter(env, key, div().w_full().flex().justify_center().py_1p5().child(
-        div().max_w(relative(0.9)).flex().items_start().gap_1p5().rounded_xl().px_3().py_1p5().border_1().border_color(if error { alpha(c.danger, 0.4) } else { c.border }).bg(if error { alpha(c.danger, 0.08) } else { c.raised }).text_size(env.small()).line_height(relative(1.5)).text_color(if error { c.danger } else { c.muted })
-            .child(div().mt(px(2.0)).child(Icon::new(icon).size(px(12.0)).text_color(color)))
-            .child(div().min_w_0().whitespace_normal().child(text.to_string())),
-    ))
+    if let Some(rest) = text.strip_prefix(ANSWERED_PREFIX) {
+        // Mockup `.qdone`: "✓ Answered 3 questions  Logos: Brand colour · Icon size: 16 px".
+        let (line, summary) = rest.split_once('\n').unwrap_or((rest, ""));
+        return enter(env, key, div().w_full().flex().items_center().gap(SP_3).py(px(4.0)).text_size(env.small()).text_color(c.muted)
+            .child(Icon::new(IconName::Check).size(px(12.0)).text_color(c.success))
+            .child(div().flex_shrink_0().child(line.to_string()))
+            .when(!summary.is_empty(), |d| d.child(div().ml(SP_2).min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(summary.to_string()))));
+    }
+    // Mockup `.inl` / `.sysl`: an inline line, not a card. Errors lead with their first line in the
+    // foreground and keep the rest as a log hanging off a hairline (`.elog`).
+    let (first, rest) = if error { text.split_once('\n').map_or((text, ""), |(a, b)| (a, b.trim_end())) } else { (text, "") };
+    let (icon, color) = if error { (IconName::X, c.danger) } else { (IconName::Info, c.subtle) };
+    enter(env, key, div().w_full().flex().flex_col().gap(SP_3).py(px(4.0)).text_size(env.small()).line_height(relative(1.5))
+        .child(div().flex().items_start().gap(SP_4).text_color(if error { c.fg } else { c.subtle })
+            .child(div().mt(px(3.0)).flex_shrink_0().child(Icon::new(icon).size(px(13.0)).text_color(color)))
+            .child(div().min_w_0().whitespace_normal().child(first.to_string())))
+        .when(!rest.is_empty(), |d| d.child(div().ml(px(21.0)).pl(SP_5).border_l_1().border_color(c.border_strong).font_family(env.mono.clone()).text_size(T_XS).text_color(c.muted).whitespace_normal().max_h(px(160.0)).overflow_hidden().child(rest.to_string()))))
 }
 
 fn handoff_row(env: &Env, key: &str, from_model: &str, from_actual: Option<&str>, to_model: &str) -> AnyElement {
@@ -2836,25 +2864,31 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
             (false, false) => "steps",
         };
         let label = format!("{count} {unit}");
+        // Mockup `.tc`: "› 3 tool calls  Read theme.rs · Grep px(" — chevron first, a dim preview after.
+        let preview = work_group_preview(slice);
         div()
+            .w_full()
             .flex()
             .child(
                 div()
                     .id(SharedString::from(format!("wg-{key}")))
                     .group(group)
+                    .max_w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .h(px(28.0))
+                    .gap(SP_3)
+                    .h(px(26.0))
                     .cursor_pointer()
-                    .text_size(px(12.5 * env.scale))
-                    .text_color(c.muted)
-                    .hover(move |d| d.text_color(c.fg))
+                    .text_size(px(12.0 * env.scale))
+                    .text_color(c.subtle)
+                    .hover(move |d| d.text_color(c.muted))
                     .on_click(move |_, _, cx| {
                         let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
                     })
-                    .child(label)
-                    .child(chev),
+                    .child(chev)
+                    .child(div().flex_shrink_0().child(label))
+                    .when(!preview.is_empty(), |d| d.child(div().min_w_0().truncate().ml(SP_2).text_size(px(11.0 * env.scale)).text_color(c.idle).child(preview))),
             )
             .into_any_element()
     };
@@ -2881,10 +2915,34 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
             children,
         };
         let dbg_wg = key.to_string();
-        let body = div().w_full().flex().flex_col().pt_1().debug_selector(move || format!("wg-body-{dbg_wg}")).child(list);
+        // Mockup `.tcl`: the calls hang off a hairline under the chevron.
+        let body = div().w_full().flex().flex_col().pt_1().ml(px(5.0)).pl(SP_6).border_l_1().border_color(c.border_strong).debug_selector(move || format!("wg-body-{dbg_wg}")).child(list);
         wrap = wrap.child(toggle_body(key, toggled, body));
     }
     enter(env, key, wrap)
+}
+
+/// What a finished work group ran, for its one-line preview: the first three calls as
+/// "Read theme.rs · Grep px(", with "· +N" for the rest.
+fn work_group_preview(slice: &[Item]) -> String {
+    let calls: Vec<String> = slice
+        .iter()
+        .filter_map(|it| match it {
+            Item::Tool { name, title, input, .. } => {
+                let t = crate::code::tool_summary::display_title(name, input, title);
+                let f = if name.eq_ignore_ascii_case("bash") { String::new() } else { file_label(&t) };
+                let short = if f.is_empty() { t.chars().take(24).collect::<String>() } else { f };
+                let name = name.rsplit(" · ").next().unwrap_or(name);
+                Some(if short.is_empty() { name.to_string() } else { format!("{name} {short}") })
+            }
+            _ => None,
+        })
+        .collect();
+    let mut out = calls.iter().take(3).cloned().collect::<Vec<_>>().join(" · ");
+    if calls.len() > 3 {
+        out.push_str(&format!(" · +{}", calls.len() - 3));
+    }
+    out
 }
 
 /// Whether a tool row currently shows its body (open, or animating closed).
@@ -3356,17 +3414,19 @@ impl CodeView {
             n => format!("{n} messages queued"),
         };
         let info = [detail, queued].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-        let stop = div().id("cw-limit-stop").flex_shrink_0().h(px(22.0)).px_2().flex().items_center().rounded_md().cursor_pointer().text_color(c.muted)
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
+        // Mockup `.inl`: the reason with when it resumes, and its actions as quiet links below.
+        let link = |id: &'static str, label: &'static str, pri: bool| div().id(id).cursor_pointer().text_color(if pri { c.fg } else { c.muted }).hover(move |d| d.text_color(c.fg).underline()).child(label);
+        let dot = || div().px(SP_5).text_color(c.subtle).child("·");
+        let stop = link("cw-limit-stop", if st.paused_until.is_some() { "Stop waiting" } else { "Drop queue" }, true)
             .tooltip(tip(if st.paused_until.is_some() { "Stop waiting and drop the queued messages (Esc)" } else { "Drop the queued messages (Esc)" }))
-            .on_click(cx.listener(|this, _, _, cx| this.send(Cmd::Interrupt, cx)))
-            .child(if st.paused_until.is_some() { "Stop waiting" } else { "Drop queue" });
-        let row = div().flex().items_center().gap_2().h(px(34.0)).px_3().text_size(T_SM).text_color(c.muted)
-            .child(Icon::new(IconName::Clock).size(px(13.0)).text_color(c.warning))
-            .child(div().text_color(c.fg).child(title))
-            .child(div().flex_1().min_w_0().truncate().text_color(c.subtle).child(info))
-            .child(stop);
-        Some(dock_inset(div().mb_2().rounded_xl().bg(c.raised).overflow_hidden().child(row), false).into_any_element())
+            .on_click(cx.listener(|this, _, _, cx| this.send(Cmd::Interrupt, cx)));
+        let switch = st.paused_until.is_some().then(|| link("cw-limit-model", "Switch model", false).on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Model, cx))));
+        let line = div().flex().items_center().gap(SP_4).text_size(T_MD).text_color(c.fg)
+            .child(Icon::new(IconName::Clock).size(px(14.0)).text_color(c.warning))
+            .child(div().flex_shrink_0().child(title))
+            .child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(info));
+        let links = div().flex().items_center().pl(px(22.0)).text_size(T_SM).child(stop).when_some(switch, |d, s| d.child(dot()).child(s));
+        Some(dock_inset(div().mb_2().px(SP_2).flex().flex_col().gap(SP_3).child(line).child(links), false).into_any_element())
     }
 
     /// The live subagents (or swarm workers) above the composer, in the sub-threads row's calm
@@ -3600,6 +3660,186 @@ impl CodeView {
         dock_inset(rise(card, SharedString::from(format!("appr-{}", a.id)), 0, 14.0), false).into_any_element()
     }
 
+    /// The question that takes over the composer: the main chat's shown approval when it asks
+    /// questions (a subagent's read-only chat keeps its card).
+    pub(super) fn composer_ask(&self, cx: &App) -> Option<Approval> {
+        if self.sub.is_some() {
+            return None;
+        }
+        self.model.read(cx).state.shown_approval(None).filter(|a| !a.questions.is_empty()).cloned()
+    }
+
+    fn ask_step(&self, a: &Approval) -> usize {
+        self.ask_steps.get(&a.id).copied().unwrap_or(0).min(a.questions.len().saturating_sub(1))
+    }
+
+    /// Keeps what is typed as the shown question's own answer, then shows question `to` with its own.
+    fn ask_goto(&mut self, a: &Approval, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let n = a.questions.len();
+        let cur = self.ask_step(a);
+        let typed = self.draft(cx).trim().to_string();
+        let other = self.ask_other.entry(a.id.clone()).or_insert_with(|| vec![String::new(); n]);
+        if let Some(o) = other.get_mut(cur) {
+            *o = typed;
+        }
+        let next = other.get(to).cloned().unwrap_or_default();
+        self.ask_steps.insert(a.id.clone(), to.min(n.saturating_sub(1)));
+        self.set_input(&next, window, cx);
+        cx.notify();
+    }
+
+    /// Picks option `oi` of the shown question (toggles it on multi-select); a pick replaces a typed answer.
+    fn ask_pick(&mut self, a: &Approval, oi: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let step = self.ask_step(a);
+        let Some(q) = a.questions.get(step) else { return };
+        if oi >= q.options.len() {
+            return;
+        }
+        let picks = self.picks.entry(a.id.clone()).or_insert_with(|| vec![Vec::new(); a.questions.len()]);
+        if let Some(p) = picks.get_mut(step) {
+            if let Some(at) = p.iter().position(|x| *x == oi) {
+                p.remove(at);
+            } else if q.multi {
+                p.push(oi);
+            } else {
+                *p = vec![oi];
+            }
+        }
+        if let Some(o) = self.ask_other.get_mut(&a.id).and_then(|o| o.get_mut(step)) {
+            o.clear();
+        }
+        self.set_input("", window, cx);
+        cx.notify();
+    }
+
+    /// Next (or ✓ on the last question): keeps the typed answer, then moves on or sends them all.
+    fn ask_advance(&mut self, a: &Approval, window: &mut Window, cx: &mut Context<Self>) {
+        let step = self.ask_step(a);
+        if step + 1 < a.questions.len() {
+            self.ask_goto(a, step + 1, window, cx);
+        } else {
+            self.ask_goto(a, step, window, cx);
+            self.ask_submit(a, window, cx);
+        }
+    }
+
+    /// Skip: leaves the shown question unanswered and moves on.
+    fn ask_skip(&mut self, a: &Approval, window: &mut Window, cx: &mut Context<Self>) {
+        let step = self.ask_step(a);
+        if let Some(p) = self.picks.get_mut(&a.id).and_then(|p| p.get_mut(step)) {
+            p.clear();
+        }
+        self.set_input("", window, cx);
+        self.ask_advance(a, window, cx);
+    }
+
+    /// The answers in order (a typed one wins over picks; "" for a skipped question).
+    fn ask_answers(&self, a: &Approval) -> Vec<String> {
+        let picks = self.picks.get(&a.id);
+        let other = self.ask_other.get(&a.id);
+        a.questions.iter().enumerate().map(|(i, q)| {
+            match other.and_then(|o| o.get(i)).filter(|o| !o.trim().is_empty()) {
+                Some(o) => o.trim().to_string(),
+                None => picks.and_then(|p| p.get(i)).map_or(String::new(), |p| p.iter().filter_map(|o| q.options.get(*o).map(|o| ask_option_label(&o.label).0.to_string())).collect::<Vec<_>>().join(", ")),
+            }
+        }).collect()
+    }
+
+    /// Sends every answer and leaves one "✓ Answered N questions" line in the thread.
+    fn ask_submit(&mut self, a: &Approval, window: &mut Window, cx: &mut Context<Self>) {
+        let answers = self.ask_answers(a);
+        let answered = answers.iter().filter(|x| !x.is_empty()).count();
+        let summary = a.questions.iter().zip(&answers).filter(|(_, x)| !x.is_empty()).map(|(q, x)| if q.header.is_empty() { x.clone() } else { format!("{}: {x}", q.header) }).collect::<Vec<_>>().join(" · ");
+        self.picks.remove(&a.id);
+        self.ask_steps.remove(&a.id);
+        self.ask_other.remove(&a.id);
+        self.set_input("", window, cx);
+        self.send(Cmd::Answer { id: a.id.clone(), answers }, cx);
+        let line = if answered == 0 {
+            format!("{ANSWERED_PREFIX}Skipped {}", plural(a.questions.len(), "question"))
+        } else {
+            format!("{ANSWERED_PREFIX}Answered {}\n{summary}", plural(answered, "question"))
+        };
+        self.model.update(cx, |m, cx| {
+            m.state.notice(line);
+            cx.notify();
+        });
+    }
+
+    /// The composer takeover for questions (mockup "question UI v3"): the step's name, "2 of 3"
+    /// dashes, ×; the question; compact option rows with number keys; the composer's own text field
+    /// as "Or type your own answer…"; Back / Skip / Next or ✓.
+    fn render_ask_panel(&mut self, a: &Approval, field: AnyElement, c: Colors, cx: &mut Context<Self>) -> Div {
+        let n = a.questions.len();
+        let step = self.ask_step(a);
+        let q = a.questions[step].clone();
+        let picks = self.picks.entry(a.id.clone()).or_insert_with(|| vec![Vec::new(); n]).get(step).cloned().unwrap_or_default();
+        let typed = !self.draft(cx).trim().is_empty();
+        let last = step + 1 == n;
+        let mono = fonts::mono(cx);
+        let mut segs = div().flex().items_center().gap(px(3.0)).ml(SP_2);
+        for k in 0..n {
+            let a2 = a.clone();
+            segs = segs.child(div().id(("cw-q-seg", k)).w(px(14.0)).h(px(3.0)).rounded(px(2.0)).cursor_pointer()
+                .bg(if k == step { c.fg } else if k < step { c.muted } else { c.border_strong })
+                .tooltip(tip(a.questions[k].header.clone()))
+                .on_click(cx.listener(move |this, _, window, cx| this.ask_goto(&a2, k, window, cx))));
+        }
+        let a_x = a.clone();
+        let head = div().flex().items_center().gap(SP_4).text_size(T_SM)
+            .child(div().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(if q.header.is_empty() { "Question".to_string() } else { q.header.clone() }))
+            .when(n > 1, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child(format!("{} of {n}", step + 1))).child(segs))
+            .child(div().flex_1())
+            .child(super::kit::icon_button(c, "cw-q-dismiss", true).tooltip(tip("Dismiss: skip all questions")).on_click(cx.listener(move |this, _, window, cx| {
+                for k in 0..a_x.questions.len() {
+                    if let Some(p) = this.picks.get_mut(&a_x.id).and_then(|p| p.get_mut(k)) {
+                        p.clear();
+                    }
+                }
+                this.ask_other.remove(&a_x.id);
+                this.set_input("", window, cx);
+                this.ask_submit(&a_x, window, cx);
+            })).child(Icon::new(IconName::X).size(px(14.0))));
+        let question = div().text_size(T_MD).line_height(relative(1.45)).text_color(c.fg).whitespace_normal().child(q.question.clone())
+            .when(q.multi, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child("Pick any")));
+        let mut opts = div().flex().flex_col().gap(px(1.0)).mx(px(-2.0));
+        for (oi, o) in q.options.iter().enumerate() {
+            let sel = picks.contains(&oi) && !typed;
+            let (label, recommended) = ask_option_label(&o.label);
+            let a2 = a.clone();
+            opts = opts.child(div().id(("cw-q-opt", oi)).debug_selector(move || format!("cw-q-{step}-{oi}")).min_h(px(30.0)).flex().items_center().gap(SP_5).px(SP_4).rounded(R_SM).cursor_pointer().text_size(T_SM).min_w_0()
+                .when(sel, |d| d.bg(c.active).text_color(c.fg))
+                .when(!sel, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                .on_click(cx.listener(move |this, _, window, cx| this.ask_pick(&a2, oi, window, cx)))
+                .child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).border_1().border_color(if sel { c.border_strong } else { c.border }).font_family(mono.clone()).text_size(px(10.5)).text_color(if sel { c.fg } else { c.subtle }).child(if oi < 9 { format!("{}", oi + 1) } else { String::new() }))
+                .when(q.multi, |d| d.child(div().size(px(14.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
+                    .when(sel, |d| d.bg(c.fg).child(Icon::new(IconName::Check).size(px(10.0)).text_color(c.app)))
+                    .when(!sel, |d| d.border_1().border_color(c.border_strong))))
+                .child(div().flex_shrink_0().child(label.to_string()))
+                .when(!o.description.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(o.description.clone())))
+                .when(recommended, |d| d.child(div().flex_1()).child(div().flex_shrink_0().text_size(px(10.5)).text_color(c.subtle).child("Recommended"))));
+        }
+        let kbd = |k: String| div().px(px(5.0)).py(px(1.0)).rounded(px(4.0)).bg(c.hover).text_size(px(10.0)).text_color(c.subtle).child(k);
+        let (a_back, a_skip, a_next) = (a.clone(), a.clone(), a.clone());
+        let foot = div().flex().items_center().gap(SP_3)
+            .when(step > 0, |d| d.child(super::kit::button(c, "cw-q-back", super::kit::Look::Ghost).child(Icon::new(IconName::ArrowLeft).size(px(14.0))).child("Back")
+                .on_click(cx.listener(move |this, _, window, cx| { let s = this.ask_step(&a_back); this.ask_goto(&a_back, s.saturating_sub(1), window, cx); }))))
+            .child(div().flex_1())
+            .when(!q.options.is_empty(), |d| d.child(div().flex().items_center().gap(SP_1).mr(SP_2).text_size(T_XS).text_color(c.subtle)
+                .child(kbd("1".into())).when(q.options.len() > 1, |d| d.child("–").child(kbd(q.options.len().min(9).to_string()))).child(div().ml(SP_1).child("pick"))))
+            .child(super::kit::button(c, "cw-q-skip", super::kit::Look::Ghost).child("Skip").on_click(cx.listener(move |this, _, window, cx| this.ask_skip(&a_skip, window, cx))))
+            .child(div().id("cw-q-next").debug_selector(|| "cw-answer".to_string()).size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(c.accent).text_color(c.on_accent).cursor_pointer().hover(|d| d.opacity(0.9))
+                .tooltip(tip(if last { "Submit · ↵" } else { "Next · ↵" }))
+                .on_click(cx.listener(move |this, _, window, cx| this.ask_advance(&a_next, window, cx)))
+                .child(Icon::new(if last { IconName::Check } else { IconName::ArrowUp }).size(px(14.0))));
+        div().debug_selector(|| "cw-ask".to_string()).flex().flex_col().gap(SP_5).pt(SP_6).pb(SP_4).pl(px(14.0)).pr(SP_4)
+            .child(head)
+            .child(question)
+            .when(!q.options.is_empty(), |d| d.child(opts))
+            .child(div().border_t_1().border_color(c.border).mt(px(2.0)).child(field))
+            .child(foot)
+    }
+
     fn render_popup(&mut self, text: &str, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         let rows = self.popup_rows(text, cx);
         if rows.is_empty() {
@@ -3648,19 +3888,28 @@ impl CodeView {
         Some(dock_inset(rise(div().mb_2().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_md().overflow_hidden().child(list), "cw-popup", 0, 6.0), false).into_any_element())
     }
 
-    /// While dictating: a pulsing dot, the time, and how to finish.
+    /// While dictating, in the composer instead of the text (mockup `.crec`): a pulsing red dot, a
+    /// live wave, the time, and how to finish.
     fn render_dictation(&self, c: Colors, cx: &App) -> Option<AnyElement> {
         let d = self.dictation.as_ref()?;
-        let lay = composer_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
-        let dot = div().size(px(7.0)).rounded_full().bg(c.danger)
-            .with_animation("cw-dictate-dot", Animation::new(Duration::from_millis(1200)).repeat(), |d, t| d.opacity(0.35 + 0.65 * breathe(t)));
-        let row = div().h(px(26.0)).flex().items_center().gap_2().px(if lay.tight_x { px(8.0) } else { px(12.0) }).text_size(px(11.5)).text_color(c.subtle)
+        let dot = div().size(px(8.0)).flex_shrink_0().rounded_full().bg(c.danger)
+            .with_animation("cw-dictate-dot", Animation::new(Duration::from_millis(1000)).repeat(), |d, t| d.opacity(0.3 + 0.7 * breathe(t)));
+        let wave = div().flex().items_center().gap(px(2.0)).h(px(22.0)).min_w_0().overflow_hidden().children((0..40usize).map(|i| {
+            let base = 6.0 + (i as f32 * 1.7).sin().abs() * 16.0;
+            let phase = (i % 7) as f32 / 7.0;
+            div().w(px(2.0)).h(px(base)).flex_shrink_0().rounded(px(1.0)).bg(c.muted)
+                .with_animation(("cw-dictate-wave", i), Animation::new(Duration::from_millis(900)).repeat(), move |d, t| {
+                    let k = 0.3 + 0.7 * breathe((t + phase).fract());
+                    d.h(px((base * k).max(2.0)))
+                })
+        }));
+        let row = div().h(px(32.0)).flex().items_center().gap(SP_5).px(SP_3).mb(SP_4)
             .child(dot)
-            .child(div().text_color(c.fg).child(if d.stopping { "Finishing…" } else { "Listening…" }))
-            .child(div().font_family(fonts::mono(cx)).child(elapsed(now_ms().saturating_sub(d.started))))
+            .child(if d.stopping { div().text_size(T_SM).text_color(c.muted).child("Finishing…").into_any_element() } else { wave.into_any_element() })
+            .child(div().flex_shrink_0().font_family(fonts::mono(cx)).text_size(T_SM).text_color(c.fg).child(elapsed(now_ms().saturating_sub(d.started))))
             .child(div().flex_1())
-            .when(!d.stopping, |r| r.child(div().child("release to insert")));
-        Some(dock_inset(rise(row, "cw-dictate", 0, 4.0), lay.compact_v || lay.tight_x).into_any_element())
+            .when(!d.stopping, |r| r.child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child("Release to insert")));
+        Some(row.into_any_element())
     }
 
     /// Spinner row above the composer while a turn runs: elapsed time, token in/out, cached %, tok/s.
@@ -3680,7 +3929,7 @@ impl CodeView {
         let cache_pct = if turn_in > 0 && turn_cached > 0 { Some((((turn_cached as f64 / turn_in as f64) * 100.0).round() as u64).min(100)) } else { None };
         // "Working" itself trails the transcript; this row starts with the elapsed time.
         let pad_x = if lay.tight_x { px(8.0) } else { px(12.0) };
-        let row = div().h(px(26.0)).flex().items_center().gap_1p5().px(pad_x).text_size(px(11.5)).text_color(c.subtle)
+        let row = div().h(px(24.0)).flex().items_center().gap_1p5().px(pad_x).font_family(mono.clone()).text_size(T_XS).text_color(c.subtle)
             .when_some(secs.clone(), |d, s| d.child(div().font_family(mono.clone()).child(s)))
             .when(turn_in > 0, |d| {
                 let in_label = if let (Some(pct), false) = (cache_pct, lay.tight_x) {
@@ -3722,7 +3971,6 @@ impl CodeView {
                 (on, listed, if on { crate::code::names::base_spec(&st.model) } else { twin })
             });
         let model_label = if st.model.is_empty() { "model".to_string() } else { model_name(&st.model, st.actual_model.as_deref()) };
-        let effort = if st.effort.is_empty() || st.effort == "default" { "default".to_string() } else { st.effort.clone() };
         let (mode, branch, cost, pct, window_tokens, context, total_in, total_cached, total_out) = (
             st.mode,
             st.branch.clone(),
@@ -3753,26 +4001,37 @@ impl CodeView {
         let model_pop = (open_sheet == Some(Sheet::Model)).then(|| self.model_popover(c, cx));
         let effort_pop = (open_sheet == Some(Sheet::Effort)).then(|| self.effort_popover(c, cx));
         let mode_pop = (open_sheet == Some(Sheet::Mode)).then(|| self.mode_popover(c, cx));
-        let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.muted };
+        let mode_color = if matches!(mode, Mode::Yolo | Mode::YoloPlan) { c.warning } else { c.fg };
 
         let lay = composer_layout(self.pane_size.width / px(1.0), self.pane_size.height / px(1.0));
         let pill_h = if lay.ultra_v { 22.0 } else if lay.compact_v { 24.0 } else { 26.0 };
-        let send_sz = if lay.ultra_v { 24.0 } else if lay.compact_v { 26.0 } else { 32.0 };
-        let attach_sz = if lay.ultra_v { 22.0 } else if lay.compact_v { 24.0 } else { 28.0 };
-        let attach_btn = div().id("cw-attach").size(px(attach_sz)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().cursor_pointer().text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)).tooltip(tip("Attach files or images")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))).child(Icon::new(IconName::Paperclip).size(px(if lay.ultra_v { 13.0 } else { 15.0 })));
+        let send_sz = if lay.ultra_v { 24.0 } else if lay.compact_v { 26.0 } else { 28.0 };
+        let attach_sz = if lay.ultra_v { 22.0 } else { 24.0 };
+        // Mockup `.btn.i.sm`: a 24px "+" (attach), muted until hovered.
+        let attach_btn = div().id("cw-attach").size(px(attach_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer().text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)).tooltip(tip("Attach files or images")).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))).child(Icon::new(IconName::Plus).size(px(if lay.ultra_v { 13.0 } else { 14.0 })));
+        // Icon only (the decision): the mode's name is in the tooltip.
         let mode_btn = div().relative().flex_shrink_0().children(mode_pop).child(
-            pill(c, "cw-mode", Some(super::code_pickers::mode_glyph(mode_color, mode, 14.0)), lay.show_labels.then(|| SharedString::from(mode.label())), pill_h)
+            pill(c, "cw-mode", Some(super::code_pickers::mode_glyph(mode_color, mode, 14.0)), None, pill_h)
                 .text_color(mode_color)
                 .tooltip(tip(format!("Mode: {} · Shift+Tab to cycle", mode.label())))
-                .when(open_sheet == Some(Sheet::Mode), |d| d.bg(c.hover).text_color(c.fg))
+                .when(open_sheet == Some(Sheet::Mode), |d| d.bg(c.active).text_color(c.fg))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Mode, cx))),
         );
-        let model_tip = format!("Model: {model_label}");
-        let model_btn = div().relative().min_w_0().children(model_pop).child(
-            pill(c, "cw-model", model_backend.map(|b| super::code_pickers::mark(c, b, 14.0, 1.0)), lay.show_model_label.then(|| SharedString::from(model_label)), pill_h)
-                .max_w(px(if lay.show_labels { 200.0 } else { 130.0 }))
+        // Mockup: "Sonnet 5.5 · High" in one chip; the effort is picked in the model picker's Effort column.
+        let effort_short = super::code_pickers::effort_label(&effort_id);
+        let model_tip = format!("Model: {model_label} · Effort: {effort_short}{}", if ultra_on { " · Ultracode on" } else { "" });
+        let ultra_tint = if c.light { theme::hex(theme::brand::FX_PURPLE) } else { theme::hex(theme::brand::FX_MAUVE) };
+        // /effort opens its list from the model chip, which now shows the effort.
+        let model_btn = div().relative().min_w_0().children(model_pop).children(effort_pop).child(
+            pill(c, "cw-model", model_backend.map(|b| super::code_pickers::mark(c, b, 14.0, 1.0)), None, pill_h)
+                .gap(SP_3)
+                .px(px(9.0))
+                .max_w(px(if lay.show_labels { 240.0 } else { 150.0 }))
+                .when(lay.show_model_label, |d| d.child(div().min_w_0().truncate().line_height(px(14.0)).pt(px(1.0)).child(model_label.clone())))
+                .when(ultra_on, |d| d.child(Icon::new(IconName::Sparkles).size(px(12.0)).flex_shrink_0().text_color(ultra_tint)))
+                .when(lay.show_labels && effort_id != "default", |d| d.child(div().flex_shrink_0().line_height(px(14.0)).pt(px(1.0)).text_color(c.subtle).child(format!("· {effort_short}"))))
                 .tooltip(tip(model_tip))
-                .when(open_sheet == Some(Sheet::Model), |d| d.bg(c.hover).text_color(c.fg))
+                .when(open_sheet == Some(Sheet::Model), |d| d.bg(c.active).text_color(c.fg))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Model, cx))),
         );
         let fast_speed = if model_backend == Some("local") { "up to 2.5x speed" } else { "about 2x speed" };
@@ -3784,39 +4043,11 @@ impl CodeView {
                 .tooltip(tip(if on { format!("Fast mode is on: {fast_speed}, higher usage. Click to turn off") } else if listed { format!("Turn on fast mode: {fast_speed}, higher usage") } else { "Try fast mode. Codex doesn't list a fast tier for this model, so it may not apply".to_string() }))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_model(&target, window, cx)))
         });
-        let effort_tip = if ultra_on {
-            match model_backend {
-                Some("codex") => "Ultracode ON · Multi-agent v2 + Ultra reasoning".to_string(),
-                Some("agy") => format!("Reasoning effort: {} · Ultracode ON (Agent swarm)", super::code_pickers::effort_label(&effort_id)),
-                _ => format!("Reasoning effort: {} · Ultracode ON (Dynamic workflows)", super::code_pickers::effort_label(&effort_id)),
-            }
-        } else {
-            format!("Reasoning effort: {}", super::code_pickers::effort_label(&effort_id))
-        };
-        let effort_btn = div().relative().flex_shrink_0().children(effort_pop).child({
-            let (glyph, label) = if ultra_on {
-                let bolt_tint = if c.light { theme::hex(theme::brand::FX_PURPLE) } else { theme::hex(theme::brand::FX_SKY) };
-                let lbl = lay.show_labels.then(|| {
-                    if model_backend == Some("codex") || effort == "default" {
-                        SharedString::from("Ultracode")
-                    } else {
-                        SharedString::from(format!("{effort} · Ultra"))
-                    }
-                });
-                (super::code_pickers::effort_glyph(bolt_tint, "ultra", 14.0), lbl)
-            } else {
-                (super::code_pickers::effort_glyph(c.muted, &effort_id, 14.0), lay.show_labels.then(|| SharedString::from(effort)))
-            };
-            pill(c, "cw-effort", Some(glyph), label, pill_h)
-                .tooltip(tip(effort_tip))
-                .when(open_sheet == Some(Sheet::Effort), |d| d.bg(c.hover).text_color(c.fg))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Effort, cx)))
-        });
         let mic_btn = crate::dictation::supported().then(|| {
             let on = self.dictation.as_ref().is_some_and(|d| !d.stopping);
             let mic_sz = attach_sz;
-            div().id("cw-mic").size(px(mic_sz)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().cursor_pointer()
-                .when(!on, |d| d.text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+            div().id("cw-mic").size(px(mic_sz)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
+                .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .when(on, |d| d.text_color(c.danger).bg(alpha(c.danger, 0.16)))
                 .tooltip(tip(if on { "Listening · release to insert" } else { "Hold to dictate" }))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
@@ -3825,13 +4056,15 @@ impl CodeView {
                 }))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.stop_dictation(cx)))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.stop_dictation(cx)))
-                .child(Icon::new(IconName::Mic).size(px(if lay.ultra_v { 13.0 } else { 15.0 })))
+                .child(Icon::new(IconName::Mic).size(px(if lay.ultra_v { 13.0 } else { 14.0 })))
         });
         let send_btn = nebula_send(c, stop, can_send, animate_send, if stop { IconName::Square } else { IconName::ArrowUp }, send_sz)
             .tooltip(tip(if stop { "Interrupt (Esc)" } else if busy { "Steer the running turn (Enter)" } else { "Send (Enter)" }))
             .on_click(cx.listener(move |this, _, window, cx| if stop { this.send(Cmd::Interrupt, cx) } else { this.enter(window, cx) }));
 
-        let composer_inner_r = px(if lay.compact_v { 11.0 } else { 15.0 });
+        // Mockup `.composer`: a raised card with a `--line-2` edge and 12px corners, no drop shadow
+        // (Ultracode keeps its soft violet glow).
+        let composer_inner_r = R_LG - px(1.0);
         let mut card = div()
             .relative()
             .w_full()
@@ -3840,18 +4073,8 @@ impl CodeView {
             .flex_col()
             .debug_selector(|| "cw-composer-card".to_string())
             .bg(c.raised)
-            .border_color(if ultra_on { alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.30 } else { 0.34 }) } else { c.edge })
-            .shadow(if ultra_on {
-                vec![
-                    gpui::BoxShadow { color: alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.12 } else { 0.20 }), offset: gpui::point(px(0.0), px(0.0)), blur_radius: px(20.0), spread_radius: px(-2.0), inset: false },
-                    gpui::BoxShadow { color: hsla(0.0, 0.0, 0.0, if c.light { 0.14 } else { 0.55 }), offset: gpui::point(px(0.0), px(8.0)), blur_radius: px(24.0), spread_radius: px(-2.0), inset: false },
-                ]
-            } else {
-                vec![
-                    gpui::BoxShadow { color: hsla(0.0, 0.0, 0.0, if c.light { 0.14 } else { 0.55 }), offset: gpui::point(px(0.0), px(8.0)), blur_radius: px(24.0), spread_radius: px(-2.0), inset: false },
-                    gpui::BoxShadow { color: hsla(0.0, 0.0, 0.0, if c.light { 0.08 } else { 0.40 }), offset: gpui::point(px(0.0), px(2.0)), blur_radius: px(6.0), spread_radius: px(0.0), inset: false },
-                ]
-            })
+            .border_color(if ultra_on { alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.30 } else { 0.34 }) } else { c.border_strong })
+            .when(ultra_on, |d| d.shadow(vec![gpui::BoxShadow { color: alpha(theme::hex(theme::brand::FX_VIOLET), if c.light { 0.12 } else { 0.20 }), offset: gpui::point(px(0.0), px(0.0)), blur_radius: px(20.0), spread_radius: px(-2.0), inset: false }]))
             .when(ultra_on || ultra_cool_seq.is_some(), |d| {
                 d.child(super::code_pickers::ultracode_composer_aurora(
                     c.light,
@@ -3867,11 +4090,7 @@ impl CodeView {
                 this.focus_composer(window, cx);
                 cx.stop_propagation();
             }));
-        card = if lay.compact_v {
-            card.border_1().rounded_xl()
-        } else {
-            card.border_1().rounded_2xl()
-        };
+        card = card.border_1().rounded(R_LG);
         if let Some((machine, done)) = uploading {
             // The last message's files on their way to the machine the chat runs on.
             card = card.child(
@@ -3881,19 +4100,10 @@ impl CodeView {
             );
         }
         if !attachments.is_empty() {
-            let thumb_sz = if lay.compact_v { 40.0 } else { 48.0 };
-            let chip_max = if lay.tight_x { 150.0 } else { 220.0 };
-            let mut chips = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .px_3()
-                .pt_2p5()
-                .pb_1()
-                .debug_selector(|| "cw-attachments".to_string());
+            // Mockup `.att`: one 40px chip per attachment, a 32px thumbnail or file glyph, the name over a
+            // short detail, and a round ×. Images open their preview on click.
+            let chip_max = if lay.tight_x { 180.0 } else { 240.0 };
+            let mut chips = div().w_full().min_w_0().flex().flex_wrap().items_center().gap(SP_3).px(SP_4).pt(SP_5).debug_selector(|| "cw-attachments".to_string());
             for (i, a) in attachments.iter().enumerate() {
                 let decoded = if a.mime.starts_with("image/") && !a.data.is_empty() {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3912,100 +4122,68 @@ impl CodeView {
                 } else {
                     None
                 };
-
-                if let Some(image) = decoded {
-                    let full = image.clone();
-                    chips = chips.child(
-                        div()
-                            .id(("cw-att", i))
-                            .relative()
-                            .size(px(thumb_sz))
-                            .flex_shrink_0()
-                            .rounded_lg()
-                            .overflow_hidden()
-                            .bg(c.hover)
-                            .border_1()
-                            .border_color(c.border)
-                            .cursor_pointer()
-                            .tooltip(tip(a.name.clone()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                let detail = match a.path.as_deref().and_then(|p| std::path::Path::new(p).parent()).and_then(|d| d.file_name()) {
+                    Some(dir) => format!("…/{}", dir.to_string_lossy()),
+                    None if a.mime.starts_with("image/") => "Image".to_string(),
+                    None => a.mime.rsplit('/').next().unwrap_or("File").to_uppercase(),
+                };
+                let lead: AnyElement = match decoded.clone() {
+                    Some(image) => div().size(px(32.0)).flex_shrink_0().rounded(R_SM).overflow_hidden().bg(c.active).child(gpui_kit::img(image).size(px(32.0)).object_fit(ObjectFit::Cover)).into_any_element(),
+                    None => div().size(px(32.0)).flex_shrink_0().rounded(R_SM).bg(c.active).flex().items_center().justify_center().text_color(c.muted)
+                        .child(Icon::new(if a.mime.starts_with("image/") { IconName::Image } else { IconName::FileText }).size(px(14.0))).into_any_element(),
+                };
+                let tip_text = a.path.clone().unwrap_or_else(|| a.name.clone());
+                chips = chips.child(
+                    div()
+                        .id(("cw-att", i))
+                        .h(px(40.0))
+                        .max_w(px(chip_max))
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(SP_4)
+                        .pl(SP_2)
+                        .pr(SP_3)
+                        .rounded(R_MD)
+                        .bg(c.app)
+                        .border_1()
+                        .border_color(c.border)
+                        .tooltip(tip(tip_text))
+                        .when_some(decoded, |d, full| {
+                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                 this.preview = Some(full.clone());
                                 cx.notify();
                             }))
-                            .child(gpui_kit::img(image).size(px(thumb_sz)).object_fit(ObjectFit::Cover))
-                            .child(
-                                div()
-                                    .id(("cw-att-x", i))
-                                    .absolute()
-                                    .top(px(2.0))
-                                    .right(px(2.0))
-                                    .size(px(16.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(alpha(c.panel, 0.85))
-                                    .text_color(c.fg)
-                                    .cursor_pointer()
-                                    .hover(move |d| d.bg(c.panel))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.model.update(cx, |m, _| {
-                                            if i < m.attachments.len() {
-                                                m.attachments.remove(i);
-                                            }
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::X).size(px(10.0))),
-                            ),
-                    );
-                } else {
-                    let tip_text = a.path.clone().unwrap_or_else(|| a.name.clone());
-                    chips = chips.child(
-                        div()
-                            .id(("cw-att", i))
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .h(px(24.0))
-                            .max_w(px(chip_max))
-                            .min_w_0()
-                            .overflow_hidden()
-                            .pl_2()
-                            .pr_1()
-                            .rounded_lg()
-                            .bg(c.hover)
-                            .border_1()
-                            .border_color(c.border)
-                            .text_size(px(11.5))
-                            .text_color(c.muted)
-                            .tooltip(tip(tip_text))
-                            .child(Icon::new(if a.mime.starts_with("image/") { IconName::Image } else { IconName::FileText }).size(px(12.0)).flex_shrink_0())
-                            .child(div().min_w_0().flex_1().truncate().child(a.name.clone()))
-                            .child(
-                                div()
-                                    .id(("cw-att-x", i))
-                                    .size(px(16.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(move |d| d.bg(c.active))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.model.update(cx, |m, _| {
-                                            if i < m.attachments.len() {
-                                                m.attachments.remove(i);
-                                            }
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::X).size(px(10.0))),
-                            ),
-                    );
-                }
+                        })
+                        .child(lead)
+                        .child(div().min_w_0().flex_1().flex().flex_col()
+                            .child(div().min_w_0().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(a.name.clone()))
+                            .child(div().min_w_0().truncate().text_size(T_XS).text_color(c.muted).child(detail)))
+                        .child(
+                            div()
+                                .id(("cw-att-x", i))
+                                .size(px(18.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .text_color(c.subtle)
+                                .cursor_pointer()
+                                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                .tooltip(tip("Remove"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.model.update(cx, |m, _| {
+                                        if i < m.attachments.len() {
+                                            m.attachments.remove(i);
+                                        }
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::X).size(px(11.0))),
+                        ),
+                );
             }
             card = card.child(chips);
         }
@@ -4023,6 +4201,14 @@ impl CodeView {
         let composer_input = Textarea::new(&self.input).with_size(KitSize::Size(px(13.5 * scale / 0.875))).appearance(false).on_paste(move |item, _, cx| {
             view_for_paste.update(cx, |this, cx| this.paste_clipboard_item(item, cx))
         });
+        if let Some(a) = self.composer_ask(cx) {
+            // The question takes the composer over: its panel with the text field inside, a warm ring.
+            let field = div().pt(SP_3).child(composer_input).into_any_element();
+            let panel = self.render_ask_panel(&a, field, c, cx);
+            let card = card.border_color(c.border_strong).shadow(vec![gpui::BoxShadow { color: alpha(c.warning, 0.08), offset: gpui::point(px(0.0), px(0.0)), blur_radius: px(0.0), spread_radius: px(3.0), inset: false }]).child(panel);
+            let tight = lay.compact_v || lay.tight_x;
+            return dock_inset(div().pt(px(4.0)).pb(if tight { px(6.0) } else { px(8.0) }).child(card), tight).flex_shrink_0().into_any_element();
+        }
         if lay.single_row && attachments.is_empty() {
             // Very short pane with horizontal room: input and compact icon controls share one row.
             card = card.child(
@@ -4032,7 +4218,6 @@ impl CodeView {
                     .child(mode_btn)
                     .child(model_btn)
                     .children(fast_btn)
-                    .child(effort_btn)
                     .children(mic_btn)
                     .child(send_btn),
             );
@@ -4052,17 +4237,19 @@ impl CodeView {
             } else {
                 input_wrap.pr_3().pb_1()
             };
-            card = card.child(input_wrap.child(composer_input));
+            // Dictating takes the text's place (the draft comes back when it ends).
+            card = match self.render_dictation(c, cx) {
+                Some(rec) => card.child(div().pt(SP_5).px(SP_2).child(rec)),
+                None => card.child(input_wrap.child(composer_input)),
+            };
             let bar_h = if lay.ultra_v { 28.0 } else if lay.compact_v { 31.0 } else { 36.0 };
             let send_pb = if lay.ultra_v { 3.5 } else if lay.compact_v { 4.0 } else { 5.0 };
             let controls_pb = if lay.compact_v { 3.0 } else { 4.0 };
             let controls = div().flex_1().min_w_0().flex().items_center().gap_0p5().pb(px(controls_pb))
                 .child(attach_btn)
-                .when(lay.show_labels, |d| d.child(div().w(px(1.0)).h(px(14.0)).mx_1().bg(c.border)))
                 .child(mode_btn)
                 .child(model_btn)
                 .children(fast_btn)
-                .child(effort_btn)
                 .when(lay.show_branch, |d| d.when_some(branch, |d, b| d.child(div().id("cw-branch").h(px(pill_h)).max_w(px(160.0)).flex().items_center().gap_1p5().px_2().rounded_lg().text_size(T_SM).text_color(c.subtle)
                     .tooltip(tip(format!("Branch {b}")))
                     .child(Icon::new(IconName::GitBranch).size(px(13.0)).flex_shrink_0())
@@ -4112,6 +4299,18 @@ impl CodeView {
 
 impl Render for CodeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A question in the composer turns its text field into "Or type your own answer…".
+        match (self.composer_ask(cx).is_some(), self.ask_prev_hint.is_some()) {
+            (true, false) => {
+                self.ask_prev_hint = Some(self.hint.clone());
+                self.set_placeholder("Or type your own answer…", window, cx);
+            }
+            (false, true) => match self.ask_prev_hint.take().flatten() {
+                Some(h) => self.set_placeholder(&h, window, cx),
+                None => self.reset_placeholder(window, cx),
+            },
+            _ => {}
+        }
         let theme_id = self.app.read(cx).theme.clone();
         let c = theme::colors(&theme_id);
         let mono = fonts::mono(cx);
@@ -4140,6 +4339,8 @@ impl Render for CodeView {
         };
         if !self.picks.is_empty() {
             self.picks.retain(|id, _| approvals.iter().any(|a| a.id == *id));
+            self.ask_steps.retain(|id, _| approvals.iter().any(|a| a.id == *id));
+            self.ask_other.retain(|id, _| approvals.iter().any(|a| a.id == *id));
         }
         if self.live(cx) {
             self.tick(cx);
@@ -4266,10 +4467,19 @@ impl Render for CodeView {
         let agent_tree = self.render_agent_tree(c, mono.clone(), cx);
         let limit_wait = self.render_limit_wait(c, cx);
         let shown = self.model.read(cx).state.shown_approval(shown_sub.as_deref()).cloned();
-        let approval_cards: Vec<AnyElement> = shown.iter().map(|a| self.render_approval(a, c, mono.clone(), cx)).collect();
+        // A question in the main chat moves into the composer; the thread keeps one waiting line.
+        let ask_in_composer = shown_sub.is_none() && shown.as_ref().is_some_and(|a| !a.questions.is_empty());
+        let approval_cards: Vec<AnyElement> = if ask_in_composer {
+            let n = shown.as_ref().map_or(0, |a| a.questions.len());
+            vec![dock_inset(div().flex().items_center().gap(SP_4).px(SP_2).pb(SP_3).text_size(T_SM).text_color(c.fg)
+                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(c.warning))
+                .child("Waiting for your answers")
+                .child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(format!("{} · in the composer below", plural(n, "question")))), false).into_any_element()]
+        } else {
+            shown.iter().map(|a| self.render_approval(a, c, mono.clone(), cx)).collect()
+        };
         let more_approvals = approvals.len().saturating_sub(1);
         let status = self.render_status(c, cx);
-        let dictating = self.render_dictation(c, cx);
         let composer = shown_sub.is_none().then(|| self.render_composer(c, cx));
         // A subagent's chat is read only: what it asks stays answerable, nothing else sits below.
         let this = cx.entity();
@@ -4448,6 +4658,10 @@ impl Render for CodeView {
                 } else if k == "tab" && !e.keystroke.modifiers.modified() && this.model.read(cx).state.sheet == Some(Sheet::Effort) && crate::code::names::supports_ultracode(&this.model.read(cx).state.model) {
                     this.toggle_ultracode(cx);
                     cx.stop_propagation();
+                } else if let (Some(n), Some(a)) = (digit.filter(|_| !e.keystroke.modifiers.modified()), this.composer_ask(cx).filter(|_| this.model.read(cx).state.sheet.is_none() && this.preview.is_none() && this.draft(cx).is_empty())) {
+                    // Number keys pick the shown question's options while its own-answer field is empty.
+                    this.ask_pick(&a, n - 1, window, cx);
+                    cx.stop_propagation();
                 } else if this.model.read(cx).state.sheet.is_none() && this.preview.is_none() && this.draft(cx).is_empty() {
                     let first = this.model.read(cx).state.shown_approval(this.sub.as_deref()).filter(|a| a.questions.is_empty()).map(|a| a.id.clone());
                     if let Some(id) = first {
@@ -4488,7 +4702,6 @@ impl Render for CodeView {
                     .when(more_approvals > 0, |d| d.child(col(div().pb_2().px_1().text_size(T_XS).text_color(c.subtle).child(format!("{more_approvals} more waiting")))))
                     .children(exited_note)
                     .children(popup.filter(|_| in_main))
-                    .children(dictating.filter(|_| in_main))
                     .children(composer),
             ))
             // Fixed below, so what opens above the composer doesn't move it. It gives way first
@@ -5028,15 +5241,16 @@ mod tests {
         assert_eq!(sky.size.height, px(400.0));
     }
 
-    /// A task orchestrator's multiple-choice question (it waits in its approvals) shows in Home's
-    /// drill-in chat as an option card above the composer, and picking + Answer answers it.
+    /// An orchestrator's questions take the composer over (mockup "question UI v3"): picking an
+    /// option, Next, a multi-select step and ✓ answer them all and leave one "Answered" line.
     #[gpui_kit::test]
-    fn an_orchestrators_question_is_an_answerable_card_above_the_composer(cx: &mut gpui_kit::TestAppContext) {
-        use super::CodeView;
+    fn an_orchestrators_questions_take_over_the_composer(cx: &mut gpui_kit::TestAppContext) {
+        use super::{ANSWERED_PREFIX, CodeView};
         use crate::code::protocol::{Approval, Question, QuestionOption};
         use crate::code::session::CodeModel;
+        use crate::code::state::Item;
         use crate::model::AppState;
-        use gpui_kit::{AppContext, Modifiers, px};
+        use gpui_kit::{AppContext, Modifiers};
 
         cx.update(gpui_kit::init);
         let opt = |l: &str| QuestionOption { label: l.into(), description: String::new() };
@@ -5045,31 +5259,45 @@ mod tests {
             let model = cx.new(|_| {
                 let mut m = CodeModel::for_test(app.clone());
                 m.pane_id = crate::voice::task_pane("t2");
-                m.state.approvals = vec![Approval { id: "oq".into(), questions: vec![Question { header: "Export scope".into(), question: "What should Export include?".into(), options: vec![opt("Current filters"), opt("Whole report")], multi: false }], ..Default::default() }];
+                m.state.approvals = vec![Approval { id: "oq".into(), questions: vec![
+                    Question { header: "Export scope".into(), question: "What should Export include?".into(), options: vec![opt("Current filters (Recommended)"), opt("Whole report")], multi: false },
+                    Question { header: "Columns".into(), question: "Which columns?".into(), options: vec![opt("Date"), opt("Amount"), opt("Note")], multi: true },
+                ], ..Default::default() }];
                 m
             });
             CodeView::new(model, app, window, cx)
         });
-        for _ in 0..2 {
+        let draw = |vcx: &mut gpui_kit::VisualTestContext| {
             vcx.run_until_parked();
             vcx.update(|window, cx| {
                 let _ = window.draw(cx);
             });
-        }
-        let card = vcx.debug_bounds("cw-approval").expect("the question card is drawn");
+        };
+        draw(vcx);
+        draw(vcx);
+        assert!(vcx.debug_bounds("cw-approval").is_none(), "no card above the composer");
+        let panel = vcx.debug_bounds("cw-ask").expect("the questions are in the composer");
         let composer = vcx.debug_bounds("cw-composer-card").expect("composer drawn");
-        // Docked on the composer (the dock tucks it a few px into the composer's top edge).
-        assert!(card.top() < composer.top() && card.bottom() <= composer.top() + px(4.0), "the card sits above the composer: {card:?} vs {composer:?}");
-        let option = vcx.debug_bounds("cw-q-0-1").expect("its options are drawn");
-        vcx.simulate_click(option.center(), Modifiers::default());
-        vcx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        assert_eq!(vcx.read(|cx| view.read(cx).picks.get("oq").cloned()), Some(vec![vec![1]]));
-        let answer = vcx.debug_bounds("cw-answer").expect("Answer button drawn");
-        vcx.simulate_click(answer.center(), Modifiers::default());
+        assert!(panel.top() >= composer.top() && panel.bottom() <= composer.bottom(), "inside the composer: {panel:?} vs {composer:?}");
+        let click = |vcx: &mut gpui_kit::VisualTestContext, sel: &'static str| {
+            let at = vcx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel} drawn"));
+            vcx.simulate_click(at.center(), Modifiers::default());
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        click(vcx, "cw-q-0-1");
+        assert_eq!(vcx.read(|cx| view.read(cx).picks.get("oq").cloned()), Some(vec![vec![1], vec![]]));
+        click(vcx, "cw-answer");
+        // Step 2 is multi-select: both picks stay.
+        click(vcx, "cw-q-1-0");
+        click(vcx, "cw-q-1-2");
+        assert_eq!(vcx.read(|cx| view.read(cx).picks.get("oq").cloned()), Some(vec![vec![1], vec![0, 2]]));
+        click(vcx, "cw-answer");
         vcx.run_until_parked();
-        assert!(vcx.read(|cx| view.read(cx).model.read(cx).state.approvals.is_empty()), "answering clears the question");
+        assert!(vcx.read(|cx| view.read(cx).model.read(cx).state.approvals.is_empty()), "answering clears the questions");
+        let line = vcx.read(|cx| view.read(cx).model.read(cx).state.items.iter().rev().find_map(|i| match i { Item::Notice { text, .. } => Some(text.clone()), _ => None }));
+        assert_eq!(line.as_deref(), Some(format!("{ANSWERED_PREFIX}Answered 2 questions\nExport scope: Whole report · Columns: Date, Note").as_str()));
     }
 
     #[gpui_kit::test]

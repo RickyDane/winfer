@@ -498,8 +498,9 @@ impl CodeView {
                     this.send(Cmd::SetMode(mode), cx);
                     this.set_sheet(None, cx);
                 }))
-                .child(div().flex().flex_col().flex_1().child(mode.label()).child(dim(c, mode.hint())))
-                .when(mode == current, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent))));
+                // The mode's line icon, no tile (mockup mode picker); the selected row shows by its fill.
+                .child(super::code_pickers::mode_glyph(if mode == current { c.fg } else { c.muted }, mode, 15.0))
+                .child(div().flex().flex_col().flex_1().child(mode.label()).child(dim(c, mode.hint()))));
         }
         out.child(dim(c, "Shift+Tab cycles the mode.")).into_any_element()
     }
