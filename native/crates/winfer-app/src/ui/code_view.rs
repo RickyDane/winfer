@@ -978,8 +978,7 @@ impl CodeView {
         .detach();
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&model, |_, _, _: &CodeEvent, _| {}).detach();
-        // Top-aligned: a short chat starts under the header; a long one follows its tail.
-        let list = ListState::new(0, ListAlignment::Top, px(800.0));
+        let list = ListState::new(0, ListAlignment::Bottom, px(800.0));
         list.set_follow_mode(FollowMode::Tail);
         let me = cx.entity_id();
         cx.on_release(move |_, _| super::live_html::forget(me)).detach();
@@ -5397,7 +5396,7 @@ mod tests {
         docked(vcx);
         let transcript = vcx.debug_bounds("cw-transcript").expect("transcript");
         let first = vcx.debug_bounds("cw-row-0").expect("the setup row");
-        assert!(first.top() - transcript.top() < px(2.0), "at the top: {first:?} in {transcript:?}");
+        assert!(transcript.bottom() - first.bottom() < px(2.0), "messages start from the bottom: {first:?} in {transcript:?}");
         assert!(view.update(vcx, |v, _| matches!(v.rows.as_slice(), [DisplayRow::Setup { .. }])));
 
         // Failed and expanded it is taller; messages follow it.
