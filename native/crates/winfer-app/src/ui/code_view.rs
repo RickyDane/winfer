@@ -1757,6 +1757,17 @@ impl CodeView {
     #[allow(clippy::too_many_arguments)]
     fn sync_list(&mut self, items: &[Item], busy: bool, compact_tools: bool, now: u64, home: bool, turn_times: &HashMap<String, Option<u64>>, cards: Vec<super::root::thread_view::TurnCard>, setup: Option<&ThreadSetup>) {
         let mut rows = build_display_rows(items, busy, compact_tools);
+        // Once a thread has its first message it starts there: the setup and the notices from
+        // starting up are gone. Home's chat and a sub-agent's keep everything.
+        let first_user = (!home && self.sub.is_none()).then(|| items.iter().position(|i| matches!(i, Item::User { .. }))).flatten();
+        if let Some(first) = first_user {
+            rows.retain(|r| match r {
+                DisplayRow::Item(i) => *i >= first,
+                DisplayRow::WorkGroup { start, .. } => *start >= first,
+                DisplayRow::Report { items, .. } => items.first().is_none_or(|i| *i >= first),
+                _ => true,
+            });
+        }
         if home {
             rows = super::home_events::fold(items, rows);
             rows = super::home_events::place_changes(items, rows, &self.changes);
@@ -1767,7 +1778,8 @@ impl CodeView {
             rows = collapse_turns(items, rows, busy, turn_times, &self.flipped);
         }
         rows = place_sub_rows(items, rows, cards);
-        if let Some(setup) = setup {
+        // One still running or failed stays, it has buttons to act on.
+        if let Some(setup) = setup.filter(|s| first_user.is_none() || s.phase != winfer_core::setup::SetupPhase::Done) {
             rows.insert(0, DisplayRow::Setup { sig: setup_signature(setup) });
         }
         if items.len() != self.seen_items {
@@ -5412,6 +5424,20 @@ mod tests {
         let first = vcx.debug_bounds("cw-row-0").expect("the setup row");
         assert!(transcript.bottom() - first.bottom() < px(2.0), "messages start from the bottom: {first:?} in {transcript:?}");
         assert!(view.update(vcx, |v, _| matches!(v.rows.as_slice(), [DisplayRow::Setup { .. }])));
+
+        // The first message takes the finished setup and the start-up notices with it.
+        view.update(vcx, |v, cx| v.model.update(cx, |m, cx| {
+            m.state.items.push(Item::Text { key: "n".into(), text: "Starting up".into(), streaming: false });
+            m.state.items.push(Item::User { key: "u".into(), text: "hi".into(), at: 1, images: vec![] });
+            cx.notify();
+        }));
+        draw(vcx);
+        assert!(view.update(vcx, |v, _| matches!(v.rows.as_slice(), [DisplayRow::Item(1)])));
+        view.update(vcx, |v, cx| v.model.update(cx, |m, cx| {
+            m.state.items.clear();
+            cx.notify();
+        }));
+        draw(vcx);
 
         // /clear takes the finished setup with it.
         view.update(vcx, |v, cx| v.model.update(cx, |m, cx| {
