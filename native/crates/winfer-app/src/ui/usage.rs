@@ -1,8 +1,9 @@
 //! Plan usage: live numbers, title-bar rings, and the agent tools `usage_status` and
 //! `wait_for_usage_reset` (port of `features/usage/usage.ts`, `agentUsage.ts`, `accounts.ts`).
 
-use crate::theme::{R_LG, T_SM, T_XS};
+use crate::theme::{H_TITLEBAR, ICON_SM, ICON_XS, R_LG, R_MD, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_SM, T_XS};
 use super::*;
+use crate::ui::kit;
 
 use winfer_backend::{accounts, usage};
 pub use winfer_core::usage::*;
@@ -135,6 +136,48 @@ pub(super) fn popover_window_view(w: &UsageWindow, snapshot: &Snapshot, multi: b
         None => None,
     };
     PopoverWindowView { left: Some(left), subtitle, subtitle_warning: false }
+}
+
+/// "5-hour" → "5h", "Weekly" → "Week": the label column of the compact limit rows.
+pub(super) fn short_window_label(label: &str) -> String {
+    match label {
+        "5-hour" => "5h".into(),
+        other => other.replace("Weekly", "Week"),
+    }
+}
+
+/// A reset's "when" in a word or two: the time today, the weekday within the week, else the date.
+pub(super) fn reset_short(ms: f64, now: f64) -> String {
+    let (tm, today) = (local_tm(ms), local_tm(now));
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    if tm.tm_year == today.tm_year && tm.tm_yday == today.tm_yday {
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    } else if (ms - now).abs() < 6.0 * 24.0 * 3_600_000.0 {
+        DAYS[tm.tm_wday as usize % 7].to_string()
+    } else {
+        format!("{} {}", MONTHS[tm.tm_mon as usize % 12], tm.tm_mday)
+    }
+}
+
+/// The fill of a compact limit bar (which shows what's used): quiet until it runs low.
+pub(super) fn bar_tone(left: f64, c: &Colors) -> Hsla {
+    if left <= 0.5 { c.danger } else if left < 20.0 { c.warning } else { c.muted }
+}
+
+/// One compact limit row (popup, and the page's Bars view): label, a bar of what's used, "34% left"
+/// (or "Limit" at 0, "—" when the reading can't be trusted) and when it resets.
+pub(super) fn limit_row(c: &Colors, label: &str, left: Option<f64>, reset: String, label_w: Pixels, pct_w: Pixels, reset_w: Pixels) -> Div {
+    let (pct, pct_color, tone, used) = match left {
+        Some(l) if l <= 0.5 => ("Limit".to_string(), c.danger, c.danger, 1.0),
+        Some(l) => (format!("{:.0}% left", l.round()), c.muted, bar_tone(l, c), ((100.0 - l) / 100.0).clamp(0.0, 1.0) as f32),
+        None => ("—".to_string(), c.warning, c.warning, 0.0),
+    };
+    div().flex().items_center().gap(SP_3).h(px(16.0)).text_size(T_XS)
+        .child(div().w(label_w).flex_shrink_0().truncate().text_color(c.subtle).child(label.to_string()))
+        .child(div().flex_1().min_w_0().h(px(4.0)).rounded_full().bg(c.active).overflow_hidden().child(div().h_full().rounded_full().bg(tone).w(relative(used))))
+        .child(div().w(pct_w).flex_shrink_0().text_right().text_color(pct_color).child(pct))
+        .child(div().w(reset_w).flex_shrink_0().text_right().truncate().text_color(if left.is_none() { c.warning } else { c.subtle }).child(reset))
 }
 
 /// Usage meter color that shifts smoothly from `success` → `warning` → `danger` as quota runs low:
@@ -873,6 +916,69 @@ impl Root {
         shown.then_some(card)
     }
 
+    /// One account's limits for the compact popup: its number in front when the agent has several,
+    /// a bar per window, and the account's email small and dimmer underneath.
+    fn popup_account(&self, num: Option<usize>, key: &str, account: Option<&Account>, now: f64, c: &Colors) -> Div {
+        const LABEL_W: Pixels = px(36.0);
+        let snapshot = self.usage.snapshots.get(key).filter(|s| !s.windows.is_empty());
+        let poll = self.usage.poll.get(key);
+        let unusable = self.usage.snapshots.get(key).is_some_and(|s| is_snapshot_unusable(s, poll, now));
+        let note = |text: String, color: Hsla| div().text_size(T_XS).text_color(color).child(text);
+        let mut rows = div().flex().flex_col().gap(SP_1);
+        if account.is_some_and(|a| !a.signed_in) {
+            rows = rows.child(note("not signed in".into(), c.warning));
+        } else if unusable {
+            rows = rows.child(note("Previous reading expired — refresh to update".into(), c.warning));
+        } else if let Some(snap) = snapshot {
+            for (group, items) in group_windows(&snap.windows) {
+                if let Some(g) = group {
+                    rows = rows.child(div().pt(SP_2).text_size(T_XS).text_color(c.subtle).child(g.to_string()));
+                }
+                for (label, w) in items {
+                    let view = popover_window_view(w, snap, false, poll.is_some_and(|p| p.last_error.is_some()), now);
+                    let reset = match w.resets_at {
+                        _ if view.left.is_none() => "refresh".to_string(),
+                        Some(r) if r > now => reset_short(r, now),
+                        Some(_) => "reset".to_string(),
+                        None => String::new(),
+                    };
+                    let tip = view.subtitle.clone();
+                    let id = SharedString::from(format!("usage-win-{key}-{}", w.kind));
+                    let row = limit_row(c, &short_window_label(label), view.left, reset, LABEL_W, px(54.0), px(44.0));
+                    rows = rows.child(match tip {
+                        Some(t) => div().id(id).tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(t.clone()).build(window, cx)).child(row).into_any_element(),
+                        None => row.into_any_element(),
+                    });
+                }
+            }
+            for w in &snap.windows {
+                if let Some(out) = runs_out_at(key, w, &self.usage.samples, now) {
+                    rows = rows.child(div().flex().items_center().gap_1p5().pt(SP_2).text_size(T_XS).text_color(c.warning)
+                        .child(Icon::new(IconName::TriangleAlert).size(ICON_XS))
+                        .child(format!("{} runs out in {} at this pace", short_window_label(&w.label), duration(out - now))));
+                }
+            }
+            if let Some(kind) = poll.and_then(|p| p.error_kind) {
+                let tip = poll.and_then(|p| p.last_error.clone());
+                rows = rows.child(div().id(SharedString::from(format!("usage-acct-err-{key}"))).pt(SP_2).text_size(T_XS).text_color(c.warning)
+                    .when_some(tip, |d, t| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(t.clone()).build(window, cx)))
+                    .child(error_short_label(kind)));
+            }
+        } else if self.usage.in_flight.contains(key) {
+            rows = rows.child(note("refreshing…".into(), c.subtle));
+        } else if let Some(kind) = poll.and_then(|p| p.error_kind) {
+            rows = rows.child(note(error_short_label(kind).into(), c.warning));
+        } else {
+            rows = rows.child(note("no reading".into(), c.subtle));
+        }
+        let identity = account.map(|a| a.email.clone().unwrap_or_else(|| a.label.clone()));
+        div().flex().items_start().gap(SP_3)
+            .when_some(num, |d, n| d.child(div().w(SP_7).flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(n.to_string())))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(SP_1)
+                .child(rows)
+                .when_some(identity, |d, e| d.child(div().truncate().pl(LABEL_W + SP_3).text_size(T_XS).text_color(c.subtle).opacity(0.8).child(e))))
+    }
+
     pub(super) fn render_usage_popover(&self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         let provider = self.usage.popover.clone()?;
         let c = *c;
@@ -881,76 +987,41 @@ impl Root {
         let pkeys = pool_keys(&provider, &self.usage.accounts);
         let single_poll = (pkeys.len() == 1).then(|| self.usage.poll.get(&pkeys[0])).flatten();
         let errors = self.usage.provider_poll_errors(&provider);
-        // Several accounts count toward the agent's limits: the bars are their average.
+        // Several accounts count toward the agent's limits: the age is that of the oldest reading.
         let active_snapshot = pooled(&provider, &self.usage.snapshots, &self.usage.accounts, now)
             .filter(|(s, multi)| *multi || !is_snapshot_unusable(s, single_poll, now));
         let expired_at = active_snapshot.is_none().then(|| {
             pkeys.iter().filter_map(|k| self.usage.snapshots.get(k)).filter(|s| !s.windows.is_empty()).map(|s| s.at).reduce(f64::min)
         }).flatten();
-        let mut list = div().flex().flex_col().gap_2p5();
+        let mut body = div().flex().flex_col().gap(SP_5).px(SP_6).py(SP_5);
         for err in &errors {
             let heading = match &err.account_label {
                 Some(acct) => format!("{acct} · {}", error_heading(err.kind)),
                 None => error_heading(err.kind).to_string(),
             };
-            list = list.child(
-                div().flex().flex_col().gap_1().rounded_lg().border_1().border_color(Hsla { a: 0.3, ..c.warning }).bg(Hsla { a: 0.1, ..c.warning }).px_3().py_2()
-                    .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.warning)
-                        .child(Icon::new(IconName::TriangleAlert).size(px(12.0)))
+            body = body.child(
+                div().flex().flex_col().gap_1().rounded(R_MD).border_1().border_color(Hsla { a: 0.3, ..c.warning }).bg(Hsla { a: 0.1, ..c.warning }).px_3().py_2()
+                    .child(div().flex().items_center().gap_1p5().text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.warning)
+                        .child(Icon::new(IconName::TriangleAlert).size(ICON_XS))
                         .child(heading))
                     .child(div().text_size(T_XS).text_color(c.muted).child(err.message.clone())),
             );
         }
-        if let Some((snapshot, multi)) = &active_snapshot {
-            let multi = *multi;
-            for (group_title, items) in group_windows(&snapshot.windows) {
-                let mut card = div().flex().flex_col().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_3();
-                if let Some(title) = group_title {
-                    card = card.child(div().pb_2().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()));
-                }
-                for (idx, (label, w)) in items.into_iter().enumerate() {
-                    if idx > 0 {
-                        card = card.child(div().my_2p5().h(px(1.0)).w_full().bg(c.border));
-                    }
-                    let view = popover_window_view(w, snapshot, multi, !errors.is_empty(), now);
-                    let subtitle_color = if view.subtitle_warning { c.warning } else { c.subtle };
-                    // Only warn when the pace runs it out before it resets.
-                    let out = view.left.and_then(|_| {
-                        pooled_runs_out_at(&provider, &w.kind, &self.usage.snapshots, &self.usage.accounts, &self.usage.samples, now)
-                            .filter(|o| w.resets_at.is_none_or(|r| *o < r))
-                            .map(|o| format!("Runs out in {} at this pace", duration(o - now)))
-                    });
-                    let header_row = match view.left {
-                        Some(left) => {
-                            let color = level_color(left, &c);
-                            div().flex().items_baseline().gap_2()
-                                .child(div().flex_1().min_w_0().truncate().text_size(T_SM).text_color(c.muted).child(label.to_string()))
-                                .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(format!("{left:.0}%")))
-                                .child(div().text_size(T_XS).text_color(c.subtle).child("left"))
-                        }
-                        None => div().flex().items_baseline().gap_2()
-                            .child(div().flex_1().min_w_0().truncate().text_size(T_SM).text_color(c.muted).child(label.to_string()))
-                            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.warning).child("—")),
-                    };
-                    let bar = match view.left {
-                        Some(left) => {
-                            let color = level_color(left, &c);
-                            div().h(px(4.0)).w_full().rounded_full().bg(c.active)
-                                .child(div().h_full().rounded_full().bg(color).w(relative((left / 100.0).clamp(0.0, 1.0) as f32)))
-                        }
-                        None => div().h(px(4.0)).w_full().rounded_full().bg(c.active),
-                    };
-                    card = card.child(
-                        div().flex().flex_col().gap_1p5()
-                            .child(header_row)
-                            .child(bar)
-                            .when_some(view.subtitle, |d, t| d.child(div().text_size(T_XS).text_color(subtitle_color).child(t)))
-                            .when_some(out, |d, t| d.child(div().flex().items_center().gap_1p5().mt_0p5().rounded_md().bg(Hsla { a: 0.1, ..c.warning }).px_2().py_1().text_size(T_XS).text_color(c.warning)
-                                .child(Icon::new(IconName::TriangleAlert).size(px(11.0))).child(t))),
-                    );
-                }
-                list = list.child(card);
+        let accounts: Vec<&Account> = self.usage.accounts.iter().filter(|a| a.provider == provider).collect();
+        if accounts.len() > 1 {
+            let available = accounts.iter().filter(|a| {
+                let key = usage_key(&a.id);
+                a.signed_in && self.usage.snapshots.get(&key).is_some_and(|s| !is_snapshot_unusable(s, self.usage.poll.get(&key), now) && overall_left(Some(s), now).is_none_or(|l| l > 0.0))
+            }).count();
+            body = body.child(div().flex().items_center().text_size(T_XS).text_color(c.subtle)
+                .child(format!("{} accounts", accounts.len())).child(div().flex_1()).child(format!("{available} of {} available", accounts.len())));
+            let mut list = div().flex().flex_col().gap(SP_5);
+            for (i, a) in accounts.into_iter().enumerate() {
+                list = list.child(self.popup_account(Some(i + 1), &usage_key(&a.id), Some(a), now, &c));
             }
+            body = body.child(list);
+        } else if active_snapshot.is_some() {
+            body = body.child(self.popup_account(None, &pkeys[0], accounts.first().copied(), now, &c));
         } else if errors.is_empty() {
             let msg = if self.usage.is_refreshing() {
                 "Refreshing usage limits…".to_string()
@@ -959,102 +1030,39 @@ impl Root {
             } else {
                 "No current usage reading. Click Refresh to check.".to_string()
             };
-            list = list.child(div().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_3().text_size(px(11.5)).text_color(c.muted).child(msg));
-        }
-        let accounts: Vec<&Account> = self.usage.accounts.iter().filter(|a| a.provider == provider).collect();
-        if accounts.len() > 1 {
-            let mut rows = div().flex().flex_col().gap_2().pt_1()
-                .child(div().text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("ACCOUNTS"));
-            for a in accounts {
-                let key = usage_key(&a.id);
-                let snapshot = self.usage.snapshots.get(&key);
-                let poll_state = self.usage.poll.get(&key);
-                let unusable = snapshot.is_some_and(|s| is_snapshot_unusable(s, poll_state, now));
-                let left = (!unusable).then(|| overall_left(snapshot, now)).flatten();
-                let busy_acct = self.usage.in_flight.contains(&key);
-                let color = left.map_or(if poll_state.and_then(|p| p.error_kind).is_some() || unusable { c.warning } else { c.subtle }, |l| level_color(l, &c));
-                let (status_text, status_color, status_tip) = if !a.signed_in {
-                    ("not signed in".to_string(), c.warning, None)
-                } else if let Some(l) = left {
-                    if let Some(kind) = poll_state.and_then(|p| p.error_kind) {
-                        (format!("{:.0}% · {}", l.round(), error_short_label(kind)), c.warning, poll_state.and_then(|p| p.last_error.clone()))
-                    } else {
-                        (format!("{:.0}% left", l.round()), c.subtle, None)
-                    }
-                } else if busy_acct {
-                    ("refreshing…".to_string(), c.subtle, None)
-                } else if let Some(kind) = poll_state.and_then(|p| p.error_kind) {
-                    (error_short_label(kind).to_string(), c.warning, poll_state.and_then(|p| p.last_error.clone()))
-                } else if unusable {
-                    ("expired".to_string(), c.warning, None)
-                } else {
-                    ("no reading".to_string(), c.subtle, None)
-                };
-                let status_el = div()
-                    .id(SharedString::from(format!("usage-acct-status-{}", a.id)))
-                    .flex_shrink_0()
-                    .text_size(T_XS)
-                    .text_color(status_color)
-                    .when_some(status_tip, |d, tip| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)))
-                    .child(status_text);
-                let mut card = div().flex().flex_col().gap_1().rounded_lg().border_1().border_color(c.edge).bg(c.panel).p_2p5()
-                    .child(div().flex().items_center().gap_2()
-                        .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(color))
-                        .child(div().flex().flex_1().min_w_0().flex_col()
-                            .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(a.label.clone()))
-                            .when_some(a.email.clone(), |d, e| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(e))))
-                        .child(status_el));
-                if unusable {
-                    card = card.child(div().pl(px(14.0)).text_size(px(10.5)).text_color(c.warning).child("Previous reading expired — refresh to update"));
-                } else if let Some(snap) = snapshot {
-                    // Every window of the account (5-hour, weekly, …) with when it resets.
-                    for w in &snap.windows {
-                        let unverified = is_window_unverified_reset(w, snap, poll_state, now);
-                        let (wl, wc, pct_text, reset, reset_color) = if unverified {
-                            (0.0, c.warning, "—".to_string(), "reset — refresh to update".to_string(), c.warning)
-                        } else {
-                            let wl = left_now(w, now);
-                            let wc = level_color(wl, &c);
-                            let reset = match w.resets_at {
-                                Some(r) if r > now => format!("resets {}", at_text(r, now)),
-                                Some(_) => "reset — awaiting refresh".to_string(),
-                                None => String::new(),
-                            };
-                            (wl, wc, format!("{wl:.0}% left"), reset, c.subtle)
-                        };
-                        card = card.child(div().flex().flex_col().pl(px(14.0)).text_size(T_XS)
-                            .child(div().flex().items_baseline().gap_2()
-                                .child(div().w(px(46.0)).flex_shrink_0().truncate().text_color(c.muted).child(w.label.clone()))
-                                .child(div().flex_1().h(px(3.0)).rounded_full().bg(c.active)
-                                    .when(!unverified, |d| d.child(div().h_full().rounded_full().bg(wc).w(relative((wl / 100.0).clamp(0.0, 1.0) as f32)))))
-                                .child(div().w(px(62.0)).flex_shrink_0().text_right().font_family(crate::fonts::mono(cx)).text_color(wc).child(pct_text)))
-                            .when(!reset.is_empty(), |d| d.child(div().pl(px(54.0)).text_size(px(10.5)).text_color(reset_color).child(reset))));
-                    }
-                }
-                rows = rows.child(card);
-            }
-            list = list.child(rows);
+            body = body.child(div().text_size(T_SM).text_color(c.muted).child(msg));
         }
         let keys = group_limit_keys(&self.usage.snapshots, &self.usage.accounts).into_iter().find(|(p, _)| *p == provider).map(|(_, keys)| keys).unwrap_or_default();
         if let Some(resets) = self.render_banked_resets(&provider, &keys, false, c, cx) {
-            list = list.child(resets);
+            body = body.child(resets);
         }
         let age_meta = active_snapshot
             .as_ref()
             .map(|(s, _)| snapshot_age_label(s.at, now))
             .or_else(|| expired_at.map(|at| (format!("Expired · {} ago", duration((now - at).max(60_000.0))), true)));
         let busy = self.usage.is_refreshing();
-        let refresh = div().id("usage-refresh").flex().items_center().gap_1p5().h(px(26.0)).px_2().rounded_md().text_size(px(11.5)).text_color(c.muted)
-            .when(!busy, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).on_click(cx.listener(|this, _, _, cx| this.refresh_usage_manual(cx))))
+        let refresh = kit::icon_button(c, "usage-refresh", true)
             .when(busy, |d| d.opacity(0.6))
-            .child(Icon::new(IconName::RefreshCw).size(px(12.0)).with_animation("usage-refresh-spin", Animation::new(Duration::from_millis(900)).repeat(), move |i, t| if busy { i.transform(Transformation::rotate(percentage(t))) } else { i }))
-            .child(if busy { "Refreshing…" } else { "Refresh" });
-        let settings = div().id("usage-settings").flex().items_center().gap_1p5().pt_2().text_size(T_SM).text_color(c.accent).cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.usage.popover = None;
-                this.execute(super::commands::Command::Settings(Some("usage".into())), window, cx);
-            }))
-            .child("Usage & limits settings").child(Icon::new(IconName::ArrowRight).size(px(12.0)));
+            .when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.refresh_usage_manual(cx))))
+            .tooltip(kit::tip("Refresh"))
+            .child(Icon::new(IconName::RefreshCw).size(ICON_SM).with_animation("usage-refresh-spin", Animation::new(Duration::from_millis(900)).repeat(), move |i, t| if busy { i.transform(Transformation::rotate(percentage(t))) } else { i }));
+        let header = div().flex().items_center().gap(SP_4).h(H_TITLEBAR).flex_shrink_0().pl(SP_6).pr(SP_4).border_b_1().border_color(c.border)
+            .child(crate::ui::code_pickers::mark(c, &provider, 14.0, 1.0))
+            .child(div().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("{name} usage")))
+            .child(div().flex_1())
+            .when_some(age_meta, |d, (text, stale)| {
+                d.child(div().flex().items_center().gap_1().text_size(T_XS).text_color(if stale { c.warning } else { c.subtle })
+                    .when(stale, |d| d.child(Icon::new(IconName::Clock).size(ICON_XS)))
+                    .child(text))
+            })
+            .child(refresh);
+        let footer = div().flex().items_center().justify_end().h(H_TITLEBAR).flex_shrink_0().px(SP_4).border_t_1().border_color(c.border)
+            .child(kit::button(c, "usage-settings", kit::Look::Line)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.usage.popover = None;
+                    this.execute(super::commands::Command::Settings(Some("usage".into())), window, cx);
+                }))
+                .child("Usage & limits").child(Icon::new(IconName::ArrowRight).size(ICON_XS)));
         Some(
             div().id("usage-backdrop").absolute().size_full().occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -1062,20 +1070,11 @@ impl Root {
                     cx.notify();
                 }))
                 .child(
-                    div().id("usage-popover").absolute().top(px(40.0)).right(px(120.0)).w(px(340.0)).max_h(relative(0.94)).overflow_y_scroll().flex().flex_col().gap_3().rounded(R_LG).border_1().border_color(c.edge).bg(c.raised).shadow_2xl().p_4()
+                    div().id("usage-popover").absolute().top(px(40.0)).right(px(120.0)).w(px(360.0)).max_h(relative(0.94)).flex().flex_col().overflow_hidden().rounded(R_LG).border_1().border_color(c.border_strong).bg(c.float).shadow_2xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().flex().items_center().gap_2()
-                            .child(div().size(px(26.0)).flex().items_center().justify_center().rounded_lg().bg(c.hover).child(crate::ui::code_pickers::mark(c, &provider, 14.0, 1.0)))
-                            .child(div().flex_1().min_w_0().flex().flex_col()
-                                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("{name} usage")))
-                                .when_some(age_meta, |d, (text, stale)| {
-                                    d.child(div().flex().items_center().gap_1().text_size(px(10.5)).text_color(if stale { c.warning } else { c.subtle })
-                                        .when(stale, |d| d.child(Icon::new(IconName::Clock).size(px(10.5))))
-                                        .child(text))
-                                }))
-                            .child(refresh))
-                        .child(list)
-                        .child(settings),
+                        .child(header)
+                        .child(div().id("usage-popover-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+                        .child(footer),
                 )
                 .into_any_element(),
         )
@@ -1095,7 +1094,21 @@ impl Root {
         let account = |id: &str, label: &str, email: Option<&str>| Account { id: id.into(), provider: "claude".into(), label: label.into(), enabled: true, signed_in: true, email: email.map(str::to_string), exhausted_until: None, dir: String::new() };
         self.usage.accounts = vec![account("a1", "Default", Some("dane@example.com")), account("a2", "Account 2", Some("work@example.org")), account("a3", "Account 3", None)];
         for (id, session, week) in [("a1", 100.0, 41.0), ("a2", 99.0, 12.0), ("a3", 35.0, 60.0)] {
-            self.usage.snapshots.insert(usage_key(id), Snapshot { provider: "claude".into(), windows: vec![window("session", "5-hour", session, 6.3), window("week", "Weekly", week, 70.0)], at: now, reset_credits: None, resets: Vec::new() });
+            self.usage.snapshots.insert(usage_key(id), Snapshot { provider: "claude".into(), windows: vec![window("session", "5-hour", session, 6.3), window("week", "Weekly", week, 70.0)], at: now, reset_credits: None, resets: Vec::new() });            let snapshot = Snapshot { provider: "claude".into(), windows: vec![window("session", "5-hour", session, 6.3), window("week", "Weekly", week, 70.0)], at: now, reset_credits: None, resets: Vec::new() };
+            // History for the first and last account only: the second shows how a missing one reads.
+            if id != "a2" {
+                let key = usage_key(id);
+                let used = session;
+                let series: Vec<(f64, f64)> = (0..12).map(|i| (now - (12 - i) as f64 * 600_000.0, used * (i as f64 / 12.0).powf(1.5))).collect();
+                self.usage.samples.insert(window_key(&key, &snapshot.windows[0]), series);
+            }
+            self.usage.snapshots.insert(usage_key(id), snapshot);
+        }
+        // `WINFER_NATIVE_USAGE_DEMO=bars|spend`: the Limits tab's Bars view, or the Spend tab.
+        match std::env::var("WINFER_NATIVE_USAGE_DEMO").as_deref() {
+            Ok("bars") => self.set_rest("usagePage", "limitsChart", serde_json::Value::String("bars".into()), cx),
+            Ok("spend") => self.set_rest("usagePage", "tab", serde_json::Value::String("spend".into()), cx),
+            _ => {}
         }
         self.usage.popover = Some("claude".into());
         cx.notify();

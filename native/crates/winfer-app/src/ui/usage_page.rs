@@ -2,7 +2,9 @@
 //! `history.ts`, `toolStats.ts` and the Limits list in `UsageMeter.tsx`): token use and API cost
 //! over time, per model and per task; the plan limits; the agents' tool calls.
 
-use crate::theme::{T_SM, T_XS};
+use crate::theme::{ICON_XS, SP_1, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
+use crate::ui::kit;
+use super::usage::{limit_row, reset_short, short_window_label};
 use super::dialogs::relative_time;
 use super::orchestration::{format_cost, format_tokens};
 use winfer_core::usage::*;
@@ -120,6 +122,8 @@ pub(super) struct UsagePage {
     remote: HashMap<String, RemoteUsage>,
     /// The `usage.get` whose answer is awaited.
     remote_pending: Option<String>,
+    /// Agents whose accounts are folded under their consolidated row on the Limits tab.
+    folded: std::collections::HashSet<String>,
 }
 
 /// A paired server's readings and token history, shown in place of this machine's.
@@ -350,6 +354,7 @@ impl Root {
                 this.save("range", r.id(), cx);
             })
         });
+        let providers = (tab != "tools").then(|| self.provider_filter(c, cx)).flatten();
         let refresh = div().id("usage-refresh").size(px(28.0)).flex().items_center().justify_center().rounded_md().text_color(c.subtle).cursor_pointer()
             .hover(move |d| d.bg(c.hover).text_color(c.fg))
             .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
@@ -372,7 +377,7 @@ impl Root {
             .child(Icon::new(IconName::RefreshCw).size(px(14.0)));
         self.page_tab_bar("usage", tab, tabs, c, cx)
             .child(div().flex_1())
-            .child(div().h(px(38.0)).flex().items_center().gap_2().children(self.usage_machine_picker(c, cx)).children(range).child(div().text_size(px(11.5)).text_color(c.subtle).child(age)).child(refresh))
+            .child(div().h(px(38.0)).flex().items_center().gap_2().children(self.usage_machine_picker(c, cx)).children(providers).children(range).child(div().text_size(px(11.5)).text_color(c.subtle).child(age)).child(refresh))
     }
 
     /// Settings → Usage & limits: the open tab (the tab bar is [`Root::usage_tabs`]).
@@ -400,7 +405,7 @@ impl Root {
     }
 
     fn history_tab(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        use super::settings_kit::{alpha, mini_switch, panel, section};
+        use super::settings_kit::{mini_switch, panel, section};
         if self.usage_page.machine.is_none() && self.usage_page.rows.is_none() && !self.usage_page.loading && self.usage_page.error.is_none() {
             self.load_usage_history(cx);
         }
@@ -424,9 +429,13 @@ impl Root {
         if let Some(e) = &self.usage_page.error {
             page = page.child(super::settings_kit::banner(c.danger, IconName::CircleAlert, e.clone()));
         }
-        let Some(rows) = self.usage_page.rows.clone() else {
+        let Some(mut rows) = self.usage_page.rows.clone() else {
             return page.child(div().text_xs().text_color(c.subtle).child("Reading usage from the agents' logs…"));
         };
+        let only = self.usage_provider(cx);
+        if only != "all" && self.usage_providers().contains(&only) {
+            rows.retain(|r| r["provider"].as_str() == Some(only.as_str()));
+        }
         let now = now_ms();
         let bars = to_bars(&rows, range, now);
         let models = model_totals(&rows, bars[0].start);
@@ -469,12 +478,12 @@ impl Root {
         } else {
             let head = |t: &'static str, right: bool| div().flex_1().when(right, |d| d.text_right()).child(t);
             let mut table = panel(c).overflow_hidden().text_size(T_SM)
-                .child(div().flex().px_3p5().py_2().bg(alpha(c.app, 0.5)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
-                    .child(head("MODEL", false).flex_grow(2.0)).child(head("INPUT", true)).child(head("OUTPUT", true)).child(head("CACHE READ", true)).child(head("CACHE WRITE", true)).child(head("COST", true)));
+                .child(div().flex().items_center().h(px(36.0)).px_3p5().text_size(T_XS).text_color(c.subtle)
+                    .child(head("Model", false).flex_grow(2.0)).child(head("Input", true)).child(head("Output", true)).child(head("Cache read", true)).child(head("Cache write", true)).child(head("Cost", true)));
             for m in &models {
                 let cell = |v: String| div().flex_1().text_right().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).child(v);
                 let tip = format!("{} · {}", series_name(&m.provider), m.model);
-                table = table.child(div().flex().items_center().px_3p5().py_2().border_t_1().border_color(c.border)
+                table = table.child(div().flex().items_center().h(px(38.0)).px_3p5().border_t_1().border_color(c.border)
                     .child(div().id(SharedString::from(format!("model-{}-{}", m.provider, m.model))).flex_1().flex_grow(2.0).min_w_0().flex().items_center().gap_2()
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .child(div().size_2().flex_shrink_0().rounded_sm().bg(series_color(&m.provider, &c)))
@@ -643,177 +652,139 @@ impl Root {
                 .child(if all { "Show fewer".to_string() } else { format!("Show all {}", rows.len()) })))))
     }
 
+    /// The provider filter's choice ("all" or an agent id), kept across launches.
+    fn usage_provider(&self, cx: &App) -> String {
+        self.saved("provider", cx).unwrap_or_else(|| "all".into())
+    }
+
+    /// The agents there's something to show for (limits or spend), in chart order.
+    fn usage_providers(&self) -> Vec<String> {
+        let mut out: Vec<String> = group_limit_keys(&self.usage.snapshots, &self.usage.accounts).into_iter().map(|(p, _)| p).collect();
+        for p in self.usage_page.rows.iter().flatten().filter_map(|r| r["provider"].as_str()) {
+            if !out.iter().any(|o| o == p) {
+                out.push(p.to_string());
+            }
+        }
+        out.sort_by_key(|p| SERIES.iter().position(|s| s == p).unwrap_or(usize::MAX));
+        out
+    }
+
+    /// "All" and one icon per agent (tooltip: its name): narrows Limits and Spend to that agent.
+    fn provider_filter(&self, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
+        let providers = self.usage_providers();
+        if providers.len() < 2 {
+            return None;
+        }
+        let current = Some(self.usage_provider(cx)).filter(|p| providers.contains(p)).unwrap_or_else(|| "all".into());
+        let pick = |id: String| cx.listener(move |this, _, _, cx| this.save("provider", &id, cx));
+        let mut bar = kit::segmented(c).child(kit::segment(c, "usage-provider-all", current == "all").child("All").on_click(pick("all".into())));
+        for p in providers {
+            let on = current == p;
+            let name = self.state.read(cx).provider_name(&p);
+            bar = bar.child(kit::segment(c, SharedString::from(format!("usage-provider-{p}")), on).tooltip(kit::tip(name)).on_click(pick(p.clone()))
+                .child(crate::ui::code_pickers::mark(c, &p, 14.0, if on { 1.0 } else { 0.65 })));
+        }
+        Some(bar)
+    }
+
+    /// An agent's colour in the charts: its brand's, the foreground where the brand is white or unknown.
+    fn provider_tone(provider: &str, c: &Colors) -> Hsla {
+        match provider {
+            "claude" => theme::hex(theme::brand::CLAUDE),
+            "agy" => theme::hex(theme::brand::GEMINI),
+            "opencode" => theme::hex(theme::brand::OPENCODE),
+            _ => c.fg,
+        }
+    }
+
     fn limits_tab(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        use super::settings_kit::{badge, empty_state, intro, panel};
-        use super::settings_more::agent_mark;
-        let kind = self.saved("limitsChart", cx).unwrap_or_else(|| "line".into());
-        let line = kind == "line";
-        let toggle = self.seg_control("limits-kind", vec![(true, "Line"), (false, "Bars")], line, c, cx, |this, line, cx| this.save("limitsChart", if line { "line" } else { "bars" }, cx));
+        use super::settings_kit::{empty_state, panel};
+        let line = self.saved("limitsChart", cx).as_deref() != Some("bars");
+        let filter = self.usage_provider(cx);
         let now = now_ms();
-        let mono = crate::fonts::mono(cx);
-        let mut page = div().flex().flex_col().gap_5()
-            .child(intro(c, "What's left of each plan's limits, like the rings in the title bar. Dashed lines project the current pace to the reset.", Some(toggle.into_any_element())));
-        let providers = group_limit_keys(&self.usage.snapshots, &self.usage.accounts);
+        let view = kit::segmented(c)
+            .child(kit::segment(c, "limits-lines", line).child("Lines").on_click(cx.listener(|this, _, _, cx| this.save("limitsChart", "line", cx))))
+            .child(kit::segment(c, "limits-bars", !line).child("Bars").on_click(cx.listener(|this, _, _, cx| this.save("limitsChart", "bars", cx))));
+        let info = "What's left of each plan's limits, like the rings in the title bar. With several accounts the first row is their average (each account counts as 100%); the numbered rows are the accounts. Dashed lines project the current pace to the reset.";
+        let mut page = div().flex().flex_col().gap_3()
+            .child(div().flex().items_center().gap_2().mx(px(2.0)).text_size(T_XS).text_color(c.subtle)
+                .child("Limits")
+                .child(div().id("limits-info").hover(move |d| d.text_color(c.fg)).tooltip(kit::tip(info)).child(Icon::new(IconName::Info).size(ICON_XS)))
+                .child(div().flex_1())
+                .child(view));
+        let mut providers = group_limit_keys(&self.usage.snapshots, &self.usage.accounts);
+        providers.retain(|(p, _)| filter == "all" || *p == filter);
         if providers.is_empty() {
             page = page.child(panel(c).child(empty_state(c, IconName::Gauge, "No usage reported yet. Refresh to check your signed-in accounts.")));
-        } else {
-            let render_age = |at: f64| {
-                let age = now - at;
-                let stale = age > 600_000.0;
-                let age_text = format!("{}{}", if stale { "Stale · " } else { "" }, if age < 120_000.0 { "just now".to_string() } else { format!("{} ago", duration(age)) });
-                div().flex().items_center().gap_1().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(if stale { c.warning } else { c.subtle })
-                    .when(stale, |d| d.child(Icon::new(IconName::Clock).size(px(12.0))))
-                    .child(age_text)
+        }
+        for (provider, keys) in providers {
+            let name = self.state.read(cx).provider_name(&provider);
+            let multi = keys.len() > 1;
+            let folded = multi && self.usage_page.folded.contains(&provider);
+            // One account: its own windows. Several: each window's average over the accounts (as
+            // `pooled` does for the rings), resetting with the first account's reset.
+            let agg = if multi { pooled_snapshot(&provider, &keys, &self.usage.snapshots, now) } else { self.usage.snapshots[&keys[0]].clone() };
+            let flat = flat_windows(&agg.windows);
+            let available = keys.iter().filter(|k| self.usage.snapshots.get(*k).is_some_and(|s| s.windows.iter().all(|w| left_now(w, now) > 0.5))).count();
+            let sub = if multi {
+                Some(format!("{} accounts · {available} of {} available", keys.len(), keys.len()))
+            } else {
+                keys[0].contains(':').then(|| account_name(&keys[0], &self.usage.accounts))
             };
-            for (provider, keys) in providers {
-                let name = self.state.read(cx).provider_name(&provider);
-                if keys.len() == 1 {
-                    let key = &keys[0];
-                    let snap = self.usage.snapshots[key].clone();
-                    let account = key.contains(':').then(|| account_name(key, &self.usage.accounts));
-                    let header = div().flex().items_center().gap_2().mx(px(2.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM)
-                        .child(agent_mark(c, &provider, 22.0))
-                        .child(div().text_color(c.fg).child(name))
-                        .when_some(account, |d, a| d.child(div().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(format!("· {a}"))))
-                        .child(div().flex_1())
-                        .child(render_age(snap.at));
-                    let resets = self.render_banked_resets(&provider, &keys, self.usage_page.machine.is_some(), c, cx);
-                    let mut block = div().flex().flex_col().gap_2().child(header);
-                    let groups = super::usage::group_windows(&snap.windows);
-                    if groups.len() > 1 {
-                        for chunk in groups.chunks(2) {
-                            let mut row = div().flex().gap_2p5();
-                            for (group_title, items) in chunk {
-                                let mut card = panel(c).flex_1().min_w_0().gap_2p5().px_3p5().py_3();
-                                if let Some(title) = group_title {
-                                    card = card.child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(title.to_uppercase()));
-                                }
-                                let mut wins = div().flex().gap_3p5();
-                                for (label, w) in items {
-                                    wins = wins.child(self.render_limit_window(key, label, w, line, now, c).flex_1().min_w_0());
-                                }
-                                row = row.child(card.child(wins));
-                            }
-                            block = block.child(row);
-                        }
-                    } else if let Some((group_title, items)) = groups.into_iter().next() {
-                        if items.len() > 2 {
-                            let (primary, extra) = items.split_at(2);
-                            let mut left_card = panel(c).flex_1().flex_grow(2.0).min_w_0().gap_2p5().px_3p5().py_3();
-                            if let Some(title) = group_title {
-                                left_card = left_card.child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(title.to_uppercase()));
-                            }
-                            let mut pair = div().flex().gap_3p5();
-                            for (label, w) in primary {
-                                pair = pair.child(self.render_limit_window(key, label, w, line, now, c).flex_1().min_w_0());
-                            }
-                            left_card = left_card.child(pair);
-                            let mut right_card = panel(c).flex_1().flex_grow(1.0).min_w_0().gap_3().px_3p5().py_3();
-                            for (label, w) in extra {
-                                right_card = right_card.child(self.render_limit_window(key, label, w, line, now, c));
-                            }
-                            block = block.child(div().flex().gap_2p5().child(left_card).child(right_card));
-                        } else {
-                            let mut card = panel(c).gap_2p5().px_3p5().py_3();
-                            if let Some(title) = group_title {
-                                card = card.child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(title.to_uppercase()));
-                            }
-                            let mut wins = div().flex().gap_3p5();
-                            for (label, w) in &items {
-                                wins = wins.child(self.render_limit_window(key, label, w, line, now, c).flex_1().min_w_0());
-                            }
-                            block = block.child(card.child(wins));
-                        }
+            let stale = now - agg.at > 600_000.0;
+            let toggled = provider.clone();
+            let ident = div().flex().items_center().gap(SP_4).min_w_0()
+                .child(div().w(SP_7).flex_shrink_0().text_color(c.subtle)
+                    .when(multi, |d| d.child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).size(ICON_XS))))
+                .child(crate::ui::code_pickers::mark(c, &provider, 18.0, 1.0))
+                .child(div().flex().flex_col().min_w_0()
+                    .child(div().flex().items_center().gap(SP_4).text_size(T_MD).text_color(c.fg).child(name)
+                        .when(stale, |d| d.child(div().flex().items_center().gap_1().text_size(T_XS).text_color(c.warning).child(Icon::new(IconName::Clock).size(ICON_XS)).child(format!("Stale · {} ago", duration(now - agg.at))))))
+                    .when_some(sub, |d, s| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(s))));
+            let mut head = div().id(SharedString::from(format!("limits-head-{provider}"))).flex().items_center().gap(SP_6).px(SP_6).py(SP_5)
+                .when(multi, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.usage_page.folded.remove(&toggled) {
+                        this.usage_page.folded.insert(toggled.clone());
                     }
-                    page = page.child(block.when_some(resets, |d, r| d.child(r)));
-                } else {
-                    // Several accounts under the same provider: one provider heading, one card with
-                    // a combined "main" limit graphic across all accounts on top and compact
-                    // per-account rows underneath.
-                    let pooled = pooled_snapshot(&provider, &keys, &self.usage.snapshots, now);
-                    let header = div().flex().items_center().gap_2().mx(px(2.0)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM)
-                        .child(agent_mark(c, &provider, 22.0))
-                        .child(div().text_color(c.fg).child(name))
-                        .child(badge(c.muted, format!("{} accounts", keys.len())))
-                        .child(div().flex_1())
-                        .child(render_age(pooled.at));
-                    let mut card = panel(c).overflow_hidden();
-
-                    // Main combined section taking every account's limit and reset time into account.
-                    let mut main = div().flex().flex_col().gap_2p5().px_3p5().py_3();
-                    for (group_title, items) in super::usage::group_windows(&pooled.windows) {
-                        if let Some(title) = group_title {
-                            main = main.child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(title.to_uppercase()));
-                        }
-                        if items.len() > 2 {
-                            let (primary, extra) = items.split_at(2);
-                            let mut pair = div().flex().flex_1().flex_grow(2.0).min_w_0().gap_3p5();
-                            for (wlabel, w) in primary {
-                                pair = pair.child(self.render_pooled_window(&provider, &keys, wlabel, w, line, now, c).flex_1().min_w_0());
-                            }
-                            let mut side = div().flex().flex_col().flex_1().flex_grow(1.0).min_w_0().gap_2p5().pl_3p5().border_l_1().border_color(c.border);
-                            for (wlabel, w) in extra {
-                                side = side.child(self.render_pooled_window(&provider, &keys, wlabel, w, line, now, c));
-                            }
-                            main = main.child(div().flex().gap_3p5().child(pair).child(side));
-                        } else {
-                            let mut wins = div().flex().gap_3p5();
-                            for (wlabel, w) in &items {
-                                wins = wins.child(self.render_pooled_window(&provider, &keys, wlabel, w, line, now, c).flex_1().min_w_0());
-                            }
-                            main = main.child(wins);
-                        }
-                    }
-                    card = card.child(main);
-
-                    // Compact per-account breakdown underneath.
-                    let mut rows = div().flex().flex_col().border_t_1().border_color(c.border).bg(super::settings_kit::alpha(c.app, 0.35));
-                    for (idx, key) in keys.iter().enumerate() {
-                        let snap = self.usage.snapshots[key].clone();
-                        let label = account_name(key, &self.usage.accounts);
-                        let age = now - snap.at;
-                        let stale = age > 600_000.0;
-                        let age_short = if age < 120_000.0 { "just now".to_string() } else { format!("{} ago", duration(age)) };
-                        let left_col = div().w(px(136.0)).flex_shrink_0().flex().items_center().gap_2().min_w_0()
-                            .child(div().size(px(18.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(c.hover).font_family(mono.clone()).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child((idx + 1).to_string()))
-                            .child(div().flex_1().min_w_0().flex().flex_col()
-                                .child(div().truncate().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label))
-                                .child(div().truncate().text_size(px(10.0)).text_color(if stale { c.warning } else { c.subtle }).child(age_short)));
-                        let flat: Vec<(String, UsageWindow)> = super::usage::group_windows(&snap.windows)
-                            .into_iter()
-                            .flat_map(|(grp, items)| {
-                                items.into_iter().map(move |(wl, w)| {
-                                    let l = match grp {
-                                        Some(g) => format!("{g} · {wl}"),
-                                        None => wl.to_string(),
-                                    };
-                                    (l, w.clone())
-                                })
-                            })
-                            .collect();
-                        let mut grid = div().flex_1().min_w_0().flex().flex_col().gap_1p5();
-                        for chunk in flat.chunks(2) {
-                            let mut line_row = div().flex().items_center().gap_3p5();
-                            for (wl, w) in chunk {
-                                line_row = line_row.child(compact_account_window(wl, w, now, c, mono.clone()).flex_1().min_w_0());
-                            }
-                            if chunk.len() == 1 && flat.len() > 1 {
-                                line_row = line_row.child(div().flex_1());
-                            }
-                            grid = grid.child(line_row);
-                        }
-                        rows = rows.child(
-                            div().flex().items_center().gap_3().px_3p5().py_2()
-                                .when(idx > 0, |d| d.border_t_1().border_color(c.border))
-                                .child(left_col)
-                                .child(grid),
-                        );
-                    }
-                    card = card.child(rows);
-                    let resets = self.render_banked_resets(&provider, &keys, self.usage_page.machine.is_some(), c, cx);
-                    page = page.child(div().flex().flex_col().gap_2().child(header).child(card).when_some(resets, |d, r| d.child(r)));
+                    cx.notify();
+                })));
+            if line {
+                head = head.child(ident);
+            } else {
+                let mut rows = div().flex_1().min_w_0().flex().flex_col().gap(SP_1);
+                for (label, w) in &flat {
+                    let reset = w.resets_at.map(|r| if r > now { reset_short(r, now) } else { "full".into() }).unwrap_or_default();
+                    rows = rows.child(limit_row(&c, &short_window_label(label), Some(left_now(w, now)), reset, px(36.0), px(64.0), px(48.0)));
                 }
+                head = head.child(div().w(px(220.0)).flex_shrink_0().child(ident)).child(rows);
             }
+            let mut card = panel(c).overflow_hidden().child(head);
+            if line {
+                let mut charts = div().flex().flex_col().gap_3().px(SP_6).pb(SP_6);
+                for chunk in flat.chunks(2) {
+                    let mut row = div().flex().gap_3p5();
+                    for (label, w) in chunk {
+                        let cell = if multi { self.render_pooled_window(&provider, &keys, label, w, now, c) } else { self.render_limit_window(&provider, &keys[0], label, w, now, c) };
+                        row = row.child(cell.flex_1().min_w_0());
+                    }
+                    if chunk.len() == 1 && flat.len() > 1 {
+                        row = row.child(div().flex_1().min_w_0());
+                    }
+                    charts = charts.child(row);
+                }
+                card = card.child(charts);
+            }
+            if multi && !folded {
+                let mut rows = div().flex().flex_col().border_t_1().border_color(c.border);
+                for (idx, key) in keys.iter().enumerate() {
+                    if let Some(row) = self.account_limits(idx, key, &provider, line, now, c) {
+                        rows = rows.child(row);
+                    }
+                }
+                card = card.child(rows);
+            }
+            let resets = self.render_banked_resets(&provider, &keys, self.usage_page.machine.is_some(), c, cx);
+            page = page.child(div().flex().flex_col().gap_2().child(card).when_some(resets, |d, r| d.child(r)));
         }
         let footer = div().flex().items_center().gap_1p5().mx(px(2.0)).text_size(T_SM).text_color(c.subtle)
             .child(Icon::new(IconName::Users).size(px(13.0)))
@@ -822,6 +793,88 @@ impl Root {
                 .on_click(cx.listener(|this, _, window, cx| this.open_settings_page("accounts", window, cx)))
                 .child("Accounts →"));
         page.child(footer)
+    }
+
+    /// One account under its agent's consolidated row: its number, email (else name), and in Lines
+    /// the history of its first window with every window's percentage, in Bars a bar per window.
+    fn account_limits(&self, idx: usize, key: &str, provider: &str, line: bool, now: f64, c: Colors) -> Option<Div> {
+        let snap = self.usage.snapshots.get(key)?;
+        let account = self.usage.accounts.iter().find(|a| usage_key(&a.id) == key);
+        let identity = account.and_then(|a| a.email.clone()).unwrap_or_else(|| account_name(key, &self.usage.accounts));
+        let stale = now - snap.at > 600_000.0;
+        let flat = flat_windows(&snap.windows);
+        let who = div().w(px(220.0)).flex_shrink_0().flex().items_center().gap(SP_4)
+            .child(div().w(SP_7).flex_shrink_0().text_size(T_XS).text_color(c.subtle).child((idx + 1).to_string()))
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().truncate().text_size(T_SM).text_color(c.muted).child(identity))
+                .when(stale, |d| d.child(div().text_size(T_XS).text_color(c.warning).child(format!("Stale · {} ago", duration(now - snap.at))))));
+        let cells = if line {
+            let spark = match flat.first() {
+                Some((_, w)) => self.account_spark(key, provider, w, now, c),
+                None => div().flex_1(),
+            };
+            let mut pcts = div().flex().flex_shrink_0().gap(SP_6);
+            for (label, w) in flat.iter().take(3) {
+                let left = left_now(w, now);
+                let (text, color) = if left <= 0.5 { ("Limit".to_string(), c.danger) } else { (format!("{}%", left.round()), limit_pct_color(left, c)) };
+                pcts = pcts.child(div().w(px(46.0)).flex().flex_col().items_end()
+                    .child(div().text_size(T_SM).text_color(color).child(text))
+                    .child(div().text_size(T_XS).text_color(c.subtle).child(short_window_label(label))));
+            }
+            div().flex_1().min_w_0().flex().items_center().gap(SP_7).child(spark).child(pcts)
+        } else {
+            let mut rows = div().flex_1().min_w_0().flex().flex_col().gap(SP_1);
+            for (label, w) in &flat {
+                let reset = w.resets_at.map(|r| if r > now { reset_short(r, now) } else { "full".into() }).unwrap_or_default();
+                rows = rows.child(limit_row(&c, &short_window_label(label), Some(left_now(w, now)), reset, px(36.0), px(64.0), px(48.0)));
+            }
+            rows
+        };
+        Some(div().flex().items_center().gap(SP_6).px(SP_6).py(SP_5).when(idx > 0, |d| d.border_t_1().border_color(c.border)).child(who).child(cells))
+    }
+
+    /// The history of one account's window (what winfer has actually read of it: nothing is drawn
+    /// before the first readings), from the window's start to its reset.
+    fn account_spark(&self, key: &str, provider: &str, w: &UsageWindow, now: f64, c: Colors) -> Div {
+        use super::settings_kit::alpha;
+        let prefix = format!("{key}:{}:", w.kind);
+        let points: Vec<(f64, f64)> = self.usage.samples.iter().find(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| v.iter().filter(|(t, _)| *t <= now).map(|(t, used)| (*t, 100.0 - used)).collect()).unwrap_or_default();
+        let live = w.resets_at.filter(|r| *r > now);
+        let (Some(end), true) = (live, points.len() >= 2) else {
+            return div().flex_1().min_w_0().text_size(T_XS).text_color(c.subtle).child("No history yet");
+        };
+        let start = window_span(&w.kind).map(|s| end - s).unwrap_or(points[0].0).min(points[0].0);
+        let left = left_now(w, now);
+        let color = if left < 40.0 { limit_pct_color(left, c) } else { Self::provider_tone(provider, &c) };
+        let chart = canvas(|_, _, _| {}, move |bounds, _, window, _| {
+            let denom = (end - start).max(1.0);
+            let x = |t: f64| bounds.origin.x + bounds.size.width * (((t - start) / denom).clamp(0.0, 1.0) as f32);
+            let y = |v: f64| bounds.origin.y + bounds.size.height * (1.0 - (v / 100.0).clamp(0.0, 1.0) as f32);
+            let bottom = bounds.origin.y + bounds.size.height;
+            let mut fill = PathBuilder::fill();
+            let mut stroke = PathBuilder::stroke(px(1.5));
+            for (i, (t, v)) in points.iter().enumerate() {
+                if i == 0 {
+                    fill.move_to(point(x(*t), y(*v)));
+                    stroke.move_to(point(x(*t), y(*v)));
+                } else {
+                    fill.line_to(point(x(*t), y(*v)));
+                    stroke.line_to(point(x(*t), y(*v)));
+                }
+            }
+            if let (Some((first, _)), Some((last, _))) = (points.first(), points.last()) {
+                fill.line_to(point(x(*last), bottom));
+                fill.line_to(point(x(*first), bottom));
+                fill.close();
+            }
+            if let Ok(path) = fill.build() {
+                window.paint_path(path, alpha(color, 0.12));
+            }
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, color);
+            }
+        }).absolute().size_full();
+        div().relative().flex_1().min_w_0().h(px(28.0)).child(chart)
     }
 
     /// The Limits tab for the phone (`usage.get`): per agent, the pooled limits and each account's.
@@ -875,39 +928,28 @@ impl Root {
         .detach();
     }
 
-    fn render_limit_window(&self, key: &str, label: &str, w: &UsageWindow, line: bool, now: f64, c: Colors) -> Div {
+    fn render_limit_window(&self, provider: &str, key: &str, label: &str, w: &UsageWindow, now: f64, c: Colors) -> Div {
         let out = runs_out_at(key, w, &self.usage.samples, now);
-        if line {
-            self.window_line(key, w, label, out, now, c)
-        } else {
-            window_bar(w, label, out, now, c)
-        }
+        self.window_line(provider, key, w, label, out, now, c)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_pooled_window(&self, provider: &str, keys: &[String], label: &str, w: &UsageWindow, line: bool, now: f64, c: Colors) -> Div {
+    fn render_pooled_window(&self, provider: &str, keys: &[String], label: &str, w: &UsageWindow, now: f64, c: Colors) -> Div {
         let out = super::usage::pooled_runs_out_at(provider, &w.kind, &self.usage.snapshots, &self.usage.accounts, &self.usage.samples, now);
         let series = pooled_series(&w.kind, keys, &self.usage.snapshots, &self.usage.samples, now);
         let left = left_now(w, now);
         let pct_color = limit_pct_color(left, c);
         let meta = pooled_reset_line(&series, out, now, c);
-        if line {
-            let line_color = if left < 40.0 { pct_color } else { c.accent };
-            let chart = paint_pooled_chart(series, line_color, c.warning, c.border_strong, out.is_some());
-            div().flex().flex_col().gap_1p5()
-                .child(window_top(label, left, pct_color, c))
-                .child(div().relative().h(px(52.0)).w_full().child(chart))
-                .child(meta)
-        } else {
-            let bar_color = if left < 40.0 { pct_color } else { c.success };
-            div().flex().flex_col().gap_1p5()
-                .child(window_top(label, left, pct_color, c))
-                .child(div().my_2().child(super::settings_kit::meter(c, (left / 100.0) as f32, bar_color, 7.0)))
-                .child(meta)
-        }
+        let line_color = if left < 40.0 { pct_color } else { Self::provider_tone(provider, &c) };
+        let chart = paint_pooled_chart(series, line_color, c.warning, c.border_strong, out.is_some());
+        div().flex().flex_col().gap_1p5()
+            .child(window_top(label, left, pct_color, c))
+            .child(div().relative().h(px(52.0)).w_full().child(chart))
+            .child(meta)
     }
 
-    fn window_line(&self, key: &str, w: &UsageWindow, label: &str, out: Option<f64>, now: f64, c: Colors) -> Div {
+    #[allow(clippy::too_many_arguments)]
+    fn window_line(&self, provider: &str, key: &str, w: &UsageWindow, label: &str, out: Option<f64>, now: f64, c: Colors) -> Div {
         use super::settings_kit::alpha;
         let left = left_now(w, now);
         let live = w.resets_at.is_some_and(|r| r > now);
@@ -934,7 +976,7 @@ impl Root {
         points.push((now, left));
         let end = if live { w.resets_at.unwrap() } else { now };
         let pct_color = limit_pct_color(left, c);
-        let line_color = if left < 40.0 { pct_color } else { c.accent };
+        let line_color = if left < 40.0 { pct_color } else { Self::provider_tone(provider, &c) };
         let proj_target = if live && end > now {
             if let Some(o) = out {
                 Some((o.min(end), 0.0, c.warning))
@@ -1105,18 +1147,11 @@ fn pooled_reset_line(series: &PooledSeries, out: Option<f64>, now: f64, c: Color
             .child(div().flex_1().min_w_0().child(format!("at this pace runs out in {}", duration(o - now))))))
 }
 
-/// One compact window cell inside a multi-account provider's per-account row.
-fn compact_account_window(label: &str, w: &UsageWindow, now: f64, c: Colors, mono: SharedString) -> Div {
-    let left = left_now(w, now);
-    let pct_color = limit_pct_color(left, c);
-    let bar_color = if left < 40.0 { pct_color } else { c.success };
-    let reset = w.resets_at.map(|r| if r > now { duration(r - now) } else { "full".into() });
-    div().flex().flex_col().gap_1()
-        .child(div().flex().items_baseline().gap_1p5()
-            .child(div().flex_1().min_w_0().truncate().text_size(T_XS).text_color(c.muted).child(label.to_string()))
-            .when_some(reset, |d, r| d.child(div().flex_shrink_0().text_size(px(10.0)).text_color(c.subtle).child(r)))
-            .child(div().flex_shrink_0().font_family(mono).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(pct_color).child(format!("{}%", left.round()))))
-        .child(super::settings_kit::meter(c, (left / 100.0) as f32, bar_color, 4.0))
+/// A window list as `(label, window)`, a model group's name in front of its labels.
+fn flat_windows(windows: &[UsageWindow]) -> Vec<(String, UsageWindow)> {
+    super::usage::group_windows(windows).into_iter().flat_map(|(group, items)| {
+        items.into_iter().map(move |(label, w)| (group.map_or_else(|| label.to_string(), |g| format!("{g} · {label}")), w.clone()))
+    }).collect()
 }
 
 fn limit_pct_color(left: f64, c: Colors) -> Hsla {
@@ -1138,16 +1173,6 @@ fn reset_line(w: &UsageWindow, out: Option<f64>, now: f64, c: Colors) -> Div {
         .when_some(out, |d, o| d.child(div().flex().items_start().gap_1().text_color(c.warning)
             .child(div().pt(px(1.0)).flex_shrink_0().child(Icon::new(IconName::TriangleAlert).size(px(11.0))))
             .child(div().flex_1().min_w_0().child(format!("at this pace runs out in {}", duration(o - now))))))
-}
-
-fn window_bar(w: &UsageWindow, label: &str, out: Option<f64>, now: f64, c: Colors) -> Div {
-    let left = left_now(w, now);
-    let pct_color = limit_pct_color(left, c);
-    let bar_color = if left < 40.0 { pct_color } else { c.success };
-    div().flex().flex_col().gap_1p5()
-        .child(window_top(label, left, pct_color, c))
-        .child(div().my_2().child(super::settings_kit::meter(c, (left / 100.0) as f32, bar_color, 7.0)))
-        .child(reset_line(w, out, now, c))
 }
 
 fn format_count(n: u64) -> String {
@@ -1233,8 +1258,8 @@ impl Root {
         let max = rows.iter().map(|s| sort.key(s)).fold(1.0, f64::max);
         let head = |t: &'static str, w: f32| div().w(px(w)).text_right().child(t);
         let mut table = panel(c).overflow_hidden().text_size(T_SM)
-            .child(div().flex().px_3p5().py_2().bg(alpha(c.app, 0.5)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
-                .child(div().flex_1().child("NAME")).child(head("CALLS", 56.0)).child(head("FAILED", 76.0)).child(head("TIME · AVG", 104.0)).child(head("MAX", 58.0)).child(head("TOKENS", 64.0)));
+            .child(div().flex().items_center().h(px(36.0)).px_3p5().text_size(T_XS).text_color(c.subtle)
+                .child(div().flex_1().child("Name")).child(head("Calls", 56.0)).child(head("Failed", 76.0)).child(head("Time · avg", 104.0)).child(head("Max", 58.0)).child(head("Tokens", 64.0)));
         for s in rows.iter().take(if all { rows.len() } else { 12 }) {
             let value = sort.key(s);
             let failed = s["failed"].as_f64().unwrap_or(0.0);
@@ -1242,7 +1267,7 @@ impl Root {
             let timed = s["timed"].as_f64().unwrap_or(0.0);
             let duration_ms = s["durationMs"].as_f64().unwrap_or(0.0);
             let cell = |w: f32| div().w(px(w)).text_right().font_family(mono.clone()).text_size(px(11.5));
-            table = table.child(div().flex().items_center().px_3p5().py_2().border_t_1().border_color(c.border)
+            table = table.child(div().flex().items_center().h(px(38.0)).px_3p5().border_t_1().border_color(c.border)
                 .child(div().relative().flex_1().min_w_0().pr_2()
                     .child(div().absolute().top(px(-2.0)).bottom(px(-2.0)).left(px(-6.0)).rounded(px(4.0)).bg(alpha(c.accent, 0.14)).w(relative((value / max) as f32)))
                     .child(div().relative().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(c.fg).child(format!("{prefix}{}", s["name"].as_str().unwrap_or_default()))))
