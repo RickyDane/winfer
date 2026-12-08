@@ -235,9 +235,11 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
             steps[2] = (1500, Type("Find why login.spec.ts fails about 1 in 8 runs on CI and fix it, no retries.\r"));
             steps.truncate(15);
         }
-        "model" => steps.push((1200, Type("/model\r"))),
-        "mode" => steps.push((1200, Type("/mode\r"))),
-        "effort" => steps.push((1200, Type("/effort\r"))),
+        // The pickers open right after the model list arrives, so they can be checked on their own.
+        "model" | "mode" | "effort" => {
+            steps.truncate(2);
+            steps.push((1200, Type(match mode { "model" => "/model\r", "mode" => "/mode\r", _ => "/effort\r" })));
+        }
         _ => {}
     }
     steps

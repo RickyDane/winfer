@@ -2,10 +2,10 @@
 //! buttons on the composer's bottom bar. The model picker has a backend rail, a search field,
 //! favourites and a reasoning column; the effort picker is its own component (`EffortPicker`).
 
-use crate::theme::{T_MD, T_SM, T_XS};
+use crate::theme::{R_LG, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
 use super::code_view::{CodeView, rise};
 use super::nebula;
-use crate::code::names::{BACKENDS, ModelTier, backend_of, base_spec, fast_spec, is_fast, model_name, model_tier, supports_ultracode};
+use crate::code::names::{BACKENDS, backend_of, base_spec, fast_spec, is_fast, model_name, supports_ultracode};
 use crate::code::protocol::*;
 use crate::code::state::Sheet;
 use crate::theme::{self, Colors};
@@ -736,7 +736,7 @@ impl CodeView {
     pub(super) fn ensure_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.model.read(cx).state.sheet == Some(Sheet::Model);
         if open && self.picker.search.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
             cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let has_query = !input.read(cx).value().trim().is_empty();
@@ -957,6 +957,42 @@ impl CodeView {
         card.into_any_element()
     }
 
+    /// The Ultracode button at the foot of the model picker's Effort column (mockup `.ecol .ultra`):
+    /// a line button with a sparkle, violet-tinted while on, with the ignition sparks when it turns on.
+    pub(super) fn ultracode_button(&self, c: Colors, backend: &str, on: bool, cx: &mut Context<Self>) -> AnyElement {
+        let seq = self.picker.ultra_seq;
+        let igniting = on && self.picker.ultra_flash.is_some_and(|(at, dir)| dir && at.elapsed() < Duration::from_millis(ULTRA_IGNITE_MS));
+        let violet = theme::hex(theme::brand::FX_VIOLET);
+        let tint = if c.light { theme::hex(theme::brand::FX_PURPLE) } else { theme::hex(theme::brand::FX_MAUVE) };
+        let what = match backend {
+            "codex" => "Multi-agent v2 with Ultra reasoning",
+            "agy" => "Antigravity's /swarm multi-agent coordinator",
+            _ => "Dynamic multi-agent workflows",
+        };
+        div()
+            .id("pk-ultracode")
+            .relative()
+            .h(px(28.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .px(SP_4)
+            .rounded(R_SM)
+            .border_1()
+            .text_size(T_XS)
+            .cursor_pointer()
+            .when(!on, |d| d.border_color(c.border_strong).text_color(c.muted).hover(move |d| d.text_color(c.fg).bg(c.hover)))
+            .when(on, |d| d.border_color(alpha(violet, 0.55)).bg(alpha(violet, if c.light { 0.10 } else { 0.16 })).text_color(c.fg).hover(move |d| d.bg(alpha(violet, if c.light { 0.14 } else { 0.22 }))))
+            .tooltip(super::code_view::tip(format!("Ultracode {}: {what}", if on { "on" } else { "off" })))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_ultracode(cx)))
+            .child(Icon::new(IconName::Sparkles).size(px(13.0)).text_color(if on { tint } else { c.muted }))
+            .child("Ultracode")
+            .when(igniting, |d| d.child(ultra_ignition_burst(SharedString::from(format!("ultra-btn-burst-{seq}")), seq, c.light, 0.7, 15)))
+            .into_any_element()
+    }
+
     /// ⌘1–9 in the model picker.
     pub(super) fn pick_nth(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match self.picker.rows.get(n).cloned() {
@@ -1009,7 +1045,7 @@ impl CodeView {
 
     /// Wraps a popover so it opens upward from the button it is a child of.
     fn popover(&mut self, sheet: Sheet, c: Colors, panel: Div, cx: &mut Context<Self>) -> AnyElement {
-        let panel = panel.id("cw-popover").occlude().rounded_xl().border_1().border_color(c.edge).bg(c.raised).shadow_lg().overflow_hidden()
+        let panel = panel.id("cw-popover").occlude().rounded(R_LG).border_1().border_color(c.border_strong).bg(c.float).shadow_lg().overflow_hidden()
             .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                 this.picker.out_close = Some((sheet, Instant::now()));
                 this.set_sheet(None, cx);
@@ -1025,7 +1061,7 @@ impl CodeView {
             let ultra_backend = supports_ultracode(&st.model).then(|| backend_of(&st.model).map(|b| b.0)).flatten();
             (st.models.clone(), st.model.clone(), effort, model_label, ultra_backend, st.ultracode)
         };
-        let ultra = ultra_backend.map(|b| self.ultracode_toggle(c, b, ultra_on, true, "model", cx));
+        let ultra = ultra_backend.map(|b| self.ultracode_button(c, b, ultra_on, cx));
         let panel = ModelPanel {
             models: &models,
             current: &current,
@@ -1136,22 +1172,25 @@ impl CodeView {
     }
 
     pub(super) fn mode_popover(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        // Mockup mode picker: line icons without tiles, two-line rows, the current one filled.
         let current = self.model.read(cx).state.mode;
-        let mut list = div().p_2().flex().flex_col().gap_0p5();
+        let mut list = div().p(SP_3).flex().flex_col().gap(SP_1);
         for (i, mode) in Mode::ALL.into_iter().enumerate() {
             let on = mode == current;
-            list = list.child(div().id(("pk-mode", i)).flex().items_center().gap_2p5().px_2p5().py_1p5().rounded_lg().cursor_pointer()
-                .when(on, |d| d.bg(alpha(c.accent, 0.12)))
-                .when(!on, |d| d.hover(move |d| d.bg(c.hover)))
+            list = list.child(div().id(("pk-mode", i)).min_h(px(42.0)).flex().items_center().gap(SP_6).px(SP_4).py(SP_2).rounded(R_SM).cursor_pointer().border_1()
+                .when(on, |d| d.bg(c.active).border_color(c.border_strong))
+                .when(!on, |d| d.border_color(gpui::transparent_black()).hover(move |d| d.bg(c.hover)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.send(Cmd::SetMode(mode), cx);
                     this.set_sheet(None, cx);
                 }))
-                .child(mode_glyph(if on { c.accent } else { c.muted }, mode, 18.0))
-                .child(div().flex_1().flex().flex_col().child(div().text_size(T_MD).text_color(c.fg).child(mode.label())).child(div().text_size(px(11.5)).text_color(c.subtle).child(mode.hint())))
-                .when(on, |d| d.child(Icon::new(IconName::Check).size(px(14.0)).text_color(c.accent))));
+                .child(div().size(px(18.0)).flex_shrink_0().flex().items_center().justify_center().child(mode_glyph(if on { c.fg } else { c.muted }, mode, 15.0)))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(T_SM).text_color(c.fg).child(mode.label())).child(div().truncate().text_size(T_XS).text_color(c.subtle).child(mode.hint()))));
         }
-        let panel = div().w(px(330.0)).flex().flex_col().child(list).child(div().px_3().pb_2().text_size(T_XS).text_color(c.subtle).child("⇧⇥ cycles the mode"));
+        let kbd = |k: &'static str| div().px(px(5.0)).py(px(1.0)).rounded(px(4.0)).bg(c.hover).text_size(px(10.0)).text_color(c.subtle).child(k);
+        let foot = div().flex().items_center().gap(SP_3).mx(SP_3).px(SP_4).pt(SP_4).pb(SP_3).border_t_1().border_color(c.border).text_size(T_XS).text_color(c.subtle)
+            .child(kbd("⇧")).child(kbd("⇥")).child("cycles modes");
+        let panel = div().w(px(300.0)).flex().flex_col().child(list).child(foot);
         self.popover(Sheet::Mode, c, panel, cx)
     }
 }
@@ -1236,24 +1275,28 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
     let specs: Vec<String> = rows.iter().map(|m| m.spec.clone()).collect();
     let selected_row = selected.map(|i| i.min(rows.len().saturating_sub(1)));
 
-    let mut rail = div().w(px(54.0)).flex_shrink_0().flex().flex_col().items_center().gap_1p5().py_2p5();
+    // Mockup "model picker v2": provider icons down the left (full height), the searchable list,
+    // and an Effort column on the right.
+    let mut rail = div().w(px(44.0)).h_full().flex_shrink_0().flex().flex_col().items_center().gap(SP_1).pt(SP_4).pb(SP_3).border_r_1().border_color(c.border);
     let mut tabs: Vec<String> = vec![FAVORITES.to_string()];
     tabs.extend(backends.iter().map(|(id, _)| id.to_string()));
     for (i, id) in tabs.into_iter().enumerate() {
         let on = tab == id && query.is_empty();
         let pick = id.clone();
-        rail = rail.child(div().id(("pk-tab", i)).relative().size(px(34.0)).flex().items_center().justify_center().rounded_lg().cursor_pointer()
-            .when(on, |d| d.bg(c.hover)).hover(move |d| d.bg(c.hover))
+        let name = if id == FAVORITES { "Favorites".to_string() } else { BACKENDS.into_iter().find(|(b, _)| *b == id).map_or(id.clone(), |(_, n)| n.to_string()) };
+        rail = rail.child(div().id(("pk-tab", i)).size(px(32.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
+            .when(on, |d| d.bg(c.active)).when(!on, |d| d.hover(move |d| d.bg(c.hover)))
+            .tooltip(super::code_view::tip(name))
             .on_click(cx.listener(move |this, _, _, cx| (a.tab)(this, pick.clone(), cx)))
-            .when(on, |d| d.child(div().absolute().right(px(-10.0)).top(px(8.0)).w(px(2.0)).h(px(18.0)).rounded_full().bg(c.accent)))
-            .child(if id == FAVORITES { star_icon(if on { c.warning } else { alpha(c.warning, 0.65) }, 17.0) } else { mark(c, &id, 18.0, if on { 1.0 } else { 0.6 }) }));
+            .child(if id == FAVORITES { star_icon(c.warning, 15.0) } else { mark(c, &id, 15.0, if on { 1.0 } else { 0.7 }) }));
     }
 
-    let mut list = div().id("pk-list").flex_1().min_h_0().overflow_y_scroll().p_2().flex().flex_col().gap_0p5();
+    let mut list = div().id("pk-list").flex_1().min_h_0().overflow_y_scroll().px(SP_3).pt(SP_2).pb(SP_3).flex().flex_col().gap(SP_1);
     if rows.is_empty() {
-        let text = if !query.is_empty() { "No model matches" } else if tab == FAVORITES { "Star a model to keep it here" } else { "No models listed yet. They appear once the session has started." };
+        let text = if !query.is_empty() { "No model matches" } else if tab == FAVORITES { "Star models to pin them here" } else { "No models listed yet. They appear once the session has started." };
         list = list.child(div().px_3().py_4().text_size(T_SM).text_color(c.subtle).child(text));
     }
+    let mut last_backend: Option<&str> = None;
     for (i, info) in rows.iter().enumerate() {
         let spec = info.spec.clone();
         let name = if info.label.is_empty() { model_name(&spec, None) } else { info.label.clone() };
@@ -1263,57 +1306,93 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
         let active = on || on_fast;
         let is_fav = fav.contains(&spec);
         let backend = backend_of(&spec).map_or("", |b| b.0);
-        let tier = model_tier(&spec, &info.detail);
+        // Favourites and search results mix providers: a hairline between them (mockup `.msep`).
+        if last_backend.is_some_and(|b| b != backend) {
+            list = list.child(div().h(px(1.0)).flex_shrink_0().mx(SP_4).my(SP_3).bg(c.border));
+        }
+        last_backend = Some(backend);
         let group = SharedString::from(format!("pk-row-{i}"));
         let (pick, star, zap) = (spec.clone(), spec.clone(), twin.clone().map(|t| if on_fast { spec.clone() } else { t }));
-        list = list.child(div().id(("pk-row", i)).group(group.clone()).h(px(36.0)).flex().items_center().gap_2p5().px_2p5().rounded_lg().cursor_pointer().text_size(T_MD).text_color(c.fg)
-            .when(active, |d| d.bg(alpha(c.accent, 0.12)))
-            .when(!active && selected_row == Some(i), |d| d.bg(c.hover))
-            .hover(move |d| if active { d.bg(alpha(c.accent, 0.16)) } else { d.bg(c.hover) })
+        list = list.child(div().id(("pk-row", i)).group(group.clone()).min_h(px(40.0)).flex_shrink_0().flex().items_center().gap(SP_5).px(SP_4).py(SP_2).rounded(R_SM).cursor_pointer().border_1()
+            .when(active, |d| d.bg(c.active).border_color(c.border_strong))
+            .when(!active, |d| d.border_color(gpui::transparent_black()).when(selected_row == Some(i), |d| d.bg(c.hover)).hover(move |d| d.bg(c.hover)))
+            .when(shortcuts && i < 9, |d| d.tooltip(super::code_view::tip(format!("⌘{}", i + 1))))
             .on_click(cx.listener(move |this, _, window, cx| (a.pick)(this, &pick, window, cx)))
-            .child(mark(c, backend, 16.0, 1.0))
-            .child(div().min_w_0().truncate().child(name))
-            .when(active, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent)))
-            .when(matches!(tier, ModelTier::Fast), |d| d.child(div().text_size(px(10.0)).px_1p5().rounded_full().bg(alpha(c.warning, 0.14)).text_color(c.warning).child("light")))
-            .child(div().flex_1())
-            .when_some(zap, |d, z| d.child(div().id(("pk-fast", i)).size(px(24.0)).flex().items_center().justify_center().rounded_md().hover(move |d| d.bg(c.active))
+            .child(mark(c, backend, 14.0, 1.0))
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().min_w_0().truncate().text_size(T_SM).text_color(c.fg).child(name))
+                .when(!info.detail.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(info.detail.clone()))))
+            .when_some(zap, |d, z| d.child(div().id(("pk-fast", i)).size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).hover(move |d| d.bg(c.active))
                 .tooltip(super::code_view::tip("Fast mode"))
                 .on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); (a.pick)(this, &z, window, cx); }))
                 .child(Icon::new(IconName::Zap).size(px(13.0)).text_color(if on_fast { c.warning } else { c.subtle }))))
-            .child(div().id(("pk-star", i)).size(px(24.0)).flex().items_center().justify_center().rounded_md().hover(move |d| d.bg(c.active))
+            .child(div().id(("pk-star", i)).size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).hover(move |d| d.bg(c.active))
                 .when(!is_fav, |d| d.opacity(0.0).group_hover(group.clone(), |d| d.opacity(1.0)))
+                .tooltip(super::code_view::tip(if is_fav { "Remove from favorites" } else { "Add to favorites" }))
                 .on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); (a.favorite)(this, &star, cx); }))
-                .child(star_icon(if is_fav { c.warning } else { c.subtle }, 13.0)))
-            .when(shortcuts && i < 9, |d| d.child(div().min_w(px(30.0)).h(px(20.0)).flex().items_center().justify_center().rounded_md().bg(c.hover).text_size(T_XS).text_color(c.subtle).child(format!("⌘{}", i + 1)))));
+                .child(star_icon(if is_fav { c.warning } else { c.subtle }, 13.0))));
     }
     if total > SHOWN && query.is_empty() {
-        list = list.child(div().id("pk-more").px_2p5().py_1p5().cursor_pointer().text_size(T_SM).text_color(c.subtle).hover(move |d| d.text_color(c.fg))
+        list = list.child(div().id("pk-more").px(SP_4).py_1p5().cursor_pointer().text_size(T_XS).text_color(c.subtle).hover(move |d| d.text_color(c.fg))
             .on_click(cx.listener(move |this, _, _, cx| (a.more)(this, cx)))
             .child(if show_all && !capped { "Show less".to_string() } else { format!("Show {} more", total - SHOWN) }));
     }
 
-    let search_bar = div().flex().items_center().gap_2().h(px(44.0)).px_3()
-        .child(Icon::new(IconName::Search).size(px(15.0)).text_color(c.subtle))
-        .child(div().flex_1().when_some(search, |d, input| d.child(Input::new(&input).appearance(false))));
+    // Borderless search at the top of the list (mockup `.msf`).
+    let search_bar = div().flex().flex_shrink_0().items_center().gap(SP_4).h(px(30.0)).mt(SP_3).mx(SP_4).px(SP_4).text_size(T_SM)
+        .child(Icon::new(IconName::Search).size(px(14.0)).text_color(c.subtle))
+        .child(div().flex_1().min_w_0().when_some(search, |d, input| d.child(Input::new(&input).appearance(false))));
 
+    // Effort: None/Default at the bottom up to the strongest at the top, centred rows with signal
+    // bars; the model's own levels decide how many rows there are and how full each one is.
     let offered = match_model(models, current).and_then(|i| i.efforts.clone());
     let levels = effort_levels(offered);
+    let _ = model_label;
     let view = cx.entity();
-    let ultra_section = ultra.map(|card| div().p_2().border_t_1().border_color(c.edge).child(card));
-    let reasoning = div().w(px(196.0)).flex_shrink_0().flex().flex_col()
-        .child(div().flex().items_center().justify_between().h(px(44.0)).px_3().text_size(T_SM).text_color(c.subtle).child("Reasoning").child(div().truncate().child(model_label)))
-        .child(div().id("pk-effort").flex_1().min_h_0().overflow_y_scroll().p_2().child(EffortPicker::new(c, levels, effort, move |level, _, cx| {
-            let _ = view.update(cx, |this, cx| (a.effort)(this, level, cx));
-        })))
-        .children(ultra_section);
+    let mut elist = div().flex().flex_col().gap(px(1.0));
+    for (i, level) in levels.iter().enumerate().rev() {
+        let on = *level == effort;
+        let (filled, ultra_level) = effort_bars(&levels, level);
+        let bar_on = if ultra_level { if c.light { theme::hex(theme::brand::FX_PURPLE) } else { theme::hex(theme::brand::FX_MAUVE) } } else if on { c.fg } else { c.muted };
+        let (pick, v) = (level.clone(), view.clone());
+        elist = elist.child(div().id(("pk-effort", i)).h(px(26.0)).flex_shrink_0().flex().items_center().gap(SP_4).px(SP_4).rounded(R_SM).cursor_pointer().border_1()
+            .when(on, |d| d.bg(c.active).border_color(c.border_strong))
+            .when(!on, |d| d.border_color(gpui::transparent_black()).hover(move |d| d.bg(c.hover)))
+            .tooltip(super::code_view::tip(effort_hint(level)))
+            .on_click(move |_, _, cx| {
+                let _ = v.update(cx, |this, cx| (a.effort)(this, pick.clone(), cx));
+            })
+            .child(div().w(px(18.0)).flex_shrink_0().flex().items_center().child(super::kit::signal_bars(c, filled, 5, px(12.0), bar_on)))
+            .child(div().min_w_0().truncate().text_size(T_XS).text_color(if on { c.fg } else { c.muted }).child(effort_label(level))));
+    }
+    let effort_col = div().w(px(108.0)).h_full().flex_shrink_0().flex().flex_col().gap(SP_3).pt(SP_5).px(SP_3).pb(SP_3).border_l_1().border_color(c.border)
+        .child(div().px(SP_4).text_size(T_XS).text_color(c.subtle).child("Effort"))
+        .child(div().id("pk-effort-list").min_h_0().overflow_y_scroll().child(elist))
+        .child(div().flex_1())
+        .children(ultra);
 
-    let panel = div().w(px(580.0)).h(px(372.0)).flex()
+    let panel = div().w(px(540.0)).h(px(380.0)).flex()
         .on_action(cx.listener(move |this, _: &MoveUp, _, cx| (a.step)(this, false, cx)))
         .on_action(cx.listener(move |this, _: &MoveDown, _, cx| (a.step)(this, true, cx)))
         .child(rail)
-        .child(div().flex_1().min_w_0().flex().flex_col().child(search_bar).child(list))
-        .child(reasoning);
+        .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(search_bar).child(list))
+        .child(effort_col);
     (panel, specs)
+}
+
+/// How many of the 5 signal bars a level fills, and whether it is the Ultra level (tinted):
+/// "default"/"none" none, the model's own steps spread over 1–5 by rank, "ultra" all five.
+pub(super) fn effort_bars(levels: &[String], level: &str) -> (usize, bool) {
+    match level {
+        "default" | "none" => (0, false),
+        "ultra" => (5, true),
+        _ => {
+            let steps: Vec<&String> = levels.iter().filter(|l| !matches!(l.as_str(), "default" | "none" | "ultra")).collect();
+            let m = steps.len().max(1);
+            let k = steps.iter().position(|l| *l == level).map_or(1, |p| p + 1);
+            ((k * 5).div_ceil(m).clamp(1, 5), false)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1341,6 +1420,19 @@ mod tests {
         assert_eq!(rows.iter().map(|m| m.spec.as_str()).collect::<Vec<_>>(), ["claude/opus", "codex/gpt-opus-like"]);
         let (rows, _) = model_panel_rows(&models, &["codex/other".to_string()], "", FAVORITES, false);
         assert_eq!(rows.iter().map(|m| m.spec.as_str()).collect::<Vec<_>>(), ["codex/other"]);
+    }
+
+    #[test]
+    fn effort_bars_spread_each_models_own_levels() {
+        use super::effort_bars;
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let five = l(&["default", "low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(effort_bars(&five, "default"), (0, false));
+        assert_eq!(effort_bars(&five, "low"), (1, false));
+        assert_eq!(effort_bars(&five, "max"), (5, false));
+        let three = l(&["default", "low", "medium", "high"]);
+        assert_eq!([effort_bars(&three, "low").0, effort_bars(&three, "medium").0, effort_bars(&three, "high").0], [2, 4, 5]);
+        assert_eq!(effort_bars(&l(&["default", "high", "ultra"]), "ultra"), (5, true));
     }
 
     #[test]
