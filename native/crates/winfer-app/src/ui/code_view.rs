@@ -3172,7 +3172,8 @@ impl CodeView {
         }
         let (done, total) = plan_counts(&st.todos);
         let open = !self.flipped.contains("plan");
-        let mut list = div().flex().flex_col().gap_1p5().px_3().pb_2p5().pt_0p5();
+        // Inline like the limit block: no card, the steps indented under the header.
+        let mut list = div().flex().flex_col().gap_1p5().pl(px(22.0)).pr(SP_2).pb_2().pt_0p5();
         // Several steps can be in progress at once, so each spinner is keyed by its place.
         for (i, t) in st.todos.iter().enumerate() {
             let (icon, color) = match t.status.as_str() {
@@ -3188,14 +3189,14 @@ impl CodeView {
                 .child(div().flex_1().whitespace_normal().child(t.content.clone())));
         }
         let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
-        let head = div().id("cw-plan-head").flex().items_center().gap_2().h(px(34.0)).px_3().cursor_pointer().text_size(T_SM).text_color(c.muted)
+        let head = div().id("cw-plan-head").flex().items_center().gap_2().h(px(30.0)).px(SP_2).cursor_pointer().text_size(T_SM).text_color(c.muted)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle("plan", open, cx)))
             .child(Icon::new(IconName::ListTodo).size(px(13.0)).text_color(c.accent))
             .child(div().text_color(c.fg).child("Plan"))
             .child(div().w(px(56.0)).h(px(3.0)).rounded_full().bg(c.border).overflow_hidden().child(div().h_full().w(relative(frac)).rounded_full().bg(c.success)))
             .child(div().flex_1().text_color(c.subtle).child(plan_summary(&st.todos)))
             .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronUp }).size(px(12.0)).text_color(c.subtle));
-        Some(dock_inset(div().mb_2().rounded_xl().bg(c.raised).overflow_hidden().child(head).when(open, |d| d.child(list)), false).into_any_element())
+        Some(dock_inset(div().mb_2().child(head).when(open, |d| d.child(list)), false).into_any_element())
     }
 
     /// Out of usage, above the composer: when the session continues by itself and how many
