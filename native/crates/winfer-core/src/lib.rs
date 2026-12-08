@@ -14,6 +14,7 @@ pub mod diff;
 pub mod ios_sim;
 pub mod jarvis_policy;
 pub mod folders;
+pub mod groups;
 pub mod hooks;
 pub mod layout;
 pub mod machine;

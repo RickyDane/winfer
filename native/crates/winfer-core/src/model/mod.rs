@@ -561,17 +561,22 @@ pub struct AppState {
     pub run_times: HashMap<String, progress::RunTime>,
     /// Panes explicitly promoted from headless sub-threads into tiled panes (`pop_out`).
     pub popped_out_panes: Vec<String>,
+    /// Threads grouped side by side from the sidebar (`groups.rs`).
+    pub thread_groups: crate::groups::ThreadGroups,
+    /// The group the overview shows instead of every thread (its group view).
+    pub active_group: Option<String>,
     pub rest: serde_json::Map<String, Value>,
 }
 
 /// `ui` fields the typed state above owns; everything else round-trips through `rest`.
-const OWNED_UI: [&str; 37] = [
+const OWNED_UI: [&str; 39] = [
     "viewer", "remoteWorkspaces",
     "activeWorkspaceId", "sidebarOpen", "expandedWorkspaces", "browserOpen", "agentModels", "autoApprove",
     "systemPrompt", "enabledTools", "defaultProvider", "editor", "shortcuts", "browserWidth", "sidebarWidth", "sidePanel",
     "theme", "view", "terminalFontSize", "overviewLayout", "showPaneCost", "pageTabIconsOnly",
     "recentSessions", "paneTasks", "paneSetups", "sessionTitles", "activeView", "remoteTiles", "localOnlyPanes",
     "headlessPanes", "parentPanes", "poppedOutPanes", "paneModels", "diffTree", "autoSettle", "autoSettleHours", "threadMarks",
+    "threadGroups", "activeGroup",
 ];
 
 #[derive(Clone, Debug)]
@@ -848,6 +853,8 @@ impl AppState {
             .into_iter()
             .filter(|id| workspaces.iter().flat_map(|w| &w.panes).any(|p| p.id == *id && !p.headless && !p.archived))
             .collect();
+        self.thread_groups = crate::groups::ThreadGroups::from_value(ui.get("threadGroups"));
+        self.active_group = str_of("activeGroup").filter(|id| self.thread_groups.get(id).is_some());
         self.rest = ui.into_iter().filter(|(k, _)| !OWNED_UI.contains(&k.as_str())).collect();
         // "Local only" holds before anything asks the network.
         winfer_backend::net_lock::set_locked(self.rest.get("voice").is_some_and(|v| v["allesLokal"] == true));
@@ -892,6 +899,7 @@ impl AppState {
             "poppedOutPanes": self.popped_out_panes.iter().filter(|id| self.pane(id).is_some_and(|p| !p.headless && !p.archived)).cloned().collect::<Vec<_>>(),
             "paneModels": self.all_panes().filter_map(|p| Some((p.id.clone(), p.current_model.clone()?))).collect::<HashMap<_, _>>(),
             "remoteWorkspaces": self.workspaces.iter().filter_map(|w| Some((w.id.clone(), w.remote.clone()?))).collect::<HashMap<_, _>>(),
+            "threadGroups": self.thread_groups, "activeGroup": self.group_view().map(|g| g.id.clone()),
         });
         ui.extend(owned.as_object().unwrap().clone());
         serde_json::json!({ "workspaces": self.workspaces, "ui": ui })
@@ -1326,6 +1334,7 @@ impl AppState {
             }
         }
         self.popped_out_panes.retain(|p| p != id);
+        self.thread_groups.remove(id);
         self.pane_setups.remove(id);
         self.after_leaving_tiles(id);
         self.drop_empty_remote_workspaces();
@@ -1343,6 +1352,7 @@ impl AppState {
             }
         }
         self.popped_out_panes.retain(|p| p != id);
+        self.thread_groups.remove(id);
         if self.view() != View::Archive {
             self.after_leaving_tiles(id);
         }
@@ -1414,7 +1424,40 @@ impl AppState {
         if view != View::Archive && focused_off_tiles {
             self.focused_pane_id = first_pane(self.active());
         }
+        // Another view leaves a group's view; the overview itself keeps it (focusing a tile there).
+        if self.view.as_ref() != Some(&view) {
+            self.active_group = None;
+        }
         self.view = Some(view);
+    }
+
+    /// The group the overview shows now, if it shows one.
+    pub fn group_view(&self) -> Option<&crate::groups::ThreadGroup> {
+        if self.view() != View::Overview {
+            return None;
+        }
+        self.thread_groups.get(self.active_group.as_deref()?)
+    }
+
+    /// Shows a group's threads side by side (the overview, narrowed to the group).
+    pub fn open_group(&mut self, id: &str) {
+        if self.thread_groups.get(id).is_none() {
+            return;
+        }
+        self.set_view(View::Overview);
+        self.active_group = Some(id.to_string());
+        if self.overview.zoomed_pane_id.as_ref().is_some_and(|z| self.thread_groups.get(id).is_some_and(|g| !g.members.contains(z))) {
+            self.overview.zoomed_pane_id = None;
+        }
+    }
+
+    /// The saved layout of what the tiles show: the group's columns, the overview's layout or
+    /// the active workspace's. `narrow`: the tile area is narrower than a group of four needs.
+    pub fn shown_layout(&self, narrow: bool) -> Option<LayoutNode> {
+        if let Some(g) = self.group_view() {
+            return crate::groups::group_layout(&g.members, narrow);
+        }
+        if self.view() == View::Overview { self.overview.layout.clone() } else { self.active().and_then(|w| w.layout.clone()) }
     }
 
     /// Picks a theme for its light or dark mode. Following the system stays on, and the theme
@@ -2080,6 +2123,40 @@ mod tests {
 
         assert!(back.fold_back(&sub));
         assert!(back.popped_out_panes.is_empty());
+    }
+
+    #[test]
+    fn thread_groups_persist_show_in_the_overview_and_lose_closed_panes() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let a = s.add_pane("shell", AddPane::default());
+        let b = s.add_pane("shell", AddPane::default());
+        let c = s.add_pane("shell", AddPane::default());
+        let group = s.thread_groups.join(&b, &a).unwrap();
+        s.thread_groups.join("thread:t1", &a).unwrap();
+        s.thread_groups.join(&c, &a).unwrap();
+        s.open_group(&group);
+        assert_eq!(s.view(), View::Overview);
+        assert_eq!(s.shown_layout(false).as_ref().map(leaves), Some(vec![a.clone(), b.clone(), "thread:t1".into(), c.clone()]));
+
+        // Restart: the group and its view come back.
+        let mut back = AppState::new();
+        back.hydrate(s.snapshot());
+        assert_eq!(back.thread_groups, s.thread_groups);
+        assert_eq!(back.group_view().map(|g| g.id.clone()), Some(group.clone()));
+
+        // Closing a member takes it out; the overview itself keeps the group view.
+        back.remove_pane(&b);
+        assert_eq!(back.thread_groups.get(&group).unwrap().members, vec![a.clone(), "thread:t1".into(), c.clone()]);
+        back.set_view(View::Overview);
+        assert!(back.group_view().is_some());
+        // Leaving the overview leaves the group's view, the group stays.
+        back.set_view(View::Workspace);
+        assert!(back.group_view().is_none() && back.active_group.is_none());
+        assert_eq!(back.shown_layout(false), back.active().and_then(|w| w.layout.clone()));
+        back.remove_pane(&a);
+        back.remove_pane(&c);
+        assert!(back.thread_groups.is_empty(), "a group of one dissolves");
     }
 
     #[test]
