@@ -233,6 +233,27 @@ pub enum DropSide {
     Center,
 }
 
+/// The drop zone under the pointer: the edge of the target pane it is nearest to (`x`/`y` are the
+/// pointer's position across the pane, 0..1). Top/bottom stack the dropped pane above or below,
+/// left/right put it beside. `stacked` panes (a single column) only take top/bottom.
+pub fn nearest_side(x: f64, y: f64, stacked: bool) -> DropSide {
+    let mut sides = vec![(DropSide::Top, y), (DropSide::Bottom, 1.0 - y)];
+    if !stacked {
+        sides.splice(0..0, [(DropSide::Left, x), (DropSide::Right, 1.0 - x)]);
+    }
+    sides.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(DropSide::Bottom, |s| s.0)
+}
+
+/// The panes of `root` in one column, equally tall, in reading order: how a workspace shows
+/// while the side panel is open. Display only: the saved layout stays as it is.
+pub fn stacked(root: &LayoutNode) -> LayoutNode {
+    let ids = leaves(root);
+    if ids.len() == 1 {
+        return leaf(&ids[0]);
+    }
+    split(SplitDir::Col, ids.iter().map(|id| leaf(id)).collect(), None)
+}
+
 /// Moves `id` next to `target` on `side`, or swaps the two for `Center`. Joining a split that
 /// already runs in that direction adds a sibling instead of nesting.
 pub fn move_pane(root: &LayoutNode, id: &str, target: &str, side: DropSide) -> LayoutNode {
@@ -307,6 +328,63 @@ mod tests {
         assert_eq!(leaves(&moved), ["c", "a", "b"]);
         assert_eq!(children.len(), 3);
         assert!((sizes[0] - sizes[1]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn drop_zone_is_the_nearest_edge() {
+        assert_eq!(nearest_side(0.1, 0.5, false), DropSide::Left);
+        assert_eq!(nearest_side(0.9, 0.4, false), DropSide::Right);
+        assert_eq!(nearest_side(0.5, 0.2, false), DropSide::Top);
+        assert_eq!(nearest_side(0.45, 0.6, false), DropSide::Bottom);
+        // No centre zone: the middle still picks an edge.
+        assert_ne!(nearest_side(0.5, 0.5, false), DropSide::Center);
+        // Stacked panes only stack: even right at the left edge.
+        assert_eq!(nearest_side(0.02, 0.3, true), DropSide::Top);
+        assert_eq!(nearest_side(0.98, 0.7, true), DropSide::Bottom);
+    }
+
+    #[test]
+    fn stacking_keeps_reading_order_and_leaves_the_tree_alone() {
+        let tree = split(
+            SplitDir::Row,
+            vec![leaf("a"), split(SplitDir::Col, vec![leaf("b"), leaf("c")], Some(vec![0.7, 0.3]))],
+            Some(vec![0.6, 0.4]),
+        );
+        let saved = tree.clone();
+        let Split { dir, sizes, children } = stacked(&tree) else { panic!() };
+        assert_eq!(dir, SplitDir::Col);
+        assert_eq!(children, [leaf("a"), leaf("b"), leaf("c")]);
+        assert!(sizes.iter().all(|s| (s - 1.0 / 3.0).abs() < 1e-9));
+        assert_eq!(tree, saved);
+        assert_eq!(stacked(&leaf("a")), leaf("a"));
+    }
+
+    #[test]
+    fn dropping_on_a_stacked_pane_reorders_the_saved_layout_in_place() {
+        // Side panel open: a, b, c show stacked. Drag c above a.
+        let tree = split(SplitDir::Row, vec![leaf("a"), leaf("b"), leaf("c")], None);
+        let moved = move_pane(&tree, "c", "a", nearest_side(0.5, 0.1, true));
+        assert_eq!(leaves(&stacked(&moved)), ["c", "a", "b"]);
+        // The saved layout keeps b beside the a/c column.
+        let Split { dir, children, .. } = &moved else { panic!() };
+        assert_eq!(*dir, SplitDir::Row);
+        assert!(matches!(&children[0], Split { dir: SplitDir::Col, .. }));
+        assert_eq!(children[1], leaf("b"));
+    }
+
+    #[test]
+    fn top_and_bottom_stack_left_and_right_go_beside() {
+        let tree = split(SplitDir::Row, vec![leaf("a"), leaf("b")], None);
+        let below = move_pane(&tree, "b", "a", DropSide::Bottom);
+        let Split { dir, children, .. } = &below else { panic!() };
+        assert_eq!(*dir, SplitDir::Col);
+        assert_eq!(children, &[leaf("a"), leaf("b")]);
+        let beside = move_pane(&below, "b", "a", DropSide::Left);
+        let Split { dir, children, .. } = &beside else { panic!() };
+        assert_eq!(*dir, SplitDir::Row);
+        assert_eq!(children, &[leaf("b"), leaf("a")]);
+        // Dropping onto itself changes nothing.
+        assert_eq!(move_pane(&tree, "a", "a", DropSide::Top), tree);
     }
 
     #[test]

@@ -1047,8 +1047,8 @@ impl Root {
                     .min_w_0()
                     .truncate()
                     .text_size(T_MD)
-                    .font_weight(if focused { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                    .text_color(if focused { c.fg } else { c.muted })
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c.fg)
                     .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx));
                 if !is_thread {
                     el = el.on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
@@ -1065,7 +1065,7 @@ impl Root {
         let button = move |key: String, icon: IconName, tip: String| {
             div()
                 .id(SharedString::from(key))
-                .size(px(24.0))
+                .size(crate::theme::H_BTN_SM)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1075,7 +1075,7 @@ impl Root {
                 .hover(move |d| d.bg(c.hover).text_color(c.fg))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(Icon::new(icon).size(px(13.0)))
+                .child(Icon::new(icon).size(crate::theme::ICON_SM))
         };
 
         let cost = if compact { None } else { active_pane.and_then(|p| self.pane_cost(p, c, cx)) };
@@ -1111,11 +1111,11 @@ impl Root {
                         .max_w(px(176.0))
                         .items_center()
                         .gap_1()
-                        .text_size(px(10.5))
+                        .text_size(T_XS)
                         .font_family(mono.clone())
                         .text_color(if b_label == "shared folder" { c.subtle } else { teal })
                         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                        .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0())
+                        .child(Icon::new(IconName::GitBranch).size(crate::theme::ICON_XS).flex_shrink_0())
                         .child(div().min_w_0().truncate().child(b_label))
                         .into_any_element(),
                 )
@@ -1134,7 +1134,7 @@ impl Root {
                         .px_1p5()
                         .py(px(0.5))
                         .font_family(mono.clone())
-                        .text_size(px(10.5))
+                        .text_size(T_XS)
                         .text_color(teal)
                         .cursor_pointer()
                         .hover(move |d| d.bg(Hsla { a: 0.20, ..teal }))
@@ -1144,7 +1144,7 @@ impl Root {
                             cx.stop_propagation();
                             this.execute(Command::ShowChanges(dtarget.clone()), window, cx);
                         }))
-                        .child(Icon::new(IconName::FolderGit2).size(px(11.0)).flex_shrink_0())
+                        .child(Icon::new(IconName::FolderGit2).size(crate::theme::ICON_XS).flex_shrink_0())
                         .child(div().min_w_0().truncate().child(b))
                         .into_any_element(),
                 )
@@ -1167,7 +1167,7 @@ impl Root {
                             .px_1p5()
                             .py(px(0.5))
                             .font_family(mono.clone())
-                            .text_size(px(10.5))
+                            .text_size(T_XS)
                             .text_color(teal)
                             .cursor_pointer()
                             .hover(move |d| d.bg(Hsla { a: 0.20, ..teal }))
@@ -1177,7 +1177,7 @@ impl Root {
                                 cx.stop_propagation();
                                 this.execute(Command::ShowChanges(dtarget.clone()), window, cx);
                             }))
-                            .child(Icon::new(IconName::FolderGit2).size(px(11.0)).flex_shrink_0())
+                            .child(Icon::new(IconName::FolderGit2).size(crate::theme::ICON_XS).flex_shrink_0())
                             .child(div().min_w_0().truncate().child(clean))
                             .into_any_element(),
                     )
@@ -1191,9 +1191,9 @@ impl Root {
                             .items_center()
                             .gap_1()
                             .font_family(mono.clone())
-                            .text_size(px(10.5))
+                            .text_size(T_XS)
                             .text_color(c.subtle)
-                            .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0())
+                            .child(Icon::new(IconName::GitBranch).size(crate::theme::ICON_XS).flex_shrink_0())
                             .child(div().min_w_0().truncate().child(clean))
                             .into_any_element(),
                     )
@@ -1206,7 +1206,7 @@ impl Root {
                             .items_center()
                             .gap_1()
                             .font_family(mono.clone())
-                            .text_size(px(10.5))
+                            .text_size(T_XS)
                             .text_color(c.subtle)
                             .child("~")
                             .into_any_element(),
@@ -1222,7 +1222,7 @@ impl Root {
                             .text_size(T_XS)
                             .text_color(c.subtle)
                             .tooltip(|window, cx| Tooltip::new("Works in the project folder, not its own worktree").build(window, cx))
-                            .child(Icon::new(IconName::GitBranch).size(px(11.0)).flex_shrink_0())
+                            .child(Icon::new(IconName::GitBranch).size(crate::theme::ICON_XS).flex_shrink_0())
                             .child("shared folder")
                             .into_any_element(),
                     )
@@ -1439,7 +1439,7 @@ impl Root {
                 Some(
                     div()
                         .id(SharedString::from(format!("close-{id}")))
-                        .size(px(24.0))
+                        .size(crate::theme::H_BTN_SM)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1456,7 +1456,7 @@ impl Root {
                                 this.exit_overview_sub_thread(tid, cx);
                             }
                         }))
-                        .child(Icon::new(IconName::X).size(px(13.0)))
+                        .child(Icon::new(IconName::X).size(crate::theme::ICON_SM))
                         .into_any_element(),
                 )
             }
@@ -1467,7 +1467,7 @@ impl Root {
                     let sub_count = *sub_count;
                     div()
                         .id(SharedString::from(format!("close-{id}")))
-                        .size(px(24.0))
+                        .size(crate::theme::H_BTN_SM)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1481,7 +1481,7 @@ impl Root {
                             cx.stop_propagation();
                             this.confirm_close_thread(&tid, &ttitle, sub_count, window, cx);
                         }))
-                        .child(Icon::new(IconName::X).size(px(13.0)))
+                        .child(Icon::new(IconName::X).size(crate::theme::ICON_SM))
                         .into_any_element()
                 })
             }
@@ -1498,18 +1498,18 @@ impl Root {
                 .bg(pill_bg)
                 .px_1p5()
                 .py(px(0.5))
-                .text_size(px(10.5))
+                .text_size(T_XS)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(c.fg)
                 .child(w)
         });
         let bar = progress.as_ref().map(|p| {
-            // Inset past the rounded corners (radius 12) so the track sits inside the header instead of poking out of it.
+            // Inset past the rounded corners so the line sits on the header's bottom edge, not around it.
             div()
                 .absolute()
-                .left(px(14.0))
-                .right(px(14.0))
-                .bottom(px(3.0))
+                .left(crate::theme::SP_5)
+                .right(crate::theme::SP_5)
+                .bottom_0()
                 .h(px(2.0))
                 .child(progress::progress_bar(Some(p), status, &c).h_full().bg(Hsla { a: if c.light { 0.08 } else { 0.10 }, ..c.fg }))
         });
@@ -1517,11 +1517,6 @@ impl Root {
             AgentStatus::NeedsInput => crate::theme::blend(c.raised, c.warning, if c.light { 0.14 } else { 0.13 }),
             AgentStatus::Error => crate::theme::blend(c.raised, c.danger, if c.light { 0.12 } else { 0.13 }),
             _ => c.raised,
-        };
-        let badge_tint = match provider.as_str() {
-            "claude" => c.claude,
-            "winfer" => c.accent,
-            id => crate::theme::brand::tint(id).unwrap_or(c.muted),
         };
         let meta_row = match status {
             AgentStatus::NeedsInput => div()
@@ -1532,7 +1527,7 @@ impl Root {
                 .overflow_hidden()
                 .text_size(T_XS)
                 .children(workspace_chip)
-                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(10.5)).text_color(c.warning).child("Waiting for your input")),
+                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.warning).child("Waiting for your input")),
             AgentStatus::Error => div()
                 .flex()
                 .min_w_0()
@@ -1541,7 +1536,7 @@ impl Root {
                 .overflow_hidden()
                 .text_size(T_XS)
                 .children(workspace_chip)
-                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(px(10.5)).text_color(c.danger).child("The process stopped with an error")),
+                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.danger).child("The process stopped with an error")),
             _ => div()
                 .flex()
                 .min_w_0()
@@ -1569,7 +1564,7 @@ impl Root {
                     .rounded_full()
                     .bg(pill_bg)
                     .font_family(mono.clone())
-                    .text_size(px(10.5))
+                    .text_size(T_XS)
                     .child(div().text_color(c.success).child(format!("+{}", st.adds)))
                     .child(div().text_color(c.danger).child(format!("-{}", st.dels)));
                 if caps.can_diff && let Some(dpid) = diff_pane_id.clone() {
@@ -1588,20 +1583,9 @@ impl Root {
             });
 
         let telemetry = cost.map(|cost| div().flex().flex_shrink_0().items_center().h(px(24.0)).px_2().rounded_full().bg(pill_bg).child(cost));
-        let island_shadow = if c.light {
-            vec![
-                BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.10), offset: point(px(0.0), px(6.0)), blur_radius: px(16.0), spread_radius: px(-6.0), inset: false },
-                BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.06), offset: point(px(0.0), px(2.0)), blur_radius: px(5.0), spread_radius: px(-1.0), inset: false },
-                BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.04), offset: point(px(0.0), px(1.0)), blur_radius: px(2.0), spread_radius: px(0.0), inset: false },
-            ]
-        } else {
-            vec![
-                BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.50), offset: point(px(0.0), px(8.0)), blur_radius: px(22.0), spread_radius: px(-6.0), inset: false },
-                BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.30), offset: point(px(0.0), px(2.0)), blur_radius: px(6.0), spread_radius: px(-1.0), inset: false },
-                BoxShadow { color: hsla(0.0, 0.0, 0.0, 0.20), offset: point(px(0.0), px(1.0)), blur_radius: px(2.0), spread_radius: px(0.0), inset: false },
-            ]
-        };
         let bg_chip = bg_pane_id.as_deref().and_then(|pid| self.render_bg_chip(pid, c, cx));
+        // The divider only separates the live pills from the actions.
+        let has_pills = bg_chip.is_some() || url_el.is_some() || diff_chip.is_some() || telemetry.is_some();
         let group_id = SharedString::from(format!("hdr-grp-{id}"));
         let dragging = matches!(&self.drag, Some(Drag::Pane { id: drag_id, .. }) if *drag_id == id);
         let focus_on_drag = thread_ctx.is_some();
@@ -1612,19 +1596,18 @@ impl Root {
             .group(group_id.clone())
             .relative()
             .flex_shrink_0()
-            .mx_2()
-            .mt_2()
+            .mx(crate::theme::SP_3)
+            .mt(crate::theme::SP_3)
             .mb_0()
             .flex()
             .items_center()
-            .gap_2p5()
-            .px_2()
-            .py(px(7.0))
-            .rounded_xl()
+            .gap(crate::theme::SP_5)
+            .px(crate::theme::SP_3)
+            .py(crate::theme::SP_3)
+            .rounded(crate::theme::R_MD)
             .bg(fill)
             .border_1()
-            .border_color(c.edge)
-            .shadow(island_shadow)
+            .border_color(c.border)
             .when_some(pane_header_cursor(archived_drag_lock, dragging), |d, cursor| d.cursor(cursor))
             .when(!archived_drag_lock, |d| {
                 d.on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -1650,7 +1633,7 @@ impl Root {
                 }))
             })
             .children(bar)
-            // Left: Provider avatar + live status dot
+            // Left: provider tile (neutral surface, brand mark) + live status dot ringed by the header fill
             .child(
                 div()
                     .relative()
@@ -1659,9 +1642,9 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_lg()
-                    .bg(Hsla { a: if c.light { 0.14 } else { 0.20 }, ..badge_tint })
-                    .child(crate::ui::code_pickers::mark(c, &provider, 14.0, 1.0))
+                    .rounded(crate::theme::R_MD)
+                    .bg(c.active)
+                    .child(crate::ui::code_pickers::mark(c, &provider, crate::theme::ICON / px(1.0), 1.0))
                     .child(
                         div()
                             .absolute()
@@ -1669,10 +1652,10 @@ impl Root {
                             .bottom(px(-3.0))
                             .rounded_full()
                             .bg(fill)
-                            .p(px(2.0))
+                            .p(crate::theme::SP_1)
                             .child(match status {
-                                AgentStatus::Working => dot_spinner(status_color(status, &c), 6.0, SharedString::from(format!("head-sp-{id}"))).into_any_element(),
-                                _ => div().size(px(6.0)).rounded_full().bg(status_color(status, &c)).into_any_element(),
+                                AgentStatus::Working => dot_spinner(status_color(status, &c), 8.0, SharedString::from(format!("head-sp-{id}"))).into_any_element(),
+                                _ => div().size(px(8.0)).rounded_full().bg(status_color(status, &c)).into_any_element(),
                             }),
                     ),
             )
@@ -1683,7 +1666,7 @@ impl Root {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .when(narrow, |d| d.invisible().w(px(0.0)))
+                    // The title and folder line always stay: narrow tiles move actions into "…" instead.
                     .child(
                         div()
                             .flex()
@@ -1691,6 +1674,7 @@ impl Root {
                             .items_center()
                             .gap_1p5()
                             .line_height(px(16.0))
+                            .min_w(px(40.0))
                             .child(title)
                             .children(remote_badge.as_deref().map(|m| machine_chip(m, c))),
                     )
@@ -1707,14 +1691,14 @@ impl Root {
                     .children(url_el)
                     .children(diff_chip)
                     .children(telemetry)
-                    .when(!narrow, |d| d.child(div().w(px(1.0)).h(px(16.0)).bg(c.border)))
+                    .when(has_pills, |d| d.child(div().w(px(1.0)).h(px(16.0)).bg(c.border)))
                     .child(
                         div()
                             .flex()
                             .flex_shrink_0()
                             .items_center()
                             .gap(px(1.0))
-                            .when(!focused, |d| d.opacity(0.48).group_hover(group_id, |d| d.opacity(1.0)))
+                            .when(!focused, |d| d.opacity(0.55).group_hover(group_id, |d| d.opacity(1.0)))
                             .child(menu_button)
                             .children(actions)
                             .children(close),

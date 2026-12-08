@@ -171,6 +171,7 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     add("Stop all agents", C::InterruptAll);
     add("Approve agent's request", C::Approve(focused()));
     add("Broadcast to all agents…", overlay(Overlay::Broadcast));
+    add("Agent bar: message, approve or interrupt a group", C::ToggleAgentBar);
     add("Race mode…", overlay(Overlay::Race));
     add("A/B test an agent with and without tools…", overlay(Overlay::AbTest));
     add("Recipes…", overlay(Overlay::Recipes));
