@@ -2,7 +2,7 @@
 //! (port of `features/code/CodePane.tsx`, `Transcript.tsx` and `Composer.tsx`).
 //! Panels that open over the transcript live in `code_sheets.rs`.
 
-use crate::theme::{T_MD, T_SM, T_XS};
+use crate::theme::{R_SM, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
 use crate::code::bg_note::BgNote;
 use crate::code::commands::{self, Effect};
 use crate::code::names::{backend_of, model_name};
@@ -209,23 +209,6 @@ pub(super) fn elapsed(ms: u64) -> String {
 
 pub(super) fn tokens(n: u64) -> String {
     if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { format!("{:.1}k", n as f64 / 1e3) } else { n.to_string() }
-}
-
-fn tool_icon(name: &str) -> IconName {
-    match name {
-        "Read" => IconName::FileText,
-        "Grep" => IconName::Search,
-        "Glob" => IconName::FolderSearch,
-        "Bash" => IconName::SquareTerminal,
-        "Edit" | "Write" => IconName::FilePen,
-        "Agent" => IconName::Bot,
-        "Swarm" => IconName::Network,
-        "Swarm post" | "Swarm board" => IconName::MessageSquareText,
-        "Swarm wait" => IconName::Clock,
-        "Workflow" => IconName::Workflow,
-        "WebFetch" | "WebSearch" => IconName::Globe,
-        _ => IconName::Wrench,
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -539,17 +522,21 @@ fn turn_row(env: &Env, key: &str, ms: Option<u64>, steps: usize) -> AnyElement {
         .debug_selector(move || selector.clone())
         .flex()
         .items_center()
-        .gap_1p5()
-        .h(px(28.0))
+        .gap(SP_3)
+        .h(px(26.0))
         .cursor_pointer()
-        .text_size(px(12.5 * env.scale))
+        .text_size(px(12.0 * env.scale))
         .text_color(c.muted)
         .hover(move |d| d.text_color(c.fg))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(turn_label(ms, steps))
-        .child(div().flex_shrink_0().flex().items_center().opacity(0.55).child(toggle_chevron(key, open, toggled, c.fg)));
+        // Mockup `.tcol`: "› Worked for 18m 04s  13 steps", the count dimmer.
+        .child(toggle_chevron(key, open, toggled, c.subtle))
+        .map(|d| match turn_label(ms, steps).split_once(" · ") {
+            Some((head, meta)) => d.child(head.to_string()).child(div().ml(SP_2).text_size(px(11.0 * env.scale)).text_color(c.subtle).child(meta.to_string())),
+            None => d.child(turn_label(ms, steps)),
+        });
     enter(env, key, div().w_full().flex().py(px(pad)).child(head))
 }
 
@@ -2049,10 +2036,13 @@ fn user_row(env: &Env, text: &str, images: &[String], key: &str, first: bool) ->
     };
     let top = if first { 0.0 } else if env.compact { 10.0 } else { 22.0 };
     let text = display_user_text(text);
-    let full = list_wraps(text, 13.0 * env.scale, env.width * 0.82 - 30.0);
+    let full = list_wraps(text, 13.0 * env.scale, env.width * 0.78 - 28.0);
     let dbg_key = key.to_string();
     enter(env, key, div().debug_selector(move || format!("cw-user-{dbg_key}")).w_full().flex().flex_col().items_end().pt(px(top)).pb(px(6.0)).child(
-        div().max_w(relative(0.82)).when(full, |d| d.w(relative(0.82))).flex().flex_col().gap_2().rounded_2xl().bg(alpha(c.accent, 0.13)).border_1().border_color(alpha(c.accent, 0.28)).px_3p5().py_2p5().text_size(env.text()).line_height(relative(1.5)).text_color(c.fg)
+        // Mockup `.u`: a raised bubble with a hairline edge, its bottom-right corner tucked in.
+        div().max_w(relative(0.78)).when(full, |d| d.w(relative(0.78))).flex().flex_col().gap_2()
+            .rounded_tl(px(14.0)).rounded_tr(px(14.0)).rounded_bl(px(14.0)).rounded_br(px(4.0))
+            .bg(c.raised).border_1().border_color(c.border).px(px(13.0)).py(px(9.0)).text_size(env.text()).line_height(relative(1.5)).text_color(c.fg)
             // Only add the image row when there are images: an empty row still takes a flex gap and pushes the text down.
             .when(!decoded.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().items_start().gap_1p5().children(decoded.into_iter().enumerate().map(|(i, image)| {
                 let (view, full) = (env.view.clone(), image.clone());
@@ -2325,9 +2315,9 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
     let link_down = link_down && !show_body;
     let tint = if ok == Some(false) { c.danger } else { tool_tint(c, name) };
     let status: AnyElement = match ok {
-        Some(true) => Icon::new(IconName::Check).size(px(13.0)).text_color(c.success).into_any_element(),
-        Some(false) => Icon::new(IconName::X).size(px(13.0)).text_color(c.danger).into_any_element(),
-        None => spinner(c.accent, 13.0, SharedString::from(format!("sp-{key}"))).into_any_element(),
+        Some(true) => Icon::new(IconName::Check).size(px(12.0)).text_color(c.success).into_any_element(),
+        Some(false) => Icon::new(IconName::X).size(px(12.0)).text_color(c.danger).into_any_element(),
+        None => spinner(c.accent, 12.0, SharedString::from(format!("sp-{key}"))).into_any_element(),
     };
     let right = match (ended, started) {
         (Some(e), s) if s > 0 && e >= s => Some(elapsed(e - s)),
@@ -2337,18 +2327,18 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
     let counts = diff.map(diff_counts).filter(|(a, d)| a + d > 0);
     let (view, k) = (env.view.clone(), key.to_string());
     let dbg_k = key.to_string();
-    let head = div().id(SharedString::from(format!("t-{key}"))).debug_selector(move || format!("t-{dbg_k}")).w_full().flex().items_center().gap_2().h(px(34.0)).px_2p5().rounded_t_xl().when(!show_body, |d| d.rounded_b_xl()).cursor_pointer().hover(move |d| d.bg(alpha(c.hover, 0.6)))
+    // Mockup `.tci`: status icon, the tool in the foreground, what it ran in mono, counts and time on the right.
+    let head = div().id(SharedString::from(format!("t-{key}"))).debug_selector(move || format!("t-{dbg_k}")).w_full().flex().items_center().gap(SP_4).h(px(28.0)).px(SP_4).rounded_t(R_SM).when(!show_body, |d| d.rounded_b(R_SM)).cursor_pointer().hover(move |d| d.bg(c.hover))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(div().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().bg(alpha(tint, 0.14)).child(Icon::new(tool_icon(name)).size(px(13.0)).text_color(tint)))
-        .child(div().flex_shrink_0().text_size(env.small()).text_color(c.fg).child(name.to_string()))
-        .child(div().flex_1().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(11.5 * env.scale)).text_color(c.muted).child(crate::code::tool_summary::display_title(name, input, title)))
+        .child(div().w(px(12.0)).flex_shrink_0().flex().items_center().justify_center().child(status))
+        .child(div().min_w(px(42.0)).flex_shrink_0().text_size(env.small()).font_weight(FontWeight::MEDIUM).text_color(if ok == Some(false) { tint } else { c.fg }).child(name.to_string()))
+        .child(div().flex_1().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(12.0 * env.scale)).text_color(c.muted).child(crate::code::tool_summary::display_title(name, input, title)))
         .when_some(counts, |d, (a, r)| d.child(div().flex().flex_shrink_0().gap_1().text_size(T_XS).font_family(env.mono.clone()).child(div().text_color(c.success).child(format!("+{a}"))).child(div().text_color(c.danger).child(format!("−{r}")))))
         .when_some(right, |d, r| d.child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(r)))
-        .child(div().w(px(14.0)).flex_shrink_0().flex().items_center().justify_center().child(status))
         .child(toggle_chevron(key, open, toggled, c.subtle));
-    let mut card = div().w_full().rounded_xl().overflow_hidden().child(head);
+    let mut card = div().w_full().rounded(R_SM).overflow_hidden().child(head);
     if show_body {
         let secs = toolbody::sections(name, input, output, diff);
         let mut body = div().p_2().flex().flex_col().gap_2();
@@ -2378,9 +2368,9 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
     } else {
         card.into_any_element()
     };
-    // Connector segments from the row's edges to the icon badge (22px, centred in the 34px head, 10px in).
-    let pad = if env.compact { 1.5 } else { 3.0 };
-    let (x, gap) = (px(10.0 + 11.0 - 0.5), pad + 6.0);
+    // Connector segments from the row's edges to the status icon (12px, centred in the 28px head, 8px in).
+    let pad = if env.compact { 1.0 } else { 1.5 };
+    let (x, gap) = (px(8.0 + 6.0 - 0.5), pad + 6.0);
     let seg = || div().absolute().left(x).w(px(1.0)).h(px(gap)).bg(c.border);
     enter(env, key, div().relative().w_full().py(px(pad)).child(card)
         .when(link_up, |d| d.child(seg().top_0()))
@@ -2457,12 +2447,15 @@ fn notice_row(env: &Env, key: &str, text: &str, error: bool) -> AnyElement {
         }
     }
     let c = env.c;
-    let (icon, color) = if error { (IconName::TriangleAlert, c.danger) } else { (IconName::Info, c.subtle) };
-    enter(env, key, div().w_full().flex().justify_center().py_1p5().child(
-        div().max_w(relative(0.9)).flex().items_start().gap_1p5().rounded_xl().px_3().py_1p5().border_1().border_color(if error { alpha(c.danger, 0.4) } else { c.border }).bg(if error { alpha(c.danger, 0.08) } else { c.raised }).text_size(env.small()).line_height(relative(1.5)).text_color(if error { c.danger } else { c.muted })
-            .child(div().mt(px(2.0)).child(Icon::new(icon).size(px(12.0)).text_color(color)))
-            .child(div().min_w_0().whitespace_normal().child(text.to_string())),
-    ))
+    // Mockup `.inl` / `.sysl`: an inline line, not a card. Errors lead with their first line in the
+    // foreground and keep the rest as a log hanging off a hairline (`.elog`).
+    let (first, rest) = if error { text.split_once('\n').map_or((text, ""), |(a, b)| (a, b.trim_end())) } else { (text, "") };
+    let (icon, color) = if error { (IconName::X, c.danger) } else { (IconName::Info, c.subtle) };
+    enter(env, key, div().w_full().flex().flex_col().gap(SP_3).py(px(4.0)).text_size(env.small()).line_height(relative(1.5))
+        .child(div().flex().items_start().gap(SP_4).text_color(if error { c.fg } else { c.subtle })
+            .child(div().mt(px(3.0)).flex_shrink_0().child(Icon::new(icon).size(px(13.0)).text_color(color)))
+            .child(div().min_w_0().whitespace_normal().child(first.to_string())))
+        .when(!rest.is_empty(), |d| d.child(div().ml(px(21.0)).pl(SP_5).border_l_1().border_color(c.border_strong).font_family(env.mono.clone()).text_size(T_XS).text_color(c.muted).whitespace_normal().max_h(px(160.0)).overflow_hidden().child(rest.to_string()))))
 }
 
 fn handoff_row(env: &Env, key: &str, from_model: &str, from_actual: Option<&str>, to_model: &str) -> AnyElement {
@@ -2836,25 +2829,31 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
             (false, false) => "steps",
         };
         let label = format!("{count} {unit}");
+        // Mockup `.tc`: "› 3 tool calls  Read theme.rs · Grep px(" — chevron first, a dim preview after.
+        let preview = work_group_preview(slice);
         div()
+            .w_full()
             .flex()
             .child(
                 div()
                     .id(SharedString::from(format!("wg-{key}")))
                     .group(group)
+                    .max_w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .h(px(28.0))
+                    .gap(SP_3)
+                    .h(px(26.0))
                     .cursor_pointer()
-                    .text_size(px(12.5 * env.scale))
-                    .text_color(c.muted)
-                    .hover(move |d| d.text_color(c.fg))
+                    .text_size(px(12.0 * env.scale))
+                    .text_color(c.subtle)
+                    .hover(move |d| d.text_color(c.muted))
                     .on_click(move |_, _, cx| {
                         let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
                     })
-                    .child(label)
-                    .child(chev),
+                    .child(chev)
+                    .child(div().flex_shrink_0().child(label))
+                    .when(!preview.is_empty(), |d| d.child(div().min_w_0().truncate().ml(SP_2).text_size(px(11.0 * env.scale)).text_color(c.idle).child(preview))),
             )
             .into_any_element()
     };
@@ -2881,10 +2880,34 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
             children,
         };
         let dbg_wg = key.to_string();
-        let body = div().w_full().flex().flex_col().pt_1().debug_selector(move || format!("wg-body-{dbg_wg}")).child(list);
+        // Mockup `.tcl`: the calls hang off a hairline under the chevron.
+        let body = div().w_full().flex().flex_col().pt_1().ml(px(5.0)).pl(SP_6).border_l_1().border_color(c.border_strong).debug_selector(move || format!("wg-body-{dbg_wg}")).child(list);
         wrap = wrap.child(toggle_body(key, toggled, body));
     }
     enter(env, key, wrap)
+}
+
+/// What a finished work group ran, for its one-line preview: the first three calls as
+/// "Read theme.rs · Grep px(", with "· +N" for the rest.
+fn work_group_preview(slice: &[Item]) -> String {
+    let calls: Vec<String> = slice
+        .iter()
+        .filter_map(|it| match it {
+            Item::Tool { name, title, input, .. } => {
+                let t = crate::code::tool_summary::display_title(name, input, title);
+                let f = if name.eq_ignore_ascii_case("bash") { String::new() } else { file_label(&t) };
+                let short = if f.is_empty() { t.chars().take(24).collect::<String>() } else { f };
+                let name = name.rsplit(" · ").next().unwrap_or(name);
+                Some(if short.is_empty() { name.to_string() } else { format!("{name} {short}") })
+            }
+            _ => None,
+        })
+        .collect();
+    let mut out = calls.iter().take(3).cloned().collect::<Vec<_>>().join(" · ");
+    if calls.len() > 3 {
+        out.push_str(&format!(" · +{}", calls.len() - 3));
+    }
+    out
 }
 
 /// Whether a tool row currently shows its body (open, or animating closed).
@@ -3356,17 +3379,19 @@ impl CodeView {
             n => format!("{n} messages queued"),
         };
         let info = [detail, queued].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-        let stop = div().id("cw-limit-stop").flex_shrink_0().h(px(22.0)).px_2().flex().items_center().rounded_md().cursor_pointer().text_color(c.muted)
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
+        // Mockup `.inl`: the reason with when it resumes, and its actions as quiet links below.
+        let link = |id: &'static str, label: &'static str, pri: bool| div().id(id).cursor_pointer().text_color(if pri { c.fg } else { c.muted }).hover(move |d| d.text_color(c.fg).underline()).child(label);
+        let dot = || div().px(SP_5).text_color(c.subtle).child("·");
+        let stop = link("cw-limit-stop", if st.paused_until.is_some() { "Stop waiting" } else { "Drop queue" }, true)
             .tooltip(tip(if st.paused_until.is_some() { "Stop waiting and drop the queued messages (Esc)" } else { "Drop the queued messages (Esc)" }))
-            .on_click(cx.listener(|this, _, _, cx| this.send(Cmd::Interrupt, cx)))
-            .child(if st.paused_until.is_some() { "Stop waiting" } else { "Drop queue" });
-        let row = div().flex().items_center().gap_2().h(px(34.0)).px_3().text_size(T_SM).text_color(c.muted)
-            .child(Icon::new(IconName::Clock).size(px(13.0)).text_color(c.warning))
-            .child(div().text_color(c.fg).child(title))
-            .child(div().flex_1().min_w_0().truncate().text_color(c.subtle).child(info))
-            .child(stop);
-        Some(dock_inset(div().mb_2().rounded_xl().bg(c.raised).overflow_hidden().child(row), false).into_any_element())
+            .on_click(cx.listener(|this, _, _, cx| this.send(Cmd::Interrupt, cx)));
+        let switch = st.paused_until.is_some().then(|| link("cw-limit-model", "Switch model", false).on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Sheet::Model, cx))));
+        let line = div().flex().items_center().gap(SP_4).text_size(T_MD).text_color(c.fg)
+            .child(Icon::new(IconName::Clock).size(px(14.0)).text_color(c.warning))
+            .child(div().flex_shrink_0().child(title))
+            .child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(info));
+        let links = div().flex().items_center().pl(px(22.0)).text_size(T_SM).child(stop).when_some(switch, |d, s| d.child(dot()).child(s));
+        Some(dock_inset(div().mb_2().px(SP_2).flex().flex_col().gap(SP_3).child(line).child(links), false).into_any_element())
     }
 
     /// The live subagents (or swarm workers) above the composer, in the sub-threads row's calm
@@ -3680,7 +3705,7 @@ impl CodeView {
         let cache_pct = if turn_in > 0 && turn_cached > 0 { Some((((turn_cached as f64 / turn_in as f64) * 100.0).round() as u64).min(100)) } else { None };
         // "Working" itself trails the transcript; this row starts with the elapsed time.
         let pad_x = if lay.tight_x { px(8.0) } else { px(12.0) };
-        let row = div().h(px(26.0)).flex().items_center().gap_1p5().px(pad_x).text_size(px(11.5)).text_color(c.subtle)
+        let row = div().h(px(24.0)).flex().items_center().gap_1p5().px(pad_x).font_family(mono.clone()).text_size(T_XS).text_color(c.subtle)
             .when_some(secs.clone(), |d, s| d.child(div().font_family(mono.clone()).child(s)))
             .when(turn_in > 0, |d| {
                 let in_label = if let (Some(pct), false) = (cache_pct, lay.tight_x) {

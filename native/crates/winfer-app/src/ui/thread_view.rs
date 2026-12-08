@@ -2,7 +2,7 @@
 //! breadcrumb navigation ("workspace / Thread title / Sub-thread name", the title going back to Main),
 //! and inline quick-answer / Approve routing.
 
-use crate::theme::{H_CHIP, R_SM, T_MD, T_SM, T_XS};
+use crate::theme::{H_CHIP, R_SM, SP_7, T_MD, T_SM, T_XS};
 use crate::ui::kit;
 use super::answer::Via;
 use super::commands::{Command, PaneRef};
@@ -577,45 +577,32 @@ pub(in crate::ui) fn render_model_stack(families: &[Option<Family>], size: f32, 
 /// discs, two lines (title, colored state), then muted elapsed time and a chevron.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn card_head(id: SharedString, c: Colors, scale: f32, discs: Div, title: String, state: String, state_color: Hsla, elapsed: &str, open: bool, extra: Option<AnyElement>) -> Stateful<Div> {
+    // Mockup `.sth`: one line, "3 sub-threads  1 working · 1 asks  · 4m ⌄", left-aligned.
     div()
         .id(id)
         .w_full()
         .flex()
         .items_center()
-        .justify_between()
-        .gap_3()
-        .px_2()
-        .py_1p5()
-        .rounded_lg()
+        .gap(px(10.0))
+        .px_1()
+        .py_1()
+        .rounded(R_SM)
         .cursor_pointer()
         .hover(move |d| d.bg(c.hover))
+        .child(discs)
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_2p5()
+                .gap(px(8.0))
                 .min_w_0()
-                .child(discs)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .min_w_0()
-                        .child(div().truncate().text_size(px(13.0 * scale)).line_height(px(17.0 * scale)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title))
-                        .child(div().truncate().text_size(px(11.5 * scale)).line_height(px(15.0 * scale)).font_weight(FontWeight::MEDIUM).text_color(state_color).child(state)),
-                ),
+                .child(div().flex_shrink_0().text_size(px(12.0 * scale)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
+                .child(div().min_w_0().truncate().text_size(px(11.0 * scale)).text_color(state_color).child(state)),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .flex_shrink_0()
-                .children(extra)
-                .when(!elapsed.is_empty(), |d| d.child(div().text_size(px(11.0 * scale)).text_color(c.subtle).child(elapsed.to_string())))
-                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.0)).text_color(c.subtle)),
-        )
+        .when(!elapsed.is_empty(), |d| d.child(div().flex_shrink_0().text_size(px(11.0 * scale)).text_color(c.subtle).child(format!("· {elapsed}"))))
+        .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).flex_shrink_0().text_color(c.subtle))
+        .child(div().flex_1())
+        .children(extra)
 }
 
 /// The calm state line of the subagents card, with its tone: running (accent) first, else
@@ -670,7 +657,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
     let state_color = sub_state_color(state_tone, c);
 
     let head_id = format!("{key}-head");
-    let head = card_head(SharedString::from(head_id.clone()), c, env.scale, render_model_stack(&families, 22.0, c.panel, c), count_label, state_text, state_color, &card.elapsed, open, None)
+    let head = card_head(SharedString::from(head_id.clone()), c, env.scale, render_model_stack(&families, 20.0, c.panel, c), count_label, state_text, state_color, &card.elapsed, open, None)
         .debug_selector(move || head_id.clone())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {
@@ -685,15 +672,17 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
         .child(head);
 
     if open {
+        // Mockup `.stb`: the rows hang off a hairline under the first disc.
         let mut rows_box = div()
             .w_full()
-            .pl(px(30.0))
-            .pr_1()
+            .ml(px(9.0))
+            .pl(SP_7)
+            .border_l_1()
+            .border_color(c.border_strong)
             .flex()
-            .flex_col();
-        let total = card.rows.len();
+            .flex_col()
+            .gap(px(2.0));
         for (i, row) in card.rows.iter().enumerate() {
-            let is_last = i + 1 == total;
             let dot = sub_dot_color(row.status, row.asks, c);
             let drill_view = env.view.clone();
             let (tid, pid) = (card.task_id.clone(), row.pane_id.clone());
@@ -732,7 +721,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                         .font_family(env.mono.clone())
                         .text_size(px(10.5 * env.scale))
                         .child(div().text_color(c.success).child(format!("+{adds}")))
-                        .child(div().text_color(c.danger).child(format!("-{dels}"))),
+                        .child(div().text_color(c.danger).child(format!("\u{2212}{dels}"))),
                 );
             }
 
@@ -755,10 +744,12 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                     .items_center()
                                     .rounded_md()
                                     .text_size(T_XS)
-                                    .font_weight(if primary { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                     .cursor_pointer()
-                                    .when(primary, |d| d.bg(c.warning).text_color(c.ink).hover(|d| d.opacity(0.9)))
-                                    .when(!primary, |d| d.border_1().border_color(c.edge).bg(c.panel).text_color(c.fg).hover(move |d| d.bg(c.hover)))
+                                    // Mockup: quiet line buttons ("Answer"); the first option leads in the foreground.
+                                    .border_1()
+                                    .border_color(c.border_strong)
+                                    .text_color(if primary { c.fg } else { c.muted })
+                                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
                                     .tooltip({
                                         let full = opt.clone();
                                         move |window, cx| Tooltip::new(format!("Answer: {full}")).build(window, cx)
@@ -792,12 +783,12 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                 .flex()
                                 .items_center()
                                 .rounded_md()
-                                .bg(c.warning)
-                                .text_color(c.ink)
+                                .border_1()
+                                .border_color(c.border_strong)
+                                .text_color(c.fg)
                                 .text_size(T_XS)
-                                .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
-                                .hover(|d| d.opacity(0.9))
+                                .hover(move |d| d.bg(c.hover))
                                 .tooltip(|window, cx| Tooltip::new("Approve this request").build(window, cx))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .debug_selector({ let sel = asker.as_ref().map(|id| format!("sub-approve-{id}")).unwrap_or_default(); move || sel.clone() })
@@ -826,14 +817,10 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                 .flex()
                                 .items_center()
                                 .rounded_md()
-                                .bg(Hsla { a: 0.16, ..c.warning })
-                                .border_1()
-                                .border_color(Hsla { a: 0.45, ..c.warning })
-                                .text_color(c.warning)
+                                .text_color(c.fg)
                                 .text_size(T_XS)
-                                .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
-                                .hover(move |d| d.bg(Hsla { a: 0.25, ..c.warning }))
+                                .hover(move |d| d.bg(c.hover))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
@@ -842,50 +829,37 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                                         None => cx.emit(SubThreadEvent::Drill { task_id: t.clone(), pane_id: p.clone() }),
                                     });
                                 })
-                                .child(format!("{label} →")),
+                                .child(label.to_string()),
                         );
                     }
                 }
             }
 
-            let left = div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(dot))
-                .child(model_badge::calm_disc(c, row.family.unwrap_or(Family::Other), c.panel, 16.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(div().min_w_0().truncate().text_size(px(12.5 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(row.name.clone()))
-                                .when(!row.model_name.is_empty(), |d| {
-                                    d.child(div().flex_shrink_0().text_size(px(11.0 * env.scale)).text_color(c.subtle).child(row.model_name.clone()))
-                                })
-                                .children(row.machine.as_deref().map(|m| super::home_view::machine_chip(m, c))),
-                        )
-                        .when(!row.detail.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.5 * env.scale))
-                                    .text_color(if row.asks { c.warning } else { c.muted })
-                                    .child(row.detail.clone()),
-                            )
-                        }),
-                );
+            // Mockup `.str`: status mark, then "name ……… model" over "activity ……… actions".
+            let mark: AnyElement = if row.status == AgentStatus::Working && !row.asks {
+                spinner(c.muted, 11.0, SharedString::from(format!("{key}-row-sp-{i}"))).into_any_element()
+            } else {
+                div().size(px(6.0)).rounded_full().bg(dot).into_any_element()
+            };
+            let model = (!row.model_name.is_empty()).then(|| {
+                div().flex().flex_shrink_0().items_center().gap(px(5.0)).text_size(px(11.0 * env.scale)).text_color(c.subtle)
+                    .child(model_badge::calm_disc(c, row.family.unwrap_or(Family::Other), c.panel, 14.0))
+                    .child(row.model_name.clone())
+            });
+            let line1 = div().flex().items_center().gap_2().min_w_0()
+                .child(div().min_w_0().truncate().text_size(px(12.0 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(row.name.clone()))
+                .child(div().flex_1())
+                .children(row.machine.as_deref().map(|m| super::home_view::machine_chip(m, c)))
+                .children(model);
+            let line2 = div().flex().items_center().gap(px(6.0)).min_h(px(20.0)).min_w_0().text_size(px(11.0 * env.scale)).text_color(c.subtle)
+                .when(!row.detail.is_empty(), |d| {
+                    d.child(div().min_w_0().truncate().when(row.asks, |d| d.child(div().flex_shrink_0().text_color(c.warning).child("Asks:"))).flex().gap(px(5.0)).child(div().min_w_0().truncate().child(row.detail.clone())))
+                })
+                .child(div().flex_1())
+                .child(actions);
+            let left = div().flex_1().min_w_0().flex().gap(px(10.0))
+                .child(div().w(px(12.0)).h(px(20.0)).flex_shrink_0().flex().items_center().justify_center().child(mark))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(line1).child(line2));
 
             rows_box = rows_box.child(
                 div()
@@ -893,15 +867,11 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                     .debug_selector({ let sel = sub.as_ref().map_or_else(|| format!("{key}-row-{i}"), |s| format!("sub-row-{}", s.id)); move || sel.clone() })
                     .w_full()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    // After `px_2`, which would otherwise take the indent back.
-                    .when_some(row.sub.as_ref().filter(|s| s.depth > 0), |d, s| d.pl(px(8.0 + 16.0 * s.depth.min(4) as f32)))
-                    .rounded_md()
-                    .when(!is_last, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
+                    .py(px(5.0))
+                    .pr(px(6.0))
+                    // Nested subagents step in under their parent.
+                    .when_some(row.sub.as_ref().filter(|s| s.depth > 0), |d, s| d.pl(px(16.0 * s.depth.min(4) as f32)))
+                    .rounded(R_SM)
                     .cursor_pointer()
                     .hover(move |d| d.bg(c.hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -911,8 +881,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                             None => cx.emit(SubThreadEvent::Drill { task_id: tid.clone(), pane_id: pid.clone() }),
                         });
                     })
-                    .child(left)
-                    .child(actions),
+                    .child(left),
             );
         }
         wrap = wrap.child(rows_box);
@@ -936,10 +905,10 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                 .flex()
                 .items_center()
                 .gap_2()
-                .pl(px(30.0))
+                .pl(px(4.0))
                 .pr_2()
                 .py_1()
-                .text_size(px(11.5 * env.scale))
+                .text_size(px(12.0 * env.scale))
                 .text_color(c.muted)
                 .when_some(ask_target, |d, (task_id, pane_id)| {
                     d.cursor_pointer()
