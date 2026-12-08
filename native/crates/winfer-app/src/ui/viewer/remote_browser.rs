@@ -110,7 +110,7 @@ const MAX_STATS: usize = 300;
 
 impl ViewerPanel {
     /// `(name, root)` of this machine's workspaces, active one first.
-    fn local_roots(&self, cx: &App) -> Vec<(String, String)> {
+    pub(super) fn local_roots(&self, cx: &App) -> Vec<(String, String)> {
         let s = self.state.read(cx);
         let active = s.active().map(|w| w.id.clone());
         let mut roots: Vec<(bool, String, String)> = s
@@ -129,7 +129,7 @@ impl ViewerPanel {
         out
     }
 
-    fn remote_roots(peer: &str) -> Vec<(String, String)> {
+    pub(super) fn remote_roots(peer: &str) -> Vec<(String, String)> {
         connect_files::workspaces_of(peer).into_iter().filter(|w| !w.root_dir.is_empty()).map(|w| (w.name, w.root_dir)).collect()
     }
 
@@ -163,7 +163,7 @@ impl ViewerPanel {
         self.start_browser(Source::Remote(peer), start_path, window, cx);
     }
 
-    fn start_browser(&mut self, source: Source, start: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_browser(&mut self, source: Source, start: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let start = start.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| self.default_start(&source, cx));
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter, or type a path…"));
         cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {

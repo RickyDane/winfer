@@ -4,6 +4,7 @@
 
 use crate::theme::{R_MD, R_SM, SP_2, SP_3, SP_4, SP_6, T_SM, T_XS};
 use crate::backend;
+use crate::ui::kit;
 use crate::model::{AppState, Workspace};
 use crate::terminal::SESSIONS;
 use crate::theme::{self, Colors};
@@ -29,6 +30,8 @@ mod download;
 mod file_list;
 mod html;
 mod remote_browser;
+mod tree;
+mod tree_view;
 mod video;
 
 const IMAGE: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"];
@@ -584,6 +587,8 @@ pub struct ViewerPanel {
     /// Sort and dotfile choices of the Files browser, kept across openings.
     browser_opts: file_list::ViewOptions,
     downloads: Vec<remote_browser::Download>,
+    /// The file tree beside the viewer.
+    tree: tree_view::TreeUi,
     download_seq: u64,
 }
 
@@ -628,7 +633,7 @@ impl ViewerPanel {
             diff.on = true;
             diff.split = mode == "split";
         }
-        Self { state, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, pdf: PdfView::default(), mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None, browser_opts: Default::default(), downloads: Vec::new(), download_seq: 0 }
+        Self { state, shown: None, content: Content::Loading, source: false, editor: None, editor_synced: None, editing: false, edit_base: 0, conflict: false, composing: None, comment_line: 0, jump: None, send_open: false, poll: None, pdf: PdfView::default(), mermaid_cache: HashMap::new(), mermaid_source: HashSet::new(), mermaid_zoom: HashMap::new(), html: Default::default(), diff, remote_browser: None, browser_opts: Default::default(), downloads: Vec::new(), download_seq: 0, tree: tree_view::TreeUi::new() }
     }
 
     /// Shows `path` (absolute local path or `remote:<peer>:<path>`), opening its tab;
@@ -1717,6 +1722,14 @@ impl ViewerPanel {
 
 impl Render for ViewerPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let main = self.render_main(window, cx);
+        let c = theme::colors(&self.state.read(cx).theme);
+        self.with_tree(main, c, cx)
+    }
+}
+
+impl ViewerPanel {
+    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (theme_id, c, docs, active, workspaces) = {
             let s = self.state.read(cx);
             (s.theme.clone(), theme::colors(&s.theme), s.viewer.docs.clone(), s.viewer.active.clone(), s.workspaces.clone())
@@ -1746,7 +1759,7 @@ impl Render for ViewerPanel {
             top = top.child(projects);
         }
         // The browser's tab strip: the active file's tab merges into the bar below it.
-        let mut tabs = div().flex().items_end().h(px(38.0)).flex_shrink_0().px(SP_3);
+        let mut tabs = div().flex().items_end().h(tree_view::STRIP_H).flex_shrink_0().px(SP_3);
         for path in current.as_ref().map_or_else(Vec::new, |g| g.docs.clone()) {
             let is_active = !browsing && active.as_ref() == Some(&path);
             let label = tab_label(&path, &docs);
@@ -1774,26 +1787,20 @@ impl Render for ViewerPanel {
         }
         tabs = tabs.child(div().flex_1())
             .child(
-                div().id("viewer-browse").mb(SP_3).rounded(R_SM).p_1().cursor_pointer()
-                    .text_color(if browsing { c.accent } else { c.subtle })
-                    .when(browsing, |d| d.bg(Hsla { a: 0.15, ..c.accent }))
+                div().id("viewer-tree").mb(SP_3).rounded(R_SM).p_1().cursor_pointer()
+                    .text_color(if self.tree_shown() { c.fg } else { c.subtle })
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                    .tooltip(|window, cx| Tooltip::new("Browse files").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.remote_browser.is_some() {
-                            this.close_remote_browser(cx);
-                        } else {
-                            this.browse_files(window, cx);
-                        }
-                    }))
-                    .child(Icon::new(IconName::Folder).size(px(13.0))),
+                    .tooltip(if self.tree_shown() { kit::tip("Hide file tree") } else { kit::tip("Show file tree") })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_tree(cx)))
+                    .child(Icon::new(IconName::PanelLeft).size(px(13.0))),
             )
-            .child(
+            // The tree's header has this too.
+            .when(!self.tree_shown(), |d| d.child(
                 div().id("viewer-pick").mb(SP_3).rounded(R_SM).p_1().cursor_pointer().hover(move |d| d.bg(c.hover))
                     .tooltip(|window, cx| Tooltip::new("Open local file").build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
                     .child(Icon::new(IconName::FolderOpen).size(px(13.0)).text_color(c.subtle)),
-            );
+            ));
         top = top.child(tabs);
 
         if browsing {
