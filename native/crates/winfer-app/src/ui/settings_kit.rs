@@ -1,7 +1,7 @@
 //! Building blocks shared by the tabbed settings pages (the "visual + tabs" design of
 //! mockups/settings-overhaul/): the tab bar under the page header, small controls and tiles.
 
-use crate::theme::{R_MD, R_SM, T_SM};
+use crate::theme::{R_MD, R_SM, T_SM, T_XS};
 use super::*;
 
 /// One tab of a page: its id (what [`Root::page_tab`] returns), label, icon and an optional dot or
@@ -57,14 +57,14 @@ impl Root {
             let on = t.id == current;
             let id = t.id;
             bar = bar.child(
-                div().id(SharedString::from(format!("{page}-tab-{id}"))).relative().h(px(38.0)).flex().items_center().gap(px(7.0)).px(px(9.0)).text_size(px(12.5)).cursor_pointer()
+                div().id(SharedString::from(format!("{page}-tab-{id}"))).relative().h(px(38.0)).flex().items_center().gap(px(6.0)).px(px(7.0)).text_size(px(12.5)).cursor_pointer()
                     .text_color(if on { c.fg } else { c.muted })
                     .hover(move |d| d.text_color(c.fg))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(page, id, cx)))
                     .child(Icon::new(t.icon).size(px(14.0)).when(on, |i| i.text_color(c.accent)))
                     .child(t.label)
                     .children(t.extra)
-                    .when(on, |d| d.child(div().absolute().left(px(7.0)).right(px(7.0)).bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.accent))),
+                    .when(on, |d| d.child(div().absolute().left(px(5.0)).right(px(5.0)).bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.accent))),
             );
         }
         bar
@@ -171,10 +171,22 @@ pub(super) fn intro(c: Colors, text: &str, right: Option<AnyElement>) -> Div {
     div().flex().items_center().gap_2p5().mx(px(2.0)).text_size(T_SM).text_color(c.subtle).child(text.to_string()).child(div().flex_1()).children(right)
 }
 
-/// A small heading over a group of cards, with a note on the right.
+/// A group's title above its card (the mockup's `.glabel`), with a note on the right. The page
+/// column's `gap_4` minus the negative margin leaves the 6px between title and card.
 pub(super) fn section(c: Colors, title: &str, right: Option<String>) -> Div {
-    div().flex().items_center().gap_2().mx(px(2.0)).mb(px(-6.0)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child(title.to_string()).child(div().flex_1())
-        .when_some(right, |d, r| d.child(div().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(r)))
+    section_with(c, title, Vec::new(), right.map(|r| div().child(r).into_any_element()))
+}
+
+/// [`section`] for a column with its own small gap (no negative margin to pull the card closer).
+pub(super) fn section_tight(c: Colors, title: &str, right: Option<String>) -> Div {
+    section(c, title, right).mb_0().mt_0()
+}
+
+/// [`section`] with marks (a reset mark, a badge) after the title and any element on the right.
+pub(super) fn section_with(c: Colors, title: &str, marks: Vec<AnyElement>, right: Option<AnyElement>) -> Div {
+    div().flex().items_center().gap_2().mx(px(2.0)).mt(px(2.0)).mb(px(-10.0)).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
+        .child(title.to_string()).children(marks).child(div().flex_1())
+        .children(right.map(|r| div().flex().items_center().gap_1p5().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(r)))
 }
 
 pub(super) fn badge(color: Hsla, text: impl Into<SharedString>) -> Div {

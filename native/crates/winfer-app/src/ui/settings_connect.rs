@@ -209,9 +209,11 @@ impl Root {
                 let paste = self.connect_page.paste.clone().unwrap();
                 let typed = paste.read(cx).value().trim().to_string();
                 let join_from = paste.clone();
-                panel(c).flex_row().gap_4().px_4().py_3p5()
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap_2()
-                        .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Pair from here"))
+                let half = |title: &str, body: Div| div().flex_1().min_w_0().flex().flex_col().gap(px(6.0))
+                    .child(section(c, title, None).mt_0().mb_0())
+                    .child(panel(c).flex_1().gap_2().px_4().py_3p5().child(body));
+                div().flex().gap_4()
+                    .child(half("Pair from here", div().flex().flex_col().gap_2()
                         .child(div().text_size(T_SM).text_color(c.subtle).child("Make a one-time link and paste it into Settings → Connect on the other machine."))
                         .child(div().flex().gap_2()
                             .child(button(c, "connect-create", Some(IconName::Link), "Create pair link", Look::Primary, status.enabled).on_click(cx.listener(|this, _, _, cx| {
@@ -231,17 +233,15 @@ impl Root {
                                     this.connect_tick(cx);
                                 }
                                 cx.notify();
-                            })))))
-                    .child(div().w(px(1.0)).bg(c.border))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap_2()
-                        .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Got a link?"))
+                            }))))))
+                    .child(half("Got a link?", div().flex().flex_col().gap_2()
                         .child(div().text_size(T_SM).text_color(c.subtle).child("Paste the pair link the other machine made, or its address on this network."))
                         .child(div().flex().items_center().gap_2()
                             .child(div().flex_1().min_w_0().font_family(mono.clone()).child(Input::new(&paste)))
                             .child(button(c, "connect-join", None, "Pair", Look::Primary, status.enabled && !typed.is_empty()).on_click(cx.listener(move |this, _, _, cx| {
                                 let text = join_from.read(cx).value().to_string();
                                 this.connect_join(&text, cx);
-                            })))))
+                            }))))))
             }
             Some(PairStatus::Waiting { side, link, expires_at }) => {
                 let left = expires_at.map(|x| x.saturating_sub(now) / 1000).unwrap_or(0);

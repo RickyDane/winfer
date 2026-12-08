@@ -645,7 +645,7 @@ impl Root {
         }
 
         let why = self.observing.status.clone().filter(|_| s.watching(now)).map(|w| banner(c.warning, IconName::Eye, w));
-        div().flex().flex_col().gap_3()
+        div().flex().flex_col().gap_4()
             .child(section(c, "Watching", Some("on this Mac only; nothing observed goes to a model unless you ask about it".into())))
             .children(why)
             .child(settings)

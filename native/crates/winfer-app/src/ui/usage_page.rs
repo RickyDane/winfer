@@ -462,7 +462,7 @@ impl Root {
 
     /// The text of a tab's first line, with the longer explanation behind an info icon.
     fn usage_intro(c: Colors, id: &'static str, text: &'static str, more: &'static str, right: Option<AnyElement>) -> Div {
-        div().flex().items_center().gap_2().mx(px(2.0)).text_size(T_SM).text_color(c.subtle)
+        div().flex().flex_wrap().items_center().gap_x_2().gap_y_1p5().mx(px(2.0)).text_size(T_SM).text_color(c.subtle)
             .child(text)
             .child(div().id(id).text_color(c.subtle).hover(move |d| d.text_color(c.fg)).tooltip(move |window, cx| Tooltip::new(more).build(window, cx)).child(Icon::new(IconName::Info).size(px(13.0))))
             .child(div().flex_1())

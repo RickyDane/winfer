@@ -142,11 +142,14 @@ impl Root {
                     .child(icon_tile(c.muted, icon, 24.0)).child(div().flex_1().min_w_0().truncate().child(title.to_string())).child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.success)))
                 .child(div().text_size(px(11.5)).text_color(c.subtle).child(sub))
         };
-        let tiles = div().flex().gap_2p5()
-            .child(included(IconName::SlidersHorizontal, "Settings", "Every page here, shortcuts and themes".into()))
-            .child(included(IconName::Folder, "Workspaces", if workspaces == 1 { "1 workspace and its panes".into() } else { format!("{workspaces} workspaces and their panes") }))
-            .child(included(IconName::Puzzle, "Plugins", "Plugins with their data".into()))
-            .child(included(IconName::ChartColumn, "Usage history", "The last 90 days".into()));
+        // Two by two: four across leave the titles too little room.
+        let tiles = div().flex().flex_col().gap_2p5()
+            .child(div().flex().gap_2p5()
+                .child(included(IconName::SlidersHorizontal, "Settings", "Every page here, shortcuts and themes".into()))
+                .child(included(IconName::Folder, "Workspaces", if workspaces == 1 { "1 workspace and its panes".into() } else { format!("{workspaces} workspaces and their panes") })))
+            .child(div().flex().gap_2p5()
+                .child(included(IconName::Puzzle, "Plugins", "Plugins with their data".into()))
+                .child(included(IconName::ChartColumn, "Usage history", "The last 90 days".into())));
 
         let check = |ok: bool, text: &str| div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(if ok { c.success } else { c.subtle })
             .child(Icon::new(if ok { IconName::CircleCheck } else { IconName::Circle }).size(px(12.0))).child(text.to_string());
@@ -228,7 +231,7 @@ impl Root {
                 .child(div().flex().gap_1().text_size(px(11.5)).text_color(c.subtle).child("or").child(div().text_color(c.accent).child("choose one…")).child("· made with Export on this or another machine"));
             let note = panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
                 .child(Icon::new(IconName::Lightbulb).size(px(15.0)).text_color(c.accent).flex_shrink_0())
-                .child("An export is also a backup: make one before big changes and import it to go back. Importing never merges; it replaces.");
+                .child(div().flex_1().min_w_0().child("An export is also a backup: make one before big changes and import it to go back. Importing never merges; it replaces."));
             return body.child(drop).children(error.map(|e| result_banner(c, &e, None))).child(note);
         };
         let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
@@ -665,9 +668,9 @@ fn memory_chart(c: Colors, mono: SharedString, values: Vec<f32>, peak: f32) -> D
         .child(div().flex().items_center().gap_1p5().child(div().w(px(12.0)).h(px(2.0)).rounded_full().bg(c.accent)).child("winfer"))
         .child(div().flex().items_center().gap_1p5().child(div().w(px(12.0)).h(px(2.0)).rounded_full().bg(alpha(c.warning, 0.8))).child(format!("session peak {peak:.0} MB")))
         .child("sampled every 5 s");
-    let head = div().flex().items_center().gap_2().child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Memory, last 2 minutes")).child(div().flex_1()).child(legend);
+    let head = div().flex().flex_col().gap(px(6.0)).child(super::settings_kit::section_with(c, "Memory, last 2 minutes", vec![], Some(legend.into_any_element())).mt_0().mb_0());
     if values.len() < 2 {
-        return panel(c).gap_2().px_3p5().py_3().child(head).child(div().h(px(90.0)).flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Collecting samples…"));
+        return head.child(panel(c).gap_2().px_3p5().py_3().child(div().h(px(90.0)).flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Collecting samples…")));
     }
     let span_secs = (values.len() - 1) * 5;
     let lo = values.iter().cloned().fold(f32::MAX, f32::min);
@@ -712,7 +715,7 @@ fn memory_chart(c: Colors, mono: SharedString, values: Vec<f32>, peak: f32) -> D
     let axis = div().flex().justify_between().font_family(mono).text_size(px(10.5)).text_color(c.subtle)
         .child(format!("-{} min", (span_secs as f32 / 60.0).max(0.1).round().max(1.0)))
         .child("now");
-    panel(c).gap_2().px_3p5().py_3().child(head).child(div().h(px(96.0)).child(plot)).child(axis)
+    head.child(panel(c).gap_2().px_3p5().py_3().child(div().h(px(96.0)).child(plot)).child(axis))
 }
 
 fn fill_quad(bounds: Bounds<Pixels>, color: Hsla) -> PaintQuad {

@@ -1,6 +1,6 @@
 //! The settings window (port of `src/features/settings/SettingsModal.tsx`).
 
-use crate::theme::{H_BTN, ICON, ICON_SM, R_MD, R_SM, SP_4, SP_5, SP_6, SP_7, T_LG, T_MD, T_SM, T_XS};
+use crate::theme::{H_BTN, ICON, ICON_SM, R_MD, R_SM, SP_4, SP_5, SP_7, T_LG, T_MD, T_SM, T_XS};
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
 use super::settings_kit::{panel, section};
 use super::*;
@@ -169,24 +169,6 @@ pub struct SettingsUi {
     search: Entity<InputState>,
     /// The open tab of each tabbed page (see `settings_kit`).
     pub(super) page_tabs: HashMap<&'static str, &'static str>,
-}
-
-pub(super) fn card(c: Colors, title: &str, description: Option<&str>) -> Div {
-    card_marked(c, title, description, None)
-}
-
-/// A card whose title carries a reset mark (see [`Root::reset_mark`]).
-pub(super) fn card_marked(c: Colors, title: &str, description: Option<&str>, mark: Option<AnyElement>) -> Div {
-    let header = div()
-        .px(SP_7)
-        .pt(SP_6)
-        .pb(SP_4)
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .child(div().flex().items_center().gap_2().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title.to_string()).children(mark))
-        .when_some(description.map(str::to_string), |d, t| d.child(div().text_xs().text_color(c.subtle).child(t)));
-    div().flex().flex_col().rounded(R_MD).border_1().border_color(c.edge).bg(c.raised).child(header)
 }
 
 pub(super) fn row(c: Colors, label: impl Into<SharedString>, hint: Option<String>, control: impl IntoElement) -> Div {
@@ -473,9 +455,10 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .gap_6()
+            .gap_4()
+            .child(section(c, "Terminals", None))
             .child(
-                card(c, "Terminals", None).child(row_marked(
+                panel(c).child(row_marked(
                     c,
                     "Text size",
                     self.reset_mark("terminal.size", c, cx),
@@ -486,8 +469,10 @@ impl Root {
                         .child(step("font-up", "+").on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.set_terminal_font_size(s.terminal_font_size + 0.5))))),
                 )),
             )
-            .child(card(c, "Code editor", None).child(row_marked(c, "Open projects and worktrees in", self.reset_mark("editor", c, cx), None, editor_select)))
-            .child(card(c, "Keyboard", None).child(row_marked(
+            .child(section(c, "Code editor", None))
+            .child(panel(c).child(row_marked(c, "Open projects and worktrees in", self.reset_mark("editor", c, cx), None, editor_select)))
+            .child(section(c, "Keyboard", None))
+            .child(panel(c).child(row_marked(
                 c,
                 "Keyboard shortcuts",
                 self.reset_mark("shortcuts", c, cx),
@@ -695,7 +680,7 @@ impl Root {
             .child(mode_button("mode-system", IconName::Monitor, "System", system).on_click(follow));
         let mark = self.reset_mark("theme", c, cx);
         let grid_for = |want: &str, picked: &str, cx: &mut Context<Self>| {
-            let mut grid = div().flex().flex_wrap().gap_2p5().p_3();
+            let mut grid = div().grid().grid_cols(4).gap_2p5().p_3();
             for t in THEMES.iter().filter(|t| t.mode == want) {
                 let id = t.id.clone();
                 let selected = t.id == picked;
@@ -712,7 +697,7 @@ impl Root {
                         .child(div().flex_1())
                         .child(div().flex().items_center().justify_between().child(dots).child(div().h(px(6.0)).w(px(16.0)).rounded_full().bg(crate::theme::hex(&t.ui.accent)))));
                 grid = grid.child(
-                    div().id(SharedString::from(format!("theme-{id}"))).w(px(160.0)).overflow_hidden().rounded_lg().border_1().cursor_pointer()
+                    div().id(SharedString::from(format!("theme-{id}"))).min_w_0().overflow_hidden().rounded_lg().border_1().cursor_pointer()
                         .border_color(if selected { c.accent } else { c.edge })
                         .when(!selected, |d| d.hover(move |d| d.border_color(Hsla { a: 0.5, ..c.accent })))
                         .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.pick_theme(&id, system_dark))))
@@ -770,18 +755,20 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .gap_6()
-            .child(card(c, "Mode", None).child(row_marked(c, "Light or dark", mark, Some(hint), mode)))
+            .gap_4()
+            .child(section(c, "Mode", None))
+            .child(panel(c).child(row_marked(c, "Light or dark", mark, Some(hint), mode)))
+            .child(section(c, "Sidebar", None))
             .child(
-                card(c, "Sidebar", None)
+                panel(c)
                     .child(row_marked(c, "Group threads by", grouping_mark, Some(grouping_hint), grouping_picker))
                     .child(row_marked(c, "Open sub-agents as panes", subthreads_mark, Some(subthreads_hint), subthreads_toggle))
                     .child(row_marked(c, "Settle idle threads", settle_mark, Some(settle_hint), settle_toggle))
                     .child(row_marked(c, "Settle after", settle_hours_mark, None, settle_after)),
             )
             // Only the themes of the selected mode; System shows both, one for each.
-            .when(system || dark, |d| d.child(card(c, if system { "Dark theme" } else { "Dark themes" }, None).child(dark_grid)))
-            .when(system || !dark, |d| d.child(card(c, if system { "Light theme" } else { "Light themes" }, Some("Also from the command palette (⌘K, “Theme:”).")).child(light_grid)))
+            .when(system || dark, |d| d.child(section(c, if system { "Dark theme" } else { "Dark themes" }, None)).child(panel(c).child(dark_grid)))
+            .when(system || !dark, |d| d.child(section(c, if system { "Light theme" } else { "Light themes" }, Some("Also from the command palette (⌘K, “Theme:”).".into()))).child(panel(c).child(light_grid)))
     }
 
     pub(super) fn render_settings(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -971,7 +958,7 @@ impl Root {
             div().id("settings-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.55)).occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.settings_open = false)))
                 .child(
-                    div().id("settings").w(px(1000.0)).max_w(relative(0.94)).h(px(700.0)).max_h(relative(0.9)).flex().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.panel).shadow_2xl()
+                    div().id("settings").w(px(900.0)).max_w(relative(0.94)).h(px(640.0)).max_h(relative(0.9)).flex().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.panel).shadow_2xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(nav)
                         .child(
