@@ -66,7 +66,7 @@ const PULSE_PERIOD_S: f32 = 1.25;
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct BubbleModel {
-    /// "Alles lokal" is on.
+    /// "Local only" is on.
     pub local: bool,
     pub look: Look,
     pub mic_open: bool,

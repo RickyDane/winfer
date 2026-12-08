@@ -157,7 +157,7 @@ pub enum Pick {
     StopDrawing,
     /// Stops Jarvis's computer control (Esc, the menu bar item, the bubble).
     StopControl,
-    /// Switches "Alles lokal".
+    /// Switches "Local only".
     AllLocal,
     /// The level and the latest observations.
     ShowWatching,
@@ -234,7 +234,7 @@ pub fn control_menu(rest: Vec<MenuLine>) -> Vec<MenuLine> {
 
 /// The menu bar item's menu: main window, mode, mute, listening, settings, quit.
 pub fn tray_menu(on: bool, muted: bool, listening: Option<Listening>, watching: Option<Watching>) -> Vec<MenuLine> {
-    let mut menu = vec![Pick::MainWindow.line("Open Main Window", false), Pick::ToggleMode.line("Desktop Mode", on), Pick::ToggleMute.line("Mute Microphone", muted), Pick::AllLocal.line("Alles lokal", crate::local_tier::on())];
+    let mut menu = vec![Pick::MainWindow.line("Open Main Window", false), Pick::ToggleMode.line("Desktop Mode", on), Pick::ToggleMute.line("Mute Microphone", muted), Pick::AllLocal.line("Local only", crate::local_tier::on())];
     menu.extend(watching.map(watching_lines).unwrap_or_default());
     if let Some(l) = listening {
         menu.push(MenuLine::Separator);

@@ -92,7 +92,7 @@ private final class Session {
         if stopping { return finish() }
         let recognizers = speechRecognizers(wake: false)
         guard !recognizers.isEmpty else {
-            let why = speechRequireLocal ? " on this Mac, and “Alles lokal” doesn't use Apple's servers. Add the language under System Settings → Keyboard → Dictation" : " right now"
+            let why = speechRequireLocal ? " on this Mac, and “Local only” doesn't use Apple's servers. Add the language under System Settings → Keyboard → Dictation" : " right now"
             emit(2, "Speech recognition isn't available for \(speechLanguageName())\(why).")
             return finish()
         }

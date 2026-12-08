@@ -9,7 +9,7 @@
 //! - [`NeverTouchList`] is the never-touch list (4.2): blocked apps and sites are refused for every
 //!   action, with no override.
 //! - [`ActionLog`] keeps what Jarvis did, where, why and what the policy decided.
-//! - [`CapabilityProfile`] says which tools the "Alles lokal" tier offers at all (2.11).
+//! - [`CapabilityProfile`] says which tools the "Local only" tier offers at all (2.11).
 //! - [`Policy`] ties them together: [`Policy::check`] before asking, [`Policy::authorize`] right
 //!   before executing.
 //!

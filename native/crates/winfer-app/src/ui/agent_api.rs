@@ -167,7 +167,7 @@ impl Root {
             let ok = result.is_ok();
             return respond(&id, ok, result.unwrap_or_else(|e| e));
         }
-        // Panes added by a call of "Alles lokal" are local-only from their start.
+        // Panes added by a call of "Local only" are local-only from their start.
         let local = self.caller_local(&pane_id, cx);
         self.state.update(cx, |s, _| s.adding_local_only = local);
         let outcome = self.run_tool(&id, &tool, &pane_id, &args, window, cx);
@@ -199,7 +199,7 @@ impl Root {
                     tools.extend(super::desktop_ui::agent_tools());
                     tools.extend(super::proactive_ui::agent_tools());
                     tools.extend(super::observe_ui::agent_tools());
-                    // "Alles lokal": the rest isn't offered at all.
+                    // "Local only": the rest isn't offered at all.
                     if crate::local_tier::on() {
                         winfer_core::jarvis_policy::CapabilityProfile::local(false).retain_offered(tools);
                     }
@@ -207,7 +207,7 @@ impl Root {
             }
             return Outcome::Done(Ok(list.to_string()));
         }
-        // "Alles lokal": what isn't offered isn't run either.
+        // "Local only": what isn't offered isn't run either.
         let narrowed;
         let a = if home == Some(HomePane::Conductor) && crate::local_tier::on() {
             narrowed = match self.local_gate(pane_id, tool, a, cx) {

@@ -383,7 +383,7 @@ impl Root {
         self.apply_voice_engine(cx);
         div().flex().flex_col().gap_4().pt(px(20.0))
             .child(self.voice_hero(c, cx))
-            .child(section(c, "Alles lokal", Some("everything on your own machines".into())))
+            .child(section(c, "Local only", Some("everything on your own machines".into())))
             .child(self.voice_tier(c, cx))
             .child(section(c, "Listen", Some("your microphone, the wake phrase, the shortcut".into())))
             .child(self.voice_listen(c, cx))
@@ -682,7 +682,7 @@ impl Root {
     fn home_task_agent(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let s = self.state.read(cx).clone();
         let chosen = super::home::home_settings(&s).task_agent;
-        let mut grid = div().flex().flex_wrap().mx(px(-4.0));
+        let mut grid = div().grid().grid_cols(5).gap_2();
         let options = std::iter::once((None, "Orchestrator picks".to_string(), "per task".to_string(), true))
             .chain(s.providers.iter().filter(|p| p.id != "shell").map(|p| (Some(p.id.clone()), p.name.clone(), if p.installed { "installed" } else { "not installed" }.to_string(), p.installed)));
         for (id, name, status, installed) in options {
@@ -693,15 +693,15 @@ impl Root {
                 None => div().size(px(30.0)).flex().items_center().justify_center().rounded(px(7.0)).bg(c.hover).text_color(c.accent).child(Icon::new(IconName::Sparkles).size(px(16.0))),
             };
             let tile = div().id(SharedString::from(format!("task-agent-{key}"))).flex().flex_col().items_center().gap_1p5().pt_3().pb_2p5().px_1p5().rounded(px(10.0)).bg(c.panel)
-                .when(on, |d| d.border_2().border_color(c.accent))
-                .when(!on, |d| d.border_1().border_color(c.edge))
+                .border_1().when(on, |d| d.border_color(c.accent).bg(c.accent_soft))
+                .when(!on, |d| d.border_color(c.edge))
                 .when(installed && !on, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
                 .when(!installed, |d| d.opacity(0.5))
                 .when(installed, |d| d.on_click(cx.listener(move |this, _, _, cx| this.set_rest("home", "taskAgent", json!(key.clone()), cx))))
                 .child(lead)
                 .child(div().max_w_full().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
                 .child(div().text_size(px(10.5)).text_color(if on { c.accent } else { c.subtle }).child(status));
-            grid = grid.child(div().w(relative(0.2)).p(px(4.0)).child(tile));
+            grid = grid.child(tile);
         }
         let note = match &chosen {
             Some(p) => format!("Tasks start {} agents, also on paired machines. Ask Home for another agent in a request (\"use Codex for this\") to override it once.", s.provider_name(p)),

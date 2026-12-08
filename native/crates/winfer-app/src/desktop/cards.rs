@@ -112,7 +112,7 @@ pub fn validate_web_url(raw: &str) -> Result<String, String> {
     Ok(format!("{}://{rest}", scheme.to_ascii_lowercase()))
 }
 
-/// Validates a web card URL and checks the "Alles lokal" network lock.
+/// Validates a web card URL and checks the "Local only" network lock.
 pub fn check_web_url(raw: &str) -> Result<String, String> {
     let url = validate_web_url(raw)?;
     winfer_backend::net_lock::check(&url, "a desktop web page")?;

@@ -360,7 +360,7 @@ impl Root {
         // The marks stay a while: the answer may point at them.
         self.end_drawing(draw::ASKED_TTL_MS, cx);
         let capture = capture::current();
-        // "Alles lokal": the local conductor gets no pictures (desktop_marked_picture isn't offered).
+        // "Local only": the local conductor gets no pictures (desktop_marked_picture isn't offered).
         let can = capture.available() && !crate::local_tier::on();
         cx.spawn(async move |this, cx| {
             let pngs: Vec<Option<Vec<u8>>> = if can {

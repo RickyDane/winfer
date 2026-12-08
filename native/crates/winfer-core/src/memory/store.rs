@@ -121,7 +121,7 @@ pub struct MemoryStore {
     stand: Stand,
     suggestions: SuggestionBuffer,
     last_entry_id: Option<String>,
-    /// The turn using the store runs locally ("Alles lokal"); else local-only entries are
+    /// The turn using the store runs locally ("Local only"); else local-only entries are
     /// left out of the excerpt, search and forget.
     local_tier: bool,
 }

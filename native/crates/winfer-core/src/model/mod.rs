@@ -264,7 +264,7 @@ pub struct Pane {
     /// Another machine's pane shown here (Winfer Connect); its process runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteRef>,
-    /// Started or written to by "Alles lokal" (Jarvis's local conductor, or such an agent): no
+    /// Started or written to by "Local only" (Jarvis's local conductor, or such an agent): no
     /// cloud model gets what's in it. The user sees it like any other pane.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_only: bool,
@@ -494,7 +494,7 @@ pub fn is_thread_tile_id(id: &str) -> bool {
 
 #[derive(Clone, Debug, Default)]
 pub struct AppState {
-    /// Set while a call of "Alles lokal" runs: the panes it adds are local-only.
+    /// Set while a call of "Local only" runs: the panes it adds are local-only.
     pub adding_local_only: bool,
     pub hydrated: bool,
     pub providers: Vec<AgentProvider>,
@@ -849,7 +849,7 @@ impl AppState {
             .filter(|id| workspaces.iter().flat_map(|w| &w.panes).any(|p| p.id == *id && !p.headless && !p.archived))
             .collect();
         self.rest = ui.into_iter().filter(|(k, _)| !OWNED_UI.contains(&k.as_str())).collect();
-        // "Alles lokal" holds before anything asks the network.
+        // "Local only" holds before anything asks the network.
         winfer_backend::net_lock::set_locked(self.rest.get("voice").is_some_and(|v| v["allesLokal"] == true));
         // Hardware acceleration flag holds before Chromium launches.
         winfer_backend::browser::chrome::set_hardware_acceleration(self.browser_settings().hardware_acceleration);

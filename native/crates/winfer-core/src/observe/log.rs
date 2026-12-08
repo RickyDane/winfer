@@ -42,7 +42,7 @@ pub struct Entry {
     pub project: Option<String>,
     /// A browser page's host.
     pub host: Option<String>,
-    /// Seen while "Alles lokal" was on: never given to a cloud model.
+    /// Seen while "Local only" was on: never given to a cloud model.
     pub local_only: bool,
 }
 

@@ -472,7 +472,7 @@ pub(super) fn browser_action(tool: &str, args: &Value, seen: Option<String>, rep
 }
 
 /// Whether Jarvis's app-side policy should auto-approve actions (still enforcing never-touch and
-/// "Alles lokal"): true when Settings → Jarvis → "Act without asking" is on, OR when auto-approve
+/// "Local only"): true when Settings → Jarvis → "Act without asking" is on, OR when auto-approve
 /// / YOLO is enabled for Home's conductor provider (`winfer`) in agent or WinferCode settings.
 pub(super) fn should_auto_approve(helper_auto_approve: bool, state_auto_approve: &[String], conductor_provider: &str, harness_mode: Option<&str>) -> bool {
     helper_auto_approve
@@ -517,7 +517,7 @@ impl Root {
     }
 
     /// Syncs the app's Jarvis policy with the helper's never-touch list, "Act without asking",
-    /// "Alles lokal" capability tier, and the conductor provider's YOLO / auto-approve settings.
+    /// "Local only" capability tier, and the conductor provider's YOLO / auto-approve settings.
     pub(super) fn jarvis_sync_policy(&mut self, cx: &App) {
         self.jarvis_sync_policy_inner(true, cx);
     }
@@ -1132,7 +1132,7 @@ mod tests {
         let t = reply(a.gate(&tool("open_url", json!({ "url": "https://www.paypal.com/signin" })), 80));
         assert!(t.contains("never touches"), "{t}");
 
-        // "Alles lokal" still blocks browser tools even with auto_approve: true.
+        // "Local only" still blocks browser tools even with auto_approve: true.
         a.set_profile(CapabilityProfile::local(false));
         assert!(deny(a.gate_browser("l1", &run_code_blank, &[], 90)));
         a.set_profile(CapabilityProfile::cloud());

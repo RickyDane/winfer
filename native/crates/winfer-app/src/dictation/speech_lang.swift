@@ -25,7 +25,7 @@ private let maxHistory: Double = 300
 
 /// "auto", "en-US", "de-DE" or "system". Only on `audioQueue`.
 private var speechLanguage = "auto"
-/// "Alles lokal": only recognizers that work on the device, never Apple's service. Only on `audioQueue`.
+/// "Local only": only recognizers that work on the device, never Apple's service. Only on `audioQueue`.
 var speechRequireLocal = false
 /// The language that won last: it hears the next dictation live.
 private var lastWinner: String?

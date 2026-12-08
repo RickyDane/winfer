@@ -572,7 +572,7 @@ fn flush(timeout: Duration) -> bool {
     if batch.is_empty() {
         return true;
     }
-    // "Alles lokal": dropped, not kept for later.
+    // "Local only": dropped, not kept for later.
     if winfer_backend::net_lock::check(host(), "telemetry").is_err() {
         return true;
     }

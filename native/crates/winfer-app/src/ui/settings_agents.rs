@@ -365,7 +365,7 @@ impl Root {
         let s = self.state.read(cx).clone();
         let chosen = s.default_provider.clone().unwrap_or_else(|| "winfer".into());
         let resolved = s.default_provider_id();
-        let mut grid = div().flex().flex_wrap().mx(px(-4.0));
+        let mut grid = div().grid().grid_cols(5).gap_2();
         for p in &s.providers {
             let on = p.id == chosen;
             let id = p.id.clone();
@@ -376,8 +376,8 @@ impl Root {
                 _ => "installed",
             };
             let tile = div().id(SharedString::from(format!("default-agent-{id}"))).flex().flex_col().items_center().gap_1p5().pt_3().pb_2p5().px_1p5().rounded(px(10.0)).bg(c.panel).cursor_pointer()
-                .when(on, |d| d.border_2().border_color(c.accent))
-                .when(!on, |d| d.border_1().border_color(c.edge).hover(move |d| d.bg(c.hover)))
+                .border_1().when(on, |d| d.border_color(c.accent).bg(c.accent_soft))
+                .when(!on, |d| d.border_color(c.edge).hover(move |d| d.bg(c.hover)))
                 .when(!p.installed && p.id != "shell", |d| d.opacity(0.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
@@ -386,7 +386,7 @@ impl Root {
                 .child(mark_tile(c, &p.id, 30.0))
                 .child(div().max_w_full().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
                 .child(div().text_size(px(10.5)).text_color(if on && p.id == "winfer" { c.accent } else { c.subtle }).child(status));
-            grid = grid.child(div().w(relative(0.2)).p(px(4.0)).child(tile));
+            grid = grid.child(tile);
         }
         let mark = self.reset_mark("agents.default", c, cx);
         let head = heading(c, "Default agent", mark.into_iter().collect(), Some(div().child("⌘T, splits and new windows start this agent").into_any_element()));

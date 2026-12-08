@@ -337,7 +337,7 @@ impl Root {
         // Windows' recognizer may use Microsoft's service.
         if crate::local_tier::on() && !cfg!(target_os = "macos") {
             self.voice.ear = Ear::Off;
-            self.toast("“Alles lokal” has no on-device speech recognition on this system yet.", cx);
+            self.toast("“Local only” has no on-device speech recognition on this system yet.", cx);
             return;
         }
         if !crate::dictation::supported() {

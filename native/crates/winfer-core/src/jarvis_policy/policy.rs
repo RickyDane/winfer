@@ -59,7 +59,7 @@ pub struct Policy {
     pub broker: ApprovalBroker,
     pub log: ActionLog,
     /// The user's "act without asking" / YOLO mode: skips confirmation prompts (both class rules
-    /// and untrusted-turn prompts). The never-touch list and capability tier ("Alles lokal") still
+    /// and untrusted-turn prompts). The never-touch list and capability tier ("Local only") still
     /// strictly apply.
     pub auto_approve: bool,
 }
@@ -388,7 +388,7 @@ mod tests {
             assert!(matches!(p.authorize(&blocked, &turn, None, 8), Err(Denial::Blocked(_))), "{blocked:?}");
         }
 
-        // "Alles lokal" still refuses non-local tools even with auto_approve: true.
+        // "Local only" still refuses non-local tools even with auto_approve: true.
         let mut local = Policy { auto_approve: true, ..Policy::new(NeverTouchList::with_defaults(), CapabilityProfile::local(false)) };
         assert!(matches!(local.check(&run_code_blank, &turn, 9), Verdict::Deny(Denial::NotOffered(_))));
         assert!(matches!(local.check(&tool("open_url", json!({ "url": "https://github.com" })), &turn, 9), Verdict::Deny(Denial::NotOffered(_))));

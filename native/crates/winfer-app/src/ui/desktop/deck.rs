@@ -70,7 +70,7 @@ pub(in crate::ui) fn agent_tools() -> Vec<Value> {
             "ttl": { "type": "number", "description": format!("Seconds an unpinned card stays (default {})", cards::DEFAULT_TTL) },
             "replace": { "type": "string", "description": "Replace an existing card in place: a card id (\"c3\") or \"latest\". Always set when revising." }
         }, "required": ["kind"] } }),
-        json!({ "name": "desktop_person", "description": format!("Explain a PERSON visually in one call: a freely licensed portrait fetched from Wikipedia/Wikimedia Commons (deterministic: no image URLs to guess; shown as a framed picture with credit and licence), a HUD timeline of their life, and an optional short briefing card, tiled together as one balanced group. Use it when the user asks who someone is or about a notable person (\"Who was Martin Luther King?\", \"Wer war Albert Einstein?\"): historical figures, scientists, artists, writers, politicians, athletes — in any language. Say your first 1-2 spoken sentences BEFORE calling it (never read the timeline out). Not for trivial or casual mentions of a name. The timeline and card come from YOUR knowledge (check them against the Wikipedia summary in the reply): 6-10 key events (max {}), each {{ date, title, detail? }} with accurate dates, concise. Offline (\"Alles lokal\"), not found, ambiguous or no picture: the portrait is skipped and the timeline and card are shown alone — the reply says so; never claim a portrait was shown then. A follow-up about the same person updates the same cards in place; a different person replaces the previous person's group. Older unrelated graphics are closed automatically.", crate::desktop::person::MAX_EVENTS), "inputSchema": { "type": "object", "properties": {
+        json!({ "name": "desktop_person", "description": format!("Explain a PERSON visually in one call: a freely licensed portrait fetched from Wikipedia/Wikimedia Commons (deterministic: no image URLs to guess; shown as a framed picture with credit and licence), a HUD timeline of their life, and an optional short briefing card, tiled together as one balanced group. Use it when the user asks who someone is or about a notable person (\"Who was Martin Luther King?\", \"Wer war Albert Einstein?\"): historical figures, scientists, artists, writers, politicians, athletes — in any language. Say your first 1-2 spoken sentences BEFORE calling it (never read the timeline out). Not for trivial or casual mentions of a name. The timeline and card come from YOUR knowledge (check them against the Wikipedia summary in the reply): 6-10 key events (max {}), each {{ date, title, detail? }} with accurate dates, concise. Offline (\"Local only\"), not found, ambiguous or no picture: the portrait is skipped and the timeline and card are shown alone — the reply says so; never claim a portrait was shown then. A follow-up about the same person updates the same cards in place; a different person replaces the previous person's group. Older unrelated graphics are closed automatically.", crate::desktop::person::MAX_EVENTS), "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string", "description": "The person's name as the user said it, e.g. \"Albert Einstein\"; also the timeline's heading" },
             "title": { "type": "string", "description": "Exact Wikipedia article title if the name alone is ambiguous or differs (e.g. \"Martin Luther King Jr.\"); default: name" },
             "lang": { "type": "string", "description": "Wikipedia language for the portrait lookup: the user's language, \"en\" (default) or \"de\" etc.; falls back to en" },
@@ -1031,7 +1031,7 @@ mod tests {
             "never read out the timeline",
             "accurate, dated and concise",
             "update the same cards in place",
-            "\"Alles lokal\"",
+            "\"Local only\"",
             "never claim you showed a picture",
             "Desktop housekeeping",
             "on your own, never ask the user",
@@ -1057,7 +1057,7 @@ mod tests {
         // Placement stays automatic: no position or screen to set.
         assert!(person["inputSchema"]["properties"].get("position").is_none());
         let d = person["description"].as_str().unwrap();
-        for phrase in ["Wikipedia", "Alles lokal", "never claim a portrait was shown", "Not for trivial or casual mentions", "never read the timeline out"] {
+        for phrase in ["Wikipedia", "Local only", "never claim a portrait was shown", "Not for trivial or casual mentions", "never read the timeline out"] {
             assert!(d.contains(phrase), "{phrase}");
         }
         assert!(super::is_desktop_tool("desktop_person"));

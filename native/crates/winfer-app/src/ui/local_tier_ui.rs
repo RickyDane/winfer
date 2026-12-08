@@ -1,4 +1,4 @@
-//! "Alles lokal" in the app: switching the tier, what the local conductor may call, the badge,
+//! "Local only" in the app: switching the tier, what the local conductor may call, the badge,
 //! and Settings → Voice's section (the rules are `crate::local_tier`).
 
 use crate::theme::T_XS;
@@ -26,12 +26,12 @@ impl Root {
             match model {
                 Err(why) => self.toast(why, cx),
                 Ok(_) => {
-                    self.toast("Alles lokal is on: speech, voice and Jarvis's model stay on your machines.", cx);
+                    self.toast("“Local only” is on: speech, voice and Jarvis's model stay on your machines.", cx);
                     self.check_local_server(cx);
                 }
             }
         } else {
-            self.toast("Alles lokal is off.", cx);
+            self.toast("“Local only” is off.", cx);
         }
         cx.notify();
     }
@@ -65,7 +65,7 @@ impl Root {
         .detach();
     }
 
-    /// Whether the caller of a tool is "Alles lokal": the local conductor, or a local-only agent.
+    /// Whether the caller of a tool is "Local only": the local conductor, or a local-only agent.
     pub(super) fn caller_local(&self, pane_id: &str, cx: &App) -> bool {
         pane_id == CONDUCTOR && crate::local_tier::on() || self.state.read(cx).pane(pane_id).is_some_and(|p| p.local_only)
     }
@@ -149,7 +149,7 @@ impl Root {
         let on = crate::local_tier::on();
         let switch = self.seg_control("voice-all-local", vec![(false, "Off"), (true, "On")], on, c, cx, |this, on, cx| this.set_all_local(on, cx));
         let hint = "Speech recognition and Jarvis's voice on this computer, Jarvis on a local model with fewer tools, its own chat history, and winfer refuses requests to the internet. Agents you already started keep running as they are.";
-        let mut card = panel(c).overflow_hidden().child(card_row_marked(c, "Alles lokal", None, Some(hint.into()), switch));
+        let mut card = panel(c).overflow_hidden().child(card_row_marked(c, "Local only", None, Some(hint.into()), switch));
         if let Some(input) = self.local_model_input() {
             card = card.child(card_row_marked(c, "Local model", None, Some("A model id as the server lists it. Empty: its first.".into()), div().w(px(280.0)).child(Input::new(&input))).border_t_1().border_color(c.border));
         }

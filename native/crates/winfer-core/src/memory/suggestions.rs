@@ -23,7 +23,7 @@ pub struct Suggestion {
     pub text: String,
     pub count: u32,
     pub from_screen: bool,
-    /// Saved while "Alles lokal" was on: never given to a cloud model. Sticky, and synced.
+    /// Saved while "Local only" was on: never given to a cloud model. Sticky, and synced.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_only: bool,
     pub confidence: f32,

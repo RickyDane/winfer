@@ -285,7 +285,7 @@ impl CardView {
                         .with_transparent(true)
                         .with_background_color((0, 0, 0, 0))
                 } else {
-                    // Live website: allow normal http(s) navigation inside the card while respecting "Alles lokal".
+                    // Live website: allow normal http(s) navigation inside the card while respecting "Local only".
                     let url = live_url.unwrap_or_default();
                     wry::WebViewBuilder::new()
                         .with_url(url)

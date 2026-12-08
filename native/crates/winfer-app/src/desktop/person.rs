@@ -5,7 +5,7 @@
 //! Everything fetched is untrusted data: only https on Wikimedia's own hosts (also after every
 //! redirect), capped sizes, short timeouts, the content type and the picture's first bytes are
 //! checked, and the result is cached in the app's data directory. Without a portrait (offline,
-//! "Alles lokal", not found, ambiguous, no picture) the timeline and briefing are shown alone.
+//! "Local only", not found, ambiguous, no picture) the timeline and briefing are shown alone.
 
 use super::cards::{self, Content, Kind, Options, Wanted};
 use serde::{Deserialize, Serialize};
@@ -484,7 +484,7 @@ pub fn gather(call: &PersonCall, data_dir: &Path, offline: bool, now: i64) -> Ga
         return hit;
     }
     if offline {
-        return Gathered { note: Some("offline (“Alles lokal”): no portrait was fetched".into()), ..Default::default() };
+        return Gathered { note: Some("offline (“Local only”): no portrait was fetched".into()), ..Default::default() };
     }
     let mut langs = vec![call.lang.as_str()];
     if call.lang != "en" {
@@ -751,7 +751,7 @@ mod tests {
         // Too old: offline means no portrait, with the reason.
         let old = gather(&call, &dir, true, 1_000 + CACHE_TTL_MS + 1);
         assert_eq!(old.portrait, None);
-        assert!(old.note.unwrap().contains("Alles lokal"));
+        assert!(old.note.unwrap().contains("Local only"));
         // The copy was deleted: no broken box, the facts stay.
         std::fs::remove_file(&file).unwrap();
         let gone = gather(&call, &dir, true, 2_000);

@@ -575,7 +575,7 @@ impl Root {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(FIRST_CHECK).await;
                 loop {
-                    // No automatic checks while "Alles lokal" is on; "Check now" still asks.
+                    // No automatic checks while "Local only" is on; "Check now" still asks.
                     if this.update(cx, |this, cx| if !crate::local_tier::on() { this.check_updates(true, cx) }).is_err() {
                         break;
                     }

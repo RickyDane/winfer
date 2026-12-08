@@ -1,4 +1,4 @@
-//! Jarvis's "Alles lokal" tier (docs/plans/jarvis-desktop.md 2.10, 2.11): the setting
+//! Jarvis's "Local only" tier (docs/plans/jarvis-desktop.md 2.10, 2.11): the setting
 //! `voice.allesLokal`, the conductor's local model, its tools and its own chat history. The
 //! state itself is the network lock (`winfer_backend::net_lock`), so the two can't disagree.
 
@@ -8,10 +8,10 @@ use winfer_backend::net_lock;
 use winfer_core::jarvis_policy::{CapabilityProfile, PaneKind, ToolCall, ToolContext};
 
 /// How to get a local model running; shown where the conductor can't start.
-pub const SETUP: &str = "“Alles lokal” needs a local model server (LM Studio, oMLX, Ollama, vLLM, llama.cpp, …), on this computer or one you reach over your network or Tailscale, with a model that can call tools. Turn on Settings → WinferCode → Custom APIs, enter its address there and press Test. Nothing is sent to a cloud model meanwhile.";
+pub const SETUP: &str = "“Local only” needs a local model server (LM Studio, oMLX, Ollama, vLLM, llama.cpp, …), on this computer or one you reach over your network or Tailscale, with a model that can call tools. Turn on Settings → WinferCode → Custom APIs, enter its address there and press Test. Nothing is sent to a cloud model meanwhile.";
 
 /// Added to the conductor's instructions.
-pub const CONDUCTOR_NOTE: &str = "Everything runs locally (“Alles lokal”): you are a local model, offline. Only the tools you are offered exist; there is no shell, no web and no cloud agent. Agents you start must be WinferCode (provider winfer) on a local/ model. If something needs more, say so plainly.";
+pub const CONDUCTOR_NOTE: &str = "Everything runs locally (“Local only”): you are a local model, offline. Only the tools you are offered exist; there is no shell, no web and no cloud agent. Agents you start must be WinferCode (provider winfer) on a local/ model. If something needs more, say so plainly.";
 
 pub fn on() -> bool {
     net_lock::locked()
@@ -43,7 +43,7 @@ pub fn conductor_model(chosen: &str, server: &LocalLlm) -> Result<String, String
     }
 }
 
-/// Enabled non-cloud (local/LAN) API endpoints that "Alles lokal" may talk to.
+/// Enabled non-cloud (local/LAN) API endpoints that "Local only" may talk to.
 pub fn local_only_servers() -> Vec<LocalLlm> {
     Config::load()
         .enabled_local_apis()
@@ -75,7 +75,7 @@ pub fn conductor_model_for_apis(chosen: &str, apis: &[LocalLlm]) -> Result<Strin
         }
         if let (Some(ep), _) = winfer_backend::local_llm::split_endpoint_model(chosen) {
             if !local_apis.iter().any(|a| a.id.eq_ignore_ascii_case(ep)) {
-                return Err(format!("Endpoint “{ep}” is a cloud API or disabled; “Alles lokal” only uses local/LAN servers."));
+                return Err(format!("Endpoint “{ep}” is a cloud API or disabled; “Local only” only uses local/LAN servers."));
             }
         }
         return Ok(chosen.into());
@@ -143,7 +143,7 @@ pub fn admits(tool: &str, args: &Value, panes: &[bool]) -> Result<(), String> {
     Ok(())
 }
 
-pub const HIDDEN_PANE: &str = "That pane belongs to “Alles lokal”: what's in it stays on local models. The user can open it.";
+pub const HIDDEN_PANE: &str = "That pane belongs to “Local only”: what's in it stays on local models. The user can open it.";
 
 /// Whether a caller may use `tool` on a pane. `caller_local`: the local conductor or a
 /// local-only agent; `target_local`: the pane's `local_only`.
@@ -166,8 +166,8 @@ pub fn local_agent_admits(tool: &str, args: &Value, target_local: Option<bool>) 
 
 /// A spoken command switching the tier, if that's all `text` says.
 pub fn command(text: &str) -> Option<bool> {
-    const ON: &[&str] = &["alles lokal", "alles lokal an", "alles lokal einschalten", "schalte alles lokal ein", "bleib lokal", "ab jetzt alles lokal", "go local", "go fully local", "everything local", "turn on everything local", "switch to everything local"];
-    const OFF: &[&str] = &["alles lokal aus", "alles lokal ausschalten", "schalte alles lokal aus", "lokal aus", "wieder in die cloud", "leave local mode", "turn off everything local", "everything local off", "go back to the cloud"];
+    const ON: &[&str] = &["alles lokal", "alles lokal an", "alles lokal einschalten", "schalte alles lokal ein", "bleib lokal", "ab jetzt alles lokal", "go local", "go fully local", "local only", "local only on", "turn on local only", "everything local", "turn on everything local", "switch to everything local"];
+    const OFF: &[&str] = &["alles lokal aus", "alles lokal ausschalten", "schalte alles lokal aus", "lokal aus", "wieder in die cloud", "leave local mode", "local only off", "turn off local only", "turn off everything local", "everything local off", "go back to the cloud"];
     let words: Vec<String> = text
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -193,6 +193,8 @@ mod tests {
     fn spoken_switches_are_whole_utterances() {
         assert_eq!(command("Hey Jarvis, alles lokal bitte."), Some(true));
         assert_eq!(command("Go local"), Some(true));
+        assert_eq!(command("Local only"), Some(true));
+        assert_eq!(command("turn off local only"), Some(false));
         assert_eq!(command("Alles lokal aus"), Some(false));
         assert_eq!(command("go back to the cloud"), Some(false));
         assert_eq!(command("ist alles lokal gespeichert?"), None);

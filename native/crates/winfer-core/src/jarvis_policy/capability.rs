@@ -1,4 +1,4 @@
-//! Which tools Jarvis is offered at all, per tier (plan 2.11): on "Alles lokal" the conductor is
+//! Which tools Jarvis is offered at all, per tier (plan 2.11): on "Local only" the conductor is
 //! a weaker local model, so input control, shell, web, cloud agents and the destructive winfer
 //! tools aren't offered. Enforced in code: tools not offered are left out of the tool list and
 //! refused if called anyway.
@@ -13,7 +13,7 @@ use super::action::{ComputerAction, ComputerKind, PaneKind, ToolCall};
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
     Cloud,
-    /// "Alles lokal".
+    /// "Local only".
     Local,
 }
 
@@ -32,7 +32,7 @@ impl Default for CapabilityProfile {
     }
 }
 
-/// What stays on "Alles lokal" (2.11, left column).
+/// What stays on "Local only" (2.11, left column).
 const LOCAL_TOOLS: &[&str] = &[
     // asking the user
     "ask_user",
@@ -153,7 +153,7 @@ impl CapabilityProfile {
         tools.retain(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| self.offers(n)));
     }
 
-    /// Checks a call's arguments against the tier: on "Alles lokal" agents only with a local
+    /// Checks a call's arguments against the tier: on "Local only" agents only with a local
     /// model, no shells, messages only to agent panes.
     pub fn admits(&self, call: &ToolCall) -> Result<(), String> {
         if !self.offers(&call.name) {
@@ -186,7 +186,7 @@ impl CapabilityProfile {
         Ok(())
     }
 
-    /// The same for `computer_*` actions: on "Alles lokal" no input and no opening web pages.
+    /// The same for `computer_*` actions: on "Local only" no input and no opening web pages.
     pub fn admits_computer(&self, action: &ComputerAction) -> Result<(), String> {
         let name = action.kind.tool_name();
         if !self.offers(name) {

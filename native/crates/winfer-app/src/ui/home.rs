@@ -530,7 +530,7 @@ struct Orch {
     step: Option<String>,
     /// The session its process had last, to notice the user starting a new chat.
     session: Option<String>,
-    /// The "Alles lokal" conductor: its chat is kept apart.
+    /// The "Local only" conductor: its chat is kept apart.
     local: bool,
     /// The failure of the local model already told.
     told: Option<String>,
@@ -1184,7 +1184,7 @@ impl Root {
             return Ok(o.model.clone());
         }
         if crate::local_tier::on() {
-            return Err("Task orchestrators run on cloud models, so they're paused while “Alles lokal” is on.".into());
+            return Err("Task orchestrators run on cloud models, so they're paused while “Local only” is on.".into());
         }
         let task = self.task(task_id).cloned().ok_or("That task is gone.")?;
         let s = self.state.read(cx);
