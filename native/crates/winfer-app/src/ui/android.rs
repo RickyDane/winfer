@@ -5,7 +5,8 @@
 //! Also the phones, emulators and iOS Simulators of paired machines (Winfer Connect), and this
 //! Mac's simulators: those go through `devices.rs` on the machine they're on (`Hosted`).
 
-use crate::theme::T_SM;
+use crate::theme::{H_BTN, H_BTN_SM, H_HEADER, H_INPUT, H_NAV, H_TITLEBAR, ICON, ICON_SM, ICON_XS, R_LG, R_MD, R_SM, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
+use crate::ui::kit::{self, Look};
 use crate::backend;
 use crate::model::AppState;
 use crate::theme::{self, Colors};
@@ -36,6 +37,11 @@ const KEY_BACK: u32 = 4;
 const KEY_HOME: u32 = 3;
 const KEY_RECENTS: u32 = 187;
 const KEY_POWER: u32 = 26;
+
+/// The phone frame around the mirrored screen.
+const BEZEL: Pixels = SP_4;
+/// Width of the empty state's start list, the start menu and the pickers.
+const LIST_W: Pixels = px(320.0);
 
 /// Android keycode for a key without text.
 fn keycode(key: &str) -> Option<u32> {
@@ -317,6 +323,8 @@ pub struct AndroidPanel {
     combo: Option<OpenCombo>,
     /// A click outside just closed this picker: that click on its button must not reopen it.
     dismissed: Option<(Combo, Instant)>,
+    /// The footer's menu of emulators and simulators to start is open.
+    start_menu: bool,
     _poll: Task<()>,
 }
 
@@ -330,6 +338,38 @@ fn render_image(mut rgba: Vec<u8>, w: u32, h: u32) -> Option<Arc<RenderImage>> {
         p.swap(0, 2);
     }
     render_bgra(rgba, w, h)
+}
+
+/// Development aid (`WINFER_NATIVE_DEVICE_DEMO=1`, `=menu` with the start menu open): two made-up
+/// Android devices, the first one "mirrored" with a drawn screen, to check the panel's styling
+/// without a phone.
+fn device_demo() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("WINFER_NATIVE_DEVICE_DEMO").is_some()
+}
+
+/// The demo device's screen: a light settings list.
+fn demo_screen() -> Option<Arc<RenderImage>> {
+    let (w, h) = (360u32, 780u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let tints = [[91, 141, 239], [139, 124, 255], [95, 211, 141], [242, 184, 75]];
+    for y in 0..h {
+        for x in 0..w {
+            let row = (y as i32 - 150) / 70;
+            let in_card = (0..4).contains(&row) && (y as i32 - 150) % 70 < 58 && (16..w - 16).contains(&x);
+            let px = if y < 40 || (70..110).contains(&y) && (20..200).contains(&x) {
+                [17, 17, 17]
+            } else if in_card && (28..64).contains(&x) && ((y as i32 - 150) % 70 - 11).abs() < 18 && ((y as i32 - 150) % 70) > 10 {
+                tints[row as usize]
+            } else if in_card {
+                [255, 255, 255]
+            } else {
+                [244, 244, 246]
+            };
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i..i + 4].copy_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+    }
+    render_image(rgba, w, h)
 }
 
 /// Converts YUV420 directly to BGRA8 in one pass (avoiding zero-fill + a second R/B swap pass).
@@ -521,7 +561,7 @@ impl AndroidPanel {
             }
         });
         let machine = state.read(cx).rest.get("deviceMachine").and_then(Value::as_str).map(str::to_string);
-        Self { state, visible: false, status: None, starting: None, error: None, mirror: None, machine, lists: HashMap::new(), hosted: None, stopping: HashMap::new(), listing: HashSet::new(), forms: HashMap::new(), restart: 0, latest: Default::default(), shown: None, area: Bounds::default(), press: None, touching: false, last_move: None, scroll_pending: None, last_scroll: None, phone: false, phone_press: None, focus: cx.focus_handle(), combo: None, dismissed: None, _poll: poll }
+        Self { state, visible: false, status: None, starting: None, error: None, mirror: None, machine, lists: HashMap::new(), hosted: None, stopping: HashMap::new(), listing: HashSet::new(), forms: HashMap::new(), restart: 0, latest: Default::default(), shown: None, area: Bounds::default(), press: None, touching: false, last_move: None, scroll_pending: None, last_scroll: None, phone: false, phone_press: None, focus: cx.focus_handle(), combo: None, dismissed: None, start_menu: device_demo() && std::env::var("WINFER_NATIVE_DEVICE_DEMO").as_deref() == Ok("menu"), _poll: poll }
     }
 
     /// Reads the device list of `machine` (None: this machine's adb devices and simulators).
@@ -737,7 +777,15 @@ impl AndroidPanel {
 
     fn on_status(&mut self, status: Result<Value, String>, cx: &mut Context<Self>) {
         match status {
-            Ok(s) => self.status = Some(s),
+            Ok(mut s) => {
+                if device_demo() {
+                    s["devices"] = json!([
+                        {"serial": "emulator-5554", "avd": "Pixel_9", "model": "Pixel 9", "emulator": true, "state": "device"},
+                        {"serial": "R5CX20ABCDE", "model": "Galaxy S25", "state": "device"},
+                    ]);
+                }
+                self.status = Some(s)
+            }
             Err(e) => self.error = Some(e),
         }
         self.sync_device(cx);
@@ -760,6 +808,12 @@ impl AndroidPanel {
 
     fn sync_device(&mut self, cx: &mut Context<Self>) {
         if !self.live() {
+            return;
+        }
+        if device_demo() {
+            if self.shown.is_none() {
+                self.shown = demo_screen();
+            }
             return;
         }
         match self.current(cx).map(|d| d.pick) {
@@ -1272,51 +1326,88 @@ impl AndroidPanel {
         cx.notify();
     }
 
-    fn render_empty(&self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mut body = div().flex_1().flex().flex_col().items_center().justify_center().gap_3().p_6().text_center().text_xs().text_color(c.muted);
+    /// What the selected machine can start: its Android emulators (AVD names) and its iOS
+    /// simulators that aren't running (label, udid).
+    fn bootable(&self) -> (Vec<String>, Vec<(String, String)>) {
+        let list = self.lists.get(&self.machine).and_then(|l| l.as_ref().ok());
+        let android = match &self.machine {
+            None => self.status.clone().unwrap_or_default(),
+            Some(_) => list.map(|l| l["android"].clone()).unwrap_or_default(),
+        };
+        let avds = android["avds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let sims = list.iter().flat_map(|l| l["ios"]["devices"].as_array().into_iter().flatten()).filter(|d| d["booted"] != true)
+            .map(|d| (format!("{} · {}", d["name"].as_str().unwrap_or_default(), d["runtime"].as_str().unwrap_or("iOS")), d["udid"].as_str().unwrap_or_default().to_string()))
+            .collect();
+        (avds, sims)
+    }
+
+    /// The emulators and simulators to start, grouped under a label each (mockup `.glabel` + `.group`).
+    fn render_bootable(&self, id: &'static str, c: Colors, cx: &mut Context<Self>) -> Div {
+        let (avds, sims) = self.bootable();
+        let free = self.starting.is_none();
+        let row = |i: usize, first: bool, label: String, key: String, platform: &'static str| {
+            let booting = self.starting.as_deref() == Some(key.as_str());
+            div().id((id, i)).flex().flex_shrink_0().items_center().gap(SP_4).h(H_NAV).px(SP_5).text_size(T_SM).text_color(c.fg)
+                .when(!first, |d| d.border_t_1().border_color(c.border))
+                .when(free, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
+                .when(!free && !booting, |d| d.opacity(0.5))
+                .on_click(cx.listener(move |this, _, _, cx| if this.starting.is_none() {
+                    this.start_menu = false;
+                    this.boot(platform, key.clone(), cx)
+                }))
+                .child(Icon::new(IconName::Smartphone).size(ICON_SM).flex_shrink_0().text_color(c.subtle))
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(div().flex_shrink_0().text_size(T_XS).text_color(if booting { c.accent } else { c.subtle }).child(if booting { "Booting…" } else { "Start" }))
+        };
+        let group = |title: &'static str| div().flex().flex_col().gap(SP_3).w_full()
+            .child(div().px(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child(title));
+        let card = || div().flex().flex_col().overflow_hidden().rounded(R_LG).border_1().border_color(c.border).bg(c.raised);
+        let mut n = 0;
+        let mut out = div().flex().flex_col().gap(SP_7).w_full();
+        if !avds.is_empty() {
+            let rows = avds.into_iter().enumerate().map(|(i, avd)| row(i, i == 0, avd.replace('_', " "), avd, "android")).collect::<Vec<_>>();
+            n = rows.len();
+            out = out.child(group("Android emulators").child(card().children(rows)));
+        }
+        if !sims.is_empty() {
+            let rows = sims.into_iter().enumerate().map(|(i, (label, udid))| row(n + i, i == 0, label, udid, "ios")).collect::<Vec<_>>();
+            out = out.child(group("iOS simulators").child(card().children(rows)));
+        }
+        out
+    }
+
+    fn render_empty(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let center = |body: Div| div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(SP_3).p(SP_7).text_center().text_size(T_SM).text_color(c.muted).child(body).into_any_element();
         let list = self.lists.get(&self.machine);
         let android = match &self.machine {
             None => self.status.clone().unwrap_or_default(),
             Some(m) => match list {
-                None => return body.child(format!("Asking {} for its devices…", crate::connect::peer_name(m).unwrap_or_else(|| "the machine".into()))),
-                Some(Err(e)) => return body.child(div().text_color(c.danger).child(e.clone())),
+                None => return center(div().child(format!("Asking {} for its devices…", crate::connect::peer_name(m).unwrap_or_else(|| "the machine".into())))),
+                Some(Err(e)) => return center(div().text_color(c.danger).child(e.clone())),
                 Some(Ok(l)) => l["android"].clone(),
             },
         };
         let ios = list.and_then(|l| l.as_ref().ok()).map(|l| l["ios"].clone()).unwrap_or_default();
         let here = self.machine.is_none();
+        let mut intro = div().flex().flex_col().items_center().gap(SP_3).text_center()
+            .child(div().size(H_INPUT).flex().items_center().justify_center().rounded(R_MD).bg(c.hover).text_color(c.muted).child(Icon::new(IconName::Smartphone).size(ICON)))
+            .child(div().pt(SP_2).text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("No device running"));
         if android["adb"] != true && ios["simctl"] != true {
-            return body.child(if here { "adb isn't installed. Install Android Studio's platform-tools (macOS: brew install android-platform-tools)." } else { "That machine has neither adb (Android) nor Xcode's simulators." });
+            return center(intro.child(div().text_size(T_SM).text_color(c.muted).child(if here { "adb isn't installed. Install Android Studio's platform-tools (macOS: brew install android-platform-tools)." } else { "That machine has neither adb (Android) nor Xcode's simulators." })));
         }
-        body = body.child(if here { "Connect a phone with USB debugging on, or start an emulator or simulator." } else { "Start an emulator or simulator there, or connect a phone to it." });
+        intro = intro.child(div().text_size(T_SM).text_color(c.muted).child(if here { "Connect a phone with USB debugging on, or start an emulator or simulator." } else { "Start an emulator or simulator there, or connect a phone to it." }));
         if android["adb"] != true {
-            body = body.child(div().text_color(c.subtle).child(if here { "For Android, install Android Studio's platform-tools (macOS: brew install android-platform-tools)." } else { "For Android, install adb there (Android platform-tools)." }));
+            intro = intro.child(div().text_size(T_XS).text_color(c.subtle).child(if here { "For Android, install Android Studio's platform-tools (macOS: brew install android-platform-tools)." } else { "For Android, install adb there (Android platform-tools)." }));
         }
         for d in android["devices"].as_array().into_iter().flatten().filter(|d| d["state"] != "device") {
             let state = d["state"].as_str().unwrap_or_default();
-            body = body.child(div().text_color(c.warning).child(format!("{}: {}", d["serial"].as_str().unwrap_or_default(), if state == "unauthorized" { "allow USB debugging on the phone" } else { state })));
+            intro = intro.child(div().text_size(T_XS).text_color(c.warning).child(format!("{}: {}", d["serial"].as_str().unwrap_or_default(), if state == "unauthorized" { "allow USB debugging on the phone" } else { state })));
         }
-        let free = self.starting.is_none();
-        let row = |i: usize, id: &'static str, label: String, key: String, platform: &'static str| {
-            let booting = self.starting.as_deref() == Some(key.as_str());
-            div().id((id, i)).flex().items_center().gap_2().rounded_md().border_1().border_color(c.edge).px_2p5().py_1p5().text_color(c.fg).when(free, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover))).when(!free, |d| d.opacity(0.5))
-                .on_click(cx.listener(move |this, _, _, cx| if this.starting.is_none() { this.boot(platform, key.clone(), cx) }))
-                .child(Icon::new(IconName::Smartphone).size(px(12.0)))
-                .child(div().flex_1().truncate().text_left().child(label))
-                .child(div().text_size(px(10.0)).text_color(c.subtle).child(if booting { "booting…" } else { "Start" }))
-        };
-        let mut avds = div().w(px(260.0)).flex().flex_col().gap_1();
-        for (i, avd) in android["avds"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
-            avds = avds.child(row(i, "avd", avd.replace('_', " "), avd.to_string(), "android"));
-        }
-        let mut sims = div().w(px(260.0)).flex().flex_col().gap_1();
-        let off: Vec<&Value> = ios["devices"].as_array().into_iter().flatten().filter(|d| d["booted"] != true).collect();
-        for (i, d) in off.iter().enumerate() {
-            let label = format!("{} · {}", d["name"].as_str().unwrap_or_default(), d["runtime"].as_str().unwrap_or("iOS"));
-            sims = sims.child(row(i, "sim", label, d["udid"].as_str().unwrap_or_default().to_string(), "ios"));
-        }
-        body.child(avds)
-            .when(!off.is_empty(), |b| b.child(div().text_color(c.subtle).child("iOS Simulators")).child(div().id("sims").max_h(px(240.0)).overflow_y_scroll().child(sims)))
+        div().id("device-empty").flex_1().min_h_0().overflow_y_scroll()
+            .child(div().flex().flex_col().items_center().gap(SP_7).w_full().max_w(LIST_W).mx_auto().px(SP_7).py(H_INPUT)
+                .child(intro)
+                .child(self.render_bootable("device-boot", c, cx)))
+            .into_any_element()
     }
 
     fn render_mirror(&mut self, label: String, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -1326,24 +1417,10 @@ impl AndroidPanel {
             }
         }
         let model = label;
-        let (frames, error, mode) = match &self.hosted {
-            Some(h) => {
-                let how = if h.info.is_none() { "connecting" } else if h.live() { "live" } else { "screenshots" };
-                let label = match &h.machine {
-                    Some(m) => format!("{how} · on {}", crate::connect::peer_name(m).unwrap_or_else(|| "another machine".into())),
-                    None => how.to_string(),
-                };
-                (h.frames, h.error.clone(), label)
-            }
-            None => self.mirror.as_ref().map_or((0, None, "live".to_string()), |m| {
-                let how = match m.mode {
-                    Mode::Scrcpy => "live",
-                    Mode::Stream => "live (slow input)",
-                    Mode::Screenshots => "screenshots",
-                };
-                (m.frames, m.error.clone(), how.to_string())
-            }),
-        };
+        let (frames, error) = if device_demo() { (1, None) } else { match &self.hosted {
+            Some(h) => (h.frames, h.error.clone()),
+            None => self.mirror.as_ref().map_or((0, None), |m| (m.frames, m.error.clone())),
+        } };
         let ios = self.hosted.as_ref().is_some_and(|h| h.platform == "ios");
         // A simulator without AXe or idb can only be watched.
         let view_only = self.hosted.as_ref().is_some_and(|h| h.info.is_some() && !h.input());
@@ -1419,38 +1496,133 @@ impl AndroidPanel {
         // The picture lives in an absolutely positioned box inset from the stage, so its size never
         // depends on the image's own pixel size and it can't push the panel taller than its parent.
         // The measured `area` is this same box, which keeps pointer mapping aligned with the picture.
+        // The box leaves room for the phone's frame around the picture and, on both sides so the
+        // picture stays centred, for the column of navigation buttons beside it.
         let area = self.area;
-        let mut fit = div().absolute().top(px(12.0)).left(px(12.0)).right(px(12.0)).bottom(px(12.0)).flex().items_center().justify_center()
+        let side = H_BTN + SP_2 * 2.0 + SP_7;
+        let mut fit = div().absolute().top(SP_6 + BEZEL).bottom(SP_6 + BEZEL).left(SP_6 + BEZEL + side).right(SP_6 + BEZEL + side).flex().items_center().justify_center()
             .child(canvas(move |bounds, _, cx| entity.update(cx, |this, cx| if this.area != bounds {
                 this.area = bounds;
                 cx.notify();
             }), |_, _, _, _| {}).absolute().size_full());
+        let (aw, ah) = (area.size.width / px(1.0), area.size.height / px(1.0));
+        // Where the navigation column goes: beside the frame, else at the box's right edge.
+        let mut side_left = aw + f32::from(BEZEL + SP_7);
         if let Some(image) = self.shown.clone().filter(|_| frames > 0) {
             // Sized explicitly: gpui's img adds the picture's aspect ratio to its style, which with a
             // percentage size lets it grow to the picture's own pixel size and spill out of the box.
             let video = image.size(0);
             let ratio = (video.width.0 as f32 / video.height.0.max(1) as f32).max(0.01);
-            let (aw, ah) = (area.size.width / px(1.0), area.size.height / px(1.0));
             let width = aw.min(ah * ratio).max(0.0).floor();
-            fit = fit.child(img(ImageSource::Render(image)).w(px(width)).h(px((width / ratio).floor())).object_fit(ObjectFit::Fill));
+            // A phone's screen corners: rounder on a phone than on a tablet's wider screen.
+            let radius = px((width.min(width / ratio) * 0.08).min(f32::from(R_LG) * 2.0));
+            side_left = (aw + width) / 2.0 + f32::from(BEZEL + SP_7);
+            fit = fit.child(div().flex_shrink_0().p(BEZEL).rounded(radius + BEZEL).bg(c.ink).border_1().border_color(c.border_strong).shadow_lg()
+                .child(img(ImageSource::Render(image)).w(px(width)).h(px((width / ratio).floor())).rounded(radius).object_fit(ObjectFit::Fill)));
         } else {
-            fit = fit.child(div().size_full().flex().flex_col().items_center().justify_center().gap_2().p_6().text_center().text_xs().text_color(c.subtle).child(match error {
-                Some(e) => div().flex().flex_col().items_center().gap_2().child(div().text_color(c.danger).child(e)).child(div().id("android-retry").rounded_md().border_1().border_color(c.edge).px_2().py_1().text_color(c.muted).cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))).child("Try again")),
+            fit = fit.child(div().size_full().flex().flex_col().items_center().justify_center().gap(SP_4).p(SP_7).text_center().text_size(T_SM).text_color(c.subtle).child(match error {
+                Some(e) => div().flex().flex_col().items_center().gap(SP_4).child(div().text_color(c.danger).child(e)).child(kit::button(c, "android-retry", Look::Line).on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))).child("Try again")),
                 None => div().child(format!("Connecting to {model}… (the picture appears when the screen changes)")),
             }));
         }
+        let nav = |id: &'static str, icon: IconName, tip: &'static str| kit::icon_button(c, id, false).tooltip(kit::tip(tip)).child(Icon::new(icon).size(ICON));
+        let column = div().flex().flex_col().gap(SP_2).p(SP_2).rounded(R_MD).bg(c.raised).border_1().border_color(c.border)
+            .when(!ios, |d| d.child(nav("android-back", IconName::ArrowLeft, "Back").on_click(cx.listener(|this, _, _, _| this.button("back", KEY_BACK)))))
+            .child(nav("android-home", IconName::House, "Home").on_click(cx.listener(|this, _, _, _| this.button("home", KEY_HOME))))
+            .when(!ios, |d| d.child(nav("android-recents", IconName::LayoutGrid, "Recent apps").on_click(cx.listener(|this, _, _, _| this.button("recents", KEY_RECENTS)))));
+        fit = fit.child(div().absolute().top_0().bottom_0().left(px(side_left)).flex().items_center().child(column));
         let stage = stage.child(fit);
-        let button = move |id: &'static str, icon: IconName| div().id(id).rounded_sm().p_1p5().text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)).child(Icon::new(icon).size(px(13.0)));
         div().flex_1().min_h_0().overflow_hidden().flex().flex_col().child(stage)
-            .when(view_only, |d| d.child(div().flex_shrink_0().px_3().pt_1p5().text_center().text_size(px(10.0)).text_color(c.warning).child(format!("View only: install AXe on {} to tap and type (brew install cameroncooke/axe/axe).", if self.machine.is_none() { "this Mac" } else { "that Mac" }))))
-            .child(div().flex().flex_shrink_0().items_center().justify_center().gap_1().py_1p5()
-            .when(!ios, |d| d.child(button("android-back", IconName::ChevronLeft).on_click(cx.listener(|this, _, _, _| this.button("back", KEY_BACK)))))
-            .child(button("android-home", IconName::Circle).on_click(cx.listener(|this, _, _, _| this.button("home", KEY_HOME))))
-            .when(!ios, |d| d.child(button("android-recents", IconName::Square).on_click(cx.listener(|this, _, _, _| this.button("recents", KEY_RECENTS)))))
-            .child(div().mx_1().h_4().w(px(1.0)).bg(c.border))
-            .child(button("android-power", IconName::Power).on_click(cx.listener(|this, _, _, _| this.button("power", KEY_POWER))))
-            .child(button("android-reconnect", IconName::RefreshCw).on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))))
-            .child(div().ml_2().text_size(px(10.0)).text_color(c.subtle).child(mode)))
+            .when(view_only, |d| d.child(div().flex_shrink_0().px(SP_6).py(SP_3).text_center().text_size(T_XS).text_color(c.warning).child(format!("View only: install AXe on {} to tap and type (brew install cameroncooke/axe/axe).", if self.machine.is_none() { "this Mac" } else { "that Mac" }))))
+            .children(self.render_others(c, cx))
+    }
+
+    /// The mirror's state for the top bar: what it shows (and from where) and in which colour.
+    fn mirror_status(&self, c: Colors) -> (String, Hsla) {
+        if device_demo() {
+            return ("Live".into(), c.success);
+        }
+        let (frames, failed, how, machine) = match &self.hosted {
+            Some(h) => {
+                let how = if h.info.is_none() { "Connecting" } else if h.live() { "Live" } else { "Screenshots" };
+                (h.frames, h.error.is_some(), how, h.machine.as_ref())
+            }
+            None => self.mirror.as_ref().map_or((0, false, "Connecting", None), |m| {
+                let how = match m.mode {
+                    Mode::Scrcpy => "Live",
+                    Mode::Stream => "Live · slow input",
+                    Mode::Screenshots => "Screenshots",
+                };
+                (m.frames, m.error.is_some(), how, None)
+            }),
+        };
+        let (how, color) = if failed {
+            ("Disconnected", c.danger)
+        } else if frames == 0 {
+            ("Connecting", c.accent)
+        } else if how.starts_with("Live") {
+            (how, c.success)
+        } else {
+            (how, c.muted)
+        };
+        match machine {
+            Some(m) => (format!("{how} · on {}", crate::connect::peer_name(m).unwrap_or_else(|| "another machine".into())), color),
+            None => (how.to_string(), color),
+        }
+    }
+
+    /// The footer under the mirror: the machine's other running devices to switch to, and a
+    /// menu of the emulators and simulators it can start (mockup `.dvfoot`).
+    fn render_others(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
+        let current = self.current(cx).map(|d| d.pick);
+        let others: Vec<Device> = self.picks().into_iter().filter(|d| Some(&d.pick) != current.as_ref() && !self.is_stopping(d.pick.id())).collect();
+        let (avds, sims) = self.bootable();
+        let can_start = !avds.is_empty() || !sims.is_empty();
+        if !can_start {
+            self.start_menu = false;
+        }
+        if others.is_empty() && !can_start {
+            return None;
+        }
+        let mut foot = div().flex().flex_shrink_0().items_center().gap(SP_3).h(H_HEADER).px(SP_5).border_t_1().border_color(c.border).text_size(T_XS).text_color(c.subtle);
+        if !others.is_empty() {
+            foot = foot.child(div().flex_shrink_0().child("Other devices"));
+        }
+        let mut chips = div().flex_1().min_w_0().flex().items_center().gap(SP_3).overflow_hidden();
+        for (i, d) in others.into_iter().enumerate() {
+            let pick = d.pick.clone();
+            chips = chips.child(div().id(("device-other", i)).flex_shrink_0().max_w(LIST_W / 2.0).h(H_BTN_SM).flex().items_center().gap(SP_2).px(SP_4).rounded_full().bg(c.hover).text_color(c.muted).cursor_pointer()
+                .hover(move |s| s.bg(c.active).text_color(c.fg))
+                .tooltip(kit::tip(d.detail.clone()))
+                .on_click(cx.listener(move |this, _, _, cx| this.pick(&pick, cx)))
+                .child(Icon::new(IconName::Smartphone).size(ICON_XS).flex_shrink_0())
+                .child(div().min_w_0().truncate().child(d.name)));
+        }
+        foot = foot.child(chips);
+        if can_start {
+            let open = self.start_menu;
+            let trigger = kit::button(c, "device-start-menu", Look::Ghost).when(open, |d| d.bg(c.active).text_color(c.fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.start_menu = !this.start_menu;
+                    cx.notify();
+                }))
+                .child(Icon::new(IconName::Plus).size(ICON_SM))
+                .child("Start device");
+            let mut wrap = div().relative().flex_shrink_0().child(trigger);
+            if open {
+                let menu = div().id("device-start-pop").w(LIST_W).max_h(px(f32::from(H_NAV) * 9.0)).overflow_y_scroll().p(SP_4).rounded(R_LG).border_1().border_color(c.border_strong).bg(c.float).shadow_lg()
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.start_menu = false;
+                        cx.notify();
+                    }))
+                    .child(self.render_bootable("device-start", c, cx));
+                // Pinned to the button's top-right corner, opening upwards.
+                wrap = wrap.child(div().absolute().top_0().right_0().child(deferred(anchored().anchor(Anchor::BottomRight).snap_to_window_with_margin(px(8.0)).child(div().pb(SP_2).child(menu))).with_priority(10)));
+            }
+            foot = foot.child(wrap);
+        }
+        Some(foot)
     }
 
     /// This machine and the paired ones that are online, plus the selected one if it isn't.
@@ -1567,13 +1739,14 @@ impl AndroidPanel {
         let key = which as usize;
         let open = self.combo.as_ref().filter(|o| o.which == which);
         let (icon, name) = choices.into_iter().find(|o| o.on).map_or_else(|| (Icon::new(IconName::Smartphone), String::new()), |o| (o.icon, o.name));
-        let border = if open.is_some() { Hsla { a: 0.45, ..c.accent } } else { c.edge };
-        let trigger = div().id(("device-combo", key)).w_full().h(px(28.0)).flex().items_center().gap_1p5().rounded_md().border_1().border_color(border).bg(c.raised).px_2().text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))
+        let border = if open.is_some() { Hsla { a: 0.45, ..c.accent } } else { c.border_strong };
+        let trigger = div().id(("device-combo", key)).w_full().h(H_BTN).flex().items_center().gap(SP_4).rounded(R_SM).border_1().border_color(border).pl(SP_5).pr(SP_4).text_size(T_SM).text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover))
+            .when(open.is_some(), |d| d.bg(c.hover))
             .on_click(cx.listener(move |this, _, window, cx| this.toggle_combo(which, window, cx)))
-            .child(icon.size(px(12.0)).flex_shrink_0().text_color(c.muted))
+            .child(icon.size(ICON_SM).flex_shrink_0().text_color(c.muted))
             .child(div().flex_1().min_w_0().truncate().child(name))
-            .child(Icon::new(IconName::ChevronDown).size(px(12.0)).flex_shrink_0().text_color(c.subtle));
-        let combo = div().relative().flex_1().min_w_0().child(trigger);
+            .child(Icon::new(IconName::ChevronDown).size(ICON_XS).flex_shrink_0().text_color(c.subtle));
+        let combo = div().relative().flex_1().min_w_0().max_w(LIST_W * 0.6).child(trigger);
         let Some(open) = open else { return combo };
         let query = open.search.read(cx).value().to_string();
         let found = self.found(which, &query, cx);
@@ -1618,7 +1791,7 @@ impl AndroidPanel {
                     this.reset_cursor(cx);
                 }))
                 .child(Icon::new(IconName::X).size(px(12.0)))));
-        let panel = div().id(("device-combo-pop", key)).w(px(280.0)).flex().flex_col().overflow_hidden().rounded_lg().border_1().border_color(c.edge).bg(c.raised).shadow_lg().text_xs()
+        let panel = div().id(("device-combo-pop", key)).w(px(280.0)).flex().flex_col().overflow_hidden().rounded(R_LG).border_1().border_color(c.border_strong).bg(c.float).shadow_lg().text_xs()
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(move |this, _, window, cx| {
@@ -1682,6 +1855,12 @@ impl AndroidPanel {
 
 impl Render for AndroidPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_panel(window, cx)
+    }
+}
+
+impl AndroidPanel {
+    fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let c = theme::colors(&self.state.read(cx).theme);
         let machines = self.machine_choices();
         let current = self.current(cx);
@@ -1689,24 +1868,33 @@ impl Render for AndroidPanel {
         if current.is_none() && self.combo.as_ref().is_some_and(|o| o.which == Combo::Device) {
             self.combo = None;
         }
-        let mut top = div().flex().h(px(40.0)).flex_shrink_0().items_center().gap_2().px_2().text_xs();
+        // Mockup `.dvbar`: whose devices, which device and how it shows, then the device's buttons.
+        let mut top = div().flex().h(H_TITLEBAR).flex_shrink_0().items_center().gap(SP_4).px(SP_4).bg(c.raised).border_b_1().border_color(c.border).text_size(T_SM);
         // Whose devices: this machine or a paired one (only offered while there is a choice).
         let switchable = machines.len() > 1;
         if switchable {
             top = top.child(self.render_combo(Combo::Machine, machines, c, cx));
         }
         if self.machine.is_none() && self.status.is_none() {
-            return div().size_full().flex().flex_col().when(switchable, |d| d.child(top)).child(div().flex_1().flex().items_center().justify_center().text_xs().text_color(c.subtle).child("Looking for devices…"));
+            return div().size_full().flex().flex_col().when(switchable, |d| d.child(top)).child(div().flex_1().flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Looking for devices…")).into_any_element();
         }
         top = match current {
             Some(_) => {
                 let devices = self.device_choices(cx);
+                let (status, color) = self.mirror_status(c);
+                let action = |id: &'static str, icon: IconName, tip: &'static str| kit::icon_button(c, id, true).tooltip(kit::tip(tip)).child(Icon::new(icon).size(ICON_SM));
                 top.child(self.render_combo(Combo::Device, devices, c, cx))
+                    .child(div().flex_shrink_0().h(px(20.0)).flex().items_center().gap(SP_3).px(SP_4).rounded_full().bg(c.soft(color)).text_size(T_XS).text_color(color)
+                        .child(div().size(SP_3).rounded_full().bg(color))
+                        .child(status))
+                    .child(div().flex_1())
+                    .child(action("android-power", IconName::Power, "Power button").on_click(cx.listener(|this, _, _, _| this.button("power", KEY_POWER))))
+                    .child(action("android-reconnect", IconName::RefreshCw, "Reconnect").on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))))
             }
             None => top.child(div().flex_1().min_w_0().text_color(c.muted).child("No device")),
         };
         let body = match current {
-            Some(d) => self.render_mirror(d.name, c, window, cx),
+            Some(d) => self.render_mirror(d.name, c, window, cx).into_any_element(),
             None => self.render_empty(c, cx),
         };
         let error = self.error.clone().map(|e| div().flex().flex_shrink_0().items_start().gap_2().px_3().py_1().text_xs().text_color(c.danger)
@@ -1717,7 +1905,7 @@ impl Render for AndroidPanel {
                     cx.notify();
                 }))
                 .child(Icon::new(IconName::X).size(px(12.0)))));
-        div().size_full().flex().flex_col().child(top).children(error).child(body)
+        div().size_full().flex().flex_col().child(top).children(error).child(body).into_any_element()
     }
 }
 
