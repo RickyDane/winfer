@@ -756,7 +756,9 @@ impl Root {
 
         // A thread on another machine takes the same options as one here.
         let show_model_picker = provider_supports_model || !models.is_empty();
-        let show_effort_picker = !efforts.is_empty();
+        let show_effort_picker = !efforts.is_empty() && selected_provider != "winfer";
+        // WinferCode picks effort inside the model picker, so its chip names it.
+        let chip_effort = (selected_provider == "winfer" && active_effort != "default").then(|| effort_label(&active_effort));
         let effective_owned = effective_model.unwrap_or_default().to_string();
         let open = self.welcome.open;
 
@@ -944,7 +946,7 @@ impl Root {
         });
         let mode_btn = is_winfer.then(|| {
             div().relative().flex_shrink_0().children(mode_popover).child(
-                pill(c, "welcome-mode-btn", Some(crate::ui::code_pickers::mode_glyph(mode_color, mode, 14.0)), Some(SharedString::from(mode.label())), 26.0)
+                pill(c, "welcome-mode-btn", Some(crate::ui::code_pickers::mode_glyph(mode_color, mode, 14.0)), None, 26.0)
                     .text_color(mode_color)
                     .tooltip(tip(format!("Mode: {}", mode.label())))
                     .when(open == Some(WelcomePicker::Mode), |d| d.bg(c.hover).text_color(c.fg))
@@ -1009,8 +1011,8 @@ impl Root {
                             .child(
                                 div().id("welcome-model-btn").flex().items_center().gap_1p5().h(px(26.0)).px_2().rounded_md().cursor_pointer().text_size(T_SM)
                                     .text_color(if open == Some(WelcomePicker::Model) { c.fg } else { c.muted })
-                                    .when(open == Some(WelcomePicker::Model), |d| d.bg(c.hover))
-                                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                                    .when(open == Some(WelcomePicker::Model), |d| d.bg(c.active))
+                                    .hover(move |d| d.bg(c.active).text_color(c.fg))
                                     .tooltip(move |window, cx| Tooltip::new("Choose model for this agent").build(window, cx))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1027,7 +1029,8 @@ impl Root {
                                     }))
                                     .child(mark(c, model_icon_provider, 13.0, 1.0))
                                     .child(div().max_w(px(200.0)).truncate().child(model_label.clone()))
-                                    .child(Icon::new(IconName::ChevronDown).size(px(11.0)).text_color(c.subtle)),
+                                    .when_some(chip_effort, |d, e| d.child(div().flex_shrink_0().text_color(c.subtle).child(format!("· {e}"))))
+                                    .when(selected_provider != "winfer", |d| d.child(Icon::new(IconName::ChevronDown).size(px(11.0)).text_color(c.subtle))),
                             )
                             .children(model_popover),
                     )

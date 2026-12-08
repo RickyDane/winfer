@@ -1277,7 +1277,7 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
 
     // Mockup "model picker v2": provider icons down the left (full height), the searchable list,
     // and an Effort column on the right.
-    let mut rail = div().w(px(44.0)).h_full().flex_shrink_0().flex().flex_col().items_center().gap(SP_1).pt(SP_4).pb(SP_3).border_r_1().border_color(c.border);
+    let mut rail = div().w(px(44.0)).min_h_0().flex_shrink_0().flex().flex_col().items_center().gap(SP_1).pt(SP_4).pb(SP_3).border_r_1().border_color(c.border);
     let mut tabs: Vec<String> = vec![FAVORITES.to_string()];
     tabs.extend(backends.iter().map(|(id, _)| id.to_string()));
     for (i, id) in tabs.into_iter().enumerate() {
@@ -1291,7 +1291,7 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
             .child(if id == FAVORITES { star_icon(c.warning, 15.0) } else { mark(c, &id, 15.0, if on { 1.0 } else { 0.7 }) }));
     }
 
-    let mut list = div().id("pk-list").flex_1().min_h_0().overflow_y_scroll().px(SP_3).pt(SP_2).pb(SP_3).flex().flex_col().gap(SP_1);
+    let mut list = div().id("pk-list").flex_grow(1.0).min_h_0().overflow_y_scroll().px(SP_3).pt(SP_2).pb(SP_3).flex().flex_col().gap(SP_1);
     if rows.is_empty() {
         let text = if !query.is_empty() { "No model matches" } else if tab == FAVORITES { "Star models to pin them here" } else { "No models listed yet. They appear once the session has started." };
         list = list.child(div().px_3().py_4().text_size(T_SM).text_color(c.subtle).child(text));
@@ -1365,17 +1365,18 @@ pub(super) fn model_panel<T: 'static>(c: Colors, p: ModelPanel<'_>, a: ModelPane
             .child(div().w(px(18.0)).flex_shrink_0().flex().items_center().child(super::kit::signal_bars(c, filled, 5, px(12.0), bar_on)))
             .child(div().min_w_0().truncate().text_size(T_XS).text_color(if on { c.fg } else { c.muted }).child(effort_label(level))));
     }
-    let effort_col = div().w(px(108.0)).h_full().flex_shrink_0().flex().flex_col().gap(SP_3).pt(SP_5).px(SP_3).pb(SP_3).border_l_1().border_color(c.border)
+    let effort_col = div().w(px(108.0)).min_h_0().flex_shrink_0().flex().flex_col().gap(SP_3).pt(SP_5).px(SP_3).pb(SP_3).border_l_1().border_color(c.border)
         .child(div().px(SP_4).text_size(T_XS).text_color(c.subtle).child("Effort"))
         .child(div().id("pk-effort-list").min_h_0().overflow_y_scroll().child(elist))
         .child(div().flex_1())
         .children(ultra);
 
-    let panel = div().w(px(540.0)).h(px(380.0)).flex()
+    // As tall as the list, between what the Effort column needs and the old fixed height.
+    let panel = div().w(px(440.0)).min_h(px(264.0)).max_h(px(380.0)).flex()
         .on_action(cx.listener(move |this, _: &MoveUp, _, cx| (a.step)(this, false, cx)))
         .on_action(cx.listener(move |this, _: &MoveDown, _, cx| (a.step)(this, true, cx)))
         .child(rail)
-        .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(search_bar).child(list))
+        .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(search_bar).child(list))
         .child(effort_col);
     (panel, specs)
 }
