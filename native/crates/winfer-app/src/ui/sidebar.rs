@@ -1338,7 +1338,7 @@ impl Root {
         };
         let foot_left = thread_subtitle_branch(item.branch.as_deref(), fallback_branch.as_deref()).unwrap_or_default();
         // A thread another one split off (split_threads.rs): "from <that thread>".
-        let foot_left = match self.split_parent_of(item) {
+        let foot_left = match self.split_parent_of(item, cx) {
             Some(from) if foot_left.is_empty() => format!("from {from}"),
             Some(from) => format!("{foot_left} · from {from}"),
             None => foot_left,

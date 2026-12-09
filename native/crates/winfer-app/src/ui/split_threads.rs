@@ -285,6 +285,9 @@ impl Root {
         let id = task_id.trim_end_matches('/').to_string();
         if self.task(&id).is_some() {
             self.open_thread_on_overview(&id, None, cx);
+        } else if self.state.read(cx).pane(&id).is_some() {
+            // A parent that is a pane of the user's own.
+            self.update_state(cx, |s| s.focus_pane(&id));
         } else {
             self.toast("That thread is gone.".to_string(), cx);
         }
@@ -292,7 +295,7 @@ impl Root {
 
     /// "from <thread>" in a split-off thread's header: opens the thread it came from.
     pub(super) fn split_from_link(&self, task: &super::home::HomeTask, c: crate::theme::Colors, cx: &Context<Self>) -> Option<AnyElement> {
-        let title = self.split_parent_title(task)?;
+        let title = self.split_parent_title(task, cx)?;
         let from = task.split_from.clone()?;
         Some(
             div()
@@ -312,19 +315,21 @@ impl Root {
     }
 
     /// [`Self::split_parent_title`] of a sidebar or Overview thread.
-    pub(super) fn split_parent_of(&self, item: &super::threads::ThreadItem) -> Option<String> {
+    pub(super) fn split_parent_of(&self, item: &super::threads::ThreadItem, cx: &App) -> Option<String> {
         match &item.kind {
-            super::threads::ThreadKind::Task { task_id, .. } => self.task(task_id).and_then(|t| self.split_parent_title(t)),
+            super::threads::ThreadKind::Task { task_id, .. } => self.task(task_id).and_then(|t| self.split_parent_title(t, cx)),
             super::threads::ThreadKind::Pane { .. } => None,
         }
     }
 
     /// The title of the thread `task` was split off from, for "from …" labels.
-    pub(super) fn split_parent_title(&self, task: &super::home::HomeTask) -> Option<String> {
+    pub(super) fn split_parent_title(&self, task: &super::home::HomeTask, cx: &App) -> Option<String> {
         let from = task.split_from.as_deref()?;
         Some(match self.task(from) {
             Some(t) if !t.name.is_empty() => t.name.clone(),
             Some(t) => super::home::goal_from_prompt(&t.goal),
+            // A pane of the user's own that wasn't a task's.
+            None if self.state.read(cx).pane(from).is_some() => self.pane_label(from, cx),
             None => "another thread".to_string(),
         })
     }
