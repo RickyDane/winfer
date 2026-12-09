@@ -694,7 +694,7 @@ impl Root {
                         s.add_pane(provider, AddPane { prompt: std::env::var("WINFER_NATIVE_PROMPT").ok(), ..AddPane::default() });
                     }
                 }
-                // Development aid: start on this view ("workspace", "home", "overview").
+                // Development aid: start on this view ("start", "home", "overview").
                 #[cfg(debug_assertions)]
                 if let Ok(view) = std::env::var("WINFER_NATIVE_VIEW") {
                     s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, "workspace" | "start" => View::Start, _ => View::Overview });
@@ -1829,7 +1829,7 @@ impl Root {
                     )
                     .child(
                         crate::ui::kit::button(c, "new-pane", crate::ui::kit::Look::Line)
-                            .tooltip(crate::ui::code_view::tip("New pane"))
+                            .tooltip(crate::ui::code_view::tip("New thread or terminal"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_new_menu(cx)))
                             .child(Icon::new(IconName::Plus).size(ICON_SM))
                             .child("New"),

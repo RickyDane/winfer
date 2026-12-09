@@ -337,7 +337,7 @@ impl Root {
             item = match row {
                 Row::Auto => item
                     .child(Icon::new(IconName::Sparkles).size(px(12.0)).text_color(c.accent))
-                    .child(div().flex_1().child(if is_repo { "New worktree, auto-named branch" } else { "New pane" })),
+                    .child(div().flex_1().child(if is_repo { "New worktree, auto-named branch" } else { "New session in this folder" })),
                 Row::New(name) => item
                     .child(Icon::new(IconName::Plus).size(px(12.0)).text_color(c.accent))
                     .child(div().flex_1().truncate().child("New branch ").child(div().font_family(mono.clone()).text_size(T_SM).text_color(c.fg).child(name.clone()))),

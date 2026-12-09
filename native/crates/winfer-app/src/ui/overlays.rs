@@ -53,7 +53,7 @@ fn palette_icon(title: &str) -> IconName {
         IconName::Check
     } else if starts("Go to") || starts("Focus") {
         IconName::ArrowRight
-    } else if starts("New pane") || starts("New") {
+    } else if starts("New") {
         IconName::Plus
     } else if starts("Split") {
         IconName::PanelRight
@@ -90,15 +90,15 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
         add(&format!("Go to: {label}"), C::Focus(PaneRef::Id(pane.id.clone())));
     }
     for p in s.providers.iter().filter(|p| p.installed) {
-        add(&format!("New pane: {}", p.name), C::Overlay { overlay: Overlay::NewPane, provider: Some(p.id.clone()) });
+        add(&format!("New session: {}", p.name), C::Overlay { overlay: Overlay::NewPane, provider: Some(p.id.clone()) });
     }
     let active = s.active();
     if active.is_some_and(|w| w.use_worktrees) {
-        add("New pane without worktree", C::Spawn { provider: None, count: 1, prompt: None, worktree: Some(false), model: None });
+        add("New session without worktree", C::Spawn { provider: None, count: 1, prompt: None, worktree: Some(false), model: None });
     }
-    add("Split right", C::Split { dir: SplitDir::Row });
-    add("Split down", C::Split { dir: SplitDir::Col });
-    add("Close pane", C::Close(focused()));
+    add("Split right: new session beside", C::Split { dir: SplitDir::Row });
+    add("Split down: new session below", C::Split { dir: SplitDir::Col });
+    add("Close thread or pane", C::Close(focused()));
     add("Change model…", overlay(Overlay::Model));
     add("Close all panes", C::CloseAll);
     if let Some(w) = active {
@@ -126,8 +126,7 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     add("New thread…", C::NewThread { workspace_id: None });
     add("Filter threads by project…", C::FilterThreads);
     add("Home: orchestrator for every workspace", C::View(ViewTarget::Set(View::Home)));
-    add("Overview of all workspaces", C::View(ViewTarget::Set(View::Overview)));
-    add("Back to the workspace view", C::View(ViewTarget::Set(View::Start)));
+    add("Overview of all threads", C::View(ViewTarget::Set(View::Overview)));
     add("Start page: start a thread in this project", C::WorkspaceTab);
     add("Switch workspace…", C::WorkspaceTabMenu);
     add("Session progress", overlay(Overlay::Progress));
@@ -324,7 +323,7 @@ impl Root {
         let c = *c;
         let mut columns = div().flex().gap_6();
         let recording_hint = self.recording.is_some();
-        for group in ["Panes", "Layout", "Workspaces", "App"] {
+        for group in ["Threads and panes", "Layout", "Workspaces", "App"] {
             let mut column = div().flex_1().flex().flex_col().gap_1().child(div().text_xs().text_color(c.subtle).mb_1().child(group));
             let mut seen: Vec<&str> = Vec::new();
             for b in BINDINGS.iter().filter(|b| b.group == group) {
