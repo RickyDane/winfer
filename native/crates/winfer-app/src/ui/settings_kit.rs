@@ -1,14 +1,33 @@
-//! Building blocks shared by the tabbed settings pages (the "visual + tabs" design of
-//! mockups/settings-overhaul/): the tab bar under the page header, small controls and tiles.
+//! Building blocks of the settings pages (direction B of mockups/settings-overhaul/): section titles
+//! above full-width rows, rows with the control on the label's line, the page's inner tabs, the
+//! controls (segmented, toggle, select, stepper), object cards and their grid, tables, object rows
+//! and empty / loading / disabled states. Only theme tokens: every theme, light or dark, works.
+#![allow(dead_code)]
 
-use crate::theme::{R_MD, R_SM, T_SM, T_XS};
+use crate::theme::{H_BTN, H_BTN_SM, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
 use super::*;
+
+/// Space between two sections.
+pub(super) const SECTION_GAP: Pixels = px(28.0);
+/// Space between a section's title and its rows.
+pub(super) const TITLE_GAP: Pixels = px(8.0);
+/// A row's minimum height (the mockup's 44–52px rows: 46 plus a hairline).
+pub(super) const ROW_H: Pixels = px(46.0);
+/// An object row's minimum height (installed plugins, machines, endpoints).
+pub(super) const OBJECT_ROW_H: Pixels = px(50.0);
+/// The widest the page column gets.
+pub(super) const CONTENT_MAX_W: f32 = 880.0;
+/// Space between the label column and the control.
+const ROW_GAP: Pixels = px(20.0);
+/// Where the "changed" dot sits, left of the row in the page's gutter.
+const CHANGED_DOT_X: Pixels = px(-14.0);
 
 /// One tab of a page: its id (what [`Root::page_tab`] returns), label, icon and an optional dot or
 /// count after the label.
 pub(super) struct PageTab {
     pub id: &'static str,
     pub label: &'static str,
+    #[allow(dead_code)]
     pub icon: IconName,
     pub extra: Option<AnyElement>,
 }
@@ -26,12 +45,28 @@ impl PageTab {
 
 /// A small dot after a tab's label (updates waiting, a warning…).
 pub(super) fn tab_dot(color: Hsla) -> AnyElement {
-    div().size(px(6.0)).rounded_full().bg(color).into_any_element()
+    div().size(px(5.0)).rounded_full().bg(color).into_any_element()
 }
 
-/// A count after a tab's label.
-pub(super) fn tab_count(c: Colors, mono: &SharedString, n: impl ToString) -> AnyElement {
-    div().px_1p5().rounded_full().bg(c.hover).font_family(mono.clone()).text_size(px(10.0)).text_color(c.subtle).child(n.to_string()).into_any_element()
+/// A count after a tab's label (the mockup's `.utabs .c`).
+pub(super) fn tab_count(c: Colors, _mono: &SharedString, n: impl ToString) -> AnyElement {
+    div().text_size(T_XS).font_weight(FontWeight::NORMAL).text_color(c.subtle).child(n.to_string()).into_any_element()
+}
+
+/// The underline tab bar inside a page (the mockup's `.utabs`); add [`utab`]s.
+pub(super) fn utab_bar(c: Colors) -> Div {
+    div().flex_shrink_0().flex().items_end().gap(px(20.0)).mt(SP_1).mb(SP_3).border_b_1().border_color(c.border)
+}
+
+/// One tab of a [`utab_bar`]: 34px, foreground and an underline when `on`.
+pub(super) fn utab(c: Colors, id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, extra: Option<AnyElement>) -> Stateful<Div> {
+    div().id(id).relative().h(px(34.0)).flex().items_center().gap(SP_3).text_size(T_MD).cursor_pointer().whitespace_nowrap()
+        .text_color(if on { c.fg } else { c.muted })
+        .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+        .hover(move |d| d.text_color(c.fg))
+        .child(label.into())
+        .children(extra)
+        .when(on, |d| d.child(div().absolute().left_0().right_0().bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.fg)))
 }
 
 impl Root {
@@ -52,20 +87,10 @@ impl Root {
     /// The tab bar under a page's header.
     pub(super) fn page_tab_bar(&mut self, page: &'static str, default: &'static str, tabs: Vec<PageTab>, c: Colors, cx: &mut Context<Self>) -> Div {
         let current = self.page_tab(page, default);
-        let mut bar = div().flex_shrink_0().flex().items_end().gap_0p5().pl(px(26.0)).pr_8().border_b_1().border_color(c.border);
+        let mut bar = utab_bar(c);
         for t in tabs {
-            let on = t.id == current;
             let id = t.id;
-            bar = bar.child(
-                div().id(SharedString::from(format!("{page}-tab-{id}"))).relative().h(px(38.0)).flex().items_center().gap(px(6.0)).px(px(7.0)).text_size(px(12.5)).cursor_pointer()
-                    .text_color(if on { c.fg } else { c.muted })
-                    .hover(move |d| d.text_color(c.fg))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(page, id, cx)))
-                    .child(Icon::new(t.icon).size(px(14.0)).when(on, |i| i.text_color(c.accent)))
-                    .child(t.label)
-                    .children(t.extra)
-                    .when(on, |d| d.child(div().absolute().left(px(5.0)).right(px(5.0)).bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.accent))),
-            );
+            bar = bar.child(utab(c, SharedString::from(format!("{page}-tab-{id}")), t.label, id == current, t.extra).on_click(cx.listener(move |this, _, _, cx| this.set_page_tab(page, id, cx))));
         }
         bar
     }
@@ -121,35 +146,131 @@ impl Root {
         }
     }
 
-    /// Two to five choices side by side.
+    /// Two to five choices side by side (the mockup's `.segc`).
     pub(super) fn seg_control<T: Clone + PartialEq + 'static>(&self, id: &str, options: Vec<(T, &'static str)>, current: T, c: Colors, cx: &mut Context<Self>, pick: impl Fn(&mut Self, T, &mut Context<Self>) + Clone + 'static) -> Div {
-        let mut seg = div().flex_shrink_0().flex().gap(px(2.0)).p(px(2.0)).rounded(R_MD).bg(c.app).border_1().border_color(c.edge);
+        let mut seg = seg_track(c);
         for (i, (value, label)) in options.into_iter().enumerate() {
             let on = value == current;
             let pick = pick.clone();
+            seg = seg.child(seg_item(c, SharedString::from(format!("{id}-{i}")), on).on_click(cx.listener(move |this, _, _, cx| pick(this, value.clone(), cx))).child(label));
+        }
+        seg
+    }
+
+    /// [`Self::seg_control`] with an icon before each label.
+    pub(super) fn seg_control_icons<T: Clone + PartialEq + 'static>(&self, id: &str, options: Vec<(T, IconName, &'static str)>, current: T, c: Colors, cx: &mut Context<Self>, pick: impl Fn(&mut Self, T, &mut Context<Self>) + Clone + 'static) -> Div {
+        let mut seg = seg_track(c);
+        for (i, (value, icon, label)) in options.into_iter().enumerate() {
+            let on = value == current;
+            let pick = pick.clone();
             seg = seg.child(
-                div().id(SharedString::from(format!("{id}-{i}"))).h(px(24.0)).flex().items_center().gap_1p5().px_2p5().rounded(R_SM).text_size(T_SM).cursor_pointer()
-                    .when(on, |d| d.bg(c.active).text_color(c.fg))
-                    .when(!on, |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
+                seg_item(c, SharedString::from(format!("{id}-{i}")), on)
                     .on_click(cx.listener(move |this, _, _, cx| pick(this, value.clone(), cx)))
+                    .child(Icon::new(icon).size(ICON_XS))
                     .child(label),
             );
         }
         seg
     }
+
+    /// A value between − and + (the mockup's `.stepper`); a side without a handler is dimmed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stepper(
+        &self,
+        id: &'static str,
+        value: impl Into<SharedString>,
+        c: Colors,
+        cx: &mut Context<Self>,
+        down: Option<impl Fn(&mut Self, &mut Context<Self>) + 'static>,
+        up: Option<impl Fn(&mut Self, &mut Context<Self>) + 'static>,
+    ) -> Div {
+        let side = |key: &str, label: &'static str, on: bool| {
+            div().id(SharedString::from(format!("{id}-{key}"))).w(H_BTN).h_full().flex().items_center().justify_center().text_size(T_MD).text_color(c.muted)
+                .when(on, |d| d.cursor_pointer().hover(move |d| d.text_color(c.fg)))
+                .when(!on, |d| d.opacity(0.4))
+                .child(label)
+        };
+        let (has_down, has_up) = (down.is_some(), up.is_some());
+        div().flex_shrink_0().h(H_BTN).flex().items_center().rounded(R_SM).border_1().border_color(c.border_strong)
+            .child(side("down", "−", has_down).when_some(down, |d, f| d.on_click(cx.listener(move |this, _, _, cx| {
+                f(this, cx);
+                cx.notify();
+            }))))
+            .child(div().min_w(px(56.0)).text_center().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(value.into()))
+            .child(side("up", "+", has_up).when_some(up, |d, f| d.on_click(cx.listener(move |this, _, _, cx| {
+                f(this, cx);
+                cx.notify();
+            }))))
+    }
+
+    /// The Reset button of a changed setting (None when it is at its default); give it to
+    /// [`SRow::reset`], which also marks the row. `id` is an entry of [`super::settings_resets::RESETS`].
+    pub(super) fn reset_button(&self, id: &'static str, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let entry = super::settings_resets::find(id)?;
+        let changed = (entry.changed)(self.state.read(cx));
+        self.reset_button_with(id, changed, entry.label, c, cx, entry.reset)
+    }
+
+    /// [`Self::reset_button`] for a setting with its own state, e.g. one agent's model.
+    pub(super) fn reset_button_with(&self, id: impl std::fmt::Display, changed: bool, label: &'static str, c: Colors, cx: &mut Context<Self>, reset: impl Fn(&mut AppState) + 'static) -> Option<AnyElement> {
+        changed.then(|| {
+            reset_chip(c, SharedString::from(format!("reset-{id}")))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("Put “{label}” back to its default")).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| reset(s))))
+                .into_any_element()
+        })
+    }
+}
+
+/// The small "↶ Reset" before a changed setting's control.
+pub(super) fn reset_chip(c: Colors, id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).flex_shrink_0().h(H_BTN_SM).flex().items_center().gap(SP_2).px(px(7.0)).rounded(px(5.0)).text_size(T_XS).font_weight(FontWeight::NORMAL).text_color(c.subtle).cursor_pointer()
+        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+        .child(Icon::new(IconName::Undo2).size(px(11.0)))
+        .child("Reset")
+}
+
+/// The track of a segmented control: dark themes sit it on the app colour with a hairline, light
+/// ones on a grey fill.
+pub(super) fn seg_track(c: Colors) -> Div {
+    div().flex_shrink_0().flex().items_center().p(SP_1).rounded(px(7.0))
+        .when(c.light, |d| d.bg(c.active))
+        .when(!c.light, |d| d.bg(c.app).border_1().border_color(c.border))
+}
+
+/// One 24px choice of a [`seg_track`].
+pub(super) fn seg_item(c: Colors, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    div().id(id).h(H_BTN_SM).flex().items_center().gap(SP_3).px(SP_5).rounded(px(5.0)).text_size(T_SM).cursor_pointer().whitespace_nowrap()
+        .when(on && c.light, |d| d.bg(c.panel).text_color(c.fg).shadow_xs())
+        .when(on && !c.light, |d| d.bg(c.active).text_color(c.fg))
+        .when(!on, move |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
 }
 
 pub(super) fn alpha(color: Hsla, a: f32) -> Hsla {
     Hsla { a, ..color }
 }
 
+/// A switch (the mockup's `.toggle`): 30×18, accent when on.
+pub(super) fn switch(c: Colors, on: bool) -> Div {
+    let knob = if on || c.light { c.on_accent } else { c.muted };
+    div().w(px(30.0)).h(px(18.0)).flex_shrink_0().flex().rounded_full().p(SP_1)
+        .bg(if on { c.accent } else if c.light { alpha(c.fg, 0.17) } else { c.active })
+        .when(on, |d| d.justify_end())
+        .child(div().size(px(14.0)).rounded_full().bg(knob).when(on || c.light, |d| d.shadow_xs()))
+}
+
+/// The smaller switch inside lists and tables.
 pub(super) fn mini_switch(c: Colors, on: bool) -> Div {
-    div().w(px(28.0)).h(px(16.0)).flex_shrink_0().flex().rounded_full().p(px(2.0)).bg(if on { c.accent } else { c.active }).when(on, |d| d.justify_end()).child(div().size(px(12.0)).rounded_full().bg(hsla(0.0, 0.0, 1.0, 1.0)))
+    let knob = if on || c.light { c.on_accent } else { c.muted };
+    div().w(px(26.0)).h(px(16.0)).flex_shrink_0().flex().rounded_full().p(SP_1)
+        .bg(if on { c.accent } else if c.light { alpha(c.fg, 0.17) } else { c.active })
+        .when(on, |d| d.justify_end())
+        .child(div().size(px(12.0)).rounded_full().bg(knob))
 }
 
 pub(super) fn radio(c: Colors, on: bool) -> Div {
     let d = div().size(px(14.0)).flex_shrink_0().rounded_full().flex().items_center().justify_center();
-    if on { d.bg(c.accent).child(div().size(px(5.0)).rounded_full().bg(hsla(0.0, 0.0, 1.0, 1.0))) } else { d.border_1().border_color(c.border_strong) }
+    if on { d.bg(c.accent).child(div().size(px(5.0)).rounded_full().bg(c.on_accent)) } else { d.border_1().border_color(c.border_strong) }
 }
 
 pub(super) fn checkbox(c: Colors, on: bool) -> Div {
@@ -157,13 +278,18 @@ pub(super) fn checkbox(c: Colors, on: bool) -> Div {
     if on { d.bg(c.accent).child(Icon::new(IconName::Check).size(px(10.0)).text_color(c.on_accent)) } else { d.border_1().border_color(c.border_strong) }
 }
 
-/// A rounded card without a header. A thin line (the mockup's `.srow+.srow`) separates its
-/// children, none after the last: add rows as direct children and don't draw your own top border.
+/// Rows of a section (the mockup's `.rows`): a hairline above and between them, no box. Add rows
+/// as direct children and don't draw your own top border.
 pub(super) fn panel(c: Colors) -> Panel {
-    Panel { base: div().flex().flex_col().rounded(R_MD).border_1().border_color(c.edge).bg(c.raised), line: c.border, children: Vec::new() }
+    Panel { base: div().flex().flex_col().border_t_1().border_color(c.border), line: c.border, children: Vec::new() }
 }
 
-/// The card [`panel`] builds: a column that puts a divider between its children.
+/// [`panel`] by its new name.
+pub(super) fn rows(c: Colors) -> Panel {
+    panel(c)
+}
+
+/// The column [`panel`] builds: puts a divider between its children.
 pub(super) struct Panel {
     base: Div,
     line: Hsla,
@@ -187,13 +313,10 @@ impl IntoElement for Panel {
 
     fn into_element(self) -> Div {
         let Panel { mut base, line, children } = self;
-        // A card laid out as one row (icon, label, switch), or one that spaces its content with a
-        // gap (a tile, a hero), has no rows to separate.
+        // Rows laid out side by side, or spaced with a gap, have no lines between them.
         let style = base.style();
         let column = !matches!(style.flex_direction, Some(FlexDirection::Row | FlexDirection::RowReverse)) && style.gap.height.is_none();
         for (i, child) in children.into_iter().enumerate() {
-            // The line is drawn over the child's top edge, so a child that already has a top border
-            // in this colour doesn't get a double one.
             base = base.child(if i > 0 && column {
                 div().relative().flex().flex_col().child(child).child(div().absolute().top_0().left_0().right_0().h(px(1.0)).bg(line)).into_any_element()
             } else {
@@ -204,51 +327,362 @@ impl IntoElement for Panel {
     }
 }
 
-pub(super) fn kbd(c: Colors, mono: &SharedString, text: &str) -> Div {
-    div().px_1p5().rounded_sm().bg(c.hover).font_family(mono.clone()).text_size(px(10.5)).text_color(c.muted).child(text.to_string())
+/// A card for a thing that is an object (an agent, a model, a store item, an endpoint, an
+/// account): a hairline box, no fill; [`card_hover`] for clickable ones.
+pub(super) fn card(c: Colors) -> Div {
+    div().flex().flex_col().min_w_0().rounded(px(10.0)).border_1().border_color(c.border)
+}
+
+/// [`card`] that lights up under the mouse.
+pub(super) fn card_hover(c: Colors, id: impl Into<ElementId>) -> Stateful<Div> {
+    card(c).id(id).cursor_pointer().hover(move |d| d.bg(c.hover).border_color(c.border_strong))
+}
+
+/// The selected look of a picked card: a neutral fill and a thin accent edge.
+pub(super) fn picked(c: Colors, d: Div) -> Div {
+    d.bg(if c.light { alpha(c.accent, 0.03) } else { c.hover }).border_color(alpha(c.accent, 0.55))
+}
+
+/// A grid of `cols` equal columns for cards (see [`grid_cols`]).
+pub(super) fn card_grid(cols: usize, gap: Pixels) -> Div {
+    div().grid().grid_cols(cols.max(1) as u16).gap(gap)
+}
+
+/// How many columns of at least `min` px (with `gap` between) fit in `width`.
+pub(super) fn grid_cols(width: f32, min: f32, gap: f32) -> usize {
+    (((width + gap) / (min + gap)).floor() as usize).max(1)
+}
+
+pub(super) fn kbd(c: Colors, _mono: &SharedString, text: &str) -> Div {
+    kbd_key(c, text)
+}
+
+/// A key cap (the mockup's `kbd`).
+pub(super) fn kbd_key(c: Colors, text: &str) -> Div {
+    div().flex_shrink_0().h(px(17.0)).min_w(px(18.0)).px(px(5.0)).flex().items_center().justify_center().rounded(px(4.0)).bg(c.hover).border_1().border_color(c.border)
+        .text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child(text.to_string())
 }
 
 /// A line above a tab's content, with shortcuts or a control on the right.
 pub(super) fn intro(c: Colors, text: &str, right: Option<AnyElement>) -> Div {
-    div().flex().items_center().gap_2p5().mx(px(2.0)).text_size(T_SM).text_color(c.subtle).child(text.to_string()).child(div().flex_1()).children(right)
+    div().flex().items_center().gap_2p5().text_size(T_SM).text_color(c.muted).child(text.to_string()).child(div().flex_1()).children(right)
 }
 
-/// A group's title above its card (the mockup's `.glabel`), with a note on the right. The page
-/// column's `gap_4` minus the negative margin leaves the 6px between title and card.
+/// A section's title above its rows, for a page column with `gap_4` between children: 28px above,
+/// 8px to the rows (the column's 16 plus the margins).
 pub(super) fn section(c: Colors, title: &str, right: Option<String>) -> Div {
     section_with(c, title, Vec::new(), right.map(|r| div().child(r).into_any_element()))
 }
 
-/// [`section`] for a column with its own small gap (no negative margin to pull the card closer).
+/// [`section`] for a column with its own small gap.
 pub(super) fn section_tight(c: Colors, title: &str, right: Option<String>) -> Div {
     section(c, title, right).mb_0().mt_0()
 }
 
 /// [`section`] with marks (a reset mark, a badge) after the title and any element on the right.
 pub(super) fn section_with(c: Colors, title: &str, marks: Vec<AnyElement>, right: Option<AnyElement>) -> Div {
-    div().flex().items_center().gap_2().mx(px(2.0)).mt(px(2.0)).mb(px(-10.0)).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
-        .child(title.to_string()).children(marks).child(div().flex_1())
-        .children(right.map(|r| div().flex().items_center().gap_1p5().font_weight(FontWeight::NORMAL).text_color(c.subtle).child(r)))
+    section_head(c, title, None, marks, right).mt(SECTION_GAP - px(16.0)).mb(TITLE_GAP - px(16.0))
 }
 
+/// The title line of a section: title (13/600), a short hint after it or a longer one below, marks
+/// after the title and meta or actions on the right.
+pub(super) fn section_head(c: Colors, title: &str, hint: Option<&str>, marks: Vec<AnyElement>, right: Option<AnyElement>) -> Div {
+    let short = hint.is_some_and(|h| h.chars().count() <= 60);
+    div().flex().flex_col()
+        .child(div().flex().items_center().gap(SP_4).min_h(px(24.0))
+            .child(div().flex_shrink_0().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title.to_string()))
+            .when(short, |d| d.child(div().min_w_0().truncate().text_size(T_SM).text_color(c.subtle).child(hint.unwrap_or_default().to_string())))
+            .children(marks)
+            .child(div().flex_1())
+            .children(right.map(|r| div().flex().flex_shrink_0().items_center().gap(SP_3).text_size(T_XS).text_color(c.subtle).child(r))))
+        .when(!short && hint.is_some(), |d| d.child(div().mt(SP_1).max_w(px(640.0)).text_size(T_SM).text_color(c.muted).child(hint.unwrap_or_default().to_string())))
+}
+
+/// A page's sections, in a column that spaces them itself ([`sect`]).
+pub(super) fn page_col() -> Div {
+    // The first section's 28px less this leaves 12px under the header (plus its 6).
+    div().flex().flex_col().mt(px(-16.0))
+}
+
+/// A whole section: its [`section_head`] and its body (rows, cards, a table). Put sections in a
+/// [`page_col`].
+pub(super) fn sect(c: Colors, title: &str) -> Sect {
+    Sect { c, title: title.to_string(), hint: None, marks: Vec::new(), right: None, body: Vec::new() }
+}
+
+pub(super) struct Sect {
+    c: Colors,
+    title: String,
+    hint: Option<String>,
+    marks: Vec<AnyElement>,
+    right: Option<AnyElement>,
+    body: Vec<AnyElement>,
+}
+
+impl Sect {
+    /// One line on why the section is there (after the title when short, else below).
+    pub fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// A mark after the title (a badge).
+    pub fn mark(mut self, mark: Option<AnyElement>) -> Self {
+        self.marks.extend(mark);
+        self
+    }
+
+    /// Meta or actions on the right of the title.
+    pub fn right(mut self, right: impl IntoElement) -> Self {
+        self.right = Some(right.into_any_element());
+        self
+    }
+}
+
+impl ParentElement for Sect {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.body.extend(elements);
+    }
+}
+
+impl IntoElement for Sect {
+    type Element = Div;
+
+    fn into_element(self) -> Div {
+        let Sect { c, title, hint, marks, right, body } = self;
+        div().flex().flex_col().mt(SECTION_GAP).min_w_0()
+            .child(section_head(c, &title, hint.as_deref(), marks, right))
+            .child(div().mt(TITLE_GAP).flex().flex_col().gap(px(12.0)).min_w_0().children(body))
+    }
+}
+
+/// A setting's row: label (and description under it) on the left, its control on the same line on
+/// the right. Build with [`srow`].
+pub(super) struct SRow {
+    c: Colors,
+    label: SharedString,
+    badges: Vec<AnyElement>,
+    desc: Option<AnyElement>,
+    hint: Option<SharedString>,
+    control: Option<AnyElement>,
+    reset: Option<AnyElement>,
+    why: Option<SharedString>,
+    disabled: bool,
+    full: Option<AnyElement>,
+}
+
+/// A row for the setting `label`.
+pub(super) fn srow(c: Colors, label: impl Into<SharedString>) -> SRow {
+    SRow { c, label: label.into(), badges: Vec::new(), desc: None, hint: None, control: None, reset: None, why: None, disabled: false, full: None }
+}
+
+impl SRow {
+    /// What the setting does, wrapping under the label.
+    pub fn desc(mut self, desc: impl Into<SharedString>) -> Self {
+        self.desc = Some(div().child(desc.into()).into_any_element());
+        self
+    }
+
+    /// [`Self::desc`] as any element (with a link in it).
+    pub fn desc_el(mut self, desc: impl IntoElement) -> Self {
+        self.desc = Some(desc.into_any_element());
+        self
+    }
+
+    /// A smaller note under the description (another place to change it).
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// A badge after the label.
+    pub fn badge(mut self, badge: impl IntoElement) -> Self {
+        self.badges.push(badge.into_any_element());
+        self
+    }
+
+    /// The control on the right.
+    pub fn control(mut self, control: impl IntoElement) -> Self {
+        self.control = Some(control.into_any_element());
+        self
+    }
+
+    /// The Reset button of a changed setting ([`Root::reset_button`]); Some also marks the row.
+    pub fn reset(mut self, reset: Option<AnyElement>) -> Self {
+        self.reset = reset;
+        self
+    }
+
+    /// Dims the row when `off`, saying why under it.
+    pub fn disabled(mut self, off: bool, why: impl Into<SharedString>) -> Self {
+        if off {
+            self.disabled = true;
+            self.why = Some(why.into());
+        }
+        self
+    }
+
+    /// Something under the label, full width (a theme grid, a text box).
+    pub fn full(mut self, full: impl IntoElement) -> Self {
+        self.full = Some(full.into_any_element());
+        self
+    }
+}
+
+impl IntoElement for SRow {
+    type Element = Div;
+
+    fn into_element(self) -> Div {
+        let SRow { c, label, badges, desc, hint, control, reset, why, disabled, full } = self;
+        let changed = reset.is_some();
+        let dim = |d: Div| if disabled { d.opacity(0.42) } else { d };
+        let text = div().flex_1().min_w_0().flex().flex_col()
+            .child(dim(div().flex().items_center().gap(SP_3).min_w_0().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(div().min_w_0().child(label)).children(badges)))
+            .children(desc.map(|d| dim(div().text_size(T_SM).line_height(px(17.0)).text_color(c.muted).child(d))))
+            .children(hint.map(|h| div().mt(SP_3).text_size(T_XS).text_color(c.subtle).child(h)))
+            .children(why.map(|w| div().mt(SP_3).flex().items_center().gap(px(5.0)).text_size(T_XS).text_color(c.subtle).child(Icon::new(IconName::Lock).size(px(11.0))).child(w)));
+        let ctl = (control.is_some() || reset.is_some()).then(|| {
+            dim(div().flex_shrink_0().flex().items_center().justify_end().gap(SP_4).children(reset).children(control)).when(disabled, |d| d.occlude())
+        });
+        div().relative().flex().flex_col().justify_center().min_h(ROW_H).py(px(7.0))
+            .child(div().flex().items_center().gap(ROW_GAP).child(text).children(ctl))
+            .children(full.map(|f| div().mt(SP_6).child(f)))
+            .when(changed, |d| d.child(div().absolute().left(CHANGED_DOT_X).top(px(20.0)).size(px(6.0)).rounded_full().bg(c.accent)))
+    }
+}
+
+/// A row for an object (an installed plugin, a machine, an endpoint): plain icon, name with badges,
+/// a line under it, meta and controls on the right.
+pub(super) fn orow(c: Colors, icon: Option<AnyElement>, name: impl Into<SharedString>, sub: Option<SharedString>) -> ORow {
+    ORow { c, icon, name: name.into(), badges: Vec::new(), sub, meta: None, right: Vec::new(), dim: false }
+}
+
+pub(super) struct ORow {
+    c: Colors,
+    icon: Option<AnyElement>,
+    name: SharedString,
+    badges: Vec<AnyElement>,
+    sub: Option<SharedString>,
+    meta: Option<SharedString>,
+    right: Vec<AnyElement>,
+    dim: bool,
+}
+
+impl ORow {
+    pub fn badge(mut self, badge: impl IntoElement) -> Self {
+        self.badges.push(badge.into_any_element());
+        self
+    }
+
+    pub fn meta(mut self, meta: impl Into<SharedString>) -> Self {
+        self.meta = Some(meta.into());
+        self
+    }
+
+    pub fn right(mut self, right: impl IntoElement) -> Self {
+        self.right.push(right.into_any_element());
+        self
+    }
+
+    pub fn dim(mut self, dim: bool) -> Self {
+        self.dim = dim;
+        self
+    }
+}
+
+impl IntoElement for ORow {
+    type Element = Div;
+
+    fn into_element(self) -> Div {
+        let ORow { c, icon, name, badges, sub, meta, right, dim } = self;
+        div().flex().items_center().gap(SP_6).min_h(OBJECT_ROW_H).py(px(9.0)).when(dim, |d| d.opacity(0.55))
+            .children(icon.map(|i| div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().text_color(c.muted).child(i)))
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().flex().items_center().gap(SP_3).min_w_0().font_weight(FontWeight::MEDIUM).text_size(T_MD).text_color(c.fg).child(div().min_w_0().truncate().child(name)).children(badges))
+                .children(sub.map(|s| div().text_size(T_SM).text_color(c.muted).child(s))))
+            .children(meta.map(|m| div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).whitespace_nowrap().child(m)))
+            .when(!right.is_empty(), |d| d.child(div().flex_shrink_0().flex().items_center().gap(SP_4).children(right)))
+    }
+}
+
+/// A plain icon where a tile used to be (no background): 20px box, 18px glyph.
+pub(super) fn plain_icon(color: Hsla, icon: IconName) -> Div {
+    div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().text_color(color).child(Icon::new(icon).size(px(18.0)))
+}
+
+/// A column of a [`table`]: its header, a fixed width (None: takes the rest) and alignment.
+#[derive(Clone, Copy)]
+pub(super) struct Col {
+    pub label: &'static str,
+    pub width: Option<f32>,
+    pub right: bool,
+}
+
+impl Col {
+    pub const fn flex(label: &'static str) -> Self {
+        Self { label, width: None, right: false }
+    }
+
+    pub const fn fixed(label: &'static str, width: f32) -> Self {
+        Self { label, width: Some(width), right: false }
+    }
+
+    pub const fn right(mut self) -> Self {
+        self.right = true;
+        self
+    }
+}
+
+/// A hairline table (the mockup's `.tbl`): small header, a line under each row but the last.
+pub(super) fn table(c: Colors, cols: &[Col], rows: Vec<Vec<AnyElement>>) -> Div {
+    let cell = |col: &Col, d: Div| {
+        let d = match col.width {
+            Some(w) => d.w(px(w)).flex_shrink_0(),
+            None => d.flex_1().min_w_0(),
+        };
+        if col.right { d.flex().justify_end() } else { d }
+    };
+    let n = rows.len();
+    let mut t = div().flex().flex_col().text_size(T_SM)
+        .child(div().flex().items_center().gap(SP_6).pb(SP_4).border_b_1().border_color(c.border)
+            .children(cols.iter().map(|col| cell(col, div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).whitespace_nowrap().child(col.label)))));
+    for (i, row) in rows.into_iter().enumerate() {
+        let mut r = div().flex().items_center().gap(SP_6).py(px(11.0)).text_color(c.muted).when(i + 1 < n, |d| d.border_b_1().border_color(c.border));
+        for (col, el) in cols.iter().zip(row) {
+            r = r.child(cell(col, div().flex().items_center().child(el)));
+        }
+        t = t.child(r);
+    }
+    t
+}
+
+/// A small pill (the mockup's `.tag`) in a colour.
 pub(super) fn badge(color: Hsla, text: impl Into<SharedString>) -> Div {
-    div().h(px(18.0)).flex().items_center().gap_1().px_1p5().rounded_full().bg(alpha(color, 0.15)).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(color).child(text.into())
+    div().h(px(18.0)).flex().flex_shrink_0().items_center().gap(SP_2).px(px(7.0)).rounded_full().bg(alpha(color, 0.12)).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(color).whitespace_nowrap().child(text.into())
 }
 
 pub(super) fn small_label(c: Colors, title: impl Into<SharedString>, sub: impl Into<SharedString>) -> Div {
-    div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.into())).child(div().text_size(px(11.5)).text_color(c.subtle).child(sub.into()))
+    div().flex_1().min_w_0().flex().flex_col().child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.into())).child(div().text_size(T_SM).text_color(c.muted).child(sub.into()))
 }
 
-/// A tinted square with an icon (26px; tiles and list rows).
+/// An icon where a tinted tile used to be: plain, no background (`size` keeps the layout's box).
 pub(super) fn icon_tile(color: Hsla, icon: IconName, size: f32) -> Div {
-    div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().rounded(px(size * 0.27)).bg(alpha(color, 0.14)).text_color(color).child(Icon::new(icon).size(px(size * 0.54)))
+    let glyph = (size * 0.62).clamp(14.0, 20.0);
+    div().size(px(size.min(24.0))).flex_shrink_0().flex().items_center().justify_center().text_color(color).child(Icon::new(icon).size(px(glyph)))
 }
 
-/// A tinted note with an icon: info (accent), a warning or an error.
+/// A note with an icon: info (accent), a warning or an error. A faint tint of its colour.
 pub(super) fn banner(color: Hsla, icon: IconName, text: impl Into<SharedString>) -> Div {
-    div().flex().items_center().gap_2p5().px_3().py_2p5().rounded(px(9.0)).bg(alpha(color, 0.12)).text_size(px(12.5)).text_color(color)
-        .child(Icon::new(icon).size(px(15.0)).flex_shrink_0())
+    div().flex().items_start().gap_2p5().px(SP_6).py(SP_5).rounded(R_MD).bg(alpha(color, 0.08)).text_size(T_SM).text_color(color)
+        .child(div().mt(px(1.0)).child(Icon::new(icon).size(ICON_SM).flex_shrink_0()))
         .child(div().flex_1().min_w_0().child(text.into()))
+}
+
+/// A quiet note (the mockup's `.note`): neutral fill, muted text.
+pub(super) fn note(c: Colors, icon: IconName, text: impl IntoElement) -> Div {
+    div().flex().items_start().gap_2p5().px(SP_6).py(SP_5).rounded(R_MD).bg(c.hover).text_size(T_SM).text_color(c.muted)
+        .child(div().mt(px(1.0)).text_color(c.subtle).child(Icon::new(icon).size(ICON_SM)))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// A thin meter: `share` of the bar (0–1) in `color`.
@@ -257,13 +691,41 @@ pub(super) fn meter(c: Colors, share: f32, color: Hsla, height: f32) -> Div {
         .child(div().absolute().top_0().bottom_0().left_0().w(relative(share.clamp(0.0, 1.0))).rounded_full().bg(color))
 }
 
-/// A centered icon and text for an empty list.
+/// A centered icon and text for an empty list (a spinner for [`IconName::LoaderCircle`]).
 pub(super) fn empty_state(c: Colors, icon: IconName, text: impl Into<SharedString>) -> Div {
+    empty_full(c, icon, None, text, None)
+}
+
+/// The empty state with a title and an action (the mockup's `.empty`).
+pub(super) fn empty_full(c: Colors, icon: IconName, title: Option<SharedString>, text: impl Into<SharedString>, action: Option<AnyElement>) -> Div {
     let text: SharedString = text.into();
     let glyph: AnyElement = if matches!(icon, IconName::LoaderCircle) {
         crate::ui::code_view::spinner(c.subtle, 22.0, text.clone()).into_any_element()
     } else {
-        Icon::new(icon).size(px(22.0)).into_any_element()
+        Icon::new(icon).size(px(22.0)).text_color(c.subtle).into_any_element()
     };
-    div().flex().flex_col().items_center().gap_1p5().px_4().py(px(26.0)).text_size(T_SM).text_color(c.subtle).child(glyph).child(div().text_center().child(text))
+    div().flex().flex_col().items_center().justify_center().gap(SP_3).px(px(20.0)).py(px(36.0)).text_size(T_SM).text_color(c.muted)
+        .child(div().mb(SP_1).child(glyph))
+        .children(title.map(|t| div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(t)))
+        .child(div().text_center().max_w(px(420.0)).child(text))
+        .children(action.map(|a| div().mt(SP_4).child(a)))
+}
+
+/// A loading line: spinner and what is being fetched.
+pub(super) fn loading(c: Colors, text: impl Into<SharedString>) -> Div {
+    let text: SharedString = text.into();
+    div().flex().items_center().gap(SP_4).py(SP_6).text_size(T_SM).text_color(c.muted).child(crate::ui::code_view::spinner(c.subtle, 12.0, text.clone())).child(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grid_cols;
+
+    #[test]
+    fn grid_fits_columns_of_a_minimum_width() {
+        assert_eq!(grid_cols(816.0, 230.0, 10.0), 3);
+        assert_eq!(grid_cols(600.0, 230.0, 10.0), 2);
+        assert_eq!(grid_cols(100.0, 230.0, 10.0), 1);
+        assert_eq!(grid_cols(816.0, 128.0, 12.0), 5);
+    }
 }

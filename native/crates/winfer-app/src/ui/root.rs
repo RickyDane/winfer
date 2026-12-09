@@ -2554,7 +2554,7 @@ impl Render for Root {
                 this.note_user_activity();
                 if this.record_shortcut(event, cx) || this.paste_welcome_images_from_key(event, cx) || this.welcome_target_key(event, window, cx) {
                     cx.stop_propagation();
-                } else if this.handle_shortcut(event, window, cx) {
+                } else if this.settings_key(event, window, cx) || this.handle_shortcut(event, window, cx) {
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && (this.close_top_layer(window, cx) || this.voice_escape(cx)) {
                     cx.stop_propagation();

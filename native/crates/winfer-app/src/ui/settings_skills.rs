@@ -248,7 +248,7 @@ impl Root {
     }
 
     /// Installed skills with a newer version in their repo.
-    fn outdated_skills(&self) -> Vec<Value> {
+    pub(super) fn outdated_skills(&self) -> Vec<Value> {
         self.skill_page.installed.iter().flatten().filter(|sk| origin_of(sk).is_some_and(|o| is_outdated(sk, self.skill_page.listings.get(s(&o["repo"]))))).cloned().collect()
     }
 

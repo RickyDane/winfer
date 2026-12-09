@@ -109,7 +109,7 @@ impl Root {
     }
 
     /// Agents with a newer version winfer can install.
-    fn agents_to_update(&self, cx: &App) -> Vec<String> {
+    pub(super) fn agents_to_update(&self, cx: &App) -> Vec<String> {
         let updating = self.settings.as_ref().map(|s| s.updating.clone()).unwrap_or_default();
         self.listed_agents(cx).into_iter().map(|p| p.id.clone()).filter(|id| {
             let v = self.version_info(id);

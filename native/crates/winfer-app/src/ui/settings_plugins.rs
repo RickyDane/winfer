@@ -247,7 +247,7 @@ impl Root {
     }
 
     /// Store entries newer than the installed store plugins.
-    fn plugin_updates(&self) -> Vec<Value> {
+    pub(super) fn plugin_updates(&self) -> Vec<Value> {
         let Some(catalog) = self.plugin_page.catalog.as_ref() else { return Vec::new() };
         self.plugins.infos.iter().filter(|p| p["fromStore"] == true).filter_map(|p| {
             let current = p["storeVersion"].as_str().or(p["manifest"]["version"].as_str());

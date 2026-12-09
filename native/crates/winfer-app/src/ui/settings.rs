@@ -1,11 +1,11 @@
 //! The settings window (port of `src/features/settings/SettingsModal.tsx`).
 
-use crate::theme::{H_BTN, ICON, ICON_SM, R_MD, R_SM, SP_4, SP_5, SP_7, T_LG, T_MD, T_SM, T_XS};
+use crate::theme::{H_BTN, ICON, ICON_SM, ICON_XS, R_LG, R_MD, R_SM, SP_1, SP_7, alpha, SP_2, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XL, T_XS};
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
-use super::settings_kit::{panel, section};
+use super::settings_kit::{CONTENT_MAX_W, kbd_key, panel, section, switch};
 use super::*;
 use crate::model::{
-    AppState, BROWSER_QUALITY_STEP, BROWSER_SETTINGS_GROUP, MAX_BROWSER_QUALITY, MIN_BROWSER_QUALITY,
+    BROWSER_QUALITY_STEP, BROWSER_SETTINGS_GROUP, MAX_BROWSER_QUALITY, MIN_BROWSER_QUALITY,
 };
 use crate::theme::THEMES;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
@@ -74,12 +74,13 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
         let entries: Vec<IndexEntry> = serde_json::from_str(json).expect("settings search index");
         for e in entries {
             let page = e.page;
-            match merged.iter_mut().find(|m| m.0 == page && m.1 == e.label) {
+            let (label, words) = (clean_label(&e.label), clean_text(&e.words));
+            match merged.iter_mut().find(|m| m.0 == page && m.1 == label) {
                 Some(m) => {
                     m.2.push(' ');
-                    m.2.push_str(&e.words);
+                    m.2.push_str(&words);
                 }
-                None => merged.push((page, e.label, e.words)),
+                None => merged.push((page, label, words)),
             }
         }
     }
@@ -105,6 +106,34 @@ static SEARCH_INDEX: std::sync::LazyLock<Vec<(&'static str, &'static str, &'stat
     }
     merged.into_iter().map(|(p, l, w)| (&*p.leak(), &*l.leak(), &*w.leak())).collect()
 });
+
+/// Index text without what the Tauri page scraper picked up besides words: HTML entities, CSS class
+/// names and translation keys.
+fn clean_text(text: &str) -> String {
+    let text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    let css = |t: &str| {
+        matches!(t, "flex" | "grid" | "block" | "truncate" | "tran" | "transition")
+            || ["items-", "gap-", "size-", "place-", "rounded", "bg-", "font-", "overflow-", "transition-", "duration-", "shrink-", "inline-", "mt-", "mb-", "ml-", "mr-", "mx-", "my-", "px-", "py-", "h-", "w-", "text-success", "text-danger", "text-warning", "text-muted", "text-subtle"].iter().any(|p| t.starts_with(p))
+    };
+    let key = |t: &str| ["terminal.", "ui.", "editor.", "pane.", "voice."].iter().any(|p| t.starts_with(p)) && !t.contains("..");
+    let mut out: Vec<&str> = Vec::new();
+    for t in text.split_whitespace() {
+        if !css(t) && !key(t) && out.last() != Some(&t) {
+            out.push(t);
+        }
+    }
+    out.join(" ")
+}
+
+/// A label of the scraped index as the page shows it.
+fn clean_label(label: &str) -> String {
+    match clean_text(label).as_str() {
+        "system Dark theme Dark themes" => "Dark theme".into(),
+        "system Light theme Light themes" => "Light theme".into(),
+        "winfer code" => "WinferCode".into(),
+        other => other.to_string(),
+    }
+}
 
 /// Lower-case words (letters and digits) of a text: "Auto-approve (yolo)" → auto, approve, yolo.
 fn words_of(text: &str) -> Vec<String> {
@@ -143,6 +172,107 @@ fn words_of_first(text: &str) -> Option<String> {
     words_of(text).into_iter().next()
 }
 
+/// The icon of each category tab.
+const GROUP_ICONS: [IconName; 5] = [IconName::LayoutGrid, IconName::Bot, IconName::Sparkles, IconName::Puzzle, IconName::Monitor];
+
+/// The category a page is in.
+fn group_of(page: &str) -> &'static str {
+    page_info(page).0
+}
+
+/// The index of a category (0–4).
+fn group_index(group: &str) -> usize {
+    GROUPS.iter().position(|(g, _)| *g == group).unwrap_or(0)
+}
+
+/// The pages of a category, in order.
+fn pages_of(group: &str) -> &'static [Page] {
+    GROUPS.iter().find(|(g, _)| *g == group).map_or(GROUPS[0].1, |(_, p)| p)
+}
+
+/// The page `step` places after `page` in its category, wrapping around (⌘[ and ⌘]).
+fn sibling_page(page: &str, step: i32) -> &'static str {
+    let pages = pages_of(group_of(page));
+    let i = pages.iter().position(|p| p.0 == page).unwrap_or(0) as i32;
+    let n = pages.len() as i32;
+    pages[(i + step).rem_euclid(n) as usize].0
+}
+
+/// The page ⌘1–⌘5 opens: the one last open in that category, else its first.
+fn page_for_group(n: usize, last: &HashMap<&'static str, &'static str>) -> Option<&'static str> {
+    let (g, pages) = GROUPS.get(n)?;
+    Some(last.get(g).copied().unwrap_or(pages[0].0))
+}
+
+/// Byte ranges of `text` to highlight for the query: the start of each word of the text that a
+/// query word (two letters or more) begins.
+fn highlight_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let words: Vec<String> = words_of(query).into_iter().filter(|w| w.chars().count() > 1).collect();
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    for (i, ch) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        if ch.is_alphanumeric() {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take() {
+            ends.push((s, i));
+        }
+    }
+    for (s, e) in ends {
+        let word = &text[s..e];
+        let lower = word.to_lowercase();
+        let best = words.iter().filter(|q| lower.starts_with(q.as_str())).map(|q| q.chars().count()).max();
+        if let Some(n) = best {
+            let len = word.char_indices().nth(n).map_or(word.len(), |(b, _)| b);
+            out.push(s..s + len);
+        }
+    }
+    out
+}
+
+/// A search result: a page itself, or a setting on it.
+#[derive(Clone, Debug, PartialEq)]
+struct Hit {
+    page: &'static str,
+    label: &'static str,
+    words: &'static str,
+    is_page: bool,
+}
+
+/// The search results grouped by page (the popover's "Category › Page" headings): pages in the order
+/// of their best hit, each page's own hit first.
+fn search_groups(query: &str) -> Vec<(&'static str, Vec<Hit>)> {
+    let mut groups: Vec<(&'static str, Vec<Hit>)> = Vec::new();
+    for (page, label, words) in search_settings(query) {
+        let (_, (_, page_label, _, description)) = page_info(page);
+        let hit = Hit { page, label, words, is_page: label == page_label && words == description };
+        match groups.iter_mut().find(|g| g.0 == page) {
+            Some(g) if hit.is_page => g.1.insert(0, hit),
+            Some(g) => g.1.push(hit),
+            None => groups.push((page, vec![hit])),
+        }
+    }
+    groups
+}
+
+/// The modal's size: the user's (dragged) or 1120×760, clamped to the window less 16px around and
+/// to at least 640×480 where the window allows.
+fn modal_size(wanted: Option<(f32, f32)>, viewport: (f32, f32)) -> (f32, f32) {
+    let (w, h) = wanted.unwrap_or((1120.0, 760.0));
+    let (max_w, max_h) = ((viewport.0 - 32.0).max(0.0), (viewport.1 - 32.0).max(0.0));
+    (w.max(640.0).min(max_w), h.max(480.0).min(max_h))
+}
+
+/// The resize grip's drag (its preview draws nothing).
+#[derive(Clone)]
+struct SettingsGrip;
+
+impl Render for SettingsGrip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 pub struct SettingsUi {
     /// The page's scroll position, so a link can jump to a section (the agents to install).
     page_scroll: ScrollHandle,
@@ -169,30 +299,40 @@ pub struct SettingsUi {
     search: Entity<InputState>,
     /// The open tab of each tabbed page (see `settings_kit`).
     pub(super) page_tabs: HashMap<&'static str, &'static str>,
+    /// The highlighted search result (↑↓ move it, ↵ opens it).
+    search_sel: usize,
+    /// The search results show under the box (closed by a click elsewhere, opened by typing).
+    search_open: bool,
+    /// The size the user dragged the window to (None: the default).
+    size: Option<(f32, f32)>,
+    /// The page last open in each category, for ⌘1–⌘5.
+    last_page: HashMap<&'static str, &'static str>,
+    /// The width of the page column (for card grids).
+    pub(super) content_w: f32,
+    /// The page is scrolled (a line under the sub-navigation).
+    scrolled: bool,
+    /// ⌘ is held: the category tabs show their shortcuts.
+    cmd_held: bool,
 }
 
 pub(super) fn row(c: Colors, label: impl Into<SharedString>, hint: Option<String>, control: impl IntoElement) -> Div {
     row_marked(c, label, None, hint, control)
 }
 
-/// A row whose label carries a reset mark (see [`Root::reset_mark`]).
+/// A row whose setting may differ from its default: `mark` is its Reset button
+/// ([`Root::reset_mark`]); the row then also gets the changed dot.
 pub(super) fn row_marked(c: Colors, label: impl Into<SharedString>, mark: Option<AnyElement>, hint: Option<String>, control: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(16.0))
-        .min_h(px(52.0))
-        .px(SP_7)
-        .py(SP_4)
-        .child(
-            div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(div().flex().items_center().gap_2().text_size(T_MD).text_color(c.fg).child(label.into()).children(mark))
-                .when_some(hint, |d, t| d.child(div().text_size(T_SM).text_color(c.subtle).child(t))),
-        )
-        .child(div().flex().items_center().gap_2().flex_shrink_0().child(control))
+    let row = super::settings_kit::srow(c, label).reset(mark).control(control);
+    match hint {
+        Some(h) => row.desc(h),
+        None => row,
+    }
+    .into_element()
 }
 
+/// A 28px outlined button (the mockup's `.btn.line`).
 pub(super) fn plain_button(c: Colors, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div().id(id).h(px(28.0)).flex().items_center().gap_1p5().rounded_md().border_1().border_color(c.edge).px_2p5().text_xs().text_color(c.fg).cursor_pointer().hover(move |d| d.bg(c.hover)).child(label.into())
+    crate::ui::kit::button(c, id, crate::ui::kit::Look::Line).child(label.into())
 }
 
 /// The times auto-settle offers: hours, and what to call them.
@@ -210,10 +350,25 @@ impl Root {
         let passphrase = password("Passphrase", window, cx);
         let confirm = password("Repeat", window, cx);
         let import_passphrase = password("Passphrase", window, cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
-        for input in [&passphrase, &confirm, &import_passphrase, &search] {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all settings"));
+        for input in [&passphrase, &confirm, &import_passphrase] {
             cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         }
+        // Typing (or coming back to the box) opens the results and highlights the first.
+        cx.subscribe(&search, |this, _, e: &InputEvent, cx| {
+            if let Some(s) = this.settings.as_mut() {
+                match e {
+                    InputEvent::Change => {
+                        s.search_sel = 0;
+                        s.search_open = true;
+                    }
+                    InputEvent::Focus => s.search_open = true,
+                    _ => {}
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         self.settings = Some(SettingsUi {
             page_scroll: ScrollHandle::new(),
             install_bounds: Default::default(),
@@ -237,6 +392,16 @@ impl Root {
             diagnostics_polled: None,
             search,
             page_tabs: HashMap::new(),
+            search_sel: 0,
+            search_open: false,
+            size: std::env::var("WINFER_NATIVE_SETTINGS_SIZE").ok().filter(|_| cfg!(debug_assertions)).and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            }),
+            last_page: HashMap::new(),
+            content_w: CONTENT_MAX_W - 64.0,
+            scrolled: false,
+            cmd_held: false,
         });
         cx.spawn(async move |this, cx| {
             let list = tauri::async_runtime::spawn(async { serde_json::to_value(editors::editors_list().await).unwrap_or_default() }).await.unwrap_or_default();
@@ -334,24 +499,25 @@ impl Root {
     ) -> AnyElement {
         let open = self.settings.as_ref().is_some_and(|s| s.open_select.as_deref() == Some(key));
         let toggle_key = key.to_string();
-        let border = if open || changed { Hsla { a: 0.45, ..c.accent } } else { Hsla { a: 0.65, ..c.border } };
+        let border = if open { c.accent } else { c.border_strong };
         let trigger = div()
             .id(SharedString::from(format!("select-{key}")))
             .when_some(trigger_w, |d, w| d.w(px(w)))
             .when(trigger_w.is_none(), |d| d.w_full())
-            .h(px(28.0))
+            .h(H_BTN)
             .flex()
             .items_center()
-            .gap_1p5()
-            .rounded_md()
-            .bg(c.raised)
+            .gap(SP_4)
+            .rounded(R_SM)
             .border_1()
             .border_color(border)
-            .px_2()
-            .text_xs()
-            .text_color(if changed || trigger_w.is_some() { c.fg } else { c.muted })
+            .when(open, |d| d.bg(c.hover))
+            .pl(SP_5)
+            .pr(SP_4)
+            .text_size(T_SM)
+            .text_color(c.fg)
             .cursor_pointer()
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
+            .hover(move |d| d.bg(c.hover))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(s) = this.settings.as_mut() {
                     s.open_select = if s.open_select.as_deref() == Some(&toggle_key) { None } else { Some(toggle_key.clone()) };
@@ -360,18 +526,18 @@ impl Root {
             }))
             .when(changed, |d| d.child(div().size(px(5.0)).flex_shrink_0().rounded_full().bg(c.accent)))
             .child(div().flex_1().min_w_0().truncate().child(current.clone()))
-            .child(Icon::new(IconName::ChevronDown).size(px(12.0)).flex_shrink_0().text_color(c.subtle));
+            .child(Icon::new(IconName::ChevronDown).size(ICON_XS).flex_shrink_0().text_color(c.subtle));
         let mut list = div()
             .id(SharedString::from(format!("select-list-{key}")))
             .w(px(menu_w))
-            .max_h(px(260.0))
+            .max_h(px(300.0))
             .overflow_y_scroll()
-            .rounded_lg()
-            .bg(c.raised)
+            .rounded(px(10.0))
+            .bg(c.float)
             .border_1()
-            .border_color(c.edge)
+            .border_color(c.border_strong)
             .shadow_lg()
-            .p_1()
+            .p(SP_2)
             // The list can hang outside the settings window; it must block the mouse itself, or a
             // click on the part outside lands on the backdrop behind and closes Settings.
             .occlude()
@@ -387,12 +553,12 @@ impl Root {
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .rounded_sm()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
+                        .rounded(px(5.0))
+                        .h(px(28.0))
+                        .px(SP_4)
+                        .text_size(T_SM)
                         .cursor_pointer()
-                        .when(selected, |d| d.bg(Hsla { a: 0.14, ..c.accent }).text_color(c.fg).font_weight(FontWeight::MEDIUM))
+                        .when(selected, |d| d.bg(c.active).text_color(c.fg))
                         .when(!selected, |d| d.text_color(if is_rec { c.fg } else { c.muted }).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.settings.as_mut() {
@@ -403,7 +569,7 @@ impl Root {
                         }))
                         .child(div().flex_1().min_w_0().truncate().child(label))
                         .when(is_rec, |d| d.child(crate::ui::code_pickers::recommended_badge(c, true)))
-                        .when(selected, |d| d.child(Icon::new(IconName::Check).size(px(11.0)).flex_shrink_0().text_color(c.accent))),
+                        .when(selected, |d| d.child(Icon::new(IconName::Check).size(ICON_XS).flex_shrink_0().text_color(c.accent))),
                 );
             }
         }
@@ -413,19 +579,13 @@ impl Root {
     pub(super) fn toggle(&self, id: impl Into<ElementId>, on: bool, c: Colors, cx: &mut Context<Self>, flip: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> AnyElement {
         div()
             .id(id)
-            .w(px(32.0))
-            .h(px(18.0))
-            .rounded_full()
-            .bg(if on { c.accent } else { c.active })
-            .p(px(2.0))
+            .flex_shrink_0()
             .cursor_pointer()
-            .flex()
-            .when(on, |d| d.justify_end())
             .on_click(cx.listener(move |this, _, _, cx| {
                 flip(this, cx);
                 cx.notify();
             }))
-            .child(div().size(px(14.0)).rounded_full().bg(hsla(0.0, 0.0, 1.0, 1.0)))
+            .child(switch(c, on))
             .into_any_element()
     }
 
@@ -785,231 +945,401 @@ impl Root {
             self.harness_page.ui.tab = super::settings_code::CodeTab::Local;
             self.state.update(cx, |s, _| s.settings_page = page.clone());
         }
-        let (_, (id, label, icon, description)) = page_info(&page);
-        let search = self.settings.as_ref().map(|s| s.search.clone()).expect("settings ui");
-        let scroll = self.settings.as_ref().map(|s| s.page_scroll.clone()).expect("settings ui");
+        let (group, (id, label, _, description)) = page_info(&page);
+        let viewport = window.viewport_size();
+        let (w, h) = {
+            let ui = self.settings.as_mut().expect("settings ui");
+            ui.last_page.insert(group, id);
+            modal_size(ui.size, (f32::from(viewport.width), f32::from(viewport.height)))
+        };
+        let narrow = w < 960.0;
+        let pad = if w.min(CONTENT_MAX_W) < 700.0 { 20.0 } else { 32.0 };
+        let (search, scroll, sel, open, scrolled, cmd_held) = {
+            let ui = self.settings.as_mut().expect("settings ui");
+            ui.content_w = w.min(CONTENT_MAX_W) - 2.0 * pad;
+            (ui.search.clone(), ui.page_scroll.clone(), ui.search_sel, ui.search_open, ui.scrolled, ui.cmd_held)
+        };
         let query = search.read(cx).value().trim().to_string();
-        let hits = search_settings(&query);
-        let searching = !query.is_empty();
-        let mono = crate::fonts::mono(cx);
+        let groups = if open { search_groups(&query) } else { Vec::new() };
+        let popover_open = open && !query.is_empty();
 
-        // Navigation: search on top, then the pages in their groups.
-        let mut list = div().id("settings-nav").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().px_2().pb_2();
-        for (g, pages) in GROUPS {
-            list = list.child(div().px_2p5().pt_3().pb_1().text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(g.to_string()));
-            for (pid, plabel, picon, _) in pages.iter().copied() {
-                let selected = !searching && pid == id;
-                let matches = hits.iter().filter(|h| h.0 == pid).count();
-                let changed_here = super::settings_resets::changed_on(self.state.read(cx), pid).len();
-                let updating_active = pid == "updates" && (self.updates.is_installing() || self.updates.is_checking());
-                let dot = (pid == "updates" && self.updates.available.is_some()) || updating_active || changed_here > 0;
-                list = list.child(
-                    div().id(pid).h(H_BTN).flex_shrink_0().flex().items_center().gap(SP_5).rounded(R_MD).border_1().border_color(gpui_kit::transparent_black()).px(SP_5).text_size(T_MD).cursor_pointer()
-                        .text_color(if selected { c.fg } else { c.muted })
-                        .when(selected, |d| d.bg(c.raised).border_color(c.edge))
-                        .when(searching && matches == 0, |d| d.opacity(0.35))
-                        .when(!selected, |d| d.hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_settings_page(pid, window, cx)))
-                        .child(Icon::new(picon).size(ICON_SM))
-                        .child(div().flex_1().truncate().child(plabel))
-                        .when(searching && matches > 0, |d| d.child(div().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(matches.to_string())))
-                        .when(dot && !searching, |d| {
-                            let badge = div().size(px(6.0)).rounded_full().bg(c.accent);
-                            if updating_active {
-                                d.child(badge.with_animation("settings-nav-updates-pulse", Animation::new(Duration::from_millis(1200)).repeat().with_max_fps(30.0), |b, t| {
-                                    b.opacity(0.35 + 0.65 * (0.5 + 0.5 * (t * std::f32::consts::TAU).sin()))
-                                }))
-                            } else {
-                                d.child(badge)
-                            }
-                        }),
-                );
+        // Pages with changed settings (a dot on their tab, their category and the Reset page button).
+        let changed: HashMap<&'static str, usize> = settings_pages().into_iter().map(|(p, _)| (p, super::settings_resets::changed_on(self.state.read(cx), p).len())).collect();
+        let updating = self.updates.is_installing() || self.updates.is_checking();
+        let update_dot = self.updates.available.is_some() || updating;
+        let counts: HashMap<&'static str, usize> = [("agents", self.agents_to_update(cx).len()), ("plugins", self.plugin_updates().len()), ("skills", self.outdated_skills().len())].into_iter().collect();
+        let page_dot = |p: &str| changed.get(p).copied().unwrap_or(0) > 0 || (p == "updates" && update_dot);
+        let dot = |id: &'static str, pulse: bool| {
+            let d = div().size(px(5.0)).flex_shrink_0().rounded_full().bg(c.accent);
+            if pulse {
+                d.with_animation(id, Animation::new(Duration::from_millis(1200)).repeat().with_max_fps(30.0), |b, t| b.opacity(0.35 + 0.65 * (0.5 + 0.5 * (t * std::f32::consts::TAU).sin()))).into_any_element()
+            } else {
+                d.into_any_element()
             }
-        }
-        let search_box = div().flex().items_center().gap_2().h(px(32.0)).pl_2p5().pr_1().rounded_md().bg(c.app).border_1().border_color(c.edge).text_color(c.subtle)
-            .child(Icon::new(IconName::Search).size(px(13.0)))
-            .child(div().flex_1().min_w_0().child(Input::new(&search).appearance(false).text_size(px(12.5))))
-            .when(searching, |d| d.child(div().id("settings-search-clear").rounded_sm().p_1().cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
+        };
+
+        // Header: title and version, the search, Esc and close.
+        let version = self.updates.version.clone();
+        let channel = self.updates.channel_label();
+        let update = self.updates.available.as_ref().map(|a| a.version.clone());
+        let installing = self.updates.is_installing();
+        let install_pct = self.updates.install_percent();
+        let update_pill = update.map(|v| {
+            let tip = if installing { format!("Installing winfer {v}…") } else { format!("winfer {v} is available") };
+            let text = if installing { install_pct.map_or_else(|| "Updating…".to_string(), |pct| format!("Updating {pct}%")) } else { "Update".to_string() };
+            let icon: AnyElement = if installing {
+                super::updates_ui::spinning_icon(IconName::LoaderCircle, 11.0, None, "settings-update-pill-spin").into_any_element()
+            } else {
+                Icon::new(IconName::Download).size(px(11.0)).into_any_element()
+            };
+            div().id("settings-update-pill").flex_shrink_0().h(px(20.0)).flex().items_center().gap(SP_2).rounded_full().px(SP_4).bg(c.accent_soft).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.accent).cursor_pointer()
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings_page("updates", window, cx)))
+                .child(icon)
+                .child(text)
+        });
+        let title = div().flex().items_center().gap(px(9.0)).min_w_0()
+            .child(Icon::new(IconName::Settings).size(ICON).flex_shrink_0().text_color(c.muted))
+            .child(div().flex_shrink_0().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Settings"))
+            .when(!narrow, |d| d.child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(format!("winfer {version} · {channel}"))))
+            .children(update_pill);
+        let focused = search.read(cx).focus_handle(cx).is_focused(window);
+        let search_box = div().id("settings-search").relative().h(px(34.0)).flex().items_center().gap(px(9.0)).pl(SP_6).pr(SP_4).rounded(px(10.0)).text_color(c.subtle)
+            .map(|d| match (focused, c.light) {
+                (true, _) => d.bg(c.panel).border_1().border_color(c.border_strong),
+                (false, true) => d.bg(c.active).border_1().border_color(gpui_kit::transparent_black()),
+                (false, false) => d.bg(c.app).border_1().border_color(c.border),
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(s) = this.settings.as_mut() {
+                    s.search_open = true;
+                    s.search.update(cx, |i, cx| i.focus(window, cx));
+                }
+                cx.notify();
+            }))
+            .child(Icon::new(IconName::Search).size(ICON_SM).flex_shrink_0())
+            .child(div().flex_1().min_w_0().text_color(c.fg).child(Input::new(&search).appearance(false).text_size(T_MD)))
+            .when(!query.is_empty(), |d| d.child(crate::ui::kit::icon_button(c, "settings-search-clear", true).size(px(20.0))
                 .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
                     if let Some(s) = this.settings.as_ref() {
                         s.search.update(cx, |i, cx| i.set_value("", window, cx));
                     }
                     cx.notify();
                 }))
-                .child(Icon::new(IconName::X).size(px(12.0)))));
-        let version = self.updates.version.clone();
-        let update = self.updates.available.as_ref().map(|a| a.version.clone());
-        let installing = self.updates.is_installing();
-        let install_pct = self.updates.install_percent();
-        let foot = div().flex().items_center().justify_between().gap_2().px_3p5().py_2p5().text_size(T_XS).text_color(c.subtle)
-            .child(div().font_family(mono.clone()).child(format!("winfer {version}")))
-            .when_some(update, |d, v| {
-                let tip = if installing { format!("Installing winfer {v}…") } else { format!("winfer {v} is available") };
-                let label = if installing {
-                    match install_pct {
-                        Some(pct) => format!("Updating {pct}%"),
-                        None => "Updating…".to_string(),
-                    }
-                } else {
-                    "Update".to_string()
-                };
-                let icon: AnyElement = if installing {
-                    super::updates_ui::spinning_icon(IconName::LoaderCircle, 11.0, None, "settings-update-pill-spin").into_any_element()
-                } else {
-                    Icon::new(IconName::Download).size(px(11.0)).into_any_element()
-                };
-                d.child(div().id("settings-update-pill").flex().items_center().gap_1().rounded_full().px_2().py_0p5().bg(Hsla { a: 0.14, ..c.accent }).text_color(c.accent).cursor_pointer()
-                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings_page("updates", window, cx)))
-                    .child(icon).child(label))
-            });
-        // GPUI clips children to the window's rectangle, not its rounded shape, so the nav rounds its
-        // own left corners (the window's radius less its border).
-        let nav = div().w(px(220.0)).flex_shrink_0().flex().flex_col().rounded_tl(px(13.0)).rounded_bl(px(13.0)).bg(c.app).border_r_1().border_color(c.edge)
-            .child(div().flex().flex_col().gap_3().px_3().pt_3p5().pb_1()
-                .child(div().flex().items_center().gap_2().px_1().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
-                    .child(Icon::new(IconName::Settings).size(px(15.0)).text_color(c.accent)).child("Settings"))
-                .child(search_box))
-            .child(list)
-            .child(foot);
+                .child(Icon::new(IconName::X).size(ICON_XS))))
+            .when(query.is_empty(), |d| d.child(kbd_key(c, "⌘F")))
+            .when(popover_open, |d| d.child(deferred(self.settings_search_popover(c, &query, &groups, sel, cx)).with_priority(4)));
+        let close = div().flex().items_center().justify_end().gap(SP_4)
+            .child(kbd_key(c, "esc"))
+            .child(crate::ui::kit::icon_button(c, "settings-close", true)
+                .tooltip(crate::ui::kit::tip("Close"))
+                .on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.settings_open = false)))
+                .child(Icon::new(IconName::X).size(ICON_SM)));
+        let header = div().flex_shrink_0().h(px(58.0)).flex().items_center().gap(px(16.0)).pl(px(22.0)).pr(SP_7)
+            .child(if narrow { title.flex_shrink_0() } else { div().flex_1().min_w_0().child(title) })
+            .child(div().flex_1().min_w_0().when(!narrow, |d| d.max_w(px(460.0))).child(search_box))
+            .child(if narrow { close.flex_shrink_0() } else { div().flex_1().flex().justify_end().child(close) });
 
-        let tabs = if searching { None } else { self.settings_page_tabs(id, c, cx) };
-        let (head, content): (Div, AnyElement) = if searching {
-            let head = div().flex().items_center().min_w_0()
-                .child(div().truncate().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(format!("Results for “{query}”")));
-            let body = if hits.is_empty() {
-                div().flex().flex_col().items_center().gap_1p5().pt(px(80.0)).text_color(c.subtle)
-                    .child(Icon::new(IconName::Search).size(px(22.0)))
-                    .child(div().text_size(T_MD).text_color(c.fg).child(format!("No settings match “{query}”")))
-                    .child(div().text_size(T_SM).child("Try “theme”, “model” or “approve”."))
-            } else {
-                let mut rows = div().flex().flex_col().gap_1();
-                for (n, (pid, plabel, words)) in hits.into_iter().enumerate() {
-                    let (pg, (_, page_label, page_icon, _)) = page_info(pid);
-                    let crumb = if plabel == page_label { pg.to_string() } else { format!("{pg} › {page_label}") };
-                    rows = rows.child(
-                        div().id(SharedString::from(format!("hit-{n}"))).flex().items_center().gap_3().rounded_lg().px_3().py_2p5().cursor_pointer()
-                            .hover(move |d| d.bg(c.hover))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_settings_page(pid, window, cx);
-                                this.open_tab_for_hit(pid, plabel);
-                            }))
-                            .child(div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_lg().bg(c.hover).text_color(c.muted).child(Icon::new(page_icon).size(px(14.0))))
-                            .child(div().flex_1().min_w_0().flex().flex_col()
-                                .child(div().text_size(T_MD).text_color(c.fg).child(plabel))
-                                .when(!words.is_empty(), |d| d.child(div().truncate().text_size(T_SM).text_color(c.subtle).child(words))))
-                            .child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(crumb)),
-                    );
-                }
-                rows
-            };
-            (head, body.into_any_element())
-        } else {
-            let changed_here = super::settings_resets::changed_on(self.state.read(cx), id).len();
-            let page_id = id;
-            let head = div().flex().items_center().gap_2p5()
-                .child(Icon::new(icon).size(ICON).flex_shrink_0().text_color(c.muted))
-                .child(div().flex().items_center().gap_2().min_w_0()
-                    .child(div().flex_shrink_0().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(label))
-                    .child(div().truncate().text_size(T_SM).text_color(c.muted).child(description)))
-                .when(changed_here > 0, |d| d.child(div().flex_1()).child(
-                    div().id("reset-page").flex().flex_shrink_0().items_center().gap_1p5().h(px(28.0)).px_2p5().rounded_md().border_1().border_color(c.edge).text_size(T_SM).text_color(c.muted).cursor_pointer()
-                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Put every changed setting on this page back to its default").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut n = 0;
-                            this.update_state(cx, |s| n = super::settings_resets::reset_page(s, page_id));
-                            this.toast(format!("Reset {n} setting{}", if n == 1 { "" } else { "s" }), cx);
-                        }))
-                        .child(Icon::new(IconName::Undo2).size(px(12.0)))
-                        .child("Reset page")
-                        .child(div().rounded_full().px_1p5().bg(Hsla { a: 0.14, ..c.accent }).font_family(mono.clone()).text_size(px(10.0)).text_color(c.accent).child(changed_here.to_string())),
-                ));
-            let content: AnyElement = match id {
-                "general" => self.page_general(c, cx).into_any_element(),
-                "theme" => self.page_theme(c, window, cx).into_any_element(),
-                "browser" => self.page_browser(c, cx).into_any_element(),
-                "agents" => self.page_agents(c, window, cx).into_any_element(),
-                "data" => self.page_data(c, cx).into_any_element(),
-                "diagnostics" => self.page_diagnostics(c, window, cx).into_any_element(),
-                "accounts" => self.page_accounts(c, window, cx).into_any_element(),
-                "voice" => self.page_voice(c, window, cx).into_any_element(),
-                "jarvis" => self.page_jarvis(c, window, cx).into_any_element(),
-                "home" => self.page_home(c, window, cx).into_any_element(),
-                "ai" => self.page_ai(c, window, cx).into_any_element(),
-                "plugins" => self.page_plugins(c, window, cx).into_any_element(),
-                "skills" => self.page_skills(c, window, cx).into_any_element(),
-                "winfer-code" => self.page_harness(c, window, cx).into_any_element(),
-                "mobile" => self.page_mobile(c, window, cx).into_any_element(),
-                "connect" => self.page_connect(c, window, cx).into_any_element(),
-                "usage" => {
-                    // A paired server's numbers, drawn as this machine's are.
-                    self.swap_machine_usage();
-                    let page = self.page_usage(c, cx).into_any_element();
-                    self.swap_machine_usage();
-                    page
-                }
-                "updates" => self.page_updates(c, cx).into_any_element(),
-                _ => div().text_xs().text_color(c.subtle).child(format!("The {label} page isn't in the native build yet.")).into_any_element(),
-            };
-            (head, content)
+        // Category tabs, then the pages of the open category.
+        let mut cats = div().flex_shrink_0().flex().items_end().gap(SP_2).px(px(22.0)).border_b_1().border_color(c.border);
+        for (i, ((g, pages), icon)) in GROUPS.iter().zip(GROUP_ICONS).enumerate() {
+            let on = *g == group;
+            let any = pages.iter().any(|p| page_dot(p.0));
+            let g = *g;
+            cats = cats.child(
+                div().id(SharedString::from(format!("settings-cat-{i}"))).relative().h(px(40.0)).flex().items_center().gap(SP_4).px(SP_6).text_size(T_MD).cursor_pointer().whitespace_nowrap()
+                    .text_color(if on { c.fg } else { c.muted })
+                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                    .hover(move |d| d.text_color(c.fg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let target = this.settings.as_ref().and_then(|s| page_for_group(group_index(g), &s.last_page)).unwrap_or("general");
+                        this.open_settings_page(target, window, cx);
+                    }))
+                    .child(Icon::new(icon).size(px(15.0)).text_color(if on { c.fg } else { c.subtle }))
+                    .child(g)
+                    .when(any, |d| d.child(dot("settings-cat-dot", false)))
+                    .when(cmd_held, |d| d.child(kbd_key(c, &format!("⌘{}", i + 1))))
+                    .when(on, |d| d.child(div().absolute().left(SP_5).right(SP_5).bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.fg))),
+            );
+        }
+        let mut subs = div().flex_shrink_0().flex().items_center().gap(SP_2).px(px(22.0)).py(SP_4);
+        for (pid, plabel, picon, _) in pages_of(group).iter().copied() {
+            let on = pid == id;
+            let count = counts.get(pid).copied().unwrap_or(0);
+            subs = subs.child(
+                div().id(SharedString::from(format!("settings-sub-{pid}"))).h(H_BTN).flex().items_center().gap(px(7.0)).px(px(11.0)).rounded_full().text_size(T_SM).cursor_pointer().whitespace_nowrap()
+                    .map(|d| match (on, c.light) {
+                        (true, true) => d.bg(c.panel).border_1().border_color(c.border_strong).shadow_xs().text_color(c.fg),
+                        (true, false) => d.bg(c.active).border_1().border_color(c.border).text_color(c.fg),
+                        _ => d.border_1().border_color(gpui_kit::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)),
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_settings_page(pid, window, cx)))
+                    .child(Icon::new(picon).size(ICON_SM).text_color(if on { c.fg } else { c.subtle }))
+                    .child(plabel)
+                    .when(page_dot(pid), |d| d.child(dot("settings-sub-dot", pid == "updates" && updating)))
+                    .when(count > 0, |d| d.child(div().min_w(px(16.0)).h(px(15.0)).px(SP_2).flex().items_center().justify_center().rounded_full().bg(c.accent_soft).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(count.to_string()))),
+            );
+        }
+        if !narrow {
+            subs = subs.child(div().flex_1()).child(div().flex_shrink_0().flex().items_center().gap(SP_3).pl(SP_6).text_size(T_XS).text_color(c.subtle).whitespace_nowrap()
+                .child(kbd_key(c, "⌘1–5")).child("categories").child(div().w(SP_2)).child(kbd_key(c, "⌘[")).child(kbd_key(c, "⌘]")).child("pages"));
+        }
+
+        // The page: header (title, description, Reset page), its tabs, its content.
+        let changed_here = changed.get(id).copied().unwrap_or(0);
+        let page_id = id;
+        let reset_page = (changed_here > 0).then(|| {
+            crate::ui::kit::button(c, "reset-page", crate::ui::kit::Look::Line)
+                .tooltip(crate::ui::kit::tip("Put every changed setting on this page back to its default"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut n = 0;
+                    this.update_state(cx, |s| n = super::settings_resets::reset_page(s, page_id));
+                    this.toast(format!("Reset {n} setting{}", if n == 1 { "" } else { "s" }), cx);
+                }))
+                .child(Icon::new(IconName::Undo2).size(ICON_XS))
+                .child("Reset page")
+                .child(super::settings_kit::badge(c.accent, changed_here.to_string()))
+        });
+        let phead = div().flex().items_end().gap(px(16.0)).pt(SP_3).pb(SP_3)
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().text_size(T_XL).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(label))
+                .child(div().mt(px(3.0)).text_size(T_MD).text_color(c.muted).child(description)))
+            .children(reset_page);
+        let tabs = self.settings_page_tabs(id, c, cx);
+        let content: AnyElement = match id {
+            "general" => self.page_general(c, cx).into_any_element(),
+            "theme" => self.page_theme(c, window, cx).into_any_element(),
+            "browser" => self.page_browser(c, cx).into_any_element(),
+            "agents" => self.page_agents(c, window, cx).into_any_element(),
+            "data" => self.page_data(c, cx).into_any_element(),
+            "diagnostics" => self.page_diagnostics(c, window, cx).into_any_element(),
+            "accounts" => self.page_accounts(c, window, cx).into_any_element(),
+            "voice" => self.page_voice(c, window, cx).into_any_element(),
+            "jarvis" => self.page_jarvis(c, window, cx).into_any_element(),
+            "home" => self.page_home(c, window, cx).into_any_element(),
+            "ai" => self.page_ai(c, window, cx).into_any_element(),
+            "plugins" => self.page_plugins(c, window, cx).into_any_element(),
+            "skills" => self.page_skills(c, window, cx).into_any_element(),
+            "winfer-code" => self.page_harness(c, window, cx).into_any_element(),
+            "mobile" => self.page_mobile(c, window, cx).into_any_element(),
+            "connect" => self.page_connect(c, window, cx).into_any_element(),
+            "usage" => {
+                // A paired server's numbers, drawn as this machine's are.
+                self.swap_machine_usage();
+                let page = self.page_usage(c, cx).into_any_element();
+                self.swap_machine_usage();
+                page
+            }
+            "updates" => self.page_updates(c, cx).into_any_element(),
+            _ => div().text_size(T_SM).text_color(c.subtle).child(format!("The {label} page isn't in the native build yet.")).into_any_element(),
         };
+        let body = div().id(SharedString::from(format!("settings-page-{id}"))).flex_1().min_h_0().overflow_y_scroll().track_scroll(&scroll)
+            .border_t_1().border_color(if scrolled { c.border } else { gpui_kit::transparent_black() })
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                if let Some(s) = this.settings.as_mut() {
+                    let now = s.page_scroll.offset().y < px(-4.0);
+                    if now != s.scrolled {
+                        s.scrolled = now;
+                        cx.notify();
+                    }
+                }
+            }))
+            .child(div().w_full().max_w(px(CONTENT_MAX_W)).mx_auto().px(px(pad)).pt(SP_2).pb(px(56.0)).flex().flex_col()
+                .child(phead)
+                .children(tabs)
+                .child(div().pt(SP_3).child(content)));
+
+        let grip = div().id("settings-grip").absolute().right(px(3.0)).bottom(px(3.0)).size(px(12.0)).cursor(CursorStyle::ResizeUpLeftDownRight)
+            .on_drag(SettingsGrip, |g, _, _, cx| cx.new(|_| g.clone()))
+            .child(div().absolute().right(px(2.0)).bottom(px(2.0)).w(px(8.0)).h(px(8.0)).border_r_1().border_b_1().border_color(c.subtle).rounded_br(px(3.0)).opacity(0.6));
+        let modal = div().id("settings").relative().w(px(w)).h(px(h)).flex().flex_col().rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.panel).shadow_2xl()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                // A click outside the search closes its results (the box itself reopens them).
+                if let Some(s) = this.settings.as_mut().filter(|s| s.search_open) {
+                    s.search_open = false;
+                    cx.notify();
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
+                if let Some(s) = this.settings.as_mut() {
+                    if s.cmd_held != e.modifiers.platform {
+                        s.cmd_held = e.modifiers.platform;
+                        cx.notify();
+                    }
+                }
+            }))
+            .child(header)
+            .child(cats)
+            .child(div().flex_1().min_h_0().flex().flex_col().child(subs).child(body))
+            .child(grip);
         Some(
-            div().id("settings-backdrop").absolute().size_full().flex().items_center().justify_center().bg(hsla(0.0, 0.0, 0.0, 0.55)).occlude()
+            div().id("settings-backdrop").absolute().size_full().flex().items_center().justify_center().bg(c.scrim).occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.settings_open = false)))
-                .child(
-                    div().id("settings").w(px(900.0)).max_w(relative(0.94)).h(px(640.0)).max_h(relative(0.9)).flex().overflow_hidden().rounded(px(14.0)).border_1().border_color(c.border_strong).bg(c.panel).shadow_2xl()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(nav)
-                        .child(
-                            div().relative().flex_1().min_w_0().flex().flex_col()
-                                .child(div().flex_shrink_0().h(px(56.0)).flex().items_center().pl_8().pr(px(96.0)).child(head.flex_1().min_w_0()))
-                                .child(
-                                    div().id("settings-close").absolute().top(px(16.0)).right(px(16.0)).flex().items_center().gap_1p5().rounded_md().px_1p5().py_1().cursor_pointer().text_color(c.subtle)
-                                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                                        .on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.settings_open = false)))
-                                        .child(Icon::new(IconName::X).size(px(15.0)))
-                                        .child(div().rounded_sm().border_1().border_color(c.edge).px_1().font_family(mono.clone()).text_size(px(10.0)).child("esc")),
-                                )
-                                .children(tabs)
-                                .child(div().id(SharedString::from(format!("settings-page-{id}-{searching}"))).flex_1().min_h_0().overflow_y_scroll().track_scroll(&scroll).px_8().pt_1().pb_10().child(content)),
-                        ),
-                )
+                .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<SettingsGrip>, window, cx| {
+                    // The window stays centred, so it grows by twice what the corner moves.
+                    let vp = window.viewport_size();
+                    let (mx, my) = (f32::from(e.event.position.x - vp.width / 2.0), f32::from(e.event.position.y - vp.height / 2.0));
+                    if let Some(s) = this.settings.as_mut() {
+                        s.size = Some(modal_size(Some((mx * 2.0, my * 2.0)), (f32::from(vp.width), f32::from(vp.height))));
+                    }
+                    cx.notify();
+                }))
+                .child(modal)
                 .into_any_element(),
         )
+    }
+
+    /// The search results under the box: grouped by page, the matched words highlighted, the
+    /// current one lit; a line of keys at the bottom. Empty: what to try instead.
+    fn settings_search_popover(&self, c: Colors, query: &str, groups: &[(&'static str, Vec<Hit>)], sel: usize, cx: &mut Context<Self>) -> Div {
+        let mark = HighlightStyle { background_color: Some(alpha(c.accent, 0.28)), ..Default::default() };
+        let styled = |text: &str| StyledText::new(text.to_string()).with_highlights(highlight_ranges(text, query).into_iter().map(|r| (r, mark)));
+        let total: usize = groups.iter().map(|g| g.1.len()).sum();
+        let mut list = div().id("settings-search-hits").flex().flex_col().p(SP_3).max_h(px(380.0)).overflow_y_scroll();
+        let mut n = 0;
+        for (page, hits) in groups {
+            let (g, (_, page_label, page_icon, _)) = page_info(page);
+            list = list.child(div().px(SP_4).pt(SP_4).pb(SP_2).text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child(format!("{g} › {page_label}")));
+            for hit in hits {
+                let i = n;
+                n += 1;
+                let on = i == sel;
+                let (pid, plabel) = (hit.page, hit.label);
+                let sub = hit.words;
+                list = list.child(
+                    div().id(SharedString::from(format!("settings-hit-{i}"))).flex().items_center().gap(SP_5).px(SP_4).py(px(7.0)).rounded(px(7.0)).cursor_pointer().min_w_0()
+                        .when(on, |d| d.bg(c.active))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if let Some(s) = this.settings.as_mut().filter(|s| *hovered && s.search_sel != i) {
+                                s.search_sel = i;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_settings_hit(pid, plabel, window, cx);
+                        }))
+                        .child(Icon::new(if hit.is_page { page_icon } else { IconName::ChevronRight }).size(if hit.is_page { ICON } else { ICON_SM }).flex_shrink_0().text_color(if on { c.fg } else { c.subtle }))
+                        .child(div().flex_1().min_w_0().flex().flex_col()
+                            .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(styled(hit.label)))
+                            .when(!sub.is_empty(), |d| d.child(div().truncate().text_size(T_XS).text_color(c.subtle).child(styled(sub)))))
+                        .when(hit.is_page, |d| d.child(div().flex_shrink_0().text_size(T_XS).text_color(c.muted).child("Page"))),
+                );
+            }
+        }
+        if total == 0 {
+            list = list.child(div().flex().flex_col().items_center().gap(SP_1).px(px(16.0)).py(px(26.0)).text_size(T_SM).text_color(c.muted)
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(format!("No settings match “{query}”")))
+                .child("Try “theme”, “model” or “approve”."));
+        }
+        let keys = |k: &[&str], what: &'static str| div().flex().items_center().gap(SP_2).children(k.iter().map(|k| kbd_key(c, k))).child(what);
+        div().absolute().top(px(40.0)).left_0().right_0().flex().flex_col().rounded(R_LG).bg(c.float).border_1().border_color(c.border_strong).shadow_2xl().overflow_hidden().occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(list)
+            .child(div().flex_shrink_0().h(px(34.0)).flex().items_center().gap(SP_6).px(SP_6).border_t_1().border_color(c.border).text_size(T_XS).text_color(c.subtle)
+                .child(keys(&["↑", "↓"], "move"))
+                .child(keys(&["↵"], "open"))
+                .child(keys(&["esc"], "close"))
+                .child(div().flex_1())
+                .when(total > 0, |d| d.child(format!("{total} result{}", if total == 1 { "" } else { "s" }))))
+    }
+
+    /// Opens a search result: its page, the tab that holds it, and clears the search.
+    fn open_settings_hit(&mut self, page: &'static str, label: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_page(page, window, cx);
+        self.open_tab_for_hit(page, label);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The keys of the settings window, ahead of the app's shortcuts: ⌘F or / to search, ⌘1–5 for a
+    /// category, ⌘[ ⌘] for the page before or after, and ↑↓ ↵ esc in the search results.
+    pub(super) fn settings_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.state.read(cx).settings_open || self.recording.is_some() {
+            return false;
+        }
+        let Some(ui) = self.settings.as_ref() else { return false };
+        let search = ui.search.clone();
+        let in_search = search.read(cx).focus_handle(cx).is_focused(window);
+        let typing = in_search || window.focused(cx).is_some_and(|f| f != self.focus && f != self.workspace_focus);
+        let k = &event.keystroke;
+        let m = &k.modifiers;
+        let cmd = m.platform && !m.control && !m.alt;
+        if (cmd && k.key == "f") || (!typing && !m.modified() && k.key == "/") {
+            search.update(cx, |i, cx| {
+                i.focus(window, cx);
+                i.select_all(window, cx);
+            });
+            if let Some(s) = self.settings.as_mut() {
+                s.search_open = true;
+            }
+            cx.notify();
+            return true;
+        }
+        if cmd && !m.shift {
+            if let Some(n) = k.key.parse::<usize>().ok().filter(|n| (1..=GROUPS.len()).contains(n)) {
+                if let Some(page) = page_for_group(n - 1, &ui.last_page) {
+                    self.open_settings_page(page, window, cx);
+                }
+                return true;
+            }
+            if k.key == "[" || k.key == "]" {
+                let page = sibling_page(&self.state.read(cx).settings_page, if k.key == "]" { 1 } else { -1 });
+                self.open_settings_page(page, window, cx);
+                return true;
+            }
+        }
+        let query = search.read(cx).value().trim().to_string();
+        let open = ui.search_open && !query.is_empty();
+        if !open || m.modified() {
+            return false;
+        }
+        let hits: Vec<Hit> = search_groups(&query).into_iter().flat_map(|g| g.1).collect();
+        match k.key.as_str() {
+            "down" | "up" => {
+                if let Some(s) = self.settings.as_mut() {
+                    let last = hits.len().saturating_sub(1);
+                    s.search_sel = if k.key == "down" { (s.search_sel + 1).min(last) } else { s.search_sel.saturating_sub(1) };
+                }
+                cx.notify();
+                true
+            }
+            "enter" => {
+                if let Some(hit) = hits.get(self.settings.as_ref().map_or(0, |s| s.search_sel)) {
+                    let (page, label) = (hit.page, hit.label);
+                    self.open_settings_hit(page, label, window, cx);
+                }
+                true
+            }
+            "escape" => {
+                search.update(cx, |i, cx| i.set_value("", window, cx));
+                window.focus(&self.focus, cx);
+                if let Some(s) = self.settings.as_mut() {
+                    s.search_open = false;
+                }
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Development aid: open settings with this search typed in.
     #[cfg(debug_assertions)]
     pub(super) fn settings_ui_for_dev(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_ui(window, cx);
-        if let Some(s) = self.settings.as_ref() {
+        if let Some(s) = self.settings.as_mut() {
+            s.search_open = !query.is_empty();
             s.search.update(cx, |i, cx| i.set_value(query, window, cx));
         }
     }
 
-    /// A dot and a Reset button for a setting that differs from its default (None when it
-    /// doesn't). `id` is an entry of [`settings_resets::RESETS`].
+    /// The Reset button for a setting that differs from its default (None when it doesn't).
+    /// `id` is an entry of [`settings_resets::RESETS`]. Same as [`Self::reset_button`].
     pub(super) fn reset_mark(&self, id: &'static str, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let entry = super::settings_resets::find(id)?;
-        let changed = (entry.changed)(self.state.read(cx));
-        self.reset_mark_with(id, changed, entry.label, c, cx, entry.reset)
-    }
-
-    /// The same mark for a setting with its own state, e.g. one agent's model.
-    pub(super) fn reset_mark_with(&self, id: impl std::fmt::Display, changed: bool, label: &'static str, c: Colors, cx: &mut Context<Self>, reset: impl Fn(&mut AppState) + 'static) -> Option<AnyElement> {
-        use gpui_kit::component::tooltip::Tooltip;
-        changed.then(|| {
-            div().flex().items_center().gap_1p5().font_weight(FontWeight::NORMAL)
-                .child(div().size(px(6.0)).rounded_full().bg(c.accent))
-                .child(div().id(SharedString::from(format!("reset-{id}"))).flex().items_center().gap_1().rounded_sm().px_1().text_size(T_XS).text_color(c.subtle).cursor_pointer()
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                    .tooltip(move |window, cx| Tooltip::new(format!("Put “{label}” back to its default")).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| reset(s))))
-                    .child(Icon::new(IconName::Undo2).size(px(10.0)))
-                    .child("Reset"))
-                .into_any_element()
-        })
+        self.reset_button(id, c, cx)
     }
 
     /// Development aid: scrolls the settings page down by `y` once it has laid out.
@@ -1075,6 +1405,8 @@ impl Root {
         }
         if let Some(s) = self.settings.as_mut() {
             s.open_select = None;
+            s.search_open = false;
+            s.scrolled = false;
             s.search.update(cx, |i, cx| i.set_value("", window, cx));
         }
         self.update_state(cx, |s| s.settings_page = page.to_string());
@@ -1119,7 +1451,87 @@ impl Root {
 
 #[cfg(test)]
 mod settings_search_tests {
-    use super::{GROUPS, SEARCH_INDEX, matches_words, search_settings};
+    use super::{GROUPS, SEARCH_INDEX, group_of, highlight_ranges, matches_words, modal_size, page_for_group, pages_of, search_groups, search_settings, settings_pages, sibling_page};
+    use std::collections::HashMap;
+
+    #[test]
+    fn index_text_has_no_markup() {
+        for (page, label, words) in SEARCH_INDEX.iter() {
+            for junk in ["&lt;", "&gt;", "font-mono", "items-center", "rounded-full", "terminal.zoom", "ui.palette"] {
+                assert!(!label.contains(junk) && !words.contains(junk), "{page} / {label}: {words}");
+            }
+        }
+        assert!(SEARCH_INDEX.iter().any(|e| e.0 == "theme" && e.1 == "Dark theme"));
+        assert!(SEARCH_INDEX.iter().any(|e| e.0 == "ai" && e.1 == "Signed in"));
+    }
+
+    #[test]
+    fn pages_sit_in_five_categories_in_order() {
+        let groups: Vec<&str> = GROUPS.iter().map(|g| g.0).collect();
+        assert_eq!(groups, ["Workspace", "Agents", "AI & voice", "Extensions", "System"]);
+        assert_eq!(settings_pages().len(), 18);
+        assert_eq!(group_of("browser"), "Workspace");
+        assert_eq!(group_of("winfer-code"), "Agents");
+        assert_eq!(group_of("jarvis"), "AI & voice");
+        assert_eq!(group_of("skills"), "Extensions");
+        assert_eq!(group_of("diagnostics"), "System");
+        let ids: Vec<&str> = pages_of("Agents").iter().map(|p| p.0).collect();
+        assert_eq!(ids, ["agents", "winfer-code", "home"]);
+    }
+
+    #[test]
+    fn brackets_step_through_a_category_and_wrap() {
+        assert_eq!(sibling_page("general", 1), "theme");
+        assert_eq!(sibling_page("browser", 1), "general");
+        assert_eq!(sibling_page("general", -1), "browser");
+        assert_eq!(sibling_page("plugins", 1), "skills");
+        assert_eq!(sibling_page("usage", -1), "diagnostics");
+    }
+
+    #[test]
+    fn digits_open_the_last_page_of_a_category() {
+        let mut last = HashMap::new();
+        assert_eq!(page_for_group(0, &last), Some("general"));
+        assert_eq!(page_for_group(4, &last), Some("usage"));
+        assert_eq!(page_for_group(5, &last), None);
+        last.insert("System", "updates");
+        assert_eq!(page_for_group(4, &last), Some("updates"));
+    }
+
+    #[test]
+    fn results_group_by_page_with_the_page_first() {
+        let groups = search_groups("browser");
+        let (page, hits) = groups.iter().find(|g| g.0 == "browser").expect("browser page");
+        assert_eq!(*page, "browser");
+        assert!(hits[0].is_page, "{hits:?}");
+        assert!(hits.iter().skip(1).all(|h| !h.is_page && h.page == "browser"));
+        // Every hit appears once, under its page.
+        let flat: usize = groups.iter().map(|g| g.1.len()).sum();
+        assert_eq!(flat, search_settings("browser").len());
+        assert!(search_groups("zzz-nothing").is_empty());
+        assert!(search_groups("").is_empty());
+    }
+
+    #[test]
+    fn highlights_mark_word_starts_of_the_query() {
+        assert_eq!(highlight_ranges("Text size", "size"), vec![5..9]);
+        assert_eq!(highlight_ranges("Auto-approve (yolo)", "app"), vec![5..8]);
+        assert!(highlight_ranges("Export", "port").is_empty());
+        assert_eq!(highlight_ranges("Host / Port", "po ho"), vec![0..2, 7..9]);
+        // One-letter words light nothing (they'd light half the list).
+        assert!(highlight_ranges("A b c", "a").is_empty());
+        assert_eq!(highlight_ranges("Größe ändern", "änd"), vec![8..12]);
+    }
+
+    #[test]
+    fn the_modal_is_clamped_to_the_window() {
+        assert_eq!(modal_size(None, (1440.0, 900.0)), (1120.0, 760.0));
+        assert_eq!(modal_size(None, (1000.0, 700.0)), (968.0, 668.0));
+        assert_eq!(modal_size(Some((300.0, 200.0)), (1440.0, 900.0)), (640.0, 480.0));
+        assert_eq!(modal_size(Some((900.0, 640.0)), (1440.0, 900.0)), (900.0, 640.0));
+        assert_eq!(modal_size(Some((5000.0, 5000.0)), (1440.0, 900.0)), (1408.0, 868.0));
+        assert_eq!(modal_size(None, (500.0, 400.0)), (468.0, 368.0));
+    }
 
     #[test]
     fn every_index_entry_is_on_a_page() {

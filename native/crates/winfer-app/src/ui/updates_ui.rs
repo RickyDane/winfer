@@ -181,6 +181,11 @@ impl Default for UpdatesUi {
 }
 
 impl UpdatesUi {
+    /// The release channel's name ("Stable", "Nebula"), for the settings header.
+    pub(super) fn channel_label(&self) -> &'static str {
+        channel_name(self.channel)
+    }
+
     pub(super) fn is_checking(&self) -> bool {
         self.checking
     }

@@ -222,26 +222,15 @@ impl Root {
         let local_on = st["localApis"].as_array().is_some_and(|a| a.iter().any(|e| e["enabled"] == true))
             || st["local"]["enabled"] == true;
         let servers = st["mcpServers"].as_object().map_or(0, |m| m.len());
-        let mono = crate::fonts::mono(cx);
-        let mut bar = div().flex_shrink_0().flex().items_end().gap_0p5().pl(px(26.0)).pr_8().border_b_1().border_color(c.border);
-        for (t, label, icon) in TABS {
-            let on = t == tab;
+        let mut bar = super::settings_kit::utab_bar(c);
+        for (t, label, _) in TABS {
             let extra: Option<AnyElement> = match t {
-                CodeTab::Permissions => Some(div().size(px(6.0)).rounded_full().bg(mode_dot).into_any_element()),
-                CodeTab::Local if local_on => Some(div().size(px(6.0)).rounded_full().bg(c.success).into_any_element()),
-                CodeTab::Mcp if servers > 0 => Some(div().px_1p5().rounded_full().bg(c.hover).font_family(mono.clone()).text_size(px(10.0)).text_color(c.subtle).child(servers.to_string()).into_any_element()),
+                CodeTab::Permissions => Some(div().size(px(5.0)).rounded_full().bg(mode_dot).into_any_element()),
+                CodeTab::Local if local_on => Some(div().size(px(5.0)).rounded_full().bg(c.success).into_any_element()),
+                CodeTab::Mcp if servers > 0 => Some(div().text_size(crate::theme::T_XS).font_weight(FontWeight::NORMAL).text_color(c.subtle).child(servers.to_string()).into_any_element()),
                 _ => None,
             };
-            bar = bar.child(
-                div().id(SharedString::from(format!("code-tab-{label}"))).relative().h(px(38.0)).flex().items_center().gap(px(7.0)).px(px(9.0)).text_size(px(12.5)).cursor_pointer()
-                    .text_color(if on { c.fg } else { c.muted })
-                    .hover(move |d| d.text_color(c.fg))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_code_tab(t, cx)))
-                    .child(Icon::new(icon).size(px(14.0)).when(on, |i| i.text_color(c.accent)))
-                    .child(label)
-                    .children(extra)
-                    .when(on, |d| d.child(div().absolute().left(px(7.0)).right(px(7.0)).bottom(px(-1.0)).h(px(2.0)).rounded_full().bg(c.accent))),
-            );
+            bar = bar.child(super::settings_kit::utab(c, SharedString::from(format!("code-tab-{label}")), label, t == tab, extra).on_click(cx.listener(move |this, _, _, cx| this.open_code_tab(t, cx))));
         }
         bar
     }
