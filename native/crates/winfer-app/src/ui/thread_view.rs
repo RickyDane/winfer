@@ -574,21 +574,22 @@ pub(in crate::ui) fn render_model_stack(families: &[Option<Family>], size: f32, 
 }
 
 /// Borderless collapsed header shared by the sub-threads card and the subagents card: provider
-/// discs, two lines (title, colored state), then muted elapsed time and a chevron.
+/// discs, title, colored state, then muted elapsed time and a chevron.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn card_head(id: SharedString, c: Colors, scale: f32, discs: Div, title: String, state: String, state_color: Hsla, elapsed: &str, open: bool, extra: Option<AnyElement>) -> Stateful<Div> {
-    // Mockup `.sth`: one line, "3 sub-threads  1 working · 1 asks  · 4m ⌄", left-aligned.
+    // Mockup `.sth`: one line, "3 sub-threads  1 working · 1 asks  · 4m ⌄", left-aligned. No fill:
+    // only the text is the click target (the row's id carries it) and it brightens on hover.
+    let group = SharedString::from(format!("grp-{id}"));
     div()
         .id(id)
-        .w_full()
+        .group(group.clone())
+        .self_start()
+        .max_w_full()
         .flex()
         .items_center()
         .gap(px(10.0))
-        .px_1()
         .py_1()
-        .rounded(R_SM)
         .cursor_pointer()
-        .hover(move |d| d.bg(c.hover))
         .child(discs)
         .child(
             div()
@@ -600,8 +601,7 @@ pub(in crate::ui) fn card_head(id: SharedString, c: Colors, scale: f32, discs: D
                 .child(div().min_w_0().truncate().text_size(px(11.0 * scale)).text_color(state_color).child(state)),
         )
         .when(!elapsed.is_empty(), |d| d.child(div().flex_shrink_0().text_size(px(11.0 * scale)).text_color(c.subtle).child(format!("· {elapsed}"))))
-        .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).flex_shrink_0().text_color(c.subtle))
-        .child(div().flex_1())
+        .child(div().flex_shrink_0().flex().items_center().opacity(0.55).group_hover(group, |d| d.opacity(1.0)).child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.fg)))
         .children(extra)
 }
 
@@ -847,7 +847,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                     .child(row.model_name.clone())
             });
             let line1 = div().flex().items_center().gap_2().min_w_0()
-                .child(div().min_w_0().truncate().text_size(px(12.0 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(row.name.clone()))
+                .child(div().min_w_0().truncate().text_size(px(12.0 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.muted).group_hover(SharedString::from(format!("grp-{key}-row-{i}")), |d| d.text_color(c.fg)).child(row.name.clone()))
                 .child(div().flex_1())
                 .children(row.machine.as_deref().map(|m| super::home_view::machine_chip(m, c)))
                 .children(model);
@@ -865,15 +865,13 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                 div()
                     .id(SharedString::from(format!("{key}-row-{i}")))
                     .debug_selector({ let sel = sub.as_ref().map_or_else(|| format!("{key}-row-{i}"), |s| format!("sub-row-{}", s.id)); move || sel.clone() })
+                    .group(SharedString::from(format!("grp-{key}-row-{i}")))
                     .w_full()
                     .flex()
                     .py(px(5.0))
-                    .pr(px(6.0))
                     // Nested subagents step in under their parent.
                     .when_some(row.sub.as_ref().filter(|s| s.depth > 0), |d, s| d.pl(px(16.0 * s.depth.min(4) as f32)))
-                    .rounded(R_SM)
                     .cursor_pointer()
-                    .hover(move |d| d.bg(c.hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| {
                         let _ = drill_view.update(cx, |v, cx| match &sub {

@@ -1,9 +1,9 @@
 //! Calm T3-style worktree/thread setup progress: the first row of a chat's transcript, and a
 //! block above a terminal pane's screen.
 
-use crate::theme::{SP_3, SP_4, SP_7, T_XS};
+use crate::theme::{SP_3, SP_4, T_XS};
 use crate::theme::Colors;
-use crate::ui::code_view::spinner;
+use crate::ui::code_view::{hover_chev, icon_col, spinner, ROW_GAP, ROW_ICON, ROW_INDENT};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
@@ -96,30 +96,31 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
     // Collapsed one-line summary after the agent starts.
     if setup.phase == SetupPhase::Done && setup.collapsed {
         let toggle_id = pid.clone();
+        let group = SharedString::from(format!("grp-setup-{pid}"));
         let line = div()
             .id(SharedString::from(format!("setup-collapsed-{pid}")))
             .debug_selector({
                 let pid = pid.clone();
                 move || format!("setup-collapsed-{pid}")
             })
+            .group(group.clone())
+            .max_w_full()
             .flex()
             .items_center()
-            .gap_1p5()
-            .px(line_px)
-            .py_1()
-            .rounded_md()
+            .gap(ROW_GAP)
+            .h(px(28.0))
             .cursor_pointer()
             .text_size(px(if compact { 11.5 } else { 12.0 }))
             .text_color(c.muted)
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
+            .hover(move |d| d.text_color(c.fg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.stop_propagation();
                 cx.emit(SetupActionEvent::ToggleCollapsed(toggle_id.clone()));
             }))
-            .child(Icon::new(IconName::Check).size(px(11.5)).text_color(Hsla { a: 0.85, ..c.success }))
+            .child(icon_col(Icon::new(IconName::Check).size(ROW_ICON).text_color(Hsla { a: 0.85, ..c.success })))
             .child(setup.collapsed_summary())
-            .child(Icon::new(IconName::ChevronRight).size(px(12.0)).text_color(c.subtle));
+            .child(hover_chev(&group, "setup", false, None, c));
 
         // Only the text is the button, not the whole row.
         return Some(div().w_full().flex().child(line).into_any_element());
@@ -141,41 +142,35 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
     // A finished setup folds back from its whole title, not just the chevron.
     let can_collapse = setup.phase == SetupPhase::Done;
     let toggle_id = pid.clone();
+    let group = SharedString::from(format!("grp-setup-{pid}"));
     let header = div()
         .id(SharedString::from(format!("setup-collapse-{pid}")))
+        .group(group.clone())
         .max_w_full()
         .self_start()
         .flex()
         .items_center()
-        .gap_1p5()
-        .rounded_md()
+        .gap(ROW_GAP)
+        .h(px(28.0))
+        .child(icon_col(header_icon))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .min_w_0()
-                .child(header_icon)
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(if compact { 12.0 } else { 12.5 }))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(header_color)
-                        .child(setup.header_title()),
-                ),
+                .truncate()
+                .text_size(px(if compact { 12.0 } else { 12.5 }))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(header_color)
+                .child(setup.header_title()),
         )
         .when(can_collapse, |d| {
             d.cursor_pointer()
                 .text_color(c.subtle)
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
                 .tooltip(|window, cx| Tooltip::new("Collapse setup summary").build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
                     cx.emit(SetupActionEvent::ToggleCollapsed(toggle_id.clone()));
                 }))
-                .child(Icon::new(IconName::ChevronDown).size(px(12.5)))
+                .child(hover_chev(&group, "setup", true, None, c))
         });
 
     let mut steps_col = div().w_full().flex().flex_col().gap(px(if compact { 3.0 } else { 5.0 }));
@@ -290,13 +285,11 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
         .flex()
         .items_center()
         .gap_1()
-        .px_1p5()
         .py_0p5()
-        .rounded_md()
         .cursor_pointer()
         .text_size(px(11.5))
         .text_color(c.muted)
-        .hover(move |d| d.bg(c.hover).text_color(c.fg))
+        .hover(move |d| d.text_color(c.fg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |_, _, _, cx| {
             cx.stop_propagation();
@@ -451,19 +444,12 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
             .child(setup.details_text())
     });
 
-    let line_color = match setup.phase {
-        SetupPhase::Failed | SetupPhase::Interrupted => Hsla { a: 0.5, ..c.danger },
-        _ => c.border_strong,
-    };
     // Narrow enough that each step's time stays near its name.
     let body = div()
         .w_full()
         .max_w(px(440.0))
         .min_w_0()
-        .ml(px(5.0))
-        .pl(SP_7)
-        .border_l_1()
-        .border_color(line_color)
+        .ml(ROW_INDENT)
         .flex()
         .flex_col()
         .gap(if compact { SP_3 } else { SP_4 })

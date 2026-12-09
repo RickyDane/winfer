@@ -284,6 +284,24 @@ pub fn script(mode: &str) -> Vec<(u64, Step)> {
                 { "header": "Scope", "question": "Which views should the icon sweep cover in this pass?", "multi": true, "options": [{ "label": "Sidebar", "description": "Thread cards, footer, search row" }, { "label": "Pane headers", "description": "Tile and actions" }, { "label": "Command palette", "description": "" }, { "label": "Settings", "description": "" }] }
             ] }))));
         }
+        // Transcript rows: thinking, reads and edits in one group, then an answered question. Open
+        // by default (see `CodeView::new`) so the grid, hover and connector line can be checked.
+        "rows" => {
+            steps.truncate(2);
+            steps.push((300, Type("Tidy the server and rename the route\r")));
+            steps.push((300, Ev(json!({ "type": "turn_start" }))));
+            steps.push((200, Ev(json!({ "type": "reasoning_delta", "id": "r1", "text": "I'll read the server first, then rename the route and update its callers." }))));
+            steps.push((200, Ev(json!({ "type": "tool_start", "id": "t1", "name": "Read", "title": "server.js", "input": { "file_path": "server.js" } }))));
+            steps.push((200, Ev(json!({ "type": "tool_end", "id": "t1", "ok": true, "output": "const app = express();" }))));
+            steps.push((200, Ev(json!({ "type": "reasoning_delta", "id": "r2", "text": "The route lives in one place, so a single edit is enough." }))));
+            steps.push((200, Ev(json!({ "type": "tool_start", "id": "t2", "name": "Edit", "title": "server.js", "input": { "file_path": "server.js", "old_string": "app.get('/old', h)", "new_string": "app.get('/new', h)" } }))));
+            steps.push((200, Ev(json!({ "type": "tool_end", "id": "t2", "ok": true, "output": "", "diff": "--- a/server.js\n+++ b/server.js\n@@ -1,2 +1,2 @@\n-app.get('/old', h)\n+app.get('/new', h)\n app.listen(3000)" }))));
+            steps.push((200, Ev(json!({ "type": "tool_start", "id": "t3", "name": "Bash", "title": "npm test", "input": { "command": "npm test" } }))));
+            steps.push((200, Ev(json!({ "type": "tool_end", "id": "t3", "ok": true, "output": "3 passing" }))));
+            steps.push((200, Ev(json!({ "type": "notice", "text": "\u{2063}answered:Answered 2 questions\nLogos: Brand colour \u{b7} Icon size: 16 px" }))));
+            steps.push((200, Ev(json!({ "type": "text", "id": "a1", "text": "Done: the route is now `/new` and the tests pass." }))));
+            steps.push((200, Ev(json!({ "type": "turn_done" }))));
+        }
         // The pickers open right after the model list arrives, so they can be checked on their own.
         "model" | "mode" | "effort" => {
             steps.truncate(2);
