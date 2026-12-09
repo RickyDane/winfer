@@ -1,8 +1,8 @@
 //! Settings → Backup & transfer and Diagnostics, in tabs (mockups/settings-overhaul/data.html and
 //! diagnostics.html): Export / Import, and Overview / Logs / Crashes.
 
-use crate::theme::{T_MD, T_SM, T_XL, T_XS};
-use super::settings_kit::{PageTab, alpha, badge, banner, empty_state, icon_tile, intro, meter, panel, section, small_label, tab_count, tab_dot};
+use crate::theme::{H_BTN, H_BTN_SM, ICON_SM, ICON_XS, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XL, T_XS};
+use super::settings_kit::{PageTab, SECTION_GAP, alpha, badge, banner, empty_state, field, icon_tile, meter, orow, page_col, panel, plain_icon, rows, section, sect, small_label, srow, tab_count, tab_dot};
 use super::*;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -22,14 +22,14 @@ pub(super) enum Look {
 
 /// A 28px button with an optional icon; dimmed and inert-looking when not `enabled`.
 pub(super) fn button(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, look: Look, enabled: bool) -> Stateful<Div> {
-    let d = div().id(id).h(px(28.0)).flex().flex_shrink_0().items_center().gap_1p5().rounded_md().px_2p5().text_size(T_SM);
+    let d = div().id(id).h(H_BTN).flex().flex_shrink_0().items_center().justify_center().gap(SP_3).rounded(R_SM).px(SP_5).text_size(T_SM).whitespace_nowrap();
     let d = match look {
-        Look::Plain => d.border_1().border_color(c.edge).bg(c.raised).text_color(c.fg).when(enabled, |d| d.hover(move |d| d.bg(c.hover))),
+        Look::Plain => d.border_1().border_color(c.border_strong).text_color(c.fg).when(enabled, |d| d.hover(move |d| d.bg(c.hover))),
         Look::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
         Look::Danger => d.border_1().border_color(alpha(c.danger, 0.55)).text_color(c.danger).when(enabled, |d| d.hover(move |d| d.bg(alpha(c.danger, 0.1)))),
         Look::DangerFill => d.bg(c.danger).text_color(gpui_kit::white()).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
     };
-    d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.45)).children(icon.map(|i| Icon::new(i).size(px(13.0)))).child(label.into())
+    d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.45)).children(icon.map(|i| Icon::new(i).size(ICON_XS))).child(label.into())
 }
 
 /// A success or error line with an icon and optional actions, inside the flow of a tab.
@@ -113,6 +113,9 @@ fn minidumps(dir: &str) -> Vec<Value> {
     dumps.into_iter().map(|(name, bytes, modified)| json!({ "name": name, "bytes": bytes, "modified": modified })).collect()
 }
 
+/// How wide a passphrase field is.
+const PASS_W: f32 = 160.0;
+
 impl Root {
     // ───────── Backup & transfer ─────────
 
@@ -122,7 +125,7 @@ impl Root {
 
     pub(super) fn page_data(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let body = if self.page_tab("data", "export") == "import" { self.data_import(c, cx) } else { self.data_export(c, cx) };
-        body.pt_3()
+        page_col().child(body)
     }
 
     fn data_export(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -136,54 +139,40 @@ impl Root {
         let mono = crate::fonts::mono(cx);
         let workspaces = self.state.read(cx).workspaces.iter().filter(|w| w.is_user_workspace()).count();
 
-        let included = |icon: IconName, title: &str, sub: String| {
-            panel(c).flex_1().min_w_0().gap_1p5().px_3().py_2p5()
-                .child(div().flex().items_center().gap_2().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg)
-                    .child(icon_tile(c.muted, icon, 24.0)).child(div().flex_1().min_w_0().truncate().child(title.to_string())).child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.success)))
-                .child(div().text_size(px(11.5)).text_color(c.subtle).child(sub))
-        };
-        // Two by two: four across leave the titles too little room.
-        let tiles = div().flex().flex_col().gap_2p5()
-            .child(div().flex().gap_2p5()
-                .child(included(IconName::SlidersHorizontal, "Settings", "Every page here, shortcuts and themes".into()))
-                .child(included(IconName::Folder, "Workspaces", if workspaces == 1 { "1 workspace and its panes".into() } else { format!("{workspaces} workspaces and their panes") })))
-            .child(div().flex().gap_2p5()
-                .child(included(IconName::Puzzle, "Plugins", "Plugins with their data".into()))
-                .child(included(IconName::ChartColumn, "Usage history", "The last 90 days".into())));
+        // Everything goes in the file; the checks say so (there is nothing to leave out).
+        let included = |title: &str, sub: String| srow(c, title.to_string()).desc(sub).control(div().text_color(c.success).child(Icon::new(IconName::Check).size(ICON_SM)));
+        let in_file = sect(c, "In the file").hint("One file you can import on another machine, or keep as a backup.")
+            .child(rows(c)
+                .child(included("Settings", "Every page here, shortcuts and themes.".into()))
+                .child(included("Workspaces", if workspaces == 1 { "1 workspace and its panes.".into() } else { format!("{workspaces} workspaces and their panes.") }))
+                .child(included("Plugins", "Plugins with their data.".into()))
+                .child(included("Usage history", "The last 90 days.".into())));
 
-        let check = |ok: bool, text: &str| div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(if ok { c.success } else { c.subtle })
-            .child(Icon::new(if ok { IconName::CircleCheck } else { IconName::Circle }).size(px(12.0))).child(text.to_string());
-        let field = |label: &str, input: &Entity<InputState>| div().flex_1().min_w_0().flex().flex_col().gap_1()
-            .child(div().text_size(px(11.5)).text_color(c.subtle).child(label.to_string()))
-            .child(Input::new(input));
+        let check = |ok: bool, text: &str| div().flex().items_center().gap(SP_2).text_color(if ok { c.success } else { c.subtle })
+            .child(Icon::new(if ok { IconName::CircleCheck } else { IconName::Circle }).size(ICON_XS)).child(text.to_string());
+        let input = |input: &Entity<InputState>| field(c, PASS_W).child(Input::new(input).appearance(false).text_size(T_SM));
         let secrets_toggle = self.toggle("export-secrets", with_secrets, c, cx, |this, _| {
             if let Some(s) = this.settings.as_mut() {
                 s.with_secrets = !s.with_secrets;
             }
         });
-        let secrets = panel(c)
-            .child(div().flex().items_center().gap_3().px_3p5().py_3()
-                .child(icon_tile(c.warning, IconName::KeyRound, 28.0))
-                .child(small_label(c, "Include secrets", "ChatGPT sign-in, the voice OpenAI key and plugin vault values, encrypted with a passphrase"))
-                .child(secrets_toggle))
-            .when(with_secrets, |d| d.child(div().flex().flex_col().gap_2p5().px_3p5().pt_3().pb_3p5().border_t_1().border_color(c.border)
-                .child(div().flex().gap_3().child(field("Passphrase", &passphrase)).child(field("Repeat", &confirm)))
-                .child(div().flex().gap_4().child(check(long_enough, "8 characters or more")).child(check(matching, "Both match")))
-                .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.warning)
-                    .child(Icon::new(IconName::TriangleAlert).size(px(12.0)))
-                    .child("The passphrase can't be recovered. Without it, the file imports without its secrets."))));
+        let pass_desc = div().flex().flex_col().gap(SP_2)
+            .child("At least 8 characters. It can't be recovered: without it, the file imports without its secrets.")
+            .when(with_secrets, |d| d.child(div().flex().gap(SP_6).text_size(T_XS).child(check(long_enough, "8 characters or more")).child(check(matching, "Both match"))));
+        let secrets = sect(c, "Secrets").child(rows(c)
+            .child(srow(c, "Include secrets").desc("ChatGPT sign-in, the voice OpenAI key and plugin vault values, encrypted.").control(secrets_toggle))
+            .child(srow(c, "Passphrase").desc_el(pass_desc).control(div().flex().gap(SP_3).child(input(&passphrase)).child(input(&confirm))).disabled(!with_secrets, "Only when secrets are included")));
 
         let file = format!("winfer-{}.winfer", chrono_date());
-        let action = panel(c).child(div().flex().items_center().gap_3().px_3p5().py_3()
-            .child(icon_tile(c.accent, IconName::FileArchive, 28.0))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().truncate().font_family(mono).text_size(px(12.5)).text_color(c.fg).child(file))
-                .child(div().text_size(px(11.5)).text_color(c.subtle).child(if with_secrets { "Settings, workspaces, plugins and usage · secrets encrypted" } else { "Settings, workspaces, plugins and usage · no secrets" })))
-            .child(button(c, "export", Some(IconName::Upload), if busy { "Working…" } else { "Export…" }, Look::Primary, can_export).on_click(cx.listener(move |this, _, _, cx| {
+        let foot = div().flex().items_center().gap(SP_6).pt(SP_4)
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().truncate().font_family(mono).text_size(T_SM).text_color(c.fg).child(file))
+                .child(div().truncate().text_size(T_XS).text_color(c.subtle).child(if with_secrets { "Settings, workspaces, plugins and usage · secrets encrypted" } else { "Settings, workspaces, plugins and usage · no secrets" })))
+            .child(button(c, "export", None, if busy { "Working…" } else { "Export…" }, Look::Primary, can_export).on_click(cx.listener(move |this, _, _, cx| {
                 if can_export {
                     this.run_export(cx);
                 }
-            }))));
+            })));
 
         let result = result.map(|r| {
             let actions = match &r {
@@ -200,13 +189,9 @@ impl Root {
             let shown = r.map(|p| format!("Exported to {p}")).map_err(|e| format!("Export failed: {e}"));
             result_banner(c, &shown, Some(actions))
         });
-        div().flex().flex_col().gap_4()
-            .child(intro(c, "One file you can import on another machine, or keep as a backup.", None))
-            .child(section(c, "In the file", None))
-            .child(tiles)
-            .child(secrets)
-            .child(action)
-            .children(result)
+        div().flex().flex_col()
+            .child(in_file)
+            .child(secrets.child(foot).children(result))
     }
 
     fn data_import(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -214,10 +199,12 @@ impl Root {
         let importing = ui.importing.clone();
         let import_pass = ui.import_passphrase.clone();
         let error = ui.import_result.clone().filter(Result::is_err);
-        let mono = crate::fonts::mono(cx);
-        let mut body = div().flex().flex_col().gap_4();
+        let foot = |text: &str| div().flex().items_start().gap(SP_3).text_size(T_XS).text_color(c.subtle)
+            .child(div().mt(SP_1).child(Icon::new(IconName::Info).size(ICON_XS)))
+            .child(div().flex_1().min_w_0().child(text.to_string()));
+        let body = div().mt(SECTION_GAP).flex().flex_col().gap(SP_6);
         let Some((path, manifest)) = importing else {
-            let drop = div().id("import-drop").flex().flex_col().items_center().gap_2().py(px(34.0)).rounded(px(10.0)).border_1().border_dashed().border_color(c.border_strong).cursor_pointer()
+            let drop = div().id("import-drop").flex().flex_col().items_center().gap(SP_3).py(SECTION_GAP).rounded(px(10.0)).border_1().border_dashed().border_color(c.border_strong).cursor_pointer()
                 .hover(move |d| d.bg(c.hover))
                 .drag_over::<ExternalPaths>(move |d, _, _, _| d.border_color(c.accent).bg(alpha(c.accent, 0.06)))
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -226,13 +213,11 @@ impl Root {
                     }
                 }))
                 .on_click(cx.listener(|this, _, _, cx| this.pick_import(cx)))
-                .child(icon_tile(c.accent, IconName::FileDown, 34.0))
+                .child(div().mb(SP_1).text_color(c.muted).child(Icon::new(IconName::Download).size(px(22.0))))
                 .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Drop a .winfer file here"))
-                .child(div().flex().gap_1().text_size(px(11.5)).text_color(c.subtle).child("or").child(div().text_color(c.accent).child("choose one…")).child("· made with Export on this or another machine"));
-            let note = panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
-                .child(Icon::new(IconName::Lightbulb).size(px(15.0)).text_color(c.accent).flex_shrink_0())
-                .child(div().flex_1().min_w_0().child("An export is also a backup: make one before big changes and import it to go back. Importing never merges; it replaces."));
-            return body.child(drop).children(error.map(|e| result_banner(c, &e, None))).child(note);
+                .child(div().flex().gap(SP_2).text_size(T_SM).text_color(c.subtle).child("or").child(div().text_color(c.accent).child("choose a file")).child("· made with Export on this or another machine"));
+            return body.child(drop).children(error.map(|e| result_banner(c, &e, None)))
+                .child(foot("An export is also a backup: make one before big changes and import it to go back. Importing never merges; it replaces."));
         };
         let name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
         let has_secrets = manifest["hasSecrets"] == true;
@@ -250,32 +235,25 @@ impl Root {
         if let Ok(meta) = std::fs::metadata(&path) {
             facts.push(bytes_label(meta.len() as f64));
         }
-        let holds = |icon: IconName, text: &str, color: Hsla| div().flex().items_center().gap_1p5().px_2().h(px(24.0)).rounded_md().bg(c.app).text_size(px(11.5)).text_color(color).child(Icon::new(icon).size(px(12.0))).child(text.to_string());
-        let mut card = panel(c)
-            .child(div().flex().items_center().gap_3().px_3p5().py_3()
-                .child(icon_tile(c.accent, IconName::FileArchive, 34.0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().truncate().font_family(mono).text_size(T_MD).text_color(c.fg).child(name))
-                    .child(div().truncate().text_size(px(11.5)).text_color(c.subtle).child(facts.join(" · "))))
-                .child(button(c, "import-choose", Some(IconName::FolderOpen), "Change…", Look::Plain, true).on_click(cx.listener(|this, _, _, cx| this.pick_import(cx)))))
-            .child(div().flex().flex_wrap().gap_1p5().px_3p5().pb_3()
-                .child(holds(IconName::SlidersHorizontal, "Settings", c.muted))
-                .child(holds(IconName::Folder, "Workspaces", c.muted))
-                .child(holds(IconName::Puzzle, "Plugins", c.muted))
-                .child(holds(IconName::ChartColumn, "Usage history", c.muted))
-                .child(if has_secrets { holds(IconName::KeyRound, "Encrypted secrets", c.warning) } else { holds(IconName::KeyRound, "No secrets", c.subtle) }));
+        let holds = |text: &str, color: Hsla| div().flex().items_center().h(H_BTN_SM - SP_2).px(SP_3).rounded(R_SM).bg(c.hover).text_size(T_XS).text_color(color).child(text.to_string());
+        let chips = div().flex().flex_wrap().gap(SP_2)
+            .child(holds("Settings", c.muted))
+            .child(holds("Workspaces", c.muted))
+            .child(holds("Plugins", c.muted))
+            .child(holds("Usage history", c.muted))
+            .child(if has_secrets { holds("Encrypted secrets", c.warning) } else { holds("No secrets", c.subtle) });
+        let file = orow(c, Some(plain_icon(c.muted, IconName::FileArchive).into_any_element()), name, Some(facts.join(" · ").into()))
+            .extra(chips)
+            .right(button(c, "import-choose", None, "Change…", Look::Plain, true).on_click(cx.listener(|this, _, _, cx| this.pick_import(cx))));
+        let mut list = rows(c).child(file);
         if has_secrets {
-            card = card.child(div().flex().items_center().gap_3().px_3p5().py_3().border_t_1().border_color(c.border)
-                .child(icon_tile(c.warning, IconName::Lock, 28.0))
-                .child(small_label(c, "Passphrase for the secrets", "Leave empty to import everything except the secrets."))
-                .child(div().w(px(200.0)).child(Input::new(&import_pass))));
+            list = list.child(srow(c, "Passphrase for the secrets").desc("Leave empty to import everything except the secrets.").control(field(c, PASS_W).child(Input::new(&import_pass).appearance(false).text_size(T_SM))));
         }
-        let danger = div().flex().items_center().gap_3().px_3p5().py_3().rounded(px(10.0)).border_1().border_color(alpha(c.danger, 0.4)).bg(alpha(c.danger, 0.05))
-            .child(icon_tile(c.danger, IconName::TriangleAlert, 28.0))
-            .child(small_label(c, "Replace this machine's data", "Settings, workspaces, plugins and usage history here are replaced by the file's. winfer then restarts, which stops the agents in your panes."))
-            .child(button(c, "import-run", Some(IconName::RefreshCcw), "Import and restart", Look::DangerFill, true).on_click(cx.listener(|this, _, window, cx| this.run_import(window, cx))));
-        body = body.child(card).child(danger).children(error.map(|e| result_banner(c, &e, None)));
-        body
+        let replace = srow(c, "Replace this machine's data")
+            .desc("Settings, workspaces, plugins and usage history here are replaced by the file's. winfer then restarts, which stops the agents in your panes.")
+            .control(button(c, "import-run", None, "Import and restart", Look::DangerFill, true).on_click(cx.listener(|this, _, window, cx| this.run_import(window, cx))));
+        body.child(list.child(replace)).children(error.map(|e| result_banner(c, &e, None)))
+            .child(foot("Importing never merges; it replaces. Make an export first to be able to go back."))
     }
 
     pub(super) fn run_export(&mut self, cx: &mut Context<Self>) {

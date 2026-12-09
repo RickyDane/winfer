@@ -1,7 +1,7 @@
 //! Update checks and installs, the "What's new" dialog and Settings → Updates (port of
 //! `features/updates/updater.ts`, `WhatsNew.tsx` and the update footer of `SettingsModal.tsx`).
 
-use crate::theme::{T_LG, T_MD, T_SM, T_XS};
+use crate::theme::{T_MD, T_SM, T_XS};
 use super::commands::{Command, Toast, ToastKind};
 use super::*;
 use crate::backend;
@@ -295,6 +295,9 @@ fn install_phase(got: u64, total: u64) -> InstallPhase {
         InstallPhase::Downloading
     }
 }
+
+/// How wide the version column of the release notes is in Settings → Updates.
+const RELEASE_COL_W: f32 = 84.0;
 
 /// Animated 40px status tile for the Updates hero card:
 /// - Installing: circular progress ring (or orbiting arc) with floating Download / breathing Sparkles icon.
@@ -939,7 +942,8 @@ impl Root {
 
     /// Settings → Updates: the status with its action, the release channel and the release notes.
     pub(super) fn page_updates(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        use super::settings_kit::{alpha, badge, icon_tile, panel, radio, section};
+        use super::settings_kit::{SECTION_GAP, alpha, badge, card, card_grid, page_col, picked, plain_icon, radio, sect};
+        use crate::theme::{H_BTN, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7};
         let u = &self.updates;
         let (channel, checking, version, status_seq) = (u.channel, u.checking, u.version.clone(), u.status_seq);
         let available = u.available.clone();
@@ -949,11 +953,11 @@ impl Root {
         let checked_at = u.checked_at;
         let mono = crate::fonts::mono(cx);
         let button = |id: &'static str, icon_el: AnyElement, label: String, primary: bool, disabled: bool| {
-            div().id(id).h(px(32.0)).flex().items_center().justify_center().gap_1p5().rounded_md().px_3().text_size(px(12.5)).flex_shrink_0()
+            div().id(id).h(H_BTN).flex().items_center().justify_center().gap(SP_3).rounded(R_SM).px(SP_5).text_size(T_SM).flex_shrink_0()
                 .when(!disabled, |d| d.cursor_pointer())
                 .when(disabled, |d| d.opacity(0.65))
                 .when(primary, |d| d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).when(!disabled, |d| d.hover(|d| d.opacity(0.9))))
-                .when(!primary, |d| d.border_1().border_color(c.edge).bg(c.raised).text_color(c.fg).when(!disabled, |d| d.hover(move |d| d.bg(c.hover))))
+                .when(!primary, |d| d.border_1().border_color(c.border_strong).text_color(c.fg).when(!disabled, |d| d.hover(move |d| d.bg(c.hover))))
                 .child(icon_el)
                 .child(label)
         };
@@ -993,20 +997,30 @@ impl Root {
         };
         let action = match (&available, progress) {
             (Some(_), Some(_)) => None,
-            (Some(_), None) => Some(button("update-install", Icon::new(IconName::Download).size(px(13.0)).into_any_element(), "Install and restart".into(), true, false).on_click(cx.listener(|this, _, _, cx| this.install_update(cx))).into_any_element()),
+            (Some(_), None) => Some(button("update-install", Icon::new(IconName::Download).size(ICON_XS).into_any_element(), "Install and restart".into(), true, false).on_click(cx.listener(|this, _, _, cx| this.install_update(cx))).into_any_element()),
             (None, _) => {
                 let icon_el: AnyElement = if checking {
-                    spinning_icon(IconName::RefreshCw, 13.0, None, "update-check-btn-spin").into_any_element()
+                    spinning_icon(IconName::RefreshCw, 12.0, None, "update-check-btn-spin").into_any_element()
                 } else {
-                    Icon::new(IconName::RefreshCw).size(px(13.0)).into_any_element()
+                    Icon::new(IconName::RefreshCw).size(ICON_XS).into_any_element()
                 };
                 Some(button("update-check", icon_el, if checking { "Checking…".into() } else { "Check now".into() }, false, checking).on_click(cx.listener(|this, _, _, cx| this.check_updates(false, cx))).into_any_element())
             }
         };
-        let top = div().flex().items_center().gap_3p5()
+        // When it's up to date the version is the headline and when it was checked the line under it.
+        let resting = available.is_none() && error.is_none() && !checking;
+        let checked_label = match checked_at {
+            Some(at) => match super::dialogs::relative_time(at).as_str() {
+                "now" => "Checked just now".to_string(),
+                ago => format!("Checked {ago} ago"),
+            },
+            None => "Not checked since winfer started".to_string(),
+        };
+        let (title, subtitle) = if resting { (subtitle, checked_label.clone()) } else { (title, subtitle) };
+        let top = div().flex().items_center().gap(SP_6)
             .child(update_hero_tile(tint, checking, progress, icon, status_seq))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().text_size(T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title))
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().truncate().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title))
                 .child(div().truncate().text_size(T_SM).text_color(if error.is_some() && !checking { c.danger } else { c.muted }).child(subtitle)))
             .children(action);
         let bar = progress.map(|(got, total)| {
@@ -1018,67 +1032,60 @@ impl Root {
                 InstallPhase::Finalizing => "Verifying & installing…".to_string(),
             };
             let status_el: AnyElement = if phase != InstallPhase::Downloading {
-                div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).child(status_text)
+                div().flex_shrink_0().font_family(mono.clone()).text_size(T_XS).text_color(c.muted).child(status_text)
                     .with_animation("update-bar-status-pulse", Animation::new(Duration::from_millis(1400)).repeat().with_max_fps(30.0), |d, t| d.opacity(0.6 + 0.4 * breathe(t)))
                     .into_any_element()
             } else {
-                div().flex_shrink_0().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).child(status_text).into_any_element()
+                div().flex_shrink_0().font_family(mono.clone()).text_size(T_XS).text_color(c.muted).child(status_text).into_any_element()
             };
-            div().flex().items_center().gap_3()
+            div().flex().items_center().gap(SP_6)
                 .child(div().flex_1().child(update_progress_bar(c, got, total)))
                 .child(status_el)
         });
-        let fact = |icon: IconName, text: String, color: Hsla| div().flex().items_center().gap_1p5().text_color(color).child(Icon::new(icon).size(px(12.0))).child(text);
-        let checked_fact: AnyElement = match (checking, checked_at) {
-            (true, _) => div().flex().items_center().gap_1p5().text_color(c.accent)
-                .child(Icon::new(IconName::Clock).size(px(12.0)))
+        let fact = |icon: IconName, text: String, color: Hsla| div().flex().items_center().gap(SP_3).text_color(color).child(Icon::new(icon).size(ICON_XS)).child(text);
+        let checked_fact: Option<AnyElement> = match (checking, resting) {
+            (true, _) => Some(div().flex().items_center().gap(SP_3).text_color(c.accent)
+                .child(Icon::new(IconName::Clock).size(ICON_XS))
                 .child("Checking…")
                 .with_animation("update-meta-checking", Animation::new(Duration::from_millis(1400)).repeat().with_max_fps(30.0), |d, t| d.opacity(0.55 + 0.45 * breathe(t)))
-                .into_any_element(),
-            (false, Some(at)) => {
-                let label = match super::dialogs::relative_time(at).as_str() {
-                    "now" => "Checked just now".to_string(),
-                    ago => format!("Checked {ago} ago"),
-                };
-                fact(IconName::Clock, label, c.subtle).into_any_element()
-            }
-            (false, None) => fact(IconName::Clock, "Not checked since winfer started".to_string(), c.subtle).into_any_element(),
+                .into_any_element()),
+            (false, true) => None,
+            (false, false) => Some(fact(IconName::Clock, checked_label, c.subtle).into_any_element()),
         };
-        let meta = div().flex().flex_wrap().items_center().gap_x_4().gap_y_1().pt_3().border_t_1().border_color(c.border).text_size(px(11.5))
-            .child(checked_fact)
+        let meta = div().flex().flex_wrap().items_center().gap_x(SP_7).gap_y(SP_2).text_size(T_XS)
+            .children(checked_fact)
             .when(!cfg!(debug_assertions), |d| d.child(fact(IconName::RefreshCcw, "winfer checks every 6 hours".into(), c.subtle)))
             .when(available.is_some(), |d| d.child(fact(IconName::TriangleAlert, "Restarting stops the agents in your panes".into(), c.warning)));
-        let hero = panel(c).relative().overflow_hidden().gap_3().p_4()
-            .when(available.is_some(), |d| d.border_color(alpha(c.accent, 0.6)).bg(alpha(c.accent, 0.05)))
-            .when(checking && available.is_none(), |d| d.border_color(alpha(c.accent, 0.4)).bg(alpha(c.accent, 0.03)))
+        // A faint accent strip while an update waits or runs; no box at rest.
+        let hero = div().relative().overflow_hidden().flex().flex_col().gap(SP_5).rounded(R_MD).mt(SECTION_GAP)
+            .when(available.is_some() || checking, |d| d.p(SP_6).bg(alpha(c.accent, 0.06)))
             .when(active, |d| d.child(update_hero_sweep(c.accent, progress.is_some())))
             .child(top)
             .children(bar)
             .child(meta);
 
-        let choice = |id: &'static str, target: Channel, icon: IconName, tint: Hsla, title: &'static str, preview: bool, text: &'static str| {
+        let choice = |id: &'static str, target: Channel, icon: IconName, title: &'static str, preview: bool, text: &'static str| {
             let on = channel == target;
-            div().id(id).flex_1().min_w_0().flex().items_start().gap_3().p_3().rounded(px(10.0)).border_1().cursor_pointer()
-                .border_color(if on { c.accent } else { c.edge }).bg(c.panel)
-                .when(on, |d| d.border_2())
+            let base = card(c).flex_row().items_center().gap(SP_6).px(SP_7).py(SP_6);
+            if on { picked(c, base) } else { base }.id(id).cursor_pointer()
                 .when(!on, |d| d.hover(move |d| d.bg(c.hover)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.updates.channel != target {
                         this.set_update_channel(target, cx);
                     }
                 }))
-                .child(icon_tile(tint, icon, 30.0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().flex().items_center().gap_2().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title).when(preview, |d| d.child(badge(c.accent, "preview"))))
-                    .child(div().text_size(T_SM).text_color(c.subtle).child(text)))
+                .child(plain_icon(if on { c.fg } else { c.muted }, icon))
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().flex().items_center().gap(SP_4).text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title).when(preview, |d| d.child(badge(c.accent, "preview"))))
+                    .child(div().text_size(T_SM).text_color(c.muted).child(text)))
                 .child(radio(c, on))
         };
-        let channels = div().flex().gap_3()
-            .child(choice("channel-stable", Channel::Stable, IconName::ShieldCheck, c.success, "Stable", false, "Tested releases."))
-            .child(choice("channel-nebula", Channel::Nebula, IconName::Sparkles, c.accent, "Nebula", true, "Every change as soon as it lands. Newest features, rougher edges."));
+        let channels = card_grid(2, SP_5)
+            .child(choice("channel-stable", Channel::Stable, IconName::ShieldCheck, "Stable", false, "Tested releases."))
+            .child(choice("channel-nebula", Channel::Nebula, IconName::Sparkles, "Nebula", true, "Every change as soon as it lands. Newest features, rougher edges."));
         let leaving_nebula = (channel == Channel::Stable && version.contains('-')).then(|| {
-            div().flex().items_start().gap_2p5().px_3().py_2p5().rounded(px(9.0)).border_1().border_color(c.edge).bg(c.panel).text_size(T_SM).text_color(c.muted)
-                .child(Icon::new(IconName::Info).size(px(14.0)).text_color(c.accent).flex_shrink_0())
+            div().flex().items_start().gap(SP_3).text_size(T_XS).text_color(c.subtle)
+                .child(div().mt(SP_1).child(Icon::new(IconName::Info).size(ICON_XS)))
                 .child(div().flex_1().min_w_0().child(format!("This is a Nebula build ({version}). Stable releases are older, so winfer stays on it until the next stable release, then moves over on its own.")))
         });
 
@@ -1087,25 +1094,28 @@ impl Root {
             (_, Some((v, r))) if changes(r) > 0 => (format!("What's new in {v}"), (r.len() > 1).then(|| format!("{} releases since your last version", r.len())), r.clone()),
             _ => (String::new(), None, Vec::new()),
         };
+        // Each release: its version in a narrow column, its changes beside it.
         let notes_list = (!notes.is_empty()).then(|| {
-            let mut list = panel(c).overflow_hidden();
-            for (i, r) in notes.iter().filter(|r| !r.changes.is_empty()).enumerate() {
-                let mut block = div().flex().flex_col().gap_1p5().px_4().py_3().when(i > 0, |d| d.border_t_1().border_color(c.border))
-                    .child(div().font_family(mono.clone()).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(r.version.clone()));
+            let mut list = div().flex().flex_col().gap(SP_6);
+            for r in notes.iter().filter(|r| !r.changes.is_empty()) {
+                let mut changes = div().flex_1().min_w_0().flex().flex_col().gap(SP_2);
                 for change in &r.changes {
-                    block = block.child(change_row(c, change, 12.5));
+                    changes = changes.child(change_row(c, change, 12.5));
                 }
-                list = list.child(block);
+                list = list.child(div().flex().items_start().gap(SP_6)
+                    .child(div().w(px(RELEASE_COL_W)).flex_shrink_0().pt(SP_1).font_family(mono.clone()).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(r.version.clone()))
+                    .child(changes));
             }
             list
         });
 
-        div().flex().flex_col().gap_4()
+        page_col()
             .child(hero)
-            .child(section(c, "Release channel", None))
-            .child(channels)
-            .children(leaving_nebula)
-            .when_some(notes_list, |d, list| d.child(section(c, &notes_title, notes_note)).child(list))
+            .child(sect(c, "Release channel").child(channels).children(leaving_nebula))
+            .when_some(notes_list, |d, list| {
+                let s = sect(c, &notes_title);
+                d.child(match notes_note { Some(n) => s.hint(n), None => s }.child(list))
+            })
     }
 }
 
