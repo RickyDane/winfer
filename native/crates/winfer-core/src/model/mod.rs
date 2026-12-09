@@ -1502,7 +1502,7 @@ impl AppState {
     /// Overview's in every view). `narrow`: the tile area is narrower than a group of four needs.
     pub fn shown_layout(&self, narrow: bool) -> Option<LayoutNode> {
         if let Some(g) = self.group_view() {
-            return crate::groups::group_layout(&g.members, narrow);
+            return g.layout(narrow);
         }
         self.overview.layout.clone()
     }
@@ -1575,11 +1575,16 @@ impl AppState {
         if ids.len() == current.len() && ids.iter().all(|id| current.contains(id)) {
             return;
         }
-        let added = ids.iter().any(|id| !current.contains(id));
-        self.overview.layout = if added {
-            build_preset(PRESETS[self.overview.preset_index], ids)
-        } else {
-            current.iter().filter(|id| !ids.contains(id)).fold(self.overview.layout.clone(), |tree, id| remove_leaf(tree.as_ref(), id))
+        // Gone tiles leave (the others keep their place and size).
+        let kept = current.iter().filter(|id| !ids.contains(id)).fold(self.overview.layout.clone(), |tree, id| remove_leaf(tree.as_ref(), id));
+        let added: Vec<&String> = ids.iter().filter(|id| !current.contains(id)).collect();
+        let preset = PRESETS[self.overview.preset_index.min(PRESETS.len() - 1)];
+        self.overview.layout = match kept {
+            // Nothing arranged yet (still the preset's tiling): re-tile with the preset.
+            None => build_preset(preset, ids),
+            Some(tree) if !added.is_empty() && crate::layout::is_preset_of(&tree, preset) => build_preset(preset, ids),
+            // Arranged by the user: new tiles go in without moving the others.
+            Some(tree) => Some(added.iter().fold(tree, |tree, id| crate::layout::add_tile(Some(&tree), id))),
         };
         if self.overview.zoomed_pane_id.as_ref().is_some_and(|z| !ids.contains(z)) {
             self.overview.zoomed_pane_id = None;
@@ -2170,6 +2175,33 @@ mod tests {
 
         assert!(back.fold_back(&sub));
         assert!(back.popped_out_panes.is_empty());
+    }
+
+    #[test]
+    fn an_arranged_overview_keeps_its_layout_and_both_layouts_survive_a_restart() {
+        use crate::layout::{DropSide, move_pane, path_to};
+        let mut s = AppState::new();
+        s.hydrate(serde_json::json!({ "workspaces": [Workspace { id: "w".into(), ..Default::default() }], "ui": {} }));
+        let ids = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        s.sync_overview_ids(&ids(&["thread:a", "thread:b"]));
+        // Untouched: a new tile re-tiles with the preset.
+        s.sync_overview_ids(&ids(&["thread:a", "thread:b", "thread:s"]));
+        assert!(crate::layout::is_preset_of(s.overview.layout.as_ref().unwrap(), PRESETS[s.overview.preset_index]));
+        // Arranged: b under a, s beside them.
+        let arranged = move_pane(s.overview.layout.as_ref().unwrap(), "thread:b", "thread:a", DropSide::Bottom);
+        s.overview.layout = Some(arranged.clone());
+        s.sync_overview_ids(&ids(&["thread:a", "thread:b", "thread:s", "thread:c"]));
+        let tree = s.overview.layout.clone().unwrap();
+        assert_eq!(crate::layout::remove_leaf(Some(&tree), "thread:c"), Some(arranged), "the others stay where they were");
+        // A group arranged top/bottom.
+        let g = s.thread_groups.join("thread:b", "thread:a").unwrap();
+        assert!(s.thread_groups.move_member("thread:b", "thread:a", DropSide::Bottom, false));
+        let mut back = AppState::new();
+        back.hydrate(s.snapshot());
+        assert_eq!(back.overview.layout, s.overview.layout);
+        assert_eq!(back.thread_groups, s.thread_groups);
+        let shown = back.thread_groups.get(&g).unwrap().layout(false).unwrap();
+        assert_eq!(path_to(&shown, "thread:b"), Some(vec![1]));
     }
 
     #[test]

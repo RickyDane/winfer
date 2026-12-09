@@ -239,6 +239,7 @@ impl Root {
     pub(super) fn show_tile_on_overview(&mut self, tile: &str, beside: Option<&Beside>, cx: &mut Context<Self>) {
         let tile = tile.to_string();
         let beside = beside.cloned();
+        let narrow = self.narrow_tiles();
         self.update_state(cx, |s| {
             let group = s.group_view().map(|g| g.id.clone());
             if s.view() != View::Overview {
@@ -246,7 +247,7 @@ impl Root {
             }
             match (group, &beside) {
                 (Some(g), Some(b)) if s.thread_groups.get(&g).is_some_and(|g| g.members.contains(&b.tile)) && s.thread_groups.check(&tile, &b.tile).is_ok() => {
-                    let _ = s.thread_groups.join(&tile, &b.tile);
+                    let _ = s.thread_groups.join_beside(&tile, &b.tile, b.dir, narrow);
                 }
                 (Some(_), _) => s.active_group = None,
                 _ => {}

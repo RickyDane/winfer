@@ -233,6 +233,49 @@ pub enum DropSide {
     Center,
 }
 
+/// Each leaf's share of the whole area: (id, width, height), both 0..1.
+pub fn leaf_shares(root: &LayoutNode) -> Vec<(String, f64, f64)> {
+    fn visit(node: &LayoutNode, w: f64, h: f64, out: &mut Vec<(String, f64, f64)>) {
+        match node {
+            Leaf { pane_id } => out.push((pane_id.clone(), w, h)),
+            Split { dir, sizes, children } => {
+                for (c, size) in children.iter().zip(sizes) {
+                    match dir {
+                        SplitDir::Row => visit(c, w * size, h, out),
+                        SplitDir::Col => visit(c, w, h * size, out),
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, 1.0, 1.0, &mut out);
+    out
+}
+
+/// The tile area's usual shape (wider than tall), to tell a tile's longer side.
+const AREA_ASPECT: f64 = 1.6;
+
+/// Adds a tile to a layout the user arranged, without rearranging it: the largest tile splits in
+/// two along its longer side (the first one wins a tie).
+pub fn add_tile(root: Option<&LayoutNode>, id: &str) -> LayoutNode {
+    let Some(root) = root else { return leaf(id) };
+    let shares = leaf_shares(root);
+    let Some((target, w, h)) = shares.iter().fold(None::<&(String, f64, f64)>, |best, s| match best {
+        Some(b) if b.1 * b.2 >= s.1 * s.2 - 1e-9 => Some(b),
+        _ => Some(s),
+    }) else {
+        return root.clone();
+    };
+    let side = if w * AREA_ASPECT >= *h { DropSide::Right } else { DropSide::Bottom };
+    insert_beside(root, id, target, side)
+}
+
+/// Whether `root` is what `preset` builds for its own tiles: the user hasn't arranged it.
+pub fn is_preset_of(root: &LayoutNode, preset: Preset) -> bool {
+    build_preset(preset, &leaves(root)).as_ref() == Some(root)
+}
+
 /// The drop zone under the pointer: the edge of the target pane it is nearest to (`x`/`y` are the
 /// pointer's position across the pane, 0..1). Top/bottom stack the dropped pane above or below,
 /// left/right put it beside. `stacked` panes (a single column) only take top/bottom.
@@ -264,6 +307,17 @@ pub fn move_pane(root: &LayoutNode, id: &str, target: &str, side: DropSide) -> L
         return swap_leaves(root, id, target);
     }
     let Some(without) = remove_leaf(Some(root), id) else { return root.clone() };
+    insert_beside(&without, id, target, side)
+}
+
+/// Puts a new leaf `id` next to `target` on `side` (top/bottom: above or below it, left/right:
+/// beside it), taking half of the target's room. Joining a split that already runs in that
+/// direction adds a sibling instead of nesting. A missing target leaves `root` as it is.
+pub fn insert_beside(root: &LayoutNode, id: &str, target: &str, side: DropSide) -> LayoutNode {
+    if side == DropSide::Center || !leaves(root).iter().any(|l| l == target) || leaves(root).iter().any(|l| l == id) {
+        return root.clone();
+    }
+    let without = root.clone();
     let want = if matches!(side, DropSide::Left | DropSide::Right) { SplitDir::Row } else { SplitDir::Col };
     let before = matches!(side, DropSide::Left | DropSide::Top);
 
@@ -385,6 +439,61 @@ mod tests {
         assert_eq!(children, &[leaf("b"), leaf("a")]);
         // Dropping onto itself changes nothing.
         assert_eq!(move_pane(&tree, "a", "a", DropSide::Top), tree);
+    }
+
+    #[test]
+    fn drops_on_all_four_edges_at_any_depth() {
+        // a | (b / c): drop d on each edge of the nested c.
+        let tree = split(SplitDir::Row, vec![leaf("a"), split(SplitDir::Col, vec![leaf("b"), leaf("c")], None)], None);
+        let with_d = add_tile(Some(&tree), "d");
+        for (side, dir, first) in [
+            (DropSide::Left, SplitDir::Row, "d"),
+            (DropSide::Right, SplitDir::Row, "c"),
+            (DropSide::Top, SplitDir::Col, "d"),
+            (DropSide::Bottom, SplitDir::Col, "c"),
+        ] {
+            let moved = move_pane(&with_d, "d", "c", side);
+            let mut ids = leaves(&moved);
+            ids.sort();
+            assert_eq!(ids, ["a", "b", "c", "d"], "{side:?}: nothing lost or doubled");
+            // c and d end up side by side in the split of the wanted direction, in the right order.
+            let path = path_to(&moved, "c").unwrap();
+            let parent = node_at(&moved, &path[..path.len() - 1]);
+            let Split { dir: got, children, .. } = parent else { panic!("{side:?}") };
+            assert_eq!(*got, dir, "{side:?}");
+            let order: Vec<String> = children.iter().filter_map(|c| match c { Leaf { pane_id } if pane_id == "c" || pane_id == "d" => Some(pane_id.clone()), _ => None }).collect();
+            assert_eq!(order[0], first, "{side:?}");
+        }
+        // A column dropped beside a row tile nests a row in it, and back: any nesting works.
+        let deep = move_pane(&move_pane(&with_d, "d", "b", DropSide::Right), "a", "d", DropSide::Bottom);
+        assert_eq!(leaves(&deep).len(), 4);
+        let d = path_to(&deep, "d").unwrap();
+        assert!(d.len() >= 3, "nested three deep: {deep:?}");
+    }
+
+    #[test]
+    fn a_new_tile_splits_the_largest_one_along_its_longer_side() {
+        // a takes 70% of the (landscape) width: it splits left/right, being wider than tall.
+        let tree = split(SplitDir::Row, vec![leaf("a"), leaf("b")], Some(vec![0.7, 0.3]));
+        let added = add_tile(Some(&tree), "n");
+        assert_eq!(leaves(&added), ["a", "n", "b"]);
+        let Split { sizes, .. } = &added else { panic!() };
+        assert!((sizes[0] - 0.35).abs() < 1e-9 && (sizes[2] - 0.3).abs() < 1e-9, "b keeps its size: {sizes:?}");
+        // A tall tile splits top/bottom.
+        let narrow = split(SplitDir::Row, vec![leaf("a"), leaf("b"), leaf("c"), leaf("d")], None);
+        let added = add_tile(Some(&narrow), "n");
+        let path = path_to(&added, "n").unwrap();
+        assert!(matches!(node_at(&added, &path[..path.len() - 1]), Split { dir: SplitDir::Col, .. }));
+        assert_eq!(add_tile(None, "n"), leaf("n"));
+    }
+
+    #[test]
+    fn an_arranged_layout_is_not_a_preset() {
+        let ids: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let grid = build_preset(Preset::Grid, &ids).unwrap();
+        assert!(is_preset_of(&grid, Preset::Grid));
+        assert!(!is_preset_of(&move_pane(&grid, "c", "a", DropSide::Left), Preset::Grid));
+        assert!(!is_preset_of(&set_sizes_at(&grid, &[], &[0.7, 0.3]), Preset::Grid));
     }
 
     #[test]
