@@ -2347,7 +2347,11 @@ impl Render for Root {
                 Ok(other) if other.starts_with("demo-settings:") => {
                     self.demo_usage(cx);
                     self.usage.popover = None;
-                    let page: &'static str = Box::leak(other["demo-settings:".len()..].to_string().into_boxed_str());
+                    let (page, tab) = other["demo-settings:".len()..].split_once(':').unwrap_or((&other["demo-settings:".len()..], ""));
+                    let page: &'static str = Box::leak(page.to_string().into_boxed_str());
+                    if page == "usage" && !tab.is_empty() {
+                        self.dev_usage_tab(tab, cx);
+                    }
                     self.execute(Command::Settings(Some(page.into())), window, cx);
                 }
                 Ok(other) if other.starts_with("code-tab:") => {

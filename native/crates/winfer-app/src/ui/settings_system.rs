@@ -1,11 +1,10 @@
 //! Settings → Backup & transfer and Diagnostics, in tabs (mockups/settings-overhaul/data.html and
 //! diagnostics.html): Export / Import, and Overview / Logs / Crashes.
 
-use crate::theme::{H_BTN, H_BTN_SM, ICON_SM, ICON_XS, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XL, T_XS};
-use super::settings_kit::{PageTab, SECTION_GAP, alpha, badge, banner, empty_state, field, icon_tile, meter, orow, page_col, panel, plain_icon, rows, section, sect, small_label, srow, tab_count, tab_dot};
+use crate::theme::{H_BTN, H_BTN_SM, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XL, T_XS};
+use super::settings_kit::{PageTab, SECTION_GAP, alpha, badge, banner, empty_full, field, orow, page_col, plain_icon, rows, sect, srow, tab_count, tab_dot};
 use super::*;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::tooltip::Tooltip;
 use serde_json::{Value, json};
 use winfer_backend::{diagnostics, transfer};
 
@@ -115,6 +114,9 @@ fn minidumps(dir: &str) -> Vec<Value> {
     dumps.sort_by_key(|d| std::cmp::Reverse(d.2));
     dumps.into_iter().map(|(name, bytes, modified)| json!({ "name": name, "bytes": bytes, "modified": modified })).collect()
 }
+
+/// How tall the memory chart is.
+const CHART_H: Pixels = px(72.0);
 
 /// How wide a passphrase field is.
 const PASS_W: f32 = 160.0;
@@ -396,14 +398,14 @@ impl Root {
             self.load_diagnostics(cx);
         }
         let Some(info) = self.settings.as_ref().unwrap().diagnostics.clone() else {
-            return div().child(empty_state(c, IconName::Activity, "Loading…"));
+            return page_col().child(div().mt(SECTION_GAP).child(empty_full(c, IconName::LoaderCircle, None, "Reading memory and logs…", None)));
         };
         let body = match self.page_tab("diagnostics", "overview") {
             "logs" => self.diagnostics_logs(&info, c, cx),
             "crashes" => self.diagnostics_crashes(&info, c, cx),
             _ => self.diagnostics_overview(&info, c, cx),
         };
-        body.pt_3()
+        page_col().child(body)
     }
 
     fn diagnostics_overview(&mut self, info: &Value, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -423,61 +425,47 @@ impl Root {
         let copy_text = format!("{summary}\n\ncrash log tail:\n{}", if crash.is_empty() { "(empty)" } else { &crash });
 
         let unclean = (info["previousUnexpectedExit"] == true).then(|| {
-            div().flex().items_start().gap_2p5().px_3p5().py_3().rounded(px(10.0)).bg(alpha(c.warning, 0.12))
-                .child(Icon::new(IconName::TriangleAlert).size(px(16.0)).text_color(c.warning).mt(px(1.0)))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
+            div().flex().items_start().gap(SP_5).px(SP_6).py(SP_5).rounded(R_MD).bg(alpha(c.warning, 0.08))
+                .child(div().mt(SP_1).text_color(c.warning).child(Icon::new(IconName::TriangleAlert).size(ICON_SM)))
+                .child(div().flex_1().min_w_0().flex().flex_col()
                     .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.warning).child("The last run didn't exit cleanly"))
                     .child(div().text_size(T_SM).text_color(c.muted).child("Probably a crash or an out-of-memory kill. Its last memory samples are at the end of winfer.log; export a report and attach it to a bug.")))
                 .when(!crash.is_empty(), |d| d.child(button(c, "diag-see-crash", None, "See crash", Look::Plain, true).on_click(cx.listener(|this, _, _, cx| this.set_page_tab("diagnostics", "crashes", cx)))))
         });
 
-        let unit_tile = |label: &str, icon: IconName, value: String, unit: &str, detail: String| {
-            panel(c).flex_1().min_w_0().gap_1().px_3p5().py_3()
-                .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle).child(Icon::new(icon).size(px(12.0))).child(label.to_string()))
-                .child(div().flex().items_baseline().gap_1()
+        // Four figures in a row, hairlines between them.
+        let stat = |first: bool, label: &str, value: String, unit: &str, detail: String| {
+            div().flex_1().min_w_0().flex().flex_col().gap(SP_1).when(!first, |d| d.pl(SP_7 + SP_3).border_l_1().border_color(c.border))
+                .child(div().text_size(T_XS).text_color(c.subtle).child(label.to_string()))
+                .child(div().flex().items_baseline().gap(SP_2)
                     .child(div().text_size(T_XL).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(value))
                     .child(div().text_size(T_SM).text_color(c.subtle).child(unit.to_string())))
-                .child(div().truncate().text_size(px(11.5)).text_color(c.subtle).child(detail))
+                .child(div().truncate().text_size(T_XS).text_color(c.subtle).child(detail))
         };
         let (avail, total) = (mem("systemAvailableBytes"), mem("systemTotalBytes"));
-        let free_tile = panel(c).flex_1().min_w_0().gap_1().px_3p5().py_3()
-            .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle).child(Icon::new(IconName::Cpu).size(px(12.0))).child("System free"))
-            .child(div().flex().items_baseline().gap_1()
-                .child(div().text_size(T_XL).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(gb(avail)))
-                .child(div().text_size(T_SM).text_color(c.subtle).child(format!("of {:.0} GB", total / 1073741824.0))))
-            .child(div().pt_1().child(meter(c, if total > 0.0 { (avail / total) as f32 } else { 0.0 }, c.success, 5.0)));
         let peak_bytes = num("sessionPeakRssBytes").max(mem("rssBytes"));
-        let tiles = div().flex().gap_2p5()
-            .child(unit_tile("winfer now", IconName::MemoryStick, mbs(mem("rssBytes")), "MB", "resident memory".into()))
-            .child(unit_tile("Session peak", IconName::TrendingUp, mbs(peak_bytes), "MB", "since winfer started".into()))
-            .child(free_tile)
-            .child(unit_tile("Terminals", IconName::SquareTerminal, format!("{}", num("ptySessions")), "panes", format!("{} scrollback", bytes_label(num("scrollbackBytes")))));
+        let stats = div().flex().gap(SP_7 + SP_3)
+            .child(stat(true, "System free", gb(avail), "GB", format!("of {:.0} GB", total / 1073741824.0)))
+            .child(stat(false, "winfer now", mbs(mem("rssBytes")), "MB", "resident memory".into()))
+            .child(stat(false, "Session peak", mbs(peak_bytes), "MB", "since winfer started".into()))
+            .child(stat(false, "Terminals", format!("{}", num("ptySessions")), "panes", format!("{} scrollback", bytes_label(num("scrollbackBytes")))));
 
         let recent: Vec<String> = info["recentMemory"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let values = sample_values(&recent);
         let peak = (peak_bytes / 1048576.0) as f32;
         let chart = memory_chart(c, mono.clone(), values, peak);
-
-        let facts = div().flex().items_center().gap_4().px_3p5().py_2p5().rounded(px(10.0)).border_1().border_color(c.edge).bg(c.panel).text_size(T_SM).text_color(c.muted)
-            .child(div().flex().items_center().gap_1p5().child(Icon::new(IconName::Tag).size(px(13.0)).text_color(c.subtle)).child("winfer").child(div().font_family(mono.clone()).text_color(c.fg).child(info["version"].as_str().unwrap_or_default().to_string())))
-            .child(div().flex().items_center().gap_1p5().child(Icon::new(IconName::Monitor).size(px(13.0)).text_color(c.subtle)).child(format!("{} · {}", os_name(info["os"].as_str().unwrap_or_default()), info["arch"].as_str().unwrap_or_default())))
-            .child(div().flex().items_center().gap_1p5().child(Icon::new(IconName::Clock).size(px(13.0)).text_color(c.subtle)).child(format!("up {}", uptime(num("uptimeSecs")))))
+        let facts = div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(c.subtle)
+            .child("winfer").child(div().font_family(mono.clone()).child(info["version"].as_str().unwrap_or_default().to_string()))
+            .child("·").child(format!("{} · {}", os_name(info["os"].as_str().unwrap_or_default()), info["arch"].as_str().unwrap_or_default()))
+            .child("·").child(format!("up {}", uptime(num("uptimeSecs"))))
             .child(div().flex_1())
-            .child(div().flex().items_center().gap_1p5().text_color(c.subtle).child(Icon::new(IconName::RefreshCw).size(px(12.0))).child("live, every 5 s"));
+            .child("live, every 5 s");
 
-        let action = |id: &'static str, icon: IconName, title: &str, sub: &str| {
-            div().id(id).flex_1().min_w_0().flex().items_center().gap_3().px_3p5().py_3().rounded(px(10.0)).border_1().border_color(c.edge).bg(c.panel).cursor_pointer()
-                .hover(move |d| d.bg(c.hover))
-                .child(icon_tile(c.accent, icon, 30.0))
-                .child(small_label(c, title.to_string(), sub.to_string()))
-                .child(Icon::new(IconName::ChevronRight).size(px(14.0)).text_color(c.subtle))
-        };
-        let report = div().flex().gap_2p5()
-            .child(action("diag-copy", IconName::Copy, "Copy summary", "Version, memory and the crash-log tail, to paste into a bug report").on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                this.toast("Diagnostics summary copied", cx);
-            })))
-            .child(action("diag-export", IconName::FileArchive, "Export report…", "A zip with the summary, both logs and the memory timeline").on_click(cx.listener(|this, _, _, cx| this.export_diagnostics(cx))));
+        let copy = button(c, "diag-copy", Some(IconName::Copy), "Copy", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+            this.toast("Diagnostics summary copied", cx);
+        }));
+        let export = button(c, "diag-export", None, "Export…", Look::Plain, true).on_click(cx.listener(|this, _, _, cx| this.export_diagnostics(cx)));
         let result = self.settings.as_ref().and_then(|s| s.diagnostics_result.clone()).map(|r| {
             let actions = r.as_ref().ok().map(|path| {
                 let path = path.clone();
@@ -486,42 +474,37 @@ impl Root {
             let shown = r.map(|p| format!("Exported to {p}")).map_err(|e| format!("Export failed: {e}"));
             result_banner(c, &shown, actions)
         });
-        div().flex().flex_col().gap_4()
-            .children(unclean)
-            .child(tiles)
-            .child(chart)
-            .child(facts)
-            .child(section(c, "Report a problem", Some("no settings, chats or secrets are included".into())))
-            .child(report)
-            .children(result)
-            .child(section(c, "Usage data", Some("anonymous".into())))
-            .child(self.usage_data_card(c, cx))
+        div().flex().flex_col()
+            .child(div().mt(SECTION_GAP).flex().flex_col().gap(SP_7).children(unclean).child(stats)
+                .child(div().flex().flex_col().gap(SP_3).pt(SP_6).border_t_1().border_color(c.border).child(chart).child(facts)))
+            .child(sect(c, "Report a problem").hint("No settings, chats or secrets are included.")
+                .child(rows(c)
+                    .child(srow(c, "Copy summary").desc("Version, memory and the crash-log tail, to paste into a bug report.").control(copy))
+                    .child(srow(c, "Export report…").desc("A zip with the summary, both logs and the memory timeline.").control(export)))
+                .children(result))
+            .child(sect(c, "Usage data").child(rows(c).child(self.usage_data_row(c, cx))))
     }
 
     /// Opt-out for the anonymous usage data (telemetry.rs).
-    fn usage_data_card(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
+    fn usage_data_row(&mut self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let available = crate::telemetry::available();
         let on = available && crate::telemetry::enabled();
         let sub = if available { "Helps improve winfer. Never your prompts, code or files." } else { "This build doesn't send usage data." };
-        let info = div().id("usage-data-info").size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded_md().cursor_pointer()
-            .text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg))
-            .tooltip(|window, cx| Tooltip::new("What's collected").build(window, cx))
+        let info = div().id("usage-data-info").text_color(c.accent).cursor_pointer().hover(|d| d.underline())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.usage_info_open = true;
                 cx.notify();
             }))
-            .child(Icon::new(IconName::Info).size(px(15.0)));
-        let card = panel(c).flex_row().items_center().gap_3().px_3p5().py_3()
-            .child(icon_tile(c.muted, IconName::ChartColumn, 28.0))
-            .child(small_label(c, "Share anonymous usage data", sub))
-            .child(info);
+            .child("What's collected");
+        let desc = div().flex().flex_col().gap(SP_2).child(sub).child(div().flex().child(info));
+        let row = srow(c, "Share anonymous usage data").desc_el(desc);
         if !available {
-            return card;
+            return row.into_element().into_any_element();
         }
-        card.child(self.toggle("usage-data", on, c, cx, |_, cx| {
+        row.control(self.toggle("usage-data", on, c, cx, |_, cx| {
             crate::telemetry::set_enabled(!crate::telemetry::enabled());
             cx.notify();
-        }))
+        })).into_element().into_any_element()
     }
 
     fn diagnostics_logs(&mut self, info: &Value, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -532,25 +515,17 @@ impl Root {
         let dumps: Vec<Value> = info["dumps"].as_array().cloned().unwrap_or_default();
         let dump_bytes: f64 = dumps.iter().filter_map(|d| d["bytes"].as_f64()).sum();
         let files = [
-            (IconName::FileText, "winfer.log".to_string(), "The app log · rotates at 5 MB", num("logBytes"), c.accent),
-            (IconName::Bug, "crash.log".to_string(), "Panics with backtraces", num("crashBytes"), c.warning),
-            (IconName::FileArchive, format!("{} minidump{}", dumps.len(), if dumps.len() == 1 { "" } else { "s" }), "Native crash dumps · see Crashes", dump_bytes, c.danger),
+            (IconName::FileText, "winfer.log".to_string(), "The app log · rotates at 5 MB", num("logBytes")),
+            (IconName::Bug, "crash.log".to_string(), "Panics with backtraces", num("crashBytes")),
+            (IconName::FileArchive, "minidumps".to_string(), "Native crash dumps · see Crashes", dump_bytes),
         ];
-        let biggest = files.iter().map(|f| f.3).fold(1.0, f64::max);
-        let mut list = panel(c);
-        for (i, (icon, name, sub, bytes, color)) in files.into_iter().enumerate() {
-            list = list.child(div().flex().items_center().gap_3().px_3p5().py_2p5().when(i > 0, |d| d.border_t_1().border_color(c.border))
-                .child(icon_tile(c.muted, icon, 28.0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().font_family(mono.clone()).text_size(px(12.5)).text_color(c.fg).child(name))
-                    .child(div().text_size(px(11.5)).text_color(c.subtle).child(sub)))
-                .child(div().w(px(170.0)).child(meter(c, (bytes / biggest) as f32, color, 5.0)))
-                .child(div().w(px(64.0)).text_right().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).child(bytes_label(bytes))));
+        let mut list = rows(c);
+        for (i, (icon, name, sub, bytes)) in files.into_iter().enumerate() {
+            let meta = if i == 2 { format!("{} file{} · {}", dumps.len(), if dumps.len() == 1 { "" } else { "s" }, bytes_label(bytes)) } else if bytes <= 0.0 { "empty".into() } else { bytes_label(bytes) };
+            list = list.child(orow(c, Some(plain_icon(c.muted, icon).into_any_element()), name, Some(sub.into())).meta(meta));
         }
-        let folder = panel(c).flex_row().items_center().gap_3().px_3().py_2p5()
-            .child(icon_tile(c.muted, IconName::Folder, 28.0))
-            .child(div().flex_1().min_w_0().truncate().px_2p5().py_1p5().rounded_md().bg(c.app).font_family(mono).text_size(T_SM).text_color(c.muted).child(log_dir))
-            .child(button(c, "diag-open", Some(IconName::FolderOpen), "Show in Finder", Look::Plain, true).on_click(cx.listener(move |_, _, _, _| sidebar::reveal_path(&reveal_dir))));
+        let folder = srow(c, "Log folder").desc_el(div().min_w_0().truncate().font_family(mono).text_size(T_XS).child(log_dir))
+            .control(button(c, "diag-open", Some(IconName::FolderOpen), "Show in Finder", Look::Plain, true).on_click(cx.listener(move |_, _, _, _| sidebar::reveal_path(&reveal_dir))));
         let verbose = self.settings.as_ref().is_some_and(|s| s.verbose);
         let verbose_toggle = self.toggle("verbose-log", verbose, c, cx, |this, cx| {
             if let Some(s) = this.settings.as_mut() {
@@ -559,20 +534,18 @@ impl Root {
             }
             this.load_diagnostics(cx);
         });
-        let verbose_card = panel(c).flex_row().items_center().gap_3().px_3p5().py_3()
-            .child(icon_tile(c.muted, IconName::ListFilter, 28.0))
-            .child(small_label(c, "Verbose logging", "Also records debug lines: more detail, but the log grows faster. Kept across restarts."))
-            .child(verbose_toggle);
-        let clear = div().flex().items_center().gap_3().px_3p5().py_3().rounded(px(10.0)).border_1().border_color(alpha(c.danger, 0.35))
-            .child(icon_tile(c.danger, IconName::Trash, 28.0))
-            .child(small_label(c, "Clear logs", "Deletes winfer.log and crash.log. Minidumps are kept."))
-            .child(button(c, "diag-clear", None, "Clear…", Look::Danger, true).on_click(cx.listener(|this, _, window, cx| {
-                this.confirm("Clear logs?", "Delete the current log and crash log? Minidumps are kept.".to_string(), "Clear", window, cx, |this, cx| {
-                    let _ = diagnostics::diagnostics_clear();
-                    this.load_diagnostics(cx);
-                });
-            })));
-        div().flex().flex_col().gap_4().child(folder).child(list).child(verbose_card).child(clear)
+        let clear = button(c, "diag-clear", None, "Clear…", Look::Danger, true).on_click(cx.listener(|this, _, window, cx| {
+            this.confirm("Clear logs?", "Delete the current log and crash log? Minidumps are kept.".to_string(), "Clear", window, cx, |this, cx| {
+                let _ = diagnostics::diagnostics_clear();
+                this.load_diagnostics(cx);
+            });
+        }));
+        div().flex().flex_col()
+            .child(sect(c, "Files").child(list))
+            .child(sect(c, "Logging").child(rows(c)
+                .child(folder)
+                .child(srow(c, "Verbose logging").desc("Also records debug lines: more detail, but the log grows faster. Kept across restarts.").control(verbose_toggle))
+                .child(srow(c, "Clear logs").desc("Deletes winfer.log and crash.log. Minidumps are kept.").control(clear))))
     }
 
     fn diagnostics_crashes(&mut self, info: &Value, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -581,46 +554,42 @@ impl Root {
         let crash_file = std::path::Path::new(info["logDir"].as_str().unwrap_or_default()).join("crash.log");
         let dumps: Vec<Value> = info["dumps"].as_array().cloned().unwrap_or_default();
         let latest = if crash.trim().is_empty() {
-            panel(c).child(empty_state(c, IconName::ShieldCheck, "No crashes recorded. crash.log is empty."))
+            sect(c, "Latest crash").child(empty_full(c, IconName::ShieldCheck, Some("No crashes".into()), "crash.log is empty.", None))
         } else {
             let copy = crash.clone();
             let file = crash_file.clone();
-            let mut lines = div().id("crash-tail").max_h(px(260.0)).overflow_y_scroll().flex().flex_col().px_3p5().py_3().bg(c.app).rounded_b(px(10.0)).font_family(mono.clone()).text_size(T_XS);
+            let mut lines = div().id("crash-tail").max_h(px(260.0)).overflow_y_scroll().flex().flex_col().px(SP_6).py(SP_5).rounded(R_MD).border_1().border_color(c.border).font_family(mono.clone()).text_size(T_XS);
             for line in crash.lines() {
                 let color = if line.contains("panicked") { c.danger } else if line.trim_start().starts_with("at ") || line.contains("stack backtrace") { c.subtle } else if line.contains("::") { c.fg } else { c.muted };
                 lines = lines.child(div().text_color(color).child(line.to_string()));
             }
-            panel(c)
-                .child(div().flex().items_center().gap_3().px_3p5().py_2p5()
-                    .child(icon_tile(c.danger, IconName::Bug, 28.0))
-                    .child(small_label(c, "Latest crash", "The end of crash.log · full backtraces are in the file and the report"))
-                    .child(button(c, "crash-copy", Some(IconName::Copy), "Copy", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        this.toast("Crash log copied", cx);
-                    })))
-                    .child(button(c, "crash-open", Some(IconName::ExternalLink), "Open file", Look::Plain, true).on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&file)))))
-                .child(div().border_t_1().border_color(c.border).child(lines))
+            let acts = div().flex().items_center().gap(SP_3)
+                .child(button(c, "crash-copy", Some(IconName::Copy), "Copy", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    this.toast("Crash log copied", cx);
+                })))
+                .child(button(c, "crash-open", Some(IconName::ExternalLink), "Open file", Look::Ghost, true).on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&file))));
+            sect(c, "Latest crash").hint("The end of crash.log · full backtraces are in the file and the report.").right(acts).child(lines)
         };
-        let mut body = div().flex().flex_col().gap_4().child(latest);
-        body = body.child(section(c, "Minidumps", (!dumps.is_empty()).then(|| "attach the newest .dmp to a crash report".to_string())));
+        let mut minis = sect(c, "Minidumps");
         if dumps.is_empty() {
-            body = body.child(panel(c).child(empty_state(c, IconName::FileArchive, "No minidumps. winfer keeps them in the log folder when it crashes natively.")));
+            minis = minis.child(empty_full(c, IconName::FileArchive, Some("No minidumps".into()), "winfer keeps them in the log folder when it crashes natively.", None));
         } else {
-            let mut list = panel(c);
+            minis = minis.hint("Attach the newest .dmp to a crash report.");
+            let mut list = rows(c);
             for (i, d) in dumps.iter().enumerate() {
                 let name = d["name"].as_str().unwrap_or_default().to_string();
                 let path = std::path::Path::new(info["logDir"].as_str().unwrap_or_default()).join(&name).display().to_string();
-                list = list.child(div().flex().items_center().gap_3().px_3p5().py_2p5().when(i > 0, |d| d.border_t_1().border_color(c.border))
-                    .child(icon_tile(c.muted, IconName::FileArchive, 28.0))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                        .child(div().truncate().font_family(mono.clone()).text_size(px(12.5)).text_color(c.fg).child(name))
-                        .child(div().text_size(px(11.5)).text_color(c.subtle).child(format!("{} · {}", date_of(d["modified"].as_i64().unwrap_or(0)), bytes_label(d["bytes"].as_f64().unwrap_or(0.0))))))
-                    .when(i == 0, |d| d.child(badge(c.warning, "newest")))
-                    .child(button(c, SharedString::from(format!("dump-show-{i}")), Some(IconName::FolderOpen), "Show", Look::Plain, true).on_click(cx.listener(move |_, _, _, _| sidebar::reveal_path(&path)))));
+                let mut row = orow(c, Some(plain_icon(c.muted, IconName::FileArchive).into_any_element()), name, Some(format!("{} · {}", date_of(d["modified"].as_i64().unwrap_or(0)), bytes_label(d["bytes"].as_f64().unwrap_or(0.0))).into()))
+                    .right(button(c, SharedString::from(format!("dump-show-{i}")), Some(IconName::FolderOpen), "Show", Look::Ghost, true).on_click(cx.listener(move |_, _, _, _| sidebar::reveal_path(&path))));
+                if i == 0 {
+                    row = row.badge(badge(c.warning, "newest"));
+                }
+                list = list.child(row);
             }
-            body = body.child(list);
+            minis = minis.child(list);
         }
-        body
+        div().flex().flex_col().child(latest).child(minis)
     }
 
     fn export_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -645,13 +614,13 @@ impl Root {
 /// winfer's memory over the last samples as a line with a soft fill, and the session peak as a
 /// dashed line above it.
 fn memory_chart(c: Colors, mono: SharedString, values: Vec<f32>, peak: f32) -> Div {
-    let legend = div().flex().items_center().gap_3().text_size(px(11.5)).text_color(c.subtle)
+    let legend = div().flex().items_center().gap(SP_6).text_size(T_XS).text_color(c.subtle)
         .child(div().flex().items_center().gap_1p5().child(div().w(px(12.0)).h(px(2.0)).rounded_full().bg(c.accent)).child("winfer"))
         .child(div().flex().items_center().gap_1p5().child(div().w(px(12.0)).h(px(2.0)).rounded_full().bg(alpha(c.warning, 0.8))).child(format!("session peak {peak:.0} MB")))
         .child("sampled every 5 s");
-    let head = div().flex().flex_col().gap(px(6.0)).child(super::settings_kit::section_with(c, "Memory, last 2 minutes", vec![], Some(legend.into_any_element())).mt_0().mb_0());
+    let head = div().flex().flex_col().gap(SP_3).child(div().flex().items_center().child(div().flex_1().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Memory, last 2 minutes")).child(legend));
     if values.len() < 2 {
-        return head.child(panel(c).gap_2().px_3p5().py_3().child(div().h(px(90.0)).flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Collecting samples…")));
+        return head.child(div().h(CHART_H).flex().items_center().justify_center().text_size(T_SM).text_color(c.subtle).child("Collecting samples…"));
     }
     let span_secs = (values.len() - 1) * 5;
     let lo = values.iter().cloned().fold(f32::MAX, f32::min);
@@ -693,10 +662,10 @@ fn memory_chart(c: Colors, mono: SharedString, values: Vec<f32>, peak: f32) -> D
         window.paint_quad(fill_quad(Bounds::new(point(last.x - px(3.5), last.y - px(3.5)), size(px(7.0), px(7.0))), line).corner_radii(px(3.5)));
     })
     .size_full();
-    let axis = div().flex().justify_between().font_family(mono).text_size(px(10.5)).text_color(c.subtle)
+    let axis = div().flex().justify_between().font_family(mono).text_size(T_XS).text_color(c.subtle)
         .child(format!("-{} min", (span_secs as f32 / 60.0).max(0.1).round().max(1.0)))
         .child("now");
-    head.child(panel(c).gap_2().px_3p5().py_3().child(div().h(px(96.0)).child(plot)).child(axis))
+    head.child(div().h(CHART_H).child(plot)).child(axis)
 }
 
 fn fill_quad(bounds: Bounds<Pixels>, color: Hsla) -> PaintQuad {

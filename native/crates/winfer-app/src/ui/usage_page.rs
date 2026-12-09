@@ -2,7 +2,7 @@
 //! `history.ts`, `toolStats.ts` and the Limits list in `UsageMeter.tsx`): token use and API cost
 //! over time, per model and per task; the plan limits; the agents' tool calls.
 
-use crate::theme::{H_INPUT, ICON_XS, R_MD, SP_1, SP_2, T_XL, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
+use crate::theme::{H_INPUT, ICON_XS, SP_1, SP_2, T_XL, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
 use crate::ui::kit;
 use super::usage::{limit_row, reset_short, short_window_label};
 use super::dialogs::relative_time;
@@ -371,7 +371,8 @@ impl Root {
 
     /// A stat: small label, big value and a detail line.
     fn stat(c: Colors, label: &str, icon: Option<IconName>, value: String, value_color: Hsla, detail: Option<(String, Hsla)>) -> Div {
-        div().flex_1().min_w_0().flex().flex_col().gap(SP_1).px(SP_7).py(SP_6).rounded(R_MD).bg(c.raised).border_1().border_color(c.border)
+        // A hairline on the left; the row's negative margin hides the first one.
+        div().flex_1().min_w_0().flex().flex_col().gap(SP_1).pl(SP_7).py(SP_2).border_l_1().border_color(c.border)
             .child(div().flex().items_center().gap_1p5().text_size(T_XS).text_color(c.subtle).children(icon.map(|i| Icon::new(i).size(ICON_XS))).child(label.to_string()))
             .child(div().text_size(T_XL).font_weight(FontWeight::SEMIBOLD).text_color(value_color).child(value))
             .when_some(detail, |d, (t, color)| d.child(div().text_size(T_XS).text_color(color).child(t)))
@@ -529,7 +530,7 @@ impl Root {
             self.load_tools(range, cx);
         }
         let calls = self.usage_page.tools.as_ref().filter(|(r, _)| local && *r == range).map(|(_, rep)| (rep["calls"].as_f64().unwrap_or(0.0), rep["failed"].as_f64().unwrap_or(0.0)));
-        let mut figures = div().flex().gap(SP_4)
+        let mut figures = div().flex().gap(SP_7).ml(-(SP_7 + px(1.0))).overflow_hidden()
             .child(Self::stat(c, "Estimated API cost", None, format_cost(cost), c.fg, cost_note))
             .child(Self::stat(c, "Tokens", None, format_tokens(sum(ModelTotal::tokens)), c.fg, Some((format!("↑ {} in · ↓ {} out", format_tokens(input), format_tokens(sum(|m| m.output))), c.muted))))
             .child(Self::stat(c, "Cache hit", None, if prompt > 0.0 { format!("{:.0}%", read / prompt * 100.0) } else { "—".into() }, c.fg, Some((format!("{} read · {} written", format_tokens(read), format_tokens(write)), c.muted))));
@@ -555,7 +556,7 @@ impl Root {
         for p in &providers {
             legend = legend.child(div().flex().items_center().gap_1p5().text_size(T_XS).text_color(c.muted).child(div().size_2().rounded_sm().bg(series_color(p, &c))).child(series_name(p).to_string()));
         }
-        page = page.child(panel(c).gap_3().p(SP_7)
+        page = page.child(panel(c).gap_3().pt(SP_6)
             .child(div().flex().items_center().gap(SP_4)
                 .child(div().text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title))
                 .child(div().flex_1())
@@ -832,7 +833,7 @@ impl Root {
             labels = labels.child(if i == 0 { div().absolute().left_0().child(text) } else if i == bars.len() - 1 { div().absolute().right_0().child(text) } else { div().absolute().left(relative((i as f32 + 0.5) / bars.len() as f32)).child(text) });
         }
         div().flex().gap_2().child(axis).child(div().relative().min_w_0().flex_1()
-            .child(div().relative().h(px(160.0)).rounded_md().bg(c.app).border_1().border_color(c.edge).child(grid).when(!stacked, |d| d.child(line_canvas)).child(columns).children(card))
+            .child(div().relative().h(px(160.0)).border_b_1().border_color(c.border).child(grid).when(!stacked, |d| d.child(line_canvas)).child(columns).children(card))
             .child(labels))
     }
 
@@ -1419,7 +1420,7 @@ impl Root {
         let calls = num("calls");
         let failed = num("failed");
         let mut body = div().flex().flex_col().gap_4().when(shown_range != range, |d| d.opacity(0.6))
-            .child(div().flex().gap_2p5()
+            .child(div().flex().gap(SP_7).ml(-(SP_7 + px(1.0))).overflow_hidden()
                 .child(Self::stat(c, "Tool calls", None, format_count(calls.round() as u64), c.fg, Some((format!("{} sessions", num("sessions").round() as u64), c.subtle))))
                 .child(Self::stat(c, "Failed", None, format_count(failed.round() as u64), if failed > 0.0 { c.danger } else { c.fg }, (calls > 0.0).then(|| (format!("{}% of calls", if rate < 1.0 && failed > 0.0 { "<1".to_string() } else { format!("{rate:.1}").trim_end_matches(".0").to_string() }), c.subtle))))
                 .child(Self::stat(c, "Time in tools", None, elapsed(num("durationMs")), c.fg, (calls > 0.0).then(|| (format!("{} per call", elapsed(num("durationMs") / calls)), c.subtle))))
