@@ -2308,7 +2308,7 @@ fn reasoning_row(env: &Env, key: &str, text: &str, streaming: bool, started: u64
 /// Connector between two consecutive icon rows: a hairline centred under their icons, from a row's
 /// edge to just short of its icon.
 fn link_seg(c: Colors, pad: f32) -> Div {
-    div().absolute().left(px(5.5)).w(px(1.0)).h(px(pad + (ROW_H - 12.0) / 2.0 - 2.0)).bg(c.border)
+    div().absolute().left(px(5.5)).w(px(1.0)).h(px(pad + (ROW_H - 12.0) / 2.0 - 2.0)).bg(c.border_strong)
 }
 
 fn diff_block(env: &Env, diff: &str, max: usize) -> Div {
@@ -2695,9 +2695,9 @@ fn working_row(env: &Env) -> AnyElement {
         .py(px(pad))
         .flex()
         .items_center()
-        .gap_1p5()
-        .h(px(28.0))
-        .child(div().flex_shrink_0().flex().items_center().justify_center().child(spinner(env.c.muted, 12.0, "cw-working-sp")))
+        .gap(ROW_GAP)
+        .h(px(ROW_H))
+        .child(icon_col(spinner(env.c.muted, 12.0, "cw-working-sp")))
         .child(
             div()
                 .text_size(px(12.5 * env.scale))
