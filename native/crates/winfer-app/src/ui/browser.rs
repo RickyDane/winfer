@@ -78,8 +78,8 @@ pub struct ConsoleEntry {
     pub source: Option<String>,
 }
 
-/// Panel widths (px) below which the zoom control drops its percentage, and below which it goes.
-const ZOOM_LABEL_MIN: f32 = 460.0;
+/// Panel widths (px) below which the zoom control shows its percentage only off 100%, and below which it goes.
+const ZOOM_LABEL_MIN: f32 = 440.0;
 const ZOOM_HIDE_BELOW: f32 = 340.0;
 
 /// The agent's mouse in a tab, in page pixels.
@@ -3389,8 +3389,8 @@ impl BrowserPanel {
     }
 
     /// "− 100% +" at the toolbar's right end: icon buttons and the percentage, which resets on
-    /// click. Narrow panels drop the percentage (the tooltips keep it) and very narrow ones the
-    /// whole control (⌘+ ⌘− ⌘0 still work).
+    /// click. Narrow panels show the percentage only while it isn't 100% (the tooltips always have
+    /// it), very narrow ones drop the whole control (⌘+ ⌘− ⌘0 still work).
     fn render_zoom(&self, c: Colors, cx: &mut Context<Self>) -> Div {
         let zoom = self.zoom(cx);
         let width = f32::from(self.panel_bounds.size.width);
@@ -3402,11 +3402,12 @@ impl BrowserPanel {
                 .on_click(cx.listener(move |this, _, _, cx| this.zoom_page(action, cx)))
                 .child(Icon::new(icon).size(ICON_XS))
         };
-        div().flex().items_center().flex_shrink_0().when(width >= ZOOM_LABEL_MIN, |d| d.gap(SP_1))
+        let label = width >= ZOOM_LABEL_MIN || zoom != 1.0;
+        div().flex().items_center().flex_shrink_0()
             .child(step("zoom-out", IconName::Minus, zoom::ZoomAction::Out, "Zoom out", cx))
-            .when(width >= ZOOM_LABEL_MIN, |d| d.child(
+            .when(label, |d| d.child(
                 div().id("zoom").h(H_BTN_SM).min_w(px(38.0)).px(SP_2).flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
-                    .text_size(T_XS).text_color(if zoom == 1.0 { c.muted } else { c.fg })
+                    .text_size(T_XS).text_color(if zoom == 1.0 { c.muted } else { c.accent })
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .tooltip(tip("Reset zoom (⌘0)".into()))
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_page(zoom::ZoomAction::Reset, cx)))
