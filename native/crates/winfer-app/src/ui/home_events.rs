@@ -3,7 +3,7 @@
 //! (their event shows "handled"). Only the rendering changes: the orchestrator got the raw text.
 
 use crate::theme::{T_SM, T_XS};
-use super::code_view::{DisplayRow, Env, OpenLink, enter, hover_chev, link_chips, md_style, toggle_body, toggle_chevron};
+use super::code_view::{DisplayRow, Env, OpenLink, ROW_GAP, ROW_ICON, ROW_INDENT, enter, hover_chev, icon_col, link_chips, md_style, toggle_body, toggle_chevron};
 use super::root::home_nav::{RowStatus, TaskInfo, one_line};
 use super::root::model_badge;
 use std::rc::Rc;
@@ -360,7 +360,7 @@ fn row_icon(env: &Env, e: &HomeEvent, info: Option<&TaskInfo>) -> AnyElement {
     let provider = e.agent.as_deref().or_else(|| info.and_then(|i| i.provider.as_deref()));
     let model = info.and_then(|i| i.model.as_deref()).filter(|_| e.agent.is_none());
     if let Some((color, file)) = model_badge::mark(env.c, provider, model) {
-        return svg().path(SharedString::from(format!("providers/{file}.svg"))).size(px(15.0)).text_color(color).into_any_element();
+        return svg().path(SharedString::from(format!("providers/{file}.svg"))).size(ROW_ICON).text_color(color).into_any_element();
     }
     let note = e.raw.strip_prefix(home_event::PREFIX).unwrap_or(&e.raw);
     let icon = match e.kind {
@@ -368,7 +368,7 @@ fn row_icon(env: &Env, e: &HomeEvent, info: Option<&TaskInfo>) -> AnyElement {
         EventKind::Info if note.starts_with("Watcher") => IconName::Eye,
         _ => kind_style(env.c, e).0,
     };
-    Icon::new(icon).size(px(14.0)).text_color(env.c.muted).into_any_element()
+    Icon::new(icon).size(ROW_ICON).text_color(env.c.muted).into_any_element()
 }
 
 /// The full report as markdown, shown inline when a row is expanded.
@@ -400,9 +400,9 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
     let toggled = env.toggled.get(&key).copied();
     let show = open || matches!(toggled, Some((_, false)));
     let (view, k) = (env.view.clone(), key.clone());
-    let icon = div().relative().flex_shrink_0().size(px(22.0)).flex().items_center().justify_center()
+    let icon = div().relative().flex_shrink_0().w(ROW_ICON).h(px(22.0)).flex().items_center().justify_center()
         .child(row_icon(env, e, info))
-        .child(div().absolute().right(px(-1.0)).bottom(px(-1.0)).size(px(9.0)).rounded_full().border_2().border_color(c.panel).bg(dot));
+        .child(div().absolute().right(px(-4.0)).bottom(px(2.0)).size(px(9.0)).rounded_full().border_2().border_color(c.panel).bg(dot));
     let title = div().flex().items_center().gap_1().min_w_0().text_size(px(13.0 * env.scale)).text_color(c.fg).font_weight(FontWeight::SEMIBOLD)
         .children(text.task.as_ref().map(|t| link(env, format!("evt-{id}"), t.clone(), task_href(t), true).text_color(c.fg)))
         .when(text.task.is_some(), |d| d.child(div().flex_shrink_0().child("·")))
@@ -418,8 +418,10 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
     let time = div().flex_shrink_0().w(px(40.0)).flex().justify_end().font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)]))).child(hhmm(at));
     // No fill: the icon, text and chevron are the click target (and brighten on hover); the status
     // and time stay at the right edge.
-    let toggle = div().id(SharedString::from(format!("evr-{id}"))).group(group.clone()).max_w_full().min_w_0().flex().items_center().gap_3().py(px(8.0)).cursor_pointer().text_color(c.muted).hover(move |d| d.text_color(c.fg))
+    let toggle = div().id(SharedString::from(format!("evr-{id}"))).group(group.clone()).max_w_full().min_w_0().flex().items_center().gap(ROW_GAP).py(px(8.0)).cursor_pointer().text_color(c.muted).hover(move |d| d.text_color(c.fg))
         .tab_index(0)
+        // The focus ring's 1px is pulled back so the icon stays on the transcript's icon column.
+        .ml(px(-1.0))
         .border_1().border_color(transparent_black())
         .focus_visible(move |d| d.border_color(c.accent))
         .on_click(move |_, _, cx| {
@@ -450,7 +452,7 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
             let href = href.to_string();
             let _ = view.update(cx, |_, cx| cx.emit(OpenLink(href)));
         });
-        let body = div().ml(px(34.0)).mr_2().mb_1().py_1p5().text_size(px(13.0 * env.scale)).line_height(relative(1.55)).text_color(c.fg).child(md);
+        let body = div().ml(ROW_INDENT).mr_2().mb_1().py_1p5().text_size(px(13.0 * env.scale)).line_height(relative(1.55)).text_color(c.fg).child(md);
         d.child(toggle_body(&key, toggled, body))
     }).into_any_element()
 }
@@ -507,17 +509,17 @@ pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize
     let span = if times.0 == times.1 { times.0 } else { format!("{}–{}", times.0, times.1) };
     // No fill: only the chevron and summary are the click target; the time span sits at the right.
     let group = SharedString::from(format!("grp-evg-{key}"));
-    let toggle = div().id(SharedString::from(format!("evg-{key}"))).group(group.clone()).max_w_full().min_w_0().min_h(px(26.0)).flex().items_center().gap(px(7.0)).cursor_pointer().text_size(px(12.0 * env.scale)).text_color(c.muted).hover(move |d| d.text_color(c.fg))
+    let toggle = div().id(SharedString::from(format!("evg-{key}"))).group(group.clone()).max_w_full().min_w_0().min_h(px(26.0)).flex().items_center().gap(ROW_GAP).cursor_pointer().text_size(px(12.0 * env.scale)).text_color(c.muted).hover(move |d| d.text_color(c.fg))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(hover_chev(&group, key, open, toggled, c))
+        .child(icon_col(hover_chev(&group, key, open, toggled, c)))
         .child(dots)
         .child(div().min_w_0().truncate().when(urgent > 0, |d| d.text_color(c.fg)).child(summary(&refs)));
     let head = div().w_full().flex().items_center().gap_2().child(toggle).child(div().flex_1()).child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(span));
     let show = open || matches!(toggled, Some((_, false)));
     enter(env, key, wrap.child(head).when(show, |d| {
-        let body = div().ml(px(20.0)).flex().flex_col().gap(px(3.0)).children(lines(&evs));
+        let body = div().ml(ROW_INDENT).flex().flex_col().gap(px(3.0)).children(lines(&evs));
         d.child(toggle_body(key, toggled, body))
     }))
 }
