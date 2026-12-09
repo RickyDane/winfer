@@ -554,7 +554,7 @@ impl IntoElement for SRow {
 /// A row for an object (an installed plugin, a machine, an endpoint): plain icon, name with badges,
 /// a line under it, meta and controls on the right.
 pub(super) fn orow(c: Colors, icon: Option<AnyElement>, name: impl Into<SharedString>, sub: Option<SharedString>) -> ORow {
-    ORow { c, icon, name: name.into(), badges: Vec::new(), sub, meta: None, right: Vec::new(), dim: false }
+    ORow { c, icon, name: name.into(), badges: Vec::new(), sub, sub_el: None, meta: None, right: Vec::new(), dim: false }
 }
 
 pub(super) struct ORow {
@@ -563,6 +563,7 @@ pub(super) struct ORow {
     name: SharedString,
     badges: Vec<AnyElement>,
     sub: Option<SharedString>,
+    sub_el: Option<AnyElement>,
     meta: Option<SharedString>,
     right: Vec<AnyElement>,
     dim: bool,
@@ -571,6 +572,12 @@ pub(super) struct ORow {
 impl ORow {
     pub fn badge(mut self, badge: impl IntoElement) -> Self {
         self.badges.push(badge.into_any_element());
+        self
+    }
+
+    /// The line under the name as an element (a mono command, a coloured status).
+    pub fn sub_el(mut self, sub: impl IntoElement) -> Self {
+        self.sub_el = Some(sub.into_any_element());
         self
     }
 
@@ -594,15 +601,31 @@ impl IntoElement for ORow {
     type Element = Div;
 
     fn into_element(self) -> Div {
-        let ORow { c, icon, name, badges, sub, meta, right, dim } = self;
+        let ORow { c, icon, name, badges, sub, sub_el, meta, right, dim } = self;
         div().flex().items_center().gap(SP_6).min_h(OBJECT_ROW_H).py(px(9.0)).when(dim, |d| d.opacity(0.55))
             .children(icon.map(|i| div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().text_color(c.muted).child(i)))
             .child(div().flex_1().min_w_0().flex().flex_col()
                 .child(div().flex().items_center().gap(SP_3).min_w_0().font_weight(FontWeight::MEDIUM).text_size(T_MD).text_color(c.fg).child(div().min_w_0().truncate().child(name)).children(badges))
-                .children(sub.map(|s| div().text_size(T_SM).text_color(c.muted).child(s))))
+                .children(sub.map(|s| div().text_size(T_SM).text_color(c.muted).child(s)))
+                .children(sub_el.map(|s| div().min_w_0().truncate().text_size(T_SM).text_color(c.muted).child(s))))
             .children(meta.map(|m| div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).whitespace_nowrap().child(m)))
             .when(!right.is_empty(), |d| d.child(div().flex_shrink_0().flex().items_center().gap(SP_4).children(right)))
     }
+}
+
+/// The box of a text field in a row (28px, hairline): add an `Input` with `appearance(false)`.
+pub(super) fn field(c: Colors, width: f32) -> Div {
+    div().w(px(width)).h(H_BTN).flex_shrink_0().flex().items_center().px(SP_5).rounded(R_SM).border_1().border_color(c.border_strong).text_size(T_SM).text_color(c.fg).overflow_hidden()
+}
+
+/// The last row of an object list that adds one: a plus, the label and what it needs.
+pub(super) fn add_row(c: Colors, id: impl Into<ElementId>, label: impl Into<SharedString>, sub: impl Into<SharedString>) -> Stateful<Div> {
+    div().id(id).flex().items_center().gap(SP_6).min_h(OBJECT_ROW_H).py(px(9.0)).px(SP_5).mx(px(-10.0)).rounded(px(9.0)).cursor_pointer()
+        .hover(move |d| d.bg(c.hover))
+        .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().text_color(c.muted).child(Icon::new(IconName::Plus).size(ICON_SM)))
+        .child(div().flex_1().min_w_0().flex().flex_col()
+            .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.into()))
+            .child(div().text_size(T_SM).text_color(c.muted).child(sub.into())))
 }
 
 /// A plain icon where a tile used to be (no background): 20px box, 18px glyph.

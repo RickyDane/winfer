@@ -4,7 +4,7 @@
 
 use crate::theme::{T_MD, T_SM, T_XS};
 use crate::listen::{Mode, Sensitivity};
-use super::settings_kit::{alpha, badge, icon_tile, panel, radio, section};
+use super::settings_kit::{alpha, badge, card, card_grid, field, grid_cols, icon_tile, page_col, panel, picked, radio, rows, sect, section, srow};
 use super::*;
 use crate::audio;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -48,13 +48,13 @@ pub(super) enum Btn {
 
 /// A button: bordered, filled with the accent, or quiet; with an optional icon.
 pub(super) fn btn(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, kind: Btn, enabled: bool) -> Stateful<Div> {
-    let d = div().id(id).flex_shrink_0().h(px(26.0)).flex().items_center().gap_1p5().px_2p5().rounded_md().text_size(T_SM);
+    let d = div().id(id).flex_shrink_0().h(crate::theme::H_BTN).flex().items_center().justify_center().gap(crate::theme::SP_3).px(crate::theme::SP_5).rounded(crate::theme::R_SM).text_size(T_SM);
     let d = match kind {
-        Btn::Plain => d.border_1().border_color(c.edge).bg(c.raised).text_color(c.fg).when(enabled, |d| d.hover(move |d| d.bg(c.hover))),
+        Btn::Plain => d.border_1().border_color(c.border_strong).text_color(c.fg).when(enabled, |d| d.hover(move |d| d.bg(c.hover))),
         Btn::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
         Btn::Ghost => d.text_color(c.muted).when(enabled, |d| d.hover(move |d| d.bg(c.hover).text_color(c.fg))),
     };
-    d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.45)).when_some(icon, |d, i| d.child(Icon::new(i).size(px(13.0)))).child(label.into())
+    d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.45)).when_some(icon, |d, i| d.child(Icon::new(i).size(crate::theme::ICON_XS))).child(label.into())
 }
 
 /// A short note with an icon and a bold first line.
@@ -681,61 +681,62 @@ impl Root {
     fn home_task_agent(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let s = self.state.read(cx).clone();
         let chosen = super::home::home_settings(&s).task_agent;
-        let mut grid = div().grid().grid_cols(5).gap_2();
+        let cols = grid_cols(self.settings.as_ref().map_or(816.0, |u| u.content_w), 170.0, 8.0).min(4);
+        let mut grid = card_grid(cols, crate::theme::SP_4);
         let options = std::iter::once((None, "Orchestrator picks".to_string(), "per task".to_string(), true))
             .chain(s.providers.iter().filter(|p| p.id != "shell").map(|p| (Some(p.id.clone()), p.name.clone(), if p.installed { "installed" } else { "not installed" }.to_string(), p.installed)));
         for (id, name, status, installed) in options {
             let on = id == chosen;
             let key = id.clone().unwrap_or_else(|| "auto".into());
             let lead = match &id {
-                Some(p) => super::settings_agents::mark_tile(c, p, 30.0),
-                None => div().size(px(30.0)).flex().items_center().justify_center().rounded(px(7.0)).bg(c.hover).text_color(c.accent).child(Icon::new(IconName::Sparkles).size(px(16.0))),
+                Some(p) => div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, p, 16.0, 1.0)),
+                None => div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().text_color(c.accent).child(Icon::new(IconName::Sparkles).size(crate::theme::ICON_SM)),
             };
-            let tile = div().id(SharedString::from(format!("task-agent-{key}"))).flex().flex_col().items_center().gap_1p5().pt_3().pb_2p5().px_1p5().rounded(px(10.0)).bg(c.panel)
-                .border_1().when(on, |d| d.border_color(c.accent).bg(c.accent_soft))
-                .when(!on, |d| d.border_color(c.edge))
-                .when(installed && !on, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
+            let tile = card(c).flex_row().items_center().gap(crate::theme::SP_5).h(px(52.0)).px(crate::theme::SP_6)
+                .map(|d| if on { picked(c, d) } else { d })
                 .when(!installed, |d| d.opacity(0.5))
-                .when(installed, |d| d.on_click(cx.listener(move |this, _, _, cx| this.set_rest("home", "taskAgent", json!(key.clone()), cx))))
                 .child(lead)
-                .child(div().max_w_full().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
-                .child(div().text_size(px(10.5)).text_color(if on { c.accent } else { c.subtle }).child(status));
-            grid = grid.child(tile);
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
+                    .child(div().text_size(T_XS).text_color(c.subtle).child(status)));
+            grid = grid.child(tile.id(SharedString::from(format!("task-agent-{key}")))
+                .when(installed && !on, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
+                .when(installed, |d| d.on_click(cx.listener(move |this, _, _, cx| this.set_rest("home", "taskAgent", json!(key.clone()), cx)))));
         }
         let note = match &chosen {
-            Some(p) => format!("Tasks start {} agents, also on paired machines. Ask Home for another agent in a request (\"use Codex for this\") to override it once.", s.provider_name(p)),
-            None => "Home's orchestrators choose an agent for each task.".to_string(),
+            Some(p) => format!("Tasks start {} agents, also on paired machines. Say \"use Codex for this\" to override it once.", s.provider_name(p)),
+            None => "Home's orchestrators choose an agent for each task. Say \"use Codex for this\" to override it once.".to_string(),
         };
-        div().flex().flex_col().gap_2().child(grid).child(div().text_size(px(11.5)).text_color(c.subtle).child(note))
+        div().flex().flex_col().gap(crate::theme::SP_5).child(grid).child(div().text_size(T_XS).text_color(c.subtle).child(note))
     }
 
     /// Settings → Home: the orchestrator above every workspace.
     pub(super) fn page_home(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.more_inputs(window, cx);
+        let mono = crate::fonts::mono(cx);
         let inputs = self.more.inputs.as_ref().unwrap();
         let (conductor_model, task_model) = (inputs.conductor_model.clone(), inputs.task_model.clone());
         let home = super::home::home_settings(self.state.read(cx));
         let running = self.has_orchestrator(cx);
         let brief = home.brief;
         let brief_toggle = self.toggle("home-brief", brief, c, cx, move |this, cx| this.set_rest("home", "brief", json!(!brief), cx));
-        div().flex().flex_col().gap_4()
-            .child(section(c, "Orchestrators", Some("winfer code sessions with full access".into())))
-            .child(panel(c).overflow_hidden()
-                .child(card_row(c, "What they do", Some("Home's orchestrator answers questions about every workspace and machine and turns coding work into tasks. Small tasks get one agent it follows itself; bigger ones get their own task orchestrator, which plans, runs and checks the work. They act without asking, except to merge, discard or close.".into()), div()))
-                .child(card_row(c, "Home's model", Some("A winfer code model (e.g. claude/opus). Empty uses winfer code's default. Applies to the next conversation.".into()), div().w(px(190.0)).child(Input::new(&conductor_model))).border_t_1().border_color(c.border))
-                .child(card_row(c, "Task orchestrators' model", Some("For tasks with their own orchestrator, here and on paired machines. Empty uses winfer code's default.".into()), div().w(px(190.0)).child(Input::new(&task_model))).border_t_1().border_color(c.border))
-                .child(card_row(c, "Conversation", Some(if running { "Running; it remembers what you asked, also after a restart.".into() } else { "Starts when you open Home.".into() }), btn(c, "home-fresh", Some(IconName::RotateCcw), "New chat", Btn::Plain, running).on_click(cx.listener(|this, _, _, cx| {
-                    this.stop_conductor(cx);
-                }))).border_t_1().border_color(c.border)))
-            .child(section(c, "Task agent", Some("what tasks start".into())))
-            .child(self.home_task_agent(c, cx))
-            .child(section(c, "Memory", Some("what Jarvis remembers".into())))
-            .child(panel(c).overflow_hidden()
-                .child(card_row(c, "Memory files", Some("Plain Markdown you can edit; your edits win. Say \"forget that\" to delete. Which machines it syncs with is set in Settings → Connect.".into()), btn(c, "home-memory", Some(IconName::FileText), "Open memory", Btn::Plain, true).on_click(cx.listener(|this, _, _, cx| this.open_memory(cx))))))
-            .child(section(c, "Home", None))
-            .child(panel(c).overflow_hidden()
-                // No "Open on Home": winfer always starts on the start page (thread-first).
-                .child(card_row(c, "Brief when I'm back", Some("When you open Home after a while away and something happened, the orchestrator sums it up (uses a little of its model's usage).".into()), brief_toggle)))
+        let model_field = |input: &Entity<InputState>| field(c, 200.0).font_family(mono.clone()).child(Input::new(input).appearance(false).text_size(T_SM));
+        page_col()
+            .child(sect(c, "Orchestrators").hint("winfer code sessions with full access. Home's orchestrator answers questions about every workspace and machine and turns coding work into tasks: small ones get one agent it follows itself, bigger ones their own task orchestrator that plans, runs and checks the work. They act without asking, except to merge, discard or close.")
+                .child(rows(c)
+                    .child(srow(c, "Home's model").desc("A winfer code model (e.g. claude/opus). Empty uses winfer code's default. Applies to the next conversation.").control(model_field(&conductor_model)))
+                    .child(srow(c, "Task orchestrators' model").desc("For tasks with their own orchestrator, here and on paired machines. Empty uses winfer code's default.").control(model_field(&task_model)))
+                    .child(srow(c, "Conversation").desc(if running { "Running; it remembers what you asked, also after a restart." } else { "Starts when you open Home." })
+                        .control(btn(c, "home-fresh", Some(IconName::RotateCcw), "New chat", Btn::Plain, running).on_click(cx.listener(|this, _, _, cx| {
+                            this.stop_conductor(cx);
+                        }))))))
+            .child(sect(c, "Task agent").hint("What tasks start.").child(self.home_task_agent(c, cx)))
+            .child(sect(c, "Memory").hint("What Jarvis remembers.").child(rows(c)
+                .child(srow(c, "Memory files").desc("Plain Markdown you can edit; your edits win. Say \"forget that\" to delete. Which machines it syncs with is set in Settings → Connect.")
+                    .control(btn(c, "home-memory", Some(IconName::FileText), "Open memory", Btn::Plain, true).on_click(cx.listener(|this, _, _, cx| this.open_memory(cx)))))))
+            // No "Open on Home": winfer always starts on the start page (thread-first).
+            .child(sect(c, "Launch").child(rows(c)
+                .child(srow(c, "Brief when I'm back").desc("When you open Home after a while away and something happened, the orchestrator sums it up (uses a little of its model's usage).").control(brief_toggle))))
     }
 
     // ───────────────────────── AI ─────────────────────────

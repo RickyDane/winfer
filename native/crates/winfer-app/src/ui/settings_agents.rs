@@ -1,9 +1,10 @@
 //! Settings → Agents in five tabs: Your agents (one table for every installed agent), New panes,
 //! System prompt, Tools and Review & progress (mockups/settings-overhaul/agents.html).
 
-use crate::theme::{R_MD, R_SM, T_MD, T_SM, T_XS};
+use crate::theme::{H_BTN, ICON_SM, ICON_XS, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, T_MD, T_SM, T_XS};
 use super::settings::plain_button;
-use super::settings_kit::{PageTab, alpha, badge, mini_switch, panel, tab_count, tab_dot};
+use super::settings_kit::{PageTab, alpha, banner, card, card_grid, grid_cols, note, page_col, picked, rows, sect, seg_item, seg_track, srow, tab_count, tab_dot};
+use crate::ui::kit::{Look, button};
 use super::*;
 use crate::model::{OPTIONAL_TOOLS, optional_tool_plugin};
 use gpui_kit::component::input::Textarea;
@@ -23,25 +24,6 @@ pub(super) fn tab_for_label(label: &str) -> &'static str {
     }
 }
 
-/// The color of an agent's mark tile.
-fn provider_tint(c: Colors, id: &str) -> Hsla {
-    match id {
-        "claude" => c.claude,
-        "winfer" => c.accent,
-        _ => crate::theme::brand::tint(id).unwrap_or(c.fg),
-    }
-}
-
-/// An agent's mark on a tile tinted in its color.
-pub(super) fn mark_tile(c: Colors, id: &str, size: f32) -> Div {
-    let tint = provider_tint(c, id);
-    let neutral = tint == c.fg;
-    div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().rounded(px(size * 0.27))
-        .bg(alpha(tint, if neutral { 0.08 } else { 0.14 }))
-        .border_1().border_color(alpha(tint, if neutral { 0.14 } else { 0.26 }))
-        .child(crate::ui::code_pickers::mark(c, id, size * 0.56, 1.0))
-}
-
 fn optional_tool_meta(name: &'static str) -> (&'static str, &'static str, &'static str, IconName) {
     match name {
         "browser_drag" => ("Browser", "Drag", "Drag and drop between elements", IconName::MousePointer2),
@@ -54,26 +36,14 @@ fn optional_tool_meta(name: &'static str) -> (&'static str, &'static str, &'stat
     }
 }
 
-/// A heading over a tab's content with controls (a reset mark, a link) next to the title and a
-/// note on the right.
-fn heading(c: Colors, title: &str, marks: Vec<AnyElement>, right: Option<AnyElement>) -> Div {
-    super::settings_kit::section_with(c, title, marks, right)
-}
-
 /// A small text link in the accent color.
 fn link(c: Colors, id: impl Into<ElementId>, text: &'static str) -> Stateful<Div> {
     div().id(id).flex().items_center().gap_0p5().text_color(c.accent).cursor_pointer().hover(|d| d.opacity(0.8)).child(text)
 }
 
-/// A row of an option list: icon, label (with a reset mark) and hint, and a control on the right.
-fn option_row(c: Colors, icon: IconName, label: &str, mark: Option<AnyElement>, hint: Option<&str>, control: AnyElement, first: bool) -> Div {
-    div().flex().items_center().gap_2p5().px_3p5().py_2p5()
-        .when(!first, |d| d.border_t_1().border_color(alpha(c.border, 0.6)))
-        .child(Icon::new(icon).size(px(14.0)).flex_shrink_0().text_color(c.subtle))
-        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
-            .child(div().flex().items_center().gap_2().text_size(px(12.5)).text_color(c.fg).child(label.to_string()).children(mark))
-            .when_some(hint, |d, h| d.child(div().text_size(T_XS).text_color(c.subtle).child(h.to_string()))))
-        .child(control)
+/// An agent's mark without a tile, in a box of `size`.
+fn plain_mark(c: Colors, id: &str, size: f32) -> Div {
+    div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, id, size * 0.8, 1.0))
 }
 
 /// The version, update state and auto-approve of an agent, from the version check.
@@ -149,7 +119,7 @@ impl Root {
             "review" => self.agents_review(c, window, cx),
             _ => self.agents_list(c, cx),
         };
-        body.pt(px(16.0))
+        body
     }
 
     /// Your agents: the table, the auto-approve note and the agents to install.
@@ -163,54 +133,57 @@ impl Root {
         let default_id = s.default_provider_id();
 
         // Count and actions.
-        let summary = div().flex().items_center().gap_1().text_size(T_SM).text_color(c.subtle)
-            .child(div().font_weight(FontWeight::MEDIUM).text_color(c.muted).child(format!("{} installed", listed.len())))
-            .when(!to_update.is_empty(), |d| d.child(format!("· {} update{}", to_update.len(), if to_update.len() == 1 { "" } else { "s" })));
-        let check = plain_button(c, "agents-check", if checking { "Checking…" } else { "Check for updates" })
-            .flex().items_center().gap_1p5()
-            .on_click(cx.listener(|this, _, _, cx| this.check_versions(cx)));
         let n_updates = to_update.len();
+        let summary = if n_updates > 0 {
+            format!("{} installed · {n_updates} update{}", listed.len(), if n_updates == 1 { "" } else { "s" })
+        } else {
+            format!("{} installed", listed.len())
+        };
+        let check = button(c, "agents-check", Look::Ghost)
+            .on_click(cx.listener(|this, _, _, cx| this.check_versions(cx)))
+            .child(Icon::new(IconName::RefreshCw).size(ICON_XS))
+            .child(if checking { "Checking…" } else { "Check for updates" });
         let update_all = (n_updates > 0).then(|| {
-            div().id("agents-update-all").h(px(28.0)).flex().items_center().gap_1p5().px_2p5().rounded_md().bg(c.accent).text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.on_accent).cursor_pointer()
-                .hover(|d| d.opacity(0.9))
+            button(c, "agents-update-all", Look::Primary)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     for id in to_update.clone() {
                         this.update_provider(id, cx);
                     }
                 }))
-                .child(Icon::new(IconName::Download).size(px(12.0)))
                 .child(if n_updates == 1 { "Update".to_string() } else { format!("Update {n_updates}") })
         });
-        let top = div().flex().items_center().gap_2().mx(px(2.0)).child(summary).child(div().flex_1()).child(check).children(update_all);
 
         // The table: the same columns for every agent.
+        let (w_version, w_model, w_auto, w_star) = (92.0, 160.0, 44.0, 52.0);
         let col = |w: f32| div().w(px(w)).flex_shrink_0().flex().items_center();
-        let head_cell = |text: &'static str| div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child(text);
-        let mut table = panel(c).overflow_hidden().child(
-            div().flex().items_center().gap_2p5().px_3p5().h(px(30.0)).bg(alpha(c.app, 0.35)).border_b_1().border_color(alpha(c.border, 0.6))
-                .child(col(26.0))
-                .child(div().flex_1().child(head_cell("AGENT")))
-                .child(col(112.0).child(head_cell("VERSION")))
-                .child(col(148.0).child(head_cell("START MODEL")))
-                .child(col(36.0).justify_center().child(head_cell("AUTO")))
-                .child(col(36.0).justify_center().child(head_cell("★"))),
+        let head_cell = |text: &'static str| div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).whitespace_nowrap().child(text);
+        let mut table = div().flex().flex_col().child(
+            div().flex().items_center().gap(SP_6).pb(SP_4).border_b_1().border_color(c.border)
+                .child(div().flex_1().child(head_cell("Agent")))
+                .child(col(w_version).child(head_cell("Version")))
+                .child(col(w_model).child(head_cell("Start model")))
+                .child(col(w_auto).justify_center().child(head_cell("Auto")))
+                .child(col(w_star).justify_end().child(head_cell("Default"))),
         );
+        let n = listed.len();
         for (i, p) in listed.iter().enumerate() {
             let v = self.version_info(&p.id);
             let busy = updating.contains(&p.id);
             let is_default = p.id == default_id;
             let is_winfer = p.id == "winfer";
 
-            let name = div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
-                .child(div().flex().items_center().gap_2().child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
-                    .when(is_winfer, |d| d.child(crate::ui::code_pickers::recommended_badge(c, true))))
-                .when(is_winfer, |d| d.child(
-                    div().id("winfer-code-open-settings").flex().items_center().gap_0p5().text_size(T_XS).text_color(c.accent).cursor_pointer().hover(|d| d.opacity(0.8))
-                        .tooltip(|window, cx| Tooltip::new("Open WinferCode interface, model & context settings").build(window, cx))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_settings_page("winfer-code", window, cx)))
-                        .child("Interface, models & context")
-                        .child(Icon::new(IconName::ChevronRight).size(px(11.0))),
-                ));
+            let name = div().flex_1().min_w_0().flex().items_center().gap(SP_5)
+                .child(plain_mark(c, &p.id, 20.0))
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().flex().items_center().gap(SP_3).child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
+                        .when(is_winfer, |d| d.child(crate::ui::code_pickers::recommended_badge(c, true))))
+                    .when(is_winfer, |d| d.child(
+                        div().id("winfer-code-open-settings").flex().items_center().gap_0p5().text_size(T_XS).text_color(c.subtle).cursor_pointer().hover(move |d| d.text_color(c.accent))
+                            .tooltip(|window, cx| Tooltip::new("Open WinferCode interface, model & context settings").build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_settings_page("winfer-code", window, cx)))
+                            .child("Interface, models & context")
+                            .child(Icon::new(IconName::ChevronRight).size(px(11.0))),
+                    )));
 
             let update_id = p.id.clone();
             let status: Option<AnyElement> = if busy {
@@ -218,23 +191,24 @@ impl Root {
             } else if v.outdated && v.updatable {
                 let latest = v.latest.clone().unwrap_or_default();
                 let tip = format!("Update {} to {latest}", p.name);
-                Some(div().id(SharedString::from(format!("update-{}", p.id))).h(px(20.0)).flex().items_center().gap_1().px(px(7.0)).rounded_full().bg(c.accent).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c.on_accent).cursor_pointer()
-                    .hover(|d| d.opacity(0.9))
+                Some(div().id(SharedString::from(format!("update-{}", p.id))).h(px(18.0)).flex().items_center().gap_1().px(SP_3).rounded(px(5.0)).bg(alpha(c.accent, 0.16)).font_family(mono.clone()).text_color(c.accent).cursor_pointer()
+                    .hover(move |d| d.bg(alpha(c.accent, 0.26)))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| this.update_provider(update_id.clone(), cx)))
-                    .child(Icon::new(IconName::Download).size(px(10.5)))
-                    .child(latest)
+                    .max_w(px(w_version)).overflow_hidden()
+                    .child(Icon::new(IconName::Download).size(px(10.0)).flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(latest))
                     .into_any_element())
             } else if v.outdated {
                 v.latest.clone().map(|l| div().text_color(c.accent).child(format!("→ {l}")).into_any_element())
             } else if v.known && v.latest.is_some() {
-                Some(div().flex().items_center().gap_1().text_color(c.success).child(Icon::new(IconName::Check).size(px(10.5))).child("Up to date").into_any_element())
+                Some(div().flex().items_center().gap_1().text_color(c.success).child(Icon::new(IconName::Check).size(px(10.0))).child("Up to date").into_any_element())
             } else if v.updatable {
                 let tip = format!("Check and update {}", p.name);
                 Some(div().id(SharedString::from(format!("update-{}", p.id))).flex().items_center().gap_1().text_color(c.muted).cursor_pointer().hover(move |d| d.text_color(c.fg))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| this.update_provider(update_id.clone(), cx)))
-                    .child(Icon::new(IconName::Download).size(px(10.5)))
+                    .child(Icon::new(IconName::Download).size(px(10.0)))
                     .child("Update")
                     .into_any_element())
             } else if !v.known && checking {
@@ -242,8 +216,8 @@ impl Root {
             } else {
                 None
             };
-            let version = col(112.0).flex_col().items_start().gap(px(3.0)).text_size(T_XS)
-                .when(!v.current.is_empty(), |d| d.child(div().font_family(mono.clone()).text_color(c.muted).child(v.current.clone())))
+            let version = col(w_version).flex_col().items_start().gap(px(3.0)).text_size(T_XS)
+                .when(!v.current.is_empty(), |d| d.child(div().max_w(px(w_version)).truncate().font_family(mono.clone()).text_size(T_SM).text_color(c.muted).child(v.current.clone())))
                 .children(status);
 
             let model: AnyElement = if p.model_arg.is_some() {
@@ -264,16 +238,16 @@ impl Root {
                     });
                 })
             } else {
-                div().w_full().text_center().text_size(T_XS).text_color(c.subtle).child("picks its own").into_any_element()
+                div().text_size(T_SM).text_color(c.subtle).child("picks its own").into_any_element()
             };
 
             let auto: AnyElement = if p.auto_approve_args.is_empty() {
-                div().text_size(T_XS).text_color(c.subtle).child("—").into_any_element()
+                div().text_size(T_SM).text_color(c.subtle).child("—").into_any_element()
             } else {
                 let (id, on) = (p.id.clone(), s.auto_approve.contains(&p.id));
                 let tip = if on { "Auto-approve is on — runs tools and edits without asking. Click to turn off." } else { "Auto-approve — skip permission prompts on start. Only for sandboxes or work you can undo." };
-                div().id(SharedString::from(format!("auto-{id}"))).size(px(30.0)).flex().items_center().justify_center().rounded(px(7.0)).cursor_pointer()
-                    .when(on, |d| d.bg(alpha(c.warning, 0.14)).text_color(c.warning))
+                div().id(SharedString::from(format!("auto-{id}"))).size(px(26.0)).flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
+                    .when(on, |d| d.bg(alpha(c.warning, 0.16)).text_color(c.warning))
                     .when(!on, |d| d.text_color(c.subtle).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -286,76 +260,76 @@ impl Root {
                             }
                         });
                     }))
-                    .child(Icon::new(if on { IconName::Zap } else { IconName::Shield }).size(px(15.0)))
+                    .child(Icon::new(if on { IconName::Zap } else { IconName::Shield }).size(ICON_SM))
                     .into_any_element()
             };
 
             let (star_id, star_name) = (p.id.clone(), p.name.clone());
-            let star = div().id(SharedString::from(format!("default-star-{star_id}"))).size(px(30.0)).flex().items_center().justify_center().rounded(px(7.0))
-                .when(is_default, |d| d.tooltip(|window, cx| Tooltip::new("Default agent for new panes").build(window, cx)).child(crate::ui::code_pickers::star_icon(c.accent, 15.0)))
+            let star = div().id(SharedString::from(format!("default-star-{star_id}"))).size(px(26.0)).flex().items_center().justify_center().rounded(R_SM)
+                .when(is_default, |d| d.tooltip(|window, cx| Tooltip::new("Default agent for new panes").build(window, cx)).child(crate::ui::code_pickers::star_icon(c.accent, 14.0)))
                 .when(!is_default, |d| d.text_color(c.subtle).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
                     .tooltip(move |window, cx| Tooltip::new(format!("Set {star_name} as default agent")).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let id = star_id.clone();
                         this.update_state(cx, |s| s.default_provider = if id == "winfer" { None } else { Some(id) });
                     }))
-                    .child(Icon::new(IconName::Star).size(px(15.0))));
+                    .child(Icon::new(IconName::Star).size(ICON_SM)));
 
             table = table.child(
-                div().flex().items_center().gap_2p5().px_3p5().min_h(px(54.0)).py_2()
-                    .when(i > 0, |d| d.border_t_1().border_color(alpha(c.border, 0.6)))
-                    .when(is_default, |d| d.bg(alpha(c.accent, 0.06)))
-                    .child(mark_tile(c, &p.id, 26.0))
+                div().flex().items_center().gap(SP_6).min_h(px(58.0)).py(SP_4)
+                    .when(i + 1 < n, |d| d.border_b_1().border_color(c.border))
+                    .when(is_default, |d| d.bg(alpha(c.accent, 0.04)))
                     .child(name)
                     .child(version)
-                    .child(col(148.0).child(model))
-                    .child(col(36.0).justify_center().child(auto))
-                    .child(col(36.0).justify_center().child(star)),
+                    .child(col(w_model).child(model))
+                    .child(col(w_auto).justify_center().child(auto))
+                    .child(col(w_star).justify_end().child(star)),
             );
         }
-
-        let note = panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
-            .child(Icon::new(IconName::ShieldQuestionMark).size(px(15.0)).flex_shrink_0().text_color(c.accent))
-            .child(div().flex_1().min_w_0().child(
-                "Auto-approve (⚡) skips permission prompts when the agent starts: use it only in sandboxes or on work you can undo. ★ sets the agent new panes start with; the start model is what an agent's new panes begin on.",
-            ));
+        let foot = div().flex().items_center().gap(SP_3).pt(SP_5).text_size(T_XS).text_color(c.subtle)
+            .child(Icon::new(IconName::Zap).size(ICON_XS))
+            .child("Auto-approve skips permission prompts when the agent starts: only in sandboxes or on work you can undo. ★ sets the agent new panes start with.");
+        let installed = sect(c, "Installed").hint(summary).right(div().flex().items_center().gap(SP_3).child(check).children(update_all))
+            .child(div().flex().flex_col().child(table).child(foot));
 
         // Agents to install.
         let missing: Vec<_> = s.providers.iter().filter(|p| !p.installed && p.id != "shell" && p.command.is_some()).collect();
-        let mut grid = div().flex().flex_wrap().mx(px(-4.0));
+        let cols = grid_cols(self.settings.as_ref().map_or(816.0, |u| u.content_w), 300.0, 24.0).min(2);
+        let mut grid = card_grid(cols, px(24.0));
         for p in &missing {
             let command = p.command.clone().unwrap_or_default();
             let install: Option<String> = p.update.as_ref().and_then(|u| u.npm.as_ref().map(|n| format!("npm install -g {n}")).or_else(|| u.url.as_ref().map(|url| format!("curl -fsSL {url} | bash"))));
             let (id, name, copy) = (p.id.clone(), p.name.clone(), install.clone());
-            let tile = panel(c).flex_row().items_center().gap_2p5().px_2p5().py_2()
-                .child(mark_tile(c, &p.id, 24.0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
-                    .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
-                    .child(div().truncate().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(install.unwrap_or_else(|| format!("Needs `{command}` on PATH")))))
+            grid = grid.child(div().flex().items_center().gap(SP_5).min_h(px(52.0)).py(SP_4).border_b_1().border_color(c.border)
+                .child(plain_mark(c, &p.id, 20.0))
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
+                    .child(div().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(install.unwrap_or_else(|| format!("Needs `{command}` on PATH")))))
                 .when_some(copy, |d, text| d.child(
-                    plain_button(c, SharedString::from(format!("copy-install-{id}")), "Copy").flex().items_center().gap_1()
+                    button(c, SharedString::from(format!("copy-install-{id}")), Look::Ghost)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             this.toast(format!("Copied install command for {name}"), cx);
-                        })),
-                ));
-            grid = grid.child(div().w(relative(0.5)).p(px(4.0)).child(tile));
+                        }))
+                        .child(Icon::new(IconName::Copy).size(ICON_XS))
+                        .child("Copy"),
+                )));
         }
-        let plugins_tile = div().id("agents-more-plugins").flex().items_center().justify_center().gap_2().h(px(40.0)).rounded(px(9.0)).border_1().border_dashed().border_color(c.border_strong)
-            .text_size(T_SM).text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
+        let plugins_row = div().id("agents-more-plugins").flex().items_center().gap(SP_5).h(px(44.0)).text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.accent).cursor_pointer().hover(|d| d.opacity(0.8))
             .on_click(cx.listener(|this, _, window, cx| this.open_settings_page("plugins", window, cx)))
-            .child(Icon::new(IconName::Puzzle).size(px(14.0)))
-            .child("More agents come from plugins")
-            .child(Icon::new(IconName::ChevronRight).size(px(12.0)));
-        let check_link = link(c, "agents-install-check", "Check").on_click(cx.listener(|this, _, _, cx| this.check_versions(cx)));
-        let install_section = div().relative().flex().flex_col().gap_3()
+            .child(div().size(px(20.0)).flex().items_center().justify_center().text_color(c.muted).child(Icon::new(IconName::Puzzle).size(ICON_SM)))
+            .child("More agents come from plugins ›");
+        let check_link = button(c, "agents-install-check", Look::Ghost).on_click(cx.listener(|this, _, _, cx| this.check_versions(cx))).child("Check");
+        let install_section = div().relative()
             .child(canvas(move |bounds, _, _| install_bounds.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full())
-            .when(!missing.is_empty(), |d| d
-                .child(heading(c, "Available to install", vec![badge(c.subtle, missing.len().to_string()).into_any_element()], Some(div().flex().items_center().gap_1().child("Copy the command, run it in a terminal, then").child(check_link).into_any_element())))
-                .child(grid))
-            .child(plugins_tile);
+            .child(if missing.is_empty() {
+                sect(c, "Available to install").child(plugins_row).into_any_element()
+            } else {
+                sect(c, "Available to install").hint("Copy the command, run it in a terminal, then Check.").right(check_link)
+                    .child(div().flex().flex_col().child(grid).child(plugins_row)).into_any_element()
+            });
 
-        div().flex().flex_col().gap_4().child(top).child(table).child(note).child(install_section)
+        page_col().child(installed).child(install_section)
     }
 
     /// New panes: the default agent, what's used when it isn't installed, and worktrees.
@@ -363,7 +337,8 @@ impl Root {
         let s = self.state.read(cx).clone();
         let chosen = s.default_provider.clone().unwrap_or_else(|| "winfer".into());
         let resolved = s.default_provider_id();
-        let mut grid = div().grid().grid_cols(5).gap_2();
+        let cols = grid_cols(self.settings.as_ref().map_or(816.0, |u| u.content_w), 170.0, 8.0).min(4);
+        let mut grid = card_grid(cols, SP_4);
         for p in &s.providers {
             let on = p.id == chosen;
             let id = p.id.clone();
@@ -373,36 +348,38 @@ impl Root {
                 "winfer" => "recommended",
                 _ => "installed",
             };
-            let tile = div().id(SharedString::from(format!("default-agent-{id}"))).flex().flex_col().items_center().gap_1p5().pt_3().pb_2p5().px_1p5().rounded(px(10.0)).bg(c.panel).cursor_pointer()
-                .border_1().when(on, |d| d.border_color(c.accent).bg(c.accent_soft))
-                .when(!on, |d| d.border_color(c.edge).hover(move |d| d.bg(c.hover)))
+            let mark = if p.id == "shell" { div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().text_color(c.muted).child(Icon::new(IconName::SquareTerminal).size(ICON_SM)) } else { plain_mark(c, &p.id, 20.0) };
+            let tile = card(c).flex_row().items_center().gap(SP_5).h(px(52.0)).px(SP_6)
+                .map(|d| if on { picked(c, d) } else { d })
                 .when(!p.installed && p.id != "shell", |d| d.opacity(0.5))
+                .child(mark)
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
+                    .child(div().text_size(T_XS).text_color(c.subtle).child(status)));
+            grid = grid.child(tile.id(SharedString::from(format!("default-agent-{id}"))).cursor_pointer()
+                .when(!on, |d| d.hover(move |d| d.bg(c.hover)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
                     this.update_state(cx, |s| s.default_provider = if id == "winfer" { None } else { Some(id) });
-                }))
-                .child(mark_tile(c, &p.id, 30.0))
-                .child(div().max_w_full().truncate().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(p.name.clone()))
-                .child(div().text_size(px(10.5)).text_color(if on && p.id == "winfer" { c.accent } else { c.subtle }).child(status));
-            grid = grid.child(tile);
+                })));
         }
-        let mark = self.reset_mark("agents.default", c, cx);
-        let head = heading(c, "Default agent", mark.into_iter().collect(), Some(div().child("⌘T, splits and new windows start this agent").into_any_element()));
 
         // Not installed: what new panes start instead.
         let fallback_note = (chosen != resolved).then(|| {
-            super::settings_kit::banner(c.warning, IconName::TriangleAlert, format!("{} isn't installed, so new panes start {} until it is.", s.provider_name(&chosen), s.provider_name(&resolved)))
+            banner(c.warning, IconName::TriangleAlert, format!("{} isn't installed, so new panes start {} until it is.", s.provider_name(&chosen), s.provider_name(&resolved)))
         });
-        let mut chain = div().flex().items_center().flex_wrap().gap_2();
+        let mut chain = div().flex().items_center().gap(SP_4).text_size(T_SM).text_color(c.muted);
         for (i, id) in ["winfer", "claude", "shell"].into_iter().enumerate() {
             if i > 0 {
-                chain = chain.child(Icon::new(IconName::ArrowRight).size(px(13.0)).text_color(c.subtle));
+                chain = chain.child(Icon::new(IconName::ChevronRight).size(ICON_XS).text_color(c.subtle));
             }
-            chain = chain.child(div().flex().items_center().gap_1p5().pl_1().pr_2().py_1().rounded_full().bg(c.app).border_1().border_color(c.edge).text_size(T_SM).text_color(c.muted)
-                .child(mark_tile(c, id, 20.0)).child(s.provider_name(id)));
+            let mark = if id == "shell" { div().size(px(16.0)).flex().items_center().justify_center().text_color(c.muted).child(Icon::new(IconName::SquareTerminal).size(ICON_XS)) } else { plain_mark(c, id, 16.0) };
+            chain = chain.child(div().flex().items_center().gap(SP_3).child(mark).child(s.provider_name(id)));
         }
-        let fallback_title = heading(c, "When the default agent isn't installed", vec![], Some(div().child("first one installed").into_any_element()));
-        let fallback = panel(c).px_3p5().py_3().child(chain);
+        let default = sect(c, "Default agent").hint("⌘T, splits and new windows start this agent.").mark(self.reset_mark("agents.default", c, cx))
+            .child(grid)
+            .children(fallback_note)
+            .child(rows(c).child(srow(c, "When the default agent isn't installed").desc("New panes start the first one installed.").control(chain)));
 
         let workspace = s.active().map(|w| (w.name.clone(), w.use_worktrees));
         let worktree = workspace.map(|(name, on)| {
@@ -411,21 +388,20 @@ impl Root {
                     w.use_worktrees = !w.use_worktrees;
                 }
             }));
-            div().flex().flex_col().gap_4()
-                .child(heading(c, "This workspace", vec![], Some(div().flex().items_center().gap_1().px_1p5().rounded_full().bg(c.hover).text_size(T_XS)
-                    .child(Icon::new(IconName::FolderOpen).size(px(11.0))).child(name).into_any_element())))
-                .child(panel(c).child(option_row(c, IconName::GitBranch, "Always open new agents in their own worktree", None,
-                    Some("Each new agent gets its own git worktree, so agents can't overwrite each other's files. Saved for this workspace only."), toggle, true)))
+            let tag = div().flex().items_center().gap(SP_2).h(px(20.0)).px(SP_3).rounded(px(5.0)).bg(c.hover).text_size(T_XS).text_color(c.muted)
+                .child(Icon::new(IconName::FolderOpen).size(px(11.0))).child(name.clone());
+            sect(c, "This workspace").hint(format!("Saved for {name} only.")).right(tag)
+                .child(rows(c).child(srow(c, "Always open new agents in their own worktree").desc("Each agent gets its own git worktree, so agents can't overwrite each other's files.").control(toggle)))
         });
 
         let clean = super::cleanup::auto_clean(&s);
         let clean_toggle = self.toggle("auto-clean-worktrees", clean, c, cx, move |this, cx| this.set_rest("worktrees", "autoClean", json!(!clean), cx));
         let clean_mark = self.reset_mark("worktrees.autoClean", c, cx);
-        let cleanup = div().flex().flex_col().gap_4()
-            .child(heading(c, "All workspaces", vec![], None))
-            .child(panel(c).child(option_row(c, IconName::GitBranch, "Auto-clean merged worktrees", clean_mark, super::settings_harness::hint("Auto-clean merged worktrees").as_deref(), clean_toggle, true)));
+        let clean_hint = super::settings_harness::hint("Auto-clean merged worktrees").unwrap_or_else(|| "Removes a task's worktree once its branch is merged.".into());
+        let cleanup = sect(c, "All workspaces")
+            .child(rows(c).child(srow(c, "Auto-clean merged worktrees").desc(clean_hint).reset(clean_mark).control(clean_toggle)));
 
-        div().flex().flex_col().gap_4().child(head).child(grid).children(fallback_note).child(fallback_title).child(fallback).children(worktree).child(cleanup)
+        page_col().child(default).children(worktree).child(cleanup)
     }
 
     /// System prompt: the editor, always open.
@@ -443,34 +419,24 @@ impl Root {
         };
         let _ = window;
         // Default puts the built-in prompt back, None saves an empty one; Custom is any other text.
-        let mut pick = div().flex_shrink_0().flex().gap(px(2.0)).p(px(2.0)).rounded(R_MD).bg(c.app).border_1().border_color(c.edge);
+        let mut pick = seg_track(c);
         for (value, label, tip) in [("default", "Default", "Use winfer's built-in prompt"), ("custom", "Custom", "Edit the text below and save"), ("none", "None", "Start agents without a system prompt")] {
-            let on = value == state;
-            pick = pick.child(
-                div().id(SharedString::from(format!("prompt-mode-{value}"))).h(px(24.0)).flex().items_center().px_2p5().rounded(R_SM).text_size(T_SM).cursor_pointer()
-                    .when(on, |d| d.bg(c.active).text_color(c.fg))
-                    .when(!on, |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let (stored, text) = match value {
-                            "default" => (None, crate::model::DEFAULT_SYSTEM_PROMPT.to_string()),
-                            "none" => (Some(String::new()), String::new()),
-                            _ => return,
-                        };
-                        this.update_state(cx, |s| s.system_prompt = stored);
-                        if let Some(ui) = this.settings.as_ref() {
-                            ui.system_prompt.update(cx, |e, cx| e.set_value(text, window, cx));
-                        }
-                    }))
-                    .child(label),
-            );
+            pick = pick.child(seg_item(c, SharedString::from(format!("prompt-mode-{value}")), value == state)
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let (stored, text) = match value {
+                        "default" => (None, crate::model::DEFAULT_SYSTEM_PROMPT.to_string()),
+                        "none" => (Some(String::new()), String::new()),
+                        _ => return,
+                    };
+                    this.update_state(cx, |s| s.system_prompt = stored);
+                    if let Some(ui) = this.settings.as_ref() {
+                        ui.system_prompt.update(cx, |e, cx| e.set_value(text, window, cx));
+                    }
+                }))
+                .child(label));
         }
         let lines = if text.trim().is_empty() { 0 } else { text.lines().count() };
-        let (state_badge, state_color) = match state {
-            "default" => ("Default", c.subtle),
-            "none" => ("None", c.warning),
-            _ => ("Custom", c.accent),
-        };
         let save = cx.listener(|this, _: &ClickEvent, _, cx| {
             let Some(ui) = this.settings.as_ref() else { return };
             let text = ui.system_prompt.read(cx).value().trim().to_string();
@@ -483,20 +449,18 @@ impl Root {
                 ui.system_prompt.update(cx, |e, cx| e.set_value(text, window, cx));
             }
         });
-        let editor_title = heading(c, "System prompt", [Some(badge(state_color, state_badge).into_any_element()), self.reset_mark("agents.prompt", c, cx)].into_iter().flatten().collect(), Some(pick.into_any_element()));
-        let editor = panel(c).overflow_hidden()
-            .child(div().p_2p5().bg(c.app).font_family(mono.clone()).child(Textarea::new(&prompt).h(px(280.0)).appearance(false).text_size(px(12.5))))
-            .child(div().flex().items_center().gap_2().px_3().py_2().border_t_1().border_color(c.border).font_family(mono).text_size(T_XS).text_color(c.subtle)
+        let editor = div().flex().flex_col().gap(SP_4)
+            .child(div().p(SP_5).rounded(R_SM).border_1().border_color(c.border_strong).font_family(mono.clone()).child(Textarea::new(&prompt).h(px(240.0)).appearance(false).text_size(T_SM)))
+            .child(div().flex().items_center().gap(SP_3).h(H_BTN).text_size(T_XS).text_color(c.subtle)
                 .child(format!("{lines} line{} · {} characters", if lines == 1 { "" } else { "s" }, text.trim().chars().count()))
                 .child(div().flex_1())
                 .when(dirty, |d| d
                     .child(plain_button(c, "prompt-discard", "Discard").on_click(discard))
-                    .child(super::orchestration::accent_button(c, "prompt-save", "Save", true).on_click(save)))
+                    .child(button(c, "prompt-save", Look::Primary).child("Save").on_click(save)))
                 .when(!dirty, |d| d.child(div().flex().items_center().gap_1().child(Icon::new(IconName::Check).size(px(11.0)).text_color(c.success)).child("Saved"))));
-        div().flex().flex_col().gap_4()
-            .child(super::settings_kit::intro(c, "Given to every agent when it starts or restarts. Changes apply to agents started after saving.", None))
-            .child(editor_title)
-            .child(editor)
+        page_col().child(sect(c, "System prompt").hint("Given to every agent when it starts or restarts. Changes apply to agents started after saving.")
+            .child(rows(c).child(srow(c, "Prompt").desc("Default uses winfer's built-in prompt; None starts agents without one.").reset(self.reset_mark("agents.prompt", c, cx)).control(pick)))
+            .child(editor))
     }
 
     /// Tools: the optional tools, by group.
@@ -505,43 +469,34 @@ impl Root {
         let tools = self.optional_tools(cx);
         let on_count = tools.iter().filter(|n| s.enabled_tools.iter().any(|t| t == *n)).count();
         let total = tools.len();
-        let summary = panel(c).flex_row().items_center().gap_3().px_3p5().py_3()
-            .child(super::settings_kit::icon_tile(c.accent, IconName::Gauge, 30.0))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
-                .child(div().flex().items_center().gap_2().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg)
-                    .child(format!("{on_count} of {total} optional tools on"))
-                    .children(self.reset_mark("agents.tools", c, cx)))
-                .child(div().text_size(px(11.5)).text_color(c.subtle).child("Rarely used tools stay off, so they don't spend context on every request. Turn one on when your agents need it.")));
-        let mut out = div().flex().flex_col().gap_4().child(summary);
+        let mut out = page_col();
+        let mut first = true;
         for group in ["Browser", "Knowledge"] {
             let in_group: Vec<_> = tools.iter().copied().filter(|n| optional_tool_meta(n).0 == group).collect();
             if in_group.is_empty() {
                 continue;
             }
-            let note = (group == "Knowledge").then(|| div().child("from the knowledge-base plugin").into_any_element());
-            out = out.child(heading(c, group, vec![], note));
-            let mut grid = div().flex().flex_wrap().mx(px(-4.0));
+            let mut list = rows(c);
             for name in in_group {
                 let on = s.enabled_tools.iter().any(|t| t == name);
-                let (_, label, hint, icon) = optional_tool_meta(name);
-                let tile = div().id(SharedString::from(format!("tool-{name}"))).flex().items_center().gap_2p5().px_3().py_2p5().rounded(px(9.0)).bg(c.panel).cursor_pointer()
-                    .border_1().border_color(if on { alpha(c.accent, 0.6) } else { c.edge })
-                    .when(!on, |d| d.hover(move |d| d.bg(c.hover)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_state(cx, |s| {
-                            if s.enabled_tools.iter().any(|t| t == name) {
-                                s.enabled_tools.retain(|t| t != name);
-                            } else {
-                                s.enabled_tools.push(name.to_string());
-                            }
-                        });
-                    }))
-                    .child(super::settings_kit::icon_tile(if on { c.accent } else { c.muted }, icon, 28.0))
-                    .child(super::settings_kit::small_label(c, label, hint))
-                    .child(mini_switch(c, on));
-                grid = grid.child(div().w(relative(0.5)).p(px(4.0)).child(tile));
+                let (_, label, hint, _) = optional_tool_meta(name);
+                let toggle = self.toggle(SharedString::from(format!("tool-{name}")), on, c, cx, move |this, cx| {
+                    this.update_state(cx, |s| {
+                        if s.enabled_tools.iter().any(|t| t == name) {
+                            s.enabled_tools.retain(|t| t != name);
+                        } else {
+                            s.enabled_tools.push(name.to_string());
+                        }
+                    });
+                });
+                list = list.child(srow(c, label).desc(format!("{hint}.")).control(toggle));
             }
-            out = out.child(grid);
+            let mut head = sect(c, group).hint(if group == "Knowledge" { "From the knowledge-base plugin." } else { "Rarely used tools stay off, so they don't spend context on every request." });
+            if first {
+                head = head.mark(self.reset_mark("agents.tools", c, cx)).right(div().text_size(T_SM).text_color(c.subtle).child(format!("{on_count} of {total} on")));
+                first = false;
+            }
+            out = out.child(head.child(list));
         }
         out
     }
@@ -558,30 +513,24 @@ impl Root {
         // When an agent finishes: two checks and what the review card then shows.
         let tests_toggle = self.toggle("review-tests", auto_tests, c, cx, move |this, cx| this.set_rest("review", "autoTests", Value::Bool(!auto_tests), cx));
         let shots_toggle = self.toggle("review-shots", shots, c, cx, move |this, cx| this.set_rest("review", "screenshots", Value::Bool(!shots), cx));
-        let options = panel(c).flex_1().min_w_0().bg(c.raised)
-            .child(option_row(c, IconName::FlaskConical, "Run tests when an agent finishes", self.reset_mark("review.tests", c, cx), Some("The project's tests, in the agent's folder."), tests_toggle, true))
-            .child(option_row(c, IconName::Camera, "Screenshot the dev server", self.reset_mark("review.screenshots", c, cx), Some("Shows the agent's running app on its review card."), shots_toggle, false));
-        let line = |icon: IconName, text: &'static str, color: Hsla| div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.muted).child(Icon::new(icon).size(px(12.0)).text_color(color)).child(text);
-        let preview = div().w(px(230.0)).flex_shrink_0().flex().flex_col().gap_2().p_2p5().rounded(px(9.0)).bg(c.app)
-            .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("THE REVIEW CARD SHOWS"))
-            .child(line(IconName::FileText, "The diff and a summary", c.subtle))
-            .when(auto_tests, |d| d.child(line(IconName::CircleCheck, "Test results", c.success)))
-            .when(shots, |d| d.child(line(IconName::Image, "A screenshot of the app", c.accent)));
-        let finishes = panel(c).flex_row().gap_3().p_3p5().child(options).child(preview);
-        let finishes_title = heading(c, "When an agent finishes", vec![], Some(div().child("Checks that run on their own and land on the agent's review card.").into_any_element()));
+        let shows = [Some("the diff and a summary"), auto_tests.then_some("test results"), shots.then_some("a screenshot of the app")].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let finishes = sect(c, "When an agent finishes").hint("Checks that run on their own and land on the agent's review card.")
+            .child(rows(c)
+                .child(srow(c, "Run tests when an agent finishes").desc("The project's tests, in the agent's folder.").reset(self.reset_mark("review.tests", c, cx)).control(tests_toggle))
+                .child(srow(c, "Screenshot the dev server").desc("Shows the agent's running app on its review card.").reset(self.reset_mark("review.screenshots", c, cx)).control(shots_toggle)))
+            .child(note(c, IconName::FileText, format!("The review card then shows {shows}.")));
 
         // Progress estimates.
         let on_toggle = self.toggle("progress-on", progress_on, c, cx, move |this, cx| this.set_rest("progress", "enabled", Value::Bool(!progress_on), cx));
         let ai_link = link(c, "progress-ai-link", "AI model").on_click(cx.listener(|this, _, window, cx| this.open_settings_page("ai", window, cx)));
-        let sub = div().flex().items_center().gap_1().text_size(T_SM).text_color(c.subtle).child("Asks the").child(ai_link).child("how far each working agent is.").into_any_element();
+        let sub = div().flex().flex_wrap().items_center().gap(SP_1).child("Asks the").child(ai_link).child("how far each working agent is.");
         let every = self.seg_control("progress-every", vec![(30u64, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")], interval, c, cx, |this, v, cx| this.set_rest("progress", "intervalSec", json!(v), cx));
-        let progress_title = heading(c, "Estimate how far working agents are", self.reset_mark("progress.enabled", c, cx).into_iter().collect(), Some(on_toggle.into_any_element()));
-        let progress = panel(c).gap_2().px_3p5().py_3().when(!progress_on, |d| d.opacity(0.45))
-            .child(sub)
-            .child(div().flex().items_center().gap_2().text_size(T_MD).text_color(c.fg).child("Check every").children(self.reset_mark("progress.interval", c, cx)).child(div().flex_1()).child(every))
-            .child(div().text_size(T_SM).text_color(c.subtle).child("Agents whose output hasn't changed since the last check are skipped, so idle panes cost nothing."));
+        let progress = sect(c, "Progress").child(rows(c)
+            .child(srow(c, "Estimate how far working agents are").desc_el(sub).reset(self.reset_mark("progress.enabled", c, cx)).control(on_toggle))
+            .child(srow(c, "Check every").desc("Agents whose output didn't change are skipped, so idle panes cost nothing.").reset(self.reset_mark("progress.interval", c, cx)).control(every)
+                .disabled(!progress_on, "Turn on progress estimates to change this")));
 
-        div().flex().flex_col().gap_4().child(finishes_title).child(finishes).child(progress_title).child(progress)
+        page_col().child(finishes).child(progress)
     }
 }
 

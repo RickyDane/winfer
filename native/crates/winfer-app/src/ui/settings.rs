@@ -987,7 +987,11 @@ impl Root {
                         _ => d.border_1().border_color(gpui_kit::transparent_black()).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)),
                     })
                     .on_click(cx.listener(move |this, _, window, cx| this.open_settings_page(pid, window, cx)))
-                    .child(Icon::new(picon).size(ICON_SM).text_color(if on { c.fg } else { c.subtle }))
+                    .map(|d| if pid == "winfer-code" {
+                        d.child(div().size(ICON_SM).flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, "winfer", 13.0, if on { 1.0 } else { 0.8 })))
+                    } else {
+                        d.child(Icon::new(picon).size(ICON_SM).text_color(if on { c.fg } else { c.subtle }))
+                    })
                     .child(plabel)
                     .when(page_dot(pid), |d| d.child(dot("settings-sub-dot", pid == "updates" && updating)))
                     .when(count > 0, |d| d.child(div().min_w(px(16.0)).h(px(15.0)).px(SP_2).flex().items_center().justify_center().rounded_full().bg(c.accent_soft).text_size(px(10.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(count.to_string()))),
