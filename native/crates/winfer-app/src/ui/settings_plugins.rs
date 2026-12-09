@@ -402,7 +402,7 @@ impl Root {
                     .child(div().flex_1().min_w_0().flex().flex_col()
                         .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(str_of(&e["name"]).to_string()))
                         .child(div().truncate().text_size(T_XS).text_color(c.subtle).child(format!("{author}{version}")))))
-                .child(div().id(SharedString::from(format!("desc-{id}"))).text_size(T_SM).text_color(if description.is_some() { c.muted } else { c.subtle }).cursor_pointer().when(!open, |d| d.line_clamp(3))
+                .child(div().id(SharedString::from(format!("desc-{id}"))).text_size(T_SM).text_color(if description.is_some() { c.muted } else { c.subtle }).cursor_pointer().when(!open, |d| d.line_clamp(3).text_ellipsis())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.plugin_page.expanded = if open { None } else { Some(toggle.clone()) };
                         cx.notify();
