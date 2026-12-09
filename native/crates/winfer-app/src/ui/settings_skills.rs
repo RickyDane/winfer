@@ -317,7 +317,7 @@ impl Root {
         let hint = if none {
             div().flex().items_center().gap_1p5().text_color(c.danger).child(Icon::new(IconName::CircleAlert).size(px(12.0))).child("Pick at least one agent.")
         } else {
-            div().flex().items_center().gap_1p5().text_color(c.subtle).child(Icon::new(IconName::Info).size(px(12.0))).child("New installs and “Add to…” go here. Codex, OpenCode, Cursor and other agents also read the shared .agents folder.")
+            div().flex().items_center().gap_1p5().text_color(c.subtle).child(Icon::new(IconName::Info).size(px(12.0)).flex_shrink_0()).child(div().flex_1().min_w_0().child("New installs and “Add to…” go here. Codex, OpenCode, Cursor and other agents also read the shared .agents folder."))
         };
         div().flex().flex_col().gap_2()
             .child(panel(c).flex_row().items_center().gap_2p5().pl_3p5().pr_2p5().py_2()
@@ -358,9 +358,8 @@ impl Root {
         } else {
             state_box(IconName::LoaderCircle, "Reading the repo…".into())
         };
-        out.child(div().flex().items_start().gap_3p5()
-            .child(sources)
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_2p5().child(head).child(search_field(c, search, count)).child(body)))
+        out.child(sources)
+            .child(div().flex().flex_col().gap_2p5().child(head).child(search_field(c, search, count)).child(body))
     }
 
     /// The repos to browse: the built-in ones, yours (removable) and a field to add one.
@@ -368,8 +367,9 @@ impl Root {
         let sources = self.skill_list("sources", cx).unwrap_or_default();
         let new_repo = self.skill_page.new_repo.clone().unwrap();
         let mono = crate::fonts::mono(cx);
-        let mut list = panel(c).w(px(184.0)).flex_shrink_0().gap_0p5().p_1p5()
-            .child(div().px_2().pt_1p5().pb_1().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("SOURCES"));
+        // A wrapping strip above the listing: the sources and the field to add one.
+        let mut list = panel(c).flex_row().flex_wrap().items_center().gap_1().p_1p5()
+            .child(div().px_2().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("SOURCES"));
         let entries: Vec<(String, String, bool)> = FEATURED.iter().map(|f| (f.0.to_string(), f.1.to_string(), true)).chain(sources.iter().map(|r| (r.clone(), r.clone(), false))).collect();
         for (repo, name, builtin) in entries {
             let on = repo == source;
@@ -378,7 +378,7 @@ impl Root {
             let letter = name.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default();
             let pick = repo.clone();
             let (remove, rest) = (repo.clone(), sources.clone());
-            list = list.child(div().id(SharedString::from(format!("source-{repo}"))).flex().items_center().gap_2().h(px(32.0)).px_2().rounded(px(7.0)).text_size(px(12.5)).cursor_pointer()
+            list = list.child(div().id(SharedString::from(format!("source-{repo}"))).flex_shrink_0().flex().items_center().gap_2().h(px(30.0)).px_2().rounded(px(7.0)).text_size(px(12.5)).cursor_pointer()
                 .when(on, |d| d.bg(alpha(c.accent, 0.14)).text_color(c.fg))
                 .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -388,7 +388,7 @@ impl Root {
                     this.set_page_tab("skills", "discover", cx);
                 }))
                 .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(alpha(tint, 0.2)).text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(tint).child(letter))
-                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(div().max_w(px(180.0)).truncate().child(name))
                 .when_some(count, |d, n| d.child(div().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(n.to_string())))
                 .when(!builtin, |d| d.child(div().id(SharedString::from(format!("source-x-{repo}"))).size(px(18.0)).flex().items_center().justify_center().rounded(px(4.0)).text_color(c.subtle).cursor_pointer()
                     .hover(move |d| d.bg(c.active).text_color(c.fg))
@@ -404,7 +404,7 @@ impl Root {
                     .child(Icon::new(IconName::X).size(px(11.0))))));
         }
         let error = self.skill_page.repo_error;
-        list.child(div().mt_1().pt_1p5().px_0p5().border_t_1().border_color(c.border).flex().items_center().gap_1()
+        list.child(div().w(px(220.0)).flex_shrink_0().flex().items_center().gap_1()
                 .child(div().flex_1().min_w_0().h(px(26.0)).flex().items_center().px_2().rounded(R_SM).bg(c.app).border_1().border_color(if error { alpha(c.danger, 0.6) } else { c.edge })
                     .child(Input::new(&new_repo).appearance(false).text_size(px(11.5))))
                 .child(div().id("skills-add-source").size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).bg(c.raised).border_1().border_color(c.edge).text_color(c.fg).cursor_pointer()
@@ -455,7 +455,7 @@ impl Root {
             grid = grid.child(div().w(relative(0.5)).p(px(4.0)).child(panel(c).size_full().gap_1p5().px_3().py(px(11.0))
                 .child(div().flex().items_center().gap_1p5().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(Icon::new(IconName::WandSparkles).size(px(13.0)).text_color(c.accent)).child(div().truncate().child(name.clone())))
                 .child(div().truncate().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(format!("{path} · {files} file{}", if files == 1 { "" } else { "s" })))
-                .child(div().id(SharedString::from(format!("skill-desc-{path}"))).text_size(px(11.5)).text_color(if description.is_some() { c.muted } else { c.subtle }).cursor_pointer().when(!open, |d| d.line_clamp(3))
+                .child(div().id(SharedString::from(format!("skill-desc-{path}"))).text_size(px(11.5)).text_color(if description.is_some() { c.muted } else { c.subtle }).cursor_pointer().when(!open, |d| d.line_clamp(4).text_ellipsis())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.skill_page.expanded = if open { None } else { Some(toggle.clone()) };
                         cx.notify();
