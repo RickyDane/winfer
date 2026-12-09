@@ -611,11 +611,20 @@ impl Root {
                     Some(HomePane::Task(t)) => self.task_goal(&t),
                     _ => None,
                 };
-                let headless = should_spawn_headless(me, &provider.id, s.open_sub_threads_as_panes());
+                // Whose the new agent is: a task orchestrator's (or a Home-run thread's agent's)
+                // joins that task as its sub-thread; a shell is a plain pane; any other agent
+                // starts a thread of the user's own, saved and in the sidebar (start_thread).
+                let parent = match crate::voice::home_pane(&me.id) {
+                    Some(HomePane::Task(t)) => Some(t.to_string()),
+                    _ => super::home_nav::owning_task(&self.home.tasks, &me.id, None).filter(|t| self.task(t).is_some_and(|t| t.managed())).map(str::to_string),
+                };
+                let sub_thread = parent.is_some() || should_spawn_headless(me, &provider.id, false);
+                let headless = sub_thread && provider.id != "shell" && !s.open_sub_threads_as_panes();
+                let title = a["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
                 let opts = AddPane {
                     task_goal,
                     // The name the spawning agent gives it (its orchestrator's, for a task's agents).
-                    orchestrator_title: a["title"].as_str().map(str::to_string),
+                    orchestrator_title: title.clone(),
                     workspace_id: Some(ws.id.clone()),
                     prompt: a["prompt"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string),
                     worktree: a["worktree"].as_bool(),
@@ -625,19 +634,37 @@ impl Root {
                         None => None,
                     },
                     effort: a["effort"].as_str().map(str::trim).filter(|e| !e.is_empty() && *e != "default").map(str::to_string),
-                    split_from: (!headless).then(|| me.id.clone()).filter(|id| ws.panes.iter().any(|p| p.id == *id)),
+                    split_from: (!headless).then(|| me.id.clone()).filter(|id| ws.panes.iter().any(|p| p.id == *id && !p.headless)),
                     headless,
                     ..Default::default()
                 };
+                if !sub_thread && provider.id != "shell" {
+                    let (task, new_id) = self.start_session(&provider.id, opts, cx)?;
+                    let mut task = task.ok_or_else(|| "Couldn't start it as a thread.".to_string())?;
+                    if let Some(name) = title
+                        && let Some(t) = self.task_mut(&task.id)
+                    {
+                        t.name = name;
+                        t.custom_name = true;
+                        task = t.clone();
+                    }
+                    self.save_home(cx);
+                    self.update_state(cx, |s| s.log_activity(&ws.id, format!("{who} started {} as {}", provider.name, task.title()), Some(me.provider.clone())));
+                    let s = self.state.read(cx);
+                    let fresh = s.workspaces.iter().find(|w| w.id == ws.id).cloned().unwrap_or_default();
+                    let index = order(&fresh).iter().position(|p| p.id == new_id).unwrap_or(0) + 1;
+                    return Ok(format!("Started {} as a new thread, {} (pane {index}): the user sees it in the sidebar and can open its chat.", provider.name, task.title()));
+                }
                 let new_id = self.state.update(cx, |s, cx| {
                     let id = s.add_pane(&provider.id, opts);
                     s.log_activity(&ws.id, format!("{who} started {}", provider.name), Some(me.provider.clone()));
                     cx.notify();
                     id
                 });
-                if let Some(HomePane::Task(t)) = crate::voice::home_pane(&me.id) {
-                    let t = t.to_string();
-                    self.home_owns(&me.id, &new_id, cx);
+                if let Some(t) = parent.filter(|_| provider.id != "shell") {
+                    if matches!(crate::voice::home_pane(&me.id), Some(HomePane::Task(_))) {
+                        self.home_owns(&me.id, &new_id, cx);
+                    }
                     self.task_gets_pane(&t, &new_id, cx);
                 } else if self.is_users_pane(&me.id) {
                     // What the user's own agents start is theirs too.
@@ -650,7 +677,8 @@ impl Root {
                     self.start_detached(&new_id, cx);
                 }
                 let index = order(&fresh).iter().position(|p| p.id == new_id).unwrap_or(0) + 1;
-                Ok(format!("Started {} as pane {index}.", provider.name))
+                let what = if provider.id == "shell" { "pane" } else { "sub-thread, pane" };
+                Ok(format!("Started {} as {what} {index}.", provider.name))
             }
             "notify_user" => {
                 let message = a["message"].as_str().unwrap_or("An agent needs you").to_string();

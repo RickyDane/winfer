@@ -16,17 +16,18 @@ pub(super) struct Beside {
     pub dir: SplitDir,
 }
 
-/// A chat pane saved bare (not in any thread) by an older version: it becomes a thread on load.
-/// Shells and terminal agents stay panes, and so do panes that belong to something else: a race,
-/// an agent that started them (a sub-agent), a machine's mirror, a local-only conductor's agent,
-/// a remote task's orchestrator.
+/// An agent pane saved bare (not in any thread) by an older version, or made bare by any path:
+/// it becomes a thread on load (a race's racers too, each its own). Shells stay panes, and so do
+/// panes that belong to something else: a sub-agent whose parent is in a thread (it joins that
+/// thread, see [`sub_agents_to_adopt`]), a machine's mirror, what the local-only conductor wrote
+/// to (kept from Home's cloud orchestrator, which reads the thread list), a remote task's
+/// orchestrator.
 pub(super) fn is_bare_chat_pane(w: &Workspace, p: &crate::model::Pane, tasks: &[HomeTask], is_chat: &impl Fn(&crate::model::Pane) -> bool) -> bool {
     w.remote.is_none()
         && p.remote.is_none()
         && !p.headless
         && p.provider != "shell"
-        && p.race_id.is_none()
-        && p.parent_pane.is_none()
+        && p.parent_pane.as_deref().is_none_or(|parent| super::home_nav::owning_task(tasks, parent, None).is_none())
         && !p.local_only
         // A remote task's orchestrator shown here, titled "Task N · …".
         && !p.custom_title.as_deref().is_some_and(crate::model::is_task_title)
@@ -147,8 +148,12 @@ impl NewThread {
 
 impl Root {
     /// THE entry point for starting a thread on this machine: every path that starts an agent
-    /// session as a thread goes through here (⌘T, splits and the New pane dialog via
-    /// [`Self::open_session`], the start page, voice, plugins, the phone). It makes the agent's
+    /// session goes through here (⌘T, splits, the palette and the New pane dialog via
+    /// [`Self::open_session`]; races, recipes, worktrees, the phone, account handoffs and the winfer
+    /// MCP tools `spawn_agent`/`spawn_panes` via [`Self::start_session`]; the start page and the New
+    /// thread dialog via `start_direct_light_task`, Home's tasks via `spawn_for_task`, which build
+    /// the same thread). Orchestrators that split work into parallel threads call it once per
+    /// thread. It makes the agent's
     /// pane (never headless: a thread's own agent is a pane among its project's) and the thread
     /// (a Home task) that lists it, saved and in the sidebar. It doesn't change the view; callers
     /// show it with [`Self::show_new_session`]. Returns the thread and its pane.
@@ -156,9 +161,33 @@ impl Root {
         self.start_direct_thread_with(&new.provider, new.opts, cx)
     }
 
-    /// Whether a new session of `provider` is a chat (a thread) rather than a terminal (a pane).
-    pub(super) fn opens_as_thread(&self, provider: &str, cx: &App) -> bool {
-        provider == "winfer" && self.code_on(cx)
+    /// Whether a new session of `provider` is a thread: every agent is (WinferCode chats and agent
+    /// CLIs in a terminal alike); a shell is a plain pane (its sidebar row reads "Shell", it tiles
+    /// among the project's panes and has its own Overview tile).
+    pub(super) fn opens_as_thread(&self, provider: &str, _cx: &App) -> bool {
+        provider != "shell"
+    }
+
+    /// Starts `provider` without changing the view (races, recipes, worktrees, the phone, an
+    /// agent's `spawn_agent`): an agent as a new thread of the user's own through
+    /// [`Self::start_thread`], a shell as a plain pane. Returns the thread (none for a shell) and
+    /// the pane; a pane that isn't drawn starts anyway.
+    pub(super) fn start_session(&mut self, provider: &str, opts: AddPane, cx: &mut Context<Self>) -> Result<(Option<HomeTask>, String), String> {
+        if self.opens_as_thread(provider, cx) {
+            let (task, pane) = self.start_thread(NewThread::user(provider, opts), cx)?;
+            return Ok((Some(task), pane));
+        }
+        let pane = self.state.update(cx, |s, cx| {
+            let id = s.add_pane(provider, opts);
+            cx.notify();
+            id
+        });
+        let s = self.state.read(cx);
+        let shown = s.view() == View::Workspace && s.pane(&pane).is_some_and(|p| p.workspace_id == s.active_workspace_id);
+        if !shown {
+            self.start_detached(&pane, cx);
+        }
+        Ok((None, pane))
     }
 
     /// The Overview tile the focused pane or thread shows in (a thread's agent: its thread tile).
@@ -406,8 +435,12 @@ impl Root {
         if !self.home.loaded {
             return;
         }
-        let code_on = self.code_on(cx);
-        let chat = |p: &crate::model::Pane| self.code_models.contains_key(&p.id) || (p.provider == "winfer" && self.code_choice.get(&p.id).copied().unwrap_or(code_on));
+        // Every agent is a thread (shells aren't: `is_bare_chat_pane` keeps them out).
+        let chat = |p: &crate::model::Pane| p.provider != "shell";
+        let s = self.state.read(cx);
+        for (task, pane) in sub_agents_to_adopt(s, &self.home.tasks) {
+            self.task_gets_pane(&task, &pane, cx);
+        }
         let s = self.state.read(cx);
         if !s.workspaces.iter().any(|w| w.panes.iter().any(|p| is_bare_chat_pane(w, p, &self.home.tasks, &chat))) {
             return;
@@ -436,6 +469,18 @@ pub(super) fn own_agents_to_tile(s: &AppState, tasks: &[HomeTask]) -> Vec<String
             })
         })
         .cloned()
+        .collect()
+}
+
+/// Sub-agents (panes an agent started, `parent_pane`) not in any thread whose parent is: each
+/// joins its parent's thread as a sub-thread (`(task, pane)`).
+pub(super) fn sub_agents_to_adopt(s: &AppState, tasks: &[HomeTask]) -> Vec<(String, String)> {
+    s.workspaces
+        .iter()
+        .filter(|w| w.remote.is_none())
+        .flat_map(|w| w.panes.iter())
+        .filter(|p| p.remote.is_none() && p.provider != "shell" && !p.archived && super::home_nav::owning_task(tasks, &p.id, None).is_none())
+        .filter_map(|p| Some((super::home_nav::owning_task(tasks, p.parent_pane.as_deref()?, None)?.to_string(), p.id.clone())))
         .collect()
 }
 
@@ -473,19 +518,25 @@ mod tests {
     }
 
     #[test]
-    fn only_free_chat_panes_become_threads() {
-        let chat = |p: &Pane| p.provider == "winfer";
+    fn every_free_agent_pane_becomes_a_thread_and_shells_stay_panes() {
+        // What adopt_bare_chat_panes passes: every agent.
+        let agent = |p: &Pane| p.provider != "shell";
         let tasks = vec![HomeTask { id: "t1".into(), panes: vec!["owned".into()], ..Default::default() }];
         let w = ws(vec![]);
-        assert!(is_bare_chat_pane(&w, &pane("p", "winfer"), &tasks, &chat));
-        assert!(!is_bare_chat_pane(&w, &pane("p", "shell"), &tasks, &chat), "a shell stays a pane");
-        assert!(!is_bare_chat_pane(&w, &pane("p", "claude"), &tasks, &chat), "a terminal agent stays a pane");
-        assert!(!is_bare_chat_pane(&w, &pane("owned", "winfer"), &tasks, &chat), "already a thread's");
-        assert!(!is_bare_chat_pane(&w, &Pane { headless: true, ..pane("p", "winfer") }, &tasks, &chat));
-        assert!(!is_bare_chat_pane(&w, &Pane { race_id: Some("r".into()), ..pane("p", "winfer") }, &tasks, &chat));
-        assert!(!is_bare_chat_pane(&w, &Pane { parent_pane: Some("x".into()), ..pane("p", "winfer") }, &tasks, &chat));
+        assert!(is_bare_chat_pane(&w, &pane("p", "winfer"), &tasks, &agent));
+        assert!(is_bare_chat_pane(&w, &pane("p", "claude"), &tasks, &agent), "a terminal agent is a thread too");
+        assert!(!is_bare_chat_pane(&w, &pane("p", "shell"), &tasks, &agent), "a shell stays a pane");
+        assert!(!is_bare_chat_pane(&w, &pane("owned", "winfer"), &tasks, &agent), "already a thread's");
+        assert!(!is_bare_chat_pane(&w, &Pane { headless: true, ..pane("p", "winfer") }, &tasks, &agent));
+        assert!(is_bare_chat_pane(&w, &Pane { race_id: Some("r".into()), ..pane("p", "winfer") }, &tasks, &agent), "each racer is its own thread");
+        // A sub-agent of a thread's agent joins that thread; one whose parent isn't in a thread is its own.
+        assert!(!is_bare_chat_pane(&w, &Pane { parent_pane: Some("owned".into()), ..pane("p", "winfer") }, &tasks, &agent));
+        assert!(is_bare_chat_pane(&w, &Pane { parent_pane: Some("x".into()), ..pane("p", "winfer") }, &tasks, &agent));
+        let mut s = AppState::new();
+        s.workspaces.push(ws(vec![pane("owned", "winfer"), Pane { parent_pane: Some("owned".into()), ..pane("sub", "claude") }, Pane { parent_pane: Some("owned".into()), ..pane("sh", "shell") }]));
+        assert_eq!(super::sub_agents_to_adopt(&s, &tasks), [("t1".to_string(), "sub".to_string())]);
         let mirror = Workspace { remote: Some(crate::model::RemoteWorkspace { peer: "m".into(), workspace: "w".into() }), ..ws(vec![]) };
-        assert!(!is_bare_chat_pane(&mirror, &pane("p", "winfer"), &tasks, &chat), "another machine's tile");
+        assert!(!is_bare_chat_pane(&mirror, &pane("p", "winfer"), &tasks, &agent), "another machine's tile");
     }
 
     #[test]
