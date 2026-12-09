@@ -762,7 +762,6 @@ pub(super) struct HomeSettings {
     pub task_model: Option<String>,
     /// The agent tasks start (provider id); None: the orchestrators pick.
     pub task_agent: Option<String>,
-    pub open_on_launch: bool,
     pub brief: bool,
 }
 
@@ -779,7 +778,6 @@ pub(super) fn home_settings(s: &AppState) -> HomeSettings {
             Some(a) => Some(a),
             None => s.providers.iter().any(|p| p.id == "winfer" && p.installed).then(|| "winfer".to_string()),
         },
-        open_on_launch: home.and_then(|h| h["openOnLaunch"].as_bool()).unwrap_or(false),
         brief: home.and_then(|h| h["brief"].as_bool()).unwrap_or(true),
     }
 }
@@ -857,7 +855,7 @@ impl Root {
             t.panes.retain(|p| live.contains(p));
         }
         // The light tasks' agents: the conductor hears of them again (once it runs).
-        if s.view() == View::Home || home_settings(s).open_on_launch {
+        if s.view() == View::Home {
             self.home.left_at = None;
         }
         for p in classified {
@@ -2418,16 +2416,17 @@ impl Root {
         // The conductor shows a pane because the user asked: go to its workspace like before.
         if conductor && tool == "focus_pane" && !ws_id.is_empty() {
             let s = self.state.read(cx);
-            if s.active_workspace_id != ws_id || s.view() != View::Workspace {
+            if s.active_workspace_id != ws_id || s.view() != View::Overview {
                 let name = s.workspaces.iter().find(|w| w.id == ws_id).map(|w| w.name.clone()).unwrap_or_default();
                 self.execute(Command::WorkspaceSwitch(ws_id.to_string()), window, cx);
+                self.update_state(cx, |s| s.set_view(View::Overview));
                 note = format!(" (showed the user workspace {name})");
             }
         }
         let scoped = !navigates(tool, conductor) && !ws_id.is_empty();
         let saved = scoped.then(|| {
             let s = self.state.read(cx);
-            if s.active_workspace_id != ws_id || s.view() != View::Workspace {
+            if s.active_workspace_id != ws_id || s.view() != View::Overview {
                 let name = s.workspaces.iter().find(|w| w.id == ws_id).map(|w| w.name.clone()).unwrap_or_default();
                 note = format!(" (applied to workspace {name} in the background; the user's view didn't change)");
             }
@@ -2867,7 +2866,7 @@ impl Root {
             id
         });
         let s = self.state.read(cx);
-        if headless || ws_id != s.active_workspace_id || s.view() != View::Workspace {
+        if headless || ws_id != s.active_workspace_id || s.view() != View::Overview {
             self.start_detached(&pane, cx);
         }
         task.panes.push(pane.clone());
@@ -3006,7 +3005,7 @@ impl Root {
             id
         });
         let s = self.state.read(cx);
-        if headless || ws_id != s.active_workspace_id || s.view() != View::Workspace {
+        if headless || ws_id != s.active_workspace_id || s.view() != View::Overview {
             self.start_detached(&id, cx);
         }
         Ok(id)

@@ -198,7 +198,7 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     }));
     add("Mod+Shift+M", Some("Ctrl+Shift+Alt+M"), "Home: orchestrator for every workspace".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Home))));
     add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all workspaces".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
-    add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Workspace panes or welcome screen".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
+    add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Start page".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
     add("Mod+Shift+Y", Some("Ctrl+Shift+Alt+Y"), "Archived sessions".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Archive))));
     add("Mod+Shift+A", Some("Ctrl+Shift+Alt+A"), "Archive or restore pane".into(), "Panes", false, None, fixed(C::ToggleArchiveFocused));
     let overlay = |overlay| C::Overlay { overlay, provider: None };
@@ -557,12 +557,9 @@ impl Root {
     /// Applies a layout change to what's on screen: the active workspace or the overview.
     fn update_layout(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Option<LayoutNode>, &mut Option<String>, &mut usize)) {
         self.update_state(cx, |s| {
-            if s.view() == View::Overview {
-                let o = &mut s.overview;
-                f(&mut o.layout, &mut o.zoomed_pane_id, &mut o.preset_index);
-            } else if let Some(w) = s.active_mut() {
-                f(&mut w.layout, &mut w.zoomed_pane_id, &mut w.preset_index);
-            }
+            // The tiles are the Overview's in every view (the start page and Home show none).
+            let o = &mut s.overview;
+            f(&mut o.layout, &mut o.zoomed_pane_id, &mut o.preset_index);
         });
     }
 
@@ -572,14 +569,12 @@ impl Root {
         let view = s.view();
         let ids: Vec<String> = if view == View::Archive {
             s.all_panes().filter(|p| p.archived).map(|p| p.id.clone()).collect()
-        } else if view == View::Overview {
-            s.shown_layout(false).as_ref().map(leaves).unwrap_or_default()
         } else {
-            s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default()
+            s.shown_layout(false).as_ref().map(leaves).unwrap_or_default()
         };
         match target {
             PaneRef::Focused => s.focused_pane_id.clone().filter(|id| ids.contains(id)),
-            PaneRef::Id(id) => (s.pane(id).is_some() || (view == View::Overview && super::thread_overview::is_thread_tile(id) && ids.contains(id))).then(|| id.clone()),
+            PaneRef::Id(id) => (s.pane(id).is_some() || (super::thread_overview::is_thread_tile(id) && ids.contains(id))).then(|| id.clone()),
             PaneRef::Index(n) => ids.get(n.wrapping_sub(1)).cloned(),
         }
     }
@@ -867,7 +862,12 @@ impl Root {
             C::Focus(target) => {
                 let Some(id) = self.resolve_pane(&target, cx) else { return };
                 if super::thread_overview::is_thread_tile(&id) {
-                    self.update_state(cx, |s| s.focus_pane(&id));
+                    self.update_state(cx, |s| {
+                        if s.view() != View::Overview {
+                            s.set_view(View::Overview);
+                        }
+                        s.focus_pane(&id);
+                    });
                     self.focused_view = None;
                     return;
                 }
@@ -894,10 +894,9 @@ impl Root {
                     }
                     if pane.archived {
                         s.set_view(View::Archive);
-                    } else if is_no_project {
+                    } else if s.view() != View::Overview {
+                        // Tiles work on the Overview: the start page and Home have none.
                         s.set_view(View::Overview);
-                    } else if s.view() == View::Archive {
-                        s.set_view(View::Workspace);
                     }
                     s.focus_pane(&pane.id);
                 });
@@ -1079,10 +1078,12 @@ impl Root {
                     self.execute(C::WorkspaceSwitch(id), window, cx);
                 }
             }
+            // A project opens on its start page ("What should agents do in …?").
             C::WorkspaceSwitch(id) => {
                 self.update_state(cx, |s| {
                     s.set_active_workspace(&id);
-                    s.set_view(View::Workspace);
+                    s.set_view(View::Start);
+                    s.focused_pane_id = None;
                 });
                 self.focused_view = None;
             }
@@ -1263,23 +1264,18 @@ impl Root {
                 let in_group = self.state.read(cx).group_view().is_some();
                 let next = match target {
                     ViewTarget::Set(v) => v,
-                    ViewTarget::Toggle if cur == View::Overview && !in_group => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Home),
+                    ViewTarget::Toggle if cur == View::Overview && !in_group => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Start),
                     ViewTarget::Toggle => View::Overview,
                 };
                 if next == View::Overview && cur != View::Overview {
                     self.thread_ui.prev_non_overview = Some(cur);
                 }
-                if next == View::Workspace {
-                    // From the welcome screen asked for over panes too.
-                    self.open_workspace_panes(cx);
-                } else {
-                    self.update_state(cx, |s| {
-                        if next == View::Overview {
-                            s.active_group = None;
-                        }
-                        s.set_view(next);
-                    });
-                }
+                self.update_state(cx, |s| {
+                    if next == View::Overview {
+                        s.active_group = None;
+                    }
+                    s.set_view(next);
+                });
             }
             C::RaceResults(race) => self.open_race_results(race, cx),
             C::HandOff { pane, to } => self.continue_in(&pane, &to, cx),

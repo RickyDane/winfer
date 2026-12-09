@@ -318,6 +318,8 @@ pub(super) struct ThreadUi {
     /// Sessions asked for where no window was at hand (after a worktree was made): opened on
     /// the next frame through `open_session`.
     pub pending_sessions: Vec<(String, crate::model::AddPane)>,
+    /// The tiles the Overview shows under the sidebar's project filter (`None`: all of them).
+    pub overview_only: Option<HashSet<String>>,
     /// Development aid (`WINFER_NATIVE_LAYER=keys:…`): shortcut ids to run once agents are detected.
     #[cfg(debug_assertions)]
     pub dev_keys: Vec<String>,

@@ -1113,7 +1113,7 @@ fn queue_input(waiting: &mut VecDeque<((String, String, String), Value)>, (works
 const WHEEL_LINE_PX: f32 = if cfg!(target_os = "macos") { 16.0 } else { 100.0 / 3.0 };
 
 /// Resolves which workspace's browser tab the panel displays:
-/// - In `View::Workspace` (`!show_all`), always limited to the active workspace.
+/// - In `View::Start` (`!show_all`), always limited to the active workspace.
 /// - In Overview and other views (`show_all`), keeps `current` while that workspace still exists
 ///   and has tabs, else prefers `active_workspace` if it has tabs, else the first workspace with
 ///   tabs, else keeps `current` (if it exists) or falls back to `active_workspace`.
@@ -1520,7 +1520,7 @@ impl BrowserPanel {
             "browser://agent-navigate" => {
                 let (Some(ws), Some(tab)) = (payload["workspaceId"].as_str(), payload["targetId"].as_str()) else { return };
                 self.active_tab.insert(ws.to_string(), tab.to_string());
-                let show_all = self.state.read(cx).view() != View::Workspace;
+                let show_all = self.state.read(cx).view() != View::Start;
                 let linked = self.linked_peers(cx);
                 if ops::is_remote(ws) && !show_all && !remote_peer(ws).is_some_and(|p| linked.contains(p)) {
                     // A server agent of a workspace that isn't in front: nothing to show here.
@@ -1616,7 +1616,7 @@ impl BrowserPanel {
         }
         let (show_all, active_ws) = {
             let s = self.state.read(cx);
-            (s.view() != View::Workspace, s.active_workspace_id.clone())
+            (s.view() != View::Start, s.active_workspace_id.clone())
         };
         // Never leave the visible browser without a tab: in Workspace view, keep the active
         // workspace's tab strip populated; in Overview (all tabs), only replace once every
@@ -2972,7 +2972,7 @@ impl BrowserPanel {
             let w = workspace.clone();
             this.update(cx, |this, cx| {
                 this.active_tab.insert(w.clone(), id);
-                if this.state.read(cx).view() != View::Workspace {
+                if this.state.read(cx).view() != View::Start {
                     this.workspace = Some(w);
                 }
                 cx.notify();
@@ -3613,7 +3613,7 @@ impl Render for BrowserPanel {
             let ws_list: Vec<(String, String)> = s.workspaces.iter().filter(|w| !w.is_no_project()).map(|w| (w.id.clone(), w.name.clone())).collect();
             (s.theme.clone(), s.view(), s.active().map(|w| w.id.clone()), ws_list)
         };
-        let show_all = view != View::Workspace;
+        let show_all = view != View::Start;
         // Paired servers' browsers: all in Overview; in a workspace, those of the servers it has
         // tiles of.
         let linked = self.linked_peers(cx);

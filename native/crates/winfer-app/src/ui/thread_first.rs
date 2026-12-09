@@ -107,6 +107,27 @@ pub(super) fn place_tile(tree: Option<&LayoutNode>, tile: &str, beside: Option<&
     Some(force_split_dir(&next, tile, b.dir))
 }
 
+/// The Overview's tiles under the sidebar's project filter (`None`: every tile shows).
+pub(super) fn filtered_tiles(threads: &super::threads::ThreadList, filter: Option<&str>) -> Option<std::collections::HashSet<String>> {
+    use super::threads::ThreadId;
+    let key = filter.filter(|k| !k.is_empty())?;
+    Some(
+        threads
+            .filter("", Some(key))
+            .into_iter()
+            .map(|t| match &t.id {
+                ThreadId::Task(id) => thread_tile_id(id),
+                ThreadId::Pane(p) => p.clone(),
+            })
+            .collect(),
+    )
+}
+
+/// `tree` showing only the tiles in `keep` (display only: the saved layout keeps them all).
+pub(super) fn prune_tiles(tree: &LayoutNode, keep: &std::collections::HashSet<String>) -> Option<LayoutNode> {
+    leaves(tree).iter().filter(|l| !keep.contains(*l)).fold(Some(tree.clone()), |t, id| layout::remove_leaf(t.as_ref(), id))
+}
+
 impl Root {
     /// Whether a new session of `provider` is a chat (a thread) rather than a terminal (a pane).
     pub(super) fn opens_as_thread(&self, provider: &str, cx: &App) -> bool {
@@ -184,6 +205,35 @@ impl Root {
         Some(pane)
     }
 
+    /// Shows a thread on the Overview, its tile focused (`sub`: one of its agents, drilled into in
+    /// the tile). A thread the Overview doesn't show (settled, or a closed task) opens in Home's
+    /// chat instead.
+    pub(super) fn open_thread_on_overview(&mut self, task_id: &str, sub: Option<&str>, cx: &mut Context<Self>) {
+        let tile = thread_tile_id(task_id);
+        let threads = self.threads(cx);
+        if !super::thread_overview::overview_tile_ids(self.state.read(cx), &self.home.tasks, &threads).contains(&tile) {
+            self.home_drill(task_id, Some(sub.map(str::to_string)), cx);
+            return;
+        }
+        self.update_state(cx, |s| {
+            if s.group_view().is_some_and(|g| !g.members.contains(&tile)) {
+                s.active_group = None;
+            }
+            if s.view() != View::Overview {
+                s.set_view(View::Overview);
+            }
+            s.overview.zoomed_pane_id = s.overview.zoomed_pane_id.take().filter(|z| *z == tile);
+            s.focus_pane(&tile);
+        });
+        let main = self.task(task_id).cloned().and_then(|t| self.overview_main_pane_id_readonly(&t, cx));
+        match sub.filter(|p| main.as_deref() != Some(*p)) {
+            Some(p) => self.drill_overview_sub_thread(task_id, p, cx),
+            None => self.exit_overview_sub_thread(task_id, cx),
+        }
+        self.focused_view = None;
+        cx.notify();
+    }
+
     /// Shows the Overview with `tile` in it, next to `beside`. In a group's view the tile joins the
     /// group when it has room, else the Overview of every thread shows it.
     pub(super) fn show_tile_on_overview(&mut self, tile: &str, beside: Option<&Beside>, cx: &mut Context<Self>) {
@@ -209,7 +259,7 @@ impl Root {
     }
 
     /// Focuses a new thread's tile on the Overview and its composer (a terminal agent: its terminal).
-    fn focus_new_thread_tile(&mut self, task_id: &str, pane: &str, provider: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_new_thread_tile(&mut self, task_id: &str, pane: &str, provider: &str, window: &mut Window, cx: &mut Context<Self>) {
         let tile = thread_tile_id(task_id);
         self.update_state(cx, |s| s.focus_pane(&tile));
         self.focused_view = None;
@@ -269,7 +319,7 @@ pub(super) fn migrate_bare_chat_panes(s: &mut AppState, tasks: &[HomeTask], is_c
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, AppState, Beside, HomeTask, LayoutNode, SplitDir, Stage, Workspace, is_bare_chat_pane, layout, leaves, migrate_bare_chat_panes, place_tile, retile_as_thread, thread_for_pane, thread_tile_id};
+    use super::{AgentStatus, AppState, Beside, HomeTask, LayoutNode, SplitDir, Stage, Workspace, is_bare_chat_pane, layout, leaves, migrate_bare_chat_panes, place_tile, prune_tiles, retile_as_thread, thread_for_pane, thread_tile_id};
     use crate::model::Pane;
 
     fn ws(panes: Vec<Pane>) -> Workspace {
@@ -331,6 +381,16 @@ mod tests {
         // Saved and loaded again, the task reads back the same.
         let back: HomeTask = serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
         assert_eq!(back, t);
+    }
+
+    #[test]
+    fn the_project_filter_narrows_the_overview_without_touching_its_layout() {
+        let tree = layout::split(SplitDir::Row, vec![layout::leaf("thread:a"), layout::split(SplitDir::Col, vec![layout::leaf("sh"), layout::leaf("thread:b")], None)], None);
+        let keep: std::collections::HashSet<String> = ["thread:b".to_string(), "sh".to_string()].into();
+        let shown = prune_tiles(&tree, &keep).unwrap();
+        assert_eq!(leaves(&shown), ["sh", "thread:b"]);
+        assert_eq!(leaves(&tree).len(), 3, "the saved layout is untouched");
+        assert_eq!(prune_tiles(&tree, &Default::default()), None, "nothing in the project: the start page shows");
     }
 
     #[test]

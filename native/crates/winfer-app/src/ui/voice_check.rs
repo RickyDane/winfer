@@ -39,7 +39,7 @@ impl Root {
             let code = s.add_pane("winfer", AddPane { worktree: Some(false), ..Default::default() });
             let shell = s.add_pane("shell", AddPane { worktree: Some(false), ..Default::default() });
             s.focus_pane(&code);
-            s.set_view(View::Workspace);
+            s.set_view(View::Overview);
             cx.notify();
             (code, shell)
         });

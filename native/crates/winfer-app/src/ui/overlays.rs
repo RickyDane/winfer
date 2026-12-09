@@ -127,8 +127,8 @@ fn palette_entries(s: &AppState, recipes: Vec<(String, String)>) -> Vec<Entry> {
     add("Filter threads by project…", C::FilterThreads);
     add("Home: orchestrator for every workspace", C::View(ViewTarget::Set(View::Home)));
     add("Overview of all workspaces", C::View(ViewTarget::Set(View::Overview)));
-    add("Back to the workspace view", C::View(ViewTarget::Set(View::Workspace)));
-    add("Workspace panes or welcome screen", C::WorkspaceTab);
+    add("Back to the workspace view", C::View(ViewTarget::Set(View::Start)));
+    add("Start page: start a thread in this project", C::WorkspaceTab);
     add("Switch workspace…", C::WorkspaceTabMenu);
     add("Session progress", overlay(Overlay::Progress));
     add("New worktree from a branch…", overlay(Overlay::Branch));

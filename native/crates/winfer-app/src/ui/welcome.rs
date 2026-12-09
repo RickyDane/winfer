@@ -48,9 +48,6 @@ pub(super) struct WelcomeUi {
     /// Selected effort level (`None` = model default).
     effort: Option<String>,
     open: Option<WelcomePicker>,
-    /// Shown even though the workspace has tiles: after the focused thread closed. Ends when
-    /// something is focused or the view changes.
-    pub(super) forced: bool,
     /// Cached `winfer code` / harness model catalog (with per-model `efforts`).
     pub(super) harness_models: Option<Vec<crate::code::protocol::ModelInfo>>,
     loading_harness: bool,
@@ -452,14 +449,7 @@ impl Root {
     /// merged, and falls back to the welcome screen instead of Home's chat. Leaving it any other
     /// way (back, Home, another thread, another view) is the user's own and isn't touched.
     pub(super) fn leave_closed_thread(&mut self, cx: &mut Context<Self>) {
-        let (view, focused) = {
-            let s = self.state.read(cx);
-            (s.view(), s.focused_pane_id.is_some())
-        };
-        // The forced welcome ends when something else is focused or the view moves on.
-        if self.welcome.forced && (view != crate::model::View::Workspace || focused) {
-            self.welcome.forced = false;
-        }
+        let view = self.state.read(cx).view();
         if view != crate::model::View::Home {
             self.home.watch = None;
             return;
@@ -489,21 +479,19 @@ impl Root {
             if let Some(id) = &ws {
                 s.set_active_workspace(id);
             }
-            s.set_view(crate::model::View::Workspace);
+            s.set_view(crate::model::View::Start);
             s.focused_pane_id = None;
         });
         let shown = self.state.read(cx).active_workspace_id.clone();
         self.welcome.target = no_project.then(|| (shown, TargetChoice::NoProject));
-        self.welcome.forced = true;
         self.focused_view = None;
         cx.notify();
     }
 
-    /// True while the empty-workspace welcome screen is what's showing (no dialog or panel on top).
+    /// True while the start page (the welcome screen) is what's showing (no dialog or panel on top).
     pub(super) fn welcome_showing(&self, cx: &App) -> bool {
         let s = self.state.read(cx);
-        matches!(s.view(), crate::model::View::Workspace)
-            && (self.welcome.forced || s.active().is_none_or(|w| w.layout.is_none()))
+        matches!(s.view(), crate::model::View::Start)
             && !self.modal_layer_open(cx)
             && self.search.is_none()
             && self.history.is_none()
@@ -662,7 +650,7 @@ impl Root {
 
     /// Starts the selected backend, in the selected project, on what's typed in the task box with
     /// the chosen model and effort.
-    fn start_welcome_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_welcome_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.welcome_target(cx);
         let provider = self.welcome_provider(cx);
         let task = self.welcome.input.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
@@ -676,11 +664,7 @@ impl Root {
             match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, &task, Some(true), model, effort, first, cx) {
                 Ok(started) => {
                     self.clear_welcome_draft(window, cx);
-                    self.focused_view = None;
-                    if provider == "winfer" {
-                        self.thread_ui.pending_code_focus = Some(started.id.clone());
-                    }
-                    self.home_drill(&started.id, Some(None), cx);
+                    self.show_new_remote_thread(&started.id, cx);
                 }
                 Err(err) => self.toast(err, cx),
             }

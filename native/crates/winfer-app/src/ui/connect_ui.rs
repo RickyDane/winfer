@@ -511,8 +511,8 @@ impl Root {
         }
         let Some(id) = self.remote_tile_for(peer, pane_id, None, false, false, cx) else { return };
         self.state.update(cx, |s, cx| {
-            if s.view() != crate::model::View::Workspace {
-                s.view = Some(crate::model::View::Workspace);
+            if s.view() != crate::model::View::Overview {
+                s.set_view(crate::model::View::Overview);
             }
             s.focus_pane(&id);
             cx.notify();
@@ -761,7 +761,7 @@ impl Root {
                     let remote_ws = msg["workspaceId"].as_str();
                     let on_screen = {
                         let s = self.state.read(cx);
-                        s.view() == View::Workspace
+                        s.view() == View::Overview
                             && s.active().is_some_and(|w| {
                                 w.remote.as_ref().is_some_and(|r| r.peer == peer && remote_ws.is_none_or(|id| r.workspace == id))
                             })
@@ -1017,7 +1017,7 @@ impl Root {
             ("decline", _) => self.remote_action(&peer, &pane, "decline", None, cx),
             ("reply", Some(text)) => self.remote_action(&peer, &pane, "send", Some(text), cx),
             _ => {
-                // Its thread in Focused Thread view (or Workspace view for a remote shell).
+                // Its thread on the Overview (a remote shell: its tile there).
                 self.load_home(cx);
                 self.sync_remote_threads(&peer, cx);
                 if let Some((task_id, pick)) = self.remote_task_target(&peer, &pane, cx) {
@@ -1026,7 +1026,7 @@ impl Root {
                     let stub = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane)).map(|p| p.id.clone());
                     if let Some(id) = stub {
                         self.update_state(cx, |s| {
-                            s.view = Some(crate::model::View::Workspace);
+                            s.set_view(crate::model::View::Overview);
                             s.focus_pane(&id);
                         });
                     }
@@ -1279,10 +1279,7 @@ impl Root {
         match self.start_direct_remote_task(peer, &machine, &ws_name, &chosen_provider, "", None, None, None, super::home::FirstMessage::default(), cx) {
             Ok(task) => {
                 // Thread-first: the new thread shows on the Overview, focused.
-                let tile = super::thread_overview::thread_tile_id(&task.id);
-                self.show_tile_on_overview(&tile, None, cx);
-                self.update_state(cx, |s| s.focus_pane(&tile));
-                self.focused_view = None;
+                self.show_new_remote_thread(&task.id, cx);
             }
             Err(err) => self.toast(err, cx),
         }

@@ -1,6 +1,6 @@
-//! The title bar's workspace tab, a split button: its main part shows the focused workspace's pane
-//! view (a second click while that shows leaves it for the welcome screen), its chevron opens a
-//! popover of the open workspaces to switch to.
+//! The title bar's project tab, a split button: its main part shows the start page (the welcome
+//! screen, "What should agents do in …?") of the project in view, its chevron opens a popover of
+//! the open projects to switch to.
 
 use super::commands::Command;
 use super::menu::{Badge, MenuItem};
@@ -41,62 +41,16 @@ pub(super) fn tab_label(s: &AppState) -> String {
     workspace_tab_entries(s).into_iter().find(|e| e.id == active).map_or_else(|| "Workspace".to_string(), |e| e.label)
 }
 
-/// What a click on the tab's main part does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TabAction {
-    /// Show the workspace's pane view.
-    OpenPanes,
-    /// Leave the pane view for the welcome screen.
-    ShowWelcome,
-    /// The welcome screen is all there is to show.
-    Nothing,
-}
-
-/// `forced`: the welcome screen was asked for over a workspace that has panes. `empty`: the
-/// workspace has nothing to tile (or there is none).
-pub(super) fn tab_action(view: &View, forced: bool, empty: bool) -> TabAction {
-    match view {
-        View::Workspace if forced => TabAction::OpenPanes,
-        View::Workspace if empty => TabAction::Nothing,
-        View::Workspace => TabAction::ShowWelcome,
-        _ => TabAction::OpenPanes,
-    }
-}
-
-/// The tab is lit while its pane view is on: not after it was toggled off to the welcome screen.
-pub(super) fn tab_active(view: &View, forced: bool) -> bool {
-    *view == View::Workspace && !forced
+/// The tab is lit while the start page shows.
+pub(super) fn tab_active(view: &View) -> bool {
+    *view == View::Start
 }
 
 impl Root {
-    /// The tab's main part (and its shortcut): toggles between the pane view and the welcome screen.
+    /// The tab's main part (and its shortcut): the start page of the project in view.
     pub(super) fn workspace_tab(&mut self, cx: &mut Context<Self>) {
-        let (view, empty, ws) = {
-            let s = self.state.read(cx);
-            (s.view(), s.active().is_none_or(|w| w.layout.is_none()), s.active().map(|w| w.id.clone()))
-        };
-        match tab_action(&view, self.welcome.forced, empty) {
-            TabAction::OpenPanes => self.open_workspace_panes(cx),
-            TabAction::ShowWelcome => self.show_welcome_after(ws, cx),
-            TabAction::Nothing => {}
-        }
-    }
-
-    /// The focused workspace's pane view, from wherever (Home, Overview, the welcome screen).
-    pub(super) fn open_workspace_panes(&mut self, cx: &mut Context<Self>) {
-        self.welcome.forced = false;
-        self.update_state(cx, |s| {
-            s.set_view(View::Workspace);
-            // Coming back from the welcome screen nothing is focused: take the first pane.
-            if s.focused_pane_id.is_none() {
-                let id = s.active_workspace_id.clone();
-                if s.workspaces.iter().any(|w| w.id == id) {
-                    s.set_active_workspace(&id);
-                }
-            }
-        });
-        self.focused_view = None;
-        cx.notify();
+        let ws = self.state.read(cx).active().map(|w| w.id.clone());
+        self.show_welcome_after(ws, cx);
     }
 
     /// The popover of open workspaces at `at`: monogram, name, a checkmark on the focused one.
@@ -115,7 +69,6 @@ impl Root {
                     MenuItem::run(e.label.clone(), move |this, window, cx| {
                         // It may have closed while the menu was open.
                         if this.state.read(cx).workspaces.iter().any(|w| w.id == id) {
-                            this.welcome.forced = false;
                             this.execute(Command::WorkspaceSwitch(id.clone()), window, cx);
                         }
                     })
@@ -169,21 +122,10 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn the_main_part_toggles_between_the_pane_view_and_the_welcome_screen() {
-        // Panes showing: leave them for the welcome screen.
-        assert_eq!(tab_action(&View::Workspace, false, false), TabAction::ShowWelcome);
-        // The welcome screen asked for: back to the panes.
-        assert_eq!(tab_action(&View::Workspace, true, false), TabAction::OpenPanes);
-        // Nothing to tile: it already is the welcome screen.
-        assert_eq!(tab_action(&View::Workspace, false, true), TabAction::Nothing);
-        // Lit only while the pane view is on.
-        assert!(tab_active(&View::Workspace, false));
-        assert!(!tab_active(&View::Workspace, true), "toggled off");
-        assert!(!tab_active(&View::Home, false) && !tab_active(&View::Overview, false));
-        // From anywhere else the tab opens the panes.
+    fn the_tab_is_lit_on_the_start_page_only() {
+        assert!(tab_active(&View::Start));
         for v in [View::Home, View::Overview, View::Archive, View::Page("p".into())] {
-            assert_eq!(tab_action(&v, false, false), TabAction::OpenPanes);
-            assert_eq!(tab_action(&v, false, true), TabAction::OpenPanes);
+            assert!(!tab_active(&v));
         }
     }
 
@@ -192,7 +134,7 @@ mod tests {
         let keys = super::super::commands::keys_for(&Command::WorkspaceTab, &AppState::new()).expect("the tab has a shortcut");
         assert!(keys.ends_with('P'), "{keys}");
         // No other command shares it.
-        let same = super::super::commands::BINDINGS.iter().filter(|b| b.title == "Workspace panes or welcome screen").count();
+        let same = super::super::commands::BINDINGS.iter().filter(|b| b.title == "Start page").count();
         assert_eq!(same, 1);
     }
 }

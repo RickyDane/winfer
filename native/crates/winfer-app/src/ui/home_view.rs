@@ -5,7 +5,7 @@
 use crate::theme::{ICON, ICON_SM, R_MD, SP_4, T_MD, T_SM, T_XS};
 use crate::ui::code_view::spinner;
 use super::commands::{Command, PaneRef, ViewTarget};
-use super::home::{HomeTask, Shown, Stage, TaskMode, home_settings};
+use super::home::{HomeTask, Shown, Stage, TaskMode};
 use super::home_nav::{self, Refs, RowStatus, TaskInfo, Who};
 use super::menu::{MenuChoice, MenuItem};
 use super::sidebar::{card_bg, monogram_tile};
@@ -771,7 +771,7 @@ impl Root {
                     if ws == crate::model::NO_PROJECT_WORKSPACE_ID {
                         self.update_state(cx, |s| s.set_view(View::Overview));
                     } else {
-                        self.update_state(cx, |s| s.set_view(View::Workspace));
+                        self.update_state(cx, |s| s.set_view(View::Start));
                         self.execute(Command::WorkspaceSwitch(ws), window, cx);
                     }
                 }
@@ -1104,15 +1104,19 @@ impl Root {
         });
     }
 
-    /// Focuses an agent pane in its workspace (leaving Home). If the pane is headless, it is
-    /// popped out into a tile first so the workspace actually shows it.
+    /// Focuses an agent pane on the Overview (leaving Home): a thread's agent in its thread's
+    /// tile; another headless pane is popped out into a tile first so the Overview shows it.
     pub(super) fn home_focus_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let headless = self.state.read(cx).pane(pane_id).is_some_and(|p| p.headless && !p.archived);
+        if let Some(task) = super::home_nav::owning_task(&self.home.tasks, pane_id, None).map(str::to_string).filter(|_| headless) {
+            self.open_thread_on_overview(&task, Some(pane_id), cx);
+            return;
+        }
         self.update_state(cx, |s| {
-            let is_no_project = s.pane(pane_id).is_some_and(|p| p.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID);
-            if s.pane(pane_id).is_some_and(|p| p.headless && !p.archived) {
+            if headless {
                 s.pop_out(pane_id);
             }
-            s.set_view(if is_no_project { View::Overview } else { View::Workspace });
+            s.set_view(View::Overview);
         });
         self.execute(Command::Focus(PaneRef::Id(pane_id.to_string())), window, cx);
     }
@@ -1351,15 +1355,10 @@ impl Root {
         }
     }
 
-    /// What winfer starts on: the welcome screen, or Home when the user wants it (Settings → Home).
-    pub(super) fn home_on_launch(&mut self, cx: &mut Context<Self>) {
+    /// What winfer starts on: always the start page (the welcome screen of the last project),
+    /// whatever showed when it quit. Home and the Overview are a click away.
+    pub(super) fn start_page_on_launch(&mut self, cx: &mut Context<Self>) {
         let s = self.state.read(cx);
-        if home_settings(s).open_on_launch {
-            if s.view() == View::Workspace {
-                self.update_state(cx, |s| s.set_view(View::Home));
-            }
-            return;
-        }
         // Development aids ask for a view or panes of their own.
         let aids = ["WINFER_NATIVE_VIEW", "WINFER_NATIVE_SPAWN", "WINFER_NATIVE_HOME_DEMO", "WINFER_NATIVE_CODE_DEMO"];
         if cfg!(debug_assertions) && aids.iter().any(|v| std::env::var_os(v).is_some()) {

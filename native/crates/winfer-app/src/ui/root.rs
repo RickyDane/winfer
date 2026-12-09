@@ -678,7 +678,7 @@ impl Root {
                 // Development aid: start on this view ("workspace", "home", "overview").
                 #[cfg(debug_assertions)]
                 if let Ok(view) = std::env::var("WINFER_NATIVE_VIEW") {
-                    s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, _ => View::Workspace });
+                    s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, "workspace" | "start" => View::Start, _ => View::Overview });
                 }
                 // Development aid: give the spawned panes these statuses (working:64:Writing tests,
                 // needs::Run prisma migrate?, done:100, …) to check how the UI shows them.
@@ -1504,10 +1504,16 @@ impl Root {
         }
     }
 
-    /// The layout the tiles show for the current view (a group's columns, 2×2 when four don't fit).
+    /// The layout the tiles show for the current view (a group's, or the Overview's narrowed to
+    /// the sidebar's project filter).
     pub(super) fn shown_layout(&self, cx: &App) -> Option<LayoutNode> {
         let width = self.tile_bounds.size.width / px(1.0);
-        self.state.read(cx).shown_layout(width > 0.0 && width < winfer_core::groups::NARROW_WIDTH)
+        let s = self.state.read(cx);
+        let tree = s.shown_layout(width > 0.0 && width < winfer_core::groups::NARROW_WIDTH)?;
+        match &self.thread_ui.overview_only {
+            Some(keep) if s.group_view().is_none() => thread_first::prune_tiles(&tree, keep),
+            _ => Some(tree),
+        }
     }
 
     /// Whether the tiles show stacked in one column: while the side panel is open, so every pane
@@ -1617,15 +1623,11 @@ impl Root {
         )
     }
 
-    /// The workspace tab: its main part toggles the pane view, the chevron picks a workspace.
+    /// The project tab: its main part shows the project's start page, the chevron picks a project.
     fn render_workspace_tab(&self, name: SharedString, active: bool, no_workspace: bool, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_SM, SP_1, SP_3, SP_4, SP_5, T_SM};
         let keys = commands::keys_for(&Command::WorkspaceTab, self.state.read(cx));
-        let main_tip = match (active, self.welcome_showing(cx)) {
-            (true, false) => "Show the welcome screen",
-            (true, true) => "Welcome screen",
-            _ => "Show the panes of this workspace",
-        };
+        let main_tip = if active { "Start page: start a thread here" } else { "Start a thread in this project" };
         let main_tip = keys.map_or(main_tip.to_string(), |k| format!("{main_tip} ({k})"));
         let part = move |d: Stateful<Div>| d.h_full().flex().items_center().cursor_pointer().when(!active, |d| d.hover(move |d| d.text_color(c.fg)));
         // A title bar segment (mockup `.seg`) in two parts: the name toggles, the chevron picks.
@@ -1647,7 +1649,7 @@ impl Root {
                     .pr(SP_1)
                     .tooltip(crate::ui::code_view::tip(main_tip))
                     .on_click(cx.listener(|this, _, _, cx| this.workspace_tab(cx)))
-                    .child(Icon::new(IconName::LayoutGrid).size(ICON_SM).flex_shrink_0())
+                    .child(Icon::new(IconName::MessageSquarePlus).size(ICON_SM).flex_shrink_0())
                     .child(div().min_w_0().max_w(px(220.0)).truncate().child(name)),
             )
             .child(
@@ -1657,7 +1659,7 @@ impl Root {
                     .pr(SP_4)
                     .text_color(c.subtle)
                     .when(no_workspace, |d| d.opacity(0.5))
-                    .tooltip(crate::ui::code_view::tip("Switch workspace"))
+                    .tooltip(crate::ui::code_view::tip("Switch project"))
                     .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
                         let at = e.position();
                         this.open_workspace_tab_menu(point(at.x - px(12.0), at.y + px(18.0)), cx);
@@ -1684,10 +1686,20 @@ impl Root {
         let live_on = self.voice_on();
         let all: Vec<&Pane> = s.all_panes().collect();
         let sessions = if self.home.loaded { live_count } else { all.iter().filter(|p| !p.archived).count() };
+        // The sidebar's project filter narrows the Overview too: its tab names the project.
+        let filtered = self.thread_ui.overview_only.as_ref().map(|keep| {
+            let key = threads::active_filter(&self.sidebar.filters, self.sidebar.filter_workspace.as_deref());
+            let label = self.sidebar.filters.iter().find(|f| f.key == key).map_or_else(String::new, |f| f.label.clone());
+            (label, keep.len())
+        });
+        let (overview_label, sessions) = match filtered {
+            Some((label, n)) if !label.is_empty() => (SharedString::from(format!("Overview · {label}")), n),
+            _ => ("Overview".into(), sessions),
+        };
         let archived = all.iter().filter(|p| p.archived).count();
         let waiting = all.iter().any(|p| !p.archived && p.status == AgentStatus::NeedsInput);
         let c = *c;
-        let workspace_tab = self.render_workspace_tab(name, workspace_tab::tab_active(&view, self.welcome.forced), no_workspace, c, cx);
+        let workspace_tab = self.render_workspace_tab(name, workspace_tab::tab_active(&view), no_workspace, c, cx);
         let tab = move |id: &'static str, icon: IconName, label: SharedString, active: bool| {
             crate::ui::kit::segment(c, id, active).rounded(R_SM).child(Icon::new(icon).size(ICON_SM)).child(label)
         };
@@ -1720,7 +1732,7 @@ impl Root {
                 div().flex().items_center().min_w_0().gap(SP_1).rounded(R_MD).bg(c.hover).p(SP_1)
                     .child(workspace_tab)
                     .child(
-                        tab("tab-overview", IconName::Layers, "Overview".into(), view == View::Overview && !in_group)
+                        tab("tab-overview", IconName::Layers, overview_label, view == View::Overview && !in_group)
                             .child(count(sessions))
                             .when(waiting, |d| d.child(div().size_1p5().rounded_full().bg(c.warning)))
                             .tooltip(crate::ui::code_view::tip(if view == View::Overview && !in_group {
@@ -1880,8 +1892,9 @@ impl Root {
             Some(id) if order.contains(id) => rects.push(Rect { id: id.clone(), bounds }),
             // Stacked beside the side panel: equal heights, no gutters (they'd resize the saved layout).
             _ if self.tiles_stacked(&tree, cx) => place(&layout::stacked(&tree), bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
-            // A group's columns stay equal: no gutters (they'd resize the overview's layout).
-            _ if self.state.read(cx).group_view().is_some() => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
+            // A group's columns stay equal: no gutters (they'd resize the overview's layout); nor
+            // while the project filter hides tiles (their paths would miss the saved layout).
+            _ if self.state.read(cx).group_view().is_some() || self.thread_ui.overview_only.is_some() => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
             _ => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut gutters),
         }
         let pane_tile_ids: std::collections::HashSet<String> = rects
@@ -2088,7 +2101,7 @@ impl Root {
         if self.state.read(cx).hydrated && !std::mem::replace(&mut self.wakes_loaded, true) {
             self.load_wakes(cx);
             self.start_schedule(cx);
-            self.home_on_launch(cx);
+            self.start_page_on_launch(cx);
             self.start_auto_settle(cx);
         }
     }
@@ -2323,6 +2336,11 @@ impl Render for Root {
                     self.confirm_new_pane(false, window, cx);
                     continue;
                 }
+                // The start page's composer, sent as it is.
+                if key == "start-thread" {
+                    self.start_welcome_task(window, cx);
+                    continue;
+                }
                 let cmd = commands::BINDINGS.iter().find(|b| b.id == key).and_then(|b| b.run(self.state.read(cx)));
                 match cmd {
                     Some(cmd) => self.execute(cmd, window, cx),
@@ -2347,13 +2365,15 @@ impl Render for Root {
             self.sync_thread_overview(&threads, cx);
         }
         self.sync_thread_groups(&threads, window, cx);
+        let filter = threads::active_filter(&self.sidebar.filters, self.sidebar.filter_workspace.as_deref());
+        self.thread_ui.overview_only = thread_first::filtered_tiles(&threads, filter.as_deref());
         let live_count = self.overview_tile_count_from(&threads, cx);
         let (theme_id, view, sidebar_open, side_open, side_width, tree, zoomed) = {
             let s = self.state.read(cx);
+            // The tiles are the Overview's; the start page is the welcome screen.
             let (tree, zoomed) = match s.view() {
                 View::Overview => (self.shown_layout(cx), s.overview.zoomed_pane_id.clone()),
-                View::Workspace if self.welcome.forced => (None, None),
-                _ => s.active().map_or((None, None), |w| (w.layout.clone(), w.zoomed_pane_id.clone())),
+                _ => (None, None),
             };
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)
         };
@@ -2369,7 +2389,7 @@ impl Render for Root {
             }
         }
         // Workspace and overview sit on the main card; Home and the pages draw their own.
-        let carded = matches!(view, View::Workspace | View::Overview);
+        let carded = matches!(view, View::Start | View::Overview);
         let tiles = match view {
             View::Home => self.render_home(&threads, &c, window, cx),
             View::Archive => self.render_archive(&c, window, cx),
