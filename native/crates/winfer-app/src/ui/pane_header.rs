@@ -860,6 +860,11 @@ impl Root {
             v.update(cx, |v, _| v.host_header = true);
         }
         let sub_crumb = sub_view.as_ref().and_then(|v| v.read(cx).sub_crumb(c, cx).map(|s| (v.clone(), s)));
+        // A thread another one split off (split_threads.rs): "from <that thread>", a link to it.
+        let split_from = match &subject {
+            HeaderSubject::Thread(t) => self.split_from_link(t.task, c, cx),
+            HeaderSubject::Pane(_) => None,
+        };
         let root = cx.entity();
         // Collapse by tile width: <340 secondary actions go to the "…" menu, <230 the title and the
         // rest of the actions too, <150 nothing more: avatar, "…" and close stay.
@@ -1586,6 +1591,7 @@ impl Root {
                 .text_size(T_XS)
                 .text_color(c.subtle)
                 .children(workspace_chip)
+                .children(split_from)
                 .children(branch_el),
         };
 
