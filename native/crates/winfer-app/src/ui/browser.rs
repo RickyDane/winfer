@@ -78,7 +78,7 @@ pub struct ConsoleEntry {
     pub source: Option<String>,
 }
 
-/// Panel widths (px) below which the zoom control shows its percentage only off 100%, and below which it goes.
+/// Panel widths (px) below which the zoom control drops its percentage, and below which it goes.
 const ZOOM_LABEL_MIN: f32 = 440.0;
 const ZOOM_HIDE_BELOW: f32 = 340.0;
 
@@ -3389,31 +3389,31 @@ impl BrowserPanel {
     }
 
     /// "− 100% +" at the toolbar's right end: icon buttons and the percentage, which resets on
-    /// click. Narrow panels show the percentage only while it isn't 100% (the tooltips always have
-    /// it), very narrow ones drop the whole control (⌘+ ⌘− ⌘0 still work).
+    /// click. Narrow panels keep just the two buttons (the address field needs the room), very
+    /// narrow ones drop the whole control (⌘+ ⌘− ⌘0 still work).
     fn render_zoom(&self, c: Colors, cx: &mut Context<Self>) -> Div {
         let zoom = self.zoom(cx);
         let width = f32::from(self.panel_bounds.size.width);
-        let tip = |text: String| move |window: &mut Window, cx: &mut App| Tooltip::new(text.clone()).build(window, cx);
-        let step = |id: &'static str, icon: IconName, action: zoom::ZoomAction, label: &str, cx: &mut Context<Self>| {
+        let tip = |text: &'static str| move |window: &mut Window, cx: &mut App| Tooltip::new(text).build(window, cx);
+        let step = |id: &'static str, icon: IconName, action: zoom::ZoomAction, label: &'static str, cx: &mut Context<Self>| {
             let on = zoom::can_step(zoom, action);
             icon_button(c, id, true).when(!on, |d| d.opacity(0.35).cursor_default().hover(|d| d))
-                .tooltip(tip(format!("{label} ({}%)", zoom::percent(zoom))))
+                .tooltip(tip(label))
                 .on_click(cx.listener(move |this, _, _, cx| this.zoom_page(action, cx)))
                 .child(Icon::new(icon).size(ICON_XS))
         };
-        let label = width >= ZOOM_LABEL_MIN || zoom != 1.0;
+        let label = width >= ZOOM_LABEL_MIN;
         div().flex().items_center().flex_shrink_0()
-            .child(step("zoom-out", IconName::Minus, zoom::ZoomAction::Out, "Zoom out", cx))
+            .child(step("zoom-out", IconName::Minus, zoom::ZoomAction::Out, "Zoom out (⌘−)", cx))
             .when(label, |d| d.child(
                 div().id("zoom").h(H_BTN_SM).min_w(px(38.0)).px(SP_2).flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
                     .text_size(T_XS).text_color(if zoom == 1.0 { c.muted } else { c.accent })
                     .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                    .tooltip(tip("Reset zoom (⌘0)".into()))
+                    .tooltip(tip("Reset zoom (⌘0)"))
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_page(zoom::ZoomAction::Reset, cx)))
                     .child(format!("{}%", zoom::percent(zoom))),
             ))
-            .child(step("zoom-in", IconName::Plus, zoom::ZoomAction::In, "Zoom in", cx))
+            .child(step("zoom-in", IconName::Plus, zoom::ZoomAction::In, "Zoom in (⌘+)", cx))
     }
 
     /// "An agent is driving this tab", while one used it in the last few seconds.
