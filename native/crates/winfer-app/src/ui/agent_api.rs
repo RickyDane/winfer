@@ -182,6 +182,22 @@ impl Root {
         }
     }
 
+    /// Development aid (`WINFER_NATIVE_LAYER=keys:spawn:<provider>:<title>`): the focused pane's
+    /// agent calls `spawn_agent`, as through winfer's MCP tools; the answer goes to stderr.
+    #[cfg(debug_assertions)]
+    pub(super) fn dev_spawn_agent(&mut self, spec: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (provider, title) = spec.split_once(':').unwrap_or((spec, ""));
+        let Some(me) = self.state.read(cx).focused_pane_id.clone().filter(|id| self.state.read(cx).pane(id).is_some()) else {
+            eprintln!("WINFER_NATIVE_LAYER spawn: focus an agent pane first");
+            return;
+        };
+        let a = serde_json::json!({ "provider": provider, "title": title, "prompt": format!("Work on: {title}"), "worktree": false });
+        match self.run_tool("dev", "spawn_agent", &me, &a, window, cx) {
+            Outcome::Done(r) => eprintln!("WINFER_NATIVE_LAYER spawn_agent → {r:?}"),
+            Outcome::Later => eprintln!("WINFER_NATIVE_LAYER spawn_agent → later"),
+        }
+    }
+
     fn run_tool(&mut self, call: &str, tool: &str, pane_id: &str, a: &Value, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let home = crate::voice::home_pane(pane_id);
         if tool == "__plugin_tools" {
@@ -653,7 +669,8 @@ impl Root {
                     let s = self.state.read(cx);
                     let fresh = s.workspaces.iter().find(|w| w.id == ws.id).cloned().unwrap_or_default();
                     let index = order(&fresh).iter().position(|p| p.id == new_id).unwrap_or(0) + 1;
-                    return Ok(format!("Started {} as a new thread, {} (pane {index}): the user sees it in the sidebar and can open its chat.", provider.name, task.title()));
+                    let name = if task.custom_name { format!("“{}”", task.name) } else { task.title() };
+                    return Ok(format!("Started {} as a new thread, {name} (pane {index}): the user sees it in the sidebar and can open its chat.", provider.name));
                 }
                 let new_id = self.state.update(cx, |s, cx| {
                     let id = s.add_pane(&provider.id, opts);

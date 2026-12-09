@@ -2418,6 +2418,10 @@ impl Render for Root {
                     self.start_welcome_task(window, cx);
                     continue;
                 }
+                if let Some(spec) = key.strip_prefix("spawn:") {
+                    self.dev_spawn_agent(spec, window, cx);
+                    continue;
+                }
                 if let Some(spec) = key.strip_prefix("move:").or(key.strip_prefix("group:")) {
                     self.dev_arrange(&key, spec, window, cx);
                     continue;

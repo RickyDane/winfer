@@ -134,7 +134,8 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_LAYER=keys:<shortcut id>,…`: runs those shortcuts in order once the agents are detected; extra
   steps: `enter` (confirm the New pane dialog), `start-thread` (send the start page's composer),
   `move:2-1-bottom` (drop tile 2 on tile 1's edge: left, right, top or bottom; tiles numbered in reading order) and
-  `group:3` (group the first three tiles and show the group). E.g.
+  `group:3` (group the first three tiles and show the group), `spawn:winfer:CSV export` (the focused pane's agent
+  calls `spawn_agent`, as through winfer's MCP tools; the answer goes to stderr). E.g.
   `keys:new-pane-default-agent,enter,new-pane-default-agent,enter,move:2-1-bottom`
 - `WINFER_NATIVE_GROUP=2..4` (with `WINFER_NATIVE_SPAWN`): groups the active workspace's first panes side by side and shows the group; `WINFER_NATIVE_GROUP_DRAG=<n>` also shows pane n (0-based) dragged over the group's sidebar card, with its drop hint
 - `WINFER_NATIVE_LAYER=palette|new-pane|shortcuts|race|abtest|branch|page:<plugin>/<page>|broadcast|recipes|sessions|side-terminal|settings:<page>|file:<path>`: opens that layer at launch
