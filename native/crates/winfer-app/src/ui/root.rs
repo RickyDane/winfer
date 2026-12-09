@@ -144,6 +144,8 @@ mod wake_ui;
 mod listen_ui;
 #[path = "home.rs"]
 mod home;
+#[path = "split_threads.rs"]
+mod split_threads;
 pub(crate) use home::limit_reply;
 #[path = "spoken_ui.rs"]
 mod spoken_ui;
@@ -976,7 +978,10 @@ impl Root {
         }
         let s = self.state.read(cx);
         let mut pane = s.pane(id)?.clone();
-        let settings = terminal::SpawnSettings::of(s, &pane);
+        let mut settings = terminal::SpawnSettings::of(s, &pane);
+        if let Some(split) = self.split_prompt(id, cx) {
+            settings.system_prompt = format!("{}\n\n{split}", settings.system_prompt.trim());
+        }
         if pane.account_id.is_none() {
             pane.account_id = self.account_for_start(&pane.provider);
         }
@@ -1014,6 +1019,9 @@ impl Root {
         let view = cx.new(|cx| CodeView::new(model, app, window, cx));
         let pane = id.to_string();
         cx.subscribe_in(&view, window, move |this, _, OpenLink(href), window, cx| {
+            if let Some(task) = href.strip_prefix("winfer://thread/") {
+                return this.open_split_thread(task, cx);
+            }
             let link = if href.starts_with("http://") || href.starts_with("https://") {
                 terminal::Link::Web(href.clone())
             } else {

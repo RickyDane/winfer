@@ -173,6 +173,10 @@ pub struct HomeTask {
     /// from overwriting their custom name).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub custom_name: bool,
+    /// The thread (task id, or the pane id of a thread with no task) whose agent split this one
+    /// off with `start_thread` (split_threads.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_from: Option<String>,
 }
 
 impl HomeTask {

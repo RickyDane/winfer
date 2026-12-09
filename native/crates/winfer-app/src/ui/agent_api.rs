@@ -189,6 +189,10 @@ impl Root {
             if let Value::Array(tools) = &mut list {
                 tools.extend(super::connect_ui::agent_tools());
                 tools.extend(super::schedule::agent_tools());
+                // A WinferCode thread splits its user's independent tasks into threads.
+                if super::split_threads::offered(self.split_caller(pane_id, cx)) {
+                    tools.push(super::split_threads::tool());
+                }
                 // Home's orchestrators also get Home's task tools and winfer's UI actions.
                 if home.is_some() {
                     tools.push(winfer_core::question::tool());
@@ -258,6 +262,9 @@ impl Root {
             && let Some(result) = self.home_task_tool(pane_id, tool, a, cx)
         {
             return Outcome::Done(result);
+        }
+        if tool == super::split_threads::TOOL {
+            return Outcome::Done(self.tool_start_thread(pane_id, a, cx));
         }
         if home.is_some() && tool == super::updates_ui::UPDATE_APP {
             return self.update_app(call, pane_id, a, cx).map_or(Outcome::Later, Outcome::Done);
