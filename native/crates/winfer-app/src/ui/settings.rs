@@ -1,8 +1,8 @@
 //! The settings window (port of `src/features/settings/SettingsModal.tsx`).
 
-use crate::theme::{H_BTN, ICON, ICON_SM, ICON_XS, R_LG, R_MD, R_SM, SP_1, SP_7, alpha, SP_2, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XL, T_XS};
+use crate::theme::{H_BTN, ICON, ICON_SM, ICON_XS, R_LG, R_SM, SP_1, SP_7, alpha, SP_2, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XL, T_XS};
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
-use super::settings_kit::{CONTENT_MAX_W, kbd_key, panel, section, switch};
+use super::settings_kit::{CONTENT_MAX_W, card_grid, grid_cols, kbd_key, page_col, rows, sect, seg_item, seg_track, srow, switch};
 use super::*;
 use crate::model::{
     BROWSER_QUALITY_STEP, BROWSER_SETTINGS_GROUP, MAX_BROWSER_QUALITY, MIN_BROWSER_QUALITY,
@@ -336,7 +336,7 @@ pub(super) fn plain_button(c: Colors, id: impl Into<ElementId>, label: impl Into
 }
 
 /// The times auto-settle offers: hours, and what to call them.
-const AUTO_SETTLE_PRESETS: [(u32, &str); 5] = [(1, "1h"), (6, "6h"), (24, "24h"), (72, "3d"), (168, "7d")];
+const AUTO_SETTLE_PRESETS: [(u32, &'static str); 5] = [(1, "1h"), (6, "6h"), (24, "24h"), (72, "3d"), (168, "7d")];
 
 impl Root {
     fn settings_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -607,56 +607,53 @@ impl Root {
         let s = self.state.read(cx);
         let size = s.terminal_font_size;
         let chosen = s.editor.clone();
+        let keys: Vec<(String, &'static str)> = [
+            (Command::Overlay { overlay: crate::model::Overlay::NewPane, provider: None }, "New session"),
+            (Command::Palette(None), "Command palette"),
+            (Command::Settings(None), "Settings"),
+        ]
+        .into_iter()
+        .filter_map(|(cmd, what)| Some((super::commands::keys_for(&cmd, s)?, what)))
+        .collect();
         let ui = self.settings.as_ref().unwrap();
         let editors = ui.editors.clone();
         let current_editor = editors.iter().find(|(id, _)| Some(id) == chosen.as_ref()).or(editors.first()).map_or_else(|| "None installed".to_string(), |(_, n)| n.clone());
-        let step = move |id: &'static str, label: &'static str| div().id(id).w(px(26.0)).h(px(26.0)).flex().items_center().justify_center().rounded_md().border_1().border_color(c.edge).text_xs().cursor_pointer().hover(move |d| d.bg(c.hover)).child(label);
+        let no_editors = editors.is_empty();
         let editor_select = self.select_button("editor", current_editor, editors, c, cx, |this, id, cx| this.update_state(cx, |s| s.editor = Some(id)));
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(section(c, "Terminals", None))
-            .child(
-                panel(c).child(row_marked(
-                    c,
-                    "Text size",
-                    self.reset_mark("terminal.size", c, cx),
-                    Some("Also ⌘= / ⌘- / ⌘0, or ⌘ + scroll over a terminal.".to_string()),
-                    div().flex().items_center().gap_2()
-                        .child(step("font-down", "−").on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.set_terminal_font_size(s.terminal_font_size - 0.5)))))
-                        .child(div().w(px(48.0)).text_center().text_xs().text_color(c.muted).child(format!("{size}px")))
-                        .child(step("font-up", "+").on_click(cx.listener(|this, _, _, cx| this.update_state(cx, |s| s.set_terminal_font_size(s.terminal_font_size + 0.5))))),
-                )),
-            )
-            .child(section(c, "Code editor", None))
-            .child(panel(c).child(row_marked(c, "Open projects and worktrees in", self.reset_mark("editor", c, cx), None, editor_select)))
-            .child(section(c, "Keyboard", None))
-            .child(panel(c).child(row_marked(
-                c,
-                "Keyboard shortcuts",
-                self.reset_mark("shortcuts", c, cx),
-                Some("See every shortcut and change any of them.".to_string()),
-                plain_button(c, "edit-shortcuts", "Edit shortcuts").on_click(cx.listener(|this, _, _, cx| {
-                    this.update_state(cx, |s| {
-                        s.cheat_sheet_open = true;
-                        s.settings_open = false;
-                    });
-                })),
+        let stepper = self.stepper(
+            "font",
+            format!("{size:.1} px"),
+            c,
+            cx,
+            Some(|this: &mut Self, cx: &mut Context<Self>| this.update_state(cx, |s| s.set_terminal_font_size(s.terminal_font_size - 0.5))),
+            Some(|this: &mut Self, cx: &mut Context<Self>| this.update_state(cx, |s| s.set_terminal_font_size(s.terminal_font_size + 0.5))),
+        );
+        let kbds = div().flex().flex_wrap().gap_x(px(22.0)).gap_y(SP_3).pt(SP_1).text_size(T_XS).text_color(c.subtle)
+            .children(keys.into_iter().map(|(k, what)| div().flex().items_center().gap(SP_3).child(kbd_key(c, &k)).child(what)))
+            .child(div().flex().items_center().gap(SP_3).child(kbd_key(c, "⌘F")).child("Search settings"));
+        page_col()
+            .child(sect(c, "Terminals").child(rows(c).child(srow(c, "Text size").desc("Also ⌘= / ⌘- / ⌘0, or ⌘ + scroll over a terminal.").reset(self.reset_button("terminal.size", c, cx)).control(stepper))))
+            .child(sect(c, "Code editor").child(rows(c).child(
+                srow(c, "Open projects and worktrees in")
+                    .desc(if no_editors { "No supported editor found on this Mac." } else { "Picked from the editors installed on this Mac." })
+                    .reset(self.reset_button("editor", c, cx))
+                    .control(editor_select),
             )))
+            .child(sect(c, "Keyboard")
+                .child(rows(c).child(srow(c, "Keyboard shortcuts").desc("See every shortcut and change any of them.").reset(self.reset_button("shortcuts", c, cx)).control(
+                    plain_button(c, "edit-shortcuts", "Edit shortcuts").on_click(cx.listener(|this, _, _, cx| {
+                        this.update_state(cx, |s| {
+                            s.cheat_sheet_open = true;
+                            s.settings_open = false;
+                        });
+                    })),
+                )))
+                .child(kbds))
     }
 
     fn page_browser(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let cfg = self.state.read(cx).browser_settings();
         let quality = cfg.quality;
-        let can_dec = quality > MIN_BROWSER_QUALITY;
-        let can_inc = quality < MAX_BROWSER_QUALITY;
-        let step = move |id: &'static str, label: &'static str, enabled: bool| {
-            div().id(id).w(px(26.0)).h(px(26.0)).flex().items_center().justify_center().rounded_md().border_1().border_color(c.edge).text_xs()
-                .when(enabled, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
-                .when(!enabled, |d| d.opacity(0.4))
-                .child(label)
-        };
         let fps_control = self.seg_control(
             "browser-fps",
             vec![(0u32, "Auto"), (60, "60 fps"), (30, "30 fps"), (15, "15 fps"), (10, "10 fps")],
@@ -665,142 +662,77 @@ impl Root {
             cx,
             |this, fps, cx| this.set_rest(BROWSER_SETTINGS_GROUP, "maxFps", json!(fps), cx),
         );
-        let quality_control = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(step("browser-quality-down", "−", can_dec).when(can_dec, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| {
-                    let next = quality.saturating_sub(BROWSER_QUALITY_STEP).max(MIN_BROWSER_QUALITY);
-                    this.set_rest(BROWSER_SETTINGS_GROUP, "quality", json!(next), cx);
-                }))
-            }))
-            .child(div().w(px(48.0)).text_center().text_xs().text_color(c.muted).child(format!("{quality}%")))
-            .child(step("browser-quality-up", "+", can_inc).when(can_inc, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| {
-                    let next = quality.saturating_add(BROWSER_QUALITY_STEP).min(MAX_BROWSER_QUALITY);
-                    this.set_rest(BROWSER_SETTINGS_GROUP, "quality", json!(next), cx);
-                }))
-            }));
-        let scale_tenths = (cfg.scale * 10.0).round() as u8;
-        let scale_control = self.seg_control(
-            "browser-scale",
-            vec![(0u8, "Auto"), (10, "1×"), (15, "1.5×"), (20, "2×")],
-            scale_tenths,
+        let quality_control = self.stepper(
+            "browser-quality",
+            format!("{quality}%"),
             c,
             cx,
-            |this, v, cx| this.set_rest(BROWSER_SETTINGS_GROUP, "scale", json!(f64::from(v) / 10.0), cx),
+            (quality > MIN_BROWSER_QUALITY).then_some(move |this: &mut Self, cx: &mut Context<Self>| {
+                this.set_rest(BROWSER_SETTINGS_GROUP, "quality", json!(quality.saturating_sub(BROWSER_QUALITY_STEP).max(MIN_BROWSER_QUALITY)), cx)
+            }),
+            (quality < MAX_BROWSER_QUALITY).then_some(move |this: &mut Self, cx: &mut Context<Self>| {
+                this.set_rest(BROWSER_SETTINGS_GROUP, "quality", json!(quality.saturating_add(BROWSER_QUALITY_STEP).min(MAX_BROWSER_QUALITY)), cx)
+            }),
         );
+        let scale_tenths = (cfg.scale * 10.0).round() as u8;
+        let scale_control = self.seg_control("browser-scale", vec![(0u8, "Auto"), (10, "1×"), (15, "1.5×"), (20, "2×")], scale_tenths, c, cx, |this, v, cx| {
+            this.set_rest(BROWSER_SETTINGS_GROUP, "scale", json!(f64::from(v) / 10.0), cx)
+        });
         let remote_quality_control = self.seg_control(
             "browser-remote-quality",
             vec![(None, "Auto"), (Some(45u8), "Low"), (Some(65), "Medium"), (Some(85), "High")],
             cfg.remote_quality,
             c,
             cx,
-            |this, q, cx| {
-                this.set_rest(
-                    BROWSER_SETTINGS_GROUP,
-                    "remoteQuality",
-                    match q {
-                        Some(q) => json!(q),
-                        None => Value::Null,
-                    },
-                    cx,
-                )
-            },
+            |this, q, cx| this.set_rest(BROWSER_SETTINGS_GROUP, "remoteQuality", q.map_or(Value::Null, |q| json!(q)), cx),
         );
         let gpu_on = cfg.hardware_acceleration;
         let gpu_control = self.toggle("browser-gpu", gpu_on, c, cx, move |this, cx| {
             this.set_rest(BROWSER_SETTINGS_GROUP, "hardwareAcceleration", json!(!gpu_on), cx);
         });
         let restart_needed = crate::backend::app().state::<winfer_backend::browser::BrowserManager>().gpu_restart_needed();
-        let engine_card = panel(c)
-            .overflow_hidden()
-            .child(row_marked(
-                c,
-                "Hardware acceleration",
-                self.reset_mark("browser.hardwareAcceleration", c, cx),
-                Some("Use GPU acceleration in headless Chromium. Turn off if pages glitch or to reduce GPU memory. Takes effect after restarting the browser.".to_string()),
-                gpu_control,
+        let restart = restart_needed.then(|| {
+            srow(c, "Restart required")
+                .badge(super::settings_kit::badge(c.warning, "Pending"))
+                .desc("Chromium is running with the previous GPU setting. Restarting saves cookies and closes open tabs.")
+                .control(plain_button(c, "browser-restart", "Restart browser").on_click(cx.listener(|_, _, _, cx| {
+                    cx.spawn(async move |this, cx| {
+                        tauri::async_runtime::spawn(async {
+                            crate::backend::app().state::<winfer_backend::browser::BrowserManager>().restart().await;
+                        })
+                        .await
+                        .ok();
+                        let _ = this.update(cx, |this, cx| {
+                            this.toast("Browser restarted", cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                })))
+        });
+        page_col()
+            .child(sect(c, "Streaming").hint("Applied immediately to open tabs.").child(
+                rows(c)
+                    .child(srow(c, "Frame rate").desc("Auto follows the page's paint rate. Lower caps reduce CPU and bandwidth usage.").reset(self.reset_button("browser.maxFps", c, cx)).control(fps_control))
+                    .child(srow(c, "Image quality").desc("JPEG quality for local browser frames (20–95%). Higher is sharper; lower uses less CPU.").reset(self.reset_button("browser.quality", c, cx)).control(quality_control))
+                    .child(srow(c, "Resolution").desc("Display pixel scale. Auto matches your display (2× on Retina); 1× cuts pixel count by 4×.").reset(self.reset_button("browser.scale", c, cx)).control(scale_control)),
             ))
-            .when(restart_needed, |d| {
-                d.child(
-                    row(
-                        c,
-                        "Restart required",
-                        Some("Chromium is running with the previous GPU setting. Restarting saves cookies and closes open tabs.".to_string()),
-                        plain_button(c, "browser-restart", "Restart browser").on_click(cx.listener(|_, _, _, cx| {
-                            cx.spawn(async move |this, cx| {
-                                tauri::async_runtime::spawn(async {
-                                    crate::backend::app().state::<winfer_backend::browser::BrowserManager>().restart().await;
-                                })
-                                .await
-                                .ok();
-                                let _ = this.update(cx, |this, cx| {
-                                    this.toast("Browser restarted", cx);
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
-                        })),
-                    )
-                    .border_t_1()
-                    .border_color(c.border),
-                )
-            });
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(section(c, "Streaming", Some("applied immediately to open tabs".into())))
-            .child(
-                panel(c)
-                    .overflow_hidden()
-                    .child(row_marked(
-                        c,
-                        "Frame rate",
-                        self.reset_mark("browser.maxFps", c, cx),
-                        Some("Auto follows the page's paint rate. Lower caps reduce CPU and bandwidth usage.".to_string()),
-                        fps_control,
-                    ))
-                    .child(
-                        row_marked(
-                            c,
-                            "Image quality",
-                            self.reset_mark("browser.quality", c, cx),
-                            Some("JPEG quality for local browser frames (20–95%). Higher is sharper; lower uses less CPU.".to_string()),
-                            quality_control,
-                        )
-                        .border_t_1()
-                        .border_color(c.border),
-                    )
-                    .child(
-                        row_marked(
-                            c,
-                            "Resolution",
-                            self.reset_mark("browser.scale", c, cx),
-                            Some("Display pixel scale. Auto matches your display (2× on Retina); 1× cuts pixel count by 4×.".to_string()),
-                            scale_control,
-                        )
-                        .border_t_1()
-                        .border_color(c.border),
-                    ),
-            )
-            .child(section(c, "Paired machines", Some("applied immediately to remote browser tabs over Winfer Connect".into())))
-            .child(
-                panel(c).overflow_hidden().child(row_marked(
-                    c,
-                    "Remote quality",
-                    self.reset_mark("browser.remoteQuality", c, cx),
-                    Some("Auto adapts JPEG quality to LAN and relay speed (30–80%). Low (45%), Medium (65%) and High (85%) pin the quality.".to_string()),
-                    remote_quality_control,
-                )),
-            )
-            .child(section(c, "Engine", Some("Chromium launch flags for this machine's integrated browser".into())))
-            .child(engine_card)
+            .child(sect(c, "Paired machines").hint("Applied to remote browser tabs over Winfer Connect.").child(rows(c).child(
+                srow(c, "Remote quality")
+                    .desc("Auto adapts JPEG quality to LAN and relay speed (30–80%). Low (45%), Medium (65%) and High (85%) pin the quality.")
+                    .reset(self.reset_button("browser.remoteQuality", c, cx))
+                    .control(remote_quality_control),
+            )))
+            .child(sect(c, "Engine").hint("Chromium launch flags for this machine's browser.").child(
+                rows(c)
+                    .child(srow(c, "Hardware acceleration")
+                        .desc("Use GPU acceleration in headless Chromium. Turn off if pages glitch or to reduce GPU memory. Takes effect after restarting the browser.")
+                        .reset(self.reset_button("browser.hardwareAcceleration", c, cx))
+                        .control(gpu_control))
+                    .children(restart),
+            ))
     }
 
-    /// Appearance: light, dark or follow the system, then the themes of each mode.
     fn page_theme(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let s = self.state.read(cx);
         let current = s.theme.clone();
@@ -811,12 +743,6 @@ impl Root {
         // Each mode's theme: its pick, else the current theme or its counterpart.
         let effective = |m: &str| s.theme_picks.get(m).cloned().unwrap_or_else(|| if def.mode == m { def.id.clone() } else { def.pair.clone() });
         let (dark_pick, light_pick) = (effective("dark"), effective("light"));
-        let mode_button = |id: &'static str, icon: IconName, label: &'static str, on: bool| {
-            div().id(id).h(px(26.0)).px_3().flex().items_center().gap_1p5().rounded(R_SM).text_size(T_SM).cursor_pointer()
-                .text_color(if on { c.fg } else { c.muted }).when(on, |d| d.bg(c.active))
-                .hover(move |d| d.text_color(c.fg))
-                .child(Icon::new(icon).size(px(13.0))).child(label)
-        };
         // Light or dark picks that mode's theme and stops following the system.
         let choose = |want_dark: bool| move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
             this.update_state(cx, |s| {
@@ -834,57 +760,59 @@ impl Root {
                 s.theme = s.theme_for_system(dark);
             });
         });
-        let mode = div().flex().gap_0p5().p(px(2.0)).rounded(R_MD).border_1().border_color(c.edge).bg(c.app)
-            .child(mode_button("mode-light", IconName::Sun, "Light", !system && !dark).on_click(cx.listener(choose(false))))
-            .child(mode_button("mode-dark", IconName::Moon, "Dark", !system && dark).on_click(cx.listener(choose(true))))
-            .child(mode_button("mode-system", IconName::Monitor, "System", system).on_click(follow));
-        let mark = self.reset_mark("theme", c, cx);
+        let mode = seg_track(c)
+            .child(seg_item(c, "mode-light", !system && !dark).on_click(cx.listener(choose(false))).child(Icon::new(IconName::Sun).size(ICON_XS)).child("Light"))
+            .child(seg_item(c, "mode-dark", !system && dark).on_click(cx.listener(choose(true))).child(Icon::new(IconName::Moon).size(ICON_XS)).child("Dark"))
+            .child(seg_item(c, "mode-system", system).on_click(follow).child(Icon::new(IconName::Monitor).size(ICON_XS)).child("System"));
+        let cols = grid_cols(self.settings.as_ref().map_or(816.0, |s| s.content_w), 128.0, 12.0);
         let grid_for = |want: &str, picked: &str, cx: &mut Context<Self>| {
-            let mut grid = div().grid().grid_cols(4).gap_2p5().p_3();
+            let mut grid = card_grid(cols, px(12.0)).gap_y(px(14.0));
             for t in THEMES.iter().filter(|t| t.mode == want) {
                 let id = t.id.clone();
                 let selected = t.id == picked;
-                let mut dots = div().flex().gap_0p5();
+                let hex = crate::theme::hex;
+                let fg = hex(&t.ui.fg);
+                let mut ansi = div().absolute().left(relative(0.3)).ml(px(8.0)).top(px(36.0)).flex().gap(px(3.0));
                 for i in 1..=5 {
-                    dots = dots.child(div().size(px(7.0)).rounded_full().bg(crate::theme::hex(&t.ansi[i])));
+                    ansi = ansi.child(div().size(px(5.0)).rounded_full().bg(hex(&t.ansi[i])));
                 }
-                // A tiny window in the theme's colors: sidebar, a pane with text, the accent.
-                let preview = div().h(px(64.0)).rounded_t_lg().flex().gap_1().p_1p5().bg(crate::theme::hex(&t.ui.app))
-                    .child(div().w(px(26.0)).rounded_sm().bg(crate::theme::hex(&t.ui.panel)))
-                    .child(div().flex_1().flex().flex_col().gap_1().p_1p5().rounded_sm().bg(crate::theme::hex(&t.ui.panel))
-                        .child(div().h(px(4.0)).w(px(44.0)).rounded_full().bg(crate::theme::hex(&t.ui.fg)))
-                        .child(div().h(px(4.0)).w(px(30.0)).rounded_full().bg(crate::theme::hex(&t.ui.fg_muted)))
-                        .child(div().flex_1())
-                        .child(div().flex().items_center().justify_between().child(dots).child(div().h(px(6.0)).w(px(16.0)).rounded_full().bg(crate::theme::hex(&t.ui.accent)))));
+                // A tiny window in the theme's colours: sidebar lines, a pane with text, the accent.
+                let line = || div().h(px(3.0)).w_full().rounded_full().bg(alpha(fg, 0.35));
+                let preview = div().relative().h(px(76.0)).rounded(px(9.0)).overflow_hidden().bg(hex(&t.ui.app)).border_1()
+                    .border_color(if selected { c.accent } else { c.border_strong })
+                    .child(div().absolute().left(px(8.0)).top(px(11.0)).w(relative(0.16)).flex().flex_col().gap(px(4.0)).child(line()).child(line()).child(line()))
+                    .child(div().absolute().left(relative(0.3)).right(px(7.0)).top(px(7.0)).bottom(px(7.0)).rounded(px(5.0)).bg(hex(&t.ui.panel)))
+                    .child(div().absolute().left(relative(0.3)).ml(px(8.0)).right(px(18.0)).top(px(15.0)).flex().flex_col().gap(px(4.0))
+                        .child(div().h(px(3.0)).rounded_full().bg(alpha(fg, 0.3)))
+                        .child(div().h(px(3.0)).w(relative(0.7)).rounded_full().bg(alpha(fg, 0.3))))
+                    .child(ansi)
+                    .child(div().absolute().left(relative(0.3)).ml(px(8.0)).bottom(px(14.0)).w(px(28.0)).h(px(5.0)).rounded(px(3.0)).bg(hex(&t.ui.accent)));
                 grid = grid.child(
-                    div().id(SharedString::from(format!("theme-{id}"))).min_w_0().overflow_hidden().rounded_lg().border_1().cursor_pointer()
-                        .border_color(if selected { c.accent } else { c.edge })
-                        .when(!selected, |d| d.hover(move |d| d.border_color(Hsla { a: 0.5, ..c.accent })))
+                    div().id(SharedString::from(format!("theme-{id}"))).min_w_0().flex().flex_col().gap(px(7.0)).cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| this.update_state(cx, |s| s.pick_theme(&id, system_dark))))
                         .child(preview)
-                        .child(div().rounded_b_lg().flex().items_center().gap_1().bg(if selected { Hsla { a: 0.15, ..c.accent } } else { c.raised }).px_2().py(px(6.0)).text_size(px(11.5))
-                            .when(selected, |d| d.font_weight(FontWeight::MEDIUM).text_color(c.fg))
-                            .when(!selected, |d| d.text_color(c.muted))
-                            .child(div().flex_1().truncate().child(t.name.clone()))
-                            .when(selected, |d| d.child(Icon::new(IconName::Check).size(px(12.0)).text_color(c.accent)))),
+                        .child(div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(if selected { c.fg } else { c.muted })
+                            .child(div().flex_1().min_w_0().truncate().child(t.name.clone()))
+                            .when(selected, |d| d.child(div().size(px(6.0)).rounded_full().bg(c.accent)))),
                 );
             }
             grid
         };
-        let hint = if system { "Follows your system's light/dark setting, with the theme picked for each below.".to_string() } else { "Also the sun/moon button in the sidebar.".to_string() };
+        let mode_desc = if system { "Follows your system's light/dark setting, with the theme picked for each below." } else { "Pick a mode, or let your system decide." };
         let dark_grid = grid_for("dark", &dark_pick, cx);
         let light_grid = grid_for("light", &light_pick, cx);
         // How the threads-first sidebar groups threads.
-        let grouping = crate::model::ThreadGrouping::read(self.state.read(cx));
-        let group_by = |g: crate::model::ThreadGrouping| move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| this.update_state(cx, |s| g.write(s));
-        let grouping_picker = div().flex().gap_0p5().p(px(2.0)).rounded(R_MD).border_1().border_color(c.edge).bg(c.app)
-            .child(mode_button("sidebar-group-lifecycle", IconName::ListTodo, "Lifecycle", grouping == crate::model::ThreadGrouping::Lifecycle).on_click(cx.listener(group_by(crate::model::ThreadGrouping::Lifecycle))))
-            .child(mode_button("sidebar-group-workspace", IconName::FolderOpen, "Workspace", grouping == crate::model::ThreadGrouping::Workspace).on_click(cx.listener(group_by(crate::model::ThreadGrouping::Workspace))));
-        let grouping_mark = self.reset_mark("sidebar.grouping", c, cx);
-        let grouping_hint = "Lifecycle: Ready, Working and Settled sections with workspace filter chips. Workspace: threads grouped under each workspace, with Settled at the bottom.".to_string();
+        use crate::model::ThreadGrouping;
+        let grouping = ThreadGrouping::read(self.state.read(cx));
+        let grouping_picker = self.seg_control_icons(
+            "sidebar-group",
+            vec![(ThreadGrouping::Lifecycle, IconName::ListTodo, "Lifecycle"), (ThreadGrouping::Workspace, IconName::FolderOpen, "Workspace")],
+            grouping,
+            c,
+            cx,
+            |this, g, cx| this.update_state(cx, |s| g.write(s)),
+        );
         let open_as_panes = self.state.read(cx).open_sub_threads_as_panes();
-        let subthreads_mark = self.reset_mark("sidebar.subThreadsAsPanes", c, cx);
-        let subthreads_hint = "Off: task agents start as headless sub-agents inside their task instead of tiling into the workspace. On: open every task sub-agent as a workspace pane.".to_string();
         let subthreads_toggle = self.toggle("sidebar-sub-threads-as-panes", open_as_panes, c, cx, |this, cx| {
             this.update_state(cx, |s| s.set_open_sub_threads_as_panes(!s.open_sub_threads_as_panes()));
         });
@@ -897,38 +825,22 @@ impl Root {
             this.update_state(cx, |s| s.auto_settle = !s.auto_settle);
             this.auto_settle_sweep(cx);
         });
-        let settle_after = div().flex().gap_0p5().p(px(2.0)).rounded(R_MD).border_1().border_color(c.edge).bg(c.app).opacity(if settle_on { 1.0 } else { 0.5 })
-            .children(AUTO_SETTLE_PRESETS.iter().map(|&(hours, label)| {
-                let on = settle_hours == hours;
-                div().id(SharedString::from(format!("auto-settle-{hours}"))).h(px(26.0)).px_2p5().flex().items_center().rounded(R_SM).text_size(T_SM).cursor_pointer()
-                    .text_color(if on { c.fg } else { c.muted }).when(on, |d| d.bg(c.active))
-                    .hover(move |d| d.text_color(c.fg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_state(cx, |s| s.auto_settle_hours = hours);
-                        this.auto_settle_sweep(cx);
-                    }))
-                    .child(label)
-            }));
-        let settle_mark = self.reset_mark("sidebar.autoSettle", c, cx);
-        let settle_hours_mark = self.reset_mark("sidebar.autoSettleHours", c, cx);
-        let settle_hint = "A thread nobody touched for the time below (no message sent, no work by it or its sub-agents) moves to Settled. Anything working, asking, with a running sub-agent or background process, or open right now stays. Working in it again, or sending a message, brings it back.".to_string();
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(section(c, "Mode", None))
-            .child(panel(c).child(row_marked(c, "Light or dark", mark, Some(hint), mode)))
-            .child(section(c, "Sidebar", None))
-            .child(
-                panel(c)
-                    .child(row_marked(c, "Group threads by", grouping_mark, Some(grouping_hint), grouping_picker))
-                    .child(row_marked(c, "Open sub-agents as panes", subthreads_mark, Some(subthreads_hint), subthreads_toggle))
-                    .child(row_marked(c, "Settle idle threads", settle_mark, Some(settle_hint), settle_toggle))
-                    .child(row_marked(c, "Settle after", settle_hours_mark, None, settle_after)),
-            )
+        let settle_after = self.seg_control("auto-settle", AUTO_SETTLE_PRESETS.to_vec(), settle_hours, c, cx, |this, hours, cx| {
+            this.update_state(cx, |s| s.auto_settle_hours = hours);
+            this.auto_settle_sweep(cx);
+        });
+        page_col()
+            .child(sect(c, "Mode").child(rows(c).child(srow(c, "Light or dark").desc(mode_desc).hint("Also the sun/moon button in the sidebar.").reset(self.reset_button("theme", c, cx)).control(mode))))
             // Only the themes of the selected mode; System shows both, one for each.
-            .when(system || dark, |d| d.child(section(c, if system { "Dark theme" } else { "Dark themes" }, None)).child(panel(c).child(dark_grid)))
-            .when(system || !dark, |d| d.child(section(c, if system { "Light theme" } else { "Light themes" }, Some("Also from the command palette (⌘K, “Theme:”).".into()))).child(panel(c).child(light_grid)))
+            .when(system || dark, |d| d.child(sect(c, if system { "Dark theme" } else { "Dark themes" }).hint(if system { "Used while your Mac is dark." } else { "The theme winfer uses." }).child(div().pt(SP_4).border_t_1().border_color(c.border).child(dark_grid))))
+            .when(system || !dark, |d| d.child(sect(c, if system { "Light theme" } else { "Light themes" }).hint("Also from the command palette (⌘K, “Theme:”).").child(div().pt(SP_4).border_t_1().border_color(c.border).child(light_grid))))
+            .child(sect(c, "Sidebar").child(
+                rows(c)
+                    .child(srow(c, "Group threads by").desc("Lifecycle: Ready, Working and Settled sections with workspace filter chips. Workspace: threads grouped under each workspace, with Settled at the bottom.").reset(self.reset_button("sidebar.grouping", c, cx)).control(grouping_picker))
+                    .child(srow(c, "Open sub-agents as panes").desc("Off: task agents start as headless sub-agents inside their task instead of tiling into the workspace. On: open every task sub-agent as a workspace pane.").reset(self.reset_button("sidebar.subThreadsAsPanes", c, cx)).control(subthreads_toggle))
+                    .child(srow(c, "Settle idle threads").desc("A thread nobody touched for the time below (no message sent, no work by it or its sub-agents) moves to Settled. Anything working, asking, with a running sub-agent or background process, or open right now stays. Working in it again, or sending a message, brings it back.").reset(self.reset_button("sidebar.autoSettle", c, cx)).control(settle_toggle))
+                    .child(srow(c, "Settle after").desc("How long a thread sits untouched first.").reset(self.reset_button("sidebar.autoSettleHours", c, cx)).control(settle_after).disabled(!settle_on, "Turn on “Settle idle threads” to change this")),
+            ))
     }
 
     pub(super) fn render_settings(&mut self, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
