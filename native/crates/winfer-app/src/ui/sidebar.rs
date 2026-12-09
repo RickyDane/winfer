@@ -1781,8 +1781,10 @@ impl Root {
                 let needs: Vec<&ThreadItem> = sections.ready.iter().chain(&sections.working).filter(waits).copied().collect();
                 let ready: Vec<&ThreadItem> = sections.ready.iter().filter(|t| !waits(t)).copied().collect();
                 let working: Vec<&ThreadItem> = sections.working.iter().filter(|t| !waits(t)).copied().collect();
+                // A group counts once, where its card shows.
+                let (needs_n, ready_n, working_n) = (self.entry_count(&needs, cx), self.entry_count(&ready, cx), self.entry_count(&working, cx));
                 if !needs.is_empty() {
-                    body = body.child(self.render_section_header("sec-needs", "Needs you", needs.len(), needs_open, "needs", true, !has_leading_content, c, cx));
+                    body = body.child(self.render_section_header("sec-needs", "Needs you", needs_n, needs_open, "needs", true, !has_leading_content, c, cx));
                     has_leading_content = true;
                     if needs_open {
                         for item in &needs {
@@ -1791,7 +1793,7 @@ impl Root {
                     }
                 }
                 if !ready.is_empty() {
-                    body = body.child(self.render_section_header("sec-ready", "Ready", ready.len(), ready_open, "ready", true, !has_leading_content, c, cx));
+                    body = body.child(self.render_section_header("sec-ready", "Ready", ready_n, ready_open, "ready", true, !has_leading_content, c, cx));
                     has_leading_content = true;
                     if ready_open {
                         for item in &ready {
@@ -1800,7 +1802,7 @@ impl Root {
                     }
                 }
                 if !working.is_empty() || (ready.is_empty() && needs.is_empty()) {
-                    body = body.child(self.render_section_header("sec-working", "Working", working.len(), working_open, "working", true, !has_leading_content, c, cx));
+                    body = body.child(self.render_section_header("sec-working", "Working", working_n, working_open, "working", true, !has_leading_content, c, cx));
                     has_leading_content = true;
                     if working_open {
                         if working.is_empty() && ready.is_empty() && needs.is_empty() {
@@ -1889,6 +1891,7 @@ impl Root {
                     let remote_ws = local_ws.as_ref().and_then(|w| w.remote.clone());
                     let local_ws = local_ws.filter(|w| w.remote.is_none());
                     let machine = sec.remote_machine.as_deref().and_then(|m| self.machine_named(m));
+                    let sec_count = self.entry_count(&sec.threads, cx);
                     let is_active_ws = sec.workspace_id.as_deref() == Some(active_ws.as_str());
                     let framed = workspace_card_framed(open, is_active_ws);
                     let renaming_ws = sec
@@ -1980,7 +1983,7 @@ impl Root {
                         )
                         .child(
                             div().flex().items_center().gap_1().flex_shrink_0().text_size(px(10.5)).font_weight(FontWeight::NORMAL).text_color(c.subtle)
-                                .child(sec.threads.len().to_string())
+                                .child(sec_count.to_string())
                                 .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.5))),
                         );
 

@@ -53,6 +53,8 @@ pub(super) struct GroupDrag {
     pub over: Option<String>,
     /// Groups already drawn this frame (a group shows once, at its first member).
     pub drawn: HashSet<String>,
+    /// Groups already counted in a section header this frame (a group counts once, like it shows).
+    pub counted: HashSet<String>,
     /// Tile ids that can be grouped: the threads the overview shows (live ones).
     pub groupable: HashSet<String>,
     /// Debug aid: keeps a simulated drag showing (`WINFER_NATIVE_GROUP_DRAG`).
@@ -93,6 +95,7 @@ impl Root {
     /// Called before the sidebar lists its threads.
     pub(super) fn begin_group_list(&mut self, threads: &ThreadList, cx: &App) {
         self.sidebar.group_drag.drawn.clear();
+        self.sidebar.group_drag.counted.clear();
         self.sidebar.group_drag.groupable = overview_tile_ids(self.state.read(cx), &self.home.tasks, threads).into_iter().collect();
         if !cx.has_active_drag() && !self.sidebar.group_drag.pinned {
             self.sidebar.group_drag.dragging = None;
@@ -120,7 +123,15 @@ impl Root {
             .when(dragged, |d| d.opacity(0.45))
             .on_drag(DraggedThread { tile: tile.clone(), title: item.title.clone(), c }, |row, _, _, cx| cx.new(|_| row.clone()))
             .child(row);
-        Some(self.drop_target(el, tile.clone(), tile, hint, c, cx).into_any_element())
+        Some(self.drop_target(el, tile.clone(), tile, hint, false, c, cx).into_any_element())
+    }
+
+    /// How many sidebar entries `items` make: a group counts once, in the first section it shows
+    /// up in. Call in the order the sections are drawn.
+    pub(super) fn entry_count(&mut self, items: &[&ThreadItem], cx: &App) -> usize {
+        let groups = &self.state.read(cx).thread_groups;
+        let counted = &mut self.sidebar.group_drag.counted;
+        items.iter().filter(|i| groups.group_of(&tile_of(i)).is_none_or(|g| counted.insert(g.id.clone()))).count()
     }
 
     /// The hint over `key` (a card) while a thread is dragged over it; `target` is the thread a
@@ -136,7 +147,7 @@ impl Root {
 
     /// Makes a card a drop target: it follows the pointer while a thread is dragged, shows the
     /// hint and joins the dropped thread to `target`.
-    fn drop_target(&mut self, el: Stateful<Div>, key: String, target: String, hint: Option<Result<String, &'static str>>, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn drop_target(&mut self, el: Stateful<Div>, key: String, target: String, hint: Option<Result<String, &'static str>>, badge_top: bool, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
         let move_key = key.clone();
         let el = el
             .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedThread>, _, cx| {
@@ -176,7 +187,8 @@ impl Root {
                 .border_color(tone)
                 .bg(theme::alpha(tone, 0.08))
                 .flex()
-                .items_end()
+                .when(badge_top, |d| d.items_start())
+                .when(!badge_top, |d| d.items_end())
                 .justify_end()
                 .p(SP_2)
                 .child(
@@ -254,7 +266,7 @@ impl Root {
         for (tile, item) in members {
             card = card.child(self.render_group_member(&group.id, &tile, item.as_ref(), shown && focused.as_deref() == Some(tile.as_str()), c, cx));
         }
-        self.drop_target(card, group.id.clone(), first, hint, c, cx).into_any_element()
+        self.drop_target(card, group.id.clone(), first, hint, true, c, cx).into_any_element()
     }
 
     fn render_group_member(&mut self, group_id: &str, tile: &str, item: Option<&ThreadItem>, focused: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
