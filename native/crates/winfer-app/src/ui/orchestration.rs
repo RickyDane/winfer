@@ -679,7 +679,7 @@ impl Root {
             return None;
         }
         let panes = self.bar_panes(cx);
-        if !overview || panes.is_empty() {
+        if !matches!(view, View::Workspace | View::Overview) || (!overview && panes.iter().all(|p| p.provider == "shell")) || (overview && panes.is_empty()) {
             return None;
         }
         let c = *c;

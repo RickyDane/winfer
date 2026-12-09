@@ -694,10 +694,10 @@ impl Root {
                         s.add_pane(provider, AddPane { prompt: std::env::var("WINFER_NATIVE_PROMPT").ok(), ..AddPane::default() });
                     }
                 }
-                // Development aid: start on this view ("start", "home", "overview").
+                // Development aid: start on this view ("start", "workspace", "home", "overview").
                 #[cfg(debug_assertions)]
                 if let Ok(view) = std::env::var("WINFER_NATIVE_VIEW") {
-                    s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, "workspace" | "start" => View::Start, _ => View::Overview });
+                    s.set_view(match view.as_str() { "home" => View::Home, "overview" => View::Overview, "workspace" => View::Workspace, "start" => View::Start, _ => View::Overview });
                 }
                 // Development aid: give the spawned panes these statuses (working:64:Writing tests,
                 // needs::Run prisma migrate?, done:100, …) to check how the UI shows them.
@@ -1519,14 +1519,14 @@ impl Root {
         }
     }
 
-    /// The layout the tiles show for the current view (a group's, or the Overview's narrowed to
-    /// the sidebar's project filter).
+    /// The layout the tiles show for the current view (a group's, the Overview's narrowed to the
+    /// sidebar's project filter, or the active project's panes).
     pub(super) fn shown_layout(&self, cx: &App) -> Option<LayoutNode> {
         let width = self.tile_bounds.size.width / px(1.0);
         let s = self.state.read(cx);
         let tree = s.shown_layout(width > 0.0 && width < winfer_core::groups::NARROW_WIDTH)?;
         match &self.thread_ui.overview_only {
-            Some(keep) if s.group_view().is_none() => thread_first::prune_tiles(&tree, keep),
+            Some(keep) if s.view() == View::Overview && s.group_view().is_none() => thread_first::prune_tiles(&tree, keep),
             _ => Some(tree),
         }
     }
@@ -1676,11 +1676,11 @@ impl Root {
         )
     }
 
-    /// The project tab: its main part shows the project's start page, the chevron picks a project.
+    /// The project tab: its main part shows the project's panes, the chevron picks a project.
     fn render_workspace_tab(&self, name: SharedString, active: bool, no_workspace: bool, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_SM, SP_1, SP_3, SP_4, SP_5, T_SM};
         let keys = commands::keys_for(&Command::WorkspaceTab, self.state.read(cx));
-        let main_tip = if active { "Start page: start a thread here" } else { "Start a thread in this project" };
+        let main_tip = "The threads of this project as panes";
         let main_tip = keys.map_or(main_tip.to_string(), |k| format!("{main_tip} ({k})"));
         let part = move |d: Stateful<Div>| d.h_full().flex().items_center().cursor_pointer().when(!active, |d| d.hover(move |d| d.text_color(c.fg)));
         // A title bar segment (mockup `.seg`) in two parts: the name toggles, the chevron picks.
@@ -1702,7 +1702,7 @@ impl Root {
                     .pr(SP_1)
                     .tooltip(crate::ui::code_view::tip(main_tip))
                     .on_click(cx.listener(|this, _, _, cx| this.workspace_tab(cx)))
-                    .child(Icon::new(IconName::MessageSquarePlus).size(ICON_SM).flex_shrink_0())
+                    .child(Icon::new(IconName::LayoutGrid).size(ICON_SM).flex_shrink_0())
                     .child(div().min_w_0().max_w(px(220.0)).truncate().child(name)),
             )
             .child(
@@ -1783,6 +1783,12 @@ impl Root {
             )
             .child(
                 div().flex().items_center().min_w_0().gap(SP_1).rounded(R_MD).bg(c.hover).p(SP_1)
+                    // The start page: "What should agents do in …?" and a composer to start a thread.
+                    .child(
+                        tab("tab-start", IconName::MessageSquarePlus, "Start".into(), view == View::Start)
+                            .tooltip(crate::ui::code_view::tip("Start a thread"))
+                            .on_click(cx.listener(|this, _, _, cx| this.show_start_page(cx))),
+                    )
                     .child(workspace_tab)
                     .child(
                         tab("tab-overview", IconName::Layers, overview_label, view == View::Overview && !in_group)
@@ -1946,7 +1952,7 @@ impl Root {
             // Stacked beside the side panel: equal heights, no gutters (they'd resize the saved layout).
             _ if self.tiles_stacked(&tree, cx) => place(&layout::stacked(&tree), bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
             // No gutters while the project filter hides tiles (their paths would miss the saved layout).
-            _ if self.state.read(cx).group_view().is_none() && self.thread_ui.overview_only.is_some() => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
+            _ if self.state.read(cx).view() == View::Overview && self.state.read(cx).group_view().is_none() && self.thread_ui.overview_only.is_some() => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
             _ => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut gutters),
         }
         let pane_tile_ids: std::collections::HashSet<String> = rects
@@ -2435,6 +2441,8 @@ impl Render for Root {
         self.load_home(cx);
         // Thread-first: a chat pane is always a thread (older saves, any path that made one bare).
         self.adopt_bare_chat_panes(cx);
+        // A thread's own agent is a pane among its project's (older saves kept some headless).
+        self.tile_own_agents_once(cx);
         let threads = self.threads(cx);
         if self.state.read(cx).view() == View::Overview {
             self.sync_thread_overview(&threads, cx);
@@ -2445,9 +2453,10 @@ impl Render for Root {
         let live_count = self.overview_tile_count_from(&threads, cx);
         let (theme_id, view, sidebar_open, side_open, side_width, tree, zoomed) = {
             let s = self.state.read(cx);
-            // The tiles are the Overview's; the start page is the welcome screen.
+            // The Overview's tiles, or the project's panes; the start page is the welcome screen.
             let (tree, zoomed) = match s.view() {
                 View::Overview => (self.shown_layout(cx), s.overview.zoomed_pane_id.clone()),
+                View::Workspace => s.active().map_or((None, None), |w| (w.layout.clone(), w.zoomed_pane_id.clone())),
                 _ => (None, None),
             };
             (s.theme.clone(), s.view(), s.sidebar_open, s.browser_open, s.browser_width as f32, tree, zoomed)
@@ -2464,7 +2473,7 @@ impl Render for Root {
             }
         }
         // Workspace and overview sit on the main card; Home and the pages draw their own.
-        let carded = matches!(view, View::Start | View::Overview);
+        let carded = matches!(view, View::Start | View::Workspace | View::Overview);
         let tiles = match view {
             View::Home => self.render_home(&threads, &c, window, cx),
             View::Archive => self.render_archive(&c, window, cx),

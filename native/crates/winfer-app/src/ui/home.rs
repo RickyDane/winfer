@@ -2416,17 +2416,16 @@ impl Root {
         // The conductor shows a pane because the user asked: go to its workspace like before.
         if conductor && tool == "focus_pane" && !ws_id.is_empty() {
             let s = self.state.read(cx);
-            if s.active_workspace_id != ws_id || s.view() != View::Overview {
+            if s.active_workspace_id != ws_id || s.view() != View::Workspace {
                 let name = s.workspaces.iter().find(|w| w.id == ws_id).map(|w| w.name.clone()).unwrap_or_default();
                 self.execute(Command::WorkspaceSwitch(ws_id.to_string()), window, cx);
-                self.update_state(cx, |s| s.set_view(View::Overview));
                 note = format!(" (showed the user workspace {name})");
             }
         }
         let scoped = !navigates(tool, conductor) && !ws_id.is_empty();
         let saved = scoped.then(|| {
             let s = self.state.read(cx);
-            if s.active_workspace_id != ws_id || s.view() != View::Overview {
+            if s.active_workspace_id != ws_id || s.view() != View::Workspace {
                 let name = s.workspaces.iter().find(|w| w.id == ws_id).map(|w| w.name.clone()).unwrap_or_default();
                 note = format!(" (applied to workspace {name} in the background; the user's view didn't change)");
             }
@@ -2812,7 +2811,8 @@ impl Root {
 
     /// [`Self::start_direct_light_task`] for a session asked for with its own pane options (⌘T,
     /// a split, the New pane dialog's branch or worktree, voice, plugins): the pane starts as
-    /// given, but headless, as a new thread of the user's own. Returns the task and its pane.
+    /// given, a pane among its project's, as a new thread of the user's own. Returns the task and
+    /// its pane. Called through [`Self::start_thread`].
     pub(super) fn start_direct_thread_with(&mut self, provider: &str, mut opts: AddPane, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
         self.load_home(cx);
         let (ws_id, ws_name, headless) = {
@@ -2824,7 +2824,8 @@ impl Root {
             let wanted = opts.workspace_id.clone().unwrap_or_else(|| s.active_workspace_id.clone());
             let ws = s.workspaces.iter().find(|w| w.id == wanted).map(|w| (w.id.clone(), w.name.clone()));
             let (id, name) = ws.unwrap_or_default();
-            (id, name, !s.open_sub_threads_as_panes())
+            // A thread's own agent is a pane among its project's, never headless.
+            (id, name, false)
         };
         // Nothing open yet: the thread runs in No project, like one from the welcome screen.
         let (ws_id, ws_name) = if ws_id.is_empty() {
@@ -2859,14 +2860,13 @@ impl Root {
         }
         opts.workspace_id = Some(ws_id.clone());
         opts.headless = headless;
-        opts.split_from = None;
         let pane = self.state.update(cx, |s, cx| {
             let id = s.add_pane(provider, opts);
             cx.notify();
             id
         });
         let s = self.state.read(cx);
-        if headless || ws_id != s.active_workspace_id || s.view() != View::Overview {
+        if headless || ws_id != s.active_workspace_id || s.view() != View::Workspace {
             self.start_detached(&pane, cx);
         }
         task.panes.push(pane.clone());
@@ -2993,7 +2993,10 @@ impl Root {
             let available: Vec<&str> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.as_str()).collect();
             return Err(format!("Unknown or uninstalled provider “{provider}”. Available: {}.", available.join(", ")));
         };
-        let headless = p.id != "shell" && !s.open_sub_threads_as_panes();
+        // A light task's own (first) agent is a pane among its project's; the agents a task
+        // orchestrator or an agent adds run headless as its sub-threads unless they open as panes.
+        let own_agent = task.mode == TaskMode::Light && task.panes.is_empty();
+        let headless = p.id != "shell" && !own_agent && !s.open_sub_threads_as_panes();
         let prompt = (!prompt.trim().is_empty()).then(|| prompt.to_string());
         let task_goal = (!task.goal.trim().is_empty()).then(|| task.goal.clone());
         let opts = AddPane { workspace_id: Some(ws_id.to_string()), prompt, worktree, model: model.map(str::to_string).filter(|m| !m.is_empty()), effort: effort.map(str::to_string), task_goal, orchestrator_title: name, attachments: first.attachments, mode: first.mode, headless, ..Default::default() };
@@ -3005,7 +3008,7 @@ impl Root {
             id
         });
         let s = self.state.read(cx);
-        if headless || ws_id != s.active_workspace_id || s.view() != View::Overview {
+        if headless || ws_id != s.active_workspace_id || s.view() != View::Workspace {
             self.start_detached(&id, cx);
         }
         Ok(id)

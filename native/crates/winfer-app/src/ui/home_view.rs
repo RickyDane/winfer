@@ -771,7 +771,7 @@ impl Root {
                     if ws == crate::model::NO_PROJECT_WORKSPACE_ID {
                         self.update_state(cx, |s| s.set_view(View::Overview));
                     } else {
-                        self.update_state(cx, |s| s.set_view(View::Start));
+                        self.update_state(cx, |s| s.set_view(View::Workspace));
                         self.execute(Command::WorkspaceSwitch(ws), window, cx);
                     }
                 }
@@ -1104,19 +1104,20 @@ impl Root {
         });
     }
 
-    /// Focuses an agent pane on the Overview (leaving Home): a thread's agent in its thread's
-    /// tile; another headless pane is popped out into a tile first so the Overview shows it.
+    /// Focuses an agent pane (leaving Home): a thread's agent opens its thread (in its project's
+    /// panes, or its tile on the Overview while that shows); another headless pane is popped out
+    /// into a tile first so its workspace shows it.
     pub(super) fn home_focus_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let headless = self.state.read(cx).pane(pane_id).is_some_and(|p| p.headless && !p.archived);
-        if let Some(task) = super::home_nav::owning_task(&self.home.tasks, pane_id, None).map(str::to_string).filter(|_| headless) {
-            self.open_thread_on_overview(&task, Some(pane_id), cx);
+        if let Some(task) = super::home_nav::owning_task(&self.home.tasks, pane_id, None).map(str::to_string) {
+            self.open_thread(&task, Some(pane_id), cx);
             return;
         }
         self.update_state(cx, |s| {
-            if headless {
+            let is_no_project = s.pane(pane_id).is_some_and(|p| p.workspace_id == crate::model::NO_PROJECT_WORKSPACE_ID);
+            if s.pane(pane_id).is_some_and(|p| p.headless && !p.archived) {
                 s.pop_out(pane_id);
             }
-            s.set_view(View::Overview);
+            s.set_view(if is_no_project { View::Overview } else { View::Workspace });
         });
         self.execute(Command::Focus(PaneRef::Id(pane_id.to_string())), window, cx);
     }

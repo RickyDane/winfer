@@ -368,7 +368,7 @@ impl Root {
                     return Outcome::Done(Err("path is empty".to_string()));
                 }
                 let line = a["line"].as_u64().map(|l| l as usize);
-                let on_screen = self.state.read(cx).view() == View::Overview;
+                let on_screen = { let s = self.state.read(cx); s.view() == View::Overview || (s.view() == View::Workspace && ws.id == s.active_workspace_id) };
                 if let Some(machine) = a["machine"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
                     let (peer, name) = match self.online_machine(&serde_json::json!({ "machine": machine })) {
                         Ok(m) => m,
@@ -646,7 +646,7 @@ impl Root {
                 }
                 let s = self.state.read(cx);
                 let fresh = s.workspaces.iter().find(|w| w.id == ws.id).cloned().unwrap_or_default();
-                if headless || s.view() != View::Overview {
+                if headless || ws.id != s.active_workspace_id || s.view() != View::Workspace {
                     self.start_detached(&new_id, cx);
                 }
                 let index = order(&fresh).iter().position(|p| p.id == new_id).unwrap_or(0) + 1;
@@ -753,7 +753,7 @@ impl Root {
         let pane = ws.panes.iter().find(|p| p.id == pane_id);
         let provider = pane.map(|p| p.provider.clone());
         let remote_peer = pane.and_then(|p| p.remote.as_ref().map(|r| r.peer.clone()));
-        let on_screen = s.view() == View::Overview;
+        let on_screen = s.view() == View::Overview || (s.view() == View::Workspace && ws_id == s.active_workspace_id);
         let name = std::path::Path::new(&file).file_name().map_or_else(|| file.clone(), |n| n.to_string_lossy().into_owned());
         self.viewer.update(cx, |v, cx| match remote_peer {
             Some(peer) => v.open_remote(&peer, file, None, !on_screen, cx),

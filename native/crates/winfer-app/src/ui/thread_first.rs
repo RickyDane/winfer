@@ -128,7 +128,34 @@ pub(super) fn prune_tiles(tree: &LayoutNode, keep: &std::collections::HashSet<St
     leaves(tree).iter().filter(|l| !keep.contains(*l)).fold(Some(tree.clone()), |t, id| layout::remove_leaf(t.as_ref(), id))
 }
 
+/// What [`Root::start_thread`] starts: an agent session that is a thread from its first moment.
+#[derive(Clone)]
+pub(super) struct NewThread {
+    /// The agent (`winfer`, `claude`, …; a provider id).
+    pub provider: String,
+    /// The pane's options: project (`workspace_id`, default the active one), first prompt,
+    /// worktree, model, effort, a pane to split (`split_from`), a title.
+    pub opts: AddPane,
+}
+
+impl NewThread {
+    /// A thread of the user's own (Home's conductor doesn't follow it).
+    pub(super) fn user(provider: &str, opts: AddPane) -> Self {
+        Self { provider: provider.to_string(), opts }
+    }
+}
+
 impl Root {
+    /// THE entry point for starting a thread on this machine: every path that starts an agent
+    /// session as a thread goes through here (⌘T, splits and the New pane dialog via
+    /// [`Self::open_session`], the start page, voice, plugins, the phone). It makes the agent's
+    /// pane (never headless: a thread's own agent is a pane among its project's) and the thread
+    /// (a Home task) that lists it, saved and in the sidebar. It doesn't change the view; callers
+    /// show it with [`Self::show_new_session`]. Returns the thread and its pane.
+    pub(super) fn start_thread(&mut self, new: NewThread, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
+        self.start_direct_thread_with(&new.provider, new.opts, cx)
+    }
+
     /// Whether a new session of `provider` is a chat (a thread) rather than a terminal (a pane).
     pub(super) fn opens_as_thread(&self, provider: &str, cx: &App) -> bool {
         provider == "winfer" && self.code_on(cx)
@@ -159,10 +186,13 @@ impl Root {
         ws.filter(|id| s.workspaces.iter().any(|w| w.id == *id))
     }
 
-    /// Opens a new session of `provider`:a chat starts as a thread of the user's own, a shell or
-    /// terminal agent as a bare pane. Either shows on the Overview, focused, next to `beside`
-    /// (default: the focused tile). Returns the new pane's id.
-    pub(super) fn open_session(&mut self, provider: &str, opts: AddPane, beside: Option<Beside>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+    /// Opens a new session of `provider`: a chat starts as a thread of the user's own, a shell or
+    /// terminal agent as a bare pane. On the Overview it shows there, focused, next to `beside`
+    /// (default: the focused tile); anywhere else it is a pane among its project's, splitting the
+    /// focused pane (`beside`'s direction) while those show. Returns the new pane's id.
+    pub(super) fn open_session(&mut self, provider: &str, mut opts: AddPane, beside: Option<Beside>, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let on_overview = self.state.read(cx).view() == View::Overview;
+        let dir = beside.as_ref().map_or(SplitDir::Row, |b| b.dir);
         let beside = beside.or_else(|| self.focused_tile(cx).map(|tile| Beside { tile, dir: SplitDir::Row }));
         // A workspace mirrored from another machine: the session starts there (a thread, or a
         // terminal tile once that machine reports it).
@@ -175,34 +205,127 @@ impl Root {
             self.remote_new_pane(&r.peer, Some(r.workspace), Some(provider.to_string()), cx);
             return None;
         }
-        if self.opens_as_thread(provider, cx) {
-            let name = self.state.read(cx).provider_name(provider);
-            return match self.start_direct_thread_with(provider, opts, cx) {
+        if !on_overview && opts.split_from.is_none() {
+            opts.split_from = self.split_target(opts.workspace_id.as_deref(), cx);
+        }
+        let split = opts.split_from.clone();
+        let name = self.state.read(cx).provider_name(provider);
+        let (task, pane) = if self.opens_as_thread(provider, cx) {
+            match self.start_thread(NewThread::user(provider, opts), cx) {
                 Ok((task, pane)) => {
                     let ws = task.workspace_id.clone().unwrap_or_default();
                     self.update_state(cx, |s| s.log_activity(&ws, format!("New thread with {name}"), Some(provider.to_string())));
-                    self.show_tile_on_overview(&thread_tile_id(&task.id), beside.as_ref(), cx);
-                    self.focus_new_thread_tile(&task.id, &pane, provider, window, cx);
-                    Some(pane)
+                    (Some(task.id), pane)
                 }
                 Err(e) => {
                     self.toast(e, cx);
-                    None
+                    return None;
                 }
-            };
+            }
+        } else {
+            let pane = self.state.update(cx, |s, cx| {
+                let id = s.add_pane(provider, opts);
+                let ws = s.pane(&id).map(|p| p.workspace_id.clone()).unwrap_or_default();
+                s.log_activity(&ws, format!("Opened {name}"), Some(provider.to_string()));
+                cx.notify();
+                id
+            });
+            (None, pane)
+        };
+        if split.is_some() {
+            self.update_state(cx, |s| {
+                if let Some(w) = s.workspaces.iter_mut().find(|w| w.panes.iter().any(|p| p.id == pane)) {
+                    w.layout = w.layout.as_ref().map(|l| force_split_dir(l, &pane, dir));
+                }
+            });
         }
-        let name = self.state.read(cx).provider_name(provider);
-        let pane = self.state.update(cx, |s, cx| {
-            let id = s.add_pane(provider, opts);
-            let ws = s.pane(&id).map(|p| p.workspace_id.clone()).unwrap_or_default();
-            s.log_activity(&ws, format!("Opened {name}"), Some(provider.to_string()));
-            cx.notify();
-            id
-        });
-        self.show_tile_on_overview(&pane, beside.as_ref(), cx);
-        self.update_state(cx, |s| s.focus_pane(&pane));
-        self.focused_view = None;
+        let beside = beside.filter(|_| on_overview);
+        self.show_new_session(task.as_deref(), &pane, provider, beside.as_ref(), window, cx);
         Some(pane)
+    }
+
+    /// The pane a new session splits in the project's panes: the focused one, while they show and
+    /// the session starts in that project.
+    fn split_target(&self, ws: Option<&str>, cx: &App) -> Option<String> {
+        let s = self.state.read(cx);
+        if s.view() != View::Workspace {
+            return None;
+        }
+        let ws = ws.unwrap_or(&s.active_workspace_id);
+        let id = s.focused_pane_id.clone()?;
+        s.pane(&id).filter(|p| p.workspace_id == ws && !p.headless && !p.archived).map(|p| p.id.clone())
+    }
+
+    /// Shows a just started session (`task`: its thread) focused, with its composer (WinferCode)
+    /// or terminal: on the Overview while that shows (or for No project), else among its
+    /// project's panes.
+    pub(super) fn show_new_session(&mut self, task: Option<&str>, pane: &str, provider: &str, beside: Option<&Beside>, window: &mut Window, cx: &mut Context<Self>) {
+        let tile = task.map_or_else(|| pane.to_string(), thread_tile_id);
+        if self.state.read(cx).view() == View::Overview || !self.shows_in_project(pane, cx) {
+            self.show_tile_on_overview(&tile, beside, cx);
+            self.update_state(cx, |s| s.focus_pane(&tile));
+        } else {
+            self.show_pane_in_project(pane, cx);
+        }
+        self.focused_view = None;
+        if self.uses_code(provider, pane, cx)
+            && let Some(view) = self.code_view(pane, window, cx)
+        {
+            view.update(cx, |v, cx| v.focus_composer(window, cx));
+        }
+    }
+
+    /// Whether `pane` can show among its project's panes: a local one in a real project (No
+    /// project has no pane view; a remote thread's agent runs on its machine).
+    fn shows_in_project(&self, pane: &str, cx: &App) -> bool {
+        let s = self.state.read(cx);
+        s.pane(pane).is_some_and(|p| p.remote.is_none() && !p.archived && p.workspace_id != crate::model::NO_PROJECT_WORKSPACE_ID && s.workspaces.iter().any(|w| w.id == p.workspace_id && w.remote.is_none()))
+    }
+
+    /// The project's panes with `pane` among them, focused (a thread's headless agent is tiled
+    /// first, staying part of its thread).
+    pub(super) fn show_pane_in_project(&mut self, pane: &str, cx: &mut Context<Self>) {
+        let pane = pane.to_string();
+        self.update_state(cx, |s| {
+            let Some(ws) = s.pane(&pane).map(|p| p.workspace_id.clone()) else { return };
+            if s.active_workspace_id != ws {
+                s.set_active_workspace(&ws);
+            }
+            s.active_group = None;
+            s.set_view(View::Workspace);
+            s.tile_thread_pane(&pane);
+            if let Some(w) = s.active_mut()
+                && w.zoomed_pane_id.as_deref().is_some_and(|z| z != pane)
+            {
+                w.zoomed_pane_id = None;
+            }
+            s.focus_pane(&pane);
+        });
+        self.focused_view = None;
+        cx.notify();
+    }
+
+    /// Opens a thread where the user works on it: on the Overview while that shows (see
+    /// [`Self::open_thread_on_overview`]), else its agent (`sub`, or its own) among its project's
+    /// panes. A sub-agent that runs headless, a remote or No project thread and a settled one open
+    /// as on the Overview.
+    pub(super) fn open_thread(&mut self, task_id: &str, sub: Option<&str>, cx: &mut Context<Self>) {
+        if self.state.read(cx).view() != View::Overview
+            && let Some(task) = self.task(task_id).cloned()
+            && task.stage.open()
+        {
+            let main = self.overview_main_pane_id_readonly(&task, cx);
+            let tiled = |p: &str| self.state.read(cx).pane(p).is_some_and(|p| !p.headless);
+            let target = match sub {
+                Some(p) if main.as_deref() != Some(p) => Some(p.to_string()).filter(|p| tiled(p)),
+                _ => main.filter(|_| task.mode == TaskMode::Light),
+            };
+            if let Some(p) = target.filter(|p| self.shows_in_project(p, cx)) {
+                self.show_pane_in_project(&p, cx);
+                return;
+            }
+        }
+        self.open_thread_on_overview(task_id, sub, cx);
     }
 
     /// Shows a thread on the Overview, its tile focused (`sub`: one of its agents, drilled into in
@@ -259,15 +382,20 @@ impl Root {
         });
     }
 
-    /// Focuses a new thread's tile on the Overview and its composer (a terminal agent: its terminal).
-    pub(super) fn focus_new_thread_tile(&mut self, task_id: &str, pane: &str, provider: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let tile = thread_tile_id(task_id);
-        self.update_state(cx, |s| s.focus_pane(&tile));
-        self.focused_view = None;
-        if self.uses_code(provider, pane, cx)
-            && let Some(view) = self.code_view(pane, window, cx)
-        {
-            view.update(cx, |v, cx| v.focus_composer(window, cx));
+    /// Tiles the own agents of open threads that older versions (or the "sub-threads as panes"
+    /// setting being off) left headless, once per launch after Home's tasks load: a thread is a
+    /// pane among its project's. Folding one back later is the user's and stays.
+    pub(super) fn tile_own_agents_once(&mut self, cx: &mut Context<Self>) {
+        if !self.home.loaded || std::mem::replace(&mut self.thread_ui.own_agents_tiled, true) {
+            return;
+        }
+        let panes = own_agents_to_tile(self.state.read(cx), &self.home.tasks);
+        if !panes.is_empty() {
+            self.update_state(cx, |s| {
+                for p in &panes {
+                    s.tile_thread_pane(p);
+                }
+            });
         }
     }
 
@@ -294,9 +422,26 @@ impl Root {
     }
 }
 
+/// The headless own agents (the first live pane) of open light threads in local projects: the
+/// panes [`Root::tile_own_agents_once`] tiles. Sub-agents, task orchestrators' agents, remote and
+/// No project threads stay as they are.
+pub(super) fn own_agents_to_tile(s: &AppState, tasks: &[HomeTask]) -> Vec<String> {
+    tasks
+        .iter()
+        .filter(|t| t.mode == TaskMode::Light && t.stage.open() && t.machine.is_none())
+        .filter_map(|t| t.panes.iter().find(|p| s.pane(p).is_some_and(|p| !p.archived)))
+        .filter(|id| {
+            s.workspaces.iter().any(|w| {
+                w.remote.is_none() && !w.is_no_project() && w.panes.iter().any(|p| p.id == **id && p.headless && p.remote.is_none())
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Makes each bare chat pane in `s` a thread (see [`is_bare_chat_pane`]): returns the new tasks
-/// (numbered after `tasks`) and moves the panes' tiles, groups and focus over to them; the panes
-/// run on headless inside their threads unless sub-threads open as panes.
+/// (numbered after `tasks`) and moves the panes' Overview tiles, groups and focus over to them;
+/// each pane keeps its place among its project's panes.
 pub(super) fn migrate_bare_chat_panes(s: &mut AppState, tasks: &[HomeTask], is_chat: &impl Fn(&crate::model::Pane) -> bool, now: u64) -> Vec<HomeTask> {
     let mut made: Vec<HomeTask> = Vec::new();
     for w in &s.workspaces {
@@ -307,20 +452,16 @@ pub(super) fn migrate_bare_chat_panes(s: &mut AppState, tasks: &[HomeTask], is_c
             }
         }
     }
-    let as_panes = s.open_sub_threads_as_panes();
+    // The panes stay where they are among their project's: a thread's own agent is a pane there.
     for t in &made {
-        let pane = &t.panes[0];
-        retile_as_thread(s, pane, &thread_tile_id(&t.id));
-        if !as_panes {
-            s.fold_back(pane);
-        }
+        retile_as_thread(s, &t.panes[0], &thread_tile_id(&t.id));
     }
     made
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentStatus, AppState, Beside, HomeTask, LayoutNode, SplitDir, Stage, Workspace, is_bare_chat_pane, layout, leaves, migrate_bare_chat_panes, place_tile, prune_tiles, retile_as_thread, thread_for_pane, thread_tile_id};
+    use super::{AgentStatus, AppState, Beside, HomeTask, LayoutNode, SplitDir, Stage, TaskMode, Workspace, is_bare_chat_pane, layout, leaves, migrate_bare_chat_panes, place_tile, prune_tiles, retile_as_thread, thread_for_pane, thread_tile_id};
     use crate::model::Pane;
 
     fn ws(panes: Vec<Pane>) -> Workspace {
@@ -407,6 +548,33 @@ mod tests {
     }
 
     #[test]
+    fn open_threads_saved_with_a_headless_own_agent_tile_it_in_their_project() {
+        use super::own_agents_to_tile;
+        let mut s = AppState::new();
+        let headless = |id: &str| Pane { headless: true, ..pane(id, "winfer") };
+        s.workspaces.push(ws(vec![headless("own"), headless("sub"), headless("done"), pane("tiled", "winfer")]));
+        let task = |id: &str, panes: &[&str], stage: Stage, mode: TaskMode| HomeTask { id: id.into(), panes: panes.iter().map(|p| p.to_string()).collect(), stage, mode, ..Default::default() };
+        let tasks = vec![
+            // Its own agent first, a sub-agent after it.
+            task("t1", &["own", "sub"], Stage::Running, TaskMode::Light),
+            // Settled: stays as it is.
+            task("t2", &["done"], Stage::Merged, TaskMode::Light),
+            // Already a pane.
+            task("t3", &["tiled"], Stage::Running, TaskMode::Light),
+        ];
+        assert_eq!(own_agents_to_tile(&s, &tasks), ["own"]);
+        assert!(s.tile_thread_pane("own"));
+        let w = &s.workspaces[0];
+        assert!(w.layout.as_ref().is_some_and(|l| leaves(l).contains(&"own".to_string())));
+        assert!(s.pane("own").is_some_and(|p| !p.headless));
+        assert!(s.pane("sub").is_some_and(|p| p.headless), "sub-agents stay sub-threads");
+        assert!(s.popped_out_panes.is_empty(), "still its thread's: no extra Overview tile");
+        assert!(own_agents_to_tile(&s, &tasks).is_empty());
+        // A Fork task's agents are its orchestrator's sub-threads.
+        assert!(own_agents_to_tile(&s, &[task("t4", &["sub"], Stage::Running, TaskMode::Fork)]).is_empty());
+    }
+
+    #[test]
     fn an_older_save_with_bare_chat_panes_loads_as_threads_without_losing_anything() {
         // A save from before thread-first: a chat pane and a shell tiled in one project, the
         // overview with the chat pane on the right, a resumable session and a worktree.
@@ -431,9 +599,12 @@ mod tests {
         let tile = thread_tile_id(&t.id);
         assert_eq!(t.panes, ["p-chat"]);
         assert_eq!(t.worktrees, ["/r/api/.wt/fix"]);
-        // The pane is kept as it was, now inside its thread.
+        // The pane is kept as it was, now inside its thread, and stays where it was among the
+        // project's panes (a thread's own agent is a pane there).
         let p = s.pane("p-chat").unwrap();
-        assert!(p.headless);
+        assert!(!p.headless);
+        let w = s.workspaces.iter().find(|w| w.id == "ws-1").unwrap();
+        assert_eq!(w.layout, Some(layout::split(SplitDir::Row, vec![layout::leaf("p-sh"), layout::leaf("p-chat")], Some(vec![0.4, 0.6]))));
         assert_eq!((p.session_id.as_deref(), p.custom_title.as_deref()), (Some("sess-1"), Some("Fix login")));
         assert_eq!(p.worktree.as_ref().map(|w| w.branch.as_str()), Some("fix-login"));
         // Its Overview tile is the thread's now, in the same place and size.
@@ -443,7 +614,7 @@ mod tests {
         // Saved and loaded again: nothing to migrate twice, the state reads back the same.
         let mut again = AppState::new();
         again.hydrate(s.snapshot());
-        assert!(again.pane("p-chat").is_some_and(|p| p.headless && p.session_id.as_deref() == Some("sess-1")));
+        assert!(again.pane("p-chat").is_some_and(|p| !p.headless && p.session_id.as_deref() == Some("sess-1")));
         assert!(migrate_bare_chat_panes(&mut again, &tasks, &chat, 2).is_empty());
         assert_eq!(again.overview.layout, s.overview.layout);
     }

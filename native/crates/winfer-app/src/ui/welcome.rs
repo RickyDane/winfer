@@ -488,10 +488,11 @@ impl Root {
         cx.notify();
     }
 
-    /// True while the start page (the welcome screen) is what's showing (no dialog or panel on top).
+    /// True while the welcome screen is what's showing (no dialog or panel on top).
     pub(super) fn welcome_showing(&self, cx: &App) -> bool {
         let s = self.state.read(cx);
-        matches!(s.view(), crate::model::View::Start)
+        // The start page, or a project with nothing to tile (its pane view shows the same).
+        (s.view() == crate::model::View::Start || (s.view() == crate::model::View::Workspace && s.active().is_none_or(|w| w.layout.is_none())))
             && !self.modal_layer_open(cx)
             && self.search.is_none()
             && self.history.is_none()
