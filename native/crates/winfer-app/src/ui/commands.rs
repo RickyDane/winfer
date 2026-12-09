@@ -767,6 +767,28 @@ impl Root {
         .detach();
     }
 
+    /// Closes a pane that runs in its own worktree after asking whether the worktree goes too.
+    pub(super) fn close_pane_asking_worktree(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(info) = pane.worktree.clone() else { return self.close_pane(&pane.id, cx) };
+        let detail = format!("Close this pane. Remove its worktree {} and the branch {} too? Unmerged work in a removed worktree is lost.", info.path, info.branch);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Close pane",
+            Some(&detail),
+            &[PromptButton::Ok("Close, keep worktree".into()), PromptButton::Other("Close and remove worktree".into()), PromptButton::Cancel("Cancel".into())],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let choice = answer.await.ok().filter(|i| *i < 2);
+            let _ = this.update(cx, |this, cx| match choice {
+                Some(1) => this.run_discard(pane, cx).detach(),
+                Some(_) => this.close_pane(&pane.id, cx),
+                None => {}
+            });
+        })
+        .detach();
+    }
+
     fn discard_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         let info = pane.worktree.clone().unwrap();
         let detail = format!("Close this pane, delete {} and the branch {}? Unmerged work is lost.", info.path, info.branch);
@@ -813,11 +835,35 @@ impl Root {
                 }
             }
             C::Close(target) => {
+                // The shortcut and menus close the focused thread and ask about its worktree;
+                // closing a given pane (the phone, a sub-agent's header) stays immediate.
+                let asks = matches!(target, PaneRef::Focused);
+                // The thread open in Home closes as a thread.
+                if asks && self.state.read(cx).view() == View::Home {
+                    if let Some(task) = self.home.thread.as_deref().and_then(|t| self.task(t)).filter(|t| t.stage.open() && t.mode != crate::ui::root::home::TaskMode::Remote).cloned() {
+                        self.confirm_close_thread(&task.id, &task.title(), 0, window, cx);
+                        return;
+                    }
+                }
                 if let Some(id) = self.resolve_pane(&target, cx) {
                     if let Some(task_id) = super::thread_overview::parse_thread_tile_id(&id).map(str::to_string) {
                         self.request_close_thread_tile(&task_id, window, cx);
-                    } else {
-                        self.close_pane(&id, cx);
+                        return;
+                    }
+                    // A pane that is a thread's agent closes the thread (asking about its worktree).
+                    let task = if asks { self.home.tasks.iter().find(|t| t.stage.open() && t.mode != crate::ui::root::home::TaskMode::Remote && t.panes.contains(&id)).cloned() } else { None };
+                    if let Some(task) = task {
+                        let sub_count = {
+                            let s = self.state.read(cx);
+                            task.panes.iter().filter(|p| **p != id && s.pane(p).is_some_and(|p| !p.archived)).count()
+                        };
+                        self.confirm_close_thread(&task.id, &task.title(), sub_count, window, cx);
+                        return;
+                    }
+                    // A plain pane in its own worktree asks what to do with it.
+                    match self.state.read(cx).pane(&id).filter(|p| asks && p.worktree.is_some() && p.remote.is_none()).cloned() {
+                        Some(pane) => self.close_pane_asking_worktree(pane, window, cx),
+                        None => self.close_pane(&id, cx),
                     }
                 }
             }
