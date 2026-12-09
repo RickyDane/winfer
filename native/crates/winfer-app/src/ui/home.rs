@@ -2539,6 +2539,24 @@ impl Root {
         self.reconcile_orphan_headless(cx);
     }
 
+    /// The thread's local agents that run in their own worktree.
+    pub(super) fn thread_worktree_panes(&self, id: &str, cx: &App) -> Vec<Pane> {
+        let s = self.state.read(cx);
+        self.task(id)
+            .map(|t| t.panes.iter().filter_map(|p| s.pane(p)).filter(|p| p.remote.is_none() && p.worktree.is_some()).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Closes a thread and its agents; `remove_worktrees` also deletes their worktrees and
+    /// branches (unmerged work is lost), else they stay.
+    pub(super) fn close_thread_removing(&mut self, id: &str, remove_worktrees: bool, cx: &mut Context<Self>) {
+        let worktrees = if remove_worktrees { self.thread_worktree_panes(id, cx) } else { Vec::new() };
+        self.close_task_with(id, false, cx);
+        for pane in worktrees {
+            self.run_discard(pane, cx).detach();
+        }
+    }
+
     /// Closes a task from its menu (cancelled). `keep_agents`: its agents stay as agents of no
     /// task (the sidebar lists them under "Other agents", and closing it doesn't tidy them away);
     /// else their panes close too. Their worktrees stay either way, uncommitted work included.

@@ -1034,10 +1034,17 @@ impl Root {
             }
         }
         items.push(MenuItem::Separator);
-        if pane.worktree.is_some() {
-            items.push(MenuItem::command("Discard worktree…", Command::DiscardWorktree(target.clone())).danger());
-        }
-        items.push(MenuItem::command("Close", Command::Close(target)).hint(keys(Command::Close(PaneRef::Focused))).danger());
+        items.push(match &pane.worktree {
+            // One close; with a worktree it then asks what to do with it.
+            Some(_) => {
+                let (keep, remove) = (pane.clone(), pane.clone());
+                MenuItem::choice("Close", vec![
+                    MenuChoice::new("Remove worktree", move |this, _, cx| this.run_discard(remove.clone(), cx).detach()).danger().tip("Close it and delete its worktree and branch (unmerged work is lost)"),
+                    MenuChoice::new("Keep worktree", move |this, window, cx| this.execute(Command::Close(PaneRef::Id(keep.id.clone())), window, cx)).tip("Close it; the worktree stays on disk"),
+                ]).danger()
+            }
+            None => MenuItem::command("Close", Command::Close(target)).hint(keys(Command::Close(PaneRef::Focused))).danger(),
+        });
         items
     }
 
@@ -1200,6 +1207,40 @@ impl Root {
                     items.extend(self.task_menu(&task, None, cx).into_iter().filter(|i| {
                         !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree") || label.starts_with("Merge ") || label == "Show in its workspace" || label == "Rename…" || label == "Archive thread…")
                     }));
+                    // One "Close" for the thread (its pane, its task, and the worktree if it has one).
+                    let is_close = |i: &MenuItem| match i {
+                        MenuItem::Item { label, .. } => matches!(label.as_str(), "Close" | "Discard worktree…" | "Close thread…"),
+                        MenuItem::Choice { label, .. } => matches!(label.as_str(), "Close" | "Close task"),
+                        MenuItem::Separator => false,
+                    };
+                    let at = items.iter().position(is_close);
+                    items.retain(|i| !is_close(i));
+                    if stage.open() {
+                        let (tid, ttitle) = (id.clone(), super::sidebar::task_row_title(&task));
+                        let has_wt = !self.thread_worktree_panes(&id, cx).is_empty();
+                        let (keep, remove) = (tid.clone(), tid.clone());
+                        let close = if has_wt {
+                            MenuItem::choice("Close", vec![
+                                MenuChoice::new("Remove worktree", move |this, _, cx| this.close_thread_removing(&remove, true, cx)).danger().tip("Close the thread and delete its worktree and branch (unmerged work is lost)"),
+                                MenuChoice::new("Keep worktree", move |this, _, cx| this.close_thread_removing(&keep, false, cx)).tip("Close the thread; its worktree stays on disk"),
+                            ]).danger()
+                        } else {
+                            MenuItem::run("Close", move |this, window, cx| this.confirm_close_thread(&tid, &ttitle, 0, window, cx)).hint(commands::keys_for(&Command::Close(PaneRef::Focused), self.state.read(cx))).danger()
+                        };
+                        items.insert(at.unwrap_or(items.len()).min(items.len()), close);
+                    }
+                    // No doubled or dangling separators where the entries were.
+                    let mut tidy: Vec<MenuItem> = Vec::new();
+                    for i in items {
+                        if matches!(i, MenuItem::Separator) && tidy.last().is_none_or(|l| matches!(l, MenuItem::Separator)) {
+                            continue;
+                        }
+                        tidy.push(i);
+                    }
+                    while matches!(tidy.last(), Some(MenuItem::Separator)) {
+                        tidy.pop();
+                    }
+                    let items = tidy;
                     items
                 } else {
                     let open_id = id.clone();

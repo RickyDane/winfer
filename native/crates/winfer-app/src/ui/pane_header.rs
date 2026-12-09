@@ -473,10 +473,34 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let tid = task_id.to_string();
-        let detail = close_thread_confirm_detail(title, sub_count);
-        self.confirm("Close thread", detail, "Close thread", window, cx, move |this, cx| {
-            this.close_task_with(&tid, false, cx);
-        });
+        let worktrees = self.thread_worktree_panes(task_id, cx);
+        if worktrees.is_empty() {
+            let detail = close_thread_confirm_detail(title, sub_count);
+            self.confirm("Close thread", detail, "Close thread", window, cx, move |this, cx| {
+                this.close_task_with(&tid, false, cx);
+            });
+            return;
+        }
+        // One close, which then asks about the worktree.
+        let what = match worktrees.as_slice() {
+            [p] => p.worktree.as_ref().map_or_else(String::new, |w| format!("its worktree {} and the branch {}", w.path, w.branch)),
+            many => format!("its {} worktrees and their branches", many.len()),
+        };
+        let detail = format!("Close thread “{title}” and stop its running agents. Remove {what} too? Unmerged work in a removed worktree is lost.");
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Close thread",
+            Some(&detail),
+            &[PromptButton::Ok("Close, keep worktree".into()), PromptButton::Other("Close and remove worktree".into()), PromptButton::Cancel("Cancel".into())],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let choice = answer.await.ok().filter(|i| *i < 2);
+            if let Some(i) = choice {
+                let _ = this.update(cx, |this, cx| this.close_thread_removing(&tid, i == 1, cx));
+            }
+        })
+        .detach();
     }
 
     /// Confirms archiving a thread's main pane(s) from Overview without cancelling the task or
