@@ -72,6 +72,8 @@ mod title_swap;
 pub(super) mod model_badge;
 #[path = "sidebar.rs"]
 mod sidebar;
+#[path = "thread_groups.rs"]
+mod thread_groups;
 #[path = "pane_header.rs"]
 pub(super) mod pane_header;
 #[path = "worktrees.rs"]
@@ -391,6 +393,17 @@ fn place(node: &LayoutNode, bounds: Bounds<Pixels>, path: &mut Vec<usize>, rects
                 offset += len + GAP;
             }
         }
+    }
+}
+
+/// The drop zone in a group's view: the nearer half, left or right (stacked: top or bottom),
+/// since a group's threads only reorder.
+fn group_drop_side(bounds: Bounds<Pixels>, at: Point<Pixels>, stacked: bool) -> DropSide {
+    match (stacked, at.x < bounds.center().x, at.y < bounds.center().y) {
+        (true, _, true) => DropSide::Top,
+        (true, _, false) => DropSide::Bottom,
+        (false, true, _) => DropSide::Left,
+        (false, false, _) => DropSide::Right,
     }
 }
 
@@ -1464,6 +1477,12 @@ impl Root {
         }
     }
 
+    /// The layout the tiles show for the current view (a group's columns, 2×2 when four don't fit).
+    pub(super) fn shown_layout(&self, cx: &App) -> Option<LayoutNode> {
+        let width = self.tile_bounds.size.width / px(1.0);
+        self.state.read(cx).shown_layout(width > 0.0 && width < winfer_core::groups::NARROW_WIDTH)
+    }
+
     /// Whether the tiles show stacked in one column: while the side panel is open, so every pane
     /// keeps its full width next to it. Display only; the saved layout is untouched.
     fn tiles_stacked(&self, tree: &LayoutNode, cx: &App) -> bool {
@@ -1473,8 +1492,7 @@ impl Root {
     /// The saved layout of the current view, the layout the tiles show for it, and whether that
     /// is the stacked one.
     pub(super) fn tile_layout(&self, cx: &App) -> Option<(LayoutNode, LayoutNode, bool)> {
-        let s = self.state.read(cx);
-        let tree = if s.view() == View::Overview { s.overview.layout.clone() } else { s.active().and_then(|w| w.layout.clone()) }?;
+        let tree = self.shown_layout(cx)?;
         let stacked = self.tiles_stacked(&tree, cx);
         let shown = if stacked { layout::stacked(&tree) } else { tree.clone() };
         Some((tree, shown, stacked))
@@ -1484,10 +1502,18 @@ impl Root {
         let drag = self.drag.take();
         if let Some(Drag::Pane { id, active: true, .. }) = drag {
             let overview = self.state.read(cx).view() == View::Overview;
+            let group = self.state.read(cx).group_view().is_some();
             if let Some((tree, shown, stacked)) = self.tile_layout(cx) {
                 let mut rects = Vec::new();
                 place(&shown, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
-                if let Some(target) = rects.iter().find(|r| r.id != id && r.bounds.contains(&event.position)) {
+                if let Some(target) = rects.iter().find(|r| r.id != id && r.bounds.contains(&event.position)).filter(|_| group) {
+                    // A group's threads keep to their columns: the drop puts it before or after.
+                    let before = matches!(group_drop_side(target.bounds, event.position, stacked), DropSide::Left | DropSide::Top);
+                    let target = target.id.clone();
+                    self.update_state(cx, |s| {
+                        s.thread_groups.reorder(&id, &target, before);
+                    });
+                } else if let Some(target) = rects.iter().find(|r| r.id != id && r.bounds.contains(&event.position)) {
                     // A drop on the stacked view still edits the saved layout (above/below the target).
                     let moved = layout::move_pane(&tree, &id, &target.id, drop_side(target.bounds, event.position, stacked));
                     self.state.update(cx, |s, cx| {
@@ -1626,6 +1652,8 @@ impl Root {
         let name: SharedString = workspace_tab::tab_label(s).into();
         let no_workspace = workspace_tab::workspace_tab_entries(s).is_empty();
         let view = s.view();
+        let group_size = s.group_view().map(|g| g.members.len());
+        let in_group = group_size.is_some();
         let live_on = self.voice_on();
         let all: Vec<&Pane> = s.all_panes().collect();
         let sessions = if self.home.loaded { live_count } else { all.iter().filter(|p| !p.archived).count() };
@@ -1665,10 +1693,10 @@ impl Root {
                 div().flex().items_center().min_w_0().gap(SP_1).rounded(R_MD).bg(c.hover).p(SP_1)
                     .child(workspace_tab)
                     .child(
-                        tab("tab-overview", IconName::Layers, "Overview".into(), view == View::Overview)
+                        tab("tab-overview", IconName::Layers, "Overview".into(), view == View::Overview && !in_group)
                             .child(count(sessions))
                             .when(waiting, |d| d.child(div().size_1p5().rounded_full().bg(c.warning)))
-                            .tooltip(crate::ui::code_view::tip(if view == View::Overview {
+                            .tooltip(crate::ui::code_view::tip(if view == View::Overview && !in_group {
                                 "Exit Overview (⇧⌘O)"
                             } else {
                                 "Overview of all threads & panes (⇧⌘O)"
@@ -1677,6 +1705,14 @@ impl Root {
                                 this.execute(Command::View(commands::ViewTarget::Toggle), window, cx);
                             })),
                     )
+                    // A group's threads side by side: the overview narrowed to them.
+                    .when_some(group_size, |d, n| {
+                        d.child(
+                            tab("tab-group", IconName::Columns2, "Group".into(), true)
+                                .child(count(n))
+                                .tooltip(crate::ui::code_view::tip("Threads grouped side by side; drag one out in the sidebar to ungroup it")),
+                        )
+                    })
                     .when(archived > 0 || view == View::Archive, |d| {
                         d.child(
                             tab("tab-archive", IconName::Archive, "Archive".into(), view == View::Archive)
@@ -1817,6 +1853,8 @@ impl Root {
             Some(id) if order.contains(id) => rects.push(Rect { id: id.clone(), bounds }),
             // Stacked beside the side panel: equal heights, no gutters (they'd resize the saved layout).
             _ if self.tiles_stacked(&tree, cx) => place(&layout::stacked(&tree), bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
+            // A group's columns stay equal: no gutters (they'd resize the overview's layout).
+            _ if self.state.read(cx).group_view().is_some() => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
             _ => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut gutters),
         }
         let pane_tile_ids: std::collections::HashSet<String> = rects
@@ -1885,7 +1923,7 @@ impl Root {
         let mut rects = Vec::new();
         place(&shown, self.tile_bounds, &mut Vec::new(), &mut rects, &mut Vec::new());
         let target = rects.iter().find(|r| r.id != *id && r.bounds.contains(at))?;
-        let side = drop_side(target.bounds, *at, stacked);
+        let side = if self.state.read(cx).group_view().is_some() { group_drop_side(target.bounds, *at, stacked) } else { drop_side(target.bounds, *at, stacked) };
         let b = target.bounds;
         let (mut origin, mut extent) = (b.origin, b.size);
         match side {
@@ -2089,6 +2127,8 @@ impl Render for Root {
             if let Ok(theme) = std::env::var("WINFER_NATIVE_THEME") {
                 self.update_state(cx, |s| s.theme = theme);
             }
+            // Development aid: start with a group of panes (`WINFER_NATIVE_GROUP=3`).
+            self.group_demo(window, cx);
             match std::env::var("WINFER_NATIVE_LAYER").as_deref() {
                 Ok("palette") => self.execute(Command::Palette(None), window, cx),
                 Ok("toasts") => self.toast_demo(cx),
@@ -2228,11 +2268,12 @@ impl Render for Root {
         if self.state.read(cx).view() == View::Overview {
             self.sync_thread_overview(&threads, cx);
         }
+        self.sync_thread_groups(&threads, window, cx);
         let live_count = self.overview_tile_count_from(&threads, cx);
         let (theme_id, view, sidebar_open, side_open, side_width, tree, zoomed) = {
             let s = self.state.read(cx);
             let (tree, zoomed) = match s.view() {
-                View::Overview => (s.overview.layout.clone(), s.overview.zoomed_pane_id.clone()),
+                View::Overview => (self.shown_layout(cx), s.overview.zoomed_pane_id.clone()),
                 View::Workspace if self.welcome.forced => (None, None),
                 _ => s.active().map_or((None, None), |w| (w.layout.clone(), w.zoomed_pane_id.clone())),
             };

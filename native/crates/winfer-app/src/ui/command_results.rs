@@ -423,7 +423,7 @@ impl Root {
     /// The panes shown in the active view's layout.
     fn shown_panes(&self, cx: &App) -> Vec<String> {
         let s = self.state.read(cx);
-        if s.view() == View::Overview { s.overview.layout.as_ref() } else { s.active().and_then(|w| w.layout.as_ref()) }.map(leaves).unwrap_or_default()
+        s.shown_layout(false).as_ref().map(leaves).unwrap_or_default()
     }
 
     fn zoomed(&self, cx: &App) -> Option<String> {
