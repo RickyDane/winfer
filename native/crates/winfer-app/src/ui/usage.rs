@@ -162,22 +162,23 @@ pub(super) fn reset_short(ms: f64, now: f64) -> String {
     }
 }
 
-/// The fill of a compact limit bar (which shows what's used): quiet until it runs low.
+/// The fill of a compact limit bar (which shows what's left, like the rings): quiet until it runs low.
 pub(super) fn bar_tone(left: f64, c: &Colors) -> Hsla {
     if left <= 10.0 { c.danger } else if left < 30.0 { c.warning } else { c.muted }
 }
 
-/// One compact limit row (popup, and the page's Bars view): label, a bar of what's used, "34% left"
+/// One compact limit row (popup, and the page's Bars view): label, a bar of what's left (it drains like the rings), "34% left"
 /// (or "Limit" at 0, "—" when the reading can't be trusted) and when it resets.
 pub(super) fn limit_row(c: &Colors, label: &str, left: Option<f64>, reset: String, label_w: Pixels, pct_w: Pixels, reset_w: Pixels) -> Div {
-    let (pct, pct_color, tone, used) = match left {
-        Some(l) if l <= 0.5 => ("Limit".to_string(), c.danger, c.danger, 1.0),
-        Some(l) => (format!("{:.0}% left", l.round()), c.muted, bar_tone(l, c), ((100.0 - l) / 100.0).clamp(0.0, 1.0) as f32),
+    let (pct, pct_color, tone, fill) = match left {
+        // Empty at the limit, its track in red.
+        Some(l) if l <= 0.5 => ("Limit".to_string(), c.danger, c.danger, 0.0),
+        Some(l) => (format!("{:.0}% left", l.round()), c.muted, bar_tone(l, c), (l / 100.0).clamp(0.0, 1.0) as f32),
         None => ("—".to_string(), c.warning, c.warning, 0.0),
     };
     div().flex().items_center().gap(SP_3).h(px(16.0)).text_size(T_XS)
         .child(div().w(label_w).flex_shrink_0().truncate().text_color(c.subtle).child(label.to_string()))
-        .child(div().flex_1().min_w_0().h(px(4.0)).rounded_full().bg(c.active).overflow_hidden().child(div().h_full().rounded_full().bg(tone).w(relative(used))))
+        .child(div().flex_1().min_w_0().h(px(4.0)).rounded_full().bg(if left.is_some_and(|l| l <= 0.5) { crate::theme::alpha(c.danger, 0.35) } else { c.active }).overflow_hidden().child(div().h_full().rounded_full().bg(tone).w(relative(fill))))
         .child(div().w(pct_w).flex_shrink_0().text_right().text_color(pct_color).child(pct))
         .child(div().w(reset_w).flex_shrink_0().text_right().truncate().text_color(if left.is_none() { c.warning } else { c.subtle }).child(reset))
 }
