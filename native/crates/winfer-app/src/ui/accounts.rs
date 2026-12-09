@@ -321,12 +321,16 @@ impl Root {
             if s.active_workspace_id != pane.workspace_id {
                 s.set_active_workspace(&pane.workspace_id);
             }
-            let (existing, worktree, cwd) = match pane.worktree.clone() {
-                Some(t) => (Some(t), None, None),
-                None => (None, Some(false), Some(pane.cwd.clone())),
-            };
-            s.add_pane(&to, AddPane { workspace_id: Some(pane.workspace_id.clone()), split_from: Some(pane.id.clone()), prompt: Some(prompt), existing_worktree: existing, worktree, cwd, ..Default::default() });
         });
+        let (existing, worktree, cwd) = match pane.worktree.clone() {
+            Some(t) => (Some(t), None, None),
+            None => (None, Some(false), Some(pane.cwd.clone())),
+        };
+        // The agent taking over is a thread of its own, beside the one it continues.
+        let opts = AddPane { workspace_id: Some(pane.workspace_id.clone()), split_from: Some(pane.id.clone()).filter(|_| !pane.headless), prompt: Some(prompt), existing_worktree: existing, worktree, cwd, ..Default::default() };
+        if let Err(e) = self.start_session(&to, opts, cx) {
+            self.toast(e, cx);
+        }
     }
 
     /// Asks before spending a banked Codex reset of the account behind usage key `key`

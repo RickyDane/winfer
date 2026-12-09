@@ -62,7 +62,7 @@ fn tools() -> Value {
         },
         {
             "name": "spawn_agent",
-            "description": "Start a new agent pane in this workspace (or another one: workspace), optionally with a first prompt. By default it gets its own git worktree so it can't overwrite other agents' files. Providers: claude, codex, agy, grok, opencode, cursor, pi, shell (only installed ones work).",
+            "description": "Start a new agent in this workspace (or another one: workspace), optionally with a first prompt. It starts as a new thread: a saved chat the user sees in winfer's sidebar and can open (a task orchestrator's agents join its task as sub-threads; a shell is a plain pane). By default it gets its own git worktree so it can't overwrite other agents' files. To split work into parallel threads, call it once per thread with a complete prompt and a title. Providers: winfer (WinferCode), claude, codex, agy, grok, opencode, cursor, pi, shell (only installed ones work).",
             "inputSchema": { "type": "object", "properties": {
                 "provider": { "type": "string" },
                 "prompt": { "type": "string" },
@@ -70,7 +70,7 @@ fn tools() -> Value {
                 "workspace": { "type": "string", "description": "Another workspace's name (\"machine/name\" on a paired machine); default: yours" },
                 "model": { "type": "string", "description": "The agent's model (default: its own default). WinferCode takes any provider's model spec, e.g. codex/gpt-…" },
                 "effort": { "type": "string", "description": "Reasoning effort, e.g. low, medium, high" },
-                "title": { "type": "string", "description": "A short name for its pane (2–4 words, what it works on, e.g. \"CSV export API\"). Task orchestrators: always name your agents" }
+                "title": { "type": "string", "description": "A short name for its thread (2–4 words, what it works on, e.g. \"CSV export API\"). Always name your agents" }
             }, "required": ["provider"] }
         },
         {

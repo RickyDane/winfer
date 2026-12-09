@@ -360,16 +360,17 @@ impl Root {
             return Err("There's no workspace open to load the recipe into.".into());
         }
         let (mut started, mut skipped) = (Vec::new(), Vec::new());
-        self.update_state(cx, |s| {
-            let installed: Vec<String> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.clone()).collect();
-            for pane in &recipe.panes {
-                if installed.contains(&pane.provider) {
-                    s.add_pane(&pane.provider, AddPane { prompt: pane.prompt.clone(), ..Default::default() });
-                    started.push(s.provider_name(&pane.provider));
-                } else {
-                    skipped.push(pane.provider.clone());
-                }
+        // Its agents start as threads of their own, its shells as panes.
+        let installed: Vec<String> = self.state.read(cx).providers.iter().filter(|p| p.installed).map(|p| p.id.clone()).collect();
+        for pane in &recipe.panes {
+            if installed.contains(&pane.provider) {
+                self.start_session(&pane.provider, AddPane { prompt: pane.prompt.clone(), ..Default::default() }, cx)?;
+                started.push(self.state.read(cx).provider_name(&pane.provider));
+            } else {
+                skipped.push(pane.provider.clone());
             }
+        }
+        self.update_state(cx, |s| {
             if started.is_empty() {
                 return;
             }
@@ -420,12 +421,15 @@ impl Root {
     pub(super) fn start_race(&mut self, counts: Vec<(String, usize)>, prompt: String, cx: &mut Context<Self>) {
         let race_id = crate::model::new_id("race");
         let racers: usize = counts.iter().map(|c| c.1).sum();
-        self.update_state(cx, |s| {
-            for (provider, count) in &counts {
-                for _ in 0..*count {
-                    s.add_pane(provider, AddPane { prompt: Some(prompt.clone()), worktree: Some(true), race_id: Some(race_id.clone()), ..Default::default() });
+        // Each racer is a thread of its own.
+        for (provider, count) in &counts {
+            for _ in 0..*count {
+                if let Err(e) = self.start_session(provider, AddPane { prompt: Some(prompt.clone()), worktree: Some(true), race_id: Some(race_id.clone()), ..Default::default() }, cx) {
+                    self.toast(e, cx);
                 }
             }
+        }
+        self.update_state(cx, |s| {
             if let Some(w) = s.active_mut() {
                 w.layout = w.layout.as_ref().and_then(|l| build_preset(Preset::Grid, &leaves(l)));
             }
@@ -437,11 +441,14 @@ impl Root {
 
     pub(super) fn start_ab_test(&mut self, provider: String, prompt: String, model: Option<String>, cx: &mut Context<Self>) {
         let race_id = crate::model::new_id("ab");
-        self.update_state(cx, |s| {
-            let name = s.provider_name(&provider);
-            for (plain, title) in [(false, format!("A · {name} with tools")), (true, format!("B · {name} plain"))] {
-                s.add_pane(&provider, AddPane { prompt: Some(prompt.clone()), worktree: Some(true), race_id: Some(race_id.clone()), model: model.clone(), plain, custom_title: Some(title), ..Default::default() });
+        let name = self.state.read(cx).provider_name(&provider);
+        // A and B are threads of their own.
+        for (plain, title) in [(false, format!("A · {name} with tools")), (true, format!("B · {name} plain"))] {
+            if let Err(e) = self.start_session(&provider, AddPane { prompt: Some(prompt.clone()), worktree: Some(true), race_id: Some(race_id.clone()), model: model.clone(), plain, custom_title: Some(title), ..Default::default() }, cx) {
+                self.toast(e, cx);
             }
+        }
+        self.update_state(cx, |s| {
             if let Some(w) = s.active_mut() {
                 w.layout = w.layout.as_ref().and_then(|l| build_preset(Preset::Grid, &leaves(l)));
             }
