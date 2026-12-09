@@ -5,7 +5,7 @@
 //! `winfer_core::observe`; nothing here sends what was seen anywhere.
 
 use crate::theme::{T_MD, T_SM};
-use super::settings_kit::{banner, panel, section};
+use super::settings_kit::{banner, panel};
 use super::settings_more::{Btn, btn};
 use super::*;
 
@@ -560,11 +560,7 @@ impl Root {
         let s = self.observe_settings(cx);
         let now = now_ms();
         let row = |label: &'static str, hint: String, control: AnyElement| {
-            div().flex().items_center().gap_4().px_4().py(px(10.0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label))
-                    .child(div().text_size(T_SM).text_color(c.subtle).whitespace_normal().child(hint)))
-                .child(div().flex_shrink_0().flex().items_center().gap_2().child(control))
+            super::settings_kit::srow(c, label).desc(hint).control(control).into_element()
         };
         let levels = self.seg_control("observe-level", Level::ALL.iter().map(|l| (*l, l.name())).collect(), s.level, c, cx, |this, l, cx| this.set_observe_level(l, cx));
         let explain = format!("Level {}: {}", s.level.number(), s.level.explain());
@@ -602,22 +598,22 @@ impl Root {
         let forget = btn(c, "observe-forget", Some(IconName::Trash), "Forget everything you saw", Btn::Ghost, true).on_click(cx.listener(|this, _, window, cx| {
             this.confirm("Forget everything Jarvis saw?", "Deletes the observation log and every unconfirmed suggestion from the screen. What you confirmed stays in the memory.".to_string(), "Forget", window, cx, |this, cx| this.forget_observed(cx));
         }));
-        let settings = panel(c).overflow_hidden()
+        let settings = panel(c)
             .child(row("Observe", explain, levels.into_any_element()))
-            .child(row("Pause", pause_hint, pause.into_any_element()).border_t_1().border_color(c.border))
-            .child(row("Keep observations", "What was seen (apps, titles, projects, sites) stays on this Mac, then is deleted. Pictures and screen text are never saved.".into(), retention.into_any_element()).border_t_1().border_color(c.border))
-            .child(row("Keep Home's chats", "Older chats of Home's orchestrator are deleted. Screen content in tool results isn't saved in winfer's chats at any setting; Claude Code's session files are cleaned after each turn where its version allows, else when the session ends.".into(), chats.into_any_element()).border_t_1().border_color(c.border))
-            .child(row("Forget", "Everything seen so far.".into(), forget.into_any_element()).border_t_1().border_color(c.border));
+            .child(row("Pause", pause_hint, pause.into_any_element()))
+            .child(row("Keep observations", "What was seen (apps, titles, projects, sites) stays on this Mac, then is deleted. Pictures and screen text are never saved.".into(), retention.into_any_element()))
+            .child(row("Keep Home's chats", "Older chats of Home's orchestrator are deleted. Screen content in tool results isn't saved in winfer's chats at any setting; Claude Code's session files are cleaned after each turn where its version allows, else when the session ends.".into(), chats.into_any_element()))
+            .child(row("Forget", "Everything seen so far.".into(), forget.into_any_element()));
 
-        let mut suggestions = panel(c).overflow_hidden();
+        let mut suggestions = panel(c);
         let pending = self.screen_suggestions();
         if pending.is_empty() {
-            suggestions = suggestions.child(div().px_4().py(px(10.0)).text_size(T_SM).text_color(c.subtle).child("Nothing waits. What Jarvis would remember from the screen shows here and is only remembered if you keep it."));
+            suggestions = suggestions.child(super::settings_kit::empty_full(c, IconName::Eye, Some("Nothing waits".into()), "What Jarvis would remember from the screen shows here, and is only remembered if you keep it.", None));
         }
         for (i, x) in pending.into_iter().enumerate() {
             let (keep_id, drop_id) = (x.id.clone(), x.id);
-            suggestions = suggestions.child(div().flex().items_center().gap_3().px_4().py(px(8.0)).when(i > 0, |d| d.border_t_1().border_color(c.border))
-                .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(c.fg).whitespace_normal().child(x.text))
+            suggestions = suggestions.child(div().flex().items_center().gap_3().py(px(8.0))
+                .child(div().flex_1().min_w_0().text_size(T_MD).text_color(c.fg).whitespace_normal().child(x.text))
                 .child(btn(c, ("observe-keep", i), Some(IconName::Check), "Keep", Btn::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.answer_suggestion(&keep_id, true, cx))))
                 .child(btn(c, ("observe-discard", i), Some(IconName::X), "Discard", Btn::Ghost, true).on_click(cx.listener(move |this, _, _, cx| this.answer_suggestion(&drop_id, false, cx)))));
         }
@@ -625,9 +621,9 @@ impl Root {
         let since = midnight(now);
         let today: Vec<(String, String)> = self.observation_log().since(since).map(|e| (e.id.clone(), entry_row(e))).collect();
         let total = today.len();
-        let mut timeline = panel(c).overflow_hidden();
+        let mut timeline = panel(c);
         if today.is_empty() {
-            timeline = timeline.child(div().px_4().py(px(10.0)).text_size(T_SM).text_color(c.subtle).child("Nothing observed today."));
+            timeline = timeline.child(div().py(px(12.0)).text_size(T_SM).text_color(c.subtle).child("Nothing observed today."));
         }
         for (i, (id, text)) in today.into_iter().rev().take(ROWS).enumerate() {
             let remove = btn(c, ("observe-delete", i), Some(IconName::Trash), "Delete", Btn::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
@@ -636,23 +632,20 @@ impl Root {
                 }
                 cx.notify();
             }));
-            timeline = timeline.child(div().flex().items_center().gap_3().px_4().py(px(4.0)).when(i > 0, |d| d.border_t_1().border_color(c.border))
+            timeline = timeline.child(div().flex().items_center().gap_3().py(px(4.0))
                 .child(div().flex_1().min_w_0().text_size(T_SM).text_color(c.fg).whitespace_normal().child(text))
                 .child(remove));
         }
         if total > ROWS {
-            timeline = timeline.child(div().px_4().py(px(8.0)).border_t_1().border_color(c.border).text_size(T_SM).text_color(c.subtle).child(format!("{} earlier ones aren't listed.", total - ROWS)));
+            timeline = timeline.child(div().py(px(8.0)).text_size(T_SM).text_color(c.subtle).child(format!("{} earlier ones aren't listed.", total - ROWS)));
         }
 
         let why = self.observing.status.clone().filter(|_| s.watching(now)).map(|w| banner(c.warning, IconName::Eye, w));
-        div().flex().flex_col().gap_4()
-            .child(section(c, "Watching", Some("on this Mac only; nothing observed goes to a model unless you ask about it".into())))
-            .children(why)
-            .child(settings)
-            .child(section(c, "Suggestions", Some("from what was seen".into())))
-            .child(suggestions)
-            .child(section(c, "Observed today", Some("newest first".into())))
-            .child(timeline)
+        use super::settings_kit::sect;
+        div().flex().flex_col()
+            .child(sect(c, "Watching").hint("On this Mac only; nothing observed goes to a model unless you ask about it.").children(why).child(settings))
+            .child(sect(c, "Suggestions").hint("From what was seen.").child(suggestions))
+            .child(sect(c, "Observed today").hint("Newest first.").child(timeline))
     }
 }
 

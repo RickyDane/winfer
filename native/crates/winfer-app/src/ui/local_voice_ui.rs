@@ -98,7 +98,7 @@ impl Root {
             cx.notify();
         })));
         let row = card_row(c, voice.name, Some(format!("{size} · {}", voice.licence)), control);
-        div().flex().flex_col().child(row).when(open, |d| d.child(div().px_4().pb(px(11.0)).text_size(T_XS).text_color(c.subtle).child(voice.attribution)))
+        div().flex().flex_col().child(row).when(open, |d| d.child(div().pb(px(11.0)).text_size(T_XS).text_color(c.subtle).child(voice.attribution)))
     }
 
     /// Redraws while a voice downloads.

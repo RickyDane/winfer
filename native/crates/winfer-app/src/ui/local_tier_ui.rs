@@ -1,7 +1,7 @@
 //! "Local only" in the app: switching the tier, what the local conductor may call, the badge,
 //! and Settings → Voice's section (the rules are `crate::local_tier`).
 
-use crate::theme::T_XS;
+use crate::theme::{T_SM, T_XS};
 use super::settings_kit::{badge, banner, panel};
 use super::settings_more::card_row_marked;
 use super::*;
@@ -151,7 +151,7 @@ impl Root {
         let hint = "Speech recognition and Jarvis's voice on this computer, Jarvis on a local model with fewer tools, its own chat history, and winfer refuses requests to the internet. Agents you already started keep running as they are.";
         let mut card = panel(c).overflow_hidden().child(card_row_marked(c, "Local only", None, Some(hint.into()), switch));
         if let Some(input) = self.local_model_input() {
-            card = card.child(card_row_marked(c, "Local model", None, Some("A model id as the server lists it. Empty: its first.".into()), div().w(px(280.0)).child(Input::new(&input))).border_t_1().border_color(c.border));
+            card = card.child(card_row_marked(c, "Local model", None, Some("A model id as the server lists it. Empty: its first.".into()), super::settings_kit::field(c, 280.0).font_family(crate::fonts::mono(cx)).child(Input::new(&input).appearance(false).text_size(T_SM))));
         }
         let chosen = self.voice_setting("localModel", cx);
         match crate::local_tier::conductor_model_now(&chosen) {
@@ -163,14 +163,14 @@ impl Root {
                     servers.iter().map(winfer_backend::local_llm::base_url).collect::<Vec<_>>().join(", ")
                 };
                 let shown = if model == "local" || model.ends_with('/') { "the server's first model".to_string() } else { model };
-                card = card.child(div().border_t_1().border_color(c.border).px_3().py_2().text_size(px(11.5)).text_color(c.muted).child(format!("Jarvis's model: {shown} at {server}. Change the server under Settings → WinferCode → Custom APIs.")));
+                card = card.child(div().py(crate::theme::SP_4).text_size(T_SM).text_color(c.muted).child(format!("Jarvis's model: {shown} at {server}. Change the server under Settings → WinferCode → Custom APIs.")));
             }
             Err(why) => card = card.child(banner(c.warning, IconName::TriangleAlert, why)),
         }
         let refused = winfer_backend::net_lock::refused();
         if on && !refused.is_empty() {
             let last: Vec<String> = refused.iter().rev().take(4).cloned().collect();
-            card = card.child(div().border_t_1().border_color(c.border).px_3().py_2().text_size(T_XS).text_color(c.subtle).child(format!("Refused: {}", last.join("; "))));
+            card = card.child(div().py(crate::theme::SP_4).text_size(T_XS).text_color(c.subtle).child(format!("Refused: {}", last.join("; "))));
         }
         card
     }

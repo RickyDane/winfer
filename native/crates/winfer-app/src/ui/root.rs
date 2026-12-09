@@ -2342,6 +2342,14 @@ impl Render for Root {
                 }
                 // Development aid: Settings → WinferCode on one of its tabs (interface, models, …, mcp),
                 // optionally scrolled down (`code-tab:efficiency@500`).
+                // Development aid: a settings page over the demo usage and accounts
+                // (`demo-settings:accounts`).
+                Ok(other) if other.starts_with("demo-settings:") => {
+                    self.demo_usage(cx);
+                    self.usage.popover = None;
+                    let page: &'static str = Box::leak(other["demo-settings:".len()..].to_string().into_boxed_str());
+                    self.execute(Command::Settings(Some(page.into())), window, cx);
+                }
                 Ok(other) if other.starts_with("code-tab:") => {
                     let (tab, scroll) = other["code-tab:".len()..].split_once('@').unwrap_or((&other["code-tab:".len()..], "0"));
                     self.harness_page.ui.tab = settings_code::tab_named(tab);

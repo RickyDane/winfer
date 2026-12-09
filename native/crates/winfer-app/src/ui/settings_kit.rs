@@ -387,9 +387,15 @@ pub(super) fn section_with(c: Colors, title: &str, marks: Vec<AnyElement>, right
 /// The title line of a section: title (13/600), a short hint after it or a longer one below, marks
 /// after the title and meta or actions on the right.
 pub(super) fn section_head(c: Colors, title: &str, hint: Option<&str>, marks: Vec<AnyElement>, right: Option<AnyElement>) -> Div {
+    section_head_lead(c, None, title, hint, marks, right)
+}
+
+/// [`section_head`] with a mark before the title (an agent's logo).
+fn section_head_lead(c: Colors, lead: Option<AnyElement>, title: &str, hint: Option<&str>, marks: Vec<AnyElement>, right: Option<AnyElement>) -> Div {
     let short = hint.is_some_and(|h| h.chars().count() <= 60);
     div().flex().flex_col()
         .child(div().flex().items_center().gap(SP_4).min_h(px(24.0))
+            .children(lead)
             .child(div().flex_shrink_0().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(title.to_string()))
             .when(short, |d| d.child(div().min_w_0().truncate().text_size(T_SM).text_color(c.subtle).child(hint.unwrap_or_default().to_string())))
             .children(marks)
@@ -407,11 +413,12 @@ pub(super) fn page_col() -> Div {
 /// A whole section: its [`section_head`] and its body (rows, cards, a table). Put sections in a
 /// [`page_col`].
 pub(super) fn sect(c: Colors, title: &str) -> Sect {
-    Sect { c, title: title.to_string(), hint: None, marks: Vec::new(), right: None, body: Vec::new() }
+    Sect { c, lead: None, title: title.to_string(), hint: None, marks: Vec::new(), right: None, body: Vec::new() }
 }
 
 pub(super) struct Sect {
     c: Colors,
+    lead: Option<AnyElement>,
     title: String,
     hint: Option<String>,
     marks: Vec<AnyElement>,
@@ -423,6 +430,12 @@ impl Sect {
     /// One line on why the section is there (after the title when short, else below).
     pub fn hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+
+    /// A mark before the title (an agent's logo).
+    pub fn lead(mut self, lead: impl IntoElement) -> Self {
+        self.lead = Some(lead.into_any_element());
         self
     }
 
@@ -449,9 +462,9 @@ impl IntoElement for Sect {
     type Element = Div;
 
     fn into_element(self) -> Div {
-        let Sect { c, title, hint, marks, right, body } = self;
+        let Sect { c, lead, title, hint, marks, right, body } = self;
         div().flex().flex_col().mt(SECTION_GAP).min_w_0()
-            .child(section_head(c, &title, hint.as_deref(), marks, right))
+            .child(section_head_lead(c, lead, &title, hint.as_deref(), marks, right))
             .child(div().mt(TITLE_GAP).flex().flex_col().gap(px(12.0)).min_w_0().children(body))
     }
 }
@@ -615,7 +628,7 @@ impl IntoElement for ORow {
 
 /// The box of a text field in a row (28px, hairline): add an `Input` with `appearance(false)`.
 pub(super) fn field(c: Colors, width: f32) -> Div {
-    div().w(px(width)).h(H_BTN).flex_shrink_0().flex().items_center().px(SP_5).rounded(R_SM).border_1().border_color(c.border_strong).text_size(T_SM).text_color(c.fg).overflow_hidden()
+    div().w(px(width)).h(H_BTN).flex_shrink_0().flex().items_center().px(SP_1).rounded(R_SM).border_1().border_color(c.border_strong).text_size(T_SM).text_color(c.fg).overflow_hidden()
 }
 
 /// The last row of an object list that adds one: a plus, the label and what it needs.

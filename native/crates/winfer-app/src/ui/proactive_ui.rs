@@ -4,7 +4,7 @@
 //! system's side in `crate::proactive`.
 
 use crate::theme::{T_SM, T_XS};
-use super::settings_kit::{panel, section};
+use super::settings_kit::panel;
 use super::settings_more::card_row;
 use super::settings_system::{Look, button};
 use super::*;
@@ -401,17 +401,15 @@ impl Root {
         let now = now_ms();
         let recent: Vec<Div> = self.proactive.history.newest().take(10).map(|e| {
             let what = format!("{} · {} · {}", words(e.at, now, &local_offset), e.source.label(), e.level.key());
-            div().flex().flex_col().px_4().py(px(7.0)).child(div().text_size(T_XS).text_color(c.subtle).child(what)).child(div().text_size(T_SM).text_color(c.fg).truncate().child(e.text.replace('\n', " ")))
+            div().flex().flex_col().py(px(7.0)).child(div().text_size(T_XS).text_color(c.subtle).child(what)).child(div().text_size(T_SM).text_color(c.fg).truncate().child(e.text.replace('\n', " ")))
         }).collect();
 
-        div().flex().flex_col().gap_4()
-            .child(section(c, "Quiet times", None))
-            .child(quiet)
-            .child(section(c, "Calendar", None))
-            .child(events)
-            .child(section(c, "How urgent", Some("Critical and important are spoken; important ones not in quiet times".into())))
-            .child(kinds)
-            .when(!recent.is_empty(), |d| d.child(section(c, "Recent messages", None)).child(panel(c).overflow_hidden().py_1().children(recent)))
+        use super::settings_kit::sect;
+        div().flex().flex_col()
+            .child(sect(c, "Quiet times").child(quiet))
+            .child(sect(c, "Calendar").child(events))
+            .child(sect(c, "How urgent").hint("Critical and important are spoken; important ones not in quiet times.").child(kinds))
+            .when(!recent.is_empty(), |d| d.child(sect(c, "Recent messages").child(panel(c).children(recent))))
     }
 }
 

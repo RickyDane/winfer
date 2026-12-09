@@ -4,7 +4,7 @@
 
 use crate::theme::{T_MD, T_SM, T_XS};
 use crate::listen::{Mode, Sensitivity};
-use super::settings_kit::{alpha, badge, card, card_grid, field, grid_cols, icon_tile, page_col, panel, picked, radio, rows, sect, section, srow};
+use super::settings_kit::{badge, card, card_grid, field, grid_cols, page_col, panel, picked, radio, rows, sect, srow};
 use super::*;
 use crate::audio;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -57,15 +57,6 @@ pub(super) fn btn(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, l
     d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.45)).when_some(icon, |d, i| d.child(Icon::new(i).size(crate::theme::ICON_XS))).child(label.into())
 }
 
-/// A short note with an icon and a bold first line.
-pub(super) fn note_tile(c: Colors, icon: IconName, title: &str, text: &str) -> super::settings_kit::Panel {
-    panel(c).flex_1().min_w_0().flex_row().items_start().gap_2p5().px_3().py_2p5()
-        .child(div().pt(px(1.0)).text_color(c.accent).child(Icon::new(icon).size(px(15.0))))
-        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().text_size(T_SM).line_height(px(17.0))
-            .child(div().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
-            .child(div().text_color(c.muted).child(text.to_string())))
-}
-
 /// A result as a badge in place (green when it worked, red with the error otherwise).
 pub(super) fn result_badge(c: Colors, r: &Result<String, String>) -> AnyElement {
     match r {
@@ -81,25 +72,23 @@ pub(super) fn card_row(c: Colors, label: &str, hint: Option<String>, control: im
 
 /// [`card_row`] with a reset mark after the label.
 pub(super) fn card_row_marked(c: Colors, label: &str, mark: Option<AnyElement>, hint: Option<String>, control: impl IntoElement) -> Div {
-    div().flex().items_center().gap(px(16.0)).min_h(px(52.0)).px(crate::theme::SP_7).py(crate::theme::SP_4)
-        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-            .child(div().flex().items_center().gap_2().text_size(T_MD).text_color(c.fg).child(label.to_string()).children(mark))
-            .when_some(hint, |d, h| d.child(div().text_size(T_SM).text_color(c.subtle).child(h))))
-        .child(div().flex_shrink_0().flex().items_center().gap_2().child(control))
+    let row = srow(c, label.to_string()).reset(mark).control(control);
+    match hint {
+        Some(h) => row.desc(h).into_element(),
+        None => row.into_element(),
+    }
 }
 
 /// A group of one agent: its mark and name above the card (the mockup's `.glabel.prov`), then the
 /// card opening with a line about it.
-fn agent_group(c: Colors, provider: &str, title: &str, sub: &str, rows: Vec<AnyElement>) -> Div {
-    div().flex().flex_col().gap(px(6.0))
-        .child(div().flex().items_center().gap_2().mx(px(2.0)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
-            .child(crate::ui::code_pickers::mark(c, provider, 15.0, 1.0)).child(title.to_string()))
-        .child(panel(c).overflow_hidden().child(div().px(crate::theme::SP_7).pt(crate::theme::SP_5).pb(crate::theme::SP_2).text_size(T_SM).text_color(c.subtle).child(sub.to_string())).children(rows))
+fn agent_group(c: Colors, provider: &str, title: &str, sub: &str, list: Vec<AnyElement>) -> Div {
+    let lead = div().size(px(18.0)).flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, provider, 15.0, 1.0));
+    sect(c, title).lead(lead).hint(sub).child(rows(c).children(list)).into_element()
 }
 
 /// An agent's brand mark on a tile.
 pub(super) fn agent_mark(c: Colors, provider: &str, size: f32) -> Div {
-    div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().rounded(px(size * 0.27)).bg(c.hover).child(crate::ui::code_pickers::mark(c, provider, size * 0.55, 1.0))
+    div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, provider, size * 0.62, 1.0))
 }
 
 struct Inputs {
@@ -352,17 +341,19 @@ impl Root {
     /// A card to pick one of a few options: icon, title, a line on what it means and badges.
     #[allow(clippy::too_many_arguments)]
     fn choice_card(&self, c: Colors, id: String, on: bool, enabled: bool, lead: impl IntoElement, title: &str, text: &str, badges: Vec<AnyElement>, cx: &mut Context<Self>, pick: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> Stateful<Div> {
-        div().id(SharedString::from(id)).flex_1().min_w_0().flex().flex_col().gap_2().p_3().rounded(px(10.0)).bg(c.panel)
-            .border_1().border_color(if on { c.accent } else { c.edge })
-            .when(on, |d| d.bg(alpha(c.accent, 0.06)))
-            .when(enabled && !on, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
+        // The mockup's pick card: mark, title and a line, the radio on the right; badges under it.
+        card(c).flex_row().items_start().gap(crate::theme::SP_5).px(crate::theme::SP_6).py(px(11.0)).min_w_0()
+            .map(|d| if on { picked(c, d) } else { d })
             .when(!enabled, |d| d.opacity(0.55))
+            .id(SharedString::from(id))
+            .when(enabled && !on, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover)))
             .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| pick(this, cx))))
-            .child(div().flex().items_center().gap_2()
-                .child(lead)
-                .child(div().flex_1().min_w_0().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string())))
-            .child(div().flex_1().text_size(px(11.5)).line_height(px(16.0)).text_color(c.subtle).child(text.to_string()))
-            .child(div().flex().items_end().gap_1().child(div().flex_1().min_w_0().flex().flex_wrap().gap_1().children(badges)).child(radio(c, on)))
+            .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().child(lead))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
+                .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
+                .child(div().text_size(T_SM).text_color(c.subtle).child(text.to_string()))
+                .when(!badges.is_empty(), |d| d.child(div().pt(crate::theme::SP_2).flex().flex_wrap().gap(crate::theme::SP_2).children(badges))))
+            .child(div().pt(px(2.0)).child(radio(c, on)))
     }
 
     // ───────────────────────── Voice ─────────────────────────
@@ -380,20 +371,15 @@ impl Root {
     pub(super) fn page_voice(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.more_inputs(window, cx);
         self.apply_voice_engine(cx);
-        div().flex().flex_col().gap_4().pt(px(20.0))
+        let local = crate::local_voice::SUPPORTED.then(|| self.voice_local(c, cx));
+        page_col()
             .child(self.voice_hero(c, cx))
-            .child(section(c, "Local only", Some("everything on your own machines".into())))
-            .child(self.voice_tier(c, cx))
-            .child(section(c, "Listen", Some("your microphone, the wake phrase, the shortcut".into())))
-            .child(self.voice_listen(c, cx))
-            .child(section(c, "Desktop companion", Some("Jarvis in a bubble on your desktop".into())))
-            .child(self.voice_desktop(c, cx))
+            .child(sect(c, "Local only").hint("Everything on your own machines.").child(self.voice_tier(c, cx)))
+            .child(sect(c, "Listen").hint("Your microphone, the wake phrase, the shortcut.").child(self.voice_listen(c, cx)))
+            .child(sect(c, "Desktop companion").hint("Jarvis in a bubble on your desktop.").child(self.voice_desktop(c, cx)))
             .child(self.voice_think(c, cx))
-            .child(section(c, "Speak", Some("Fish Audio, or a voice on this computer".into())))
-            .when(crate::local_voice::SUPPORTED, |d| d.child(self.voice_local(c, cx)))
-            .child(self.voice_speak(c, cx))
-            .child(section(c, "Speak up on its own", None))
-            .child(self.voice_updates(c, cx))
+            .child(sect(c, "Speak").hint("Fish Audio, or a voice on this computer.").children(local).child(self.voice_speak(c, cx)))
+            .child(sect(c, "Speak up on its own").child(self.voice_updates(c, cx)))
             .child(self.voice_proactive(c, cx))
     }
 
@@ -403,7 +389,7 @@ impl Root {
         (phrase, self.listen_mode(cx) == crate::listen::Mode::Wake)
     }
 
-    fn voice_hero(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
+    fn voice_hero(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
         let mono = crate::fonts::mono(cx);
         // Unknown until the keychain and Codex have been asked.
         let ready = self.voice_ready(cx);
@@ -416,14 +402,14 @@ impl Root {
             Some(false) => (c.warning, "not set up yet"),
             None => (c.muted, "checking…"),
         };
-        panel(c).flex_row().items_center().gap_3p5().px_4().py_3p5()
-            .child(icon_tile(c.accent, IconName::AudioWaveform, 38.0))
+        div().mt(super::settings_kit::SECTION_GAP).flex().items_start().gap(crate::theme::SP_6)
+            .child(div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().text_color(c.accent).child(Icon::new(IconName::AudioWaveform).size(px(22.0))))
             .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().flex().items_center().gap_2().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
+                .child(div().flex().items_center().gap_2().text_size(crate::theme::T_LG).font_weight(FontWeight::SEMIBOLD).text_color(c.fg)
                     .child(assistant_name(&phrase))
                     .children(self.local_badge(c))
                     .child(div().size(px(7.0)).rounded_full().bg(dot))
-                    .child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(dot).child(state)))
+                    .child(div().text_size(T_SM).font_weight(FontWeight::NORMAL).text_color(dot).child(state)))
                 .child(div().text_size(T_SM).text_color(c.subtle).child("Hears you, answers aloud and operates winfer."))
                 .child(div().flex().flex_wrap().items_center().gap_1().text_size(T_SM).text_color(c.subtle)
                     .child("Start it with")
@@ -464,7 +450,7 @@ impl Root {
             let h = v.map_or(2.0, |v| (v * 12.0).clamp(0.0, 1.0) * 20.0 + 2.0);
             bars = bars.child(div().flex_1().h(px(h)).rounded_full().bg(if v.is_some() { c.success } else { c.border_strong }));
         }
-        let mic = div().flex().flex_col().gap_2().px_4().py(px(11.0))
+        let mic = div().flex().flex_col().gap_2().py(px(11.0))
             .child(div().flex().items_center().gap_3()
                 .child(div().flex_1().min_w_0().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Microphone"))
                 .child(div().w(px(260.0)).child(mic_select))
@@ -477,7 +463,7 @@ impl Root {
                 .child(div().w(px(70.0)).text_size(T_XS).text_color(c.subtle).child(if testing { "speak now" } else { "input level" }))
                 .child(bars)
                 .when_some(self.more.mic_result.as_ref(), |d, r| d.child(result_badge(c, r))))
-            .when(missing, |d| d.child(div().text_size(px(11.5)).text_color(c.subtle).child("Not plugged in: the system default is used until it's back.")));
+            .when(missing, |d| d.child(div().text_size(T_SM).text_color(c.subtle).child("Not plugged in: the system default is used until it's back.")));
 
         let supported = crate::wake::supported();
         let listen = self.listen_prefs(cx);
@@ -532,7 +518,7 @@ impl Root {
         panel(c).overflow_hidden()
             .child(mic)
             .child(card_row_marked(c, "Listening", self.reset_mark("voice.listening", c, cx), Some(mode_hint), div().w(px(170.0)).child(mode_select)).border_t_1().border_color(c.border))
-            .when(mode != Mode::Push, |d| d.child(card_row(c, "Wake phrase", Some("Two words or more work best. Listening continuously, its last word is Jarvis's name.".into()), div().w(px(190.0)).child(Input::new(&phrase))).border_t_1().border_color(c.border)))
+            .when(mode != Mode::Push, |d| d.child(card_row(c, "Wake phrase", Some("Two words or more work best. Listening continuously, its last word is Jarvis's name.".into()), field(c, 190.0).child(Input::new(&phrase).appearance(false).text_size(T_SM))).border_t_1().border_color(c.border)))
             .children(continuous)
             .child(card_row_marked(c, "Pause before sending", self.reset_mark("voice.endPause", c, cx), Some("How long you can stop to think before a spoken request is sent.".into()), div().w(px(110.0)).child(pause_select)).border_t_1().border_color(c.border))
             .child(card_row(c, "Shortcut", Some("Starts or stops a conversation from anywhere in winfer.".into()), match keys {
@@ -580,22 +566,17 @@ impl Root {
         ));
         let set_stt = |v: &'static str| move |this: &mut Self, cx: &mut Context<Self>| this.set_rest("voice", "stt", if v == "device" { Value::Null } else { json!(v) }, cx);
         let device_note = if crate::dictation::supported() { "Recognized on this computer, in the speech language below; private and free." } else { "Not available on this system." };
-        let cards = div().flex().gap_3()
-            .child(self.choice_card(c, "stt-device".into(), stt == "device", true, icon_tile(c.accent, IconName::Laptop, 26.0), "On this device", device_note, vec![badge(c.success, "Default").into_any_element(), badge(c.muted, "No audio leaves the machine").into_any_element()], cx, set_stt("device")))
-            .child(self.choice_card(c, "stt-openai".into(), stt == "openai", true, icon_tile(c.muted, IconName::KeyRound, 26.0), "OpenAI transcription", "Your recording goes to OpenAI (gpt-4o-mini-transcribe); better with mixed languages and noise.", vec![badge(c.muted, "Needs an OpenAI API key").into_any_element(), badge(c.muted, "Billed to the API account").into_any_element()], cx, set_stt("openai")));
-        let mut page = div().flex().flex_col().gap_4()
-            .child(section(c, "Think", Some("understands you and runs winfer's tools".into())))
-            .child(brain)
-            .child(section(c, "Speech to text", None).children(self.reset_mark("voice.stt", c, cx)))
-            .child(cards)
-            .child(self.speech_language_row(c, cx));
+        let cards = div().grid().grid_cols(2).gap(crate::theme::SP_4)
+            .child(self.choice_card(c, "stt-device".into(), stt == "device", true, Icon::new(IconName::Laptop).size(crate::theme::ICON_SM).text_color(c.muted), "On this device", device_note, vec![badge(c.success, "Default").into_any_element(), badge(c.muted, "No audio leaves the machine").into_any_element()], cx, set_stt("device")))
+            .child(self.choice_card(c, "stt-openai".into(), stt == "openai", true, Icon::new(IconName::KeyRound).size(crate::theme::ICON_SM).text_color(c.muted), "OpenAI transcription", "Your recording goes to OpenAI (gpt-4o-mini-transcribe); better with mixed languages and noise.", vec![badge(c.muted, "Needs an OpenAI API key").into_any_element(), badge(c.muted, "Billed to the API account").into_any_element()], cx, set_stt("openai")));
+        let mut stt_sect = sect(c, "Speech to text").mark(self.reset_mark("voice.stt", c, cx)).child(cards).child(self.speech_language_row(c, cx));
         if stt == "openai" {
             let can_save = !api_key.read(cx).value().trim().is_empty();
             let key_input = api_key.clone();
             let key_control = div().flex().items_center().gap_2()
                 .when_some(self.more.voice_result.as_ref(), |d, r| d.child(result_badge(c, r)))
                 .when(has_key && self.more.voice_result.is_none(), |d| d.child(badge(c.success, "Saved in the keychain")))
-                .child(div().w(px(170.0)).child(Input::new(&api_key)))
+                .child(field(c, 170.0).child(Input::new(&api_key).appearance(false).text_size(T_SM)))
                 .child(btn(c, "key-save", None, if has_key { "Replace" } else { "Save" }, Btn::Plain, can_save).on_click(cx.listener(move |this, _, window, cx| {
                     let value = key_input.read(cx).value().trim().to_string();
                     if !value.is_empty() {
@@ -603,9 +584,11 @@ impl Root {
                     }
                 })))
                 .when(has_key, |d| d.child(btn(c, "key-remove", None, "Remove", Btn::Ghost, true).on_click(cx.listener(|this, _, window, cx| this.save_api_key(None, window, cx)))));
-            page = page.child(panel(c).overflow_hidden().child(card_row(c, "OpenAI API key", Some("Create one at platform.openai.com → API keys. Stored in the keychain.".into()), key_control)));
+            stt_sect = stt_sect.child(panel(c).child(card_row(c, "OpenAI API key", Some("Create one at platform.openai.com → API keys. Stored in the keychain.".into()), key_control)));
         }
-        page
+        div().flex().flex_col()
+            .child(sect(c, "Think").hint("Understands you and runs winfer's tools.").child(brain))
+            .child(stt_sect)
     }
 
     /// The language speech is recognized in, on the device and by OpenAI.
@@ -639,7 +622,7 @@ impl Root {
         let key_control = div().flex().items_center().gap_2()
             .when_some(self.more.fish_result.as_ref(), |d, r| d.child(result_badge(c, r)))
             .when(has_fish && self.more.fish_result.is_none(), |d| d.child(badge(c.success, "Saved in the keychain")))
-            .child(div().w(px(170.0)).child(Input::new(&fish_key)))
+            .child(field(c, 170.0).child(Input::new(&fish_key).appearance(false).text_size(T_SM)))
             .child(btn(c, "fish-key-save", None, if has_fish { "Replace" } else { "Save" }, Btn::Plain, typed).on_click(cx.listener(move |this, _, window, cx| {
                 let value = save_input.read(cx).value().trim().to_string();
                 if !value.is_empty() {
@@ -649,7 +632,7 @@ impl Root {
             .when(has_fish, |d| d.child(btn(c, "fish-key-remove", None, "Remove", Btn::Ghost, true).on_click(cx.listener(|this, _, window, cx| this.save_fish_key(None, window, cx)))));
         let test = div().flex().items_center().gap_2()
             .when_some(self.more.fish_test.as_ref(), |d, r| d.child(result_badge(c, r)))
-            .when(testing, |d| d.child(div().text_size(px(11.5)).text_color(c.subtle).child("Speaking…")))
+            .when(testing, |d| d.child(div().text_size(T_SM).text_color(c.subtle).child("Speaking…")))
             .children([("fish-test-en", "Test English", "en"), ("fish-test-de", "Test German", "de")].map(|(id, label, lang)| {
                 btn(c, id, Some(IconName::Volume2), label, Btn::Plain, !testing && (typed || has_fish)).on_click(cx.listener(move |this, _, _, cx| {
                     if !testing {
@@ -659,10 +642,10 @@ impl Root {
             }));
         panel(c).overflow_hidden()
             .child(card_row(c, "Fish Audio API key", Some("Create one at fish.audio → API keys. Stored in the keychain. Live voice and spoken updates use it.".into()), key_control))
-            .child(card_row_marked(c, "Voice", self.reset_mark("voice.fishVoice", c, cx), Some("A Fish Audio reference id. Empty uses winfer's voice.".into()), div().w(px(280.0)).child(Input::new(&fish_voice))).border_t_1().border_color(c.border))
-            .child(card_row_marked(c, "English voice", self.reset_mark("voice.fishVoiceEn", c, cx), Some("A reference id for what's said in English. Empty uses Voice.".into()), div().w(px(280.0)).child(Input::new(&fish_voice_en))).border_t_1().border_color(c.border))
-            .child(card_row_marked(c, "German voice", self.reset_mark("voice.fishVoiceDe", c, cx), Some("A reference id for what's said in German. Empty uses Voice.".into()), div().w(px(280.0)).child(Input::new(&fish_voice_de))).border_t_1().border_color(c.border))
-            .child(card_row_marked(c, "Model", self.reset_mark("voice.fishModel", c, cx), Some(format!("Empty uses {}.", crate::spoken::FISH_MODEL)), div().w(px(190.0)).child(Input::new(&fish_model))).border_t_1().border_color(c.border))
+            .child(card_row_marked(c, "Voice", self.reset_mark("voice.fishVoice", c, cx), Some("A Fish Audio reference id. Empty uses winfer's voice.".into()), field(c, 280.0).child(Input::new(&fish_voice).appearance(false).text_size(T_SM))).border_t_1().border_color(c.border))
+            .child(card_row_marked(c, "English voice", self.reset_mark("voice.fishVoiceEn", c, cx), Some("A reference id for what's said in English. Empty uses Voice.".into()), field(c, 280.0).child(Input::new(&fish_voice_en).appearance(false).text_size(T_SM))).border_t_1().border_color(c.border))
+            .child(card_row_marked(c, "German voice", self.reset_mark("voice.fishVoiceDe", c, cx), Some("A reference id for what's said in German. Empty uses Voice.".into()), field(c, 280.0).child(Input::new(&fish_voice_de).appearance(false).text_size(T_SM))).border_t_1().border_color(c.border))
+            .child(card_row_marked(c, "Model", self.reset_mark("voice.fishModel", c, cx), Some(format!("Empty uses {}.", crate::spoken::FISH_MODEL)), field(c, 190.0).child(Input::new(&fish_model).appearance(false).text_size(T_SM))).border_t_1().border_color(c.border))
             .child(card_row(c, "Test", Some("Says a sentence in that language with its voice, and the key and model above.".into()), test).border_t_1().border_color(c.border))
     }
 
@@ -672,9 +655,9 @@ impl Root {
         let toggle = self.toggle("spoken-updates", on, c, cx, move |this, cx| this.set_rest("voice", "spokenUpdates", json!(!on), cx));
         panel(c).overflow_hidden()
             .child(card_row_marked(c, "Spoken updates", self.reset_mark("voice.spokenUpdates", c, cx), Some("A short sentence when a task is done, needs you or failed, and for reminders, CI results and events. What counts and when it stays quiet is set below.".into()), toggle))
-            .when(on && self.voiceless(), |d| d.child(div().flex().items_center().gap_2().px_4().pb(px(11.0))
+            .when(on && self.voiceless(), |d| d.child(div().flex().items_center().gap_2().pb(px(11.0))
                 .child(badge(c.warning, "No voice"))
-                .child(div().text_size(px(11.5)).text_color(c.subtle).child("Save a Fish Audio API key or download a local voice in Speak above to hear them."))))
+                .child(div().text_size(T_SM).text_color(c.subtle).child("Save a Fish Audio API key or download a local voice in Speak above to hear them."))))
     }
 
     /// Settings → Home → Task agent: the agent tasks' agents run as, or the orchestrators pick.
@@ -787,13 +770,11 @@ impl Root {
             (IconName::ListChecks, "Review summaries", "What an agent changed, on its review card"),
             (IconName::Type, "Titles & short texts", "Pane and chat titles, and the like"),
         ];
-        let mut writes = div().flex().gap_3();
-        for (icon, title, text) in uses {
-            writes = writes.child(panel(c).flex_1().min_w_0().flex_row().items_start().gap_2p5().px_3().py_2p5()
-                .child(icon_tile(c.accent, icon, 26.0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
-                    .child(div().text_size(px(11.5)).text_color(c.subtle).child(text))));
+        let mut writes = div().flex().gap(px(24.0));
+        for (_, title, text) in uses {
+            writes = writes.child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).pl(crate::theme::SP_6).border_l_1().border_color(c.border_strong)
+                .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
+                .child(div().text_size(T_SM).text_color(c.subtle).child(text)));
         }
 
         let pick = |v: &'static str| {
@@ -804,41 +785,40 @@ impl Root {
             }
         };
         let state_badge = |ok: bool, yes: &str, no: &str| if ok { badge(c.success, yes.to_string()).into_any_element() } else { badge(c.warning, no.to_string()).into_any_element() };
-        let chatgpt_lead = agent_mark(c, "chatgpt", 26.0);
-        let cards = div().flex().gap_2p5()
+        let chatgpt_lead = agent_mark(c, "chatgpt", 20.0);
+        let cols = grid_cols(self.settings.as_ref().map_or(816.0, |u| u.content_w), 230.0, 8.0).min(3);
+        let cards = card_grid(cols, crate::theme::SP_4)
             .child(self.choice_card(c, "llm-chatgpt".into(), picked == "chatgpt", true, chatgpt_lead, "ChatGPT", "Your Plus or Pro plan. No API key.", vec![state_badge(signed_in, "Signed in", "Sign in below")], cx, pick("chatgpt")))
-            .child(self.choice_card(c, "llm-codex".into(), picked == "codex", codex_ok, agent_mark(c, "codex", 26.0), "Codex", "Headless, with your Codex login.", vec![state_badge(codex_ok, "Installed", "Not installed")], cx, pick("codex")))
-            .child(self.choice_card(c, "llm-claude".into(), picked == "claude", claude_ok, agent_mark(c, "claude", 26.0), "Claude Code", "Headless, with your Claude login.", vec![state_badge(claude_ok, "Installed", "Not installed")], cx, pick("claude")))
-            .child(self.choice_card(c, "llm-off".into(), picked == "off", true, icon_tile(c.muted, IconName::CircleOff, 26.0), "Off", "No progress estimates or review summaries.", vec![badge(c.muted, "Nothing runs").into_any_element()], cx, pick("off")));
+            .child(self.choice_card(c, "llm-codex".into(), picked == "codex", codex_ok, agent_mark(c, "codex", 20.0), "Codex", "Headless, with your Codex login.", vec![state_badge(codex_ok, "Installed", "Not installed")], cx, pick("codex")))
+            .child(self.choice_card(c, "llm-claude".into(), picked == "claude", claude_ok, agent_mark(c, "claude", 20.0), "Claude Code", "Headless, with your Claude login.", vec![state_badge(claude_ok, "Installed", "Not installed")], cx, pick("claude")))
+            .child(self.choice_card(c, "llm-off".into(), picked == "off", true, Icon::new(IconName::X).size(crate::theme::ICON_SM).text_color(c.muted), "Off", "No progress estimates or review summaries.", vec![badge(c.muted, "Nothing runs").into_any_element()], cx, pick("off")));
         let order = if choice.is_none() {
-            format!("Automatic: {}", effective.as_deref().and_then(|e| LLM_PROVIDERS.iter().find(|p| p.0 == e)).map_or("nothing available", |p| p.1))
+            format!("Automatic: {}.", effective.as_deref().and_then(|e| LLM_PROVIDERS.iter().find(|p| p.0 == e)).map_or("nothing available", |p| p.1))
         } else {
-            "Automatic order: ChatGPT → Codex → Claude Code".to_string()
+            "Automatic order: ChatGPT → Codex → Claude Code.".to_string()
         };
 
         let detail = match picked.as_str() {
             "chatgpt" => {
+                let result = self.more.ai_result.as_ref().map(|r| match r {
+                    Ok(t) => div().flex().items_center().gap_1().text_color(c.success).child(Icon::new(IconName::Check).size(crate::theme::ICON_XS)).child(t.clone()),
+                    Err(t) => div().text_color(c.danger).child(t.clone()),
+                });
                 let account = if signed_in {
-                    let initial = email.as_deref().and_then(|e| e.chars().next()).map_or("C".to_string(), |ch| ch.to_uppercase().to_string());
-                    div().flex().items_center().gap_2p5().px_4().py_2p5().border_t_1().border_color(c.border)
-                        .child(div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(c.success, 0.9)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.on_accent).child(initial))
-                        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                            .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(email.clone().unwrap_or_else(|| "ChatGPT account".into())))
-                            .child(div().text_size(px(11.5)).text_color(c.subtle).child("signed in")))
-                        .when_some(self.more.ai_result.as_ref(), |d, r| d.child(result_badge(c, r)))
-                        .child(btn(c, "ai-test", Some(IconName::Activity), if busy == Some("test") { "Testing…" } else { "Test connection" }, Btn::Plain, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("test", cx) })))
-                        .child(btn(c, "ai-signout", None, "Sign out", Btn::Ghost, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("signout", cx) })))
+                    let test = btn(c, "ai-test", None, if busy == Some("test") { "Testing…" } else { "Test connection" }, Btn::Plain, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("test", cx) }));
+                    let out = btn(c, "ai-signout", None, "Sign out", Btn::Ghost, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("signout", cx) }));
+                    srow(c, email.clone().unwrap_or_else(|| "ChatGPT account".into())).badge(badge(c.success, "signed in"))
+                        .desc_el(div().flex().flex_col().gap(px(2.0)).child("Set a weekly limit or disconnect winfer in ChatGPT's settings.").children(result.map(|r| r.text_size(T_XS))))
+                        .control(div().flex().items_center().gap(crate::theme::SP_3).child(test).child(out))
                 } else {
                     let waiting = busy == Some("signin");
                     let fallback = effective.as_deref().filter(|e| *e != "chatgpt").and_then(|e| LLM_PROVIDERS.iter().find(|p| p.0 == e)).map(|p| p.1);
                     let sub = if waiting { "Finish signing in in your browser…".to_string() } else if let Some(f) = fallback { format!("Until you sign in, {f} writes them.") } else { "Until you sign in, nothing writes them.".to_string() };
-                    div().flex().items_center().gap_2p5().px_4().py_2p5().border_t_1().border_color(c.border)
-                        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                            .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Not signed in"))
-                            .child(div().text_size(px(11.5)).text_color(c.subtle).child(sub)))
-                        .when_some(self.more.ai_result.as_ref(), |d, r| d.child(result_badge(c, r)))
-                        .when(waiting, |d| d.child(btn(c, "ai-cancel", None, "Cancel", Btn::Ghost, true).on_click(cx.listener(|_, _, _, _| chatgpt::chatgpt_cancel_sign_in()))))
-                        .child(btn(c, "ai-signin", None, "Continue with ChatGPT", Btn::Primary, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("signin", cx) })))
+                    srow(c, "Not signed in")
+                        .desc_el(div().flex().flex_col().gap(px(2.0)).child(sub).children(result.map(|r| r.text_size(T_XS))))
+                        .control(div().flex().items_center().gap(crate::theme::SP_3)
+                            .when(waiting, |d| d.child(btn(c, "ai-cancel", None, "Cancel", Btn::Ghost, true).on_click(cx.listener(|_, _, _, _| chatgpt::chatgpt_cancel_sign_in()))))
+                            .child(btn(c, "ai-signin", None, "Continue with ChatGPT", Btn::Primary, busy.is_none()).on_click(cx.listener(move |this, _, _, cx| if busy.is_none() { this.ai_action("signin", cx) }))))
                 };
                 let mut rows = vec![account.into_any_element()];
                 if signed_in && !self.more.models.is_empty() {
@@ -847,9 +827,9 @@ impl Root {
                     models.extend(self.more.models.iter().filter(|m| *m != "gpt-6-luna").map(|m| (m.clone(), m.clone())));
                     let label = models.iter().find(|m| m.0 == chosen).map_or(chosen.clone(), |m| m.1.clone());
                     let model_select = self.select_button("llm-model", label, models, c, cx, |this, v, cx| this.set_rest("voice", "writerModel", json!(v), cx));
-                    rows.push(card_row(c, "Model", Some("From your plan's models.".into()), model_select).border_t_1().border_color(c.border).into_any_element());
+                    rows.push(card_row(c, "Model", Some("From your plan's models.".into()), model_select).into_any_element());
                 }
-                agent_group(c, "chatgpt", "ChatGPT account", "Runs on your ChatGPT plan's usage. Set a weekly limit or disconnect winfer in ChatGPT's settings.", rows)
+                agent_group(c, "chatgpt", "ChatGPT account", "Runs on your ChatGPT plan's usage.", rows)
             }
             id @ ("codex" | "claude") => {
                 let (title, sub) = if id == "claude" {
@@ -857,18 +837,14 @@ impl Root {
                 } else {
                     ("Codex CLI", "Runs Codex headless with your Codex login, read-only and without your Codex config.")
                 };
-                agent_group(c, id, title, sub, vec![card_row(c, "Model", Some("Empty uses the CLI's default model.".into()), div().w(px(224.0)).child(Input::new(&writer_input))).border_t_1().border_color(c.border).into_any_element()])
+                agent_group(c, id, title, sub, vec![card_row(c, "Model", Some("Empty uses the CLI's default model.".into()), field(c, 224.0).child(Input::new(&writer_input).appearance(false).text_size(T_SM))).into_any_element()])
             }
-            _ => panel(c).flex_row().items_center().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
-                .child(Icon::new(IconName::Info).size(px(15.0)).text_color(c.accent))
-                .child(div().flex_1().min_w_0().child("Panes show no progress estimates and review cards no summaries until you pick a model above.")).into_element(),
+            _ => div().mt(super::settings_kit::SECTION_GAP).child(super::settings_kit::note(c, IconName::Info, "Panes show no progress estimates and review cards no summaries until you pick a model above.")),
         };
 
-        div().flex().flex_col().gap_4().pt_2()
-            .child(section(c, "What it writes", None))
-            .child(writes)
-            .child(section(c, "Runs on", Some(order)))
-            .child(cards)
+        page_col()
+            .child(sect(c, "What it writes").child(writes))
+            .child(sect(c, "Runs on").hint(order).child(cards))
             .child(detail)
     }
 }

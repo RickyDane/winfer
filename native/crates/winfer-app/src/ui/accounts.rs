@@ -514,19 +514,19 @@ impl Root {
     /// Settings → Accounts: each agent's sign-ins as a failover chain, used in order as each runs out
     /// (mockups/settings-overhaul/accounts.html).
     pub(super) fn page_accounts(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        use super::settings_kit::{alpha, badge, meter, mini_switch, panel};
-        use super::settings_more::{Btn, agent_mark, btn, note_tile};
+        use super::settings_kit::{alpha, badge, mini_switch, page_col, sect};
+        use crate::theme::{ICON_SM, ICON_XS, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6};
+        use super::settings_kit::SECTION_GAP;
+        use crate::ui::kit::{Look, button};
         let now = now_ms();
         let mono = crate::fonts::mono(cx);
-        let mut page = div().flex().flex_col().gap(px(22.0)).pt_2().child(
-            div().flex().gap_3()
-                .child(note_tile(c, IconName::Route, "Runs out? Next account.", "Agents move down the list and continue their session. WinferCode chats switch right away; terminal panes when the agent stops."))
-                .child(note_tile(c, IconName::Link2, "Only the sign-in is separate.", "Every account shares sessions, settings and skills with the default sign-in.")),
-        );
-        // Paired machines first: what's signed in where.
-        if let Some(machines) = self.machines_section(c, cx) {
-            page = page.child(machines);
-        }
+        let two_note = |icon: IconName, title: &'static str, text: &'static str| div().flex_1().min_w_0().flex().items_start().gap(SP_4).text_size(T_SM)
+            .child(div().pt(px(2.0)).text_color(c.subtle).child(Icon::new(icon).size(ICON_SM)))
+            .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title)).child(div().text_color(c.muted).child(text)));
+        let mut page = page_col().child(div().mt(SECTION_GAP).flex().gap(px(24.0))
+            .child(two_note(IconName::RefreshCw, "Runs out? Next account.", "Agents move down the list and continue their session. WinferCode chats switch right away; terminal panes when the agent stops."))
+            .child(two_note(IconName::Users, "Only the sign-in is separate.", "Every account shares sessions, settings and skills with the default sign-in.")));
+        let machines: Vec<(String, String)> = crate::connect::get().map(|c| c.status().peers.into_iter().map(|p| (p.peer_id, p.name)).collect()).unwrap_or_default();
         for (pi, provider) in ACCOUNT_PROVIDERS.into_iter().enumerate() {
             let list: Vec<Account> = self.usage.accounts.iter().filter(|a| a.provider == provider).cloned().collect();
             let ids: Vec<String> = list.iter().map(|a| a.id.clone()).collect();
@@ -534,7 +534,7 @@ impl Root {
             let adding = self.failover.adding;
             let live = |a: &Account| a.enabled && a.signed_in && a.exhausted_until.is_none();
             let ready: Vec<String> = list.iter().filter(|a| live(a)).map(|a| a.label.clone()).collect();
-            let mut rows = panel(c).overflow_hidden();
+            let mut rows = div().flex().flex_col();
             let mut n = 0;
             for (i, account) in list.iter().enumerate() {
                 let out = account.exhausted_until.is_some();
@@ -542,21 +542,23 @@ impl Root {
                 if is_live {
                     n += 1;
                 }
-                let (num, num_color) = if is_live { (n.to_string(), c.accent) } else if out { ("!".to_string(), c.danger) } else { ("–".to_string(), c.subtle) };
+                // Its place in the order: the one in use filled, the next ones outlined.
+                let num = div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().font_family(mono.clone()).text_size(T_XS).font_weight(FontWeight::SEMIBOLD)
+                    .map(|d| if is_live && n == 1 {
+                        d.bg(c.fg).text_color(c.panel)
+                    } else if out {
+                        d.bg(alpha(c.danger, 0.14)).text_color(c.danger)
+                    } else {
+                        d.border_1().border_color(c.border_strong).text_color(if is_live { c.muted } else { c.subtle })
+                    })
+                    .child(if is_live { n.to_string() } else if out { "!".to_string() } else { "–".to_string() });
                 // The label, or a field while renaming it.
                 let renaming = self.failover.renaming.as_deref() == Some(account.id.as_str());
                 let name_line = if renaming {
                     let input = self.label_input(account, window, cx);
-                    div().w(px(170.0)).child(Input::new(&input))
+                    div().w(px(200.0)).h(px(26.0)).flex().items_center().px(SP_4).rounded(R_SM).border_1().border_color(c.border_strong).child(div().flex_1().min_w_0().child(Input::new(&input).appearance(false).text_size(T_MD)))
                 } else {
-                    let acc = account.clone();
-                    div().flex().items_center().gap_1().min_w_0()
-                        .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(if account.enabled { c.fg } else { c.muted }).child(account.label.clone()))
-                        .child(div().id(SharedString::from(format!("rename-{}", account.id))).flex_shrink_0().size(px(20.0)).flex().items_center().justify_center().rounded_sm().text_color(c.subtle).cursor_pointer()
-                            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                            .tooltip(|window, cx| Tooltip::new("Rename").build(window, cx))
-                            .on_click(cx.listener(move |this, _, window, cx| this.start_account_rename(&acc, window, cx)))
-                            .child(Icon::new(IconName::Pencil).size(px(11.0))))
+                    div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(if account.enabled { c.fg } else { c.muted }).child(account.label.clone())
                 };
                 let location = if is_default(&account.id) {
                     badge(c.muted, "Default sign-in")
@@ -564,30 +566,25 @@ impl Root {
                     div().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(account.dir.split("/accounts/").last().map_or(account.dir.clone(), |d| format!("accounts/{d}")))
                 };
                 // A copy pushed to another machine that's signed out there.
-                let out_on = {
-                    let machines: Vec<(String, String)> = crate::connect::get().map(|c| c.status().peers.into_iter().map(|p| (p.peer_id, p.name)).collect()).unwrap_or_default();
-                    let links: Vec<_> = winfer_core::accounts_sync::links().into_iter().filter(|l| l.local == account.id).collect();
-                    signed_out_on(&links, &machines)
-                };
-                let location = if out_on.is_empty() {
-                    location
-                } else {
-                    div().flex().flex_col().items_start().gap_0p5().child(location)
-                        .child(div().truncate().text_size(T_XS).text_color(c.warning).child(format!("Signed out on {}", out_on.join(", "))))
-                };
-                // What the account can do now: its usage, or why it can't be used.
+                let links: Vec<_> = winfer_core::accounts_sync::links().into_iter().filter(|l| l.local == account.id).collect();
+                let out_on = signed_out_on(&links, &machines);
+                let who = div().w(px(240.0)).flex_shrink_0().min_w_0().flex().flex_col().items_start().gap(SP_1).child(name_line).child(location)
+                    .when(!out_on.is_empty(), |d| d.child(div().truncate().text_size(T_XS).text_color(c.warning).child(format!("Signed out on {}", out_on.join(", ")))));
+
+                // What the account can do now: its limits, or why it can't be used.
+                let small_btn = |id: String, look: Look| button(c, SharedString::from(id), look).h(px(24.0)).text_size(T_XS);
                 let usage = if !account.signed_in {
                     let (sid, slabel) = (account.id.clone(), account.label.clone());
-                    div().flex().flex_col().items_start().gap_1()
-                        .child(badge(c.warning, "Not signed in").child(Icon::new(IconName::LogIn).size(px(11.0))))
-                        .when(!is_default(&account.id), |d| d.child(btn(c, SharedString::from(format!("signin-{}", account.id)), None, "Sign in", Btn::Primary, true).h(px(22.0)).text_size(px(11.5))
+                    div().flex().items_center().gap(SP_4)
+                        .child(badge(c.warning, "Not signed in"))
+                        .when(!is_default(&account.id), |d| d.child(small_btn(format!("signin-{}", account.id), Look::Line).child("Sign in")
                             .on_click(cx.listener(move |this, _, _, cx| this.sign_in(sid.clone(), slabel.clone(), cx)))))
                 } else if out {
                     let id = account.id.clone();
                     let resets = account.exhausted_until.filter(|u| *u > 0.0).map_or(String::new(), |u| format!(" · resets in {}", super::usage::duration(u - now)));
-                    div().flex().flex_col().items_start().gap_1()
+                    div().flex().items_center().gap(SP_4)
                         .child(badge(c.danger, format!("Out of usage{resets}")))
-                        .child(btn(c, SharedString::from(format!("retry-{}", account.id)), Some(IconName::RotateCcw), "Try again now", Btn::Plain, true).h(px(22.0)).text_size(px(11.5))
+                        .child(small_btn(format!("retry-{}", account.id), Look::Ghost).child("Try again now")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let id = id.clone();
                                 this.account_call(move || {
@@ -595,13 +592,26 @@ impl Root {
                                     Ok(())
                                 }, cx);
                             })))
-                } else if let Some(w) = tightest(self.usage.snapshots.get(&usage_key(&account.id)), now) {
-                    let left = left_now(w, now);
-                    let color = if left <= 10.0 { c.danger } else if left <= 30.0 { c.warning } else { c.success };
-                    div().flex().flex_col().gap_1()
-                        .child(div().flex().items_center().text_size(T_XS).text_color(c.subtle).child(format!("{} window", w.label.to_lowercase())).child(div().flex_1())
-                            .child(div().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).text_color(color).child(format!("{}% left", left.round()))))
-                        .child(meter(c, (left / 100.0) as f32, color, 5.0))
+                } else if let Some(snap) = self.usage.snapshots.get(&usage_key(&account.id)).filter(|s| tightest(Some(s), now).is_some()) {
+                    // The plan's limits (the 5-hour and weekly windows), tightest first.
+                    let mut windows: Vec<&super::usage::UsageWindow> = snap.windows.iter().filter(|w| w.kind != "month-credit").collect();
+                    if windows.is_empty() {
+                        windows = tightest(Some(snap), now).into_iter().collect();
+                    }
+                    windows.truncate(2);
+                    let mut lims = div().flex().flex_col().gap(SP_2);
+                    for w in windows {
+                        let left = left_now(w, now);
+                        let color = if left <= 10.0 { c.danger } else if left <= 30.0 { c.warning } else { c.muted };
+                        let used = (100.0 - left) / 100.0;
+                        let reset = w.resets_at.filter(|r| *r > now).map(|r| super::usage::duration(r - now)).unwrap_or_default();
+                        lims = lims.child(div().flex().items_center().gap(SP_5).text_size(T_XS)
+                            .child(div().w(px(40.0)).flex_shrink_0().truncate().text_color(c.subtle).child(w.label.clone()))
+                            .child(div().flex_1().min_w_0().h(px(4.0)).rounded_full().bg(c.active).child(div().h_full().w(relative(used as f32)).rounded_full().bg(if left <= 30.0 { color } else { c.subtle })))
+                            .child(div().w(px(60.0)).flex_shrink_0().flex().justify_end().text_color(color).child(format!("{}% left", left.round())))
+                            .child(div().w(px(52.0)).flex_shrink_0().flex().justify_end().text_color(c.subtle).child(reset)));
+                    }
+                    lims
                 } else {
                     let key = usage_key(&account.id);
                     let poll = self.usage.poll.get(&key);
@@ -620,101 +630,84 @@ impl Root {
                     div().child(
                         div()
                             .id(SharedString::from(format!("acct-usage-status-{}", account.id)))
-                            .text_size(T_XS)
+                            .text_size(T_SM)
                             .text_color(color)
                             .when_some(tip, |d, tip| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
                             .child(text),
                     )
                 };
-                let icon = move |id: String, icon: IconName, tip: &'static str, enabled: bool| {
-                    div().id(SharedString::from(id)).size(px(26.0)).flex().items_center().justify_center().rounded_md().text_color(c.subtle)
-                        .when(enabled, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                        .when(!enabled, |d| d.opacity(0.3))
+
+                // Use earlier, the rest in a menu, and whether it's in the rotation.
+                let icon_btn = move |id: String, icon: IconName, tip: &'static str| {
+                    div().id(SharedString::from(id)).size(px(24.0)).flex().items_center().justify_center().rounded(R_SM).text_color(c.subtle).cursor_pointer()
+                        .hover(move |d| d.bg(c.hover).text_color(c.fg))
                         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                        .child(Icon::new(icon).size(px(13.0)))
+                        .child(Icon::new(icon).size(ICON_SM))
                 };
-                let reorder = |by: isize| {
+                let up = if i > 0 {
                     let (ids, provider, id) = (ids.clone(), provider.to_string(), account.id.clone());
-                    cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                        let mut next = ids.clone();
-                        let Some(from) = next.iter().position(|x| *x == id) else { return };
-                        let to = from as isize + by;
-                        if to < 0 || to as usize >= next.len() {
-                            return;
-                        }
-                        next.remove(from);
-                        next.insert(to as usize, id.clone());
-                        let provider = provider.clone();
-                        this.account_call(move || backend_accounts::accounts_reorder(provider, next), cx);
-                    })
-                };
-                let mut acts = div().flex_shrink_0().flex().items_center().gap_0p5()
-                    .child(icon(format!("up-{}", account.id), IconName::ArrowUp, "Use earlier", i > 0).on_click(reorder(-1)))
-                    .child(icon(format!("down-{}", account.id), IconName::ArrowDown, "Use later", i + 1 < list.len()).on_click(reorder(1)));
-                // Push this sign-in to a paired machine (a server, usually).
-                let machines: Vec<(String, String)> = crate::connect::get().map(|c| c.status().peers.into_iter().map(|p| (p.peer_id, p.name)).collect()).unwrap_or_default();
-                if !machines.is_empty() {
-                    let (pid, plabel) = (account.id.clone(), account.label.clone());
-                    let links: Vec<_> = winfer_core::accounts_sync::links().into_iter().filter(|l| l.local == account.id).collect();
-                    let linked: Vec<String> = links.iter().map(|l| l.peer.clone()).collect();
-                    let out_on = signed_out_on(&links, &machines);
-                    let tip = if !out_on.is_empty() {
-                        "Signed out on another machine: push it again"
-                    } else if linked.is_empty() {
-                        "Sign in on another machine with this account"
-                    } else {
-                        "Signed in on another machine too (kept in step)"
-                    };
-                    acts = acts.child(icon(format!("push-{}", account.id), IconName::Upload, tip, account.signed_in)
-                        .when(!linked.is_empty(), |d| d.text_color(if out_on.is_empty() { c.accent } else { c.warning }))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            let items = machines.iter().map(|(peer, name)| {
-                                let (peer, id) = (peer.clone(), pid.clone());
-                                let label = if linked.contains(&peer) { format!("Push to {name} again") } else { format!("Push to {name}") };
-                                super::menu::MenuItem::run(label, move |this: &mut Self, _, cx| this.push_account(&id, &peer, cx))
-                            }).collect();
-                            this.open_menu(e.position, Some(format!("Sign in elsewhere as “{plabel}”")), items, cx);
-                        })));
-                }
-                if is_default(&account.id) {
-                    acts = acts.child(div().w(px(54.0)));
+                    icon_btn(format!("up-{}", account.id), IconName::ArrowUp, "Use earlier")
+                        .on_click(cx.listener(move |this, _, _, cx| this.move_account(&provider, &ids, &id, -1, cx)))
+                        .into_any_element()
                 } else {
-                    let (sid, slabel, rid, rlabel) = (account.id.clone(), account.label.clone(), account.id.clone(), account.label.clone());
-                    acts = acts
-                        .child(icon(format!("login-{}", account.id), IconName::LogIn, if account.signed_in { "Sign in again" } else { "Sign in" }, true)
-                            .on_click(cx.listener(move |this, _, _, cx| this.sign_in(sid.clone(), slabel.clone(), cx))))
-                        .child(icon(format!("remove-{}", account.id), IconName::Trash, "Remove account", true)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let id = rid.clone();
-                                this.confirm("Remove account", format!("Remove \"{rlabel}\"? Its sign-in is deleted; sessions and settings stay."), "Remove", window, cx, move |this, cx| {
-                                    this.account_call(move || backend_accounts::accounts_remove(id), cx);
-                                });
-                            })));
-                }
-                let (tid, enabled) = (account.id.clone(), account.enabled);
-                acts = acts.child(div().w(px(1.0)).h(px(18.0)).mx_1p5().bg(c.border))
-                    .child(div().id(SharedString::from(format!("enable-{}", account.id))).flex().items_center().gap_1p5().rounded_md().px_1().py_0p5().cursor_pointer()
-                        .text_size(px(11.5)).text_color(if enabled { c.muted } else { c.subtle })
-                        .hover(move |d| d.text_color(c.fg))
-                        .tooltip(move |window, cx| Tooltip::new(if enabled { "Used when the ones above run out" } else { "Skipped when switching accounts" }).build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = tid.clone();
-                            this.account_call(move || backend_accounts::accounts_update(id, None, Some(!enabled)), cx);
+                    div().size(px(24.0)).into_any_element()
+                };
+                let more = {
+                    let (acc, ids, provider, machines, linked) = (account.clone(), ids.clone(), provider.to_string(), machines.clone(), links.iter().map(|l| l.peer.clone()).collect::<Vec<_>>());
+                    let last = i + 1 >= list.len();
+                    icon_btn(format!("more-{}", account.id), IconName::Ellipsis, "More")
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            use super::menu::MenuItem;
+                            let mut items = Vec::new();
+                            let (a, ids2, p2) = (acc.clone(), ids.clone(), provider.clone());
+                            items.push(MenuItem::run("Use later", move |this: &mut Self, _, cx| this.move_account(&p2, &ids2, &a.id, 1, cx)).disabled(last));
+                            let a = acc.clone();
+                            items.push(MenuItem::run("Rename", move |this: &mut Self, window, cx| this.start_account_rename(&a, window, cx)));
+                            if !is_default(&acc.id) {
+                                let (sid, slabel) = (acc.id.clone(), acc.label.clone());
+                                items.push(MenuItem::run(if acc.signed_in { "Sign in again" } else { "Sign in" }, move |this: &mut Self, _, cx| this.sign_in(sid.clone(), slabel.clone(), cx)));
+                            }
+                            // Push this sign-in to a paired machine (a server, usually).
+                            if acc.signed_in && !machines.is_empty() {
+                                items.push(MenuItem::Separator);
+                                for (peer, name) in &machines {
+                                    let (peer, id) = (peer.clone(), acc.id.clone());
+                                    let label = if linked.contains(&peer) { format!("Push to {name} again") } else { format!("Sign in on {name}") };
+                                    items.push(MenuItem::run(label, move |this: &mut Self, _, cx| this.push_account(&id, &peer, cx)));
+                                }
+                            }
+                            if !is_default(&acc.id) {
+                                let (rid, rlabel) = (acc.id.clone(), acc.label.clone());
+                                items.push(MenuItem::Separator);
+                                items.push(MenuItem::run("Remove account…", move |this: &mut Self, window, cx| {
+                                    let id = rid.clone();
+                                    this.confirm("Remove account", format!("Remove \"{rlabel}\"? Its sign-in is deleted; sessions and settings stay."), "Remove", window, cx, move |this, cx| {
+                                        this.account_call(move || backend_accounts::accounts_remove(id), cx);
+                                    });
+                                }).danger());
+                            }
+                            this.open_menu(e.position, Some(acc.label.clone()), items, cx);
                         }))
-                        .child(mini_switch(c, enabled))
-                        .child("In rotation"));
+                };
+                let (tid, enabled) = (account.id.clone(), account.enabled);
+                let rotation = div().id(SharedString::from(format!("enable-{}", account.id))).cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(if enabled { "In rotation: used when the ones above run out" } else { "Out of rotation: skipped when switching accounts" }).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = tid.clone();
+                        this.account_call(move || backend_accounts::accounts_update(id, None, Some(!enabled)), cx);
+                    }))
+                    .child(mini_switch(c, enabled));
                 rows = rows.child(
-                    div().flex().items_center().gap_3().px_3p5().min_h(px(60.0)).py_2()
-                        .when(i > 0, |d| d.border_t_1().border_color(c.border))
-                        .when(!account.enabled, |d| d.bg(alpha(c.app, 0.35)))
-                        .child(div().size(px(22.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(num_color, 0.14)).font_family(mono.clone()).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(num_color).child(num))
-                        .child(div().w(px(160.0)).flex_shrink_0().min_w_0().flex().flex_col().items_start().gap_1().child(name_line).child(location))
+                    div().flex().items_center().gap(SP_6).min_h(px(62.0)).py(SP_4).border_b_1().border_color(c.border)
+                        .when(!account.enabled, |d| d.opacity(0.6))
+                        .child(num)
+                        .child(who)
                         .child(div().flex_1().min_w_0().child(usage))
-                        .child(acts),
+                        .child(div().flex_shrink_0().flex().items_center().gap(SP_2).pl(SP_4).child(up).child(more).child(div().w(SP_3)).child(rotation)),
                 );
             }
             if list.is_empty() {
-                rows = rows.child(div().px_3p5().py_3().text_size(T_SM).text_color(c.subtle).child("No accounts yet. Add one to sign in with another login."));
+                rows = rows.child(div().py(SP_5).text_size(T_SM).text_color(c.subtle).child("No accounts yet. Add one to sign in with another login."));
             } else {
                 let footer = if ready.is_empty() {
                     div().text_color(c.warning).child("No account has usage left — agents wait for the first reset.")
@@ -722,31 +715,52 @@ impl Root {
                     let rest = if ready.len() > 1 { format!(", then {}", ready[1..].join(", ")) } else { String::new() };
                     div().flex().gap_1().child("Now using").child(div().font_weight(FontWeight::MEDIUM).text_color(c.muted).child(ready[0].clone())).child(rest)
                 };
-                rows = rows.child(div().flex().items_center().gap_2().px_3p5().py_2().border_t_1().border_color(c.border).bg(alpha(c.app, 0.35)).text_size(px(11.5)).text_color(c.subtle)
-                    .child(Icon::new(IconName::CornerDownRight).size(px(12.0)))
+                rows = rows.child(div().flex().items_center().gap(SP_3).pt(SP_5).text_size(T_XS).text_color(c.subtle)
+                    .child(Icon::new(IconName::CornerDownRight).size(ICON_XS))
                     .child(footer));
             }
             let add_provider = provider.to_string();
-            let head = div().flex().items_center().gap_2().px_0p5()
-                .child(agent_mark(c, provider, 24.0))
-                .child(div().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(name))
-                .child(div().text_size(T_SM).text_color(c.subtle).child(format!("{} account{} · {} ready", list.len(), if list.len() == 1 { "" } else { "s" }, ready.len())))
-                .child(div().flex_1())
-                .when(pi == 0, |d| d.child(btn(c, "accounts-refresh", Some(IconName::RefreshCw), "Refresh usage", Btn::Ghost, true).on_click(cx.listener(|this, _, _, cx| {
+            let hint = if list.len() == 1 && ready.is_empty() && list.iter().all(|a| !a.signed_in) {
+                "1 account · not signed in".to_string()
+            } else {
+                format!("{} account{} · {} ready", list.len(), if list.len() == 1 { "" } else { "s" }, ready.len())
+            };
+            let right = div().flex().items_center().gap(SP_3)
+                .when(pi == 0, |d| d.child(button(c, "accounts-refresh", Look::Ghost).child(Icon::new(IconName::RefreshCw).size(ICON_XS)).child("Refresh usage").on_click(cx.listener(|this, _, _, cx| {
                     this.refresh_usage_manual(cx);
                 }))))
-                .child(btn(c, SharedString::from(format!("add-{provider}")), Some(IconName::Plus), if adding { "Adding…" } else { "Add account" }, Btn::Plain, !adding)
-                    .on_click(cx.listener(move |this, _, _, cx| this.add_account(add_provider.clone(), cx))));
-            page = page.child(div().flex().flex_col().gap_2p5().child(head).child(rows));
+                .child(button(c, SharedString::from(format!("add-{provider}")), Look::Line).when(adding, |d| d.opacity(0.5)).child(Icon::new(IconName::Plus).size(ICON_XS)).child(if adding { "Adding…" } else { "Add account" })
+                    .when(!adding, |d| d.on_click(cx.listener(move |this, _, _, cx| this.add_account(add_provider.clone(), cx)))));
+            let lead = div().size(px(18.0)).flex().items_center().justify_center().child(crate::ui::code_pickers::mark(c, provider, 15.0, 1.0));
+            page = page.child(sect(c, &name).lead(lead).hint(hint).right(right).child(rows));
+        }
+        // Paired machines: what's signed in where.
+        if let Some(machines) = self.machines_section(c, cx) {
+            page = page.child(machines);
         }
         page
     }
 
+    /// Moves an account `by` places in its provider's order.
+    fn move_account(&mut self, provider: &str, ids: &[String], id: &str, by: isize, cx: &mut Context<Self>) {
+        let mut next = ids.to_vec();
+        let Some(from) = next.iter().position(|x| x == id) else { return };
+        let to = from as isize + by;
+        if to < 0 || to as usize >= next.len() {
+            return;
+        }
+        next.remove(from);
+        next.insert(to as usize, id.to_string());
+        let provider = provider.to_string();
+        self.account_call(move || backend_accounts::accounts_reorder(provider, next), cx);
+    }
+
     /// Settings → Accounts → Other machines: each paired machine, how many of the sign-ins here
     /// it has (kept in step), and a button that sends it all of them.
-    fn machines_section(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<Div> {
-        use super::settings_kit::{icon_tile, panel};
-        use super::settings_more::{Btn, btn};
+    fn machines_section(&mut self, c: Colors, cx: &mut Context<Self>) -> Option<super::settings_kit::Sect> {
+        use super::settings_kit::{badge, orow, plain_icon, rows, sect};
+        use crate::theme::{ICON_XS, SP_3};
+        use crate::ui::kit::{Look, button};
         let connect = crate::connect::get()?;
         // (id, name, server, online)
         let peers: Vec<(String, String, bool, bool)> = connect.peers().into_iter().map(|p| {
@@ -758,8 +772,8 @@ impl Root {
         }
         let links = winfer_core::accounts_sync::links();
         let signed_in: Vec<&Account> = self.usage.accounts.iter().filter(|a| a.signed_in).collect();
-        let mut rows = panel(c).overflow_hidden();
-        for (i, (peer_id, peer_name, server, up)) in peers.into_iter().enumerate() {
+        let mut list = rows(c);
+        for (peer_id, peer_name, server, up) in peers {
             let sending = self.push_in_flight(&peer_id);
             let mine: Vec<&winfer_core::accounts_sync::Link> = links.iter().filter(|l| l.peer == peer_id).collect();
             // What can go there: signed in here and not a copy that machine sent us.
@@ -773,45 +787,36 @@ impl Root {
             } else if out_there > 0 {
                 (format!("Signed out of {out_there} there · sync again to fix"), c.warning, Some(IconName::TriangleAlert))
             } else if synced == 0 {
-                ("No sign-ins from here yet".to_string(), c.subtle, None)
+                ("No sign-ins from here yet".to_string(), c.muted, None)
             } else if synced >= total {
-                (format!("All {synced} sign-in{} kept in step", if synced == 1 { "" } else { "s" }), c.success, Some(IconName::CircleCheck))
+                (format!("All {synced} sign-in{} kept in step", if synced == 1 { "" } else { "s" }), c.muted, Some(IconName::CircleCheck))
             } else {
                 (format!("{synced} of {total} sign-ins kept in step"), c.muted, Some(IconName::RefreshCw))
             };
             let done = up && synced >= total && total > 0 && out_there == 0;
-            let (label, kind, bicon) = if sending || !up {
-                (if sending { "Sending…".to_string() } else { "Sync".to_string() }, Btn::Plain, if up { None } else { Some(IconName::Upload) })
+            let (label, look) = if sending || !up {
+                (if sending { "Sending…".to_string() } else { format!("Sync {total} sign-in{}", if total == 1 { "" } else { "s" }) }, Look::Line)
             } else if done {
-                ("Sync again".to_string(), Btn::Ghost, Some(IconName::RefreshCw))
+                ("Sync again".to_string(), Look::Line)
             } else {
-                (format!("Sync {total} sign-in{}", if total == 1 { "" } else { "s" }), Btn::Primary, Some(IconName::Upload))
+                (format!("Sync {total} sign-in{}", if total == 1 { "" } else { "s" }), Look::Primary)
             };
             let enabled = up && !sending && total > 0;
             let pid = peer_id.clone();
-            rows = rows.child(
-                div().flex().items_center().gap_3().px_3p5().min_h(px(56.0)).py_2()
-                    .when(i > 0, |d| d.border_t_1().border_color(c.border))
-                    .child(icon_tile(if up { c.accent } else { c.subtle }, if server { IconName::Server } else { IconName::Monitor }, 28.0))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                        .child(div().flex().items_center().gap_1p5().min_w_0()
-                            .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(if up { c.fg } else { c.muted }).child(peer_name))
-                            .child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(if server { "server" } else { "desktop" })))
-                        .child(div().flex().items_center().gap_1().text_size(px(11.5)).text_color(color)
-                            .when_some(icon, |d, i| d.child(Icon::new(i).size(px(11.0))))
-                            .child(status)))
-                    .child(btn(c, SharedString::from(format!("sync-signins-{peer_id}")), bicon, label, kind, enabled)
-                        .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| this.push_accounts(None, &pid, None, cx))))),
-            );
+            let sync = button(c, SharedString::from(format!("sync-signins-{peer_id}")), look).child(label)
+                .when(!enabled, |d| d.opacity(0.45).cursor_default())
+                .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| this.push_accounts(None, &pid, None, cx))));
+            let sub = div().flex().items_center().gap(SP_3).text_color(color).when_some(icon, |d, i| d.child(Icon::new(i).size(ICON_XS))).child(status);
+            list = list.child(orow(c, Some(plain_icon(c.muted, if server { IconName::Server } else { IconName::Laptop }).into_any_element()), peer_name, None)
+                .when(server, |r| r.badge(badge(c.muted, "Server")))
+                .sub_el(sub)
+                .dim(!up)
+                .right(sync));
         }
-        rows = rows.child(div().flex().items_center().gap_2().px_3p5().py_2().border_t_1().border_color(c.border).bg(super::settings_kit::alpha(c.app, 0.35)).text_size(px(11.5)).text_color(c.subtle)
-            .child(Icon::new(IconName::Lock).size(px(12.0)))
-            .child("Sent end-to-end encrypted. The machine can use these sign-ins, so only sync to machines you trust."));
-        let head = div().flex().items_center().gap_2().px_0p5()
-            .child(icon_tile(c.accent, IconName::Upload, 24.0))
-            .child(div().text_size(T_MD).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Other machines"))
-            .child(div().text_size(T_SM).text_color(c.subtle).child("Sign them in with your accounts here; refreshes flow both ways"));
-        Some(div().flex().flex_col().gap_2p5().child(head).child(rows))
+        let foot = div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(c.subtle)
+            .child(Icon::new(IconName::Lock).size(ICON_XS))
+            .child("Sent end-to-end encrypted. The machine can use these sign-ins, so only sync to machines you trust.");
+        Some(sect(c, "Other machines").hint("Sign them in with your accounts here; refreshes flow both ways.").child(list).child(foot))
     }
 
     pub(super) fn refresh_all_usage(&mut self, cx: &mut Context<Self>) {

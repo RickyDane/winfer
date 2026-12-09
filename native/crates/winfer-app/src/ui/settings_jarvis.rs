@@ -2,8 +2,8 @@
 //! plus the user's, kept by the desktop helper and changed only from here), the helper's
 //! permissions with the System Settings pane for each, the known limits, and the action log.
 
-use crate::theme::{T_MD, T_SM};
-use super::settings_kit::{badge, banner, panel, section};
+use crate::theme::T_SM;
+use super::settings_kit::{badge, banner, empty_full, field, orow, page_col, panel, plain_icon, sect, srow};
 use super::settings_more::{Btn, btn};
 use super::*;
 use gpui_kit::component::input::{Input, InputState};
@@ -31,11 +31,11 @@ pub(super) struct JarvisPage {
 const LOG_ROWS: usize = 40;
 
 fn row(c: Colors, label: impl Into<SharedString>, hint: Option<String>, control: impl IntoElement) -> Div {
-    div().flex().items_center().gap_4().px_4().py(px(10.0))
-        .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-            .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(label.into()))
-            .when_some(hint, |d, h| d.child(div().text_size(T_SM).text_color(c.subtle).whitespace_normal().child(h))))
-        .child(div().flex_shrink_0().flex().items_center().gap_2().child(control))
+    let r = srow(c, label).control(control);
+    match hint {
+        Some(h) => r.desc(h).into_element(),
+        None => r.into_element(),
+    }
 }
 
 fn access_badge(c: Colors, a: Option<Access>) -> Div {
@@ -207,7 +207,7 @@ impl Root {
         let (label_in, value_in) = p.inputs.clone().expect("inputs");
 
         // ── Never touch ──
-        let mut list = panel(c).overflow_hidden();
+        let mut list = panel(c);
         for (i, e) in p.entries.iter().enumerate() {
             let default = NeverTouchList::is_default(&e.id);
             let (id, label) = (e.id.clone(), e.label.clone());
@@ -222,17 +222,20 @@ impl Root {
                 }
             }));
             let hint = format!("{}{}", what_it_holds(e), if default { " · default" } else { "" });
-            list = list.child(row(c, e.label.clone(), Some(hint), remove).when(i > 0, |d| d.border_t_1().border_color(c.border)));
+            let icon = if e.label.contains('.') || hint.contains("site") { IconName::Globe } else { IconName::Lock };
+            list = list.child(orow(c, Some(plain_icon(c.muted, icon).into_any_element()), e.label.clone(), Some(hint.into())).right(remove));
         }
         for (i, e) in p.removed.iter().enumerate() {
             let id = e.id.clone();
             let restore = btn(c, ("jarvis-restore", i), Some(IconName::RotateCcw), "Restore", Btn::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.jarvis_list_change(UiRequest::RestoreDefault { id: id.clone() }, cx)));
-            list = list.child(row(c, format!("{} (removed)", e.label), Some(what_it_holds(e)), restore).border_t_1().border_color(c.border));
+            list = list.child(orow(c, Some(plain_icon(c.subtle, IconName::Lock).into_any_element()), e.label.clone(), Some(what_it_holds(e).into())).badge(badge(c.muted, "removed")).dim(true).right(restore));
         }
         let can_edit = info.present;
-        let add = div().flex().flex_col().gap_2().px_4().py(px(10.0)).border_t_1().border_color(c.border)
-            .child(div().flex().gap_2().child(div().w(px(180.0)).child(Input::new(&label_in))).child(div().flex_1().child(Input::new(&value_in))))
-            .child(div().flex().gap_2().justify_end()
+        let add = div().flex().items_center().gap_2().py(px(10.0))
+            .child(plain_icon(c.muted, IconName::Plus))
+            .child(field(c, 170.0).child(Input::new(&label_in).appearance(false).text_size(T_SM)))
+            .child(field(c, 200.0).flex_1().child(Input::new(&value_in).appearance(false).text_size(T_SM)))
+            .child(div().flex().gap_2()
                 .child(btn(c, "jarvis-add-app", Some(IconName::Plus), "Add app", Btn::Plain, can_edit).when(can_edit, |b| b.on_click(cx.listener(|this, _, _, cx| this.jarvis_add(false, cx)))))
                 .child(btn(c, "jarvis-add-site", Some(IconName::Plus), "Add website", Btn::Plain, can_edit).when(can_edit, |b| b.on_click(cx.listener(|this, _, _, cx| this.jarvis_add(true, cx))))));
         let list = list.child(add);
@@ -240,7 +243,7 @@ impl Root {
         // ── Permissions ──
         let status = info.status.clone();
         let access = |perm: Permission| status.as_ref().and_then(|s| s.permissions.iter().find(|(p, _)| *p == perm).map(|(_, a)| *a));
-        let mut perms = panel(c).overflow_hidden();
+        let mut perms = panel(c);
         let helper_line = if !info.present {
             "This build has no desktop helper (bundle the app with scripts/bundle-macos.sh, or build winfer-desktop-helper next to it).".to_string()
         } else if !info.running {
@@ -292,7 +295,7 @@ impl Root {
                     .detach();
                 }))))
                 .child(btn(c, ("jarvis-open", i), Some(IconName::ExternalLink), "System Settings", Btn::Ghost, true).on_click(move |_, _, _| open_system_settings(perm.settings_url())));
-            perms = perms.child(row(c, perm.label(), Some(hint.into()), controls).border_t_1().border_color(c.border));
+            perms = perms.child(row(c, perm.label(), Some(hint.into()), controls));
         }
 
         // ── Log ──
@@ -300,15 +303,15 @@ impl Root {
         log.extend(p.helper_log.iter().cloned());
         log.sort_by_key(|e| std::cmp::Reverse(e.at_ms));
         log.truncate(LOG_ROWS);
-        let mut log_panel = panel(c).overflow_hidden();
+        let mut log_panel = panel(c);
         if log.is_empty() {
-            log_panel = log_panel.child(div().px_4().py(px(10.0)).text_size(T_SM).text_color(c.subtle).child("Nothing yet. What Jarvis does in desktop mode, and what it was refused, shows here."));
+            log_panel = log_panel.child(empty_full(c, IconName::ListChecks, Some("Nothing yet".into()), "What Jarvis does in desktop mode, and what it was refused, shows here.", None));
         }
-        for (i, e) in log.iter().enumerate() {
+        for e in &log {
             let place = if e.place.is_empty() { String::new() } else { format!(" · {}", e.place) };
             let why = e.intent.as_ref().map(|w| format!(" · why: {w}")).unwrap_or_default();
             log_panel = log_panel.child(
-                div().flex().gap_3().px_4().py(px(7.0)).text_size(T_SM).when(i > 0, |d| d.border_t_1().border_color(c.border))
+                div().flex().gap_3().py(px(7.0)).text_size(T_SM)
                     .child(div().w(px(70.0)).flex_shrink_0().text_color(c.subtle).child(super::dialogs::relative_time(e.at_ms as f64)))
                     .child(div().flex_1().min_w_0().text_color(c.fg).whitespace_normal().child(format!("{} — {}{place}{why}", e.tool, e.what)))
                     .child(div().flex_shrink_0().text_color(c.muted).child(decision_text(&e.decision))),
@@ -328,25 +331,20 @@ impl Root {
         };
         let pause = self.pause_on_input(cx);
         let pause_toggle = self.toggle("jarvis-pause-on-input", pause, c, cx, move |this, cx| this.set_pause_on_input(!pause, cx));
-        let acting = panel(c).overflow_hidden()
+        let acting = panel(c)
             .child(row(c, "Act without asking", Some("Actions (browser use, sending, buying, merging, deleting files) run without a card or a spoken yes. It still never touches the apps and sites below.".into()), auto_toggle))
-            .child(row(c, "Pause when I use mouse or keyboard", Some("Jarvis waits about 3 s after your own input before it goes on. Off: it keeps going while you work; Esc or Stop still ends it.".into()), pause_toggle).border_t_1().border_color(c.border));
-        div().flex().flex_col().gap_4()
-            .children(error)
-            .children(tampered)
+            .child(row(c, "Pause when I use mouse or keyboard", Some("Jarvis waits about 3 s after your own input before it goes on. Off: it keeps going while you work; Esc or Stop still ends it.".into()), pause_toggle));
+        let limits = panel(c)
+            .child(row(c, "Home's own shell", Some("Home's orchestrator keeps a free shell for the text chat. The yes-rule and the never-touch list apply to desktop mode and computer control; commands it runs in its own shell aren't checked. This is a known risk.".into()), div()))
+            .child(row(c, "Remote desktops and VMs", Some("What shows inside a remote desktop, screen sharing or VM window isn't recognized, so the list can't block it there.".into()), div()))
+            .child(row(c, "Agents with their own shell", Some("Task agents in panes are outside these rules; agents you give wide system rights (e.g. Full Disk Access) can reach what the helper protects.".into()), div()));
+        page_col()
+            .when(error.is_some() || tampered.is_some(), |d| d.child(div().mt(super::settings_kit::SECTION_GAP).flex().flex_col().gap_2().children(error).children(tampered)))
             .child(watching)
-            .child(section(c, "Acting", Some("how Jarvis operates other apps".into())))
-            .child(acting)
-            .child(section(c, "Never touch", Some("apps and sites Jarvis never operates, also not with your yes".into())))
-            .child(list)
-            .child(section(c, "Permissions", Some("held by the desktop helper, not by winfer".into())))
-            .child(perms)
-            .child(section(c, "Limits", None))
-            .child(panel(c).overflow_hidden()
-                .child(row(c, "Home's own shell", Some("Home's orchestrator keeps a free shell for the text chat. The yes-rule and the never-touch list apply to desktop mode and computer control; commands it runs in its own shell aren't checked. This is a known risk.".into()), div()))
-                .child(row(c, "Remote desktops and VMs", Some("What shows inside a remote desktop, screen sharing or VM window isn't recognized, so the list can't block it there.".into()), div()).border_t_1().border_color(c.border))
-                .child(row(c, "Agents with their own shell", Some("Task agents in panes are outside these rules; agents you give wide system rights (e.g. Full Disk Access) can reach what the helper protects.".into()), div()).border_t_1().border_color(c.border)))
-            .child(section(c, "Action log", Some("newest first".into())))
-            .child(log_panel)
+            .child(sect(c, "Acting").hint("How Jarvis operates other apps.").child(acting))
+            .child(sect(c, "Never touch").hint("Apps and sites Jarvis never operates, also not with your yes.").child(list))
+            .child(sect(c, "Permissions").hint("Held by the desktop helper, not by winfer.").child(perms))
+            .child(sect(c, "Limits").child(limits))
+            .child(sect(c, "Action log").hint("Newest first.").child(log_panel))
     }
 }
