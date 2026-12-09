@@ -315,6 +315,12 @@ pub(super) struct ThreadUi {
     pub pending_code_focus: Option<String>,
     /// Last non-overview view (`Home` or `Workspace`) so `ViewTarget::Toggle` returns cleanly.
     pub prev_non_overview: Option<View>,
+    /// Sessions asked for where no window was at hand (after a worktree was made): opened on
+    /// the next frame through `open_session`.
+    pub pending_sessions: Vec<(String, crate::model::AddPane)>,
+    /// Development aid (`WINFER_NATIVE_LAYER=keys:…`): shortcut ids to run once agents are detected.
+    #[cfg(debug_assertions)]
+    pub dev_keys: Vec<String>,
     /// Deferred setup-cancel confirmation triggered from a view without a `&mut Window` (e.g. `TerminalView`).
     pub pending_setup_cancel: Option<String>,
 }

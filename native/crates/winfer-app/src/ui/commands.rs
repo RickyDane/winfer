@@ -813,16 +813,10 @@ impl Root {
         match cmd {
             C::Spawn { provider, count, prompt, worktree, model } => {
                 let provider = provider.unwrap_or_else(|| self.state.read(cx).default_provider_id());
-                let count = count.max(1);
-                self.update_state(cx, |s| {
-                    for _ in 0..count {
-                        s.add_pane(&provider, AddPane { prompt: prompt.clone(), worktree, model: model.clone(), ..Default::default() });
-                    }
-                    let name = s.provider_name(&provider);
-                    let times = if count > 1 { format!("{count}× ") } else { String::new() };
-                    let ws = s.active_workspace_id.clone();
-                    s.log_activity(&ws, format!("Opened {times}{name}"), Some(provider.clone()));
-                });
+                // Thread-first: chats start as threads, shells and terminal agents as panes (`thread_first.rs`).
+                for _ in 0..count.max(1) {
+                    self.open_session(&provider, AddPane { prompt: prompt.clone(), worktree, model: model.clone(), ..Default::default() }, None, window, cx);
+                }
             }
             C::SetModel { target, model } => {
                 let Some(id) = self.resolve_pane(&target, cx) else { return };
@@ -831,20 +825,11 @@ impl Root {
                 }
             }
             C::Split { dir } => {
-                let from = self.resolve_pane(&PaneRef::Focused, cx);
-                let new_id = self.state.update(cx, |s, cx| {
-                    let provider = s.default_provider_id();
-                    let id = s.add_pane(&provider, AddPane { split_from: from.clone(), ..Default::default() });
-                    cx.notify();
-                    id
-                });
-                if from.is_some() {
-                    self.update_state(cx, |s| {
-                        if let Some(w) = s.active_mut() {
-                            w.layout = w.layout.as_ref().map(|l| force_split_dir(l, &new_id, dir));
-                        }
-                    });
-                }
+                // A new session beside the focused tile: from a thread, a new thread next to it.
+                let provider = self.state.read(cx).default_provider_id();
+                let beside = self.focused_tile(cx).map(|tile| super::thread_first::Beside { tile, dir });
+                let ws = self.focused_tile_workspace(cx);
+                self.open_session(&provider, AddPane { workspace_id: ws, ..Default::default() }, beside, window, cx);
             }
             C::Close(target) => {
                 // The shortcut and menus close the focused thread and ask about its worktree;

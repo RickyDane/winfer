@@ -202,7 +202,7 @@ impl Root {
     }
 
     /// Whether WinferCode panes show the chat (Settings → WinferCode), for panes not started yet.
-    fn code_on(&self, cx: &App) -> bool {
+    pub(in crate::ui) fn code_on(&self, cx: &App) -> bool {
         self.state.read(cx).rest.get("codeWeb").and_then(|g| g["web"].as_bool()).unwrap_or(true) || (cfg!(debug_assertions) && std::env::var_os("WINFER_NATIVE_CODE_WEB").is_some())
     }
 

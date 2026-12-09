@@ -1278,11 +1278,11 @@ impl Root {
         let machine = crate::connect::peer_name(peer).unwrap_or_else(|| "the other machine".into());
         match self.start_direct_remote_task(peer, &machine, &ws_name, &chosen_provider, "", None, None, None, super::home::FirstMessage::default(), cx) {
             Ok(task) => {
+                // Thread-first: the new thread shows on the Overview, focused.
+                let tile = super::thread_overview::thread_tile_id(&task.id);
+                self.show_tile_on_overview(&tile, None, cx);
+                self.update_state(cx, |s| s.focus_pane(&tile));
                 self.focused_view = None;
-                if chosen_provider == "winfer" {
-                    self.thread_ui.pending_code_focus = Some(task.id.clone());
-                }
-                self.home_drill(&task.id, Some(None), cx);
             }
             Err(err) => self.toast(err, cx),
         }

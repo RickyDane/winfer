@@ -7,7 +7,7 @@ use super::dialogs::ModelInfo as ProviderModelInfo;
 use super::*;
 use crate::code::names::{backend_of, model_name};
 use crate::code::protocol::Mode;
-use crate::model::{AddPane, AppState};
+use crate::model::AppState;
 use crate::ui::code_view::{pill, tip};
 use super::home::FirstMessage;
 use super::where_picker::{WhereList, WherePick};
@@ -688,46 +688,30 @@ impl Root {
         }
         let model = self.welcome.model.clone();
         let effort = self.welcome.effort.clone().filter(|e| !e.is_empty() && e != "default");
-        let prompt = (!task.is_empty()).then(|| task.clone());
         // Only winfer code sessions can take files with their first message and run in a mode.
         let attachments: Vec<_> = self.welcome.attachments.iter().map(|(a, _)| a.clone()).filter(|_| provider == "winfer").collect();
         let mode = (provider == "winfer").then(|| self.welcome_mode(cx).id().to_string());
         let name = self.state.read(cx).provider_name(&provider);
-        // Anything typed, or another target, starts a new thread of the user's own; an empty box
-        // on the shown workspace just opens the agent there.
-        if prompt.is_some() || shown.is_none() {
-            let place = match &shown {
-                Some((id, ws_name)) => Some((id.clone(), ws_name.clone(), Some(true))),
-                None => {
-                    let mut resolved = None;
-                    self.update_state(cx, |s| resolved = Some(resolve_target(s, &target, Some(true))));
-                    resolved.map(|r| (r.ws_id, r.ws_name, r.worktree))
-                }
-            };
-            if let Some((ws_id, ws_name, worktree)) = place {
-                let first = FirstMessage { attachments: attachments.clone(), mode: mode.clone() };
-                match self.start_direct_light_task(&ws_id, &ws_name, &provider, &task, worktree, model.clone(), effort.clone(), first, cx) {
-                    Ok((started, pane)) => {
-                        self.clear_welcome_draft(window, cx);
-                        if shown.is_none() {
-                            self.focus_new_thread(&started.id, &pane, &provider, window, cx);
-                        } else if self.state.read(cx).pane(&pane).is_some_and(|p| p.headless) {
-                            self.home_drill(&started.id, Some(Some(pane)), cx);
-                        }
-                        return;
-                    }
-                    // The draft stays: nothing was started where the user wanted it.
-                    Err(err) if shown.is_none() => return self.toast(err, cx),
-                    Err(err) => eprintln!("welcome task not started, opening a plain pane: {err}"),
-                }
+        // Thread-first: what's typed (or an empty box) starts a new thread of the user's own.
+        let place = match &shown {
+            Some((id, ws_name)) => Some((id.clone(), ws_name.clone(), Some(true))),
+            None => {
+                let mut resolved = None;
+                self.update_state(cx, |s| resolved = Some(resolve_target(s, &target, Some(true))));
+                resolved.map(|r| (r.ws_id, r.ws_name, r.worktree))
             }
+        };
+        let Some((ws_id, ws_name, worktree)) = place else { return };
+        let first = FirstMessage { attachments, mode };
+        match self.start_direct_light_task(&ws_id, &ws_name, &provider, &task, worktree, model, effort, first, cx) {
+            Ok((started, pane)) => {
+                self.clear_welcome_draft(window, cx);
+                self.update_state(cx, |s| s.log_activity(&ws_id, format!("New thread with {name}"), Some(provider.clone())));
+                self.focus_new_thread(&started.id, &pane, &provider, window, cx);
+            }
+            // The draft stays: nothing was started where the user wanted it.
+            Err(err) => self.toast(err, cx),
         }
-        self.clear_welcome_draft(window, cx);
-        self.update_state(cx, |s| {
-            s.add_pane(&provider, AddPane { prompt, attachments, model, effort, mode, ..Default::default() });
-            let ws = s.active_workspace_id.clone();
-            s.log_activity(&ws, format!("Opened {name}"), Some(provider.clone()));
-        });
     }
 
     pub(super) fn render_welcome(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {

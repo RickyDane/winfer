@@ -4,7 +4,7 @@
 
 use crate::theme::{T_MD, T_SM, T_XS};
 use super::super::code_view::{dot_spinner, spinner};
-use super::commands::{Command, PaneRef, force_split_dir};
+use super::commands::{Command, PaneRef};
 use super::home::{HomeTask, TaskMode};
 use super::home_view::machine_chip;
 use super::menu::MenuItem;
@@ -14,7 +14,7 @@ use super::thread_overview::thread_merge_targets;
 use super::threads::ThreadItem;
 use super::*;
 use crate::model::Overlay;
-use crate::model::layout::{SplitDir, insert_dwindle};
+use crate::model::layout::SplitDir;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
 use serde_json::Value;
@@ -554,24 +554,15 @@ impl Root {
         });
     }
 
-    /// Splits a new local pane right next to an Overview thread tile without leaving Overview.
-    fn split_from_thread_tile(&mut self, tile_id: &str, workspace_id: Option<&str>, dir: SplitDir, cx: &mut Context<Self>) {
-        let tile = tile_id.to_string();
-        let target_ws = workspace_id.map(str::to_string);
-        self.state.update(cx, |s, cx| {
-            let ws_id = target_ws
-                .filter(|wid| s.workspaces.iter().any(|w| w.id == *wid && w.is_user_workspace()))
-                .unwrap_or_else(|| s.active_workspace_id.clone());
-            let provider = s.default_provider_id();
-            let new_id = s.add_pane(&provider, crate::model::AddPane { workspace_id: Some(ws_id), ..Default::default() });
-            // Insert directly next to the thread tile in Overview so the split lands right beside it.
-            let next_layout = insert_dwindle(s.overview.layout.as_ref(), &new_id, Some(&tile));
-            s.overview.layout = Some(force_split_dir(&next_layout, &new_id, dir));
-            s.overview.zoomed_pane_id = None;
-            s.focus_pane(&new_id);
-            cx.notify();
-        });
-        self.focused_view = None;
+    /// A new session right next to an Overview thread tile (a chat: a new thread beside it).
+    fn split_from_thread_tile(&mut self, tile_id: &str, workspace_id: Option<&str>, dir: SplitDir, window: &mut Window, cx: &mut Context<Self>) {
+        let (ws_id, provider) = {
+            let s = self.state.read(cx);
+            let ws = workspace_id.filter(|wid| s.workspaces.iter().any(|w| w.id == *wid && w.is_user_workspace())).map(str::to_string);
+            (ws, s.default_provider_id())
+        };
+        let beside = super::thread_first::Beside { tile: tile_id.to_string(), dir };
+        self.open_session(&provider, crate::model::AddPane { workspace_id: ws_id, ..Default::default() }, Some(beside), window, cx);
     }
 
     /// The "…" menu's actions for a normal pane.
@@ -713,8 +704,8 @@ impl Root {
         if caps.can_split {
             let split_tile = tile_id.to_string();
             let split_ws = workspace_id.map(str::to_string);
-            items.push(MenuItem::run("Split right", move |this, _, cx| {
-                this.split_from_thread_tile(&split_tile, split_ws.as_deref(), SplitDir::Row, cx);
+            items.push(MenuItem::run("Split right", move |this, window, cx| {
+                this.split_from_thread_tile(&split_tile, split_ws.as_deref(), SplitDir::Row, window, cx);
             }));
         }
         if caps.can_note && let Some(p) = active_pane {
@@ -1429,9 +1420,9 @@ impl Root {
                     let split_tile = id.clone();
                     v.push(
                         button(format!("split-{id}"), IconName::Plus, format!("Split right{split_keys}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.split_from_thread_tile(&split_tile, ws_id.as_deref(), SplitDir::Row, cx);
+                                this.split_from_thread_tile(&split_tile, ws_id.as_deref(), SplitDir::Row, window, cx);
                             }))
                             .into_any_element(),
                     );

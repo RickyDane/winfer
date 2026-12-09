@@ -56,6 +56,8 @@ pub(crate) mod usage;
 mod new_menu;
 #[path = "new_thread.rs"]
 mod new_thread;
+#[path = "thread_first.rs"]
+mod thread_first;
 #[path = "where_picker.rs"]
 mod where_picker;
 #[path = "pane_note.rs"]
@@ -1112,12 +1114,10 @@ impl Root {
         self.thread_ui.tile_code_views.remove(id);
     }
 
-    fn add_pane(&mut self, provider: Option<String>, opts: AddPane, cx: &mut Context<Self>) {
-        self.state.update(cx, |s, cx| {
-            let provider = provider.unwrap_or_else(|| s.default_provider_id());
-            s.add_pane(&provider, opts);
-            cx.notify();
-        });
+    /// A new session of `provider` (default: the default agent): a thread for a chat, a pane for a terminal.
+    fn add_pane(&mut self, provider: Option<String>, opts: AddPane, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = provider.unwrap_or_else(|| self.state.read(cx).default_provider_id());
+        self.open_session(&provider, opts, None, window, cx);
     }
 
     /// Runs what the user chose in an actionable notification.
@@ -2158,8 +2158,10 @@ impl Render for Root {
             self.group_demo(window, cx);
             match std::env::var("WINFER_NATIVE_LAYER").as_deref() {
                 Ok("palette") => self.execute(Command::Palette(None), window, cx),
-                // `new-thread[:query]`: the New thread dialog as Mod+Shift+N opens it, its "Where"
-                // search typed in.
+                // `keys:<binding id>,…`: runs those shortcuts' commands in order once the agents
+                // are detected (`enter` confirms the New pane dialog), e.g.
+                // `keys:new-pane-default-agent,enter,split-down`.
+                Ok(v) if v.starts_with("keys:") => self.thread_ui.dev_keys = v["keys:".len()..].split(',').filter(|k| !k.is_empty()).map(str::to_string).collect(),
                 Ok(v) if v.starts_with("new-thread") => {
                     let cmd = commands::BINDINGS.iter().find(|b| b.id == "new-thread-in-this-project").and_then(|b| b.run(self.state.read(cx)));
                     if let Some(cmd) = cmd {
@@ -2313,6 +2315,24 @@ impl Render for Root {
         self.sync_plugins(window, cx);
         self.sync_search(window, cx);
         self.sync_branch_dialog(window, cx);
+        #[cfg(debug_assertions)]
+        if !self.thread_ui.dev_keys.is_empty() && self.state.read(cx).providers.iter().any(|p| p.installed && p.id != "shell") {
+            for key in std::mem::take(&mut self.thread_ui.dev_keys) {
+                if key == "enter" {
+                    self.sync_dialogs(window, cx);
+                    self.confirm_new_pane(false, window, cx);
+                    continue;
+                }
+                let cmd = commands::BINDINGS.iter().find(|b| b.id == key).and_then(|b| b.run(self.state.read(cx)));
+                match cmd {
+                    Some(cmd) => self.execute(cmd, window, cx),
+                    None => eprintln!("WINFER_NATIVE_LAYER keys: no shortcut “{key}”"),
+                }
+            }
+        }
+        for (provider, opts) in std::mem::take(&mut self.thread_ui.pending_sessions) {
+            self.open_session(&provider, opts, None, window, cx);
+        }
         if let Some(pane_id) = self.thread_ui.pending_setup_cancel.take() {
             self.handle_setup_action(crate::ui::setup_view::SetupActionEvent::Cancel(pane_id), window, cx);
         }
@@ -2320,6 +2340,8 @@ impl Render for Root {
         self.sync_focus(window, cx);
         self.leave_closed_thread(cx);
         self.load_home(cx);
+        // Thread-first: a chat pane is always a thread (older saves, any path that made one bare).
+        self.adopt_bare_chat_panes(cx);
         let threads = self.threads(cx);
         if self.state.read(cx).view() == View::Overview {
             self.sync_thread_overview(&threads, cx);

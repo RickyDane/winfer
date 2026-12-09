@@ -2811,6 +2811,72 @@ impl Root {
         Ok((task, pane))
     }
 
+    /// [`Self::start_direct_light_task`] for a session asked for with its own pane options (⌘T,
+    /// a split, the New pane dialog's branch or worktree, voice, plugins): the pane starts as
+    /// given, but headless, as a new thread of the user's own. Returns the task and its pane.
+    pub(super) fn start_direct_thread_with(&mut self, provider: &str, mut opts: AddPane, cx: &mut Context<Self>) -> Result<(HomeTask, String), String> {
+        self.load_home(cx);
+        let (ws_id, ws_name, headless) = {
+            let s = self.state.read(cx);
+            if !s.providers.iter().any(|p| p.id == provider && p.installed) {
+                let available: Vec<&str> = s.providers.iter().filter(|p| p.installed).map(|p| p.id.as_str()).collect();
+                return Err(format!("Unknown or uninstalled provider “{provider}”. Available: {}.", available.join(", ")));
+            }
+            let wanted = opts.workspace_id.clone().unwrap_or_else(|| s.active_workspace_id.clone());
+            let ws = s.workspaces.iter().find(|w| w.id == wanted).map(|w| (w.id.clone(), w.name.clone()));
+            let (id, name) = ws.unwrap_or_default();
+            (id, name, !s.open_sub_threads_as_panes())
+        };
+        // Nothing open yet: the thread runs in No project, like one from the welcome screen.
+        let (ws_id, ws_name) = if ws_id.is_empty() {
+            let mut resolved = None;
+            self.update_state(cx, |s| resolved = Some(super::new_thread::resolve_target(s, &super::new_thread::TargetChoice::NoProject, Some(false))));
+            let r = resolved.expect("resolved above");
+            opts.worktree = r.worktree;
+            (r.ws_id, r.ws_name)
+        } else {
+            (ws_id, ws_name)
+        };
+        let prompt = opts.prompt.clone().unwrap_or_default();
+        let number = free_number(&self.home.tasks);
+        let mut task = HomeTask {
+            id: new_task_id(number),
+            number,
+            goal: goal_from_prompt(&prompt),
+            agent: Some(provider.to_string()),
+            model: opts.model.clone(),
+            effort: opts.effort.clone(),
+            workspace: ws_name,
+            workspace_id: Some(ws_id.clone()),
+            mode: TaskMode::Light,
+            stage: Stage::Running,
+            created: now_secs(),
+            updated: now_secs(),
+            managed_by_home: Some(false),
+            ..Default::default()
+        };
+        if opts.task_goal.is_none() && !task.goal.trim().is_empty() {
+            opts.task_goal = Some(task.goal.clone());
+        }
+        opts.workspace_id = Some(ws_id.clone());
+        opts.headless = headless;
+        opts.split_from = None;
+        let pane = self.state.update(cx, |s, cx| {
+            let id = s.add_pane(provider, opts);
+            cx.notify();
+            id
+        });
+        let s = self.state.read(cx);
+        if headless || ws_id != s.active_workspace_id || s.view() != View::Workspace {
+            self.start_detached(&pane, cx);
+        }
+        task.panes.push(pane.clone());
+        self.note_direct_pane(&pane);
+        self.add_task(task.clone(), cx);
+        crate::telemetry::home_task_started("light", Some(provider), task.model.as_deref());
+        Ok((task, pane))
+    }
+
     /// A new remote Home task started directly from Welcome, New Thread, or remote workspace `+`
     /// on a paired machine: honors the user's selected provider, model, effort, worktree, and plain
     /// prompt (never forces `"role": "task"`, orchestrator model, or `fork_brief` wrapping).
@@ -2906,7 +2972,7 @@ impl Root {
         self.task(id).map(|t| t.goal.clone())
     }
 
-    fn add_task(&mut self, task: HomeTask, cx: &mut Context<Self>) {
+    pub(super) fn add_task(&mut self, task: HomeTask, cx: &mut Context<Self>) {
         self.load_home(cx);
         self.home.poked.insert(task.id.clone(), Instant::now());
         self.home.tasks.push(task);
