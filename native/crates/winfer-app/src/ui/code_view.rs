@@ -526,13 +526,15 @@ fn turn_row(env: &Env, key: &str, ms: Option<u64>, steps: usize) -> AnyElement {
     let (view, k) = (env.view.clone(), key.to_string());
     let selector = key.to_string();
     let pad = if env.compact { 1.5 } else { 3.0 };
+    let group = SharedString::from(format!("grp-{key}"));
     let head = div()
         .id(SharedString::from(key.to_string()))
+        .group(group.clone())
         .debug_selector(move || selector.clone())
         .flex()
         .items_center()
-        .gap(SP_3)
-        .h(px(26.0))
+        .gap(ROW_GAP)
+        .h(px(ROW_H))
         .cursor_pointer()
         .text_size(px(12.0 * env.scale))
         .text_color(c.muted)
@@ -541,7 +543,7 @@ fn turn_row(env: &Env, key: &str, ms: Option<u64>, steps: usize) -> AnyElement {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
         // Mockup `.tcol`: "› Worked for 18m 04s  13 steps", the count dimmer.
-        .child(toggle_chevron(key, open, toggled, c.subtle))
+        .child(icon_col(hover_chev(&group, key, open, toggled, c)))
         .map(|d| match turn_label(ms, steps).split_once(" · ") {
             Some((head, meta)) => d.child(head.to_string()).child(div().ml(SP_2).text_size(px(11.0 * env.scale)).text_color(c.subtle).child(meta.to_string())),
             None => d.child(turn_label(ms, steps)),
@@ -1991,6 +1993,26 @@ pub(super) fn pill(c: Colors, id: impl Into<ElementId>, icon: Option<AnyElement>
 }
 
 /// Chevron that smoothly rotates 0 ↔ 90° when a row is toggled open or closed.
+/// Transcript row grid: every row's icon (or chevron) sits in a `ROW_ICON` wide column at the
+/// row's left edge, its label starts `ROW_GAP` after it, and children step in by `ROW_INDENT`,
+/// which puts their icons right under the parent's label.
+pub(super) const ROW_ICON: Pixels = px(12.0);
+pub(super) const ROW_GAP: Pixels = SP_4;
+pub(super) const ROW_INDENT: Pixels = px(20.0);
+/// Rows are this tall; the connector segments reach to 2px short of the icon centred in it.
+const ROW_H: f32 = 28.0;
+
+/// The row's icon column: `el` centred in `ROW_ICON` width.
+pub(super) fn icon_col(el: impl IntoElement) -> Div {
+    div().w(ROW_ICON).flex_shrink_0().flex().items_center().justify_center().child(el)
+}
+
+/// A header's chevron: dim at rest, full strength while the header's `group` is hovered. Headers
+/// have no fill; only their text (label and chevron) reacts.
+pub(super) fn hover_chev(group: &SharedString, key: &str, open: bool, toggled: Option<(u64, bool)>, c: Colors) -> Div {
+    div().flex_shrink_0().flex().items_center().opacity(0.55).group_hover(group.clone(), |d| d.opacity(1.0)).child(toggle_chevron(key, open, toggled, c.fg))
+}
+
 pub(super) fn toggle_chevron(key: &str, open: bool, toggled: Option<(u64, bool)>, color: Hsla) -> AnyElement {
     let icon = Icon::new(IconName::ChevronRight).size(px(11.0)).text_color(color);
     if let Some((seq, opening)) = toggled {
@@ -2239,29 +2261,45 @@ fn text_row(env: &Env, key: &str, text: &str, _streaming: bool) -> AnyElement {
         })))
 }
 
-fn reasoning_row(env: &Env, key: &str, text: &str, streaming: bool, started: u64, ended: Option<u64>) -> AnyElement {
+/// Whether a thinking row shows its text (open, or still closing).
+fn reasoning_body_shown(env: &Env, key: &str, streaming: bool) -> bool {
+    env.open(key, streaming || env.expand_thinking) || matches!(env.toggled.get(key), Some((_, false)))
+}
+
+fn reasoning_row(env: &Env, key: &str, text: &str, streaming: bool, started: u64, ended: Option<u64>, link_up: bool, link_down: bool) -> AnyElement {
     let c = env.c;
     let open = env.open(key, streaming || env.expand_thinking);
     let toggled = env.toggled.get(key).copied();
-    let show_body = open || matches!(toggled, Some((_, false)));
+    let show_body = reasoning_body_shown(env, key, streaming);
+    let link_down = link_down && !show_body;
+    let group = SharedString::from(format!("grp-r-{key}"));
     let secs = ended.unwrap_or(env.now).saturating_sub(started);
     let label = if streaming { "Thinking…".to_string() } else { format!("Thought for {}", elapsed(secs)) };
     let label = if started == 0 && !streaming { "Thought".to_string() } else { label };
     let (view, k) = (env.view.clone(), key.to_string());
-    let icon = Icon::new(IconName::Brain).size(px(13.0)).text_color(if streaming { c.accent } else { c.subtle });
-    let name = div().text_size(env.small()).text_color(if streaming { c.accent } else { c.muted }).child(label);
-    let head = div().id(SharedString::from(format!("r-{key}"))).flex().items_center().gap_1p5().h(px(26.0)).px_1p5().rounded_lg().cursor_pointer().hover(move |d| d.bg(c.hover))
+    let icon = Icon::new(IconName::Brain).size(ROW_ICON).text_color(if streaming { c.accent } else { c.subtle });
+    let name = div().text_size(env.small()).text_color(if streaming { c.accent } else { c.muted }).when(!streaming, |d| d.group_hover(group.clone(), |d| d.text_color(c.fg))).child(label);
+    let head = div().id(SharedString::from(format!("r-{key}"))).group(group.clone()).flex().items_center().gap(ROW_GAP).h(px(ROW_H)).cursor_pointer()
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(if streaming { icon.with_animation(SharedString::from(format!("rp-{key}")), Animation::new(Duration::from_millis(1600)).repeat().with_max_fps(30.0), |i, t| i.opacity(0.45 + 0.55 * breathe(t))).into_any_element() } else { icon.into_any_element() })
+        .child(icon_col(if streaming { icon.with_animation(SharedString::from(format!("rp-{key}")), Animation::new(Duration::from_millis(1600)).repeat().with_max_fps(30.0), |i, t| i.opacity(0.45 + 0.55 * breathe(t))).into_any_element() } else { icon.into_any_element() }))
         .child(if streaming { name.with_animation(SharedString::from(format!("rn-{key}")), Animation::new(Duration::from_millis(1600)).repeat().with_max_fps(30.0), |d, t| d.opacity(0.55 + 0.45 * breathe(t))).into_any_element() } else { name.into_any_element() })
-        .child(toggle_chevron(key, open, toggled, c.subtle));
-    enter(env, key, div().w_full().flex().flex_col().py(px(2.0)).child(div().flex().child(head))
+        .child(hover_chev(&group, key, open, toggled, c));
+    let pad = if env.compact { 1.0 } else { 1.5 };
+    enter(env, key, div().relative().w_full().flex().flex_col().py(px(pad)).child(div().flex().child(head))
         .when(show_body, |d| {
-            let body = div().ml(px(7.0)).mt_1().mb_1().pl_3().py_0p5().text_size(env.small()).line_height(relative(1.6)).text_color(c.muted).whitespace_normal().child(text.trim().to_string());
+            let body = div().ml(ROW_INDENT).mb_1().text_size(env.small()).line_height(relative(1.6)).text_color(c.muted).whitespace_normal().child(text.trim().to_string());
             d.child(toggle_body(key, toggled, body))
-        }))
+        })
+        .when(link_up, |d| d.child(link_seg(c, pad).top_0()))
+        .when(link_down, |d| d.child(link_seg(c, pad).bottom_0())))
+}
+
+/// Connector between two consecutive icon rows: a hairline centred under their icons, from a row's
+/// edge to just short of its icon.
+fn link_seg(c: Colors, pad: f32) -> Div {
+    div().absolute().left(px(5.5)).w(px(1.0)).h(px(pad + (ROW_H - 12.0) / 2.0 - 2.0)).bg(c.border)
 }
 
 fn diff_block(env: &Env, diff: &str, max: usize) -> Div {
@@ -2435,23 +2473,26 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
     let counts = diff.map(diff_counts).filter(|(a, d)| a + d > 0);
     let (view, k) = (env.view.clone(), key.to_string());
     let dbg_k = key.to_string();
-    // Mockup `.tci`: status icon, the tool in the foreground, what it ran in mono, counts and time on the right.
-    let head = div().id(SharedString::from(format!("t-{key}"))).debug_selector(move || format!("t-{dbg_k}")).w_full().flex().items_center().gap(SP_4).h(px(28.0)).px(SP_4).rounded_t(R_SM).when(!show_body, |d| d.rounded_b(R_SM)).cursor_pointer().hover(move |d| d.bg(c.hover))
+    // Mockup `.tci`: status icon, the tool in the foreground, what it ran in mono, counts and time after it.
+    // No fill: only the text is the click target, and only the text reacts to the pointer.
+    let group = SharedString::from(format!("grp-t-{key}"));
+    let head = div().id(SharedString::from(format!("t-{key}"))).group(group.clone()).debug_selector(move || format!("t-{dbg_k}")).max_w_full().min_w_0().flex().items_center().gap(ROW_GAP).h(px(ROW_H)).cursor_pointer()
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(div().w(px(12.0)).flex_shrink_0().flex().items_center().justify_center().child(status))
+        .child(icon_col(status))
         .child(div().min_w(px(42.0)).flex_shrink_0().text_size(env.small()).font_weight(FontWeight::MEDIUM).text_color(if ok == Some(false) { tint } else { c.fg }).child(name.to_string()))
-        .child(div().flex_1().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(12.0 * env.scale)).text_color(c.muted).child(crate::code::tool_summary::display_title(name, input, title)))
+        .child(div().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(12.0 * env.scale)).text_color(c.muted).group_hover(group.clone(), |d| d.text_color(c.fg)).child(crate::code::tool_summary::display_title(name, input, title)))
         .when_some(counts, |d, (a, r)| d.child(div().flex().flex_shrink_0().gap_1().text_size(T_XS).font_family(env.mono.clone()).child(div().text_color(c.success).child(format!("+{a}"))).child(div().text_color(c.danger).child(format!("−{r}")))))
         .when_some(right, |d, r| d.child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(r)))
-        .child(toggle_chevron(key, open, toggled, c.subtle));
-    let mut card = div().w_full().rounded(R_SM).overflow_hidden().child(head);
+        .child(hover_chev(&group, key, open, toggled, c));
+    let mut card = div().w_full().child(div().w_full().flex().child(head));
     if show_body {
         let secs = toolbody::sections(name, input, output, diff);
-        let mut body = div().p_2().flex().flex_col().gap_2();
+        // The details line up with the label column.
+        let mut body = div().ml(ROW_INDENT).pb_1().flex().flex_col().gap_2();
         if secs.is_empty() {
-            body = body.child(div().px_1().py_0p5().text_size(env.small()).text_color(c.subtle).child(if running { "Waiting for output…" } else { "No details for this call." }));
+            body = body.child(div().py_0p5().text_size(env.small()).text_color(c.subtle).child(if running { "Waiting for output…" } else { "No details for this call." }));
         }
         let mut it = secs.into_iter().peekable();
         while let Some(sec) = it.next() {
@@ -2476,13 +2517,11 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
     } else {
         card.into_any_element()
     };
-    // Connector segments from the row's edges to the status icon (12px, centred in the 28px head, 8px in).
+    // Connector segments from the row's edges to the status icon.
     let pad = if env.compact { 1.0 } else { 1.5 };
-    let (x, gap) = (px(8.0 + 6.0 - 0.5), pad + 6.0);
-    let seg = || div().absolute().left(x).w(px(1.0)).h(px(gap)).bg(c.border);
     enter(env, key, div().relative().w_full().py(px(pad)).child(card)
-        .when(link_up, |d| d.child(seg().top_0()))
-        .when(link_down, |d| d.child(seg().bottom_0())))
+        .when(link_up, |d| d.child(link_seg(c, pad).top_0()))
+        .when(link_down, |d| d.child(link_seg(c, pad).bottom_0())))
 }
 
 /// `visualize` calls as the one report they make up.
@@ -2534,18 +2573,19 @@ fn bg_note_row(env: &Env, key: &str, note: &BgNote) -> AnyElement {
     let show_body = open || matches!(toggled, Some((_, false)));
     let (icon, color) = if note.failed() { (IconName::X, c.danger) } else if note.code.is_none() { (IconName::Info, c.subtle) } else { (IconName::Check, c.success) };
     let (view, k) = (env.view.clone(), key.to_string());
-    let head = div().id(SharedString::from(format!("bg-{key}"))).flex().items_center().gap_1p5().h(px(26.0)).rounded_lg().cursor_pointer().hover(move |d| d.bg(c.hover))
+    let group = SharedString::from(format!("grp-bg-{key}"));
+    let head = div().id(SharedString::from(format!("bg-{key}"))).group(group.clone()).flex().items_center().gap(ROW_GAP).h(px(ROW_H)).cursor_pointer()
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(Icon::new(icon).size(px(12.0)).text_color(color))
-        .child(div().text_size(env.small()).text_color(if note.failed() { c.danger } else { c.muted }).child(note.title()))
-        .child(toggle_chevron(key, open, toggled, c.subtle));
-    let body = div().flex().flex_col().gap_1().mt_1().mb_1().px_3().py_1p5().rounded_lg().border_1().border_color(c.edge).bg(c.raised).font_family(env.mono.clone()).text_size(env.small()).text_color(c.muted).whitespace_normal()
+        .child(icon_col(Icon::new(icon).size(ROW_ICON).text_color(color)))
+        .child(div().text_size(env.small()).text_color(if note.failed() { c.danger } else { c.muted }).when(!note.failed(), |d| d.group_hover(group.clone(), |d| d.text_color(c.fg))).child(note.title()))
+        .child(hover_chev(&group, key, open, toggled, c));
+    let body = div().flex().flex_col().gap_1().mb_1().px_3().py_1p5().rounded_lg().border_1().border_color(c.edge).bg(c.raised).font_family(env.mono.clone()).text_size(env.small()).text_color(c.muted).whitespace_normal()
         .child(div().text_color(c.subtle).child(note.cmd.clone()))
         .when(!note.output.is_empty(), |d| d.child(note.output.clone()));
     enter(env, key, div().w_full().flex().flex_col().items_start().py(px(2.0)).child(head)
-        .when(show_body, |d| d.child(div().max_w(relative(0.9)).child(toggle_body(key, toggled, body)))))
+        .when(show_body, |d| d.child(div().ml(ROW_INDENT).max_w(relative(0.9)).child(toggle_body(key, toggled, body)))))
 }
 
 fn notice_row(env: &Env, key: &str, text: &str, error: bool) -> AnyElement {
@@ -2558,20 +2598,20 @@ fn notice_row(env: &Env, key: &str, text: &str, error: bool) -> AnyElement {
     if let Some(rest) = text.strip_prefix(ANSWERED_PREFIX) {
         // Mockup `.qdone`: "✓ Answered 3 questions  Logos: Brand colour · Icon size: 16 px".
         let (line, summary) = rest.split_once('\n').unwrap_or((rest, ""));
-        return enter(env, key, div().w_full().flex().items_center().gap(SP_3).py(px(4.0)).text_size(env.small()).text_color(c.muted)
-            .child(Icon::new(IconName::Check).size(px(12.0)).text_color(c.success))
+        return enter(env, key, div().w_full().flex().items_center().gap(ROW_GAP).h(px(ROW_H)).text_size(env.small()).text_color(c.muted)
+            .child(icon_col(Icon::new(IconName::Check).size(ROW_ICON).text_color(c.success)))
             .child(div().flex_shrink_0().child(line.to_string()))
-            .when(!summary.is_empty(), |d| d.child(div().ml(SP_2).min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(summary.to_string()))));
+            .when(!summary.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(T_XS).text_color(c.subtle).child(summary.to_string()))));
     }
     // Mockup `.inl` / `.sysl`: an inline line, not a card. Errors lead with their first line in the
     // foreground and keep the rest as a log hanging off a hairline (`.elog`).
     let (first, rest) = if error { text.split_once('\n').map_or((text, ""), |(a, b)| (a, b.trim_end())) } else { (text, "") };
     let (icon, color) = if error { (IconName::X, c.danger) } else { (IconName::Info, c.subtle) };
     enter(env, key, div().w_full().flex().flex_col().gap(SP_3).py(px(4.0)).text_size(env.small()).line_height(relative(1.5))
-        .child(div().flex().items_start().gap(SP_4).text_color(if error { c.fg } else { c.subtle })
-            .child(div().mt(px(3.0)).flex_shrink_0().child(Icon::new(icon).size(px(13.0)).text_color(color)))
+        .child(div().flex().items_start().gap(ROW_GAP).text_color(if error { c.fg } else { c.subtle })
+            .child(icon_col(Icon::new(icon).size(ROW_ICON).text_color(color)).mt(px(3.0)))
             .child(div().min_w_0().whitespace_normal().child(first.to_string())))
-        .when(!rest.is_empty(), |d| d.child(div().ml(px(21.0)).pl(SP_5).border_l_1().border_color(c.border_strong).font_family(env.mono.clone()).text_size(T_XS).text_color(c.muted).whitespace_normal().max_h(px(160.0)).overflow_hidden().child(rest.to_string()))))
+        .when(!rest.is_empty(), |d| d.child(div().ml(ROW_INDENT).font_family(env.mono.clone()).text_size(T_XS).text_color(c.muted).whitespace_normal().max_h(px(160.0)).overflow_hidden().child(rest.to_string()))))
 }
 
 fn handoff_row(env: &Env, key: &str, from_model: &str, from_actual: Option<&str>, to_model: &str) -> AnyElement {
@@ -2895,13 +2935,7 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
 
     let (view, k) = (env.view.clone(), key.to_string());
     let group = SharedString::from(format!("wg-grp-{key}"));
-    let chev = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .opacity(0.55)
-        .group_hover(group.clone(), |d| d.opacity(1.0))
-        .child(toggle_chevron(key, open, toggled, c.fg));
+    let chev = hover_chev(&group, key, open, toggled, c);
     let head: AnyElement = if active {
         let label = div()
             .min_w_0()
@@ -2920,8 +2954,8 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
                     .max_w_full()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .h(px(28.0))
+                    .gap(ROW_GAP)
+                    .h(px(ROW_H))
                     .cursor_pointer()
                     .text_size(px(12.5 * env.scale))
                     .text_color(c.muted)
@@ -2931,7 +2965,7 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
                     })
                     // Nudged up 1px: the label's glyphs sit above its line box's centre, so a
                     // box-centred spinner reads low next to them.
-                    .child(div().flex_shrink_0().flex().items_center().justify_center().relative().top(px(-1.0)).opacity(0.6).group_hover(group, |d| d.opacity(1.0)).child(spinner(c.fg, 12.0, SharedString::from(format!("wg-sp-{key}")))))
+                    .child(icon_col(div().relative().top(px(-1.0)).flex().items_center().child(spinner(c.fg, 12.0, SharedString::from(format!("wg-sp-{key}"))))).opacity(0.6).group_hover(group, |d| d.opacity(1.0)))
                     .child(label)
                     .child(chev),
             )
@@ -2958,8 +2992,8 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(SP_3)
-                    .h(px(26.0))
+                    .gap(ROW_GAP)
+                    .h(px(ROW_H))
                     .cursor_pointer()
                     .text_size(px(12.0 * env.scale))
                     .text_color(c.subtle)
@@ -2967,7 +3001,7 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
                     .on_click(move |_, _, cx| {
                         let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
                     })
-                    .child(chev)
+                    .child(icon_col(chev))
                     .child(div().flex_shrink_0().child(label))
                     .when(!preview.is_empty(), |d| d.child(div().min_w_0().truncate().ml(SP_2).text_size(px(11.0 * env.scale)).text_color(c.idle).child(preview))),
             )
@@ -2997,8 +3031,8 @@ fn work_group_row(env: &Env, items: &[Item], key: &str, start: usize, end: usize
             children,
         };
         let dbg_wg = key.to_string();
-        // Mockup `.tcl`: the calls hang off a hairline under the chevron.
-        let body = div().w_full().flex().flex_col().pt_1().ml(px(5.0)).pl(SP_6).border_l_1().border_color(c.border_strong).debug_selector(move || format!("wg-body-{dbg_wg}")).child(list);
+        // The calls step in one level, their icons under the header's label.
+        let body = div().flex().flex_col().pt_1().ml(ROW_INDENT).debug_selector(move || format!("wg-body-{dbg_wg}")).child(list);
         wrap = wrap.child(toggle_body(key, toggled, body));
     }
     enter(env, key, wrap)
@@ -3034,14 +3068,36 @@ fn tool_body_shown(env: &Env, key: &str, name: &str, ok: Option<bool>, ended: Op
     open || matches!(env.toggled.get(key), Some((_, false)))
 }
 
+/// Rows that lead with a status icon (thinking and plain tool calls) and so join in a connector.
+fn icon_row(env: &Env, item: &Item) -> bool {
+    match item {
+        Item::Reasoning { .. } => true,
+        Item::Tool { name, input, output, ok, .. } => {
+            !is_chart(item)
+                && crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()).filter(|_| !env.remote).is_none()
+                && crate::code::media::html_of(name, input, output, *ok).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Whether the icon row's own details are open under it (that breaks the connector).
+fn body_shown(env: &Env, item: &Item) -> bool {
+    match item {
+        Item::Reasoning { key, streaming, .. } => reasoning_body_shown(env, key, *streaming),
+        Item::Tool { key, name, ok, ended, .. } => tool_body_shown(env, key, name, *ok, *ended),
+        _ => false,
+    }
+}
+
 pub(super) fn render_item(env: &Env, item: &Item, first: bool, prev: Option<&Item>, next: Option<&Item>) -> AnyElement {
     // Consecutive tool calls get a line joining their icons; an expanded body breaks it.
-    let link_up = matches!(prev, Some(Item::Tool { key, name, ok, ended, .. }) if !tool_body_shown(env, key, name, *ok, *ended));
-    let link_down = matches!(next, Some(Item::Tool { .. }));
+    let link_up = prev.is_some_and(|p| icon_row(env, p) && !body_shown(env, p));
+    let link_down = next.is_some_and(|n| icon_row(env, n));
     match item {
         Item::User { key, text, images, .. } => user_row(env, text, images, key, first),
         Item::Text { key, text, streaming } => text_row(env, key, text, *streaming),
-        Item::Reasoning { key, text, streaming, started, ended } => reasoning_row(env, key, text, *streaming, *started, *ended),
+        Item::Reasoning { key, text, streaming, started, ended } => reasoning_row(env, key, text, *streaming, *started, *ended, link_up, link_down),
         Item::Tool { key, .. } if is_chart(item) => report_row(env, key, std::iter::once(item)),
         Item::Tool { key, name, input, output, ok, .. } if let Some(shown) = crate::code::media::image_of(name, input, output, *ok, env.cwd.as_deref()).filter(|_| !env.remote) => super::media::image_row(env, key, &shown),
         Item::Tool { key, name, input, output, ok, ended, .. } if let Some(spec) = crate::code::media::html_of(name, input, output, *ok) => super::media::html_row(env, key, &spec, *ok == Some(true) || ended.is_some()),
@@ -3189,14 +3245,16 @@ impl CodeView {
                 .child(div().flex_1().whitespace_normal().child(t.content.clone())));
         }
         let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
-        let head = div().id("cw-plan-head").flex().items_center().gap_2().h(px(30.0)).px(SP_2).cursor_pointer().text_size(T_SM).text_color(c.muted)
+        // No fill: the header's text (not the row) is the click target and brightens on hover.
+        let group = SharedString::from("grp-plan");
+        let head = div().id("cw-plan-head").group(group.clone()).max_w_full().flex().items_center().gap_2().h(px(30.0)).cursor_pointer().text_size(T_SM).text_color(c.muted)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle("plan", open, cx)))
             .child(Icon::new(IconName::ListTodo).size(px(13.0)).text_color(c.accent))
             .child(div().text_color(c.fg).child("Plan"))
             .child(div().w(px(56.0)).h(px(3.0)).rounded_full().bg(c.border).overflow_hidden().child(div().h_full().w(relative(frac)).rounded_full().bg(c.success)))
-            .child(div().flex_1().text_color(c.subtle).child(plan_summary(&st.todos)))
-            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronUp }).size(px(12.0)).text_color(c.subtle));
-        Some(dock_inset(div().mb_2().child(head).when(open, |d| d.child(list)), false).into_any_element())
+            .child(div().min_w_0().truncate().text_color(c.subtle).group_hover(group.clone(), |d| d.text_color(c.muted)).child(plan_summary(&st.todos)))
+            .child(div().flex_shrink_0().flex().items_center().opacity(0.55).group_hover(group, |d| d.opacity(1.0)).child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronUp }).size(px(12.0)).text_color(c.fg)));
+        Some(dock_inset(div().mb_2().child(div().w_full().flex().child(head)).when(open, |d| d.child(list)), false).into_any_element())
     }
 
     /// Out of usage, above the composer: when the session continues by itself and how many
