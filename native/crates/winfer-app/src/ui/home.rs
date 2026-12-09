@@ -2547,11 +2547,11 @@ impl Root {
             .unwrap_or_default()
     }
 
-    /// Closes a thread and its agents; `remove_worktrees` also deletes their worktrees and
-    /// branches (unmerged work is lost), else they stay.
-    pub(super) fn close_thread_removing(&mut self, id: &str, remove_worktrees: bool, cx: &mut Context<Self>) {
-        let worktrees = if remove_worktrees { self.thread_worktree_panes(id, cx) } else { Vec::new() };
-        self.close_task_with(id, false, cx);
+    /// Closes a thread: its agents close with it unless `keep_agents` (they stay, with their
+    /// worktrees); `remove_worktrees` also deletes the agents' worktrees and branches.
+    pub(super) fn close_thread_with(&mut self, id: &str, keep_agents: bool, remove_worktrees: bool, cx: &mut Context<Self>) {
+        let worktrees = if remove_worktrees && !keep_agents { self.thread_worktree_panes(id, cx) } else { Vec::new() };
+        self.close_task_with(id, keep_agents, cx);
         for pane in worktrees {
             self.run_discard(pane, cx).detach();
         }

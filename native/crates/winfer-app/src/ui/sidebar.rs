@@ -1207,40 +1207,6 @@ impl Root {
                     items.extend(self.task_menu(&task, None, cx).into_iter().filter(|i| {
                         !matches!(i, MenuItem::Item { label, .. } if label.starts_with("Open worktree") || label.starts_with("Merge ") || label == "Show in its workspace" || label == "Rename…" || label == "Archive thread…")
                     }));
-                    // One "Close" for the thread (its pane, its task, and the worktree if it has one).
-                    let is_close = |i: &MenuItem| match i {
-                        MenuItem::Item { label, .. } => matches!(label.as_str(), "Close" | "Discard worktree…" | "Close thread…"),
-                        MenuItem::Choice { label, .. } => matches!(label.as_str(), "Close" | "Close task"),
-                        MenuItem::Separator => false,
-                    };
-                    let at = items.iter().position(is_close);
-                    items.retain(|i| !is_close(i));
-                    if stage.open() {
-                        let (tid, ttitle) = (id.clone(), super::sidebar::task_row_title(&task));
-                        let has_wt = !self.thread_worktree_panes(&id, cx).is_empty();
-                        let (keep, remove) = (tid.clone(), tid.clone());
-                        let close = if has_wt {
-                            MenuItem::choice("Close", vec![
-                                MenuChoice::new("Remove worktree", move |this, _, cx| this.close_thread_removing(&remove, true, cx)).danger().tip("Close the thread and delete its worktree and branch (unmerged work is lost)"),
-                                MenuChoice::new("Keep worktree", move |this, _, cx| this.close_thread_removing(&keep, false, cx)).tip("Close the thread; its worktree stays on disk"),
-                            ]).danger()
-                        } else {
-                            MenuItem::run("Close", move |this, window, cx| this.confirm_close_thread(&tid, &ttitle, 0, window, cx)).hint(commands::keys_for(&Command::Close(PaneRef::Focused), self.state.read(cx))).danger()
-                        };
-                        items.insert(at.unwrap_or(items.len()).min(items.len()), close);
-                    }
-                    // No doubled or dangling separators where the entries were.
-                    let mut tidy: Vec<MenuItem> = Vec::new();
-                    for i in items {
-                        if matches!(i, MenuItem::Separator) && tidy.last().is_none_or(|l| matches!(l, MenuItem::Separator)) {
-                            continue;
-                        }
-                        tidy.push(i);
-                    }
-                    while matches!(tidy.last(), Some(MenuItem::Separator)) {
-                        tidy.pop();
-                    }
-                    let items = tidy;
                     items
                 } else {
                     let open_id = id.clone();
@@ -1278,6 +1244,36 @@ impl Root {
                     items.extend(self.task_menu(&task, target.as_deref(), cx));
                     items
                 };
+                // One "Close" for every thread: its pane, its task, its agents and worktrees,
+                // asked about together in one dialog.
+                let live_total = live_panes.len();
+                let is_close = |i: &MenuItem| match i {
+                    MenuItem::Item { label, .. } => matches!(label.as_str(), "Close" | "Discard worktree…" | "Close thread…"),
+                    MenuItem::Choice { label, .. } => matches!(label.as_str(), "Close" | "Close task"),
+                    MenuItem::Separator => false,
+                };
+                let at = items.iter().position(is_close);
+                items.retain(|i| !is_close(i));
+                if stage.open() {
+                    let (tid, ttitle) = (id.clone(), super::sidebar::task_row_title(&task));
+                    let sub_count = live_total.saturating_sub(1);
+                    let close = MenuItem::run("Close", move |this, window, cx| this.confirm_close_thread(&tid, &ttitle, sub_count, window, cx))
+                        .hint(commands::keys_for(&Command::Close(PaneRef::Focused), self.state.read(cx)))
+                        .danger();
+                    items.insert(at.unwrap_or(items.len()).min(items.len()), close);
+                }
+                // No doubled or dangling separators where the entries were.
+                let mut tidy: Vec<MenuItem> = Vec::new();
+                for i in items {
+                    if matches!(i, MenuItem::Separator) && tidy.last().is_none_or(|l| matches!(l, MenuItem::Separator)) {
+                        continue;
+                    }
+                    tidy.push(i);
+                }
+                while matches!(tidy.last(), Some(MenuItem::Separator)) {
+                    tidy.pop();
+                }
+                let mut items = tidy;
                 if !stage.open() {
                     let drop_id = id.clone();
                     items.push(MenuItem::Separator);
@@ -1382,15 +1378,13 @@ impl Root {
         let row_middle = move |this: &mut Self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>| match &middle_kind {
             ThreadKind::Pane { pane_id, .. } => {
                 cx.stop_propagation();
-                this.execute(Command::Close(PaneRef::Id(pane_id.clone())), window, cx);
+                this.close_pane_interactive(pane_id, window, cx);
             }
             ThreadKind::Task { task_id, stage, .. } if stage.open() => {
                 cx.stop_propagation();
                 let tid = task_id.clone();
-                let detail = format!("Close thread “{middle_title}” and stop its running agents? Worktrees stay on disk.");
-                this.confirm("Close thread", detail, "Close thread", window, cx, move |this, cx| {
-                    this.close_task_with(&tid, false, cx);
-                });
+                let sub_count = this.task(&tid).map_or(0, |t| t.panes.len().saturating_sub(1));
+                this.confirm_close_thread(&tid, &middle_title, sub_count, window, cx);
             }
             _ => {}
         };

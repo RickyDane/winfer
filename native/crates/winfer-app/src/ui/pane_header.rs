@@ -474,30 +474,52 @@ impl Root {
     ) {
         let tid = task_id.to_string();
         let worktrees = self.thread_worktree_panes(task_id, cx);
-        if worktrees.is_empty() {
+        if worktrees.is_empty() && sub_count == 0 {
             let detail = close_thread_confirm_detail(title, sub_count);
             self.confirm("Close thread", detail, "Close thread", window, cx, move |this, cx| {
                 this.close_task_with(&tid, false, cx);
             });
             return;
         }
-        // One close, which then asks about the worktree.
-        let what = match worktrees.as_slice() {
-            [p] => p.worktree.as_ref().map_or_else(String::new, |w| format!("its worktree {} and the branch {}", w.path, w.branch)),
-            many => format!("its {} worktrees and their branches", many.len()),
-        };
-        let detail = format!("Close thread “{title}” and stop its running agents. Remove {what} too? Unmerged work in a removed worktree is lost.");
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Close thread",
-            Some(&detail),
-            &[PromptButton::Ok("Close, keep worktree".into()), PromptButton::Other("Close and remove worktree".into()), PromptButton::Cancel("Cancel".into())],
-            cx,
-        );
+        // One close for every thread; its agents and worktrees are asked about in the same dialog.
+        let mut detail = format!("Close thread “{title}”.");
+        if sub_count > 0 {
+            detail.push_str(&format!(" Its {sub_count} other agent{} can close with it or keep running.", if sub_count == 1 { "" } else { "s" }));
+        }
+        if !worktrees.is_empty() {
+            let what = match worktrees.as_slice() {
+                [p] => p.worktree.as_ref().map_or_else(String::new, |w| format!("its worktree {} and the branch {}", w.path, w.branch)),
+                many => format!("its {} worktrees and their branches", many.len()),
+            };
+            detail.push_str(&format!(" Remove {what} too? Unmerged work in a removed worktree is lost."));
+        }
+        // (label, keep agents, remove worktrees)
+        let mut options: Vec<(&str, bool, bool)> = Vec::new();
+        match (sub_count > 0, !worktrees.is_empty()) {
+            (false, _) => {
+                options.push(("Close, keep worktree", false, false));
+                options.push(("Close and remove worktree", false, true));
+            }
+            (true, false) => {
+                options.push(("Close thread and agents", false, false));
+                options.push(("Close thread, keep agents", true, false));
+            }
+            (true, true) => {
+                options.push(("Close all, keep worktrees", false, false));
+                options.push(("Close all and remove worktrees", false, true));
+                options.push(("Close thread, keep agents", true, false));
+            }
+        }
+        let mut buttons: Vec<PromptButton> = options
+            .iter()
+            .enumerate()
+            .map(|(i, (label, _, _))| if i == 0 { PromptButton::Ok((*label).into()) } else { PromptButton::Other((*label).into()) })
+            .collect();
+        buttons.push(PromptButton::Cancel("Cancel".into()));
+        let answer = window.prompt(PromptLevel::Warning, "Close thread", Some(&detail), &buttons, cx);
         cx.spawn(async move |this, cx| {
-            let choice = answer.await.ok().filter(|i| *i < 2);
-            if let Some(i) = choice {
-                let _ = this.update(cx, |this, cx| this.close_thread_removing(&tid, i == 1, cx));
+            if let Some(&(_, keep_agents, remove)) = answer.await.ok().and_then(|i| options.get(i)) {
+                let _ = this.update(cx, |this, cx| this.close_thread_with(&tid, keep_agents, remove, cx));
             }
         })
         .detach();
@@ -1475,9 +1497,12 @@ impl Root {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.execute(Command::Close(PaneRef::Id(close_id.clone())), window, cx);
-                            if let Some(tid) = drilled_tid.as_deref() {
-                                this.exit_overview_sub_thread(tid, cx);
+                            match drilled_tid.as_deref() {
+                                Some(tid) => {
+                                    this.execute(Command::Close(PaneRef::Id(close_id.clone())), window, cx);
+                                    this.exit_overview_sub_thread(tid, cx);
+                                }
+                                None => this.close_pane_interactive(&close_id, window, cx),
                             }
                         }))
                         .child(Icon::new(IconName::X).size(crate::theme::ICON_SM))

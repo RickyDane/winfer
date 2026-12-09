@@ -779,6 +779,14 @@ impl Root {
         .detach();
     }
 
+    /// Closes a pane from a button or click: a local pane in its own worktree asks what to do with it.
+    pub(super) fn close_pane_interactive(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.read(cx).pane(id).filter(|p| p.worktree.is_some() && p.remote.is_none()).cloned() {
+            Some(pane) => self.close_pane_asking_worktree(pane, window, cx),
+            None => self.execute(Command::Close(PaneRef::Id(id.to_string())), window, cx),
+        }
+    }
+
     /// Closes a pane that runs in its own worktree after asking whether the worktree goes too.
     pub(super) fn close_pane_asking_worktree(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         let Some(info) = pane.worktree.clone() else { return self.close_pane(&pane.id, cx) };
