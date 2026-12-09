@@ -1337,6 +1337,12 @@ impl Root {
             hover_dir.as_deref().and_then(|dir| self.sidebar.heads.get(dir).cloned().flatten())
         };
         let foot_left = thread_subtitle_branch(item.branch.as_deref(), fallback_branch.as_deref()).unwrap_or_default();
+        // A thread another one split off (split_threads.rs): "from <that thread>".
+        let foot_left = match self.split_parent_of(item) {
+            Some(from) if foot_left.is_empty() => format!("from {from}"),
+            Some(from) => format!("{foot_left} · from {from}"),
+            None => foot_left,
+        };
         let branch_pending = item.branch.is_none()
             && !item.is_no_project()
             && item.remote_machine.is_none()
