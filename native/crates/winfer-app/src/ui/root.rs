@@ -56,6 +56,8 @@ pub(crate) mod usage;
 mod new_menu;
 #[path = "new_thread.rs"]
 mod new_thread;
+#[path = "where_picker.rs"]
+mod where_picker;
 #[path = "pane_note.rs"]
 mod pane_note;
 #[path = "orchestration.rs"]
@@ -2156,6 +2158,19 @@ impl Render for Root {
             self.group_demo(window, cx);
             match std::env::var("WINFER_NATIVE_LAYER").as_deref() {
                 Ok("palette") => self.execute(Command::Palette(None), window, cx),
+                // `new-thread[:query]`: the New thread dialog, its "Where" search typed in.
+                Ok(v) if v.starts_with("new-thread") => {
+                    self.execute(Command::NewThread { workspace_id: None }, window, cx);
+                    if let Some(search) = self.sidebar.new_thread.as_ref().map(|nt| nt.where_list.search.clone())
+                        && let Some((_, query)) = v.split_once(':')
+                    {
+                        search.update(cx, |st, cx| st.set_value(query, window, cx));
+                        if let Some(nt) = self.sidebar.new_thread.as_mut() {
+                            nt.where_list.cursor = 0;
+                        }
+                    }
+                }
+                Ok("welcome-where") => self.open_welcome_targets(window, cx),
                 Ok("toasts") => self.toast_demo(cx),
                 Ok("new-pane") => self.update_state(cx, |s| s.overlay = crate::model::Overlay::NewPane),
                 Ok("shortcuts") => self.execute(Command::CheatSheet, window, cx),

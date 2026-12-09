@@ -7,12 +7,13 @@
 use crate::theme::{T_SM, T_XS};
 use super::home::FirstMessage;
 use super::sidebar::monogram_tile;
+use super::where_picker::{OnPick, WhereList, WherePick, where_items, where_rows, where_search};
 use super::*;
 use crate::code::protocol::Mode;
 use crate::model::{AppState, NO_PROJECT_LABEL, NO_PROJECT_WORKSPACE_ID};
 use crate::ui::code_pickers::mark;
 use crate::ui::code_view::tip;
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::input::{MoveDown, MoveUp};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +42,8 @@ pub struct ResolvedTarget {
 pub(super) struct NewThreadUi {
     focus: FocusHandle,
     pub target: TargetChoice,
+    /// The searchable "Where" list.
+    pub where_list: WhereList,
     provider: Option<String>,
     /// Whether the secondary harness list (`Other harnesses ▸`) is expanded.
     show_other_harnesses: bool,
@@ -74,8 +77,11 @@ pub fn default_target(state: &AppState, preferred: Option<&str>, remotes: &[Remo
     if let Some(active) = state.active().filter(|w| w.is_user_workspace()) {
         return TargetChoice::Workspace(active.id.clone());
     }
-    if let Some(first) = state.workspaces.iter().find(|w| w.is_user_workspace()) {
-        return TargetChoice::Workspace(first.id.clone());
+    // The project used last, else the first one.
+    let recent = state.recent_where();
+    let user = || state.workspaces.iter().filter(|w| w.is_user_workspace());
+    if let Some(last) = recent.iter().find_map(|k| user().find(|w| w.id == *k)).or_else(|| user().next()) {
+        return TargetChoice::Workspace(last.id.clone());
     }
     TargetChoice::NoProject
 }
@@ -132,19 +138,6 @@ pub fn resolve_target(state: &mut AppState, choice: &TargetChoice, use_worktree:
         worktree: Some(false),
         is_no_project: true,
     }
-}
-
-/// A workspace pill: its leading tile sits equally far from the top, bottom and left edge
-/// (30px high, 1px border), with a corner concentric to the pill's.
-const PILL_HEIGHT: f32 = 30.0;
-const PILL_TILE: f32 = 20.0;
-const PILL_INSET: f32 = (PILL_HEIGHT - 2.0 - PILL_TILE) / 2.0;
-const PILL_RADIUS: f32 = 9.0;
-const PILL_TILE_RADIUS: f32 = PILL_RADIUS - PILL_INSET - 1.0;
-
-/// An icon in the place of a pill's monogram tile.
-fn pill_slot(icon: Icon) -> Div {
-    div().size(px(PILL_TILE)).flex_shrink_0().flex().items_center().justify_center().child(icon)
 }
 
 /// Default harness for a new thread: prefers WinferCode (`"winfer"`) when installed, else falls
@@ -207,17 +200,6 @@ pub fn find_or_create_workspace_for_folder(state: &mut AppState, path: &str) -> 
     (id, name)
 }
 
-/// Cycles the selected [`TargetChoice`] forward or backward across `targets` with wrap-around.
-pub fn cycle_target(targets: &[TargetChoice], current: &TargetChoice, delta: isize) -> TargetChoice {
-    if targets.is_empty() {
-        return current.clone();
-    }
-    let idx = targets.iter().position(|t| t == current).unwrap_or(0) as isize;
-    let len = targets.len() as isize;
-    let next = ((idx + delta).rem_euclid(len)) as usize;
-    targets[next].clone()
-}
-
 impl Root {
     pub(super) fn online_remote_targets(&self) -> Vec<RemoteTarget> {
         let Some(connect) = crate::connect::get() else { return Vec::new() };
@@ -245,20 +227,6 @@ impl Root {
         out
     }
 
-    pub(super) fn all_new_thread_targets(&self, cx: &App) -> Vec<TargetChoice> {
-        let mut out: Vec<TargetChoice> = self
-            .state
-            .read(cx)
-            .workspaces
-            .iter()
-            .filter(|w| w.is_user_workspace())
-            .map(|w| TargetChoice::Workspace(w.id.clone()))
-            .collect();
-        out.extend(self.online_remote_targets().into_iter().map(TargetChoice::Remote));
-        out.push(TargetChoice::NoProject);
-        out
-    }
-
     /// Opens the direct New Thread modal (pre-selecting `workspace_id`, the selected project filter, or
     /// the active workspace) and focuses the modal so `Enter`, `Esc`, and arrow keys work at once.
     pub(super) fn open_new_thread(&mut self, workspace_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -270,16 +238,58 @@ impl Root {
         };
         let show_other_harnesses = provider != "winfer";
         let focus = cx.focus_handle();
-        focus.focus(window, cx);
+        let mut where_list = WhereList::new(window, cx, |this| this.sidebar.new_thread.as_mut().map(|nt| &mut nt.where_list));
+        let items = where_items(self.state.read(cx), &remotes, "");
+        where_list.set_cursor(items.iter().position(|i| i.pick == WherePick::Target(target.clone())).unwrap_or(0), items.len());
+        // Typing searches the projects at once; the dialog's keys work from there.
+        where_list.focus(window, cx);
         self.sidebar.new_thread = Some(NewThreadUi {
             focus,
             target,
+            where_list,
             provider: Some(provider),
             show_other_harnesses,
             use_worktree: None,
             error: None,
         });
         self.focused_view = None;
+        cx.notify();
+    }
+
+    /// The "Where" rows the dialog shows for its current search.
+    fn new_thread_where_items(&self, cx: &App) -> Vec<super::where_picker::WhereItem> {
+        let query = self.sidebar.new_thread.as_ref().map(|nt| nt.where_list.query(cx)).unwrap_or_default();
+        where_items(self.state.read(cx), &self.online_remote_targets(), &query)
+    }
+
+    /// Picks "Where" row `index`: a target is selected (a double click starts it); "Open folder…"
+    /// asks for a folder and selects its project.
+    fn pick_new_thread_row(&mut self, index: usize, clicks: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.new_thread_where_items(cx).into_iter().nth(index) else { return };
+        let len = self.new_thread_where_items(cx).len();
+        match item.pick {
+            WherePick::Target(target) => {
+                if let Some(nt) = self.sidebar.new_thread.as_mut() {
+                    nt.target = target;
+                    nt.use_worktree = None;
+                    nt.error = None;
+                    nt.where_list.set_cursor(index, len);
+                }
+                if clicks >= 2 {
+                    self.submit_new_thread(window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            WherePick::OpenFolder => self.open_folder_for_new_thread(window, cx),
+        }
+    }
+
+    fn step_new_thread_row(&mut self, down: bool, cx: &mut Context<Self>) {
+        let len = self.new_thread_where_items(cx).len();
+        if let Some(nt) = self.sidebar.new_thread.as_mut() {
+            nt.where_list.step(down, len);
+        }
         cx.notify();
     }
 
@@ -313,6 +323,14 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Where threads start is what the "Where" list shows first next time.
+        if let Some(key) = match &target_choice {
+            TargetChoice::Workspace(id) => Some(id.clone()),
+            TargetChoice::Remote(r) => Some(crate::model::remote_where_key(&r.peer, &r.workspace_id)),
+            TargetChoice::NoProject => None,
+        } {
+            self.update_state(cx, |s| s.touch_recent_where(&key));
+        }
         if let TargetChoice::Remote(remote) = target_choice {
             match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, "", use_worktree, None, None, FirstMessage::default(), cx) {
                 Ok(task) => {
@@ -401,19 +419,27 @@ impl Root {
         .detach();
     }
 
-    /// Adds (or reuses) a workspace for a chosen folder and starts a new empty thread there.
+    /// Adds (or reuses) a workspace for a chosen folder and selects it in the dialog (without
+    /// switching the window to it), its search cleared so the row shows.
     fn open_folder_for_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let use_worktree = self.sidebar.new_thread.as_ref().and_then(|nt| nt.use_worktree);
-        let provider = self.new_thread_provider(cx);
         self.pick_folder(window, cx, move |this, path, window, cx| {
             let mut ws_id = None;
-            this.update_state(cx, |s| {
-                let (id, _) = find_or_create_workspace_for_folder(s, &path);
-                ws_id = Some(id);
-            });
-            if let Some(id) = ws_id {
-                this.launch_new_thread(TargetChoice::Workspace(id), provider, use_worktree, window, cx);
+            this.update_state(cx, |s| ws_id = Some(super::welcome::add_folder_keeping_view(s, &path)));
+            let Some(id) = ws_id else { return };
+            let target = TargetChoice::Workspace(id);
+            if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                nt.target = target.clone();
+                nt.use_worktree = None;
+                nt.error = None;
+                let search = nt.where_list.search.clone();
+                search.update(cx, |st, cx| st.set_value("", window, cx));
+                nt.where_list.focus(window, cx);
             }
+            let items = this.new_thread_where_items(cx);
+            if let Some(nt) = this.sidebar.new_thread.as_mut() {
+                nt.where_list.set_cursor(items.iter().position(|i| i.pick == WherePick::Target(target.clone())).unwrap_or(0), items.len());
+            }
+            cx.notify();
         });
     }
 
@@ -424,7 +450,6 @@ impl Root {
         };
         let c = *c;
         let selected_provider = self.new_thread_provider(cx);
-        let remote_targets = self.online_remote_targets();
 
         let (workspaces, winfer_harness, other_harnesses, selected_provider_name) = {
             let s = self.state.read(cx);
@@ -449,135 +474,24 @@ impl Root {
         };
         let effective_worktree = selected_ws_info.as_ref().map(|(_, _, def)| use_worktree.unwrap_or(*def)).unwrap_or(false);
         let is_winfer = selected_provider == "winfer";
-        let no_project_selected = matches!(target, TargetChoice::NoProject);
         let show_local_options = selected_remote.is_none();
 
-        // ---- Where: known local workspaces, paired remote workspaces, No project, Open folder… ----
-        let mut ws_row = div().flex().flex_wrap().items_center().gap_1p5();
-        for (i, (id, name, _)) in workspaces.iter().enumerate() {
-            let on = matches!(&target, TargetChoice::Workspace(cur) if cur == id);
-            let pick_id = id.clone();
-            ws_row = ws_row.child(
-                div()
-                    .id(("nt-ws", i))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(PILL_HEIGHT))
-                    .pl(px(PILL_INSET))
-                    .pr_2p5()
-                    .rounded(px(PILL_RADIUS))
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(T_SM)
-                    .when(on, |d| d.bg(c.active).border_color(c.accent).text_color(c.fg).font_weight(FontWeight::MEDIUM))
-                    .when(!on, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                        if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                            nt.target = TargetChoice::Workspace(pick_id.clone());
-                            nt.use_worktree = None;
-                            nt.error = None;
-                        }
-                        if e.click_count() >= 2 {
-                            this.submit_new_thread(window, cx);
-                        } else {
-                            cx.notify();
-                        }
-                    }))
-                    .child(monogram_tile(name).size(px(PILL_TILE)).rounded(px(PILL_TILE_RADIUS)).text_size(px(10.5)).line_height(px(PILL_TILE)))
-                    .child(name.clone()),
-            );
-        }
-        for (i, remote) in remote_targets.iter().enumerate() {
-            let on = matches!(&target, TargetChoice::Remote(cur) if cur.peer == remote.peer && cur.workspace_id == remote.workspace_id);
-            let pick = remote.clone();
-            let remote_tip = format!("Remote workspace on {}", remote.machine);
-            ws_row = ws_row.child(
-                div()
-                    .id(("nt-ws-remote", i))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(PILL_HEIGHT))
-                    .pl(px(PILL_INSET))
-                    .pr_2p5()
-                    .rounded(px(PILL_RADIUS))
-                    .border_1()
-                    .cursor_pointer()
-                    .text_size(T_SM)
-                    .when(on, |d| d.bg(c.active).border_color(c.accent).text_color(c.fg).font_weight(FontWeight::MEDIUM))
-                    .when(!on, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                    .tooltip(move |window, cx| Tooltip::new(remote_tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                        if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                            nt.target = TargetChoice::Remote(pick.clone());
-                            nt.use_worktree = None;
-                            nt.error = None;
-                        }
-                        if e.click_count() >= 2 {
-                            this.submit_new_thread(window, cx);
-                        } else {
-                            cx.notify();
-                        }
-                    }))
-                    .child(pill_slot(Icon::new(IconName::Server).size(px(12.0)).text_color(if on { c.accent } else { c.subtle })))
-                    .child(format!("{}/{}", remote.machine, remote.workspace_name)),
-            );
-        }
-        ws_row = ws_row.child(
+        // ---- Where: a search over the projects (most recent first), No project, Open folder… ----
+        let where_items = self.new_thread_where_items(cx);
+        let on_pick: OnPick = std::rc::Rc::new(|this: &mut Self, i, clicks, window, cx| this.pick_new_thread_row(i, clicks, window, cx));
+        let where_block = {
+            let nt = self.sidebar.new_thread.as_ref()?;
+            let search = where_search(c, &nt.where_list);
+            let rows = where_rows(c, "nt-where", &where_items, &nt.where_list, Some(&target), on_pick, cx);
             div()
-                .id("nt-ws-none")
                 .flex()
-                .items_center()
-                .gap_1p5()
-                .h(px(PILL_HEIGHT))
-                .pl(px(PILL_INSET))
-                .pr_2p5()
-                .rounded(px(PILL_RADIUS))
-                .border_1()
-                .cursor_pointer()
-                .text_size(T_SM)
-                .when(no_project_selected, |d| d.bg(c.active).border_color(c.accent).text_color(c.fg).font_weight(FontWeight::MEDIUM))
-                .when(!no_project_selected, |d| d.border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                .tooltip(tip("Standalone chore in ~ without a git worktree (Ask mode)"))
-                .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
-                    if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                        nt.target = TargetChoice::NoProject;
-                        nt.use_worktree = None;
-                        nt.error = None;
-                    }
-                    if e.click_count() >= 2 {
-                        this.submit_new_thread(window, cx);
-                    } else {
-                        cx.notify();
-                    }
-                }))
-                .child(pill_slot(Icon::new(IconName::Sparkles).size(px(12.5)).text_color(if no_project_selected { c.accent } else { c.subtle })))
-                .child(NO_PROJECT_LABEL),
-        );
-        ws_row = ws_row.child(
-            div()
-                .id("nt-open-folder")
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .h(px(PILL_HEIGHT))
-                .pl(px(PILL_INSET))
-                .pr_2p5()
-                .rounded(px(PILL_RADIUS))
-                .border_1()
-                .border_color(c.edge)
-                .text_size(T_SM)
-                .text_color(c.muted)
-                .cursor_pointer()
-                .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                .tooltip(tip("Choose any folder on disk and open a thread there"))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_folder_for_new_thread(window, cx);
-                }))
-                .child(pill_slot(Icon::new(IconName::FolderOpen).size(px(12.5)).text_color(c.subtle)))
-                .child("Open folder…"),
-        );
+                .flex_col()
+                .gap(crate::theme::SP_3)
+                .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_new_thread_row(false, cx)))
+                .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_new_thread_row(true, cx)))
+                .child(search)
+                .child(rows)
+        };
 
         // ---- Local options: Worktree toggle (git workspaces) + Harness (WinferCode + collapsed Other harnesses) ----
         let harness_chip = |id: (&'static str, usize), pid: &str, pname: &str, on: bool, cx: &mut Context<Self>| {
@@ -691,32 +605,23 @@ impl Root {
                 .occlude()
                 .track_focus(&focus)
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    // Enter picks the highlighted row; ⌘Enter (Ctrl+Enter) starts the thread.
                     let k = e.keystroke.key.as_str();
                     let m = e.keystroke.modifiers;
-                    if k == "enter" && !m.platform && !m.control && !m.alt {
+                    let primary = if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform };
+                    if k == "enter" && primary && !m.alt && !m.shift {
                         cx.stop_propagation();
                         this.submit_new_thread(window, cx);
+                    } else if k == "enter" && !m.modified() {
+                        cx.stop_propagation();
+                        let at = this.sidebar.new_thread.as_ref().map_or(0, |nt| nt.where_list.cursor);
+                        this.pick_new_thread_row(at, 1, window, cx);
                     } else if k == "escape" && !m.modified() {
                         cx.stop_propagation();
                         this.close_new_thread(cx);
-                    } else if matches!(k, "right" | "down") || (k == "tab" && !m.shift && !m.platform && !m.control && !m.alt) {
+                    } else if matches!(k, "up" | "down") && !m.modified() {
                         cx.stop_propagation();
-                        let all = this.all_new_thread_targets(cx);
-                        if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                            nt.target = cycle_target(&all, &nt.target, 1);
-                            nt.use_worktree = None;
-                            nt.error = None;
-                        }
-                        cx.notify();
-                    } else if matches!(k, "left" | "up") || (k == "tab" && m.shift && !m.platform && !m.control && !m.alt) {
-                        cx.stop_propagation();
-                        let all = this.all_new_thread_targets(cx);
-                        if let Some(nt) = this.sidebar.new_thread.as_mut() {
-                            nt.target = cycle_target(&all, &nt.target, -1);
-                            nt.use_worktree = None;
-                            nt.error = None;
-                        }
-                        cx.notify();
+                        this.step_new_thread_row(k == "down", cx);
                     }
                 }))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -766,7 +671,7 @@ impl Root {
                                 .flex_col()
                                 .gap_1p5()
                                 .child(div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).child("Where"))
-                                .child(ws_row),
+                                .child(where_block),
                         )
                         .when(show_local_options, |d| {
                             d.child(
@@ -843,7 +748,7 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::{
-        RemoteTarget, TargetChoice, cycle_target, default_provider, default_target, effective_mode,
+        RemoteTarget, TargetChoice, default_provider, default_target, effective_mode,
         find_or_create_workspace_for_folder, resolve_target, same_folder, split_harnesses,
     };
     use crate::code::protocol::Mode;
@@ -1014,17 +919,5 @@ mod tests {
         let (primary2, others2) = split_harnesses(&s);
         assert_eq!(primary2, None);
         assert_eq!(others2.len(), 2);
-    }
-
-    #[test]
-    fn keyboard_cycle_target_wraps_across_workspaces_remotes_and_no_project() {
-        let targets = vec![
-            TargetChoice::Workspace("w1".into()),
-            TargetChoice::Workspace("w2".into()),
-            TargetChoice::NoProject,
-        ];
-        assert_eq!(cycle_target(&targets, &targets[0], 1), targets[1]);
-        assert_eq!(cycle_target(&targets, &targets[2], 1), targets[0]);
-        assert_eq!(cycle_target(&targets, &targets[0], -1), targets[2]);
     }
 }

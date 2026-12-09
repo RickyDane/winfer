@@ -110,6 +110,7 @@ fn rewrite_ui(ui: &mut Map<String, Value>, merged: &[Merged], names: &[(String, 
             ids(sidebar.get_mut(key), &section);
         }
     }
+    ids(ui.get_mut(super::RECENT_WHERE_KEY), &kept_of);
     // Home's tasks: the workspace they run in, by id and by name.
     if let Some(Value::Array(tasks)) = ui.get_mut("home").and_then(|h| h.get_mut("tasks")) {
         for t in tasks {
@@ -155,6 +156,7 @@ mod tests {
                 "worktrees": { "setupScripts": { "ws-b": "pnpm i" } },
                 "sidebar": { "collapsedSections": ["ws:ws-b", "ws:ws-a", "ready"], "expandedWorktrees": ["ws-b"] },
                 "home": { "tasks": [{ "id": "t1", "workspace": "quizzy", "workspaceId": "ws-b", "panes": ["p2"] }, { "id": "t2", "workspaceId": "ws-home" }] },
+                "recentWhere": ["ws-b", "ws-home", "ws-a"],
             }),
         );
         let user: Vec<&Workspace> = s.workspaces.iter().filter(|w| w.is_user_workspace()).collect();
@@ -171,6 +173,7 @@ mod tests {
         assert_eq!(s.rest["sidebar"]["expandedWorktrees"], json!(["ws-a"]));
         assert_eq!(s.rest["home"]["tasks"][0]["workspaceId"], "ws-a");
         assert_eq!(s.rest["home"]["tasks"][1]["workspaceId"], "ws-home");
+        assert_eq!(s.recent_where(), ["ws-a", "ws-home"]);
 
         // Saved and loaded again: the same, and a pane added later lands in the kept one.
         let mut again = AppState::default();

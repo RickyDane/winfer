@@ -30,6 +30,23 @@ pub const NO_PROJECT_WORKSPACE_ID: &str = "no-project";
 /// Display name for standalone threads running without a project workspace.
 pub const NO_PROJECT_LABEL: &str = "No project";
 
+/// `ui` key of the projects threads were last started or worked in (most recent first).
+pub const RECENT_WHERE_KEY: &str = "recentWhere";
+const MAX_RECENT_WHERE: usize = 100;
+
+/// A target's key in [`AppState::recent_where`]: a remote workspace's mirror names the machine's.
+pub fn recent_where_key(w: &Workspace) -> String {
+    match &w.remote {
+        Some(r) => remote_where_key(&r.peer, &r.workspace),
+        None => w.id.clone(),
+    }
+}
+
+/// [`AppState::recent_where`]'s key of a paired machine's workspace.
+pub fn remote_where_key(peer: &str, workspace: &str) -> String {
+    format!("remote:{peer}:{workspace}")
+}
+
 /// How the threads-first sidebar groups live threads (`ui.sidebar.threadGrouping`).
 /// Defaults to `Lifecycle`; safely reads legacy `ui.sidebar.grouping` values (`"tasks"`, `"agents"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1048,6 +1065,27 @@ impl AppState {
         if !self.expanded_workspaces.iter().any(|w| w == id) {
             self.expanded_workspaces.push(id.to_string());
         }
+        if let Some(key) = self.workspaces.iter().find(|w| w.id == id).map(recent_where_key) {
+            self.touch_recent_where(&key);
+        }
+    }
+
+    /// Where threads were last started or worked, most recent first: local workspace ids and
+    /// `remote:<peer>:<their workspace id>` (see [`recent_where_key`]).
+    pub fn recent_where(&self) -> Vec<String> {
+        self.rest.get(RECENT_WHERE_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+
+    /// Puts `key` first in [`Self::recent_where`].
+    pub fn touch_recent_where(&mut self, key: &str) {
+        let mut list = self.recent_where();
+        if list.first().map(String::as_str) == Some(key) {
+            return;
+        }
+        list.retain(|k| k != key);
+        list.insert(0, key.to_string());
+        list.truncate(MAX_RECENT_WHERE);
+        self.rest.insert(RECENT_WHERE_KEY.to_string(), serde_json::json!(list));
     }
 
     /// A state with one workspace, `home` on `~` (as a first launch used to have): for tests

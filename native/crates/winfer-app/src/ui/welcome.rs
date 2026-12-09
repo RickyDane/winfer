@@ -10,6 +10,7 @@ use crate::code::protocol::Mode;
 use crate::model::{AddPane, AppState};
 use crate::ui::code_view::{pill, tip};
 use super::home::FirstMessage;
+use super::where_picker::{WhereList, WherePick};
 use super::new_thread::{TargetChoice, RemoteTarget, default_target, effective_mode, find_or_create_workspace_for_folder, other_harnesses_label, resolve_target, split_harnesses, target_label, target_mark};
 use crate::ui::code_pickers::{ModelPanel, ModelPanelActions, effort_glyph, effort_hint, effort_label, effort_levels, mark, model_panel};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -70,9 +71,8 @@ pub(super) struct WelcomeUi {
     /// The project picked in the composer, with the workspace the screen showed then (`None`:
     /// that workspace itself).
     target: Option<(String, TargetChoice)>,
-    /// The highlighted row of the open project menu (the one past the targets: "Open folder…").
-    target_cursor: usize,
-    target_focus: Option<FocusHandle>,
+    /// The open project menu's search and keyboard row.
+    target_list: Option<super::where_picker::WhereList>,
     /// The mode a new winfer code session starts in when none is picked (harness config).
     pub(super) default_mode: Option<Mode>,
     /// The WinferCode model picker's rail tab, keyboard row and listed rows while it is open.
@@ -120,7 +120,7 @@ fn welcome_mode_for(target: &TargetChoice, picked: Option<(Mode, bool)>, default
 }
 
 /// A chosen folder's workspace (reused or added), without leaving the screen shown.
-fn add_folder_keeping_view(state: &mut AppState, path: &str) -> String {
+pub(super) fn add_folder_keeping_view(state: &mut AppState, path: &str) -> String {
     let (shown, focused) = (state.active_workspace_id.clone(), state.focused_pane_id.clone());
     let (id, _) = find_or_create_workspace_for_folder(state, path);
     state.active_workspace_id = shown;
@@ -179,11 +179,15 @@ fn menu_key(key: &str, shift: bool, cursor: usize, len: usize) -> Option<MenuKey
         "down" => Some(MenuKey::Move((cursor + 1) % len)),
         "up" => Some(MenuKey::Move((cursor + len - 1) % len)),
         "tab" => Some(MenuKey::Move(if shift { (cursor + len - 1) % len } else { (cursor + 1) % len })),
-        "enter" | "space" => Some(MenuKey::Pick(cursor.min(len - 1))),
+        // Not space: the menu's search takes it.
+        "enter" => Some(MenuKey::Pick(cursor.min(len - 1))),
         "escape" => Some(MenuKey::Close),
         _ => None,
     }
 }
+
+/// The project menu's width: room for a name and its folder.
+const WHERE_MENU_W: Pixels = px(340.0);
 
 fn welcome_heading(target: &TargetChoice, name: &str) -> String {
     match target {
@@ -568,40 +572,51 @@ impl Root {
         cx.notify();
     }
 
-    fn open_welcome_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.welcome_target(cx);
-        self.welcome.target_cursor = self.all_new_thread_targets(cx).iter().position(|t| *t == current).unwrap_or(0);
+    /// The project menu's rows for its current search.
+    fn welcome_where_items(&self, cx: &App) -> Vec<super::where_picker::WhereItem> {
+        let query = self.welcome.target_list.as_ref().map(|l| l.query(cx)).unwrap_or_default();
+        super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), &query)
+    }
+
+    pub(super) fn open_welcome_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = WherePick::Target(self.welcome_target(cx));
+        let mut list = WhereList::new(window, cx, |this| this.welcome.target_list.as_mut());
+        let items = super::where_picker::where_items(self.state.read(cx), &self.online_remote_targets(), "");
+        list.set_cursor(items.iter().position(|i| i.pick == current).unwrap_or(0), items.len());
+        list.focus(window, cx);
+        self.welcome.target_list = Some(list);
         self.welcome.open = Some(WelcomePicker::Target);
-        let focus = self.welcome.target_focus.get_or_insert_with(|| cx.focus_handle()).clone();
-        focus.focus(window, cx);
         cx.notify();
     }
 
     fn close_welcome_targets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.welcome.open = None;
+        self.welcome.target_list = None;
         if let Some(input) = self.welcome.input.clone() {
             input.update(cx, |i, cx| i.focus(window, cx));
         }
         cx.notify();
     }
 
-    /// Row `index` of the project menu: a target, or past them "Open folder…".
+    /// Row `index` of the project menu: a target, or "Open folder…".
     fn pick_welcome_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.all_new_thread_targets(cx).get(index).cloned();
+        let pick = self.welcome_where_items(cx).into_iter().nth(index).map(|i| i.pick);
         self.close_welcome_targets(window, cx);
-        match target {
-            Some(target) => self.set_welcome_target(target, cx),
-            None => self.pick_folder(window, cx, |this, path, _, cx| {
+        match pick {
+            Some(WherePick::Target(target)) => self.set_welcome_target(target, cx),
+            Some(WherePick::OpenFolder) => self.pick_folder(window, cx, |this, path, _, cx| {
                 let mut id = None;
                 this.update_state(cx, |s| id = Some(add_folder_keeping_view(s, &path)));
                 if let Some(id) = id {
                     this.set_welcome_target(TargetChoice::Workspace(id), cx);
                 }
             }),
+            None => {}
         }
     }
 
-    /// Mod+P on the welcome screen opens the project menu; arrows, Enter and Esc work in it.
+    /// Mod+P on the welcome screen opens the project menu; typing searches it, arrows, Enter
+    /// and Esc work in it.
     pub(super) fn welcome_target_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.welcome_showing(cx) {
             return false;
@@ -620,10 +635,14 @@ impl Root {
         if !open || primary || m.alt {
             return false;
         }
-        let rows = self.all_new_thread_targets(cx).len() + 1;
-        match menu_key(key, m.shift, self.welcome.target_cursor, rows) {
+        let rows = self.welcome_where_items(cx).len();
+        let cursor = self.welcome.target_list.as_ref().map_or(0, |l| l.cursor);
+        match menu_key(key, m.shift, cursor, rows) {
             Some(MenuKey::Move(to)) => {
-                self.welcome.target_cursor = to;
+                if let Some(list) = self.welcome.target_list.as_mut() {
+                    list.set_cursor(to, rows);
+                    list.scroll.scroll_to_item(list.cursor);
+                }
                 cx.notify();
             }
             Some(MenuKey::Pick(row)) => self.pick_welcome_row(row, window, cx),
@@ -957,30 +976,17 @@ impl Root {
                     })),
             )
         });
-        let target_menu = (open == Some(WelcomePicker::Target)).then(|| {
-            let targets = self.all_new_thread_targets(cx);
-            let cursor = self.welcome.target_cursor;
-            let mut list = div().id("welcome-target-list").flex().flex_col().gap_px().max_h(px(280.0)).overflow_y_scroll().p_1p5();
-            let row = |i: usize, glyph: AnyElement, label: String, on: bool, cx: &mut Context<Self>| {
-                div().id(("wt-opt", i)).flex().items_center().gap_2().h(px(30.0)).flex_shrink_0().px_2p5().rounded_md().cursor_pointer().text_size(px(12.5))
-                    .when(i == cursor, |d| d.bg(c.hover).text_color(c.fg))
-                    .when(i != cursor, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
-                    .on_click(cx.listener(move |this, _, window, cx| this.pick_welcome_row(i, window, cx)))
-                    .child(div().w(px(16.0)).flex_shrink_0().flex().justify_center().child(glyph))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(on, |d| d.child(Icon::new(IconName::Check).size(px(13.0)).text_color(c.accent)))
-            };
-            for (i, choice) in targets.iter().enumerate() {
-                let label = target_label(self.state.read(cx), choice);
-                list = list.child(row(i, target_mark(choice, &label, c.subtle), label, *choice == target, cx));
-            }
-            list = list.child(row(targets.len(), Icon::new(IconName::FolderOpen).size(px(12.5)).text_color(c.subtle).into_any_element(), "Open folder…".to_string(), false, cx));
-            let focus = self.welcome.target_focus.get_or_insert_with(|| cx.focus_handle()).clone();
-            let panel = div().id("welcome-target-pop").track_focus(&focus).w(px(270.0)).rounded_xl().bg(c.raised).shadow_lg().occlude()
+        // The project menu: the New thread dialog's searchable "Where" list.
+        let where_items = self.welcome_where_items(cx);
+        let target_menu = (open == Some(WelcomePicker::Target)).then(|| self.welcome.target_list.as_ref().map(|list| {
+            let on_pick: super::where_picker::OnPick = std::rc::Rc::new(|this: &mut Self, i, _, window, cx| this.pick_welcome_row(i, window, cx));
+            let rows = super::where_picker::where_rows(c, "wt-where", &where_items, list, Some(&target), on_pick, cx);
+            let panel = div().w(WHERE_MENU_W).flex().flex_col().gap(crate::theme::SP_3).p(crate::theme::SP_3).rounded(crate::theme::R_LG).border_1().border_color(c.border).bg(c.raised).shadow_lg().occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(list);
+                .child(super::where_picker::where_search(c, list))
+                .child(rows);
             deferred(anchored().snap_to_window_with_margin(px(8.0)).child(div().pt_1p5().child(panel))).with_priority(10)
-        });
+        })).flatten();
         let target_btn = div().relative().flex_shrink_0().children(target_menu).child(
             pill(c, "welcome-target-btn", Some(match &target {
                 // A folder, not the workspace's letter: the chip reads as "where it runs".
