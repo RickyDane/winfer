@@ -121,7 +121,8 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
             .child(setup.collapsed_summary())
             .child(Icon::new(IconName::ChevronRight).size(px(12.0)).text_color(c.subtle));
 
-        return Some(line.into_any_element());
+        // Only the text is the button, not the whole row.
+        return Some(div().w_full().flex().child(line).into_any_element());
     }
 
     // Expanded, inline like a tool-call group: header, then steps, actions and raw details hung off a thin line.
@@ -137,30 +138,17 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
         SetupPhase::Running | SetupPhase::Done => c.fg,
     };
 
-    let collapse_btn = (setup.phase == SetupPhase::Done).then(|| {
-        let toggle_id = pid.clone();
-        div()
-            .id(SharedString::from(format!("setup-collapse-{pid}")))
-            .px_1p5()
-            .py_0p5()
-            .rounded_md()
-            .cursor_pointer()
-            .text_color(c.subtle)
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-            .tooltip(|window, cx| Tooltip::new("Collapse setup summary").build(window, cx))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.stop_propagation();
-                cx.emit(SetupActionEvent::ToggleCollapsed(toggle_id.clone()));
-            }))
-            .child(Icon::new(IconName::ChevronDown).size(px(12.5)))
-    });
-
+    // A finished setup folds back from its whole title, not just the chevron.
+    let can_collapse = setup.phase == SetupPhase::Done;
+    let toggle_id = pid.clone();
     let header = div()
-        .w_full()
+        .id(SharedString::from(format!("setup-collapse-{pid}")))
+        .max_w_full()
+        .self_start()
         .flex()
         .items_center()
         .gap_1p5()
+        .rounded_md()
         .child(
             div()
                 .flex()
@@ -177,7 +165,18 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
                         .child(setup.header_title()),
                 ),
         )
-        .children(collapse_btn);
+        .when(can_collapse, |d| {
+            d.cursor_pointer()
+                .text_color(c.subtle)
+                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                .tooltip(|window, cx| Tooltip::new("Collapse setup summary").build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(SetupActionEvent::ToggleCollapsed(toggle_id.clone()));
+                }))
+                .child(Icon::new(IconName::ChevronDown).size(px(12.5)))
+        });
 
     let mut steps_col = div().w_full().flex().flex_col().gap(px(if compact { 3.0 } else { 5.0 }));
     for (idx, step) in setup.steps.iter().enumerate() {
