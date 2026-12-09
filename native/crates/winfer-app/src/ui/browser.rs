@@ -10,7 +10,7 @@ mod selection;
 pub mod shortcuts;
 pub mod zoom;
 
-use crate::theme::{H_BTN, H_BTN_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_4, SP_6, T_SM, T_XS};
+use crate::theme::{H_BTN, H_BTN_SM, ICON_XS, R_MD, R_SM, SP_2, SP_4, SP_6, T_SM, T_XS};
 use super::kit::icon_button;
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
