@@ -10,7 +10,8 @@ mod selection;
 pub mod shortcuts;
 pub mod zoom;
 
-use crate::theme::{H_BTN, R_MD, R_SM, SP_2, SP_4, SP_6, T_SM, T_XS};
+use crate::theme::{H_BTN, H_BTN_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_4, SP_6, T_SM, T_XS};
+use super::kit::icon_button;
 use context_menu::{ContextAction, ContextMenu, ContextProbe};
 use cursor::CursorProbeState;
 use dialogs::JsDialogState;
@@ -76,6 +77,10 @@ pub struct ConsoleEntry {
     #[serde(default)]
     pub source: Option<String>,
 }
+
+/// Panel widths (px) below which the zoom control drops its percentage, and below which it goes.
+const ZOOM_LABEL_MIN: f32 = 460.0;
+const ZOOM_HIDE_BELOW: f32 = 340.0;
 
 /// The agent's mouse in a tab, in page pixels.
 #[derive(Clone, Copy)]
@@ -1281,8 +1286,6 @@ pub struct BrowserPanel {
     mobile: HashSet<String>,
     /// Page sizes set by dragging the page's edges or by an agent, per tab id.
     sizes: HashMap<String, (u32, u32)>,
-    /// Page zoom by tab, where it isn't 100%.
-    zooms: HashMap<String, f32>,
     find: Option<find::FindBar>,
     ime: ime::Ime,
     /// Where the page was last clicked, for the input method's candidate window.
@@ -1403,7 +1406,6 @@ impl BrowserPanel {
             notice: None,
             mobile: HashSet::new(),
             sizes: HashMap::new(),
-            zooms: HashMap::new(),
             find: None,
             ime: Default::default(),
             ime_anchor: None,
@@ -1822,24 +1824,33 @@ impl BrowserPanel {
         cx.notify();
     }
 
-    fn zoom(&self) -> f32 {
-        self.active().and_then(|(_, t)| self.zooms.get(&t.id).copied()).unwrap_or(1.0)
+    /// The shown page's site, which its zoom is saved under.
+    fn zoom_origin(&self) -> Option<String> {
+        self.active().and_then(|(_, t)| zoom::origin_key(&t.url))
     }
 
-    /// Zooms the shown tab. A page with a size of its own (dragged, or an agent's) goes back to
+    /// The saved zoom of the shown page's site (100% for pages without one, like a blank tab).
+    fn zoom(&self, cx: &App) -> f32 {
+        self.zoom_origin().map_or(1.0, |o| zoom::stored(&self.state.read(cx).rest, &o))
+    }
+
+    /// Zooms the shown page's site and saves it in the settings, so every tab of that site and
+    /// later sessions use it. A page with a size of its own (dragged, or an agent's) goes back to
     /// fitting the panel; the phone view keeps the phone's size and doesn't zoom.
     fn zoom_page(&mut self, action: zoom::ZoomAction, cx: &mut Context<Self>) {
         if self.is_mobile() {
             return;
         }
-        let Some(id) = self.active().map(|(_, t)| t.id.clone()) else { return };
-        let next = zoom::step(self.zoom(), action);
-        self.sizes.remove(&id);
-        if next == 1.0 {
-            self.zooms.remove(&id);
-        } else {
-            self.zooms.insert(id, next);
+        let Some(origin) = self.zoom_origin() else { return };
+        if let Some((_, tab)) = self.active() {
+            let id = tab.id.clone();
+            self.sizes.remove(&id);
         }
+        let next = zoom::step(self.zoom(cx), action);
+        self.state.update(cx, |s, cx| {
+            zoom::store(&mut s.rest, &origin, next);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -2165,7 +2176,7 @@ impl BrowserPanel {
         self.bounds = page_rect(bounds, own);
         let (width, height) = own.unwrap_or(((bounds.size.width / px(1.0)).round() as u32, (bounds.size.height / px(1.0)).round() as u32));
         let scale = settings.effective_scale(scale, mobile);
-        let (width, height, scale) = if own.is_none() { zoom::zoomed(width, height, scale, self.zoom()) } else { (width, height, scale) };
+        let (width, height, scale) = if own.is_none() { zoom::zoomed(width, height, scale, self.zoom(cx)) } else { (width, height, scale) };
         if width < 2 || height < 2 {
             return;
         }
@@ -3276,6 +3287,7 @@ impl BrowserPanel {
         let mobile = self.is_mobile();
         let certs_off = self.workspace.as_ref().is_some_and(|w| self.invalid_certs.contains(w));
         let sized = self.active().is_some_and(|(_, t)| self.sizes.contains_key(&t.id));
+        let zoomable = !mobile && self.zoom_origin().is_some() && f32::from(self.panel_bounds.size.width) >= ZOOM_HIDE_BELOW;
         let errors = self.active().map_or(0, |(_, t)| self.console.get(&t.id).map_or(0, |l| l.iter().filter(|e| e.level == "error").count()));
         let active_tab = self.active().map(|(_, t)| t);
         let loading = active_tab.is_some_and(|t| t.loading);
@@ -3361,13 +3373,6 @@ impl BrowserPanel {
                     })),
             )
             .child(omni)
-            .when(self.zoom() != 1.0 && !mobile && !sized, |d| d.child(
-                div().id("zoom").h(px(28.0)).px(px(6.0)).flex_shrink_0().flex().items_center().rounded(px(7.0)).cursor_pointer()
-                    .text_size(T_XS).text_color(c.accent).bg(Hsla { a: 0.14, ..c.accent })
-                    .tooltip(tip("Reset zoom"))
-                    .on_click(cx.listener(|this, _, _, cx| this.zoom_page(zoom::ZoomAction::Reset, cx)))
-                    .child(format!("{}%", (self.zoom() * 100.0).round() as u32)),
-            ))
             .child(button("pick", IconName::MousePointer2, self.picking).tooltip(tip("Pick an element and send it to the agent")).on_click(cx.listener(|this, _, _, cx| this.toggle_pick(cx))))
             .child(button("console", IconName::Code, self.console_open).tooltip(tip("Console and network errors")).on_click(cx.listener(|this, _, _, cx| {
                 this.console_open = !this.console_open;
@@ -3380,6 +3385,34 @@ impl BrowserPanel {
             .child(button("undock", if self.undocked { IconName::PanelRight } else { IconName::AppWindow }, false)
                 .tooltip(tip(if self.undocked { "Dock the browser back into the side panel" } else { "Undock the browser into its own window" }))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleWindow))))
+            .when(zoomable, |d| d.child(self.render_zoom(c, cx)))
+    }
+
+    /// "− 100% +" at the toolbar's right end: icon buttons and the percentage, which resets on
+    /// click. Narrow panels drop the percentage (the tooltips keep it) and very narrow ones the
+    /// whole control (⌘+ ⌘− ⌘0 still work).
+    fn render_zoom(&self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let zoom = self.zoom(cx);
+        let width = f32::from(self.panel_bounds.size.width);
+        let tip = |text: String| move |window: &mut Window, cx: &mut App| Tooltip::new(text.clone()).build(window, cx);
+        let step = |id: &'static str, icon: IconName, action: zoom::ZoomAction, label: &str, cx: &mut Context<Self>| {
+            let on = zoom::can_step(zoom, action);
+            icon_button(c, id, true).when(!on, |d| d.opacity(0.35).cursor_default().hover(|d| d))
+                .tooltip(tip(format!("{label} ({}%)", zoom::percent(zoom))))
+                .on_click(cx.listener(move |this, _, _, cx| this.zoom_page(action, cx)))
+                .child(Icon::new(icon).size(ICON_XS))
+        };
+        div().flex().items_center().flex_shrink_0().when(width >= ZOOM_LABEL_MIN, |d| d.gap(SP_1))
+            .child(step("zoom-out", IconName::Minus, zoom::ZoomAction::Out, "Zoom out", cx))
+            .when(width >= ZOOM_LABEL_MIN, |d| d.child(
+                div().id("zoom").h(H_BTN_SM).min_w(px(38.0)).px(SP_2).flex().items_center().justify_center().rounded(R_SM).cursor_pointer()
+                    .text_size(T_XS).text_color(if zoom == 1.0 { c.muted } else { c.fg })
+                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                    .tooltip(tip("Reset zoom (⌘0)".into()))
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom_page(zoom::ZoomAction::Reset, cx)))
+                    .child(format!("{}%", zoom::percent(zoom))),
+            ))
+            .child(step("zoom-in", IconName::Plus, zoom::ZoomAction::In, "Zoom in", cx))
     }
 
     /// "An agent is driving this tab", while one used it in the last few seconds.
@@ -3885,7 +3918,7 @@ impl Render for BrowserPanel {
                         })
                         .detach();
                     }
-                    let zoom = if this.own_size().is_none() { this.zoom() } else { 1.0 };
+                    let zoom = if this.own_size().is_none() { this.zoom(cx) } else { 1.0 };
                     let delta = point(delta.x / zoom, delta.y / zoom);
                     // Natural-scroll sign: the page moves with the fingers.
                     this.send("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": -(delta.x / px(1.0)), "deltaY": -(delta.y / px(1.0)), "modifiers": cdp_modifiers(&e.modifiers) }));
