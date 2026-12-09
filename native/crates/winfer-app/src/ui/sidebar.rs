@@ -63,6 +63,8 @@ pub(super) struct SidebarUi {
     /// Direct `+` New Thread modal state.
     pub new_thread: Option<super::new_thread::NewThreadUi>,
     listings: HashMap<String, Option<Vec<Value>>>,
+    /// When each folder's listing was last read: hovering rows re-reads only a stale one.
+    listed_at: HashMap<String, std::time::Instant>,
     pending: HashSet<String>,
     /// The branch checked out in each local folder an agent works in without its own worktree.
     pub heads: HashMap<String, Option<String>>,
@@ -78,6 +80,15 @@ pub(super) struct SidebarUi {
 
 /// Seconds between looks at those folders for a branch switch.
 const HEADS_EVERY: u32 = 3;
+
+/// How long a folder's `git worktree list` stays good for tooltips. Reading it spawns a git process
+/// per worktree, so hovering rows must not re-read it every time.
+const LISTING_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `dir`'s listing needs reading: never read, or older than `LISTING_TTL`.
+fn listing_stale(read_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    read_at.is_none_or(|t| now.saturating_duration_since(t) >= LISTING_TTL)
+}
 
 /// The folders thread rows may name a branch for: local workspaces and where their agents work.
 fn head_dirs(s: &AppState) -> HashSet<String> {
@@ -691,7 +702,7 @@ impl Root {
     }
 
     fn refresh_listing(&mut self, dir: String, cx: &mut Context<Self>) {
-        if !self.sidebar.pending.insert(dir.clone()) {
+        if !listing_stale(self.sidebar.listed_at.get(&dir).copied(), std::time::Instant::now()) || !self.sidebar.pending.insert(dir.clone()) {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -700,8 +711,12 @@ impl Root {
             let found = found.ok().and_then(Result::ok).and_then(|l| serde_json::to_value(l).ok()).and_then(|v| v.as_array().cloned());
             let _ = this.update(cx, |this, cx| {
                 this.sidebar.pending.remove(&dir);
-                this.sidebar.listings.insert(dir, found);
-                cx.notify();
+                this.sidebar.listed_at.insert(dir.clone(), std::time::Instant::now());
+                // Unchanged (the usual re-read): no repaint of the whole window.
+                if this.sidebar.listings.get(&dir) != Some(&found) {
+                    this.sidebar.listings.insert(dir, found);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1301,7 +1316,9 @@ impl Root {
         let s = self.state.read(cx);
         let active = thread_row_active(item, s.view(), self.home.thread.as_deref(), s.focused_pane_id.as_deref());
         let mono = crate::fonts::mono(cx);
-        let tip = self.thread_tooltip(item, cx);
+        // Built when the tooltip shows, not on every render of every row.
+        let tip_root = cx.entity();
+        let tip_item = item.clone();
         let status_pill = thread_status_pill(item, show_workspace, c);
 
         let pane_id_for_rename = item.id.pane_id();
@@ -1406,7 +1423,10 @@ impl Root {
             .when(active, |d| d.bg(c.raised).border_color(c.border))
             .when(!active, |d| d.border_color(gpui_kit::transparent_black()).hover(move |d| d.bg(c.hover)))
             .when(settled_dim, |d| d.opacity(0.75))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .tooltip(move |window, cx| {
+                let tip = tip_root.read(cx).thread_tooltip(&tip_item, cx);
+                Tooltip::new(tip).build(window, cx)
+            })
             .when_some(hover_dir, |d, dir| {
                 d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if *hovered {
@@ -2401,7 +2421,7 @@ pub(super) fn reveal_path(path: &str) {
 mod tests {
     use super::{
         archived_panes, checkout_details, collapsed_agents_summary, expanded_list, filter_archived_panes, format_branch, group_panes, monogram, most_urgent_status, move_item, name_hue, section_open,
-        short_goal, task_row_state, task_row_title, task_swap_key, tasks_elsewhere, thread_row_active, toggle_expanded, toggle_section, workspace_tooltip,
+        LISTING_TTL, listing_stale, short_goal, task_row_state, task_row_title, task_swap_key, tasks_elsewhere, thread_row_active, toggle_expanded, toggle_section, workspace_tooltip,
     };
     use super::super::home::{HomeTask, Stage, TaskMode};
     use super::super::threads::{LifecycleBucket, SubThread, ThreadId, ThreadItem, ThreadKind, ThreadModel, ThreadStatus, ThreadSummary};
@@ -2724,6 +2744,16 @@ mod tests {
         assert_eq!(most_urgent_status([AgentStatus::Done, AgentStatus::Working, AgentStatus::Idle]), Some(AgentStatus::Working));
         assert_eq!(most_urgent_status([AgentStatus::Working, AgentStatus::Error, AgentStatus::Done]), Some(AgentStatus::Error));
         assert_eq!(most_urgent_status([AgentStatus::Error, AgentStatus::NeedsInput, AgentStatus::Working]), Some(AgentStatus::NeedsInput));
+    }
+
+    #[test]
+    fn listing_is_read_once_per_ttl_not_per_hover() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        assert!(listing_stale(None, now), "never read: read it");
+        assert!(!listing_stale(Some(now), now), "just read: hovering again must not re-run git");
+        assert!(!listing_stale(Some(now), now + LISTING_TTL - Duration::from_secs(1)));
+        assert!(listing_stale(Some(now), now + LISTING_TTL), "stale: read again");
     }
 
     #[test]
