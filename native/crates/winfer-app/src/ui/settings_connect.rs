@@ -313,7 +313,7 @@ impl Root {
                         .child(div().size(px(7.0)).rounded_full().bg(c.warning))
                         .child(div().flex_1().text_size(px(12.5)).text_color(c.fg).child("Reaching the other machine…"))
                         .child(countdown)
-                        .child(cancel)
+                        .child(cancel).into_element()
                 }
             }
             Some(PairStatus::Code { code, peer_name, peer_kind, confirmed, incoming }) => {

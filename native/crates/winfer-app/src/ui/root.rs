@@ -2165,7 +2165,19 @@ impl Render for Root {
                     if let Some(tab) = parts.next().map(leak) {
                         cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(Duration::from_millis(500)).await;
-                            let _ = this.update(cx, |this, cx| this.set_page_tab(page, tab, cx));
+                            // WinferCode keeps its tab elsewhere: `settings:winfer-code:Thinking levels` opens the tab of that label.
+                            let _ = this.update(cx, |this, cx| if page == "winfer-code" { this.open_tab_for_hit(page, tab); cx.notify() } else { this.set_page_tab(page, tab, cx) });
+                        })
+                        .detach();
+                    }
+                    // `WINFER_NATIVE_SETTINGS_SCROLL=<px>`: scrolls the page down by that much (for screenshots).
+                    if let Some(dy) = std::env::var("WINFER_NATIVE_SETTINGS_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_millis(1500)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.scroll_settings_by(dy);
+                                cx.notify();
+                            });
                         })
                         .detach();
                     }

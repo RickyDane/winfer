@@ -518,7 +518,7 @@ impl Root {
     }
 
     /// Opt-out for the anonymous usage data (telemetry.rs).
-    fn usage_data_card(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn usage_data_card(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let available = crate::telemetry::available();
         let on = available && crate::telemetry::enabled();
         let sub = if available { "Helps improve winfer. Never your prompts, code or files." } else { "This build doesn't send usage data." };

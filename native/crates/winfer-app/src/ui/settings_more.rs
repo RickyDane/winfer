@@ -58,7 +58,7 @@ pub(super) fn btn(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, l
 }
 
 /// A short note with an icon and a bold first line.
-pub(super) fn note_tile(c: Colors, icon: IconName, title: &str, text: &str) -> Div {
+pub(super) fn note_tile(c: Colors, icon: IconName, title: &str, text: &str) -> super::settings_kit::Panel {
     panel(c).flex_1().min_w_0().flex_row().items_start().gap_2p5().px_3().py_2p5()
         .child(div().pt(px(1.0)).text_color(c.accent).child(Icon::new(icon).size(px(15.0))))
         .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5().text_size(T_SM).line_height(px(17.0))
@@ -403,7 +403,7 @@ impl Root {
         (phrase, self.listen_mode(cx) == crate::listen::Mode::Wake)
     }
 
-    fn voice_hero(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn voice_hero(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let mono = crate::fonts::mono(cx);
         // Unknown until the keychain and Codex have been asked.
         let ready = self.voice_ready(cx);
@@ -442,7 +442,7 @@ impl Root {
     }
 
     /// Listen: the microphone, the wake phrase and the shortcut.
-    fn voice_listen(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn voice_listen(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let mono = crate::fonts::mono(cx);
         let selected = self.voice_str("inputDevice", cx).unwrap_or_default();
         let mut options = vec![(String::new(), "System default".to_string())];
@@ -542,7 +542,7 @@ impl Root {
     }
 
     /// Desktop mode, the mute switch and their global shortcuts.
-    fn voice_desktop(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn voice_desktop(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         use super::desktop_ui::{Pick, shortcut};
         let supported = crate::desktop::platform().supported();
         let prefs = self.desktop_prefs(cx);
@@ -609,7 +609,7 @@ impl Root {
     }
 
     /// The language speech is recognized in, on the device and by OpenAI.
-    fn speech_language_row(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn speech_language_row(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let options: Vec<(String, String)> = [(crate::dictation::AUTO, "Auto (Deutsch / English)"), ("en-US", "English"), ("de-DE", "Deutsch"), ("system", "System default")]
             .map(|(value, label)| (value.to_string(), label.to_string()))
             .to_vec();
@@ -627,7 +627,7 @@ impl Root {
     }
 
     /// Speak: Fish Audio's key, voice and model, and a test.
-    fn voice_speak(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn voice_speak(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let (fish_key, fish_voice, fish_voice_en, fish_voice_de, fish_model) = {
             let i = self.more.inputs.as_ref().unwrap();
             (i.fish_key.clone(), i.fish_voice.clone(), i.fish_voice_en.clone(), i.fish_voice_de.clone(), i.fish_model.clone())
@@ -667,7 +667,7 @@ impl Root {
     }
 
     /// Speak up on its own: spoken updates.
-    fn voice_updates(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn voice_updates(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let on = self.rest_bool("voice", "spokenUpdates", false, cx);
         let toggle = self.toggle("spoken-updates", on, c, cx, move |this, cx| this.set_rest("voice", "spokenUpdates", json!(!on), cx));
         panel(c).overflow_hidden()
@@ -861,7 +861,7 @@ impl Root {
             }
             _ => panel(c).flex_row().items_center().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
                 .child(Icon::new(IconName::Info).size(px(15.0)).text_color(c.accent))
-                .child(div().flex_1().min_w_0().child("Panes show no progress estimates and review cards no summaries until you pick a model above.")),
+                .child(div().flex_1().min_w_0().child("Panes show no progress estimates and review cards no summaries until you pick a model above.")).into_element(),
         };
 
         div().flex().flex_col().gap_4().pt_2()

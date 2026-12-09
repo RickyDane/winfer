@@ -610,7 +610,7 @@ impl Root {
     }
 
     /// Settings → Mobile → "Your servers": pair a phone with a paired server.
-    fn server_phones(&mut self, c: Colors, now: f64, cx: &mut Context<Self>) -> Option<Div> {
+    fn server_phones(&mut self, c: Colors, now: f64, cx: &mut Context<Self>) -> Option<super::settings_kit::Panel> {
         let connect = crate::connect::get()?;
         let servers: Vec<(String, String)> = connect.status().peers.into_iter().filter(|p| p.kind == winfer_connect::pairing::Kind::Server && p.link.via.is_some()).map(|p| (p.peer_id, p.name)).collect();
         if servers.is_empty() {

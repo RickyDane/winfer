@@ -25,7 +25,7 @@ fn megabytes(bytes: u64) -> String {
 }
 
 impl Root {
-    pub(super) fn voice_local(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    pub(super) fn voice_local(&mut self, c: Colors, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let chosen = self.voice_setting("tts", cx) == "local";
         let engine = self.seg_control("voice-tts", vec![(false, "Fish Audio"), (true, "On this computer")], chosen, c, cx, |this, local, cx| {
             this.set_rest("voice", "tts", json!(if local { "local" } else { "fish" }), cx);

@@ -110,7 +110,7 @@ pub(super) fn search_field(c: Colors, input: &Entity<InputState>, right: Option<
 }
 
 /// A note with an icon (the trust warnings).
-pub(super) fn note(c: Colors, icon: IconName, text: impl Into<SharedString>) -> Div {
+pub(super) fn note(c: Colors, icon: IconName, text: impl Into<SharedString>) -> super::settings_kit::Panel {
     panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
         .child(Icon::new(icon).size(px(15.0)).flex_shrink_0().mt(px(1.0)).text_color(c.accent))
         .child(div().flex_1().min_w_0().child(text.into()))

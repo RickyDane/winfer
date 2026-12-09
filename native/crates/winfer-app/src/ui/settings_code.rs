@@ -36,6 +36,9 @@ const TABS: [(CodeTab, &str, IconName); 6] = [
     (CodeTab::Mcp, "MCP servers", IconName::Plug),
 ];
 
+/// Width of a thinking-level card: equal cards that wrap in rows instead of stretching.
+const LEVEL_CARD_W: f32 = 136.0;
+
 /// The tab a setting found by the settings search is on.
 pub(super) fn tab_for_label(label: &str) -> CodeTab {
     match label {
@@ -338,7 +341,7 @@ impl Root {
             model,
             mode: st["mode"].as_str().unwrap_or("ask").to_string(),
         };
-        let live = panel(c).w(px(336.0)).flex_shrink_0().p_2()
+        let live = panel(c).w(px(272.0)).flex_shrink_0().p_2()
             .child(div().flex().items_center().px(px(2.0)).pb(px(7.0)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle)
                 .child("PREVIEW").child(div().flex_1()).child(div().font_family(mono.clone()).font_weight(FontWeight::NORMAL).child(format!("{}%", (scale * 100.0).round()))))
             .child(web_preview(c, mono.clone(), preview));
@@ -599,7 +602,7 @@ impl Root {
     }
 
     /// The context window as a bar, with the two compaction levels as markers to drag.
-    fn compaction_card(&mut self, c: Colors, st: &Value, cx: &mut Context<Self>) -> Div {
+    fn compaction_card(&mut self, c: Colors, st: &Value, cx: &mut Context<Self>) -> super::settings_kit::Panel {
         let mono = crate::fonts::mono(cx);
         let (mut trim, mut compact) = (st["trimAt"].as_u64().unwrap_or(0), st["compactAt"].as_u64().unwrap_or(0));
         match self.harness_page.ui.drag {
@@ -771,7 +774,7 @@ impl Root {
         };
 
         // Endpoint selector list.
-        let mut ep_list = panel(c);
+        let mut ep_list = panel(c).overflow_hidden();
         for (i, ep) in typed_apis.iter().enumerate() {
             let selected = i == sel_idx;
             let title = winfer_backend::local_llm::endpoint_display_name(ep);
@@ -786,8 +789,8 @@ impl Root {
                     .gap_2p5()
                     .px_4()
                     .py_2p5()
+                    .rounded(R_SM)
                     .cursor_pointer()
-                    .when(i > 0, |d| d.border_t_1().border_color(c.border))
                     .when(selected, |d| d.bg(alpha(c.accent, 0.10)))
                     .when(!selected, |d| d.hover(move |d| d.bg(c.hover)))
                     .on_click(cx.listener(move |this, _, window, cx| this.select_local_api(i, window, cx)))
@@ -890,8 +893,6 @@ impl Root {
                     .gap_2p5()
                     .px_4()
                     .py_2p5()
-                    .border_b_1()
-                    .border_color(c.border)
                     .child(div().flex_1().min_w_0().child(Input::new(&name_inp)))
                     .child(div().flex().items_center().gap_1p5().text_size(T_SM).text_color(c.muted).child("Enabled").child(ep_toggle))
                     .child(remove_btn),
@@ -902,7 +903,7 @@ impl Root {
                 let (text, color) = match r { Ok(t) => (t.clone(), c.success), Err(t) => (t.clone(), c.danger) };
                 div().px_4().pb_2p5().mt(px(-4.0)).text_xs().font_family(mono.clone()).text_color(color).child(text)
             }))
-            .child(div().border_t_1().border_color(c.border).child(row(c, "API format", Some(summary), format_picker)));
+            .child(row(c, "API format", Some(summary), format_picker));
 
         // Models filtered to this endpoint.
         let local_models = Self::models_for_endpoint(&all_models, &draft_cfg, enabled_count);
@@ -1043,7 +1044,7 @@ impl Root {
                 }))
                 .child(Icon::new(IconName::X).size(px(11.0)));
             let head = div().flex().items_center().justify_between().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(effort_label(level)).child(remove);
-            let card = div().flex_1().min_w(px(96.0)).flex().flex_col().gap(px(7.0)).p(px(10.0)).rounded(px(9.0)).bg(c.app).child(head);
+            let card = div().w(px(LEVEL_CARD_W)).flex_shrink_0().flex().flex_col().gap(px(7.0)).p(px(10.0)).rounded(px(9.0)).bg(c.app).child(head);
             let card = match budgets.get(level) {
                 Some(input) if level != "none" => {
                     let v = digits(&input.read(cx).value());
@@ -1055,7 +1056,7 @@ impl Root {
             };
             levels = levels.child(card);
         }
-        levels = levels.child(div().w(px(96.0)).flex_shrink_0().flex().items_center().p_1p5().rounded(px(9.0)).border_1().border_dashed().border_color(c.border_strong).child(Input::new(&new_level).appearance(false).text_size(px(11.5))));
+        levels = levels.child(div().w(px(LEVEL_CARD_W)).flex_shrink_0().flex().items_center().p_1p5().rounded(px(9.0)).border_1().border_dashed().border_color(c.border_strong).child(Input::new(&new_level).appearance(false).text_size(px(11.5))));
         let template = draft["templateEffort"] == true;
         let template_toggle = self.toggle("local-template", template, c, cx, move |this, cx| this.commit_local(Some(("templateEffort", json!(!template))), None, cx));
         let web = draft["webSearch"] == true;
