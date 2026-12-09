@@ -450,7 +450,7 @@ impl Root {
         }
         let all: Vec<(String, bool)> = s.all_panes().map(|p| (p.id.clone(), p.remote.is_none() && !p.archived)).collect();
         let seen = self.desktop.seen.take().unwrap_or_else(|| {
-            let shown: HashSet<String> = (s.view() == View::Overview).then(|| s.overview.layout.as_ref().map(leaves)).flatten().unwrap_or_default().into_iter().collect();
+            let shown: HashSet<String> = (s.view() == View::Workspace).then(|| s.active().and_then(|w| w.layout.as_ref()).map(leaves)).flatten().unwrap_or_default().into_iter().collect();
             all.iter().map(|(id, _)| id.clone()).filter(|id| !shown.contains(id)).collect()
         });
         for (id, local) in &all {

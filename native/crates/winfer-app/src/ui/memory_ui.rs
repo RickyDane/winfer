@@ -253,7 +253,7 @@ impl Root {
         }
         self.update_state(cx, |s| {
             s.settings_open = false;
-            s.set_view(View::Overview);
+            s.set_view(View::Workspace);
         });
         let open = |this: &mut Self, path: PathBuf, background: bool, cx: &mut Context<Self>| {
             let path = path.to_string_lossy().into_owned();

@@ -373,11 +373,10 @@ impl Root {
         }
     }
 
-    /// Shows a just started thread on the Overview, its tile focused with its composer
-    /// (WinferCode) or terminal.
+    /// Shows a just started thread focused with its composer (WinferCode) or terminal: among its
+    /// project's panes (on the Overview while that shows, or for No project).
     pub(super) fn focus_new_thread(&mut self, task_id: &str, pane: &str, provider: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_tile_on_overview(&super::thread_overview::thread_tile_id(task_id), None, cx);
-        self.focus_new_thread_tile(task_id, pane, provider, window, cx);
+        self.show_new_session(Some(task_id), pane, provider, None, window, cx);
     }
 
     /// Shows a just asked-for thread on another machine on the Overview, its tile focused.

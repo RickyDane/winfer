@@ -1,6 +1,6 @@
-//! The title bar's project tab, a split button: its main part shows the start page (the welcome
-//! screen, "What should agents do in …?") of the project in view, its chevron opens a popover of
-//! the open projects to switch to.
+//! The title bar's project tab, a split button between the Start tab and the Overview: its main
+//! part shows the focused project's panes (its threads' agents, tiled), its chevron opens a
+//! popover of the open projects to switch to.
 
 use super::commands::Command;
 use super::menu::{Badge, MenuItem};
@@ -41,16 +41,38 @@ pub(super) fn tab_label(s: &AppState) -> String {
     workspace_tab_entries(s).into_iter().find(|e| e.id == active).map_or_else(|| "Workspace".to_string(), |e| e.label)
 }
 
-/// The tab is lit while the start page shows.
+/// The tab is lit while the project's panes show (the Start tab is the start page's).
 pub(super) fn tab_active(view: &View) -> bool {
-    *view == View::Start
+    *view == View::Workspace
 }
 
 impl Root {
-    /// The tab's main part (and its shortcut): the start page of the project in view.
+    /// The tab's main part (and its shortcut): the panes of the project in view.
     pub(super) fn workspace_tab(&mut self, cx: &mut Context<Self>) {
+        self.open_workspace_panes(cx);
+    }
+
+    /// The title bar's Start tab: the start page of the project in view ("What should agents do
+    /// in …?"), its composer starting a thread.
+    pub(super) fn show_start_page(&mut self, cx: &mut Context<Self>) {
         let ws = self.state.read(cx).active().map(|w| w.id.clone());
         self.show_welcome_after(ws, cx);
+    }
+
+    /// The focused workspace's pane view, from wherever (Home, Overview, the start page).
+    pub(super) fn open_workspace_panes(&mut self, cx: &mut Context<Self>) {
+        self.update_state(cx, |s| {
+            s.set_view(View::Workspace);
+            // Coming back from the welcome screen nothing is focused: take the first pane.
+            if s.focused_pane_id.is_none() {
+                let id = s.active_workspace_id.clone();
+                if s.workspaces.iter().any(|w| w.id == id) {
+                    s.set_active_workspace(&id);
+                }
+            }
+        });
+        self.focused_view = None;
+        cx.notify();
     }
 
     /// The popover of open workspaces at `at`: monogram, name, a checkmark on the focused one.
@@ -122,9 +144,9 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn the_tab_is_lit_on_the_start_page_only() {
-        assert!(tab_active(&View::Start));
-        for v in [View::Home, View::Overview, View::Archive, View::Page("p".into())] {
+    fn the_tab_is_lit_while_the_projects_panes_show() {
+        assert!(tab_active(&View::Workspace));
+        for v in [View::Start, View::Home, View::Overview, View::Archive, View::Page("p".into())] {
             assert!(!tab_active(&v));
         }
     }
@@ -134,7 +156,7 @@ mod tests {
         let keys = super::super::commands::keys_for(&Command::WorkspaceTab, &AppState::new()).expect("the tab has a shortcut");
         assert!(keys.ends_with('P'), "{keys}");
         // No other command shares it.
-        let same = super::super::commands::BINDINGS.iter().filter(|b| b.title == "Start page").count();
+        let same = super::super::commands::BINDINGS.iter().filter(|b| b.title == "Panes of this project").count();
         assert_eq!(same, 1);
     }
 }

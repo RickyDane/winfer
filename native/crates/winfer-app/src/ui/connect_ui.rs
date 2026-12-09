@@ -511,8 +511,8 @@ impl Root {
         }
         let Some(id) = self.remote_tile_for(peer, pane_id, None, false, false, cx) else { return };
         self.state.update(cx, |s, cx| {
-            if s.view() != crate::model::View::Overview {
-                s.set_view(crate::model::View::Overview);
+            if s.view() != crate::model::View::Workspace {
+                s.view = Some(crate::model::View::Workspace);
             }
             s.focus_pane(&id);
             cx.notify();
@@ -761,7 +761,7 @@ impl Root {
                     let remote_ws = msg["workspaceId"].as_str();
                     let on_screen = {
                         let s = self.state.read(cx);
-                        s.view() == View::Overview
+                        s.view() == View::Workspace
                             && s.active().is_some_and(|w| {
                                 w.remote.as_ref().is_some_and(|r| r.peer == peer && remote_ws.is_none_or(|id| r.workspace == id))
                             })
@@ -1017,7 +1017,7 @@ impl Root {
             ("decline", _) => self.remote_action(&peer, &pane, "decline", None, cx),
             ("reply", Some(text)) => self.remote_action(&peer, &pane, "send", Some(text), cx),
             _ => {
-                // Its thread on the Overview (a remote shell: its tile there).
+                // Its thread in Focused Thread view (or Workspace view for a remote shell).
                 self.load_home(cx);
                 self.sync_remote_threads(&peer, cx);
                 if let Some((task_id, pick)) = self.remote_task_target(&peer, &pane, cx) {
@@ -1026,7 +1026,7 @@ impl Root {
                     let stub = self.state.read(cx).all_panes().find(|p| p.remote.as_ref().is_some_and(|r| r.peer == peer && r.pane == pane)).map(|p| p.id.clone());
                     if let Some(id) = stub {
                         self.update_state(cx, |s| {
-                            s.set_view(crate::model::View::Overview);
+                            s.view = Some(crate::model::View::Workspace);
                             s.focus_pane(&id);
                         });
                     }

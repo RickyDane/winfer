@@ -320,6 +320,9 @@ pub(super) struct ThreadUi {
     pub pending_sessions: Vec<(String, crate::model::AddPane)>,
     /// The tiles the Overview shows under the sidebar's project filter (`None`: all of them).
     pub overview_only: Option<HashSet<String>>,
+    /// Open threads whose own agent was saved headless (older versions) were tiled among their
+    /// project's panes, once per launch (`thread_first::own_agents_to_tile`).
+    pub own_agents_tiled: bool,
     /// Development aid (`WINFER_NATIVE_LAYER=keys:…`): shortcut ids to run once agents are detected.
     #[cfg(debug_assertions)]
     pub dev_keys: Vec<String>,

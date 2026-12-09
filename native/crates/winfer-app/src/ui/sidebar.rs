@@ -470,14 +470,14 @@ pub(super) fn thread_row_active(item: &ThreadItem, view: View, home_thread: Opti
         ThreadKind::Task { task_id, .. } => {
             if view == View::Home {
                 home_thread == Some(task_id.as_str())
-            } else if view == View::Overview {
+            } else if matches!(view, View::Overview | View::Workspace) {
                 let tile = super::thread_overview::thread_tile_id(task_id);
                 focused_pane.is_some_and(|fp| fp == tile || item.sub_threads.iter().any(|s| s.pane_id == fp))
             } else {
                 false
             }
         }
-        ThreadKind::Pane { pane_id, .. } => view == View::Overview && focused_pane == Some(pane_id.as_str()),
+        ThreadKind::Pane { pane_id, .. } => matches!(view, View::Overview | View::Workspace) && focused_pane == Some(pane_id.as_str()),
     }
 }
 
@@ -1210,7 +1210,7 @@ impl Root {
                     let pane = &live_panes[0];
                     let mut items = self.pane_menu(pane, cx);
                     let (thread, agent, open_pane) = (id.clone(), pane.id.clone(), pane.id.clone());
-                    let mut first = vec![MenuItem::run("Open thread", move |this, _, cx| this.open_thread_on_overview(&thread, Some(&agent), cx))];
+                    let mut first = vec![MenuItem::run("Open thread", move |this, _, cx| this.open_thread(&thread, Some(&agent), cx))];
                     if !pane.headless || pane.archived {
                         first.push(MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&open_pane, window, cx)));
                     }
@@ -1226,7 +1226,7 @@ impl Root {
                     items
                 } else {
                     let open_id = id.clone();
-                    let mut items = vec![MenuItem::run("Open thread", move |this, _, cx| this.open_thread_on_overview(&open_id, None, cx))];
+                    let mut items = vec![MenuItem::run("Open thread", move |this, _, cx| this.open_thread(&open_id, None, cx))];
                     let headless: Vec<Pane> = live_panes.iter().filter(|p| p.headless).cloned().collect();
                     let popped: Vec<Pane> = live_panes.iter().filter(|p| !p.headless && self.can_fold_back(p)).cloned().collect();
                     if !headless.is_empty() {
@@ -1442,7 +1442,7 @@ impl Root {
             })
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| match &click_kind {
                 ThreadKind::Task { task_id, .. } => {
-                    this.open_thread_on_overview(task_id, None, cx);
+                    this.open_thread(task_id, None, cx);
                 }
                 ThreadKind::Pane { pane_id, .. } => {
                     if e.click_count() >= 2 {

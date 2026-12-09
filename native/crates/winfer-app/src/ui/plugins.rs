@@ -251,8 +251,8 @@ fn side_panel(name: &str) -> Option<SidePanel> {
 fn view(name: &str) -> Option<ViewTarget> {
     Some(match name {
         "toggle" => ViewTarget::Toggle,
-        // "workspace": the per-project pane view of older versions, now the start page.
-        "start" | "workspace" => ViewTarget::Set(View::Start),
+        "start" => ViewTarget::Set(View::Start),
+        "workspace" => ViewTarget::Set(View::Workspace),
         "home" => ViewTarget::Set(View::Home),
         "overview" => ViewTarget::Set(View::Overview),
         "archive" => ViewTarget::Set(View::Archive),

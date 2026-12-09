@@ -1137,18 +1137,10 @@ impl Root {
         let attachments = if chat { crate::code::state::attachments_from_json(&req["attachments"]) } else { Vec::new() };
         let what = prompt.as_ref().map_or(String::new(), |p| format!(": {}", p.chars().take(80).collect::<String>()));
         let opts = AddPane { workspace_id: Some(ws.clone()), prompt, attachments, model, effort, mode, ..Default::default() };
-        // Thread-first: a chat starts as a thread of the user's own (its pane runs headless).
-        let id = if self.opens_as_thread(&wanted, cx) {
-            match self.start_direct_thread_with(&wanted, opts, cx) {
-                Ok((_, pane)) => pane,
-                Err(e) => return json!({ "t": "ack", "ok": false, "error": e }),
-            }
-        } else {
-            self.state.update(cx, |s, cx| {
-                let id = s.add_pane(&wanted, opts);
-                cx.notify();
-                id
-            })
+        // An agent starts as a thread of the user's own (a shell as a plain pane).
+        let id = match self.start_session(&wanted, opts, cx) {
+            Ok((_, pane)) => pane,
+            Err(e) => return json!({ "t": "ack", "ok": false, "error": e }),
         };
         self.update_state(cx, |s| s.log_activity(&ws, format!("Started {name} from your phone{what}"), Some(wanted.clone())));
         // Started right away: the desktop may show another workspace, and a tile only starts when drawn.

@@ -402,9 +402,12 @@ pub enum Overlay {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum View {
-    /// The start page: the welcome screen of the active project, with its composer to start a
-    /// thread. winfer always launches on it; the threads themselves work on the Overview.
+    /// The start page: the welcome screen of the active project ("What should agents do in …?"),
+    /// with its composer to start a thread. winfer always launches on it.
     Start,
+    /// The active project's panes: its threads' agents (and its shells and terminal agents)
+    /// tiled in the project's own layout.
+    Workspace,
     /// Home: the orchestrator above every workspace (`ui/home_view.rs`).
     Home,
     Overview,
@@ -418,14 +421,15 @@ impl View {
             "home" => Self::Home,
             "overview" => Self::Overview,
             "archive" => Self::Archive,
-            // "workspace": the per-project pane view of older versions, now the start page.
-            s => s.strip_prefix("page:").map_or(Self::Start, |p| Self::Page(p.to_string())),
+            "start" => Self::Start,
+            s => s.strip_prefix("page:").map_or(Self::Workspace, |p| Self::Page(p.to_string())),
         }
     }
 
     fn name(&self) -> String {
         match self {
             Self::Start => "start".into(),
+            Self::Workspace => "workspace".into(),
             Self::Home => "home".into(),
             Self::Overview => "overview".into(),
             Self::Archive => "archive".into(),
@@ -1271,7 +1275,7 @@ impl AppState {
         if !background {
             self.focused_pane_id = Some(id.clone());
             if self.view() == View::Archive {
-                self.view = Some(View::Overview);
+                self.view = Some(View::Workspace);
             }
         }
         if let Some(w) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) {
@@ -1318,7 +1322,7 @@ impl AppState {
     /// Returns `true` if the pane existed and was headless.
     pub fn pop_out(&mut self, id: &str) -> bool {
         let active = self.active_workspace_id.clone();
-        let in_tiles = self.view() == View::Overview;
+        let in_tiles = self.view() == View::Workspace;
         let focused = self.focused_pane_id.clone();
         let mut changed = false;
         for w in &mut self.workspaces {
@@ -1336,6 +1340,32 @@ impl AppState {
             if !self.popped_out_panes.iter().any(|p| p == id) {
                 self.popped_out_panes.push(id.to_string());
             }
+            self.sync_overview();
+        }
+        changed
+    }
+
+    /// Tiles a thread's own agent among its workspace's panes (next to the focused pane while that
+    /// workspace's panes show). Unlike [`Self::pop_out`] it stays part of its thread: the Overview
+    /// keeps showing the thread's one tile, not a separate one for the pane.
+    /// Returns `true` if the pane existed and was headless.
+    pub fn tile_thread_pane(&mut self, id: &str) -> bool {
+        let active = self.active_workspace_id.clone();
+        let in_tiles = self.view() == View::Workspace;
+        let focused = self.focused_pane_id.clone();
+        let mut changed = false;
+        for w in &mut self.workspaces {
+            if let Some(p) = w.panes.iter_mut().find(|p| p.id == id && p.headless) {
+                p.headless = false;
+                if !p.archived {
+                    let target = if w.id == active && in_tiles { focused.as_deref() } else { None };
+                    w.layout = Some(insert_dwindle(w.layout.as_ref(), id, target));
+                    w.zoomed_pane_id = None;
+                }
+                changed = true;
+            }
+        }
+        if changed {
             self.sync_overview();
         }
         changed
@@ -1408,7 +1438,7 @@ impl AppState {
 
     pub fn unarchive_pane(&mut self, id: &str) {
         let active = self.active_workspace_id.clone();
-        let in_tiles = self.view() == View::Overview;
+        let in_tiles = self.view() == View::Workspace;
         let focused = self.focused_pane_id.clone();
         for w in &mut self.workspaces {
             if let Some(p) = w.panes.iter_mut().find(|p| p.id == id && p.archived) {
@@ -1498,13 +1528,13 @@ impl AppState {
         }
     }
 
-    /// The saved layout of what the tiles show: the group's or the Overview's (the tiles are the
-    /// Overview's in every view). `narrow`: the tile area is narrower than a group of four needs.
+    /// The saved layout of what the tiles show: the group's columns, the overview's layout or
+    /// the active workspace's. `narrow`: the tile area is narrower than a group of four needs.
     pub fn shown_layout(&self, narrow: bool) -> Option<LayoutNode> {
         if let Some(g) = self.group_view() {
             return g.layout(narrow);
         }
-        self.overview.layout.clone()
+        if self.view() == View::Overview { self.overview.layout.clone() } else { self.active().and_then(|w| w.layout.clone()) }
     }
 
     /// Picks a theme for its light or dark mode. Following the system stays on, and the theme
@@ -2205,10 +2235,13 @@ mod tests {
     }
 
     #[test]
-    fn the_old_workspace_view_loads_as_the_start_page() {
-        assert_eq!(View::parse("workspace"), View::Start);
-        assert_eq!(View::parse(&View::Start.name()), View::Start);
-        assert_eq!(View::parse(""), View::Start);
+    fn start_and_workspace_views_round_trip_and_winfer_starts_on_the_start_page() {
+        for v in [View::Start, View::Workspace, View::Home, View::Overview, View::Archive, View::Page("p".into())] {
+            assert_eq!(View::parse(&v.name()), v);
+        }
+        // Older saves name only the pane view; unknown names fall back to it.
+        assert_eq!(View::parse("workspace"), View::Workspace);
+        assert_eq!(View::parse(""), View::Workspace);
         assert_eq!(AppState::new().view(), View::Start);
     }
 
@@ -2238,10 +2271,9 @@ mod tests {
         back.set_view(View::Overview);
         assert!(back.group_view().is_some());
         // Leaving the overview leaves the group's view, the group stays.
-        back.set_view(View::Start);
+        back.set_view(View::Workspace);
         assert!(back.group_view().is_none() && back.active_group.is_none());
-        // The tiles are the Overview's in every view (the start page shows none of them).
-        assert_eq!(back.shown_layout(false), back.overview.layout.clone());
+        assert_eq!(back.shown_layout(false), back.active().and_then(|w| w.layout.clone()));
         back.remove_pane(&a);
         back.remove_pane(&c);
         assert!(back.thread_groups.is_empty(), "a group of one dissolves");

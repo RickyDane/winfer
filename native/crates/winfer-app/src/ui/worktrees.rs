@@ -203,15 +203,17 @@ impl Root {
             if s.active_workspace_id != id {
                 s.set_active_workspace(&id);
             }
-            // In the project folder itself the agent works directly on its branch, without a worktree.
-            let opts = if main {
-                AddPane { workspace_id: Some(id.clone()), worktree: Some(false), cwd: Some(info.path.clone()), resume_session: resume, ..Default::default() }
-            } else {
-                AddPane { workspace_id: Some(id.clone()), existing_worktree: Some(info), resume_session: resume, ..Default::default() }
-            };
-            s.add_pane(&provider, opts);
             s.log_activity(&id, format!("Opened worktree {branch}"), None);
         });
+        // In the project folder itself the agent works directly on its branch, without a worktree.
+        let opts = if main {
+            AddPane { workspace_id: Some(id.clone()), worktree: Some(false), cwd: Some(info.path.clone()), resume_session: resume, ..Default::default() }
+        } else {
+            AddPane { workspace_id: Some(id.clone()), existing_worktree: Some(info), resume_session: resume, ..Default::default() }
+        };
+        // An agent opens as a thread (a shell as a pane), shown on the next frame.
+        self.thread_ui.pending_sessions.push((provider, opts));
+        cx.notify();
     }
 
     /// The agent's last session in a worktree no open pane runs, if the agent can resume it.
@@ -633,12 +635,15 @@ impl Root {
                                 }
                                 s.log_activity(&id, format!("Workspace for branch {}", info.branch), None);
                             } else {
-                                let provider = s.default_provider_id();
-                                s.add_pane(&provider, AddPane { workspace_id: Some(ws.id.clone()), existing_worktree: Some(info.clone()), ..Default::default() });
                                 s.log_activity(&ws.id, format!("Worktree for {}", info.branch), None);
                             }
                             s.overlay = Overlay::None;
                         });
+                        // An agent in the new worktree: a thread, opened on the next frame.
+                        if !as_workspace {
+                            let provider = this.state.read(cx).default_provider_id();
+                            this.thread_ui.pending_sessions.push((provider, AddPane { workspace_id: Some(ws.id.clone()), existing_worktree: Some(info), ..Default::default() }));
+                        }
                     }
                     (None, result) => {
                         if let Some(d) = this.worktrees.dialog.as_mut() {
