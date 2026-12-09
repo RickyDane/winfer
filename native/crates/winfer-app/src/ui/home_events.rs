@@ -3,7 +3,7 @@
 //! (their event shows "handled"). Only the rendering changes: the orchestrator got the raw text.
 
 use crate::theme::{T_SM, T_XS};
-use super::code_view::{DisplayRow, Env, OpenLink, enter, link_chips, md_style, toggle_body, toggle_chevron};
+use super::code_view::{DisplayRow, Env, OpenLink, ROW_GAP, ROW_ICON, ROW_INDENT, enter, hover_chev, icon_col, link_chips, md_style, toggle_body, toggle_chevron};
 use super::root::home_nav::{RowStatus, TaskInfo, one_line};
 use super::root::model_badge;
 use std::rc::Rc;
@@ -360,7 +360,7 @@ fn row_icon(env: &Env, e: &HomeEvent, info: Option<&TaskInfo>) -> AnyElement {
     let provider = e.agent.as_deref().or_else(|| info.and_then(|i| i.provider.as_deref()));
     let model = info.and_then(|i| i.model.as_deref()).filter(|_| e.agent.is_none());
     if let Some((color, file)) = model_badge::mark(env.c, provider, model) {
-        return svg().path(SharedString::from(format!("providers/{file}.svg"))).size(px(15.0)).text_color(color).into_any_element();
+        return svg().path(SharedString::from(format!("providers/{file}.svg"))).size(ROW_ICON).text_color(color).into_any_element();
     }
     let note = e.raw.strip_prefix(home_event::PREFIX).unwrap_or(&e.raw);
     let icon = match e.kind {
@@ -368,7 +368,7 @@ fn row_icon(env: &Env, e: &HomeEvent, info: Option<&TaskInfo>) -> AnyElement {
         EventKind::Info if note.starts_with("Watcher") => IconName::Eye,
         _ => kind_style(env.c, e).0,
     };
-    Icon::new(icon).size(px(14.0)).text_color(env.c.muted).into_any_element()
+    Icon::new(icon).size(ROW_ICON).text_color(env.c.muted).into_any_element()
 }
 
 /// The full report as markdown, shown inline when a row is expanded.
@@ -400,38 +400,44 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
     let toggled = env.toggled.get(&key).copied();
     let show = open || matches!(toggled, Some((_, false)));
     let (view, k) = (env.view.clone(), key.clone());
-    let icon = div().relative().flex_shrink_0().size(px(30.0)).rounded_full().bg(c.hover).flex().items_center().justify_center()
+    let icon = div().relative().flex_shrink_0().w(ROW_ICON).h(px(22.0)).flex().items_center().justify_center()
         .child(row_icon(env, e, info))
-        .child(div().absolute().right(px(-1.0)).bottom(px(-1.0)).size(px(9.0)).rounded_full().border_2().border_color(c.panel).bg(dot));
+        .child(div().absolute().right(px(-4.0)).bottom(px(2.0)).size(px(9.0)).rounded_full().border_2().border_color(c.panel).bg(dot));
     let title = div().flex().items_center().gap_1().min_w_0().text_size(px(13.0 * env.scale)).text_color(c.fg).font_weight(FontWeight::SEMIBOLD)
         .children(text.task.as_ref().map(|t| link(env, format!("evt-{id}"), t.clone(), task_href(t), true).text_color(c.fg)))
         .when(text.task.is_some(), |d| d.child(div().flex_shrink_0().child("·")))
         .child(div().min_w_0().truncate().child(text.title.clone()))
         .children(text.place.as_ref().map(|p| div().flex_shrink_0().max_w(px(220.0)).truncate().font_weight(FontWeight::NORMAL).text_color(c.muted).child(format!("· {p}"))));
-    let lines = div().flex_1().min_w_0().flex().flex_col().gap_0p5()
+    let group = SharedString::from(format!("grp-evr-{id}"));
+    let lines = div().min_w_0().flex().flex_col().gap_0p5()
         .child(title)
-        .when(!show, |d| d.child(div().w_full().truncate().text_size(px(12.5 * env.scale)).text_color(c.muted).child(text.summary.clone())));
+        .when(!show, |d| d.child(div().min_w_0().truncate().text_size(px(12.5 * env.scale)).child(text.summary.clone())));
     // Answer: the agent's pane ("api/2" → winfer://pane/api/2).
     let answer = e.place.as_deref().filter(|p| needs && e.kind == EventKind::NeedsInput && p.contains('/') && e.machine().is_none())
         .map(|p| link(env, format!("eva-{id}"), "Answer".into(), format!("winfer://pane/{p}"), false).text_size(T_SM));
     let time = div().flex_shrink_0().w(px(40.0)).flex().justify_end().font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)]))).child(hhmm(at));
-    let chevron = Icon::new(if show { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.0)).text_color(c.subtle);
-    let head = div().id(SharedString::from(format!("evr-{id}"))).w_full().flex().items_center().gap_3().px_2().py(px(8.0)).rounded(px(9.0)).cursor_pointer()
+    // No fill: the icon, text and chevron are the click target (and brighten on hover); the status
+    // and time stay at the right edge.
+    let toggle = div().id(SharedString::from(format!("evr-{id}"))).group(group.clone()).max_w_full().min_w_0().flex().items_center().gap(ROW_GAP).py(px(8.0)).cursor_pointer().text_color(c.muted).hover(move |d| d.text_color(c.fg))
         .tab_index(0)
+        // The focus ring's 1px is pulled back so the icon stays on the transcript's icon column.
+        .ml(px(-1.0))
         .border_1().border_color(transparent_black())
         .focus_visible(move |d| d.border_color(c.accent))
-        .hover(move |d| d.bg(c.hover))
-        .when(status == RowStatus::Handled && !show, |d| d.opacity(0.55))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
         .child(icon)
         .child(lines)
+        .child(hover_chev(&group, &key, open, toggled, c));
+    let head = div().w_full().flex().items_center().gap_3()
+        .when(status == RowStatus::Handled && !show, |d| d.opacity(0.55))
+        .child(toggle)
         .children(answer)
+        .child(div().flex_1())
         .child(div().flex_shrink_0().flex().items_center().gap_3().text_size(px(12.5 * env.scale)).text_color(c.muted)
             .child(div().when(needs, |d| d.text_color(c.warning).font_weight(FontWeight::SEMIBOLD)).child(status.label()))
-            .child(time)
-            .child(chevron));
+            .child(time));
     let wrap = div().w_full().flex().flex_col().child(head);
     wrap.when(show, |d| {
         let body = report_body(e);
@@ -446,7 +452,7 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
             let href = href.to_string();
             let _ = view.update(cx, |_, cx| cx.emit(OpenLink(href)));
         });
-        let body = div().ml(px(26.0)).mr_2().mt_0p5().mb_1().pl_3().pr_2().py_1p5().border_l_2().border_color(c.border).rounded_r(px(6.0)).bg(c.hover).text_size(px(13.0 * env.scale)).line_height(relative(1.55)).text_color(c.fg).child(md);
+        let body = div().ml(ROW_INDENT).mr_2().mb_1().py_1p5().text_size(px(13.0 * env.scale)).line_height(relative(1.55)).text_color(c.fg).child(md);
         d.child(toggle_body(&key, toggled, body))
     }).into_any_element()
 }
@@ -501,18 +507,19 @@ pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize
     let urgent = refs.iter().filter(|e| matches!(e.kind, EventKind::NeedsInput | EventKind::Error | EventKind::Quota)).count();
     let times = (hhmm(evs.first().map_or(0, |e| e.3)), hhmm(evs.last().map_or(0, |e| e.3)));
     let span = if times.0 == times.1 { times.0 } else { format!("{}–{}", times.0, times.1) };
-    let head = div().id(SharedString::from(format!("evg-{key}"))).w_full().min_h(px(26.0)).px_2().flex().items_center().gap(px(7.0)).rounded_lg().cursor_pointer().text_size(px(12.0 * env.scale)).text_color(c.muted).hover(move |d| d.bg(c.hover))
+    // No fill: only the chevron and summary are the click target; the time span sits at the right.
+    let group = SharedString::from(format!("grp-evg-{key}"));
+    let toggle = div().id(SharedString::from(format!("evg-{key}"))).group(group.clone()).max_w_full().min_w_0().min_h(px(26.0)).flex().items_center().gap(ROW_GAP).cursor_pointer().text_size(px(12.0 * env.scale)).text_color(c.muted).hover(move |d| d.text_color(c.fg))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
-        .child(toggle_chevron(key, open, toggled, c.subtle))
+        .child(icon_col(hover_chev(&group, key, open, toggled, c)))
         .child(dots)
-        .child(div().min_w_0().truncate().text_color(if urgent > 0 { c.fg } else { c.muted }).child(summary(&refs)))
-        .child(div().flex_1())
-        .child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(span));
+        .child(div().min_w_0().truncate().when(urgent > 0, |d| d.text_color(c.fg)).child(summary(&refs)));
+    let head = div().w_full().flex().items_center().gap_2().child(toggle).child(div().flex_1()).child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(span));
     let show = open || matches!(toggled, Some((_, false)));
     enter(env, key, wrap.child(head).when(show, |d| {
-        let body = div().ml(px(14.0)).pl_2().border_l_1().border_color(c.border).flex().flex_col().gap(px(3.0)).children(lines(&evs));
+        let body = div().ml(ROW_INDENT).flex().flex_col().gap(px(3.0)).children(lines(&evs));
         d.child(toggle_body(key, toggled, body))
     }))
 }

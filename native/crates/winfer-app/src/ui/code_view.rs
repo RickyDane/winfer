@@ -2287,8 +2287,8 @@ fn reasoning_row(env: &Env, key: &str, text: &str, streaming: bool, started: u64
     let label = if started == 0 && !streaming { "Thought".to_string() } else { label };
     let (view, k) = (env.view.clone(), key.to_string());
     let icon = Icon::new(IconName::Brain).size(ROW_ICON).text_color(if streaming { c.accent } else { c.subtle });
-    let name = div().text_size(env.small()).text_color(if streaming { c.accent } else { c.muted }).when(!streaming, |d| d.group_hover(group.clone(), |d| d.text_color(c.fg))).child(label);
-    let head = div().id(SharedString::from(format!("r-{key}"))).group(group.clone()).flex().items_center().gap(ROW_GAP).h(px(ROW_H)).cursor_pointer()
+    let name = div().text_size(env.small()).when(streaming, |d| d.text_color(c.accent)).child(label);
+    let head = div().id(SharedString::from(format!("r-{key}"))).group(group.clone()).flex().items_center().gap(ROW_GAP).h(px(ROW_H)).cursor_pointer().text_color(c.muted).hover(move |d| d.text_color(c.fg))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
@@ -2308,7 +2308,7 @@ fn reasoning_row(env: &Env, key: &str, text: &str, streaming: bool, started: u64
 /// Connector between two consecutive icon rows: a hairline centred under their icons, from a row's
 /// edge to just short of its icon.
 fn link_seg(c: Colors, pad: f32) -> Div {
-    div().absolute().left(px(5.5)).w(px(1.0)).h(px(pad + (ROW_H - 12.0) / 2.0 - 2.0)).bg(c.border)
+    div().absolute().left(px(5.5)).w(px(1.0)).h(px(pad + (ROW_H - 12.0) / 2.0 - 2.0)).bg(c.border_strong)
 }
 
 fn diff_block(env: &Env, diff: &str, max: usize) -> Div {
@@ -2485,13 +2485,13 @@ fn tool_row(env: &Env, key: &str, name: &str, title: &str, input: &serde_json::V
     // Mockup `.tci`: status icon, the tool in the foreground, what it ran in mono, counts and time after it.
     // No fill: only the text is the click target, and only the text reacts to the pointer.
     let group = SharedString::from(format!("grp-t-{key}"));
-    let head = div().id(SharedString::from(format!("t-{key}"))).group(group.clone()).debug_selector(move || format!("t-{dbg_k}")).max_w_full().min_w_0().flex().items_center().gap(ROW_GAP).h(px(ROW_H)).cursor_pointer()
+    let head = div().id(SharedString::from(format!("t-{key}"))).group(group.clone()).debug_selector(move || format!("t-{dbg_k}")).max_w_full().min_w_0().flex().items_center().gap(ROW_GAP).h(px(ROW_H)).cursor_pointer().text_color(c.muted).hover(move |d| d.text_color(c.fg))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
         .child(icon_col(status))
         .child(div().min_w(px(42.0)).flex_shrink_0().text_size(env.small()).font_weight(FontWeight::MEDIUM).text_color(if ok == Some(false) { tint } else { c.fg }).child(name.to_string()))
-        .child(div().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(12.0 * env.scale)).text_color(c.muted).group_hover(group.clone(), |d| d.text_color(c.fg)).child(crate::code::tool_summary::display_title(name, input, title)))
+        .child(div().min_w_0().truncate().font_family(env.mono.clone()).text_size(px(12.0 * env.scale)).child(crate::code::tool_summary::display_title(name, input, title)))
         .when_some(counts, |d, (a, r)| d.child(div().flex().flex_shrink_0().gap_1().text_size(T_XS).font_family(env.mono.clone()).child(div().text_color(c.success).child(format!("+{a}"))).child(div().text_color(c.danger).child(format!("−{r}")))))
         .when_some(right, |d, r| d.child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(r)))
         .child(hover_chev(&group, key, open, toggled, c));
@@ -2583,12 +2583,12 @@ fn bg_note_row(env: &Env, key: &str, note: &BgNote) -> AnyElement {
     let (icon, color) = if note.failed() { (IconName::X, c.danger) } else if note.code.is_none() { (IconName::Info, c.subtle) } else { (IconName::Check, c.success) };
     let (view, k) = (env.view.clone(), key.to_string());
     let group = SharedString::from(format!("grp-bg-{key}"));
-    let head = div().id(SharedString::from(format!("bg-{key}"))).group(group.clone()).flex().items_center().gap(ROW_GAP).h(px(ROW_H)).cursor_pointer()
+    let head = div().id(SharedString::from(format!("bg-{key}"))).group(group.clone()).flex().items_center().gap(ROW_GAP).h(px(ROW_H)).cursor_pointer().text_color(c.muted).hover(move |d| d.text_color(c.fg))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
         .child(icon_col(Icon::new(icon).size(ROW_ICON).text_color(color)))
-        .child(div().text_size(env.small()).text_color(if note.failed() { c.danger } else { c.muted }).when(!note.failed(), |d| d.group_hover(group.clone(), |d| d.text_color(c.fg))).child(note.title()))
+        .child(div().text_size(env.small()).when(note.failed(), |d| d.text_color(c.danger)).child(note.title()))
         .child(hover_chev(&group, key, open, toggled, c));
     let body = div().flex().flex_col().gap_1().mb_1().px_3().py_1p5().rounded_lg().border_1().border_color(c.edge).bg(c.raised).font_family(env.mono.clone()).text_size(env.small()).text_color(c.muted).whitespace_normal()
         .child(div().text_color(c.subtle).child(note.cmd.clone()))
@@ -2695,9 +2695,9 @@ fn working_row(env: &Env) -> AnyElement {
         .py(px(pad))
         .flex()
         .items_center()
-        .gap_1p5()
-        .h(px(28.0))
-        .child(div().flex_shrink_0().flex().items_center().justify_center().child(spinner(env.c.muted, 12.0, "cw-working-sp")))
+        .gap(ROW_GAP)
+        .h(px(ROW_H))
+        .child(icon_col(spinner(env.c.muted, 12.0, "cw-working-sp")))
         .child(
             div()
                 .text_size(px(12.5 * env.scale))
@@ -3256,12 +3256,12 @@ impl CodeView {
         let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
         // No fill: the header's text (not the row) is the click target and brightens on hover.
         let group = SharedString::from("grp-plan");
-        let head = div().id("cw-plan-head").group(group.clone()).max_w_full().flex().items_center().gap_2().h(px(30.0)).cursor_pointer().text_size(T_SM).text_color(c.muted)
+        let head = div().id("cw-plan-head").group(group.clone()).max_w_full().flex().items_center().gap_2().h(px(30.0)).cursor_pointer().text_size(T_SM).text_color(c.muted).hover(move |d| d.text_color(c.fg))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle("plan", open, cx)))
             .child(Icon::new(IconName::ListTodo).size(px(13.0)).text_color(c.accent))
             .child(div().text_color(c.fg).child("Plan"))
             .child(div().w(px(56.0)).h(px(3.0)).rounded_full().bg(c.border).overflow_hidden().child(div().h_full().w(relative(frac)).rounded_full().bg(c.success)))
-            .child(div().min_w_0().truncate().text_color(c.subtle).group_hover(group.clone(), |d| d.text_color(c.muted)).child(plan_summary(&st.todos)))
+            .child(div().min_w_0().truncate().child(plan_summary(&st.todos)))
             .child(div().flex_shrink_0().flex().items_center().opacity(0.55).group_hover(group, |d| d.opacity(1.0)).child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronUp }).size(px(12.0)).text_color(c.fg)));
         Some(dock_inset(div().mb_2().child(div().w_full().flex().child(head)).when(open, |d| d.child(list)), false).into_any_element())
     }
@@ -3428,7 +3428,7 @@ impl CodeView {
             list = list.child(
                 div().id(SharedString::from(format!("agt-row-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-row-{id}") }).group(SharedString::from(format!("grp-agt-{id}"))).w_full().flex().items_center().justify_between().gap_2().py_1p5()
                     .when(i + 1 < n, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
-                    .cursor_pointer()
+                    .cursor_pointer().text_color(c.muted).hover(move |d| d.text_color(c.fg))
                     .tooltip(tip("Open its output"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let id = id_log.clone();
@@ -3442,7 +3442,7 @@ impl CodeView {
                                 div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
                                     .child(
                                         div().flex().items_center().gap_1p5().min_w_0()
-                                            .child(div().flex_shrink_0().max_w(relative(0.5)).truncate().text_size(px(12.5 * scale)).font_weight(FontWeight::MEDIUM).text_color(if live { c.fg } else { c.muted }).group_hover(SharedString::from(format!("grp-agt-{id}")), |d| d.text_color(c.fg)).child(kind))
+                                            .child(div().flex_shrink_0().max_w(relative(0.5)).truncate().text_size(px(12.5 * scale)).font_weight(FontWeight::MEDIUM).when(live, |d| d.text_color(c.fg)).child(kind))
                                             .child(div().flex_1().min_w_0().truncate().text_size(px(11.5 * scale)).text_color(c.subtle).child(description)),
                                     )
                                     .children(step.map(|line| div().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.0 * scale)).text_color(if live { c.muted } else { c.subtle }).child(line))),
@@ -3661,7 +3661,9 @@ impl CodeView {
                 .on_click(cx.listener(move |this, _, window, cx| this.ask_goto(&a2, k, window, cx))));
         }
         let a_x = a.clone();
-        let head = div().flex().items_center().gap(SP_4).text_size(T_SM)
+        // Same grid as the options below: a 16px mark column, then the labels 10px after it.
+        let head = div().flex().items_center().gap(SP_5).text_size(T_SM)
+            .child(div().w(px(16.0)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(IconName::MessageCircleQuestionMark).size(ROW_ICON).text_color(c.subtle)))
             .child(div().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(if q.header.is_empty() { "Question".to_string() } else { q.header.clone() }))
             .when(n > 1, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child(format!("{} of {n}", step + 1))).child(segs))
             .child(div().flex_1())
@@ -3675,18 +3677,18 @@ impl CodeView {
                 this.set_input("", window, cx);
                 this.ask_submit(&a_x, window, cx);
             })).child(Icon::new(IconName::X).size(px(14.0))));
-        let question = div().text_size(T_MD).line_height(relative(1.45)).text_color(c.fg).whitespace_normal().child(q.question.clone())
+        let question = div().ml(px(26.0)).text_size(T_MD).line_height(relative(1.45)).text_color(c.fg).whitespace_normal().child(q.question.clone())
             .when(q.multi, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child("Pick any")));
-        let mut opts = div().flex().flex_col().gap(px(1.0)).mx(px(-2.0));
+        let mut opts = div().flex().flex_col().gap(px(1.0));
         for (oi, o) in q.options.iter().enumerate() {
             let sel = picks.contains(&oi) && !typed;
             let (label, recommended) = ask_option_label(&o.label);
             let a2 = a.clone();
-            opts = opts.child(div().id(("cw-q-opt", oi)).debug_selector(move || format!("cw-q-{step}-{oi}")).min_h(px(30.0)).flex().items_center().gap(SP_5).px(SP_4).rounded(R_SM).cursor_pointer().text_size(T_SM).min_w_0()
-                .when(sel, |d| d.bg(c.active).text_color(c.fg))
-                .when(!sel, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+            opts = opts.child(div().id(("cw-q-opt", oi)).debug_selector(move || format!("cw-q-{step}-{oi}")).self_start().max_w_full().min_h(px(30.0)).flex().items_center().gap(SP_5).cursor_pointer().text_size(T_SM).min_w_0()
+                .when(sel, |d| d.text_color(c.fg))
+                .when(!sel, |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
                 .on_click(cx.listener(move |this, _, window, cx| this.ask_pick(&a2, oi, window, cx)))
-                .child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).border_1().border_color(if sel { c.border_strong } else { c.border }).font_family(mono.clone()).text_size(px(10.5)).text_color(if sel { c.fg } else { c.subtle }).child(if oi < 9 { format!("{}", oi + 1) } else { String::new() }))
+                .child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).border_1().when(sel, |d| d.bg(c.active)).border_color(if sel { c.border_strong } else { c.border }).font_family(mono.clone()).text_size(px(10.5)).text_color(if sel { c.fg } else { c.subtle }).child(if oi < 9 { format!("{}", oi + 1) } else { String::new() }))
                 .when(q.multi, |d| d.child(div().size(px(14.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
                     .when(sel, |d| d.bg(c.fg).child(Icon::new(IconName::Check).size(px(10.0)).text_color(c.app)))
                     .when(!sel, |d| d.border_1().border_color(c.border_strong))))

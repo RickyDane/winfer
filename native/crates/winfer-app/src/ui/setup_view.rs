@@ -229,7 +229,7 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
                     .flex()
                     .items_start()
                     .gap_2()
-                    .child(div().w(px(14.0)).h(px(17.0)).flex_shrink_0().flex().items_center().justify_center().child(icon_el))
+                    .child(icon_col(icon_el).h(px(17.0)))
                     .child(
                         div()
                             .flex_1()
@@ -284,7 +284,7 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
         })
         .flex()
         .items_center()
-        .gap_1()
+        .gap(ROW_GAP)
         .py_0p5()
         .cursor_pointer()
         .text_size(px(11.5))
@@ -295,7 +295,7 @@ pub fn setup_content<V: EventEmitter<SetupActionEvent> + 'static>(
             cx.stop_propagation();
             cx.emit(SetupActionEvent::ToggleDetails(details_id.clone()));
         }))
-        .child(Icon::new(if details_open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.5)))
+        .child(icon_col(Icon::new(if details_open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(11.0))))
         .child("Details");
 
     let mut actions = div().flex().items_center().gap_1p5().flex_shrink_0();
