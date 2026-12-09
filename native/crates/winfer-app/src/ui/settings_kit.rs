@@ -187,8 +187,10 @@ impl IntoElement for Panel {
 
     fn into_element(self) -> Div {
         let Panel { mut base, line, children } = self;
-        // A card laid out as one row (icon, label, switch) has nothing to separate.
-        let column = !matches!(base.style().flex_direction, Some(FlexDirection::Row | FlexDirection::RowReverse));
+        // A card laid out as one row (icon, label, switch), or one that spaces its content with a
+        // gap (a tile, a hero), has no rows to separate.
+        let style = base.style();
+        let column = !matches!(style.flex_direction, Some(FlexDirection::Row | FlexDirection::RowReverse)) && style.gap.height.is_none();
         for (i, child) in children.into_iter().enumerate() {
             // The line is drawn over the child's top edge, so a child that already has a top border
             // in this colour doesn't get a double one.
