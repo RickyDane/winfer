@@ -53,6 +53,8 @@ pub(super) struct SidebarUi {
     pub rename_in_header: bool,
     /// Borderless "Search threads…" input.
     pub search_input: Option<Entity<InputState>>,
+    /// A thread dragged onto another to group them (`thread_groups.rs`).
+    pub group_drag: super::thread_groups::GroupDrag,
     /// Selected project filter key in Lifecycle mode (`None` = All projects). Not persisted; one
     /// that names a workspace that is gone counts as All (see `threads::active_filter`).
     pub filter_workspace: Option<String>,
@@ -521,7 +523,7 @@ pub(super) fn filter_archived_panes<'a>(
 
 /// The workspace avatar of a thread row (mockup `.wsav`): the project's letter on a quiet 16 px tile,
 /// sparkles for No project.
-fn project_badge(item: &ThreadItem, c: Colors) -> Div {
+pub(super) fn project_badge(item: &ThreadItem, c: Colors) -> Div {
     let tile = div().size(ICON).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(c.active).text_color(c.muted);
     if item.is_no_project() {
         return tile.child(Icon::new(IconName::Sparkles).size(px(10.0)));
@@ -631,7 +633,7 @@ fn thread_model_discs(item: &ThreadItem, size: f32, c: Colors) -> Div {
 
 /// Status top right on a thread row (mockup `.st`): quiet text, a spinner while working. `sectioned`:
 /// its section already names it (Lifecycle mode), so Needs you and Ready say nothing.
-fn thread_status_pill(item: &ThreadItem, sectioned: bool, c: Colors) -> Option<Div> {
+pub(super) fn thread_status_pill(item: &ThreadItem, sectioned: bool, c: Colors) -> Option<Div> {
     let base = div().flex().items_center().gap(SP_2).flex_shrink_0().text_size(T_XS).text_color(c.subtle);
     if item.bucket == LifecycleBucket::Settled {
         return Some(match item.status_label {
@@ -1159,7 +1161,7 @@ impl Root {
         }
     }
 
-    fn thread_menu(&self, item: &ThreadItem, cx: &App) -> (Option<String>, Vec<MenuItem>) {
+    pub(super) fn thread_menu(&self, item: &ThreadItem, cx: &App) -> (Option<String>, Vec<MenuItem>) {
         let (title, mut items) = self.thread_menu_base(item, cx);
         if let Some(settle) = self.settle_menu_item(item).filter(|_| !items.is_empty()) {
             items.push(MenuItem::Separator);
@@ -1257,7 +1259,7 @@ impl Root {
     }
 
     /// One calm thread row (task or standalone pane). Never expands into pane trees.
-    fn render_thread_row(&self, item: &ThreadItem, show_workspace: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_thread_row(&self, item: &ThreadItem, show_workspace: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let active = thread_row_active(item, s.view(), self.home.thread.as_deref(), s.focused_pane_id.as_deref());
         let mono = crate::fonts::mono(cx);
@@ -1757,6 +1759,7 @@ impl Root {
             .child(search_row);
 
         // Main list: 100% threads in Lifecycle or Workspace mode.
+        self.begin_group_list(threads, cx);
         let mut body = div().flex().flex_col().gap(px(2.0));
         let mut has_leading_content = false;
         let expanded_worktrees = expanded_list(s, EXPANDED_WORKTREES);
@@ -1783,7 +1786,7 @@ impl Root {
                     has_leading_content = true;
                     if needs_open {
                         for item in &needs {
-                            body = body.child(self.render_thread_row(item, true, c, cx));
+                            body = body.children(self.render_thread_entry(item, true, threads, c, cx));
                         }
                     }
                 }
@@ -1792,7 +1795,7 @@ impl Root {
                     has_leading_content = true;
                     if ready_open {
                         for item in &ready {
-                            body = body.child(self.render_thread_row(item, true, c, cx));
+                            body = body.children(self.render_thread_entry(item, true, threads, c, cx));
                         }
                     }
                 }
@@ -1825,7 +1828,7 @@ impl Root {
                             );
                         } else {
                             for item in &working {
-                                body = body.child(self.render_thread_row(item, true, c, cx));
+                                body = body.children(self.render_thread_entry(item, true, threads, c, cx));
                             }
                         }
                     }
@@ -1846,7 +1849,7 @@ impl Root {
                         body = body.child(self.render_section_header("sec-settled", "Settled", sections.settled.len(), settled_open, "settled", false, !has_leading_content, c, cx));
                         has_leading_content = true;
                         for item in &sections.settled {
-                            body = body.child(self.render_thread_row(item, true, c, cx));
+                            body = body.children(self.render_thread_entry(item, true, threads, c, cx));
                         }
                     }
                 }
@@ -2032,7 +2035,7 @@ impl Root {
                             }
                         } else {
                             for item in &sec.threads {
-                                inner = inner.child(self.render_thread_row(item, false, c, cx));
+                                inner = inner.children(self.render_thread_entry(item, false, threads, c, cx));
                             }
                         }
                         if !searching
@@ -2059,7 +2062,7 @@ impl Root {
                     has_leading_content = true;
                     if settled_open {
                         for item in &settled {
-                            body = body.child(self.render_thread_row(item, true, c, cx));
+                            body = body.children(self.render_thread_entry(item, true, threads, c, cx));
                         }
                     }
                 }
@@ -2089,6 +2092,7 @@ impl Root {
             self.sidebar.list_scroll.scroll_to_bottom();
         }
         let footer = self.render_sidebar_footer(false, review_count, &settings_tip, c, cx);
+        let ungroup_zone = self.render_ungroup_zone(c, cx);
         let width = px(self.state.read(cx).sidebar_width as f32);
         div()
             .w(width)
@@ -2107,7 +2111,10 @@ impl Root {
                     .track_scroll(&self.sidebar.list_scroll)
                     .pt(px(SIDEBAR_LIST_INSET))
                     .pb_3()
-                    .child(body),
+                    // A grouped thread dropped on empty space leaves its group.
+                    .on_drop(cx.listener(|this, dragged: &super::thread_groups::DraggedThread, _, cx| this.drop_on_list(dragged, cx)))
+                    .child(body)
+                    .children(ungroup_zone),
             )
             .children(docked_settled)
             .child(footer)

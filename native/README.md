@@ -124,6 +124,7 @@ and portable copies alike only replace the `.exe` after a UAC prompt: the app st
 - `WINFER_NATIVE_THEME=light`: starts in this theme (any theme id)
 - `WINFER_NATIVE_DEVICE_DEMO=1` (`menu`: with the start menu open): the Devices panel shows two made-up Android devices, one mirrored with a drawn screen; `WINFER_NATIVE_LAYER=devices` opens it
 - `WINFER_NATIVE_WORKSPACE=<dir>`: opens a workspace for this folder at launch
+- `WINFER_NATIVE_GROUP=2..4` (with `WINFER_NATIVE_SPAWN`): groups the active workspace's first panes side by side and shows the group; `WINFER_NATIVE_GROUP_DRAG=<n>` also shows pane n (0-based) dragged over the group's sidebar card, with its drop hint
 - `WINFER_NATIVE_LAYER=palette|new-pane|shortcuts|race|abtest|branch|page:<plugin>/<page>|broadcast|recipes|sessions|side-terminal|settings:<page>|file:<path>`: opens that layer at launch
 - `WINFER_NATIVE_HOOK_FILE=<path>`: writes the hook server's address and token there, for test clients
 - `WINFER_CHROME=<path>`: uses this browser (a backend setting)

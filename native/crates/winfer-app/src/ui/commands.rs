@@ -561,7 +561,7 @@ impl Root {
         let ids: Vec<String> = if view == View::Archive {
             s.all_panes().filter(|p| p.archived).map(|p| p.id.clone()).collect()
         } else if view == View::Overview {
-            s.overview.layout.as_ref().map(leaves).unwrap_or_default()
+            s.shown_layout(false).as_ref().map(leaves).unwrap_or_default()
         } else {
             s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default()
         };
@@ -1216,9 +1216,11 @@ impl Root {
             }),
             C::View(target) => {
                 let cur = self.state.read(cx).view();
+                // From a group's view the overview shows every thread again.
+                let in_group = self.state.read(cx).group_view().is_some();
                 let next = match target {
                     ViewTarget::Set(v) => v,
-                    ViewTarget::Toggle if cur == View::Overview => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Home),
+                    ViewTarget::Toggle if cur == View::Overview && !in_group => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Home),
                     ViewTarget::Toggle => View::Overview,
                 };
                 if next == View::Overview && cur != View::Overview {
@@ -1228,7 +1230,12 @@ impl Root {
                     // From the welcome screen asked for over panes too.
                     self.open_workspace_panes(cx);
                 } else {
-                    self.update_state(cx, |s| s.set_view(next));
+                    self.update_state(cx, |s| {
+                        if next == View::Overview {
+                            s.active_group = None;
+                        }
+                        s.set_view(next);
+                    });
                 }
             }
             C::RaceResults(race) => self.open_race_results(race, cx),
