@@ -358,7 +358,8 @@ impl Root {
         }
         let hint = drop_hint(&self.state.read(cx).thread_groups, &self.sidebar.group_drag.groupable, dragged, target);
         if let Err(text) = hint {
-            if !text.is_empty() {
+            // Back onto its own group: nothing to say.
+            if !text.is_empty() && text != Refusal::SameGroup.hint() {
                 self.toast(text.to_string(), cx);
             }
             cx.notify();
@@ -481,5 +482,35 @@ impl Root {
             drag.over = Some(group);
             drag.pinned = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashSet, ThreadId, drop_hint, thread_of, thread_tile_id};
+    use winfer_core::groups::ThreadGroups;
+
+    #[test]
+    fn drop_hints_say_what_a_drop_does_or_why_not() {
+        let live: HashSet<String> = ["a", "b", "c", "d", "e", "thread:t1"].into_iter().map(String::from).collect();
+        let mut gs = ThreadGroups::default();
+        assert_eq!(drop_hint(&gs, &live, "thread:t1", "a"), Ok("Show side by side".into()));
+        gs.join("b", "a").unwrap();
+        assert_eq!(drop_hint(&gs, &live, "c", "b"), Ok("Add to group · 3 of 4".into()));
+        gs.join("c", "a").unwrap();
+        gs.join("d", "a").unwrap();
+        assert_eq!(drop_hint(&gs, &live, "e", "a"), Err("Group is full"));
+        assert_eq!(drop_hint(&gs, &live, "b", "d"), Err("Already in this group"));
+        // Settled (not shown in the overview) threads can't join, nor be joined.
+        assert_eq!(drop_hint(&gs, &live, "settled", "e"), Err("Only active threads can be grouped"));
+        assert_eq!(drop_hint(&gs, &live, "e", "settled"), Err("Only active threads can be grouped"));
+        // A member dragged onto a lone thread moves there.
+        assert_eq!(drop_hint(&gs, &live, "b", "e"), Ok("Show side by side".into()));
+    }
+
+    #[test]
+    fn sidebar_threads_map_to_their_tile_ids() {
+        assert_eq!(thread_of(&thread_tile_id("t9")), ThreadId::Task("t9".into()));
+        assert_eq!(thread_of("p-1"), ThreadId::Pane("p-1".into()));
     }
 }
