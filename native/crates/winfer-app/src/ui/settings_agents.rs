@@ -158,7 +158,7 @@ impl Root {
         let col = |w: f32| div().w(px(w)).flex_shrink_0().flex().items_center();
         let head_cell = |text: &'static str| div().text_size(T_XS).font_weight(FontWeight::MEDIUM).text_color(c.subtle).whitespace_nowrap().child(text);
         let mut table = div().flex().flex_col().child(
-            div().flex().items_center().gap(SP_6).pb(SP_4).border_b_1().border_color(c.border)
+            div().flex().items_center().gap(SP_6).px(SP_5).pb(SP_4).border_b_1().border_color(c.border)
                 .child(div().flex_1().child(head_cell("Agent")))
                 .child(col(w_version).child(head_cell("Version")))
                 .child(col(w_model).child(head_cell("Start model")))
@@ -276,9 +276,9 @@ impl Root {
                     .child(Icon::new(IconName::Star).size(ICON_SM)));
 
             table = table.child(
-                div().flex().items_center().gap(SP_6).min_h(px(58.0)).py(SP_4)
+                div().flex().items_center().gap(SP_6).px(SP_5).min_h(px(58.0)).py(SP_4)
                     .when(i + 1 < n, |d| d.border_b_1().border_color(c.border))
-                    .when(is_default, |d| d.bg(alpha(c.accent, 0.04)))
+                    .when(is_default, |d| d.bg(alpha(c.accent, 0.04)).rounded(R_SM))
                     .child(name)
                     .child(version)
                     .child(col(w_model).child(model))
