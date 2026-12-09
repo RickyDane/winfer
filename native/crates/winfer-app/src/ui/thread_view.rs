@@ -847,7 +847,7 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                     .child(row.model_name.clone())
             });
             let line1 = div().flex().items_center().gap_2().min_w_0()
-                .child(div().min_w_0().truncate().text_size(px(12.0 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(row.name.clone()))
+                .child(div().min_w_0().truncate().text_size(px(12.0 * env.scale)).font_weight(FontWeight::MEDIUM).text_color(c.muted).group_hover(SharedString::from(format!("grp-{key}-row-{i}")), |d| d.text_color(c.fg)).child(row.name.clone()))
                 .child(div().flex_1())
                 .children(row.machine.as_deref().map(|m| super::home_view::machine_chip(m, c)))
                 .children(model);
@@ -865,15 +865,13 @@ pub(crate) fn render_inline_sub_threads_card(env: &Env, key: &str, card: &SubThr
                 div()
                     .id(SharedString::from(format!("{key}-row-{i}")))
                     .debug_selector({ let sel = sub.as_ref().map_or_else(|| format!("{key}-row-{i}"), |s| format!("sub-row-{}", s.id)); move || sel.clone() })
+                    .group(SharedString::from(format!("grp-{key}-row-{i}")))
                     .w_full()
                     .flex()
                     .py(px(5.0))
-                    .pr(px(6.0))
                     // Nested subagents step in under their parent.
                     .when_some(row.sub.as_ref().filter(|s| s.depth > 0), |d, s| d.pl(px(16.0 * s.depth.min(4) as f32)))
-                    .rounded(R_SM)
                     .cursor_pointer()
-                    .hover(move |d| d.bg(c.hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| {
                         let _ = drill_view.update(cx, |v, cx| match &sub {

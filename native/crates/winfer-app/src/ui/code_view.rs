@@ -3417,9 +3417,9 @@ impl CodeView {
             let id_log = id.clone();
             let family = family_of(t.ev.model.as_deref());
             list = list.child(
-                div().id(SharedString::from(format!("agt-row-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-row-{id}") }).w_full().flex().items_center().justify_between().gap_2().px_2().py_1p5().rounded_md()
+                div().id(SharedString::from(format!("agt-row-{id}"))).debug_selector({ let id = id.clone(); move || format!("agt-row-{id}") }).group(SharedString::from(format!("grp-agt-{id}"))).w_full().flex().items_center().justify_between().gap_2().py_1p5()
                     .when(i + 1 < n, |d| d.border_b_1().border_color(Hsla { a: 0.35, ..c.edge }))
-                    .cursor_pointer().hover(move |d| d.bg(c.hover))
+                    .cursor_pointer()
                     .tooltip(tip("Open its output"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let id = id_log.clone();
@@ -3433,7 +3433,7 @@ impl CodeView {
                                 div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
                                     .child(
                                         div().flex().items_center().gap_1p5().min_w_0()
-                                            .child(div().flex_shrink_0().max_w(relative(0.5)).truncate().text_size(px(12.5 * scale)).font_weight(FontWeight::MEDIUM).text_color(if live { c.fg } else { c.muted }).child(kind))
+                                            .child(div().flex_shrink_0().max_w(relative(0.5)).truncate().text_size(px(12.5 * scale)).font_weight(FontWeight::MEDIUM).text_color(if live { c.fg } else { c.muted }).group_hover(SharedString::from(format!("grp-agt-{id}")), |d| d.text_color(c.fg)).child(kind))
                                             .child(div().flex_1().min_w_0().truncate().text_size(px(11.5 * scale)).text_color(c.subtle).child(description)),
                                     )
                                     .children(step.map(|line| div().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.0 * scale)).text_color(if live { c.muted } else { c.subtle }).child(line))),
@@ -3442,7 +3442,7 @@ impl CodeView {
                     .child(
                         div().flex().items_center().gap_1p5().flex_shrink_0()
                             .child(div().font_family(mono.clone()).text_size(px(10.5 * scale)).text_color(c.subtle).child(meta.join(" · ")))
-                            .child(Icon::new(IconName::ChevronRight).size(px(13.0)).text_color(c.subtle)),
+                            .child(div().flex().opacity(0.55).group_hover(SharedString::from(format!("grp-agt-{id}")), |d| d.opacity(1.0)).child(Icon::new(IconName::ChevronRight).size(px(13.0)).text_color(c.fg))),
                     ),
             );
         }
@@ -4290,7 +4290,7 @@ impl Render for CodeView {
                 };
                 let inner: AnyElement = match row {
                     DisplayRow::Setup { .. } => setup.as_ref()
-                        .and_then(|s| list_env.view.update(cx, |_, cx| super::setup_view::setup_content(&setup_pane, s, list_env.c, list_env.mono.clone(), compact_setup, px(2.0), cx)).ok().flatten())
+                        .and_then(|s| list_env.view.update(cx, |_, cx| super::setup_view::setup_content(&setup_pane, s, list_env.c, list_env.mono.clone(), compact_setup, px(0.0), cx)).ok().flatten())
                         .map(|el| div().w_full().pb_1().child(el).into_any_element())
                         .unwrap_or_else(|| div().into_any_element()),
                     DisplayRow::Working => working_row(&list_env),
