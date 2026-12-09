@@ -14,7 +14,9 @@ use winfer_backend::{diagnostics, transfer};
 pub(super) enum Look {
     Plain,
     Primary,
-    /// Outlined in the danger color (clears or deletes something).
+    /// Text only, fills on hover.
+    Ghost,
+    /// Danger-coloured text (clears, unpairs or deletes something).
     Danger,
     /// Filled with the danger color (the step that replaces data).
     DangerFill,
@@ -26,7 +28,8 @@ pub(super) fn button(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>
     let d = match look {
         Look::Plain => d.border_1().border_color(c.border_strong).text_color(c.fg).when(enabled, |d| d.hover(move |d| d.bg(c.hover))),
         Look::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
-        Look::Danger => d.border_1().border_color(alpha(c.danger, 0.55)).text_color(c.danger).when(enabled, |d| d.hover(move |d| d.bg(alpha(c.danger, 0.1)))),
+        Look::Ghost => d.text_color(c.muted).when(enabled, |d| d.hover(move |d| d.bg(c.hover).text_color(c.fg))),
+        Look::Danger => d.text_color(c.danger).when(enabled, |d| d.hover(move |d| d.bg(alpha(c.danger, 0.1)))),
         Look::DangerFill => d.bg(c.danger).text_color(gpui_kit::white()).font_weight(FontWeight::MEDIUM).when(enabled, |d| d.hover(|d| d.opacity(0.9))),
     };
     d.when(enabled, |d| d.cursor_pointer()).when(!enabled, |d| d.opacity(0.45)).children(icon.map(|i| Icon::new(i).size(ICON_XS))).child(label.into())

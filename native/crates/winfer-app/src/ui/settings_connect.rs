@@ -1,9 +1,9 @@
 //! Settings → Connect: pair with other winfer instances (desktops and servers), see their links,
 //! unpair, and this instance's name and relay (docs/plans/winfer-connect.md).
 
-use crate::theme::{R_LG, T_MD, T_SM, T_XS};
+use crate::theme::{H_BTN_SM, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
 use super::settings_harness::ago;
-use super::settings_kit::{alpha, badge, banner, empty_state, icon_tile, panel, section};
+use super::settings_kit::{badge, banner, card, empty_full, empty_state, field, orow, page_col, plain_icon, rows, sect, srow};
 use super::settings_system::{Look, button, result_banner};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -29,6 +29,10 @@ const INSTALL_URL: &str = "https://winfer.danehub.com/install.sh";
 const IMAGE: &str = "ghcr.io/rickydane/winferd";
 
 /// The command that installs winferd and pairs it with this link.
+/// How wide this machine's name and relay fields are.
+const NAME_W: f32 = 200.0;
+const RELAY_W: f32 = 240.0;
+
 pub(super) fn server_command(link: &str, docker: bool) -> String {
     if docker {
         // Named after the host (the container's own name is its id).
@@ -188,60 +192,43 @@ impl Root {
         let mono = crate::fonts::mono(cx);
         let now = now_ms();
 
-        // What Connect does.
-        let feature = |icon: IconName, text: &str| div().flex().items_center().gap_1p5().h(px(22.0)).px_2().rounded_md().bg(c.app).text_size(px(11.5)).text_color(c.muted).child(Icon::new(icon).size(px(12.0)).text_color(c.subtle)).child(text.to_string());
-        let hero = panel(c).flex_row().items_center().gap_4().px_4().py_3p5()
-            .child(icon_tile(c.accent, IconName::Network, 40.0))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_2()
-                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Your other machines, here"))
-                .child(div().text_size(T_SM).text_color(c.subtle).child("Pair another winfer (a desktop or a server) to open its sessions here, and yours there. Both sides get full control."))
-                .child(div().flex().flex_wrap().gap_1p5()
-                    .child(feature(IconName::SquareTerminal, "Live terminals"))
-                    .child(feature(IconName::MessageSquare, "Chats"))
-                    .child(feature(IconName::Bot, "Agents across machines"))
-                    .child(feature(IconName::Bell, "Notifications"))))
-            .child(div().flex_shrink_0().flex().flex_col().items_end().gap_2()
-                .child(div().flex().items_center().gap_1().text_size(px(11.5)).text_color(c.success).child(Icon::new(IconName::Lock).size(px(11.0))).child("End-to-end encrypted")));
-
         // Pairing: start one, or the one under way.
         let pairing = match status.pairing.clone() {
             None => {
                 let paste = self.connect_page.paste.clone().unwrap();
                 let typed = paste.read(cx).value().trim().to_string();
                 let join_from = paste.clone();
-                let half = |title: &str, body: Div| div().flex_1().min_w_0().flex().flex_col().gap(px(6.0))
-                    .child(section(c, title, None).mt_0().mb_0())
-                    .child(panel(c).flex_1().gap_2().px_4().py_3p5().child(body));
-                div().flex().gap_4()
-                    .child(half("Pair from here", div().flex().flex_col().gap_2()
-                        .child(div().text_size(T_SM).text_color(c.subtle).child("Make a one-time link and paste it into Settings → Connect on the other machine."))
-                        .child(div().flex().gap_2()
-                            .child(button(c, "connect-create", Some(IconName::Link), "Create pair link", Look::Primary, status.enabled).on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(connect) = crate::connect::get() {
-                                    connect.pair_create_link();
-                                    this.connect_page.result = None;
-                                    this.connect_page.server = None;
-                                    this.connect_tick(cx);
-                                }
-                                cx.notify();
-                            })))
-                            .child(button(c, "connect-server", Some(IconName::Server), "Add a server…", Look::Plain, status.enabled).on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(connect) = crate::connect::get() {
-                                    connect.pair_create_link();
-                                    this.connect_page.result = None;
-                                    this.connect_page.server = Some(false);
-                                    this.connect_tick(cx);
-                                }
-                                cx.notify();
-                            }))))))
-                    .child(half("Got a link?", div().flex().flex_col().gap_2()
-                        .child(div().text_size(T_SM).text_color(c.subtle).child("Paste the pair link the other machine made, or its address on this network."))
-                        .child(div().flex().items_center().gap_2()
-                            .child(div().flex_1().min_w_0().font_family(mono.clone()).child(Input::new(&paste)))
-                            .child(button(c, "connect-join", None, "Pair", Look::Primary, status.enabled && !typed.is_empty()).on_click(cx.listener(move |this, _, _, cx| {
-                                let text = join_from.read(cx).value().to_string();
-                                this.connect_join(&text, cx);
-                            }))))))
+                let half = |title: &str, text: &str, acts: Div| div().flex_1().min_w_0().flex().flex_col().gap(SP_2)
+                    .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
+                    .child(div().text_size(T_SM).text_color(c.muted).child(text.to_string()))
+                    .child(acts.mt(SP_4));
+                div().flex().gap(SP_7 + SP_7)
+                    .child(half("Pair from here", "Make a one-time link and paste it into Settings → Connect on the other machine.", div().flex().gap(SP_3)
+                        .child(button(c, "connect-create", Some(IconName::Link), "Create pair link", Look::Primary, status.enabled).on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(connect) = crate::connect::get() {
+                                connect.pair_create_link();
+                                this.connect_page.result = None;
+                                this.connect_page.server = None;
+                                this.connect_tick(cx);
+                            }
+                            cx.notify();
+                        })))
+                        .child(button(c, "connect-server", Some(IconName::Server), "Add a server…", Look::Plain, status.enabled).on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(connect) = crate::connect::get() {
+                                connect.pair_create_link();
+                                this.connect_page.result = None;
+                                this.connect_page.server = Some(false);
+                                this.connect_tick(cx);
+                            }
+                            cx.notify();
+                        })))))
+                    .child(div().w(px(1.0)).flex_shrink_0().bg(c.border))
+                    .child(half("Got a link?", "Paste the pair link the other machine made, or its address on this network.", div().flex().items_center().gap(SP_3)
+                        .child(field(c, 0.0).flex_1().w_auto().min_w_0().font_family(mono.clone()).child(Input::new(&paste).appearance(false).text_size(T_SM)))
+                        .child(button(c, "connect-join", None, "Pair", Look::Plain, status.enabled && !typed.is_empty()).on_click(cx.listener(move |this, _, _, cx| {
+                            let text = join_from.read(cx).value().to_string();
+                            this.connect_join(&text, cx);
+                        })))))
             }
             Some(PairStatus::Waiting { side, link, expires_at }) => {
                 let left = expires_at.map(|x| x.saturating_sub(now) / 1000).unwrap_or(0);
@@ -258,19 +245,19 @@ impl Root {
                     let command = server_command(&link.unwrap_or_default(), docker);
                     let copy = command.clone();
                     let tab = |id: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>| {
-                        div().id(id).px_2p5().h(px(24.0)).flex().items_center().rounded_md().cursor_pointer().text_size(T_SM)
-                            .when(on, |d| d.bg(c.app).text_color(c.fg)).when(!on, |d| d.text_color(c.subtle))
+                        div().id(id).px(SP_5).h(H_BTN_SM).flex().items_center().rounded(R_SM).cursor_pointer().text_size(T_SM)
+                            .when(on, |d| d.bg(c.active).text_color(c.fg)).when(!on, |d| d.text_color(c.muted))
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.connect_page.server = Some(id == "server-docker");
                                 cx.notify();
                             }))
                     };
-                    div().flex().flex_col().gap_3().p_4().rounded(R_LG).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
+                    card(c).gap(SP_5).p(SP_7)
                         .child(div().flex().items_center().gap_2()
-                            .child(Icon::new(IconName::Server).size(px(14.0)).text_color(c.accent))
+                            .child(Icon::new(IconName::Server).size(ICON_SM).text_color(c.muted))
                             .child(div().flex_1().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Add a server"))
-                            .child(div().flex().gap_1().p_0p5().rounded_lg().bg(c.raised)
+                            .child(div().flex().gap(SP_1).p(SP_1).rounded(R_MD).border_1().border_color(c.border)
                                 .child(tab("server-script", "Linux / macOS", !docker, cx))
                                 .child(tab("server-docker", "Docker", docker, cx))))
                         .child(div().text_size(T_SM).text_color(c.subtle).child(if docker {
@@ -278,9 +265,9 @@ impl Root {
                         } else {
                             "Run this on the server (over SSH). It installs winferd to ~/.local/bin, runs it as your user's service and prints the same code as here."
                         }))
-                        .child(div().flex().items_center().gap_2().px_3().py_2().rounded_lg().bg(c.app)
-                            .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).child(command))
-                            .child(button(c, "connect-copy-server", Some(IconName::Copy), "Copy", Look::Primary, true).on_click(cx.listener(move |this, _, _, cx| {
+                        .child(div().flex().items_center().gap(SP_4).pl(SP_6).pr(SP_2).py(SP_2).rounded(R_SM).border_1().border_color(c.border)
+                            .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.muted).child(command))
+                            .child(button(c, "connect-copy-server", Some(IconName::Copy), "Copy", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                                 this.toast("Command copied", cx);
                             }))))
@@ -289,16 +276,16 @@ impl Root {
                             .child(div().flex_1().child("Waiting for the server…"))
                             .child(countdown)
                             .child(cancel))
-                        .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.warning).child(Icon::new(IconName::KeyRound).size(px(12.0))).child("The command holds a one-time link with full control: only run it on your own servers."))
+                        .child(div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(c.warning).child(Icon::new(IconName::TriangleAlert).size(ICON_XS)).child("The command holds a one-time link with full control: only run it on your own servers."))
                 } else if side == "host" {
                     let link = link.unwrap_or_default();
                     let copy = link.clone();
-                    div().flex().flex_col().gap_3().p_4().rounded(R_LG).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
+                    card(c).gap(SP_5).p(SP_7)
                         .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Paste this link on the other machine"))
                         .child(div().text_size(T_SM).text_color(c.subtle).child("Settings → Connect → Got a link?, or on a server: winferd pair '<link>'. Both screens then show a code to compare."))
-                        .child(div().flex().items_center().gap_2().px_3().py_2().rounded_lg().bg(c.app)
-                            .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(px(11.5)).text_color(c.muted).child(link))
-                            .child(button(c, "connect-copy", Some(IconName::Copy), "Copy", Look::Primary, true).on_click(cx.listener(move |this, _, _, cx| {
+                        .child(div().flex().items_center().gap(SP_4).pl(SP_6).pr(SP_2).py(SP_2).rounded(R_SM).border_1().border_color(c.border)
+                            .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.muted).child(link))
+                            .child(button(c, "connect-copy", Some(IconName::Copy), "Copy", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                                 this.toast("Pair link copied", cx);
                             }))))
@@ -307,11 +294,11 @@ impl Root {
                             .child(div().flex_1().child("Waiting for the other machine…"))
                             .child(countdown)
                             .child(cancel))
-                        .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.warning).child(Icon::new(IconName::KeyRound).size(px(12.0))).child("Whoever has this link can pair with full control: only paste it on your own machines."))
+                        .child(div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(c.warning).child(Icon::new(IconName::TriangleAlert).size(ICON_XS)).child("Whoever has this link can pair with full control: only paste it on your own machines."))
                 } else {
-                    panel(c).flex_row().items_center().gap_3().px_4().py_3p5()
+                    card(c).flex_row().items_center().gap(SP_6).px(SP_7).py(SP_6)
                         .child(div().size(px(7.0)).rounded_full().bg(c.warning))
-                        .child(div().flex_1().text_size(px(12.5)).text_color(c.fg).child("Reaching the other machine…"))
+                        .child(div().flex_1().text_size(T_SM).text_color(c.fg).child("Reaching the other machine…"))
                         .child(countdown)
                         .child(cancel).into_element()
                 }
@@ -319,8 +306,8 @@ impl Root {
             Some(PairStatus::Code { code, peer_name, peer_kind, confirmed, incoming }) => {
                 let what = if peer_kind == Kind::Server { "server" } else { "machine" };
                 let title = if incoming { format!("The {what} {peer_name} wants to pair") } else { format!("Pair with the {what} {peer_name}?") };
-                div().flex().items_center().gap_5().p_4().rounded(R_LG).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
-                    .child(div().px_4().py_3().rounded_lg().bg(c.app).font_family(mono.clone()).text_size(px(30.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(code))
+                card(c).flex_row().items_center().gap(SP_7).p(SP_7)
+                    .child(div().px(SP_7).py(SP_5).rounded(R_MD).border_1().border_color(c.border_strong).font_family(mono.clone()).text_size(px(30.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(code))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                         .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title))
                         .child(div().text_size(T_SM).text_color(c.subtle).child(if peer_kind == Kind::Server {
@@ -364,14 +351,12 @@ impl Root {
         // Unpaired instances on this network.
         let busy = status.pairing.as_ref().is_some_and(|p| !matches!(p, PairStatus::Done { .. } | PairStatus::Failed { .. }));
         let nearby = (!status.nearby.is_empty()).then(|| {
-            let mut list = panel(c);
-            for (i, n) in status.nearby.iter().enumerate() {
+            let mut list = rows(c);
+            for n in status.nearby.iter() {
                 let id = n.id.clone();
                 let icon = if n.kind == Kind::Server { IconName::Server } else { IconName::Monitor };
-                list = list.child(div().flex().items_center().gap_3().px_3p5().py_2().when(i > 0, |d| d.border_t_1().border_color(c.border))
-                    .child(icon_tile(c.muted, icon, 26.0))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c.fg).child(n.name.clone()))
-                    .child(button(c, SharedString::from(format!("connect-nearby-{id}")), Some(IconName::Link), "Pair", Look::Plain, !busy).on_click(cx.listener(move |this, _, _, cx| {
+                list = list.child(orow(c, Some(plain_icon(c.muted, icon).into_any_element()), n.name.clone(), None)
+                    .right(button(c, SharedString::from(format!("connect-nearby-{id}")), None, "Pair", Look::Plain, !busy).on_click(cx.listener(move |this, _, _, cx| {
                         if busy {
                             return;
                         }
@@ -387,10 +372,10 @@ impl Root {
         // The paired instances.
         let count = status.peers.len();
         let peers = if status.peers.is_empty() {
-            panel(c).child(empty_state(c, IconName::Network, "No machines yet. Pair one above, or install winfer on a server and pair it the same way."))
+            empty_full(c, IconName::Network, Some("No machines yet".into()), "Pair one above, or install winfer on a server and pair it the same way.", None)
         } else {
-            let mut list = panel(c);
-            for (i, peer) in status.peers.iter().enumerate() {
+            let mut list = rows(c);
+            for peer in status.peers.iter() {
                 let (label, up) = link_label(peer, now);
                 let id = peer.peer_id.clone();
                 let name = peer.name.clone();
@@ -399,36 +384,36 @@ impl Root {
                 let memory = peer.memory;
                 let memory_id = id.clone();
                 let icon = if peer.kind == Kind::Server { IconName::Server } else { IconName::Monitor };
-                list = list.child(div().flex().items_center().gap_3().px_3p5().py_2p5().when(i > 0, |d| d.border_t_1().border_color(c.border))
-                    .child(icon_tile(if up { c.accent } else { c.muted }, icon, 30.0))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                        .child(div().flex().items_center().gap_2()
-                            .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone()))
-                            .when(peer.kind == Kind::Server, |d| d.child(badge(c.muted, "Server"))))
-                        .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle)
-                            .child(div().size(px(7.0)).rounded_full().bg(if up { c.success } else { c.subtle }))
-                            .child(label)
-                            .when_some(peer.link.error.clone().filter(|_| !up), |d, e| d.child("·").child(div().truncate().text_color(c.danger).child(e)))))
-                    .child(button(c, SharedString::from(format!("connect-notify-{id}")), Some(if notify { IconName::Bell } else { IconName::BellOff }), if notify { "Notifying" } else { "Muted" }, Look::Plain, true).on_click(cx.listener(move |_, _, _, cx| {
+                let line = div().flex().items_center().gap(SP_3)
+                    .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(if up { c.success } else { c.subtle }))
+                    .child(label)
+                    .when_some(peer.link.error.clone().filter(|_| !up), |d, e| d.child("·").child(div().truncate().text_color(c.danger).child(e)));
+                let mut row = orow(c, Some(plain_icon(c.muted, icon).into_any_element()), name.clone(), None).sub_el(line)
+                    .right(button(c, SharedString::from(format!("connect-notify-{id}")), Some(if notify { IconName::Bell } else { IconName::BellOff }), if notify { "Notifying" } else { "Muted" }, Look::Ghost, true).on_click(cx.listener(move |_, _, _, cx| {
                         if let Some(connect) = crate::connect::get() {
                             connect.set_notify(&notify_id, !notify);
                         }
                         cx.notify();
-                    })))
-                    // Jarvis's memory syncs between desktops only: servers don't get the switch.
-                    .when(peer.kind == Kind::Desktop, |d| d.child(button(c, SharedString::from(format!("connect-memory-{id}")), Some(IconName::Brain), if memory { "Memory synced" } else { "Memory off" }, Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.memory_switch(&memory_id, !memory, cx)))))
-                    .child(button(c, SharedString::from(format!("connect-unpair-{id}")), Some(IconName::Unlink), "Unpair", Look::Danger, true).on_click(cx.listener(move |this, _, window, cx| {
-                        let target = id.clone();
-                        this.confirm(&format!("Unpair {name}"), format!("{name} and this machine will no longer reach each other's sessions. Pair again to reconnect."), "Unpair", window, cx, move |this, cx| {
-                            if let Some(connect) = crate::connect::get() {
-                                connect.revoke(&target);
-                            }
-                            this.connect_page.result = None;
-                            cx.notify();
-                        });
-                    }))));
+                    })));
+                if peer.kind == Kind::Server {
+                    row = row.badge(badge(c.muted, "Server"));
+                }
+                // Jarvis's memory syncs between desktops only: servers don't get the switch.
+                if peer.kind == Kind::Desktop {
+                    row = row.right(button(c, SharedString::from(format!("connect-memory-{id}")), Some(if memory { IconName::Check } else { IconName::Brain }), if memory { "Memory synced" } else { "Memory off" }, Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| this.memory_switch(&memory_id, !memory, cx))));
+                }
+                list = list.child(row.right(button(c, SharedString::from(format!("connect-unpair-{id}")), None, "Unpair", Look::Danger, true).on_click(cx.listener(move |this, _, window, cx| {
+                    let target = id.clone();
+                    this.confirm(&format!("Unpair {name}"), format!("{name} and this machine will no longer reach each other's sessions. Pair again to reconnect."), "Unpair", window, cx, move |this, cx| {
+                        if let Some(connect) = crate::connect::get() {
+                            connect.revoke(&target);
+                        }
+                        this.connect_page.result = None;
+                        cx.notify();
+                    });
+                }))));
             }
-            list
+            list.into_element()
         };
 
         let conflicts = self.memory_conflicts(c, cx);
@@ -441,49 +426,46 @@ impl Root {
         let save_from = relay.clone();
         let enabled = status.enabled;
         let discoverable = status.discoverable;
-        let me = panel(c)
-            .child(super::settings::row(c, "Connect", Some("Keeps this machine reachable by the machines it's paired with.".into()), self.toggle("connect-enabled", enabled, c, cx, move |_, cx| {
+        let me = rows(c)
+            .child(srow(c, "Connect").desc("Keeps this machine reachable by the machines it's paired with.").control(self.toggle("connect-enabled", enabled, c, cx, move |_, cx| {
                 if let Some(connect) = crate::connect::get() {
                     connect.set_enabled(!enabled);
                 }
                 cx.notify();
             })))
-            .child(div().border_t_1().border_color(c.border).child(super::settings::row(c, "Name", Some("How paired machines see this one.".into()), div().w(px(240.0)).child(Input::new(&name_input)))))
-            .child(div().border_t_1().border_color(c.border).child(super::settings::row(c, "Discoverable on this network", Some(match (status.lan_port, &status.lan_error) {
-                (_, Some(e)) => format!("Machines on the same network can find this one and ask to pair; you still confirm a code. ({e})"),
-                (Some(port), None) => format!("Machines on the same network can find this one and ask to pair; you still confirm a code. Port {port}."),
-                (None, None) => "Machines on the same network can find this one and ask to pair; you still confirm a code.".to_string(),
-            }), self.toggle("connect-discoverable", discoverable, c, cx, move |_, cx| {
+            .child(srow(c, "Name").desc("How paired machines see this one.").control(field(c, NAME_W).child(Input::new(&name_input).appearance(false).text_size(T_SM))))
+            .child(srow(c, "Discoverable on this network").desc(match (status.lan_port, &status.lan_error) {
+                (_, Some(e)) => format!("Machines nearby can ask to pair; you still confirm a code. ({e})"),
+                (Some(port), None) => format!("Machines nearby can ask to pair; you still confirm a code. Port {port}."),
+                (None, None) => "Machines nearby can ask to pair; you still confirm a code.".to_string(),
+            }).control(self.toggle("connect-discoverable", discoverable, c, cx, move |_, cx| {
                 if let Some(connect) = crate::connect::get() {
                     connect.set_discoverable(!discoverable);
                 }
                 cx.notify();
-            }))))
-            .child(div().border_t_1().border_color(c.border).child(super::settings::row(c, "Relay URL", Some("Where new pairings meet when they aren't on the same network. Traffic is end-to-end encrypted.".into()),
-                div().flex().items_center().gap_2()
-                    .child(div().w(px(240.0)).font_family(mono).child(Input::new(&relay)))
-                    .child(button(c, "connect-relay-save", None, "Save", Look::Primary, can_save).on_click(cx.listener(move |this, _, _, cx| {
-                        if !can_save {
-                            return;
-                        }
-                        let value = save_from.read(cx).value().to_string();
-                        if let Some(connect) = crate::connect::get() {
-                            this.connect_page.result = Some(connect.set_relay_url(&value).map(|_| "Relay saved. New pairings meet there; existing ones stay where they met.".into()));
-                        }
-                        cx.notify();
-                    }))))));
+            })))
+            .child(srow(c, "Relay URL").desc("Where pairings meet off the same network. Traffic is end-to-end encrypted.").control(div().flex().items_center().gap(SP_3)
+                .child(field(c, RELAY_W).font_family(mono).child(Input::new(&relay).appearance(false).text_size(T_SM)))
+                .child(button(c, "connect-relay-save", None, "Save", Look::Plain, can_save).on_click(cx.listener(move |this, _, _, cx| {
+                    if !can_save {
+                        return;
+                    }
+                    let value = save_from.read(cx).value().to_string();
+                    if let Some(connect) = crate::connect::get() {
+                        this.connect_page.result = Some(connect.set_relay_url(&value).map(|_| "Relay saved. New pairings meet there; existing ones stay where they met.".into()));
+                    }
+                    cx.notify();
+                })))));
 
-        div().flex().flex_col().gap_4()
-            .child(hero)
-            .when(!enabled, |d| d.child(banner(c.warning, IconName::TriangleAlert, "Connect is off: paired machines can't reach this one.")))
-            .child(pairing)
-            .children(result)
-            .when_some(nearby, |d, list| d.child(section(c, "On this network", Some("winfer instances you haven't paired".into()))).child(list))
-            .child(section(c, "Paired machines", Some(format!("{count} machine{}", if count == 1 { "" } else { "s" }))))
-            .child(peers)
-            .children(conflicts)
-            .child(section(c, "This machine", None))
-            .child(me)
+        let encrypted = div().flex().items_center().gap(SP_2).child(Icon::new(IconName::Lock).size(ICON_XS)).child("End-to-end encrypted");
+        page_col()
+            .child(sect(c, "Pair a machine").hint("Open its sessions here, and yours there. Both sides get full control.").right(encrypted)
+                .when(!enabled, |d| d.child(banner(c.warning, IconName::TriangleAlert, "Connect is off: paired machines can't reach this one.")))
+                .child(pairing)
+                .children(result))
+            .when_some(nearby, |d, list| d.child(sect(c, "On this network").hint("winfer instances you haven't paired.").child(list)))
+            .child(sect(c, "Paired machines").hint(format!("{count} machine{}", if count == 1 { "" } else { "s" })).child(peers).children(conflicts))
+            .child(sect(c, "This machine").child(me))
     }
 }
 

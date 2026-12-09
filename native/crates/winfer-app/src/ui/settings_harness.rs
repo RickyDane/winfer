@@ -1,7 +1,7 @@
 //! Settings → winfer code and Mobile (port of `HarnessSettings` and `MobileSettings`).
 
-use crate::theme::{R_LG, T_MD, T_SM, T_XS};
-use super::settings_kit::{alpha, badge, empty_state, icon_tile, panel, section};
+use crate::theme::{ICON, ICON_XS, R_MD, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
+use super::settings_kit::{SECTION_GAP, badge, empty_full, field, orow, page_col, plain_icon, rows, sect, srow};
 use super::settings_system::{Look, button, result_banner};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
@@ -617,42 +617,35 @@ impl Root {
             return None;
         }
         let shown = self.harness_page.server_pairing.clone();
-        let mut list = panel(c);
-        for (i, (peer, name)) in servers.into_iter().enumerate() {
+        let mut list = rows(c);
+        for (peer, name) in servers {
             let target = peer.clone();
-            list = list.child(div().flex().items_center().gap_3().px_3p5().py_2p5().when(i > 0, |d| d.border_t_1().border_color(c.border))
-                .child(icon_tile(c.muted, IconName::Server, 30.0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                    .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone()))
-                    .child(div().text_size(px(11.5)).text_color(c.subtle).child("A phone paired with it follows its agents with this machine off.")))
-                .child(button(c, SharedString::from(format!("server-pair-{peer}")), Some(IconName::QrCode), "Pair a phone", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.pair_phone_with(&target, cx)))));
+            list = list.child(orow(c, Some(plain_icon(c.muted, IconName::Server).into_any_element()), name.clone(), Some("A phone paired with it follows its agents with this machine off.".into()))
+                .right(button(c, SharedString::from(format!("server-pair-{peer}")), Some(IconName::QrCode), "Pair a phone", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| this.pair_phone_with(&target, cx)))));
             // Its phones, each with Unpair.
             let phones = self.connect.mirrors.get(&peer).and_then(|m| m.server.as_ref()).map(|sv| sv.phones.clone()).unwrap_or_default();
             for (device, phone, push) in phones {
                 let (target, label) = (peer.clone(), phone.clone());
-                list = list.child(div().flex().items_center().gap_3().pl(px(58.0)).pr_3p5().py_2().border_t_1().border_color(c.border)
-                    .child(Icon::new(IconName::Smartphone).size(px(14.0)).text_color(c.muted))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c.fg).child(phone))
-                    .child(div().text_size(px(11.5)).text_color(c.subtle).child(if push { "notifications on" } else { "notifications off" }))
-                    .child(button(c, SharedString::from(format!("server-unpair-{device}")), None, "Unpair", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
+                list = list.child(div().pl(SECTION_GAP + SP_2).child(orow(c, Some(plain_icon(c.muted, IconName::Smartphone).into_any_element()), phone, Some((if push { "notifications on" } else { "notifications off" }).into()))
+                    .right(button(c, SharedString::from(format!("server-unpair-{device}")), None, "Unpair", Look::Danger, true).on_click(cx.listener(move |this, _, _, cx| {
                         let name = crate::connect::peer_name(&target).unwrap_or_else(|| "the server".into());
                         this.connect_request(&target, serde_json::json!({"t": "mobile.revoke", "deviceId": device}), Some(format!("Couldn't unpair {label} from {name}")));
                         this.toast(format!("Unpaired {label} from {name}"), cx);
-                    }))));
+                    })))));
             }
             if let Some((_, p, qr)) = shown.as_ref().filter(|(p, _, _)| *p == peer) {
                 let link = p["link"].as_str().unwrap_or_default().to_string();
                 let left = ((p["expiresAt"].as_f64().unwrap_or(0.0) - now) / 1000.0).max(0.0) as u64;
-                list = list.child(div().flex().gap_4().p_4().border_t_1().border_color(c.border)
-                    .child(div().size(px(160.0)).flex_shrink_0().overflow_hidden().rounded_lg().bg(gpui_kit::white()).p_2().children(qr.clone().map(|q| img(q).size_full())))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap_2()
-                        .child(div().text_size(px(12.5)).text_color(c.fg).child(format!("Scan with your phone's camera to pair it with {name}.")))
-                        .child(div().text_size(px(11.5)).text_color(c.subtle).child("Then add the page to your Home Screen and allow notifications. It shows up here once it's paired."))
-                        .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.warning).child(Icon::new(IconName::KeyRound).size(px(12.0))).child("The code holds the key to its agents: don't share it. It works once."))
+                list = list.child(div().flex().gap(SP_7 + SP_3).py(SP_6)
+                    .child(qr_box(qr.clone(), QR_SM))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(SP_4)
+                        .child(div().text_size(T_SM).text_color(c.fg).child(format!("Scan with your phone's camera to pair it with {name}.")))
+                        .child(div().text_size(T_SM).text_color(c.muted).child("Then add the page to your Home Screen and allow notifications. It shows up here once it's paired."))
+                        .child(warn_line(c, "The code holds the key to its agents: don't share it. It works once."))
                         .child(div().flex_1())
-                        .child(div().flex().items_center().gap_2()
+                        .child(div().flex().items_center().gap(SP_4)
                             .child(div().flex_1().text_size(T_XS).text_color(c.subtle).child(if left > 0 { format!("expires in {}:{:02}", left / 60, left % 60) } else { "expired: make a new one".into() }))
-                            .child(button(c, "server-pair-copy", Some(IconName::Link), "Copy link", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
+                            .child(button(c, "server-pair-copy", Some(IconName::Link), "Copy link", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                                 this.toast("Pairing link copied", cx);
                             })))
@@ -688,63 +681,52 @@ impl Root {
         let devices: Vec<Value> = status.iter().flat_map(|s| s["devices"].as_array().cloned().unwrap_or_default()).collect();
         let pending = pairing.as_ref().and_then(|p| devices.iter().find(|d| d["deviceId"] == p["deviceId"]).cloned());
 
-        // What the phone does, and the button that starts pairing.
-        let phone_art = div().w(px(34.0)).h(px(56.0)).flex_shrink_0().flex().flex_col().gap(px(3.0)).p(px(4.0)).pt(px(8.0)).rounded(px(7.0)).border_2().border_color(c.border_strong).bg(c.app)
-            .children([0.9, 0.7, 0.8].map(|w| div().h(px(5.0)).w(relative(w)).rounded_sm().bg(alpha(c.accent, 0.45))));
-        let feature = |icon: IconName, text: &str| div().flex().items_center().gap_1p5().h(px(22.0)).px_2().rounded_md().bg(c.app).text_size(px(11.5)).text_color(c.muted).child(Icon::new(icon).size(px(12.0)).text_color(c.subtle)).child(text.to_string());
-        let hero = panel(c).flex_row().items_center().gap_4().px_4().py_3p5()
-            .child(phone_art)
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_2()
-                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child("Your agents, in your pocket"))
-                .child(div().flex().flex_wrap().gap_1p5()
-                    .child(feature(IconName::Bell, "Notified when one finishes or asks"))
-                    .child(feature(IconName::MessageSquare, "Read its thread"))
-                    .child(feature(IconName::Reply, "Answer it"))))
-            .child(div().flex_shrink_0().flex().flex_col().items_end().gap_2()
-                .child(button(c, "mobile-pair", Some(IconName::QrCode), if pairing.is_some() { "New code" } else { "Pair a phone" }, Look::Primary, true).on_click(cx.listener(|this, _, _, cx| this.start_pairing(cx))))
-                .child(div().flex().items_center().gap_1().text_size(px(11.5)).text_color(c.success).child(Icon::new(IconName::Lock).size(px(11.0))).child("End-to-end encrypted")));
+        // Pair a phone: encrypted, and the button that makes a code.
+        let pair_acts = div().flex().items_center().gap(SP_5)
+            .child(div().flex().items_center().gap(SP_2).child(Icon::new(IconName::Lock).size(ICON_XS)).child("End-to-end encrypted"))
+            .child(button(c, "mobile-pair", if pairing.is_some() { None } else { Some(IconName::QrCode) }, if pairing.is_some() { "New code" } else { "Pair a phone" }, if pairing.is_some() { Look::Plain } else { Look::Primary }, true).on_click(cx.listener(|this, _, _, cx| this.start_pairing(cx))));
 
         // The code to scan, the steps and how far the pairing is.
         let pairing_panel = pairing.map(|p| {
             let link = p["link"].as_str().unwrap_or_default().to_string();
             let (dot, waiting) = match &pending {
-                Some(d) if d["connected"] == true => (c.success, "Waiting for your phone…".to_string()),
+                Some(d) if d["connected"] == true => (c.accent, "Waiting for your phone…".to_string()),
                 Some(d) if d["error"].is_string() => (c.danger, format!("Can't reach the relay: {}", d["error"].as_str().unwrap_or_default())),
                 _ => (c.warning, "Connecting to the relay…".to_string()),
             };
             let left = ((p["expiresAt"].as_f64().unwrap_or(0.0) - now) / 1000.0).max(0.0) as u64;
-            let step = |n: &str, title: &str, sub: Option<&str>| div().flex().items_start().gap_2p5()
-                .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(c.accent, 0.16)).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(n.to_string()))
-                .child(div().flex().flex_col().gap_0p5().pt(px(1.0))
-                    .child(div().text_size(px(12.5)).text_color(c.fg).child(title.to_string()))
-                    .when_some(sub, |d, s| d.child(div().text_size(px(11.5)).text_color(c.subtle).child(s.to_string()))));
-            div().flex().gap_4().p_4().rounded(R_LG).border_1().border_color(alpha(c.accent, 0.6)).bg(c.panel)
-                .child(div().size(px(184.0)).flex_shrink_0().overflow_hidden().rounded_lg().bg(gpui_kit::white()).p_2().children(self.harness_page.qr.clone().map(|q| img(q).size_full())))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_3()
+            let step = |n: &str, title: &str, sub: Option<&str>| div().flex().items_start().gap(SP_6)
+                .child(step_num(c, n))
+                .child(div().flex().flex_col()
+                    .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(title.to_string()))
+                    .when_some(sub, |d, s| d.child(div().text_size(T_SM).text_color(c.muted).child(s.to_string()))));
+            div().flex().gap(SP_7 + SP_3)
+                .child(qr_box(self.harness_page.qr.clone(), QR))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(SP_6)
                     .child(step("1", "Scan the code with your phone's camera", None))
                     .child(step("2", "Open the page and add it to your Home Screen", None))
                     .child(step("3", "Allow notifications", Some("On iPhone they need iOS 16.4 or later and the Home Screen app.")))
-                    .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.warning).child(Icon::new(IconName::KeyRound).size(px(12.0))).child("The code holds the key to your agents: don't share it. It works once."))
-                    .child(div().flex_1())
-                    .child(div().flex().items_center().gap_2().px_3().py_2().rounded_lg().bg(c.app).text_size(T_SM).text_color(c.muted)
+                    .child(div().flex().items_center().gap(SP_4).pt(SP_5).border_t_1().border_color(c.border).text_size(T_SM).text_color(c.muted)
                         .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(dot))
                         .child(div().flex_1().min_w_0().truncate().child(waiting))
                         .child(div().flex_shrink_0().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(format!("expires in {}:{:02}", left / 60, left % 60)))
-                        .child(button(c, "mobile-copy", Some(IconName::Link), "Copy link", Look::Plain, true).on_click(cx.listener(move |this, _, _, cx| {
+                        .child(button(c, "mobile-copy", Some(IconName::Link), "Copy link", Look::Ghost, true).on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                             this.toast("Pairing link copied", cx);
-                        })))))
+                        }))))
+                    .child(warn_line(c, "The code holds the key to your agents: don't share it. It works once.")))
         });
         let result = self.harness_page.mobile_result.as_ref().map(|r| result_banner(c, r, None));
+        let pair = sect(c, "Pair a phone").hint("Notified when one finishes or asks · read its thread · answer it.").right(pair_acts).children(pairing_panel).children(result);
 
         // The phones that can reach your agents.
         let paired: Vec<&Value> = devices.iter().filter(|d| d["paired"] == true).collect();
         let count = paired.len();
         let phones = if paired.is_empty() {
-            panel(c).child(empty_state(c, IconName::Smartphone, "No phones yet. Pair one above to get notified when an agent finishes or asks something."))
+            empty_full(c, IconName::Smartphone, Some("No phones yet".into()), "Pair one above to get notified when an agent finishes or asks something.", None)
         } else {
-            let mut list = panel(c);
-            for (i, d) in paired.into_iter().enumerate() {
+            let mut list = rows(c);
+            for d in paired {
                 let open = d["phones"].as_u64().unwrap_or(0) > 0;
                 let connected = d["connected"] == true;
                 let seen = if open { "Open now".to_string() } else { d["lastSeen"].as_f64().map_or("Paired".to_string(), |t| format!("Last seen {}", ago(t, now))) };
@@ -752,18 +734,14 @@ impl Root {
                 let error = (!connected).then(|| d["error"].as_str().map(str::to_string)).flatten();
                 let (id, name) = (d["deviceId"].as_str().unwrap_or_default().to_string(), d["name"].as_str().unwrap_or_default().to_string());
                 let button_name = name.clone();
-                list = list.child(div().flex().items_center().gap_3().px_3p5().py_2p5().when(i > 0, |d| d.border_t_1().border_color(c.border))
-                    .child(icon_tile(c.muted, IconName::Smartphone, 30.0))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                        .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
-                        .child(div().flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle)
-                            .child(div().size(px(7.0)).rounded_full().bg(if open { c.success } else if connected { c.subtle } else { c.danger }))
-                            .child(seen)
-                            .child("·")
-                            .child(Icon::new(if push { IconName::Bell } else { IconName::BellOff }).size(px(11.0)))
-                            .child(if push { "notifications on" } else { "notifications off" })
-                            .when_some(error, |d, e| d.child("·").child(div().truncate().text_color(c.danger).child(format!("relay: {e}"))))))
-                    .child(button(c, SharedString::from(format!("unpair-{id}")), Some(IconName::Unlink), "Unpair", Look::Danger, true).on_click(cx.listener(move |this, _, window, cx| {
+                let line = div().flex().items_center().gap(SP_3)
+                    .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(if open { c.success } else if connected { c.subtle } else { c.danger }))
+                    .child(seen)
+                    .child("·")
+                    .child(if push { "notifications on" } else { "notifications off" })
+                    .when_some(error, |d, e| d.child("·").child(div().truncate().text_color(c.danger).child(format!("relay: {e}"))));
+                list = list.child(orow(c, Some(plain_icon(c.muted, IconName::Smartphone).into_any_element()), name, None).sub_el(line)
+                    .right(button(c, SharedString::from(format!("unpair-{id}")), None, "Unpair", Look::Danger, true).on_click(cx.listener(move |this, _, window, cx| {
                         let target = id.clone();
                         this.confirm(&format!("Unpair {button_name}"), format!("{button_name} will stop getting notifications and can't reach your agents until you pair it again."), "Unpair", window, cx, move |this, cx| {
                             if let Err(e) = mobile::mobile_revoke(target.clone()) {
@@ -773,8 +751,9 @@ impl Root {
                         });
                     }))));
             }
-            list
+            list.into_element()
         };
+        let phones = sect(c, "Paired phones").hint(format!("{count} phone{}", if count == 1 { "" } else { "s" })).child(phones);
 
         // Where winfer and the phones meet.
         let url = status.as_ref().and_then(|s| s["relayUrl"].as_str()).unwrap_or_default().to_string();
@@ -790,40 +769,61 @@ impl Root {
         } else {
             None
         };
-        let relay_card = panel(c).flex_row().items_start().gap_4().px_4().py_3p5()
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child("Relay URL"))
-                .child(div().text_size(T_SM).text_color(c.subtle).child(card_description("Relay"))))
-            .child(div().w(px(300.0)).flex_shrink_0().flex().flex_col().gap_2()
-                .child(div().font_family(mono).child(Input::new(&relay)))
-                .child(div().flex().items_center().justify_end().gap_2()
-                    .when(!default.is_empty() && url != default, |d| d.child(button(c, "relay-reset", Some(IconName::Undo2), "Reset to default", Look::Plain, true).on_click(cx.listener(move |this, _, window, cx| {
-                        this.harness_page.relay_result = Some(mobile::mobile_set_relay_url(String::new()).map(|_| "Back on the default relay. Phones reconnect to it.".to_string()));
-                        reset_input.update(cx, |i, cx| i.set_value("", window, cx));
-                        this.refresh_mobile(cx);
-                    }))))
-                    .child(button(c, "relay-save", None, "Save", Look::Primary, can_save).on_click(cx.listener(move |this, _, _, cx| {
-                        if !can_save {
-                            return;
-                        }
-                        let value = save_from.read(cx).value().to_string();
-                        this.harness_page.relay_result = Some(mobile::mobile_set_relay_url(value).map(|_| "Relay saved. Phones reconnect to it.".to_string()));
-                        this.refresh_mobile(cx);
-                    })))));
+        let relay_ctl = div().flex().items_center().gap(SP_3)
+            .when(!default.is_empty() && url != default, |d| d.child(button(c, "relay-reset", None, "Reset", Look::Ghost, true).on_click(cx.listener(move |this, _, window, cx| {
+                this.harness_page.relay_result = Some(mobile::mobile_set_relay_url(String::new()).map(|_| "Back on the default relay. Phones reconnect to it.".to_string()));
+                reset_input.update(cx, |i, cx| i.set_value("", window, cx));
+                this.refresh_mobile(cx);
+            }))))
+            .child(field(c, RELAY_W).font_family(mono).child(Input::new(&relay).appearance(false).text_size(T_SM)))
+            .child(button(c, "relay-save", None, "Save", Look::Plain, can_save).on_click(cx.listener(move |this, _, _, cx| {
+                if !can_save {
+                    return;
+                }
+                let value = save_from.read(cx).value().to_string();
+                this.harness_page.relay_result = Some(mobile::mobile_set_relay_url(value).map(|_| "Relay saved. Phones reconnect to it.".to_string()));
+                this.refresh_mobile(cx);
+            })));
+        let mut relay_row = srow(c, "Relay URL").desc(card_description("Relay")).control(relay_ctl);
+        if let Some(b) = relay_state {
+            relay_row = relay_row.badge(b);
+        }
         let relay_result = self.harness_page.relay_result.as_ref().map(|r| result_banner(c, r, None));
-        let servers = self.server_phones(c, now, cx);
+        let servers = match self.server_phones(c, now, cx) {
+            Some(list) => list.into_element(),
+            None => empty_full(c, IconName::Server, Some("No servers yet".into()), "Pair a server under Connect; a phone paired with it follows its agents with this machine off.",
+                Some(button(c, "mobile-open-connect", None, "Open Connect", Look::Plain, true).on_click(cx.listener(|this, _, window, cx| this.open_settings_page("connect", window, cx))).into_any_element())),
+        };
 
-        div().flex().flex_col().gap_4()
-            .child(hero)
-            .children(pairing_panel)
-            .children(result)
-            .child(section(c, "Paired phones", Some(format!("{count} phone{}", if count == 1 { "" } else { "s" }))))
+        page_col()
+            .child(pair)
             .child(phones)
-            .when_some(servers, |d, list| d.child(section(c, "Your servers", Some("phones paired with a server directly".into()))).child(list))
-            .child(div().flex().items_center().gap_2().mx(px(2.0)).mb(px(-6.0)).text_size(T_SM).font_weight(FontWeight::SEMIBOLD).text_color(c.muted).child("Relay").child(div().flex_1()).children(relay_state))
-            .child(relay_card)
-            .children(relay_result)
+            .child(sect(c, "Your servers").hint("Phones paired with a server directly.").child(servers))
+            .child(sect(c, "Relay").child(rows(c).child(relay_row)).children(relay_result))
     }
+}
+
+/// How big the pairing code is (and a server's).
+const QR: f32 = 168.0;
+const QR_SM: f32 = 148.0;
+/// How wide the relay URL field is.
+const RELAY_W: f32 = 240.0;
+
+/// A QR code on white, so phones read it in dark themes too.
+fn qr_box(qr: Option<Arc<Image>>, size: f32) -> Div {
+    div().size(px(size)).flex_shrink_0().overflow_hidden().rounded(R_MD).bg(gpui_kit::white()).p(SP_4).children(qr.map(|q| img(q).size_full()))
+}
+
+/// A numbered step's circle.
+pub(super) fn step_num(c: Colors, n: &str) -> Div {
+    div().size(ICON + SP_2).flex_shrink_0().flex().items_center().justify_center().rounded_full().border_1().border_color(c.border_strong).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(n.to_string())
+}
+
+/// A warning foot line (the code is a key).
+fn warn_line(c: Colors, text: &str) -> Div {
+    div().flex().items_start().gap(SP_3).text_size(T_XS).text_color(c.warning)
+        .child(div().mt(SP_1).child(Icon::new(IconName::TriangleAlert).size(ICON_XS)))
+        .child(div().flex_1().min_w_0().child(text.to_string()))
 }
 
 #[cfg(test)]
