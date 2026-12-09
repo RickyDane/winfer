@@ -411,14 +411,14 @@ fn report_row(env: &Env, id: &str, e: &HomeEvent, handled: bool, latest: bool, a
     let group = SharedString::from(format!("grp-evr-{id}"));
     let lines = div().min_w_0().flex().flex_col().gap_0p5()
         .child(title)
-        .when(!show, |d| d.child(div().min_w_0().truncate().text_size(px(12.5 * env.scale)).text_color(c.muted).group_hover(group.clone(), |d| d.text_color(c.fg)).child(text.summary.clone())));
+        .when(!show, |d| d.child(div().min_w_0().truncate().text_size(px(12.5 * env.scale)).child(text.summary.clone())));
     // Answer: the agent's pane ("api/2" → winfer://pane/api/2).
     let answer = e.place.as_deref().filter(|p| needs && e.kind == EventKind::NeedsInput && p.contains('/') && e.machine().is_none())
         .map(|p| link(env, format!("eva-{id}"), "Answer".into(), format!("winfer://pane/{p}"), false).text_size(T_SM));
     let time = div().flex_shrink_0().w(px(40.0)).flex().justify_end().font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)]))).child(hhmm(at));
     // No fill: the icon, text and chevron are the click target (and brighten on hover); the status
     // and time stay at the right edge.
-    let toggle = div().id(SharedString::from(format!("evr-{id}"))).group(group.clone()).max_w_full().min_w_0().flex().items_center().gap_3().py(px(8.0)).cursor_pointer()
+    let toggle = div().id(SharedString::from(format!("evr-{id}"))).group(group.clone()).max_w_full().min_w_0().flex().items_center().gap_3().py(px(8.0)).cursor_pointer().text_color(c.muted).hover(move |d| d.text_color(c.fg))
         .tab_index(0)
         .border_1().border_color(transparent_black())
         .focus_visible(move |d| d.border_color(c.accent))
@@ -507,13 +507,13 @@ pub(super) fn events_row(env: &Env, items: &[Item], key: &str, entries: &[(usize
     let span = if times.0 == times.1 { times.0 } else { format!("{}–{}", times.0, times.1) };
     // No fill: only the chevron and summary are the click target; the time span sits at the right.
     let group = SharedString::from(format!("grp-evg-{key}"));
-    let toggle = div().id(SharedString::from(format!("evg-{key}"))).group(group.clone()).max_w_full().min_w_0().min_h(px(26.0)).flex().items_center().gap(px(7.0)).cursor_pointer().text_size(px(12.0 * env.scale)).text_color(c.muted)
+    let toggle = div().id(SharedString::from(format!("evg-{key}"))).group(group.clone()).max_w_full().min_w_0().min_h(px(26.0)).flex().items_center().gap(px(7.0)).cursor_pointer().text_size(px(12.0 * env.scale)).text_color(c.muted).hover(move |d| d.text_color(c.fg))
         .on_click(move |_, _, cx| {
             let _ = view.update(cx, |v, cx| v.toggle(&k, open, cx));
         })
         .child(hover_chev(&group, key, open, toggled, c))
         .child(dots)
-        .child(div().min_w_0().truncate().text_color(if urgent > 0 { c.fg } else { c.muted }).group_hover(group.clone(), |d| d.text_color(c.fg)).child(summary(&refs)));
+        .child(div().min_w_0().truncate().when(urgent > 0, |d| d.text_color(c.fg)).child(summary(&refs)));
     let head = div().w_full().flex().items_center().gap_2().child(toggle).child(div().flex_1()).child(div().flex_shrink_0().text_size(T_XS).text_color(c.subtle).child(span));
     let show = open || matches!(toggled, Some((_, false)));
     enter(env, key, wrap.child(head).when(show, |d| {
