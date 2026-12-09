@@ -133,6 +133,13 @@ pub struct Binding {
     command: Box<dyn Fn(&AppState) -> Option<Command> + Send + Sync>,
 }
 
+impl Binding {
+    /// The command the binding runs in `state` (None: nothing to do there).
+    pub fn run(&self, state: &AppState) -> Option<Command> {
+        (self.command)(state)
+    }
+}
+
 fn slug(text: &str) -> String {
     let mapped: String = text.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     mapped.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
@@ -156,7 +163,8 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     let spawn_default = |worktree| C::Spawn { provider: None, count: 1, prompt: None, worktree, model: None };
 
     add("Mod+T", None, "New pane (default agent)".into(), "Panes", false, None, fixed(C::Overlay { overlay: Overlay::NewPane, provider: None }));
-    add("Mod+Shift+N", Some("Ctrl+Shift+Alt+N"), "New pane without worktree".into(), "Panes", false, None, fixed(spawn_default(Some(false))));
+    // Mod+Shift+N is "New thread in this project" (the New thread dialog); this moved over by Alt.
+    add("Mod+Shift+Alt+N", Some("Ctrl+Shift+Alt+N"), "New pane without worktree".into(), "Panes", false, None, fixed(spawn_default(Some(false))));
     add("Mod+Shift+T", Some("Ctrl+Shift+Alt+T"), "New pane: pick provider".into(), "Panes", false, None, fixed(C::Palette(Some("New pane: ".into()))));
     for n in 1..=9 {
         add(&format!("Mod+Alt+{n}"), None, format!("New pane with provider {n}"), "Panes", false, Some(n), Box::new(move |s| {
@@ -184,6 +192,10 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     add("Mod+Ctrl+Down", None, "Make pane taller".into(), "Layout", true, None, fixed(resize(SplitDir::Col, RESIZE_STEP)));
     add("Mod+Ctrl+Up", None, "Make pane shorter".into(), "Layout", true, None, fixed(resize(SplitDir::Col, -RESIZE_STEP)));
     add("Mod+N", None, "New thread".into(), "Workspaces", false, None, fixed(C::NewThread { workspace_id: None }));
+    // The New thread dialog with the project in view picked (Windows: Mod+Shift+N is Mod+N there).
+    add("Mod+Shift+N", Some("Ctrl+Alt+N"), "New thread in this project".into(), "Workspaces", false, None, Box::new(|s| {
+        Some(C::NewThread { workspace_id: s.active().filter(|w| !w.is_no_project()).map(|w| w.id.clone()) })
+    }));
     add("Mod+Shift+M", Some("Ctrl+Shift+Alt+M"), "Home: orchestrator for every workspace".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Home))));
     add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all workspaces".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
     add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Workspace panes or welcome screen".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
@@ -1531,6 +1543,7 @@ mod tests {
         }
         // Verify New thread (Mod+N) and Overview toggle (Mod+Shift+O) are both bound without clashes.
         assert!(BINDINGS.iter().any(|b| b.id == "new-thread" && b.keys == "Mod+N"));
+        assert!(BINDINGS.iter().any(|b| b.id == "new-thread-in-this-project" && b.keys == "Mod+Shift+N"));
         assert!(BINDINGS.iter().any(|b| b.id == "overview-of-all-workspaces" && b.keys == "Mod+Shift+O"));
     }
 

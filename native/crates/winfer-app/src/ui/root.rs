@@ -2158,9 +2158,13 @@ impl Render for Root {
             self.group_demo(window, cx);
             match std::env::var("WINFER_NATIVE_LAYER").as_deref() {
                 Ok("palette") => self.execute(Command::Palette(None), window, cx),
-                // `new-thread[:query]`: the New thread dialog, its "Where" search typed in.
+                // `new-thread[:query]`: the New thread dialog as Mod+Shift+N opens it, its "Where"
+                // search typed in.
                 Ok(v) if v.starts_with("new-thread") => {
-                    self.execute(Command::NewThread { workspace_id: None }, window, cx);
+                    let cmd = commands::BINDINGS.iter().find(|b| b.id == "new-thread-in-this-project").and_then(|b| b.run(self.state.read(cx)));
+                    if let Some(cmd) = cmd {
+                        self.execute(cmd, window, cx);
+                    }
                     if let Some(search) = self.sidebar.new_thread.as_ref().map(|nt| nt.where_list.search.clone())
                         && let Some((_, query)) = v.split_once(':')
                     {
