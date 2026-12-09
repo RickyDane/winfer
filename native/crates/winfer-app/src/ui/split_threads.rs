@@ -193,6 +193,16 @@ pub(super) fn count_one(pane: &str, message: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A parent thread's title short enough for a "from …" label.
+pub(super) fn short(title: &str) -> String {
+    const MAX: usize = 24;
+    let title = title.trim();
+    if title.chars().count() <= MAX {
+        return title.to_string();
+    }
+    format!("{}…", title.chars().take(MAX - 1).collect::<String>().trim_end())
+}
+
 /// The link a split thread's name gets in a transcript.
 pub(super) fn link(task_id: &str, title: &str) -> String {
     format!("[{}](winfer://thread/{task_id})", title.replace(['[', ']'], ""))
@@ -295,13 +305,12 @@ impl Root {
 
     /// "from <thread>" in a split-off thread's header: opens the thread it came from.
     pub(super) fn split_from_link(&self, task: &super::home::HomeTask, c: crate::theme::Colors, cx: &Context<Self>) -> Option<AnyElement> {
-        let title = self.split_parent_title(task, cx)?;
+        let title = short(&self.split_parent_title(task, cx)?);
         let from = task.split_from.clone()?;
         Some(
             div()
                 .id(SharedString::from(format!("split-from-{}", task.id)))
-                .min_w_0()
-                .truncate()
+                .flex_shrink_0()
                 .text_color(c.subtle)
                 .cursor_pointer()
                 .hover(|d| d.underline())
@@ -317,7 +326,7 @@ impl Root {
     /// [`Self::split_parent_title`] of a sidebar or Overview thread.
     pub(super) fn split_parent_of(&self, item: &super::threads::ThreadItem, cx: &App) -> Option<String> {
         match &item.kind {
-            super::threads::ThreadKind::Task { task_id, .. } => self.task(task_id).and_then(|t| self.split_parent_title(t, cx)),
+            super::threads::ThreadKind::Task { task_id, .. } => self.task(task_id).and_then(|t| self.split_parent_title(t, cx)).map(|t| short(&t)),
             super::threads::ThreadKind::Pane { .. } => None,
         }
     }
@@ -337,7 +346,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{Caller, MAX_PER_MESSAGE, ModelInfo, child_note, count_one, guard, link, offered, parse, tool};
+    use super::{Caller, MAX_PER_MESSAGE, ModelInfo, child_note, count_one, guard, link, offered, parse, short, tool};
     use serde_json::json;
 
     fn models() -> Vec<ModelInfo> {
@@ -440,6 +449,8 @@ mod tests {
     #[test]
     fn links_name_the_thread() {
         assert_eq!(link("t-3", "CSV [export]"), "[CSV export](winfer://thread/t-3)");
+        assert_eq!(short("Docs"), "Docs");
+        assert_eq!(short("Please do these: 1) build a small CLI"), "Please do these: 1) bui…");
         assert!(tool()["inputSchema"]["required"].as_array().unwrap().len() == 2);
     }
 }

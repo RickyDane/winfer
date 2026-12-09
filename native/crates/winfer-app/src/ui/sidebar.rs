@@ -1340,7 +1340,7 @@ impl Root {
         // A thread another one split off (split_threads.rs): "from <that thread>".
         let foot_left = match self.split_parent_of(item, cx) {
             Some(from) if foot_left.is_empty() => format!("from {from}"),
-            Some(from) => format!("{foot_left} · from {from}"),
+            Some(from) => format!("from {from} · {foot_left}"),
             None => foot_left,
         };
         let branch_pending = item.branch.is_none()

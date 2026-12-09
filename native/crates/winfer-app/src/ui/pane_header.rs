@@ -1591,8 +1591,8 @@ impl Root {
                 .text_size(T_XS)
                 .text_color(c.subtle)
                 .children(workspace_chip)
-                .children(branch_el)
-                .children(split_from),
+                .children(split_from)
+                .children(branch_el),
         };
 
         let diff_chip: Option<AnyElement> = (!compact)
