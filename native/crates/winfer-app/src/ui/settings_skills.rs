@@ -2,10 +2,10 @@
 //! (SKILL.md folders) from GitHub repos into each agent's skills folder. "Install for" sits above
 //! both tabs, as it drives installs and "Add to…".
 
-use crate::theme::{R_SM, T_MD, T_SM, T_XS};
+use crate::theme::{H_BTN, H_BTN_SM, ICON, ICON_SM, ICON_XS, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
 use super::plugins::matches_search;
-use super::settings_kit::{PageTab, alpha, badge, checkbox, empty_state, icon_tile, panel, tab_count, tab_dot};
-use super::settings_plugins::{Btn, busy_label, button, note, search_field, tint_of, update_banner};
+use super::settings_kit::{PageTab, Sect, alpha, badge, card, card_grid, checkbox, empty_full, field, grid_cols, orow, page_col, plain_icon, rows, sect, tab_count, tab_dot};
+use super::settings_plugins::{Btn, bare, busy_label, button, note, search_field};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
@@ -68,17 +68,14 @@ pub fn is_outdated(skill: &Value, listing: Option<&Value>) -> bool {
     if !a.is_empty() && !b.is_empty() { a != b } else { listing["rev"] != origin["rev"] }
 }
 
-/// A small mark for an install target (an agent's skills folder).
+/// The logo of an install target (an agent's skills folder); a folder for the shared one.
 fn target_mark(c: Colors, id: &str, size: f32) -> Div {
-    let (color, letter) = match id {
-        "claude" => (c.claude, "C"),
-        "codex" => (crate::theme::hex(crate::theme::brand::OPENAI), "X"),
-        "gemini" => (crate::theme::hex(crate::theme::brand::GEMINI), "A"),
-        "pi" => (crate::theme::hex(crate::theme::brand::LOCAL), "π"),
-        _ => (c.muted, ""),
+    let mark = match id {
+        "claude" | "codex" | "pi" | "winfer" | "opencode" | "cursor" => crate::ui::code_pickers::mark(c, id, size, 1.0),
+        "gemini" => crate::ui::code_pickers::mark(c, "agy", size, 1.0),
+        _ => Icon::new(IconName::FolderTree).size(px(size)).text_color(c.muted).into_any_element(),
     };
-    let d = div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().rounded(px(size * 0.28)).bg(alpha(color, 0.16)).text_color(color);
-    if letter.is_empty() { d.child(Icon::new(IconName::FolderTree).size(px(size * 0.6))) } else { d.text_size(px(size * 0.5)).font_weight(FontWeight::BOLD).child(letter) }
+    div().size(px(size)).flex_shrink_0().flex().items_center().justify_center().child(mark)
 }
 
 #[derive(Default)]
@@ -278,26 +275,25 @@ impl Root {
         search.update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
         let query = search.read(cx).value().to_string();
         let selected = self.skill_targets(cx);
-        let page = div().flex().flex_col().gap_4().pt_4().child(self.install_for_bar(&selected, c, cx));
         if tab == "discover" {
-            page.child(self.skills_discover(source, &search, &query, selected, c, cx))
+            page_col().child(self.skills_discover(source, &search, &query, selected, c, cx))
         } else {
-            page.child(self.skills_installed(&search, &query, selected, c, cx))
+            page_col().child(self.install_for(&selected, c, cx)).child(self.skills_installed(&search, &query, selected, c, cx))
         }
     }
 
     /// "Install for": the agents new installs and "Add to…" copy skills into.
-    fn install_for_bar(&mut self, selected: &[String], c: Colors, cx: &mut Context<Self>) -> Div {
-        let mut chips = div().flex_1().min_w_0().flex().flex_wrap().gap(px(5.0));
+    fn install_for(&mut self, selected: &[String], c: Colors, cx: &mut Context<Self>) -> Sect {
+        let mut chips = div().flex().flex_wrap().gap(SP_3);
         for t in self.skill_page.targets.clone() {
             let id = s(&t["id"]).to_string();
             let on = selected.contains(&id);
             let found = t["detected"] == true;
             let current = selected.to_vec();
-            let mark = target_mark(c, &id, 18.0);
-            chips = chips.child(div().id(SharedString::from(format!("target-{id}"))).flex().items_center().gap_1p5().h(px(28.0)).pl_1().pr_2p5().rounded(px(7.0)).text_size(T_SM).cursor_pointer()
-                .when(on, |d| d.bg(alpha(c.accent, 0.14)).border_1().border_color(alpha(c.accent, 0.5)).text_color(c.fg))
-                .when(!on, |d| d.bg(c.app).border_1().border_color(c.edge).text_color(c.muted).hover(move |d| d.text_color(c.fg)))
+            let mark = target_mark(c, &id, 14.0);
+            chips = chips.child(div().id(SharedString::from(format!("target-{id}"))).flex().items_center().gap(SP_3).h(H_BTN).pl(SP_4).pr(SP_5).rounded_full().border_1().text_size(T_SM).cursor_pointer()
+                .when(on, |d| d.bg(c.active).border_color(c.border_strong).text_color(c.fg))
+                .when(!on, |d| d.border_color(c.border).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
                 .when(!found, |d| d.opacity(0.6))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let mut next = current.clone();
@@ -308,89 +304,85 @@ impl Root {
                     }
                     this.set_rest("skills", "targets", json!(next), cx);
                 }))
-                .child(div().ml_1().child(checkbox(c, on)))
+                .child(checkbox(c, on))
                 .child(mark)
                 .child(s(&t["label"]).to_string())
-                .when(!found, |d| d.child(div().text_size(px(10.5)).text_color(c.warning).child("· not found"))));
+                .when(!found, |d| d.child(div().text_color(c.subtle).child("· not found"))));
         }
-        let none = selected.is_empty();
-        let hint = if none {
-            div().flex().items_center().gap_1p5().text_color(c.danger).child(Icon::new(IconName::CircleAlert).size(px(12.0))).child("Pick at least one agent.")
+        let foot = if selected.is_empty() {
+            div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(c.danger).child(Icon::new(IconName::CircleAlert).size(ICON_XS)).child("Pick at least one agent.")
         } else {
-            div().flex().items_center().gap_1p5().text_color(c.subtle).child(Icon::new(IconName::Info).size(px(12.0)).flex_shrink_0()).child(div().flex_1().min_w_0().child("New installs and “Add to…” go here. Codex, OpenCode, Cursor and other agents also read the shared .agents folder."))
+            note(c, IconName::Info, "Codex, OpenCode, Cursor and other agents also read the shared .agents folder.")
         };
-        div().flex().flex_col().gap_2()
-            .child(panel(c).flex_row().items_center().gap_2p5().pl_3p5().pr_2p5().py_2()
-                .child(div().flex_shrink_0().flex().items_center().gap_1p5().text_size(T_SM).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(Icon::new(IconName::Download).size(px(13.0)).text_color(c.accent)).child("Install for"))
-                .child(chips))
-            .child(hint.mx_1().text_size(px(11.5)))
+        sect(c, "Install for").hint("New installs and “Add to…” go to these agents.").child(chips).child(foot)
     }
 
     fn skills_discover(&mut self, source: String, search: &Entity<InputState>, query: &str, selected: Vec<String>, c: Colors, cx: &mut Context<Self>) -> Div {
         let listing = self.skill_page.listings.get(&source).cloned();
-        let out = div().flex().flex_col().gap_4()
-            .child(note(c, IconName::ShieldAlert, "Every folder with a SKILL.md in a GitHub repo is a skill. Skills are instructions and scripts your agents follow, so install them from repos you trust."));
-        let sources = self.skill_sources(&source, c, cx);
-        let featured = FEATURED.iter().find(|f| f.0 == source);
+        // Where installs go; picked under Installed.
+        let names = if selected.is_empty() { "no agent yet".to_string() } else { self.target_names(&selected) };
+        let targets = div().flex().items_center().gap(SP_3).text_size(T_XS).text_color(c.subtle)
+            .child(Icon::new(IconName::Download).size(ICON_XS))
+            .child(format!("Installs go to {names}."))
+            .child(div().id("skills-change-targets").text_color(c.accent).cursor_pointer().hover(|d| d.underline())
+                .on_click(cx.listener(|this, _, _, cx| this.set_page_tab("skills", "installed", cx)))
+                .child("Change"));
+        let out = bare(SP_6)
+            .child(div().flex().flex_col().gap(SP_3)
+                .child(note(c, IconName::Info, "Every folder with a SKILL.md in a GitHub repo is a skill. Skills are instructions and scripts your agents follow, so install them from repos you trust."))
+                .child(targets))
+            .child(self.skill_sources(&source, c, cx));
         let refresh = source.clone();
-        let head = div().flex().items_center().gap_2p5().px_0p5()
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_0p5()
-                .child(div().flex().items_center().gap_1p5().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(Icon::new(IconName::Github).size(px(14.0))).child(div().truncate().child(source.clone())))
-                .child(div().text_size(px(11.5)).text_color(c.subtle).child(featured.map_or("Added by you".to_string(), |f| f.2.to_string()))))
-            .child(button(c, "skills-refresh", Some(IconName::RefreshCw), "Refresh", Btn::Plain, true, true).on_click(cx.listener(move |this, _, _, cx| this.load_listing(refresh.clone(), true, cx))));
         let all = listing.as_ref().and_then(|l| l["skills"].as_array().cloned());
         let shown: Vec<Value> = all.iter().flatten().filter(|x| matches_search(query, &[s(&x["name"]), s(&x["description"]), s(&x["path"])])).cloned().collect();
-        let count = all.as_ref().filter(|_| !query.is_empty()).map(|a| format!("{} of {}", shown.len(), a.len()));
-        let state_box = |icon: IconName, text: String| panel(c).child(empty_state(c, icon, text)).into_element();
+        let count = all.as_ref().map(|a| if query.is_empty() { format!("{} skills", a.len()) } else { format!("{} of {}", shown.len(), a.len()) });
+        let bar = search_field(c, search, count).child(div().flex_1())
+            .child(button(c, "skills-refresh", Some(IconName::RefreshCw), "Refresh", Btn::Ghost, true, false)
+                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Read the repo again").build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.load_listing(refresh.clone(), true, cx))));
         let body: Div = if let Some(e) = self.skill_page.error.clone() {
-            panel(c).items_center().gap_1p5().py_6().px_4()
-                .child(Icon::new(IconName::CloudOff).size(px(22.0)).text_color(c.subtle))
-                .child(div().text_size(px(12.5)).text_color(c.muted).child(format!("Couldn't load {source}")))
-                .child(div().text_center().font_family(crate::fonts::mono(cx)).text_size(T_XS).text_color(c.subtle).child(e)).into_element()
+            empty_full(c, IconName::CloudOff, Some(format!("Couldn't load {source}").into()), e, None)
         } else if let (Some(listing), Some(all)) = (listing.as_ref(), all.as_ref()) {
             if all.is_empty() {
-                state_box(IconName::FolderX, format!("{source} has no skills. No folder in it has a SKILL.md."))
+                empty_full(c, IconName::FolderX, Some("No skills here".into()), format!("No folder in {source} has a SKILL.md."), None)
             } else if shown.is_empty() {
-                state_box(IconName::SearchX, format!("No skill in {source} matches “{query}”"))
+                empty_full(c, IconName::SearchX, Some("Nothing matches".into()), format!("No skill in {source} matches “{query}”."), None)
             } else {
                 self.skill_grid(listing, shown, &selected, c, cx)
             }
         } else {
-            state_box(IconName::LoaderCircle, "Reading the repo…".into())
+            empty_full(c, IconName::LoaderCircle, None, "Reading the repo…", None)
         };
-        out.child(sources)
-            .child(div().flex().flex_col().gap_2p5().child(head).child(search_field(c, search, count)).child(body))
+        out.child(bar).child(body)
     }
 
     /// The repos to browse: the built-in ones, yours (removable) and a field to add one.
     fn skill_sources(&mut self, source: &str, c: Colors, cx: &mut Context<Self>) -> Div {
         let sources = self.skill_list("sources", cx).unwrap_or_default();
         let new_repo = self.skill_page.new_repo.clone().unwrap();
-        let mono = crate::fonts::mono(cx);
-        // A wrapping strip above the listing: the sources and the field to add one.
-        let mut list = panel(c).flex_row().flex_wrap().items_center().gap_1().p_1p5()
-            .child(div().px_2().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.subtle).child("SOURCES"));
-        let entries: Vec<(String, String, bool)> = FEATURED.iter().map(|f| (f.0.to_string(), f.1.to_string(), true)).chain(sources.iter().map(|r| (r.clone(), r.clone(), false))).collect();
-        for (repo, name, builtin) in entries {
+        let mut list = div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(SP_2);
+        let entries: Vec<(String, String, Option<&'static str>)> = FEATURED.iter().map(|f| (f.0.to_string(), f.1.to_string(), Some(f.2))).chain(sources.iter().map(|r| (r.clone(), r.clone(), None))).collect();
+        for (repo, name, about) in entries {
             let on = repo == source;
             let count = self.skill_page.listings.get(&repo).and_then(|l| l["skills"].as_array().map(Vec::len));
-            let tint = if builtin { tint_of(&repo) } else { c.muted };
-            let letter = name.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default();
+            let letter = name.chars().next().map(|ch| if about.is_some() { ch.to_uppercase().to_string() } else { ch.to_string() }).unwrap_or_default();
             let pick = repo.clone();
             let (remove, rest) = (repo.clone(), sources.clone());
-            list = list.child(div().id(SharedString::from(format!("source-{repo}"))).flex_shrink_0().flex().items_center().gap_2().h(px(30.0)).px_2().rounded(px(7.0)).text_size(px(12.5)).cursor_pointer()
-                .when(on, |d| d.bg(alpha(c.accent, 0.14)).text_color(c.fg))
+            let tip = about.map_or_else(|| format!("{repo} · added by you"), |a| format!("{repo} · {a}"));
+            list = list.child(div().id(SharedString::from(format!("source-{repo}"))).flex_shrink_0().flex().items_center().gap(SP_3).h(H_BTN).px(SP_4).rounded(R_SM).text_size(T_SM).cursor_pointer()
+                .when(on, |d| d.bg(c.active).text_color(c.fg))
                 .when(!on, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.skill_page.source = Some(pick.clone());
                     this.skill_page.error = None;
                     this.skill_page.expanded = None;
                     this.set_page_tab("skills", "discover", cx);
                 }))
-                .child(div().size(px(20.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.0)).bg(alpha(tint, 0.2)).text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(tint).child(letter))
+                .child(div().w(ICON_SM).flex_shrink_0().text_center().text_size(T_XS).font_weight(FontWeight::BOLD).text_color(if on { c.fg } else { c.subtle }).child(letter))
                 .child(div().max_w(px(180.0)).truncate().child(name))
-                .when_some(count, |d, n| d.child(div().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(n.to_string())))
-                .when(!builtin, |d| d.child(div().id(SharedString::from(format!("source-x-{repo}"))).size(px(18.0)).flex().items_center().justify_center().rounded(px(4.0)).text_color(c.subtle).cursor_pointer()
+                .when_some(count, |d, n| d.child(div().text_size(T_XS).text_color(c.subtle).child(n.to_string())))
+                .when(about.is_none(), |d| d.child(div().id(SharedString::from(format!("source-x-{repo}"))).size(ICON + SP_1).flex().items_center().justify_center().rounded(R_SM).text_color(c.subtle).cursor_pointer()
                     .hover(move |d| d.bg(c.active).text_color(c.fg))
                     .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Remove source").build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -401,25 +393,26 @@ impl Root {
                             this.skill_page.source = None;
                         }
                     }))
-                    .child(Icon::new(IconName::X).size(px(11.0))))));
+                    .child(Icon::new(IconName::X).size(ICON_XS)))));
         }
         let error = self.skill_page.repo_error;
-        list.child(div().w(px(220.0)).flex_shrink_0().flex().items_center().gap_1()
-                .child(div().flex_1().min_w_0().h(px(26.0)).flex().items_center().px_2().rounded(R_SM).bg(c.app).border_1().border_color(if error { alpha(c.danger, 0.6) } else { c.edge })
-                    .child(Input::new(&new_repo).appearance(false).text_size(px(11.5))))
-                .child(div().id("skills-add-source").size(px(26.0)).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).bg(c.raised).border_1().border_color(c.edge).text_color(c.fg).cursor_pointer()
-                    .hover(move |d| d.bg(c.hover))
-                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Add source").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.add_source(window, cx)))
-                    .child(Icon::new(IconName::Plus).size(px(13.0)))))
-            .when(error, |d| d.child(div().px_1().pb_1().text_size(px(10.5)).text_color(c.danger).child("Enter a GitHub repo as owner/repo or its URL"))).into_element()
+        let add = field(c, 200.0).gap(SP_2).when(error, |d| d.border_color(alpha(c.danger, 0.6)))
+            .child(div().id("skills-add-source").size(H_BTN_SM).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).text_color(c.subtle).cursor_pointer()
+                .hover(move |d| d.bg(c.hover).text_color(c.fg))
+                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Add source").build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| this.add_source(window, cx)))
+                .child(Icon::new(IconName::Plus).size(ICON_XS)))
+            .child(div().flex_1().min_w_0().child(Input::new(&new_repo).appearance(false).text_size(T_SM)));
+        div().flex().flex_col().gap(SP_2)
+            .child(div().flex().items_start().gap(SP_6).child(list).child(add))
+            .when(error, |d| d.child(div().flex().justify_end().text_size(T_XS).text_color(c.danger).child("Enter a GitHub repo as owner/repo or its URL")))
     }
 
     fn skill_grid(&mut self, listing: &Value, shown: Vec<Value>, selected: &[String], c: Colors, cx: &mut Context<Self>) -> Div {
         let busy = self.skill_page.busy.clone();
         let mono = crate::fonts::mono(cx);
-        // Two even columns (see the plugins page).
-        let mut grid = div().flex().flex_wrap().mx(px(-4.0)).my(px(-4.0));
+        let cols = grid_cols(self.settings.as_ref().map_or(816.0, |u| u.content_w), 240.0, 10.0).min(3);
+        let mut grid = card_grid(cols, SP_5);
         for skill in shown {
             let name = s(&skill["name"]).to_string();
             let path = s(&skill["path"]).to_string();
@@ -444,65 +437,78 @@ impl Root {
             } else if have.is_some() && same && everywhere && !outdated {
                 None
             } else {
-                let (label, icon, style) = if outdated { ("Update", IconName::CircleArrowUp, Btn::Primary) } else if have.is_some() && same { ("Install for more", IconName::Download, Btn::Plain) } else { ("Install", IconName::Download, Btn::Primary) };
-                Some(button(c, SharedString::from(format!("skill-install-{path}")), Some(icon), label, style, can, true).on_click(cx.listener(move |this, _, _, cx| {
+                let (label, style) = if outdated { ("Update", Btn::Primary) } else if have.is_some() && same { ("Install for more", Btn::Ghost) } else { ("Install", Btn::Plain) };
+                Some(button(c, SharedString::from(format!("skill-install-{path}")), None, label, style, can, false).on_click(cx.listener(move |this, _, _, cx| {
                     if can {
                         this.install_skill(repo.clone(), entry.clone(), outdated, into.clone(), cx);
                     }
                 })).into_any_element())
             };
             let description = skill["description"].as_str().filter(|d| !d.is_empty()).map(str::to_string);
-            grid = grid.child(div().w(relative(0.5)).p(px(4.0)).child(panel(c).size_full().gap_1p5().px_3().py(px(11.0))
-                .child(div().flex().items_center().gap_1p5().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(Icon::new(IconName::WandSparkles).size(px(13.0)).text_color(c.accent)).child(div().truncate().child(name.clone())))
-                .child(div().truncate().font_family(mono.clone()).text_size(px(10.5)).text_color(c.subtle).child(format!("{path} · {files} file{}", if files == 1 { "" } else { "s" })))
-                .child(div().id(SharedString::from(format!("skill-desc-{path}"))).text_size(px(11.5)).text_color(if description.is_some() { c.muted } else { c.subtle }).cursor_pointer().when(!open, |d| d.line_clamp(4).text_ellipsis())
+            grid = grid.child(card(c).p(SP_7).gap(SP_5)
+                .child(div().flex().items_center().gap(SP_5).min_w_0()
+                    .child(plain_icon(c.muted, IconName::WandSparkles))
+                    .child(div().flex_1().min_w_0().flex().flex_col()
+                        .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone()))
+                        .child(div().truncate().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(format!("{path} · {files} file{}", if files == 1 { "" } else { "s" })))))
+                .child(div().id(SharedString::from(format!("skill-desc-{path}"))).text_size(T_SM).text_color(if description.is_some() { c.muted } else { c.subtle }).cursor_pointer().when(!open, |d| d.line_clamp(3).text_ellipsis())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.skill_page.expanded = if open { None } else { Some(toggle.clone()) };
                         cx.notify();
                     }))
                     .child(description.unwrap_or_else(|| "No description.".into())))
-                .when(have.is_some() && !same, |d| d.child(div().flex().items_start().gap_1p5().rounded_md().bg(alpha(c.warning, 0.12)).px_2().py_1p5().text_size(T_XS).text_color(c.warning)
-                    .child(Icon::new(IconName::TriangleAlert).size(px(12.0)).flex_shrink_0().mt(px(1.0)))
+                .when(have.is_some() && !same, |d| d.child(div().flex().items_start().gap(SP_3).text_size(T_XS).text_color(c.warning)
+                    .child(div().flex_shrink_0().mt(SP_1).child(Icon::new(IconName::TriangleAlert).size(ICON_XS)))
                     .child(div().flex_1().min_w_0().child(format!("A different “{name}” is installed; installing replaces it.")))))
                 .child(div().flex_1())
-                .child(div().min_h(px(24.0)).flex().items_center().gap_1p5()
-                    .when_some(status, |d, t| d.child(div().min_w_0().flex().items_center().gap_1().text_size(T_XS).text_color(c.success).child(Icon::new(IconName::Check).size(px(12.0))).child(div().truncate().child(t))))
+                .child(div().min_h(H_BTN).flex().items_center().gap(SP_4)
+                    .when_some(status, |d, t| d.child(div().min_w_0().flex().items_center().gap(SP_2).text_size(T_XS).text_color(c.success).child(Icon::new(IconName::Check).size(ICON_XS).flex_shrink_0()).child(div().truncate().child(t))))
                     .child(div().flex_1())
-                    .children(action))));
+                    .children(action)));
         }
         grid
     }
 
-    fn skills_installed(&mut self, search: &Entity<InputState>, query: &str, selected: Vec<String>, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn skills_installed(&mut self, search: &Entity<InputState>, query: &str, selected: Vec<String>, c: Colors, cx: &mut Context<Self>) -> Sect {
         let busy = self.skill_page.busy.clone();
         let free = busy.is_none();
         let outdated = self.outdated_skills();
-        let mut out = div().flex().flex_col().gap_4();
-        if !outdated.is_empty() && query.is_empty() {
-            let text = if outdated.len() == 1 { format!("An update for {} is available.", s(&outdated[0]["name"])) } else { format!("{} skill updates are available.", outdated.len()) };
+        let total = self.skill_page.installed.as_ref().map(Vec::len);
+        let mut out = sect(c, "Installed");
+        if let Some(n) = total.filter(|n| *n > 0) {
+            out = out.right(format!("{n} skill{}", if n == 1 { "" } else { "s" }));
+        }
+        let mut bar = search_field(c, search, None);
+        if let Some(n) = total.filter(|_| !query.is_empty()) {
+            bar = bar.child(div().text_size(T_SM).text_color(c.muted).child(format!("{} of {n}", self.skill_page.installed.iter().flatten().filter(|x| matches_search(query, &[s(&x["name"]), s(&x["description"]), origin_of(x).map_or("", |o| s(&o["repo"]))])).count())));
+        }
+        bar = bar.child(div().flex_1());
+        if !outdated.is_empty() {
             let list = outdated.clone();
-            let action = button(c, "skills-update-all", None, if outdated.len() == 1 { "Update" } else { "Update all" }, Btn::Primary, free, true).on_click(cx.listener(move |this, _, _, cx| {
+            let label = if outdated.len() == 1 { "Update" } else { "Update all" };
+            bar = bar.child(button(c, "skills-update-all", None, label, Btn::Plain, free, false).on_click(cx.listener(move |this, _, _, cx| {
                 if free {
                     for skill in &list {
                         this.update_skill(skill, cx);
                     }
                 }
-            }));
-            out = out.child(update_banner(c, text, action));
+            })));
         }
+        out = out.child(bar);
         let Some(all) = self.skill_page.installed.clone() else {
-            return out.child(search_field(c, search, None)).child(panel(c).child(empty_state(c, IconName::LoaderCircle, "Reading skills…")));
+            return out.child(empty_full(c, IconName::LoaderCircle, None, "Reading skills…", None));
         };
         let shown: Vec<&Value> = all.iter().filter(|x| matches_search(query, &[s(&x["name"]), s(&x["description"]), origin_of(x).map_or("", |o| s(&o["repo"]))])).collect();
-        let count = (!query.is_empty()).then(|| format!("{} of {}", shown.len(), all.len()));
-        out = out.child(search_field(c, search, count));
         if shown.is_empty() {
-            let (icon, text) = if all.is_empty() { (IconName::WandSparkles, "No skills installed. Skills are folders with a SKILL.md that agents load from their skills folder.".to_string()) } else { (IconName::SearchX, format!("No installed skill matches “{query}”")) };
-            return out.child(panel(c).child(empty_state(c, icon, text)));
+            if all.is_empty() {
+                let discover = button(c, "skills-go-discover", Some(IconName::Compass), "Discover skills", Btn::Plain, true, false).on_click(cx.listener(|this, _, _, cx| this.set_page_tab("skills", "discover", cx)));
+                return out.child(empty_full(c, IconName::WandSparkles, Some("No skills yet".into()), "Skills are folders with a SKILL.md that agents load from their skills folder.", Some(discover.into_any_element())));
+            }
+            return out.child(empty_full(c, IconName::SearchX, Some("Nothing matches".into()), format!("No installed skill matches “{query}”."), None));
         }
         let projects = self.skill_page.projects.clone();
-        let mut list = panel(c);
-        for (i, skill) in shown.into_iter().enumerate() {
+        let mut list = rows(c);
+        for skill in shown {
             let name = s(&skill["name"]).to_string();
             let origin = origin_of(skill);
             let is_old = origin.is_some_and(|o| is_outdated(skill, self.skill_page.listings.get(s(&o["repo"]))));
@@ -510,47 +516,48 @@ impl Root {
             let can_copy = copies.iter().any(|c| c["kind"] == "skill");
             let home: Vec<String> = home_copies(skill).iter().map(|c| s(&c["target"]).to_string()).collect();
             let missing: Vec<String> = if can_copy { selected.iter().filter(|t| !home.contains(t)).cloned().collect() } else { Vec::new() };
-            let (source_icon, source) = match origin {
-                Some(o) => (IconName::Github, format!("from {}", s(&o["repo"]))),
-                None if copies.iter().all(|c| c["project"].is_string()) => (IconName::FolderGit2, "in the project".to_string()),
-                None => (IconName::Hand, "added by hand".to_string()),
+            let source = match origin {
+                Some(o) => format!("from {}", s(&o["repo"])),
+                None if copies.iter().all(|c| c["project"].is_string()) => "in the project".to_string(),
+                None => "added by hand".to_string(),
             };
-            let mut pills = div().flex().flex_wrap().items_center().gap(px(5.0)).mt_0p5();
+            let mut pills = div().flex().flex_wrap().items_center().gap(SP_2);
             for copy in &copies {
-                pills = pills.child(div().flex().items_center().gap_1().h(px(21.0)).pl(px(3.0)).pr(px(7.0)).rounded(px(5.0)).bg(c.app).text_size(T_XS).text_color(c.muted)
-                    .child(target_mark(c, s(&copy["target"]), 15.0))
+                pills = pills.child(div().flex().items_center().gap(SP_2).h(H_BTN_SM - SP_2).px(SP_3).rounded(R_SM).bg(c.hover).text_size(T_XS).text_color(c.muted)
+                    .child(target_mark(c, s(&copy["target"]), 12.0))
                     .child(copy_label(copy))
-                    .when(copy["link"] == true, |d| d.child(Icon::new(IconName::Link).size(px(10.0)).text_color(c.subtle))));
+                    .when(copy["link"] == true, |d| d.child(Icon::new(IconName::Link).size(ICON_XS).text_color(c.subtle))));
             }
+            // An agent picked under Install for that lacks it: click to add it there.
             for t in &missing {
-                pills = pills.child(div().flex().items_center().h(px(21.0)).px(px(7.0)).rounded(px(5.0)).border_1().border_color(c.border_strong).text_size(T_XS).text_color(c.subtle).child(format!("+ {}", self.target_names(std::slice::from_ref(t)))));
+                let label = self.target_names(std::slice::from_ref(t));
+                let (add, target, project_list) = (skill.clone(), t.clone(), projects.clone());
+                pills = pills.child(div().id(SharedString::from(format!("skill-add-{name}-{t}"))).flex().items_center().h(H_BTN_SM - SP_2).px(SP_3).rounded(R_SM).border_1().border_color(c.border_strong).text_size(T_XS).text_color(c.subtle)
+                    .when(free, |d| d.cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg)))
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("Add to {label}")).build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.skill_page.busy.is_some() {
+                            return;
+                        }
+                        let from = home_copies(&add).first().copied().or_else(|| add["copies"].as_array()?.iter().find(|c| c["kind"] == "skill")).map(|c| s(&c["dir"]).to_string());
+                        let Some(from) = from else { return };
+                        let (sname, targets, projects) = (s(&add["name"]).to_string(), vec![target.clone()], project_list.clone());
+                        let done = format!("Added {sname} to {}", this.target_names(&targets));
+                        let key = sname.clone();
+                        this.skill_work(key, Some(done), move || tauri::async_runtime::block_on(skills::skills_copy(sname, from, targets, Some(projects))), cx);
+                    }))
+                    .child(format!("+ {}", self.target_names(std::slice::from_ref(t)))));
             }
-            pills = pills.child(div().ml_1().flex().items_center().gap_1().text_size(T_XS).text_color(c.subtle).child(Icon::new(source_icon).size(px(11.0))).child(source));
-            let (up, add, rm) = (skill.clone(), skill.clone(), skill.clone());
-            let missing_names = self.target_names(&missing);
-            let missing_copy = missing.clone();
-            let project_list = projects.clone();
+            pills = pills.child(div().ml(SP_2).text_size(T_XS).text_color(c.subtle).child(source));
+            let (up, rm) = (skill.clone(), skill.clone());
             let actions: AnyElement = if busy.as_ref() == Some(&name) {
                 busy_label(c, "Working…").into_any_element()
             } else {
-                div().flex().items_center().gap_1p5()
-                    .when(is_old, |d| d.child(button(c, SharedString::from(format!("skill-up-{name}")), None, "Update", Btn::Primary, free, true).on_click(cx.listener(move |this, _, _, cx| if free { this.update_skill(&up, cx) }))))
-                    .when(!missing.is_empty(), |d| d.child(button(c, SharedString::from(format!("skill-add-{name}")), None, format!("Add to {missing_names}"), Btn::Plain, free, true)
-                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Copy into the agents picked under Install for").build(window, cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !free {
-                                return;
-                            }
-                            let from = home_copies(&add).first().copied().or_else(|| add["copies"].as_array()?.iter().find(|c| c["kind"] == "skill")).map(|c| s(&c["dir"]).to_string());
-                            let Some(from) = from else { return };
-                            let (sname, targets, projects) = (s(&add["name"]).to_string(), missing_copy.clone(), project_list.clone());
-                            let done = format!("Added {sname} to {}", this.target_names(&targets));
-                            let key = sname.clone();
-                            this.skill_work(key, Some(done), move || tauri::async_runtime::block_on(skills::skills_copy(sname, from, targets, Some(projects))), cx);
-                        }))))
-                    .child(div().id(SharedString::from(format!("skill-rm-{name}"))).size(px(28.0)).flex().items_center().justify_center().rounded_md().text_color(c.subtle).cursor_pointer()
+                div().flex().items_center().gap(SP_3)
+                    .when(is_old, |d| d.child(button(c, SharedString::from(format!("skill-up-{name}")), None, "Update", Btn::Ghost, free, false).on_click(cx.listener(move |this, _, _, cx| if free { this.update_skill(&up, cx) }))))
+                    .child(div().id(SharedString::from(format!("skill-rm-{name}"))).size(H_BTN).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).text_color(c.muted).cursor_pointer()
                         .hover(move |d| d.bg(c.hover).text_color(c.danger))
-                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Remove").build(window, cx))
+                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Remove skill").build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if !free {
                                 return;
@@ -566,17 +573,15 @@ impl Root {
                                 this.skill_work(key, None, move || tauri::async_runtime::block_on(skills::skills_uninstall(n, d, Some(p))), cx);
                             });
                         }))
-                        .child(Icon::new(IconName::Trash).size(px(14.0))))
+                        .child(Icon::new(IconName::Trash).size(ICON_SM)))
                     .into_any_element()
             };
-            let description = skill["description"].as_str().filter(|d| !d.is_empty()).map(str::to_string);
-            list = list.child(div().flex().items_start().gap_3().px_3p5().py(px(11.0)).when(i > 0, |d| d.border_t_1().border_color(c.border))
-                .child(div().mt(px(1.0)).child(icon_tile(c.accent, IconName::WandSparkles, 26.0)))
-                .child(div().min_w_0().flex_1().flex().flex_col().gap_1()
-                    .child(div().flex().items_center().gap_1p5().child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name.clone())).when(is_old, |d| d.child(badge(c.accent, "update available"))))
-                    .when_some(description, |d, t| d.child(div().line_clamp(2).text_size(T_SM).text_color(c.muted).child(t)))
-                    .child(pills))
-                .child(div().flex_shrink_0().pt(px(2.0)).child(actions)));
+            let description = skill["description"].as_str().filter(|d| !d.is_empty()).map(|d| SharedString::from(d.to_string()));
+            let mut row = orow(c, Some(plain_icon(c.muted, IconName::WandSparkles).into_any_element()), name.clone(), description);
+            if is_old {
+                row = row.badge(badge(c.accent, "update available"));
+            }
+            list = list.child(row.extra(pills).right(actions));
         }
         out.child(list)
     }

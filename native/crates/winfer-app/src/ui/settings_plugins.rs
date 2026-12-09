@@ -1,9 +1,9 @@
 //! Settings → Plugins in three tabs (mockups/settings-overhaul/plugins.html): Installed (with
 //! updates), Discover (the store) and Options (title-bar names, your own plugins).
 
-use crate::theme::{R_MD, R_SM, T_MD, T_SM, T_XS};
+use crate::theme::{H_BTN, H_BTN_SM, ICON, ICON_SM, ICON_XS, R_MD, R_SM, SP_1, SP_2, SP_3, SP_4, SP_5, SP_6, SP_7, T_MD, T_SM, T_XS};
 use super::plugins::matches_search;
-use super::settings_kit::{PageTab, alpha, badge, empty_state, icon_tile, panel, section_with, tab_count, tab_dot};
+use super::settings_kit::{PageTab, SECTION_GAP, alpha, badge, card, card_grid, empty_full, field, grid_cols, orow, page_col, plain_icon, rows, sect, srow, tab_count, tab_dot};
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use serde_json::Value;
@@ -84,52 +84,70 @@ fn ago(at: Instant) -> String {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Btn {
+    /// Accent fill.
     Primary,
+    /// Hairline outline.
     Plain,
+    /// Text only, fills on hover.
+    Ghost,
 }
 
-/// A 28px button with an optional icon (24px with `small`).
+/// A button in the settings look (28px; 24px with `small`): accent, hairline or quiet.
 pub(super) fn button(c: Colors, id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, style: Btn, enabled: bool, small: bool) -> Stateful<Div> {
-    let d = div().id(id).flex_shrink_0().flex().items_center().gap_1p5().h(px(if small { 24.0 } else { 28.0 })).px(px(if small { 8.0 } else { 10.0 })).rounded_md().text_size(px(if small { 11.5 } else { 12.0 }));
+    let d = div().id(id).flex_shrink_0().flex().items_center().justify_center().gap(SP_3).h(if small { H_BTN_SM } else { H_BTN }).px(if small { SP_4 } else { SP_5 }).rounded(R_SM).text_size(T_SM).whitespace_nowrap();
     let d = match style {
         Btn::Primary => d.bg(c.accent).text_color(c.on_accent).font_weight(FontWeight::MEDIUM),
-        Btn::Plain => d.bg(c.raised).border_1().border_color(c.edge).text_color(c.fg),
+        Btn::Plain => d.border_1().border_color(c.border_strong).text_color(c.fg),
+        Btn::Ghost => d.text_color(c.muted),
     };
-    d.when(enabled, |d| d.cursor_pointer().hover(move |d| if style == Btn::Primary { d.opacity(0.9) } else { d.bg(c.hover) }))
-        .when(!enabled, |d| d.opacity(0.45))
-        .when_some(icon, |d, i| d.child(Icon::new(i).size(px(13.0))))
-        .child(label.into())
+    d.when(enabled, |d| d.cursor_pointer().hover(move |d| match style {
+        Btn::Primary => d.opacity(0.9),
+        Btn::Plain => d.bg(c.hover),
+        Btn::Ghost => d.bg(c.hover).text_color(c.fg),
+    }))
+    .when(!enabled, |d| d.opacity(0.45))
+    .when_some(icon, |d, i| d.child(Icon::new(i).size(ICON_XS)))
+    .child(label.into())
 }
 
-/// A search field: icon, input and an optional count on the right.
+/// How wide a list's search field is (the mockup's `lbar`).
+pub(super) const SEARCH_W: f32 = 260.0;
+
+/// A list's bar: its search field and an optional count after it; add filters or actions.
 pub(super) fn search_field(c: Colors, input: &Entity<InputState>, right: Option<String>) -> Div {
-    div().flex().items_center().gap_2().h(px(30.0)).pl_2p5().pr_2p5().rounded(px(7.0)).bg(c.raised).border_1().border_color(c.edge).text_color(c.subtle)
-        .child(Icon::new(IconName::Search).size(px(13.0)))
-        .child(div().flex_1().min_w_0().child(Input::new(input).appearance(false).text_size(px(12.5))))
-        .when_some(right, |d, t| d.child(div().flex_shrink_0().text_size(px(11.5)).child(t)))
+    div().flex().items_center().gap(SP_6).min_w_0()
+        .child(field(c, SEARCH_W).pl(SP_4).text_color(c.subtle)
+            .child(Icon::new(IconName::Search).size(ICON_XS))
+            .child(div().flex_1().min_w_0().child(Input::new(input).appearance(false).text_size(T_SM))))
+        .when_some(right, |d, t| d.child(div().flex_shrink_0().text_size(T_SM).text_color(c.muted).whitespace_nowrap().child(t)))
 }
 
-/// A note with an icon (the trust warnings).
-pub(super) fn note(c: Colors, icon: IconName, text: impl Into<SharedString>) -> super::settings_kit::Panel {
-    panel(c).flex_row().items_start().gap_2p5().px_3().py_2p5().text_size(T_SM).text_color(c.muted)
-        .child(Icon::new(icon).size(px(15.0)).flex_shrink_0().mt(px(1.0)).text_color(c.accent))
+/// A quiet line under or over a list (the mockup's `foot`): small icon and text.
+pub(super) fn note(c: Colors, icon: IconName, text: impl Into<SharedString>) -> Div {
+    div().flex().items_start().gap(SP_3).text_size(T_XS).text_color(c.subtle)
+        .child(div().flex_shrink_0().mt(SP_1).child(Icon::new(icon).size(ICON_XS)))
         .child(div().flex_1().min_w_0().child(text.into()))
 }
 
-/// An update banner: text and one button.
-pub(super) fn update_banner(c: Colors, text: String, action: Stateful<Div>) -> Div {
-    div().flex().items_center().gap_2p5().pl_3().pr_2().py_2().rounded(px(9.0)).bg(alpha(c.accent, 0.12)).border_1().border_color(alpha(c.accent, 0.35)).text_size(px(12.5)).text_color(c.fg)
-        .child(Icon::new(IconName::CircleArrowUp).size(px(15.0)).flex_shrink_0().text_color(c.accent))
+/// An update banner: a faint accent strip with text and one button.
+pub(super) fn update_banner(c: Colors, text: String, action: impl IntoElement) -> Div {
+    div().flex().items_center().gap(SP_5).pl(SP_6).pr(SP_4).py(SP_4).rounded(R_MD).bg(alpha(c.accent, 0.08)).text_size(T_SM).text_color(c.fg)
+        .child(Icon::new(IconName::Download).size(ICON_SM).flex_shrink_0().text_color(c.accent))
         .child(div().flex_1().min_w_0().child(text))
         .child(action)
 }
 
-/// A chip that filters a list (tags).
+/// A pill that filters a list (tags): a quiet fill when on.
 fn filter_chip(c: Colors, id: SharedString, label: String, on: bool) -> Stateful<Div> {
-    div().id(id).flex().h(px(24.0)).items_center().rounded(R_SM).px_2().text_size(px(11.5)).cursor_pointer()
-        .when(on, |d| d.bg(c.accent).text_color(c.on_accent))
-        .when(!on, |d| d.border_1().border_color(c.edge).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+    div().id(id).flex().flex_shrink_0().h(H_BTN_SM).items_center().rounded_full().px(SP_5).border_1().text_size(T_SM).cursor_pointer().whitespace_nowrap()
+        .when(on, |d| d.bg(c.active).border_color(c.border_strong).text_color(c.fg))
+        .when(!on, |d| d.border_color(c.border).text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
         .child(label)
+}
+
+/// A section without a title (the mockup's bare sections): spaced like one.
+pub(super) fn bare(gap: Pixels) -> Div {
+    div().mt(SECTION_GAP).flex().flex_col().gap(gap).min_w_0()
 }
 
 #[derive(Default)]
@@ -143,8 +161,6 @@ pub(super) struct PluginsPage {
     tag: Option<String>,
     expanded: Option<String>,
     busy: Option<String>,
-    /// The plugin whose ⋯ menu is open.
-    menu: Option<String>,
 }
 
 impl Root {
@@ -170,7 +186,6 @@ impl Root {
 
     fn plugin_work(&mut self, id: String, done: Option<String>, work: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
         self.plugin_page.busy = Some(id);
-        self.plugin_page.menu = None;
         cx.spawn(async move |this, cx| {
             let result = backend::background(work).await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
@@ -218,7 +233,6 @@ impl Root {
     }
 
     fn uninstall_plugin(&mut self, plugin: Value, window: &mut Window, cx: &mut Context<Self>) {
-        self.plugin_page.menu = None;
         let id = str_of(&plugin["id"]).to_string();
         let name = plugin["manifest"]["name"].as_str().unwrap_or(&id).to_string();
         self.confirm("Uninstall plugin", format!("Remove “{name}” and its files? Data it stored (like saved secrets) is kept for a reinstall."), "Uninstall", window, cx, move |this, cx| {
@@ -273,7 +287,6 @@ impl Root {
         let installed = div().flex().items_center().gap_1p5().child(tab_count(c, &mono, self.plugins.infos.len())).when(has_updates, |d| d.child(tab_dot(c.accent)));
         let discover = self.plugin_page.catalog.is_some().then(|| tab_count(c, &mono, self.store_left().len()));
         let default = self.plugins_default_tab();
-        let tab = self.page_tab("plugins", default);
         let tabs = vec![
             PageTab::new("installed", "Installed", IconName::PackageCheck).extra(Some(installed.into_any_element())),
             PageTab::new("discover", "Discover", IconName::Compass).extra(discover),
@@ -287,21 +300,19 @@ impl Root {
         } else {
             p.catalog_at.map_or(String::new(), |at| format!("Store checked {}", ago(at)))
         };
-        let right = (tab != "options").then(|| {
-            div().h(px(38.0)).flex().items_center().gap_1p5().text_size(px(11.5)).text_color(c.subtle)
-                .child(Icon::new(IconName::Store).size(px(13.0)))
-                .child(status)
-                .child(div().id("plugins-store-refresh").size(px(24.0)).flex().items_center().justify_center().rounded_md().cursor_pointer()
-                    .hover(move |d| d.bg(c.hover).text_color(c.fg))
-                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Check the store again").build(window, cx))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.plugin_page.catalog_loading {
-                            this.load_catalog(cx);
-                        }
-                    }))
-                    .child(Icon::new(IconName::RefreshCw).size(px(12.0))))
-        });
-        self.page_tab_bar("plugins", default, tabs, c, cx).child(div().flex_1()).children(right)
+        // The page's meta (the mockup's acts): when the store was read; click to read it again.
+        let loading = p.catalog_loading;
+        let right = div().id("plugins-store-refresh").flex().items_center().gap(SP_3).h(H_BTN_SM).px(SP_3).rounded(R_SM).text_size(T_XS).text_color(c.subtle).cursor_pointer()
+            .hover(move |d| d.bg(c.hover).text_color(c.fg))
+            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Check the store again").build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.plugin_page.catalog_loading {
+                    this.load_catalog(cx);
+                }
+            }))
+            .child(if loading { crate::ui::code_view::spinner(c.subtle, 12.0, "store").into_any_element() } else { Icon::new(IconName::RefreshCw).size(ICON_XS).into_any_element() })
+            .child(status);
+        self.page_tab_bar("plugins", default, tabs, c, cx).child(div().flex_1()).child(right)
     }
 
     pub(super) fn page_plugins(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -323,21 +334,17 @@ impl Root {
             "options" => self.plugins_options(c, cx),
             _ => self.plugins_installed(&search, &query, c, cx),
         };
-        body.pt_4()
+        page_col().child(body)
     }
 
     fn plugins_discover(&mut self, search: &Entity<InputState>, query: &str, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mut out = div().flex().flex_col().gap_4()
-            .child(note(c, IconName::ShieldAlert, "Plugins run their own code with full access to your files, terminals and network. Install only plugins you trust; winfer asks once more before installing."));
+        let out = bare(SP_6).child(note(c, IconName::Shield, "Plugins run their own code with full access to your files, terminals and network. Install only plugins you trust; winfer asks once more before installing."));
         if let Some(e) = self.plugin_page.catalog_error.clone() {
-            return out.child(panel(c).items_center().gap_2().py_6().px_4()
-                .child(Icon::new(IconName::CloudOff).size(px(22.0)).text_color(c.subtle))
-                .child(div().text_size(px(12.5)).text_color(c.muted).child("Couldn't load the plugin store"))
-                .child(div().text_size(T_XS).text_color(c.subtle).font_family(crate::fonts::mono(cx)).child(e))
-                .child(button(c, "catalog-retry", Some(IconName::RefreshCw), "Retry", Btn::Plain, true, false).on_click(cx.listener(|this, _, _, cx| this.load_catalog(cx)))));
+            let retry = button(c, "catalog-retry", Some(IconName::RefreshCw), "Retry", Btn::Plain, true, false).on_click(cx.listener(|this, _, _, cx| this.load_catalog(cx)));
+            return out.child(empty_full(c, IconName::CloudOff, Some("Couldn't load the plugin store".into()), e, Some(retry.into_any_element())));
         }
         if self.plugin_page.catalog.is_none() {
-            return out.child(panel(c).child(empty_state(c, IconName::LoaderCircle, "Loading the store…")));
+            return out.child(empty_full(c, IconName::LoaderCircle, None, "Loading the store…", None));
         }
         let not_installed = self.store_left();
         let tag = self.plugin_page.tag.clone();
@@ -351,31 +358,36 @@ impl Root {
             fields.extend(tag_list.iter());
             tag.as_ref().is_none_or(|t| tag_list.contains(&t.as_str())) && matches_search(query, &fields)
         }).cloned().collect();
-        let count = (!query.is_empty() || tag.is_some()).then(|| format!("{} of {}", shown.len(), not_installed.len()));
-        out = out.child(search_field(c, search, count));
+        // The bar: search, the tag filters, and how many show on the right.
+        let mut chips = div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(SP_2);
         if !tags.is_empty() {
-            let mut row = div().flex().flex_wrap().items_center().gap_1p5().mt(px(-6.0)).child(filter_chip(c, "tag-all".into(), "All".into(), tag.is_none()).on_click(cx.listener(|this, _, _, cx| {
+            chips = chips.child(filter_chip(c, "tag-all".into(), "All".into(), tag.is_none()).on_click(cx.listener(|this, _, _, cx| {
                 this.plugin_page.tag = None;
                 cx.notify();
             })));
             for t in tags {
                 let (on, pick) = (tag.as_ref() == Some(&t), t.clone());
-                row = row.child(filter_chip(c, format!("tag-{t}").into(), t, on).on_click(cx.listener(move |this, _, _, cx| {
+                chips = chips.child(filter_chip(c, format!("tag-{t}").into(), t, on).on_click(cx.listener(move |this, _, _, cx| {
                     this.plugin_page.tag = if on { None } else { Some(pick.clone()) };
                     cx.notify();
                 })));
             }
-            out = out.child(row);
         }
+        let bar = search_field(c, search, None).child(chips)
+            .child(div().flex_shrink_0().text_size(T_SM).text_color(c.muted).whitespace_nowrap().child(format!("{} of {}", shown.len(), not_installed.len())));
+        let out = out.child(bar);
         if shown.is_empty() {
-            let (icon, text) = if not_installed.is_empty() { (IconName::PackageCheck, "You have every plugin from the store".to_string()) } else { (IconName::SearchX, "Nothing in the store matches".to_string()) };
-            return out.child(panel(c).child(empty_state(c, icon, text)));
+            let (icon, title, text) = if not_installed.is_empty() {
+                (IconName::PackageCheck, "You have every plugin", "Everything in the store is installed. New plugins show up here.")
+            } else {
+                (IconName::SearchX, "Nothing matches", "No plugin in the store matches the search or the tag.")
+            };
+            return out.child(empty_full(c, icon, Some(title.into()), text, None));
         }
         let busy = self.plugin_page.busy.clone();
         let mono = crate::fonts::mono(cx);
-        // Two even columns: each cell is half the width with the gap as padding (the grid's
-        // negative margin takes the outer padding back).
-        let mut grid = div().flex().flex_wrap().mx(px(-5.0)).my(px(-5.0));
+        let cols = grid_cols(self.settings.as_ref().map_or(816.0, |u| u.content_w), 240.0, 10.0).min(3);
+        let mut grid = card_grid(cols, SP_5);
         for e in shown {
             let id = str_of(&e["id"]).to_string();
             let open = self.plugin_page.expanded.as_ref() == Some(&id);
@@ -390,17 +402,17 @@ impl Root {
             let action: AnyElement = if installing {
                 busy_label(c, "Installing…").into_any_element()
             } else {
-                button(c, SharedString::from(format!("install-{id}")), Some(IconName::Download), "Install", Btn::Primary, enabled, true).on_click(cx.listener(move |this, _, window, cx| {
+                button(c, SharedString::from(format!("install-{id}")), None, "Install", Btn::Plain, enabled, false).on_click(cx.listener(move |this, _, window, cx| {
                     if enabled {
                         this.install_plugin(entry.clone(), false, window, cx);
                     }
                 })).into_any_element()
             };
-            grid = grid.child(div().w(relative(0.5)).p(px(5.0)).child(panel(c).size_full().gap_2().p_3()
-                .child(div().flex().items_center().gap_2p5()
-                    .child(icon_tile(tint_of(&id), IconName::Puzzle, 30.0))
+            grid = grid.child(card(c).p(SP_7).gap(SP_5)
+                .child(div().flex().items_center().gap(SP_5).min_w_0()
+                    .child(plain_icon(tint_of(&id), IconName::Puzzle))
                     .child(div().flex_1().min_w_0().flex().flex_col()
-                        .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(str_of(&e["name"]).to_string()))
+                        .child(div().line_clamp(2).text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(str_of(&e["name"]).to_string()))
                         .child(div().truncate().text_size(T_XS).text_color(c.subtle).child(format!("{author}{version}")))))
                 .child(div().id(SharedString::from(format!("desc-{id}"))).text_size(T_SM).text_color(if description.is_some() { c.muted } else { c.subtle }).cursor_pointer().when(!open, |d| d.line_clamp(3).text_ellipsis())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -409,9 +421,9 @@ impl Root {
                     }))
                     .child(description.unwrap_or_else(|| "No description.".into())))
                 .child(div().flex_1())
-                .child(div().flex().items_end().gap_2()
-                    .child(div().flex().min_w_0().flex_1().flex_wrap().gap_1().children(tags.into_iter().take(if open { usize::MAX } else { 2 }).map(|t| div().rounded(px(4.0)).bg(c.active).px_1p5().py_0p5().font_family(mono.clone()).text_size(px(10.0)).text_color(c.subtle).child(t))))
-                    .child(action))));
+                .child(div().flex().items_center().gap(SP_4)
+                    .child(div().flex_1().min_w_0().when(!open, |d| d.truncate()).font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(tags.join(" · ")))
+                    .child(action)));
         }
         out.child(grid)
     }
@@ -422,7 +434,7 @@ impl Root {
         let busy = self.plugin_page.busy.clone();
         let free = busy.is_none();
         let enabled_count = plugins.iter().filter(|p| p["enabled"] == true && p["error"].is_null()).count();
-        let mut page = div().flex().flex_col().gap_4();
+        let mut out = bare(SP_6);
         if !updates.is_empty() && query.is_empty() {
             let names = updates.iter().map(|u| str_of(&u["name"])).collect::<Vec<_>>().join(", ");
             let text = if updates.len() == 1 { format!("An update for {names} is available.") } else { format!("{} plugin updates are available: {names}.", updates.len()) };
@@ -436,18 +448,21 @@ impl Root {
                     }
                 })).into_any_element()
             };
-            page = page.child(update_banner(c, text, div().id("plugins-update-wrap").child(action)));
+            out = out.child(update_banner(c, text, action));
         }
         let count = (!plugins.is_empty()).then(|| format!("{enabled_count} of {} on", plugins.len()));
-        page = page.child(search_field(c, search, count));
+        out = out.child(search_field(c, search, count));
         let shown: Vec<&Value> = plugins.iter().filter(|p| matches_search(query, &[str_of(&p["id"]), str_of(&p["manifest"]["name"]), str_of(&p["manifest"]["description"])])).collect();
         if shown.is_empty() {
-            let (icon, text) = if plugins.is_empty() { (IconName::Puzzle, "No plugins installed. Plugins add pages, agents, recipes, commands, voice actions and tools for your agents.".to_string()) } else { (IconName::SearchX, format!("No installed plugin matches “{query}”")) };
-            return page.child(panel(c).child(empty_state(c, icon, text)));
+            if plugins.is_empty() {
+                let discover = button(c, "plugins-go-discover", Some(IconName::Compass), "Browse the store", Btn::Plain, true, false).on_click(cx.listener(|this, _, _, cx| this.set_page_tab("plugins", "discover", cx)));
+                return out.child(empty_full(c, IconName::Puzzle, Some("No plugins yet".into()), "Plugins add pages, agents, recipes, commands, voice actions and tools for your agents.", Some(discover.into_any_element())));
+            }
+            return out.child(empty_full(c, IconName::SearchX, Some("Nothing matches".into()), format!("No installed plugin matches “{query}”."), None));
         }
         let mono = crate::fonts::mono(cx);
-        let mut list = panel(c);
-        for (i, p) in shown.into_iter().enumerate() {
+        let mut list = rows(c);
+        for p in shown {
             let id = str_of(&p["id"]).to_string();
             let name = p["manifest"]["name"].as_str().unwrap_or(&id).to_string();
             let enabled = p["enabled"] == true;
@@ -456,13 +471,9 @@ impl Root {
             let latest = updates.iter().find(|e| e["id"] == p["id"]).cloned();
             let local = p["fromStore"] != true;
             let has_error = !p["error"].is_null();
-            let description = p["manifest"]["description"].as_str().filter(|d| !d.is_empty()).map(str::to_string);
+            let description = p["manifest"]["description"].as_str().filter(|d| !d.is_empty()).map(|d| SharedString::from(d.to_string()));
             let dim = !enabled && error.is_none();
-            let mut adds = div().flex().flex_wrap().gap_1p5();
-            for (icon, label) in adds_of(p) {
-                let label = if label == "code" { "runs code".to_string() } else { label };
-                adds = adds.child(div().flex().items_center().gap_1().h(px(20.0)).px_1p5().rounded(px(5.0)).bg(c.app).text_size(T_XS).text_color(c.muted).child(Icon::new(icon).size(px(11.0)).text_color(c.subtle)).child(label));
-            }
+            let adds = adds_of(p);
             let side: AnyElement = if busy.as_ref() == Some(&id) {
                 busy_label(c, "Working…").into_any_element()
             } else {
@@ -471,72 +482,68 @@ impl Root {
                     let t = self.toggle(SharedString::from(format!("plugin-on-{id}")), enabled, c, cx, |_, _| {});
                     div().id(SharedString::from(format!("plugin-area-{id}"))).on_click(cx.listener(move |this, _, window, cx| if this.plugin_page.busy.is_none() { this.toggle_plugin(flip.clone(), !enabled, window, cx) })).child(t)
                 });
-                let update = latest.clone().map(|l| button(c, SharedString::from(format!("plugin-update-{id}")), None, "Update", Btn::Plain, free, true).on_click(cx.listener(move |this, _, window, cx| if free { this.install_plugin(l.clone(), true, window, cx) })));
-                div().flex().items_center().gap_1p5()
+                let update = latest.clone().map(|l| button(c, SharedString::from(format!("plugin-update-{id}")), None, "Update", Btn::Ghost, free, false).on_click(cx.listener(move |this, _, window, cx| if free { this.install_plugin(l.clone(), true, window, cx) })));
+                div().flex().items_center().gap(SP_3)
                     .children(update)
-                    .child(self.plugin_menu(p, latest.clone(), local, free, c, cx))
                     .when(has_error, |d| d.child(badge(c.danger, "Error")))
+                    .child(self.plugin_menu(p, latest.clone(), local, free, c, cx))
                     .children(toggle)
                     .into_any_element()
             };
-            list = list.child(div().flex().items_start().gap_3().px_3p5().py_3().when(i > 0, |d| d.border_t_1().border_color(c.border))
-                .child(div().when(dim, |d| d.opacity(0.55)).child(icon_tile(tint_of(&id), plugin_icon(p), 30.0)))
-                .child(div().min_w_0().flex_1().flex().flex_col().gap_1().when(dim, |d| d.opacity(0.6))
-                    .child(div().flex().min_w_0().items_center().gap_1p5()
-                        .child(div().truncate().text_size(T_MD).font_weight(FontWeight::MEDIUM).text_color(c.fg).child(name))
-                        .when_some(current, |d, v| d.child(div().flex_shrink_0().font_family(mono.clone()).text_size(T_XS).text_color(c.subtle).child(v)))
-                        .when(local, |d| d.child(badge(c.subtle, "local")))
-                        .when_some(latest, |d, l| d.child(badge(c.accent, format!("↑ {}", str_of(&l["version"]))))))
-                    .when_some(description, |d, t| d.child(div().line_clamp(2).text_size(T_SM).text_color(c.muted).child(t)))
-                    .child(adds)
-                    .when_some(error, |d, e| d.child(div().mt_1().flex().items_start().gap_1p5().rounded_md().bg(alpha(c.danger, 0.1)).px_2().py_1p5().text_size(px(11.5)).text_color(c.danger)
-                        .child(Icon::new(IconName::CircleAlert).size(px(12.0)).flex_shrink_0().mt(px(1.0)))
-                        .child(div().flex_1().min_w_0().child(e)))))
-                .child(div().flex_shrink_0().pt(px(2.0)).child(side)));
+            let mut row = orow(c, Some(plain_icon(tint_of(&id), plugin_icon(p)).into_any_element()), name, description).dim(dim);
+            if let Some(v) = current {
+                row = row.badge(div().font_family(mono.clone()).font_weight(FontWeight::NORMAL).text_size(T_XS).text_color(c.subtle).child(v));
+            }
+            if local {
+                row = row.badge(badge(c.subtle, "local"));
+            }
+            if let Some(l) = latest {
+                row = row.badge(badge(c.accent, format!("↑ {}", str_of(&l["version"]))));
+            }
+            if !adds.is_empty() {
+                row = row.extra(div().flex().flex_wrap().gap(SP_2).children(adds.into_iter().map(|(_, label)| {
+                    let code = label == "code";
+                    div().flex().items_center().h(H_BTN_SM - SP_2).px(SP_3).rounded(R_SM).bg(c.hover).text_size(T_XS)
+                        .text_color(if code { c.warning } else { c.muted })
+                        .child(if code { "runs code".to_string() } else { label })
+                })));
+            }
+            if let Some(e) = error {
+                row = row.extra(div().flex().items_start().gap(SP_3).text_size(T_XS).text_color(c.danger)
+                    .child(div().flex_shrink_0().mt(SP_1).child(Icon::new(IconName::TriangleAlert).size(ICON_XS)))
+                    .child(div().flex_1().min_w_0().child(e)));
+            }
+            list = list.child(row.right(side));
         }
-        page.child(list)
+        out.child(list)
     }
 
-    /// The ⋯ button of an installed plugin and its menu: update, show in folder, uninstall.
+    /// The ⋯ button of an installed plugin: its menu updates, shows its files or uninstalls it.
     fn plugin_menu(&mut self, plugin: &Value, latest: Option<Value>, local: bool, free: bool, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let id = str_of(&plugin["id"]).to_string();
-        let open = self.plugin_page.menu.as_ref() == Some(&id);
-        let toggle_id = id.clone();
-        let trigger = div().id(SharedString::from(format!("plugin-menu-{id}"))).size(px(28.0)).flex().items_center().justify_center().rounded_md().text_color(c.subtle).cursor_pointer()
-            .when(open, |d| d.bg(c.hover).text_color(c.fg))
-            .hover(move |d| d.bg(c.hover).text_color(c.fg))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.plugin_page.menu = if this.plugin_page.menu.as_ref() == Some(&toggle_id) { None } else { Some(toggle_id.clone()) };
-                cx.notify();
-            }))
-            .child(Icon::new(IconName::Ellipsis).size(px(15.0)));
-        if !open {
-            return trigger.into_any_element();
-        }
-        let item = |key: &str, icon: IconName, label: String, color: Hsla| {
-            div().id(SharedString::from(format!("plugin-menu-{key}-{id}"))).flex().items_center().gap_2().h(px(28.0)).px_2().rounded_md().text_size(px(12.5)).text_color(color).cursor_pointer()
-                .hover(move |d| d.bg(c.hover))
-                .child(Icon::new(icon).size(px(13.0)))
-                .child(label)
-        };
+        let name = plugin["manifest"]["name"].as_str().unwrap_or(&id).to_string();
         let dir = str_of(&plugin["dir"]).to_string();
         let remove = plugin.clone();
-        let menu = div().id(SharedString::from(format!("plugin-menu-list-{id}"))).w(px(196.0)).mt_1().p_1().flex().flex_col().rounded_lg().bg(c.raised).border_1().border_color(c.edge).shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.plugin_page.menu = None;
-                cx.notify();
+        crate::ui::kit::icon_button(c, SharedString::from(format!("plugin-menu-{id}")), false)
+            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("More").build(window, cx))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                use super::menu::MenuItem;
+                let mut items = Vec::new();
+                if let Some(l) = latest.clone() {
+                    let label = format!("Update to {}", str_of(&l["version"]));
+                    items.push(MenuItem::run(label, move |this: &mut Self, window, cx| this.install_plugin(l.clone(), true, window, cx)).disabled(!free));
+                }
+                if !dir.is_empty() {
+                    let d = dir.clone();
+                    items.push(MenuItem::run(if local { "Show in folder" } else { "Show files" }, move |_: &mut Self, _, _| sidebar::reveal_path(&d)));
+                }
+                items.push(MenuItem::Separator);
+                let r = remove.clone();
+                items.push(MenuItem::run("Uninstall…", move |this: &mut Self, window, cx| this.uninstall_plugin(r.clone(), window, cx)).danger().disabled(!free));
+                this.open_menu(e.position, Some(name.clone()), items, cx);
             }))
-            .when_some(latest.filter(|_| free), |d, l| d.child(item("update", IconName::CircleArrowUp, format!("Update to {}", str_of(&l["version"])), c.fg).on_click(cx.listener(move |this, _, window, cx| this.install_plugin(l.clone(), true, window, cx)))))
-            .when(!dir.is_empty(), |d| d.child(item("folder", IconName::FolderOpen, if local { "Show in folder".into() } else { "Show files".into() }, c.fg).on_click(cx.listener(move |this, _, _, cx| {
-                sidebar::reveal_path(&dir);
-                this.plugin_page.menu = None;
-                cx.notify();
-            }))))
-            .child(div().my_1().h(px(1.0)).bg(c.border))
-            .child(item("remove", IconName::Trash, "Uninstall".into(), c.danger).on_click(cx.listener(move |this, _, window, cx| if free { this.uninstall_plugin(remove.clone(), window, cx) })));
-        div().relative().child(trigger).child(deferred(anchored().snap_to_window_with_margin(px(8.0)).child(menu)).with_priority(5)).into_any_element()
+            .child(Icon::new(IconName::Ellipsis).size(ICON_SM))
+            .into_any_element()
     }
 
     fn plugins_options(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
@@ -549,48 +556,42 @@ impl Root {
         if pages.is_empty() {
             pages.push("Plugin".into());
         }
-        let mut bar = div().flex().items_center().gap_1().h(px(34.0)).px_2p5().rounded(R_MD).bg(c.app)
-            .child(div().flex().gap_1().mr_2().children((0..3).map(|_| div().size(px(8.0)).rounded_full().bg(c.active))))
-            .child(div().flex().items_center().gap_1p5().h(px(24.0)).px_2().rounded_md().text_size(px(11.5)).text_color(c.muted).child(Icon::new(IconName::LayoutDashboard).size(px(12.0))).child("Panes"));
-        for (i, name) in pages.into_iter().enumerate() {
-            let on = i == 0;
-            bar = bar.child(div().flex().items_center().gap_1p5().h(px(24.0)).px_2().rounded_md().text_size(px(11.5))
-                .when(on, |d| d.bg(c.active).text_color(c.fg)).when(!on, |d| d.text_color(c.muted))
-                .child(Icon::new(IconName::Puzzle).size(px(12.0)))
-                .when(!icons_only, |d| d.child(name)));
+        let tab = |on: bool| div().flex().items_center().gap(SP_3).h(H_BTN_SM).px(SP_4).rounded(R_SM).text_size(T_XS).when(on, |d| d.bg(c.active).text_color(c.fg)).when(!on, |d| d.text_color(c.muted));
+        let mut bar = div().flex().items_center().gap(SP_2).p(SP_2).rounded(R_MD).border_1().border_color(c.border).bg(c.app)
+            .child(tab(true).child("Panes"));
+        for name in pages {
+            bar = bar.child(tab(false).child(Icon::new(IconName::Puzzle).size(ICON_XS)).when(!icons_only, |d| d.child(name)));
         }
-        bar = bar.child(div().flex_1()).child(div().text_size(px(10.5)).text_color(c.subtle).child("title bar preview"));
+        bar = bar.child(div().flex_1()).child(div().pr(SP_4).text_size(T_XS).text_color(c.subtle).child("title bar preview"));
         let dir = backend_plugins::plugins_dir().unwrap_or_default();
         let shown_dir = std::env::var("HOME").ok().filter(|h| !h.is_empty() && dir.starts_with(h.as_str())).map_or(dir.clone(), |h| format!("~{}", &dir[h.len()..]));
         let local = self.plugins.infos.iter().filter(|p| p["fromStore"] != true).count();
-        let step = |n: &str, text: &str| {
-            div().flex_1().min_w_0().flex().items_start().gap_2().px_2p5().py_2().rounded(R_MD).bg(c.app).text_size(T_SM).text_color(c.muted)
-                .child(div().size(px(18.0)).flex_shrink_0().flex().items_center().justify_center().rounded_full().bg(alpha(c.accent, 0.16)).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.accent).child(n.to_string()))
-                .child(div().flex_1().min_w_0().child(text.to_string()))
-        };
-        let buttons = div().flex().gap_1p5()
-            .child(button(c, "plugins-folder", Some(IconName::FolderOpen), "Open folder", Btn::Plain, true, false).on_click(cx.listener(|_, _, _, _| {
+        let buttons = div().flex().items_center().gap(SP_3)
+            .child(button(c, "plugins-folder", None, "Open folder", Btn::Plain, true, false).on_click(cx.listener(|_, _, _, _| {
                 if let Ok(dir) = backend_plugins::plugins_dir() {
                     sidebar::reveal_path(&dir);
                 }
             })))
-            .child(button(c, "plugins-reload", Some(IconName::RotateCw), "Reload", Btn::Plain, true, false).on_click(cx.listener(|this, _, _, cx| {
+            .child(button(c, "plugins-reload", Some(IconName::RotateCw), "Reload", Btn::Ghost, true, false).on_click(cx.listener(|this, _, _, cx| {
                 this.reload_plugins(cx);
                 this.toast("Plugins reloaded", cx);
             })));
-        div().flex().flex_col().gap_4()
-            .child(section_with(c, "Hide names on plugin tabs", mark.into_iter().collect(), Some(names.into_any_element())))
-            .child(panel(c).gap_3().p_3p5()
-                .child(div().text_size(T_SM).text_color(c.subtle).child("Plugin pages in the title bar show just their icon. Hover a tab to see its name."))
+        let step = |n: &str, text: &str| {
+            div().flex().items_center().gap(SP_6).text_size(T_SM).text_color(c.muted)
+                .child(div().size(ICON + SP_1).flex_shrink_0().flex().items_center().justify_center().rounded_full().border_1().border_color(c.border_strong).text_size(T_XS).font_weight(FontWeight::SEMIBOLD).text_color(c.fg).child(n.to_string()))
+                .child(div().flex_1().min_w_0().child(text.to_string()))
+        };
+        let folder = srow(c, "Plugins folder")
+            .desc_el(div().min_w_0().truncate().font_family(mono).text_size(T_XS).child(shown_dir))
+            .control(buttons);
+        let folder = if local > 0 { folder.badge(badge(c.subtle, format!("{local} local"))) } else { folder };
+        div().flex().flex_col()
+            .child(sect(c, "Title bar")
+                .child(rows(c).child(srow(c, "Hide names on plugin tabs").desc("Plugin pages in the title bar show just their icon. Hover a tab to see its name.").control(names).reset(mark)))
                 .child(bar))
-            .child(section_with(c, "Your own plugins", vec![], Some(buttons.into_any_element())))
-            .child(panel(c).gap_3().p_3p5()
-                .child(div().text_size(T_SM).text_color(c.subtle).child("Build one, or try a plugin that isn't in the store."))
-                .child(div().flex().items_center().gap_2().h(px(32.0)).px_2p5().rounded(R_MD).bg(c.app).text_color(c.subtle)
-                    .child(Icon::new(IconName::Folder).size(px(13.0)))
-                    .child(div().flex_1().min_w_0().truncate().font_family(mono).text_size(px(11.5)).text_color(c.muted).child(shown_dir))
-                    .when(local > 0, |d| d.child(badge(c.subtle, format!("{local} local")))))
-                .child(div().flex().gap_2()
+            .child(sect(c, "Your own plugins").hint("Build one, or try a plugin that isn’t in the store.")
+                .child(rows(c).child(folder))
+                .child(div().flex().flex_col().gap(SP_5).pt(SP_2)
                     .child(step("1", "Add a folder with a plugin.json to the plugins folder."))
                     .child(step("2", "It shows up under Installed with a “local” badge, off."))
                     .child(step("3", "Turn it on. After editing it, press Reload."))))
@@ -599,7 +600,7 @@ impl Root {
 
 /// A spinning busy label ("Installing…") in place of a button.
 pub(super) fn busy_label(c: Colors, text: &'static str) -> Div {
-    div().flex().items_center().gap_1p5().h(px(24.0)).text_size(px(11.5)).text_color(c.accent).child(crate::ui::code_view::spinner(c.accent, 13.0, text)).child(text)
+    div().flex().flex_shrink_0().items_center().gap(SP_3).h(H_BTN).text_size(T_SM).text_color(c.accent).child(crate::ui::code_view::spinner(c.accent, 12.0, text)).child(text)
 }
 
 #[cfg(test)]
