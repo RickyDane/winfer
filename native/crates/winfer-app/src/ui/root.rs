@@ -365,6 +365,27 @@ enum Drag {
     Pane { id: String, start: Point<Pixels>, at: Point<Pixels>, active: bool },
 }
 
+/// What's kept outside the state for workspaces merged on load (same folder) moves to the kept
+/// one: its merge history and its browser panel's saved cookies (unless the kept one has some).
+fn rehome_merged_workspaces(merged: &[(String, String)]) {
+    use tauri::Manager as _;
+    let store: tauri::State<'_, store::Store> = backend::app().state();
+    for (removed, kept) in merged {
+        for mut m in store.search_merges("", Some(removed), i64::MAX).unwrap_or_default() {
+            m.workspace_id = Some(kept.clone());
+            let _ = store.add_merge(&m);
+        }
+    }
+    let Ok(dir) = backend::app().path().app_data_dir().map(|d| d.join("browser-cookies")) else { return };
+    // Workspace ids are file-name safe ("ws-1a2b3c4d"), as the browser names them.
+    for (removed, kept) in merged {
+        let (from, to) = (dir.join(format!("{removed}.cookies")), dir.join(format!("{kept}.cookies")));
+        if from.exists() && !to.exists() {
+            let _ = std::fs::rename(&from, &to);
+        }
+    }
+}
+
 fn place(node: &LayoutNode, bounds: Bounds<Pixels>, path: &mut Vec<usize>, rects: &mut Vec<Rect>, gutters: &mut Vec<Gutter>) {
     match node {
         LayoutNode::Leaf { pane_id } => rects.push(Rect { id: pane_id.clone(), bounds }),
@@ -628,6 +649,10 @@ impl Root {
             let snapshot = snapshot.ok().and_then(Result::ok).unwrap_or(Value::Null);
             let _ = loading.update(cx, |s, cx| {
                 s.hydrate(snapshot);
+                let merged = std::mem::take(&mut s.merged_workspaces);
+                if !merged.is_empty() {
+                    std::thread::spawn(move || rehome_merged_workspaces(&merged));
+                }
                 theme::set_palette(&s.theme);
                 // Development aid: open panes running these providers at launch.
                 // Development aid: open (and switch to) a workspace for this folder.

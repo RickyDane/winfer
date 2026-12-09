@@ -34,6 +34,19 @@ pub fn expand(path: &str) -> PathBuf {
     if p.is_absolute() { p } else { home().join(p) }
 }
 
+/// A folder path in one spelling, to tell whether two paths are the same folder: `~` expanded,
+/// symlinks resolved when it exists, trailing separators dropped.
+pub fn normalized(path: &str) -> String {
+    let expanded = expand(path.trim());
+    let resolved = std::fs::canonicalize(&expanded).unwrap_or(expanded).to_string_lossy().into_owned();
+    if resolved.len() > 1 { resolved.trim_end_matches(['/', '\\']).to_string() } else { resolved }
+}
+
+/// Whether two folder paths name the same directory.
+pub fn same_folder(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && !b.trim().is_empty() && normalized(a) == normalized(b)
+}
+
 /// The checkout `dir` is in: the nearest folder at or above it with a `.git`.
 pub fn repo_root(dir: &str) -> Option<PathBuf> {
     if dir.trim().is_empty() {

@@ -2,6 +2,7 @@
 //! snapshot, so `data_export`/`data_import` move a setup between the two.
 
 pub use crate::layout;
+pub mod dedupe;
 pub mod progress;
 
 use layout::{GRID, LayoutNode, PRESETS, build_preset, insert_dwindle, leaves, remove_leaf};
@@ -565,6 +566,8 @@ pub struct AppState {
     pub thread_groups: crate::groups::ThreadGroups,
     /// The group the overview shows instead of every thread (its group view).
     pub active_group: Option<String>,
+    /// Workspaces merged on load because they were the same folder: `(removed id, kept id)`.
+    pub merged_workspaces: Vec<dedupe::Merged>,
     pub rest: serde_json::Map<String, Value>,
 }
 
@@ -729,7 +732,21 @@ impl AppState {
                 p.workspace_id = w.id.clone();
             }
         }
-        let ui = snapshot["ui"].as_object().cloned().unwrap_or_default();
+        let mut ui = snapshot["ui"].as_object().cloned().unwrap_or_default();
+        let remote_ws: HashMap<String, RemoteWorkspace> = ui.get("remoteWorkspaces").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        for w in &mut workspaces {
+            if let Some(r) = remote_ws.get(&w.id) {
+                w.remote = Some(r.clone());
+            }
+            if w.is_no_project() {
+                w.name = NO_PROJECT_LABEL.to_string();
+                w.use_worktrees = false;
+                w.remote = None;
+            }
+        }
+        // A folder added more than once (before adding checked for that) becomes one workspace.
+        self.merged_workspaces = dedupe::merge_duplicate_workspaces(&mut workspaces, &mut ui, crate::folders::same_folder);
+        let ui = ui;
         let str_of = |k: &str| ui.get(k).and_then(Value::as_str).map(str::to_string);
         let bool_of = |k: &str, d: bool| ui.get(k).and_then(Value::as_bool).unwrap_or(d);
         let num_of = |k: &str, d: f64| ui.get(k).and_then(Value::as_f64).unwrap_or(d);
@@ -751,17 +768,6 @@ impl AppState {
             }
         }
 
-        let remote_ws: HashMap<String, RemoteWorkspace> = ui.get("remoteWorkspaces").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-        for w in &mut workspaces {
-            if let Some(r) = remote_ws.get(&w.id) {
-                w.remote = Some(r.clone());
-            }
-            if w.is_no_project() {
-                w.name = NO_PROJECT_LABEL.to_string();
-                w.use_worktrees = false;
-                w.remote = None;
-            }
-        }
         // Only the hidden "No project" workspace and other machines' may be saved: still no
         // workspace of the user's own is made up (`active_workspace_id` then names none).
         let active = str_of("activeWorkspaceId")
@@ -1109,7 +1115,7 @@ impl AppState {
     /// The workspace for the folder `root` (the one already there, if any), made without
     /// switching to it: another machine or an agent asked, not the user here.
     pub fn workspace_for_folder(&mut self, root: &str, name: &str) -> String {
-        if let Some(w) = self.workspaces.iter().find(|w| w.is_user_workspace() && w.root_dir == root) {
+        if let Some(w) = self.workspaces.iter().find(|w| w.is_user_workspace() && crate::folders::same_folder(&w.root_dir, root)) {
             return w.id.clone();
         }
         let ws = new_workspace(name, root);

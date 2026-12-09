@@ -189,27 +189,7 @@ pub(super) fn other_harnesses_label(expanded: bool, picked: Option<&str>) -> Str
     }
 }
 
-/// Normalizes a folder path for workspace deduplication (`~` expansion, canonicalization when the
-/// path exists, and stripping trailing path separators).
-fn normalized_folder(path: &str) -> String {
-    let expanded = winfer_core::folders::expand(path.trim());
-    let resolved = std::fs::canonicalize(&expanded)
-        .unwrap_or(expanded)
-        .to_string_lossy()
-        .into_owned();
-    if resolved.len() > 1 {
-        resolved.trim_end_matches(['/', '\\']).to_string()
-    } else {
-        resolved
-    }
-}
-
-/// Whether two folder paths refer to the same directory.
-pub fn same_folder(a: &str, b: &str) -> bool {
-    let na = normalized_folder(a);
-    let nb = normalized_folder(b);
-    !na.is_empty() && na == nb
-}
+pub use winfer_core::folders::same_folder;
 
 /// Reuses an existing local user workspace pointing at `path`, or creates a new workspace via the
 /// standard add-workspace flow. Returns `(workspace_id, workspace_name)`.
