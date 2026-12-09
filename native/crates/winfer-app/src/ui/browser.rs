@@ -3397,7 +3397,11 @@ impl BrowserPanel {
         let tip = |text: &'static str| move |window: &mut Window, cx: &mut App| Tooltip::new(text).build(window, cx);
         let step = |id: &'static str, icon: IconName, action: zoom::ZoomAction, label: &'static str, cx: &mut Context<Self>| {
             let on = zoom::can_step(zoom, action);
-            icon_button(c, id, true).when(!on, |d| d.opacity(0.35).cursor_default().hover(|d| d))
+            // At the end of the range: dimmed, no hover (the kit's button already has one).
+            let button = if on { icon_button(c, id, true) } else {
+                div().id(id).size(H_BTN_SM).flex_shrink_0().flex().items_center().justify_center().rounded(R_SM).text_color(c.muted).opacity(0.35)
+            };
+            button
                 .tooltip(tip(label))
                 .on_click(cx.listener(move |this, _, _, cx| this.zoom_page(action, cx)))
                 .child(Icon::new(icon).size(ICON_XS))
