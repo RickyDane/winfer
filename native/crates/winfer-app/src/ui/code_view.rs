@@ -3661,7 +3661,9 @@ impl CodeView {
                 .on_click(cx.listener(move |this, _, window, cx| this.ask_goto(&a2, k, window, cx))));
         }
         let a_x = a.clone();
-        let head = div().flex().items_center().gap(SP_4).text_size(T_SM)
+        // Same grid as the options below: a 16px mark column, then the labels 10px after it.
+        let head = div().flex().items_center().gap(SP_5).text_size(T_SM)
+            .child(div().w(px(16.0)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(IconName::MessageCircleQuestionMark).size(ROW_ICON).text_color(c.subtle)))
             .child(div().font_weight(FontWeight::MEDIUM).text_color(c.fg).child(if q.header.is_empty() { "Question".to_string() } else { q.header.clone() }))
             .when(n > 1, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child(format!("{} of {n}", step + 1))).child(segs))
             .child(div().flex_1())
@@ -3675,18 +3677,18 @@ impl CodeView {
                 this.set_input("", window, cx);
                 this.ask_submit(&a_x, window, cx);
             })).child(Icon::new(IconName::X).size(px(14.0))));
-        let question = div().text_size(T_MD).line_height(relative(1.45)).text_color(c.fg).whitespace_normal().child(q.question.clone())
+        let question = div().ml(px(26.0)).text_size(T_MD).line_height(relative(1.45)).text_color(c.fg).whitespace_normal().child(q.question.clone())
             .when(q.multi, |d| d.child(div().text_size(T_XS).text_color(c.subtle).child("Pick any")));
-        let mut opts = div().flex().flex_col().gap(px(1.0)).mx(px(-2.0));
+        let mut opts = div().flex().flex_col().gap(px(1.0));
         for (oi, o) in q.options.iter().enumerate() {
             let sel = picks.contains(&oi) && !typed;
             let (label, recommended) = ask_option_label(&o.label);
             let a2 = a.clone();
-            opts = opts.child(div().id(("cw-q-opt", oi)).debug_selector(move || format!("cw-q-{step}-{oi}")).min_h(px(30.0)).flex().items_center().gap(SP_5).px(SP_4).rounded(R_SM).cursor_pointer().text_size(T_SM).min_w_0()
-                .when(sel, |d| d.bg(c.active).text_color(c.fg))
-                .when(!sel, |d| d.text_color(c.muted).hover(move |d| d.bg(c.hover).text_color(c.fg)))
+            opts = opts.child(div().id(("cw-q-opt", oi)).debug_selector(move || format!("cw-q-{step}-{oi}")).self_start().max_w_full().min_h(px(30.0)).flex().items_center().gap(SP_5).cursor_pointer().text_size(T_SM).min_w_0()
+                .when(sel, |d| d.text_color(c.fg))
+                .when(!sel, |d| d.text_color(c.muted).hover(move |d| d.text_color(c.fg)))
                 .on_click(cx.listener(move |this, _, window, cx| this.ask_pick(&a2, oi, window, cx)))
-                .child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).border_1().border_color(if sel { c.border_strong } else { c.border }).font_family(mono.clone()).text_size(px(10.5)).text_color(if sel { c.fg } else { c.subtle }).child(if oi < 9 { format!("{}", oi + 1) } else { String::new() }))
+                .child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0)).border_1().when(sel, |d| d.bg(c.active)).border_color(if sel { c.border_strong } else { c.border }).font_family(mono.clone()).text_size(px(10.5)).text_color(if sel { c.fg } else { c.subtle }).child(if oi < 9 { format!("{}", oi + 1) } else { String::new() }))
                 .when(q.multi, |d| d.child(div().size(px(14.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(4.0))
                     .when(sel, |d| d.bg(c.fg).child(Icon::new(IconName::Check).size(px(10.0)).text_color(c.app)))
                     .when(!sel, |d| d.border_1().border_color(c.border_strong))))
