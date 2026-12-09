@@ -2125,7 +2125,8 @@ impl Render for Root {
                     if let Some(tab) = parts.next().map(leak) {
                         cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(Duration::from_millis(500)).await;
-                            let _ = this.update(cx, |this, cx| this.set_page_tab(page, tab, cx));
+                            // WinferCode keeps its tab elsewhere: `settings:winfer-code:Thinking levels` opens the tab of that label.
+                            let _ = this.update(cx, |this, cx| if page == "winfer-code" { this.open_tab_for_hit(page, tab); cx.notify() } else { this.set_page_tab(page, tab, cx) });
                         })
                         .detach();
                     }
