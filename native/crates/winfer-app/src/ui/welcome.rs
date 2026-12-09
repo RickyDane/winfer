@@ -7,7 +7,7 @@ use super::dialogs::ModelInfo as ProviderModelInfo;
 use super::*;
 use crate::code::names::{backend_of, model_name};
 use crate::code::protocol::Mode;
-use crate::model::{AddPane, AppState};
+use crate::model::AppState;
 use crate::ui::code_view::{pill, tip};
 use super::home::FirstMessage;
 use super::where_picker::{WhereList, WherePick};
@@ -48,9 +48,6 @@ pub(super) struct WelcomeUi {
     /// Selected effort level (`None` = model default).
     effort: Option<String>,
     open: Option<WelcomePicker>,
-    /// Shown even though the workspace has tiles: after the focused thread closed. Ends when
-    /// something is focused or the view changes.
-    pub(super) forced: bool,
     /// Cached `winfer code` / harness model catalog (with per-model `efforts`).
     pub(super) harness_models: Option<Vec<crate::code::protocol::ModelInfo>>,
     loading_harness: bool,
@@ -452,14 +449,7 @@ impl Root {
     /// merged, and falls back to the welcome screen instead of Home's chat. Leaving it any other
     /// way (back, Home, another thread, another view) is the user's own and isn't touched.
     pub(super) fn leave_closed_thread(&mut self, cx: &mut Context<Self>) {
-        let (view, focused) = {
-            let s = self.state.read(cx);
-            (s.view(), s.focused_pane_id.is_some())
-        };
-        // The forced welcome ends when something else is focused or the view moves on.
-        if self.welcome.forced && (view != crate::model::View::Workspace || focused) {
-            self.welcome.forced = false;
-        }
+        let view = self.state.read(cx).view();
         if view != crate::model::View::Home {
             self.home.watch = None;
             return;
@@ -489,21 +479,19 @@ impl Root {
             if let Some(id) = &ws {
                 s.set_active_workspace(id);
             }
-            s.set_view(crate::model::View::Workspace);
+            s.set_view(crate::model::View::Start);
             s.focused_pane_id = None;
         });
         let shown = self.state.read(cx).active_workspace_id.clone();
         self.welcome.target = no_project.then(|| (shown, TargetChoice::NoProject));
-        self.welcome.forced = true;
         self.focused_view = None;
         cx.notify();
     }
 
-    /// True while the empty-workspace welcome screen is what's showing (no dialog or panel on top).
+    /// True while the start page (the welcome screen) is what's showing (no dialog or panel on top).
     pub(super) fn welcome_showing(&self, cx: &App) -> bool {
         let s = self.state.read(cx);
-        matches!(s.view(), crate::model::View::Workspace)
-            && (self.welcome.forced || s.active().is_none_or(|w| w.layout.is_none()))
+        matches!(s.view(), crate::model::View::Start)
             && !self.modal_layer_open(cx)
             && self.search.is_none()
             && self.history.is_none()
@@ -662,7 +650,7 @@ impl Root {
 
     /// Starts the selected backend, in the selected project, on what's typed in the task box with
     /// the chosen model and effort.
-    fn start_welcome_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_welcome_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.welcome_target(cx);
         let provider = self.welcome_provider(cx);
         let task = self.welcome.input.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
@@ -676,11 +664,7 @@ impl Root {
             match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, &task, Some(true), model, effort, first, cx) {
                 Ok(started) => {
                     self.clear_welcome_draft(window, cx);
-                    self.focused_view = None;
-                    if provider == "winfer" {
-                        self.thread_ui.pending_code_focus = Some(started.id.clone());
-                    }
-                    self.home_drill(&started.id, Some(None), cx);
+                    self.show_new_remote_thread(&started.id, cx);
                 }
                 Err(err) => self.toast(err, cx),
             }
@@ -688,46 +672,30 @@ impl Root {
         }
         let model = self.welcome.model.clone();
         let effort = self.welcome.effort.clone().filter(|e| !e.is_empty() && e != "default");
-        let prompt = (!task.is_empty()).then(|| task.clone());
         // Only winfer code sessions can take files with their first message and run in a mode.
         let attachments: Vec<_> = self.welcome.attachments.iter().map(|(a, _)| a.clone()).filter(|_| provider == "winfer").collect();
         let mode = (provider == "winfer").then(|| self.welcome_mode(cx).id().to_string());
         let name = self.state.read(cx).provider_name(&provider);
-        // Anything typed, or another target, starts a new thread of the user's own; an empty box
-        // on the shown workspace just opens the agent there.
-        if prompt.is_some() || shown.is_none() {
-            let place = match &shown {
-                Some((id, ws_name)) => Some((id.clone(), ws_name.clone(), Some(true))),
-                None => {
-                    let mut resolved = None;
-                    self.update_state(cx, |s| resolved = Some(resolve_target(s, &target, Some(true))));
-                    resolved.map(|r| (r.ws_id, r.ws_name, r.worktree))
-                }
-            };
-            if let Some((ws_id, ws_name, worktree)) = place {
-                let first = FirstMessage { attachments: attachments.clone(), mode: mode.clone() };
-                match self.start_direct_light_task(&ws_id, &ws_name, &provider, &task, worktree, model.clone(), effort.clone(), first, cx) {
-                    Ok((started, pane)) => {
-                        self.clear_welcome_draft(window, cx);
-                        if shown.is_none() {
-                            self.focus_new_thread(&started.id, &pane, &provider, window, cx);
-                        } else if self.state.read(cx).pane(&pane).is_some_and(|p| p.headless) {
-                            self.home_drill(&started.id, Some(Some(pane)), cx);
-                        }
-                        return;
-                    }
-                    // The draft stays: nothing was started where the user wanted it.
-                    Err(err) if shown.is_none() => return self.toast(err, cx),
-                    Err(err) => eprintln!("welcome task not started, opening a plain pane: {err}"),
-                }
+        // Thread-first: what's typed (or an empty box) starts a new thread of the user's own.
+        let place = match &shown {
+            Some((id, ws_name)) => Some((id.clone(), ws_name.clone(), Some(true))),
+            None => {
+                let mut resolved = None;
+                self.update_state(cx, |s| resolved = Some(resolve_target(s, &target, Some(true))));
+                resolved.map(|r| (r.ws_id, r.ws_name, r.worktree))
             }
+        };
+        let Some((ws_id, ws_name, worktree)) = place else { return };
+        let first = FirstMessage { attachments, mode };
+        match self.start_direct_light_task(&ws_id, &ws_name, &provider, &task, worktree, model, effort, first, cx) {
+            Ok((started, pane)) => {
+                self.clear_welcome_draft(window, cx);
+                self.update_state(cx, |s| s.log_activity(&ws_id, format!("New thread with {name}"), Some(provider.clone())));
+                self.focus_new_thread(&started.id, &pane, &provider, window, cx);
+            }
+            // The draft stays: nothing was started where the user wanted it.
+            Err(err) => self.toast(err, cx),
         }
-        self.clear_welcome_draft(window, cx);
-        self.update_state(cx, |s| {
-            s.add_pane(&provider, AddPane { prompt, attachments, model, effort, mode, ..Default::default() });
-            let ws = s.active_workspace_id.clone();
-            s.log_activity(&ws, format!("Opened {name}"), Some(provider.clone()));
-        });
     }
 
     pub(super) fn render_welcome(&mut self, c: Colors, window: &mut Window, cx: &mut Context<Self>) -> Div {

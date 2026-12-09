@@ -335,11 +335,7 @@ impl Root {
             match self.start_direct_remote_task(&remote.peer, &remote.machine, &remote.workspace_name, &provider, "", use_worktree, None, None, FirstMessage::default(), cx) {
                 Ok(task) => {
                     self.sidebar.new_thread = None;
-                    self.focused_view = None;
-                    if provider == "winfer" {
-                        self.thread_ui.pending_code_focus = Some(task.id.clone());
-                    }
-                    self.home_drill(&task.id, Some(None), cx);
+                    self.show_new_remote_thread(&task.id, cx);
                 }
                 Err(err) => {
                     if let Some(nt) = self.sidebar.new_thread.as_mut() {
@@ -377,21 +373,19 @@ impl Root {
         }
     }
 
-    /// Shows a just started thread with its composer (WinferCode) or terminal focused.
+    /// Shows a just started thread on the Overview, its tile focused with its composer
+    /// (WinferCode) or terminal.
     pub(super) fn focus_new_thread(&mut self, task_id: &str, pane: &str, provider: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tile_on_overview(&super::thread_overview::thread_tile_id(task_id), None, cx);
+        self.focus_new_thread_tile(task_id, pane, provider, window, cx);
+    }
+
+    /// Shows a just asked-for thread on another machine on the Overview, its tile focused.
+    pub(super) fn show_new_remote_thread(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        let tile = super::thread_overview::thread_tile_id(task_id);
+        self.show_tile_on_overview(&tile, None, cx);
+        self.update_state(cx, |s| s.focus_pane(&tile));
         self.focused_view = None;
-        let uses_code = self.uses_code(provider, pane, cx);
-        if uses_code {
-            self.thread_ui.pending_code_focus = Some(pane.to_string());
-        } else {
-            self.thread_ui.pending_terminal_focus = Some(pane.to_string());
-        }
-        self.home_drill(task_id, Some(Some(pane.to_string())), cx);
-        if uses_code
-            && let Some(view) = self.code_view(pane, window, cx)
-        {
-            view.update(cx, |v, cx| v.focus_composer(window, cx));
-        }
     }
 
     fn submit_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {

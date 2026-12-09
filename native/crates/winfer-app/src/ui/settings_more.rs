@@ -716,8 +716,7 @@ impl Root {
         let (conductor_model, task_model) = (inputs.conductor_model.clone(), inputs.task_model.clone());
         let home = super::home::home_settings(self.state.read(cx));
         let running = self.has_orchestrator(cx);
-        let (launch, brief) = (home.open_on_launch, home.brief);
-        let launch_toggle = self.toggle("home-launch", launch, c, cx, move |this, cx| this.set_rest("home", "openOnLaunch", json!(!launch), cx));
+        let brief = home.brief;
         let brief_toggle = self.toggle("home-brief", brief, c, cx, move |this, cx| this.set_rest("home", "brief", json!(!brief), cx));
         div().flex().flex_col().gap_4()
             .child(section(c, "Orchestrators", Some("winfer code sessions with full access".into())))
@@ -735,8 +734,8 @@ impl Root {
                 .child(card_row(c, "Memory files", Some("Plain Markdown you can edit; your edits win. Say \"forget that\" to delete. Which machines it syncs with is set in Settings → Connect.".into()), btn(c, "home-memory", Some(IconName::FileText), "Open memory", Btn::Plain, true).on_click(cx.listener(|this, _, _, cx| this.open_memory(cx))))))
             .child(section(c, "Home", None))
             .child(panel(c).overflow_hidden()
-                .child(card_row(c, "Open on Home", Some("Start winfer on Home instead of the welcome screen.".into()), launch_toggle))
-                .child(card_row(c, "Brief when I'm back", Some("When you open Home after a while away and something happened, the orchestrator sums it up (uses a little of its model's usage).".into()), brief_toggle).border_t_1().border_color(c.border)))
+                // No "Open on Home": winfer always starts on the start page (thread-first).
+                .child(card_row(c, "Brief when I'm back", Some("When you open Home after a while away and something happened, the orchestrator sums it up (uses a little of its model's usage).".into()), brief_toggle)))
     }
 
     // ───────────────────────── AI ─────────────────────────

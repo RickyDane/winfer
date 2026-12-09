@@ -81,9 +81,9 @@ impl Root {
                 if let Some((text, low)) = self.usage_hint(&id) {
                     row = row.child(div().flex_shrink_0().whitespace_nowrap().font_family(crate::fonts::mono(cx)).text_size(px(10.0)).text_color(if low { c.warning } else { c.subtle }).child(text));
                 }
-                row = row.on_click(cx.listener(move |this, _, _, cx| {
+                row = row.on_click(cx.listener(move |this, _, window, cx| {
                     this.new_menu = Default::default();
-                    this.add_pane(Some(open_id.clone()), AddPane::default(), cx);
+                    this.add_pane(Some(open_id.clone()), AddPane::default(), window, cx);
                 }));
             }
             let mut line = div().flex().items_center().child(row);
@@ -123,9 +123,9 @@ impl Root {
                             let (model_id, provider_id) = (m.id.clone(), id.clone());
                             models = models.child(
                                 div().id(SharedString::from(format!("new-model-{id}-{i}"))).truncate().rounded_sm().px_2().py_1().text_xs().text_color(c.muted).cursor_pointer().hover(move |d| d.bg(c.hover).text_color(c.fg))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.new_menu = Default::default();
-                                        this.add_pane(Some(provider_id.clone()), AddPane { model: Some(model_id.clone()), ..AddPane::default() }, cx);
+                                        this.add_pane(Some(provider_id.clone()), AddPane { model: Some(model_id.clone()), ..AddPane::default() }, window, cx);
                                     }))
                                     .child(m.label.clone()),
                             );

@@ -202,7 +202,7 @@ impl Root {
     }
 
     /// Whether WinferCode panes show the chat (Settings → WinferCode), for panes not started yet.
-    fn code_on(&self, cx: &App) -> bool {
+    pub(in crate::ui) fn code_on(&self, cx: &App) -> bool {
         self.state.read(cx).rest.get("codeWeb").and_then(|g| g["web"].as_bool()).unwrap_or(true) || (cfg!(debug_assertions) && std::env::var_os("WINFER_NATIVE_CODE_WEB").is_some())
     }
 
@@ -563,7 +563,7 @@ impl Root {
                 let s = self.state.read(cx);
                 match s.workspaces.iter().find(|w| w.id == id).map(|w| w.name.clone()) {
                     None => Err(format!("No workspace with id “{id}”.")),
-                    Some(name) if s.active_workspace_id == id && s.view() == View::Workspace => Ok(format!("Already in workspace “{name}”.")),
+                    Some(name) if s.active_workspace_id == id && s.view() == View::Start => Ok(format!("Already in workspace “{name}”.")),
                     Some(name) => {
                         self.execute(C::WorkspaceSwitch(id.clone()), window, cx);
                         if self.state.read(cx).active_workspace_id == id { Ok(format!("Switched to workspace “{name}”.")) } else { Err(format!("Couldn't switch to workspace “{name}”.")) }

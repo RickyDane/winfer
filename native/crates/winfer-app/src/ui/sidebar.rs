@@ -459,13 +459,14 @@ pub(super) fn thread_row_active(item: &ThreadItem, view: View, home_thread: Opti
         ThreadKind::Task { task_id, .. } => {
             if view == View::Home {
                 home_thread == Some(task_id.as_str())
-            } else if view == View::Workspace {
-                focused_pane.is_some_and(|fp| item.sub_threads.iter().any(|s| s.pane_id == fp))
+            } else if view == View::Overview {
+                let tile = super::thread_overview::thread_tile_id(task_id);
+                focused_pane.is_some_and(|fp| fp == tile || item.sub_threads.iter().any(|s| s.pane_id == fp))
             } else {
                 false
             }
         }
-        ThreadKind::Pane { pane_id, .. } => view == View::Workspace && focused_pane == Some(pane_id.as_str()),
+        ThreadKind::Pane { pane_id, .. } => view == View::Overview && focused_pane == Some(pane_id.as_str()),
     }
 }
 
@@ -1194,7 +1195,7 @@ impl Root {
                     let pane = &live_panes[0];
                     let mut items = self.pane_menu(pane, cx);
                     let (thread, agent, open_pane) = (id.clone(), pane.id.clone(), pane.id.clone());
-                    let mut first = vec![MenuItem::run("Open thread", move |this, _, cx| this.home_drill(&thread, Some(Some(agent.clone())), cx))];
+                    let mut first = vec![MenuItem::run("Open thread", move |this, _, cx| this.open_thread_on_overview(&thread, Some(&agent), cx))];
                     if !pane.headless || pane.archived {
                         first.push(MenuItem::run("Open pane", move |this, window, cx| this.home_focus_pane(&open_pane, window, cx)));
                     }
@@ -1210,7 +1211,7 @@ impl Root {
                     items
                 } else {
                     let open_id = id.clone();
-                    let mut items = vec![MenuItem::run("Open thread", move |this, _, cx| this.home_drill(&open_id, Some(None), cx))];
+                    let mut items = vec![MenuItem::run("Open thread", move |this, _, cx| this.open_thread_on_overview(&open_id, None, cx))];
                     let headless: Vec<Pane> = live_panes.iter().filter(|p| p.headless).cloned().collect();
                     let popped: Vec<Pane> = live_panes.iter().filter(|p| !p.headless && self.can_fold_back(p)).cloned().collect();
                     if !headless.is_empty() {
@@ -1415,7 +1416,7 @@ impl Root {
             })
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| match &click_kind {
                 ThreadKind::Task { task_id, .. } => {
-                    this.home_drill(task_id, Some(None), cx);
+                    this.open_thread_on_overview(task_id, None, cx);
                 }
                 ThreadKind::Pane { pane_id, .. } => {
                     if e.click_count() >= 2 {
@@ -2663,8 +2664,11 @@ mod tests {
         };
         assert!(thread_row_active(&task_item, View::Home, Some("t1"), None));
         assert!(!thread_row_active(&task_item, View::Home, None, None));
-        assert!(thread_row_active(&task_item, View::Workspace, None, Some("p1")));
-        assert!(!thread_row_active(&task_item, View::Overview, Some("t1"), Some("p1")));
+        // On the Overview: lit while its tile (or one of its agents) has the focus.
+        assert!(thread_row_active(&task_item, View::Overview, None, Some("p1")));
+        assert!(thread_row_active(&task_item, View::Overview, None, Some("thread:t1")));
+        assert!(!thread_row_active(&task_item, View::Overview, None, Some("thread:t2")));
+        assert!(!thread_row_active(&task_item, View::Start, Some("t1"), Some("p1")), "the start page lights no thread");
         assert_eq!(format_branch(Some("winfer/feat-x")).as_deref(), Some("feat-x"));
         assert_eq!(format_branch(Some("main")).as_deref(), Some("main"));
         assert_eq!(format_branch(Some("  ")), None);

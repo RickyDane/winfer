@@ -215,17 +215,16 @@ impl Root {
         });
     }
 
-    fn confirm_new_pane(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn confirm_new_pane(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.new_pane.as_ref() else { return };
         if dialog.busy {
             return;
         }
         if secondary {
             let (workspace, provider) = (dialog.workspace.clone(), self.new_pane_provider(cx));
-            self.update_state(cx, |s| {
-                s.add_pane(&provider, AddPane { workspace_id: Some(workspace), worktree: Some(false), ..Default::default() });
-            });
-            return self.close_overlay(cx);
+            self.close_overlay(cx);
+            self.open_session(&provider, AddPane { workspace_id: Some(workspace), worktree: Some(false), ..Default::default() }, None, window, cx);
+            return;
         }
         let rows = Self::new_pane_rows(dialog, cx);
         if let Some(row) = rows.get(dialog.index.min(rows.len().saturating_sub(1))).cloned() {
@@ -238,7 +237,7 @@ impl Root {
         s.new_pane_provider.clone().unwrap_or_else(|| s.default_provider_id())
     }
 
-    fn open_row(&mut self, row: Row, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_row(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.new_pane.as_ref() else { return };
         let is_repo = dialog.branches.as_ref().is_none_or(|b| !b.is_empty());
         let (workspace, dir) = (dialog.workspace.clone(), dialog.dir.clone());
@@ -246,11 +245,9 @@ impl Root {
         let agent = self.state.read(cx).provider_name(&provider);
         let base = AddPane { workspace_id: Some(workspace.clone()), ..Default::default() };
         if row == Row::Auto || !is_repo {
-            self.update_state(cx, |s| {
-                s.add_pane(&provider, base);
-                s.log_activity(&workspace, format!("Opened {agent}"), Some(provider.clone()));
-            });
-            return self.close_overlay(cx);
+            self.close_overlay(cx);
+            self.open_session(&provider, base, None, window, cx);
+            return;
         }
         let branch = if let Row::Branch(i) = row { dialog.branches.as_ref().and_then(|b| b.get(i)).cloned() } else { None };
         if let Some(at) = branch.as_ref().and_then(|b| b.checked_out_at.clone()) {
@@ -260,11 +257,10 @@ impl Root {
                 None => AddPane { worktree: Some(false), cwd: Some(at), ..base },
             };
             let label = branch.as_ref().map_or(String::new(), |b| b.name.clone());
-            self.update_state(cx, |s| {
-                s.add_pane(&provider, opts);
-                s.log_activity(&workspace, format!("Opened {agent} on {label}"), Some(provider.clone()));
-            });
-            return self.close_overlay(cx);
+            self.close_overlay(cx);
+            self.open_session(&provider, opts, None, window, cx);
+            self.update_state(cx, |s| s.log_activity(&workspace, format!("Opened {agent} on {label}"), Some(provider.clone())));
+            return;
         }
         let (source, new_branch) = match row {
             Row::New(name) => ("HEAD".to_string(), Some(name)),
@@ -286,11 +282,9 @@ impl Root {
             let _ = this.update(cx, |this, cx| match created {
                 Ok(info) => {
                     let branch = info.branch.clone();
-                    this.update_state(cx, |s| {
-                        s.add_pane(&provider, AddPane { workspace_id: Some(workspace.clone()), existing_worktree: Some(info), ..Default::default() });
-                        s.log_activity(&workspace, format!("Worktree for {branch}"), Some(provider.clone()));
-                    });
                     this.close_overlay(cx);
+                    this.thread_ui.pending_sessions.push((provider.clone(), AddPane { workspace_id: Some(workspace.clone()), existing_worktree: Some(info), ..Default::default() }));
+                    this.update_state(cx, |s| s.log_activity(&workspace, format!("Worktree for {branch}"), Some(provider.clone())));
                 }
                 Err(err) => {
                     if let Some(d) = this.new_pane.as_mut() {
@@ -343,7 +337,7 @@ impl Root {
             item = match row {
                 Row::Auto => item
                     .child(Icon::new(IconName::Sparkles).size(px(12.0)).text_color(c.accent))
-                    .child(div().flex_1().child(if is_repo { "New worktree, auto-named branch" } else { "New pane" })),
+                    .child(div().flex_1().child(if is_repo { "New worktree, auto-named branch" } else { "New session in this folder" })),
                 Row::New(name) => item
                     .child(Icon::new(IconName::Plus).size(px(12.0)).text_color(c.accent))
                     .child(div().flex_1().truncate().child("New branch ").child(div().font_family(mono.clone()).text_size(T_SM).text_color(c.fg).child(name.clone()))),

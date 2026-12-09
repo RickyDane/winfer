@@ -145,6 +145,22 @@ fn slug(text: &str) -> String {
     mapped.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-")
 }
 
+/// Shortcuts renamed for thread-first wording keep their old ids, so saved overrides still apply.
+const KEPT_IDS: &[(&str, &str)] = &[
+    ("New session (default agent)", "new-pane-default-agent"),
+    ("New session without worktree", "new-pane-without-worktree"),
+    ("New session: pick agent", "new-pane-pick-provider"),
+    ("New session with agent", "new-pane-with-provider"),
+    ("Split right: new session beside", "split-right"),
+    ("Split down: new session below", "split-down"),
+    ("Close thread or pane", "close-pane"),
+    ("Overview of all threads", "overview-of-all-workspaces"),
+];
+
+fn binding_id(title: &str) -> String {
+    KEPT_IDS.iter().find(|(t, _)| *t == title).map_or_else(|| slug(title), |(_, id)| id.to_string())
+}
+
 fn focused() -> PaneRef {
     PaneRef::Focused
 }
@@ -154,37 +170,37 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     let mut out: Vec<Binding> = Vec::new();
     let mut add = |keys: &str, win: Option<&str>, title: String, group: &'static str, repeat: bool, digit: Option<usize>, command: Box<dyn Fn(&AppState) -> Option<Command> + Send + Sync>| {
         let id = match digit {
-            Some(_) => slug(title.rsplit_once(' ').map_or(title.as_str(), |(head, _)| head)),
-            None => slug(&title),
+            Some(_) => binding_id(title.rsplit_once(' ').map_or(title.as_str(), |(head, _)| head)),
+            None => binding_id(&title),
         };
         out.push(Binding { id, digit, keys: keys.into(), win: win.map(str::to_string), title, group, repeat, command });
     };
     let fixed = |c: Command| -> Box<dyn Fn(&AppState) -> Option<Command> + Send + Sync> { Box::new(move |_| Some(c.clone())) };
     let spawn_default = |worktree| C::Spawn { provider: None, count: 1, prompt: None, worktree, model: None };
 
-    add("Mod+T", None, "New pane (default agent)".into(), "Panes", false, None, fixed(C::Overlay { overlay: Overlay::NewPane, provider: None }));
+    add("Mod+T", None, "New session (default agent)".into(), "Threads and panes", false, None, fixed(C::Overlay { overlay: Overlay::NewPane, provider: None }));
     // Mod+Shift+N is "New thread in this project" (the New thread dialog); this moved over by Alt.
-    add("Mod+Shift+Alt+N", Some("Ctrl+Shift+Alt+N"), "New pane without worktree".into(), "Panes", false, None, fixed(spawn_default(Some(false))));
-    add("Mod+Shift+T", Some("Ctrl+Shift+Alt+T"), "New pane: pick provider".into(), "Panes", false, None, fixed(C::Palette(Some("New pane: ".into()))));
+    add("Mod+Shift+Alt+N", Some("Ctrl+Shift+Alt+N"), "New session without worktree".into(), "Threads and panes", false, None, fixed(spawn_default(Some(false))));
+    add("Mod+Shift+T", Some("Ctrl+Shift+Alt+T"), "New session: pick agent".into(), "Threads and panes", false, None, fixed(C::Palette(Some("New session: ".into()))));
     for n in 1..=9 {
-        add(&format!("Mod+Alt+{n}"), None, format!("New pane with provider {n}"), "Panes", false, Some(n), Box::new(move |s| {
+        add(&format!("Mod+Alt+{n}"), None, format!("New session with agent {n}"), "Threads and panes", false, Some(n), Box::new(move |s| {
             let provider = s.providers.iter().filter(|p| p.installed).nth(n - 1)?;
             Some(C::Overlay { overlay: Overlay::NewPane, provider: Some(provider.id.clone()) })
         }));
     }
-    add("Mod+D", None, "Split right".into(), "Panes", false, None, fixed(C::Split { dir: SplitDir::Row }));
-    add("Mod+Shift+D", Some("Ctrl+Shift+Alt+D"), "Split down".into(), "Panes", false, None, fixed(C::Split { dir: SplitDir::Col }));
-    add("Mod+W", None, "Close pane".into(), "Panes", false, None, fixed(C::Close(focused())));
+    add("Mod+D", None, "Split right: new session beside".into(), "Threads and panes", false, None, fixed(C::Split { dir: SplitDir::Row }));
+    add("Mod+Shift+D", Some("Ctrl+Shift+Alt+D"), "Split down: new session below".into(), "Threads and panes", false, None, fixed(C::Split { dir: SplitDir::Col }));
+    add("Mod+W", None, "Close thread or pane".into(), "Threads and panes", false, None, fixed(C::Close(focused())));
     for n in 1..=9 {
-        add(&format!("Mod+{n}"), None, format!("Focus pane {n}"), "Panes", false, Some(n), fixed(C::Focus(PaneRef::Index(n))));
+        add(&format!("Mod+{n}"), None, format!("Focus pane {n}"), "Threads and panes", false, Some(n), fixed(C::Focus(PaneRef::Index(n))));
     }
     let arrows = [("Left", "left", Direction::Left), ("Right", "right", Direction::Right), ("Up", "up", Direction::Up), ("Down", "down", Direction::Down)];
     for (key, name, dir) in arrows {
-        add(&format!("Mod+Alt+{key}"), None, format!("Focus pane {name}"), "Panes", true, None, fixed(C::FocusDir(dir)));
+        add(&format!("Mod+Alt+{key}"), None, format!("Focus pane {name}"), "Threads and panes", true, None, fixed(C::FocusDir(dir)));
     }
     for (key, name, dir) in arrows {
         let win = format!("Ctrl+Alt+{key}");
-        add(&format!("Mod+Shift+Alt+{key}"), Some(&win), format!("Swap pane {name}"), "Panes", true, None, fixed(C::SwapDir(dir)));
+        add(&format!("Mod+Shift+Alt+{key}"), Some(&win), format!("Swap pane {name}"), "Threads and panes", true, None, fixed(C::SwapDir(dir)));
     }
     let resize = |axis, delta| C::Resize { target: focused(), axis, delta };
     add("Mod+Ctrl+Right", None, "Make pane wider".into(), "Layout", true, None, fixed(resize(SplitDir::Row, RESIZE_STEP)));
@@ -197,21 +213,21 @@ pub static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         Some(C::NewThread { workspace_id: s.active().filter(|w| !w.is_no_project()).map(|w| w.id.clone()) })
     }));
     add("Mod+Shift+M", Some("Ctrl+Shift+Alt+M"), "Home: orchestrator for every workspace".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Home))));
-    add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all workspaces".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
-    add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Workspace panes or welcome screen".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
+    add("Mod+Shift+O", Some("Ctrl+Shift+Alt+O"), "Overview of all threads".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Toggle)));
+    add("Mod+Shift+P", Some("Ctrl+Shift+Alt+P"), "Start page".into(), "Workspaces", false, None, fixed(C::WorkspaceTab));
     add("Mod+Shift+Y", Some("Ctrl+Shift+Alt+Y"), "Archived sessions".into(), "Workspaces", false, None, fixed(C::View(ViewTarget::Set(View::Archive))));
-    add("Mod+Shift+A", Some("Ctrl+Shift+Alt+A"), "Archive or restore pane".into(), "Panes", false, None, fixed(C::ToggleArchiveFocused));
+    add("Mod+Shift+A", Some("Ctrl+Shift+Alt+A"), "Archive or restore pane".into(), "Threads and panes", false, None, fixed(C::ToggleArchiveFocused));
     let overlay = |overlay| C::Overlay { overlay, provider: None };
-    add("Mod+O", None, "Session progress".into(), "Panes", false, None, fixed(overlay(Overlay::Progress)));
-    add("Mod+Shift+H", Some("Ctrl+Shift+Alt+H"), "History of merged features".into(), "Panes", false, None, fixed(overlay(Overlay::History)));
-    add("Mod+Shift+E", Some("Ctrl+Shift+Alt+E"), "Open in code editor".into(), "Panes", false, None, fixed(C::EditorOpen { target: Some(focused()), editor: None }));
-    add("Mod+E", None, "Review finished work".into(), "Panes", false, None, fixed(overlay(Overlay::Review)));
-    add("Mod+J", None, "Next agent needing attention".into(), "Panes", false, None, fixed(C::NextAttention));
-    add("Mod+Shift+I", Some("Ctrl+Shift+Alt+I"), "Broadcast to all agents".into(), "Panes", false, None, fixed(overlay(Overlay::Broadcast)));
-    add("Mod+Shift+R", Some("Ctrl+Shift+Alt+R"), "Race mode".into(), "Panes", false, None, fixed(overlay(Overlay::Race)));
-    add("Mod+Shift+.", Some("Ctrl+Shift+Alt+."), "Stop all agents".into(), "Panes", false, None, fixed(C::InterruptAll));
-    add("Mod+.", None, "Interrupt agent".into(), "Panes", false, None, fixed(C::Interrupt(focused())));
-    add("Mod+F", None, "Search scrollback".into(), "Panes", false, None, fixed(C::Search));
+    add("Mod+O", None, "Session progress".into(), "Threads and panes", false, None, fixed(overlay(Overlay::Progress)));
+    add("Mod+Shift+H", Some("Ctrl+Shift+Alt+H"), "History of merged features".into(), "Threads and panes", false, None, fixed(overlay(Overlay::History)));
+    add("Mod+Shift+E", Some("Ctrl+Shift+Alt+E"), "Open in code editor".into(), "Threads and panes", false, None, fixed(C::EditorOpen { target: Some(focused()), editor: None }));
+    add("Mod+E", None, "Review finished work".into(), "Threads and panes", false, None, fixed(overlay(Overlay::Review)));
+    add("Mod+J", None, "Next agent needing attention".into(), "Threads and panes", false, None, fixed(C::NextAttention));
+    add("Mod+Shift+I", Some("Ctrl+Shift+Alt+I"), "Broadcast to all agents".into(), "Threads and panes", false, None, fixed(overlay(Overlay::Broadcast)));
+    add("Mod+Shift+R", Some("Ctrl+Shift+Alt+R"), "Race mode".into(), "Threads and panes", false, None, fixed(overlay(Overlay::Race)));
+    add("Mod+Shift+.", Some("Ctrl+Shift+Alt+."), "Stop all agents".into(), "Threads and panes", false, None, fixed(C::InterruptAll));
+    add("Mod+.", None, "Interrupt agent".into(), "Threads and panes", false, None, fixed(C::Interrupt(focused())));
+    add("Mod+F", None, "Search scrollback".into(), "Threads and panes", false, None, fixed(C::Search));
     add("Mod+Enter", None, "Zoom pane".into(), "Layout", false, None, fixed(C::Zoom(focused())));
     add("Mod+=", None, "Bigger text".into(), "Layout", true, None, fixed(C::TerminalZoom(1)));
     add("Mod+-", None, "Smaller text".into(), "Layout", true, None, fixed(C::TerminalZoom(-1)));
@@ -557,12 +573,9 @@ impl Root {
     /// Applies a layout change to what's on screen: the active workspace or the overview.
     fn update_layout(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Option<LayoutNode>, &mut Option<String>, &mut usize)) {
         self.update_state(cx, |s| {
-            if s.view() == View::Overview {
-                let o = &mut s.overview;
-                f(&mut o.layout, &mut o.zoomed_pane_id, &mut o.preset_index);
-            } else if let Some(w) = s.active_mut() {
-                f(&mut w.layout, &mut w.zoomed_pane_id, &mut w.preset_index);
-            }
+            // The tiles are the Overview's in every view (the start page and Home show none).
+            let o = &mut s.overview;
+            f(&mut o.layout, &mut o.zoomed_pane_id, &mut o.preset_index);
         });
     }
 
@@ -572,14 +585,12 @@ impl Root {
         let view = s.view();
         let ids: Vec<String> = if view == View::Archive {
             s.all_panes().filter(|p| p.archived).map(|p| p.id.clone()).collect()
-        } else if view == View::Overview {
-            s.shown_layout(false).as_ref().map(leaves).unwrap_or_default()
         } else {
-            s.active().map(|w| w.ordered_panes().into_iter().filter(|p| !p.archived).map(|p| p.id.clone()).collect()).unwrap_or_default()
+            s.shown_layout(false).as_ref().map(leaves).unwrap_or_default()
         };
         match target {
             PaneRef::Focused => s.focused_pane_id.clone().filter(|id| ids.contains(id)),
-            PaneRef::Id(id) => (s.pane(id).is_some() || (view == View::Overview && super::thread_overview::is_thread_tile(id) && ids.contains(id))).then(|| id.clone()),
+            PaneRef::Id(id) => (s.pane(id).is_some() || (super::thread_overview::is_thread_tile(id) && ids.contains(id))).then(|| id.clone()),
             PaneRef::Index(n) => ids.get(n.wrapping_sub(1)).cloned(),
         }
     }
@@ -821,16 +832,10 @@ impl Root {
         match cmd {
             C::Spawn { provider, count, prompt, worktree, model } => {
                 let provider = provider.unwrap_or_else(|| self.state.read(cx).default_provider_id());
-                let count = count.max(1);
-                self.update_state(cx, |s| {
-                    for _ in 0..count {
-                        s.add_pane(&provider, AddPane { prompt: prompt.clone(), worktree, model: model.clone(), ..Default::default() });
-                    }
-                    let name = s.provider_name(&provider);
-                    let times = if count > 1 { format!("{count}× ") } else { String::new() };
-                    let ws = s.active_workspace_id.clone();
-                    s.log_activity(&ws, format!("Opened {times}{name}"), Some(provider.clone()));
-                });
+                // Thread-first: chats start as threads, shells and terminal agents as panes (`thread_first.rs`).
+                for _ in 0..count.max(1) {
+                    self.open_session(&provider, AddPane { prompt: prompt.clone(), worktree, model: model.clone(), ..Default::default() }, None, window, cx);
+                }
             }
             C::SetModel { target, model } => {
                 let Some(id) = self.resolve_pane(&target, cx) else { return };
@@ -839,20 +844,11 @@ impl Root {
                 }
             }
             C::Split { dir } => {
-                let from = self.resolve_pane(&PaneRef::Focused, cx);
-                let new_id = self.state.update(cx, |s, cx| {
-                    let provider = s.default_provider_id();
-                    let id = s.add_pane(&provider, AddPane { split_from: from.clone(), ..Default::default() });
-                    cx.notify();
-                    id
-                });
-                if from.is_some() {
-                    self.update_state(cx, |s| {
-                        if let Some(w) = s.active_mut() {
-                            w.layout = w.layout.as_ref().map(|l| force_split_dir(l, &new_id, dir));
-                        }
-                    });
-                }
+                // A new session beside the focused tile: from a thread, a new thread next to it.
+                let provider = self.state.read(cx).default_provider_id();
+                let beside = self.focused_tile(cx).map(|tile| super::thread_first::Beside { tile, dir });
+                let ws = self.focused_tile_workspace(cx);
+                self.open_session(&provider, AddPane { workspace_id: ws, ..Default::default() }, beside, window, cx);
             }
             C::Close(target) => {
                 // The shortcut and menus close the focused thread and ask about its worktree;
@@ -890,7 +886,12 @@ impl Root {
             C::Focus(target) => {
                 let Some(id) = self.resolve_pane(&target, cx) else { return };
                 if super::thread_overview::is_thread_tile(&id) {
-                    self.update_state(cx, |s| s.focus_pane(&id));
+                    self.update_state(cx, |s| {
+                        if s.view() != View::Overview {
+                            s.set_view(View::Overview);
+                        }
+                        s.focus_pane(&id);
+                    });
                     self.focused_view = None;
                     return;
                 }
@@ -917,10 +918,9 @@ impl Root {
                     }
                     if pane.archived {
                         s.set_view(View::Archive);
-                    } else if is_no_project {
+                    } else if s.view() != View::Overview {
+                        // Tiles work on the Overview: the start page and Home have none.
                         s.set_view(View::Overview);
-                    } else if s.view() == View::Archive {
-                        s.set_view(View::Workspace);
                     }
                     s.focus_pane(&pane.id);
                 });
@@ -1102,10 +1102,12 @@ impl Root {
                     self.execute(C::WorkspaceSwitch(id), window, cx);
                 }
             }
+            // A project opens on its start page ("What should agents do in …?").
             C::WorkspaceSwitch(id) => {
                 self.update_state(cx, |s| {
                     s.set_active_workspace(&id);
-                    s.set_view(View::Workspace);
+                    s.set_view(View::Start);
+                    s.focused_pane_id = None;
                 });
                 self.focused_view = None;
             }
@@ -1286,23 +1288,18 @@ impl Root {
                 let in_group = self.state.read(cx).group_view().is_some();
                 let next = match target {
                     ViewTarget::Set(v) => v,
-                    ViewTarget::Toggle if cur == View::Overview && !in_group => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Home),
+                    ViewTarget::Toggle if cur == View::Overview && !in_group => self.thread_ui.prev_non_overview.clone().unwrap_or(View::Start),
                     ViewTarget::Toggle => View::Overview,
                 };
                 if next == View::Overview && cur != View::Overview {
                     self.thread_ui.prev_non_overview = Some(cur);
                 }
-                if next == View::Workspace {
-                    // From the welcome screen asked for over panes too.
-                    self.open_workspace_panes(cx);
-                } else {
-                    self.update_state(cx, |s| {
-                        if next == View::Overview {
-                            s.active_group = None;
-                        }
-                        s.set_view(next);
-                    });
-                }
+                self.update_state(cx, |s| {
+                    if next == View::Overview {
+                        s.active_group = None;
+                    }
+                    s.set_view(next);
+                });
             }
             C::RaceResults(race) => self.open_race_results(race, cx),
             C::HandOff { pane, to } => self.continue_in(&pane, &to, cx),
@@ -1553,6 +1550,17 @@ mod tests {
         assert!(BINDINGS.iter().any(|b| b.id == "new-thread" && b.keys == "Mod+N"));
         assert!(BINDINGS.iter().any(|b| b.id == "new-thread-in-this-project" && b.keys == "Mod+Shift+N"));
         assert!(BINDINGS.iter().any(|b| b.id == "overview-of-all-workspaces" && b.keys == "Mod+Shift+O"));
+    }
+
+    #[test]
+    fn renamed_shortcuts_keep_their_ids_so_saved_overrides_still_apply() {
+        for (title, id) in super::KEPT_IDS {
+            let found: Vec<_> = BINDINGS.iter().filter(|b| b.id == *id).collect();
+            assert!(!found.is_empty(), "{id} no longer bound");
+            assert!(found.iter().all(|b| b.title.starts_with(title)), "{id}: {:?}", found.iter().map(|b| &b.title).collect::<Vec<_>>());
+        }
+        let ids: Vec<_> = BINDINGS.iter().map(|b| (b.id.as_str(), b.digit)).collect();
+        assert_eq!(ids.len(), ids.iter().collect::<std::collections::HashSet<_>>().len(), "ids stay unique");
     }
 
     #[test]
