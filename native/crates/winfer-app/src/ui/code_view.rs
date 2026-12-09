@@ -80,8 +80,17 @@ impl Env {
     }
 
     pub(super) fn open(&self, key: &str, default: bool) -> bool {
+        // Debug aid: the `rows` demo shows its turn, group, one thought and one edit open.
+        if cfg!(debug_assertions) && !self.flipped.contains(key) && rows_demo() && (key.starts_with("turn-") || key.starts_with("wg-") || key == "r2" || key == "t2") {
+            return true;
+        }
         default != self.flipped.contains(key)
     }
+}
+
+fn rows_demo() -> bool {
+    static ROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| std::env::var("WINFER_NATIVE_CODE_DEMO").is_ok_and(|v| v == "rows"))
 }
 
 /// A push-to-talk dictation in progress: what the draft was and where the words go.
@@ -433,7 +442,7 @@ pub(super) fn collapse_turns(items: &[Item], rows: Vec<DisplayRow>, busy: bool, 
             continue;
         }
         let turn = format!("turn-{key}");
-        let open = expanded.contains(&turn);
+        let open = expanded.contains(&turn) || (cfg!(debug_assertions) && rows_demo());
         let ms = settled.copied().flatten();
         out.push(DisplayRow::Turn { key: turn, ms, steps: if steps > 0 { steps } else { folded } });
         out.extend(body.into_iter().zip(stays).filter(|(_, stays)| open || *stays).map(|(r, _)| r));
