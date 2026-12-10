@@ -2427,6 +2427,21 @@ impl Render for Root {
                 Ok("browser") => self.execute(Command::SidePanel { panel: SidePanel::Browser, show: true }, window, cx),
                 Ok("side-terminal") => self.execute(Command::SidePanel { panel: SidePanel::Terminal, show: true }, window, cx),
                 Ok("devices") => self.execute(Command::SidePanel { panel: SidePanel::Device, show: true }, window, cx),
+                // Development aid: settings with this search typed; after 2s the first result is picked
+                // (`settings-pick:Default agent`), the pick's time (epoch ms) goes to
+                // `WINFER_NATIVE_PICK_FILE` for screenshots of the flash.
+                Ok(other) if other.starts_with("settings-pick:") => {
+                    let query = other["settings-pick:".len()..].to_string();
+                    self.execute(Command::Settings(Some("general".into())), window, cx);
+                    self.settings_ui_for_dev(query.clone(), window, cx);
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(2000)).await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.pick_first_settings_hit_for_dev(&query, window, cx);
+                        });
+                    })
+                    .detach();
+                }
                 Ok(other) if other.starts_with("settings-search:") => {
                     self.execute(Command::Settings(Some("general".into())), window, cx);
                     self.settings_ui_for_dev(other["settings-search:".len()..].to_string(), window, cx);

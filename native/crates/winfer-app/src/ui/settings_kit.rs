@@ -22,6 +22,104 @@ const ROW_GAP: Pixels = px(20.0);
 /// Where the "changed" dot sits, left of the row in the page's gutter.
 const CHANGED_DOT_X: Pixels = px(-14.0);
 
+/// Search-result flash (mockup `.row.flash`): how long the tint holds, and when it is gone.
+pub(super) const FLASH_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
+pub(super) const FLASH_END: std::time::Duration = std::time::Duration::from_millis(1400);
+
+/// A row (or section title) the settings search can jump to: the page's rows are looked up by their
+/// label, lower case. [`begin_frame`] runs before each frame of the page, [`anchor`] marks the
+/// rows (their bounds, and the tint of the one that flashes).
+#[derive(Default)]
+struct Anchors {
+    /// Frames of the settings page drawn so far.
+    frame: u64,
+    /// Where the anchors were laid out, in page order: (key, frame, bounds).
+    found: Vec<(String, u64, Bounds<Pixels>)>,
+    /// The anchor that flashes now and its tint; `claimed` once a row took it this frame.
+    flash: Option<(String, Hsla)>,
+    claimed: bool,
+}
+
+thread_local! {
+    static ANCHORS: std::cell::RefCell<Anchors> = std::cell::RefCell::new(Anchors::default());
+}
+
+/// The anchor of a row or section: its label without case or outer spaces.
+pub(super) fn anchor_key(label: &str) -> String {
+    label.trim().to_lowercase()
+}
+
+/// Whether the row `row` is the one a search result `hit` points at: the same label, or one is the
+/// other's start up to a word (the index says "Full compact at", the row "Full compact"). Both are
+/// anchor keys.
+pub(super) fn anchor_matches(row: &str, hit: &str) -> bool {
+    let word_prefix = |long: &str, short: &str| long.strip_prefix(short).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    !row.is_empty() && (word_prefix(hit, row) || word_prefix(row, hit))
+}
+
+/// Starts a frame of the page: forgets last frame's bounds, sets the tint (key, colour) to show.
+pub(super) fn begin_frame(flash: Option<(String, Hsla)>) {
+    ANCHORS.with(|a| {
+        let mut a = a.borrow_mut();
+        a.frame += 1;
+        a.found.clear();
+        a.flash = flash;
+        a.claimed = false;
+    });
+}
+
+/// Frames drawn so far (what [`take_anchor`] compares against).
+pub(super) fn frame_count() -> u64 {
+    ANCHORS.with(|a| a.borrow().frame)
+}
+
+/// Where the first row for the search result `hit` was laid out in the last frame, if that frame is
+/// after `after`.
+pub(super) fn take_anchor(hit: &str, after: u64) -> Option<Bounds<Pixels>> {
+    ANCHORS.with(|a| a.borrow().found.iter().find(|f| f.1 > after && anchor_matches(&f.0, hit)).map(|f| f.2))
+}
+
+/// Records `bounds` for the row `key`.
+fn record_anchor(key: &str, bounds: Bounds<Pixels>) {
+    ANCHORS.with(|a| {
+        let mut a = a.borrow_mut();
+        let frame = a.frame;
+        a.found.push((key.to_string(), frame, bounds));
+    });
+}
+
+/// Puts the anchor `label` on `el` (a `relative` box): records where it is and, while it flashes,
+/// tints it softly behind its content, a little wider than the box.
+fn anchor(el: Div, label: &str) -> Div {
+    let key = anchor_key(label);
+    let tint = ANCHORS.with(|a| {
+        let mut a = a.borrow_mut();
+        match (&a.flash, a.claimed) {
+            (Some((hit, color)), false) if anchor_matches(&key, hit) => {
+                let color = *color;
+                a.claimed = true;
+                Some(color)
+            }
+            _ => None,
+        }
+    });
+    el.child(canvas(move |bounds, _, _| record_anchor(&key, bounds), |_, _, _, _| {}).absolute().size_full())
+        .children(tint.map(|color| div().absolute().top_0().bottom_0().left(px(-8.0)).right(px(-8.0)).rounded(R_MD).bg(color)))
+}
+
+/// The tint of a search-result flash `elapsed` after it started, as a share of the full tint:
+/// full for [`FLASH_HOLD`], then easing out to nothing at [`FLASH_END`].
+pub(super) fn flash_level(elapsed: std::time::Duration) -> f32 {
+    if elapsed <= FLASH_HOLD {
+        return 1.0;
+    }
+    if elapsed >= FLASH_END {
+        return 0.0;
+    }
+    let t = (elapsed - FLASH_HOLD).as_secs_f32() / (FLASH_END - FLASH_HOLD).as_secs_f32();
+    (1.0 - t) * (1.0 - t)
+}
+
 /// One tab of a page: its id (what [`Root::page_tab`] returns), label, icon and an optional dot or
 /// count after the label.
 pub(super) struct PageTab {
@@ -464,7 +562,7 @@ impl IntoElement for Sect {
     fn into_element(self) -> Div {
         let Sect { c, lead, title, hint, marks, right, body } = self;
         div().flex().flex_col().mt(SECTION_GAP).min_w_0()
-            .child(section_head_lead(c, lead, &title, hint.as_deref(), marks, right))
+            .child(anchor(div().relative(), &title).child(section_head_lead(c, lead, &title, hint.as_deref(), marks, right)))
             .child(div().mt(TITLE_GAP).flex().flex_col().gap(px(12.0)).min_w_0().children(body))
     }
 }
@@ -547,6 +645,7 @@ impl IntoElement for SRow {
 
     fn into_element(self) -> Div {
         let SRow { c, label, badges, desc, hint, control, reset, why, disabled, full } = self;
+        let anchor_label = label.clone();
         let changed = reset.is_some();
         let dim = |d: Div| if disabled { d.opacity(0.42) } else { d };
         let text = div().flex_1().min_w_0().flex().flex_col()
@@ -557,7 +656,7 @@ impl IntoElement for SRow {
         let ctl = (control.is_some() || reset.is_some()).then(|| {
             dim(div().flex_shrink_0().flex().items_center().justify_end().gap(SP_4).children(reset).children(control)).when(disabled, |d| d.occlude())
         });
-        div().relative().flex().flex_col().justify_center().min_h(ROW_H).py(px(7.0))
+        anchor(div().relative().flex().flex_col().justify_center().min_h(ROW_H).py(px(7.0)), &anchor_label)
             .child(div().flex().items_center().gap(ROW_GAP).child(text).children(ctl))
             .children(full.map(|f| div().mt(SP_6).child(f)))
             .when(changed, |d| d.child(div().absolute().left(CHANGED_DOT_X).top(px(20.0)).size(px(6.0)).rounded_full().bg(c.accent)))

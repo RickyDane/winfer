@@ -2,7 +2,7 @@
 
 use crate::theme::{H_BTN, ICON, ICON_SM, ICON_XS, R_LG, R_SM, SP_1, SP_7, alpha, SP_2, SP_3, SP_4, SP_5, SP_6, T_LG, T_MD, T_SM, T_XL, T_XS};
 use super::commands::{BINDINGS, Binding, chord_for, event_chord, format_chord};
-use super::settings_kit::{CONTENT_MAX_W, card_grid, grid_cols, kbd_key, page_col, rows, sect, seg_item, seg_track, srow, switch};
+use super::settings_kit::{CONTENT_MAX_W, anchor_key, begin_frame, card_grid, flash_level, frame_count, take_anchor, grid_cols, kbd_key, page_col, rows, sect, seg_item, seg_track, srow, switch};
 use super::*;
 use crate::model::{
     BROWSER_QUALITY_STEP, BROWSER_SETTINGS_GROUP, MAX_BROWSER_QUALITY, MIN_BROWSER_QUALITY,
@@ -239,6 +239,47 @@ struct Hit {
     is_page: bool,
 }
 
+/// The row a picked search result points at: its anchor key (see `settings_kit::anchor_key`), or
+/// None for a page (picking it just opens the page).
+fn hit_anchor(label: &str, is_page: bool) -> Option<String> {
+    (!is_page).then(|| anchor_key(label))
+}
+
+/// The flash of a picked search result's row (mockup `.row.flash`): the row is scrolled to the
+/// middle of the page once it has laid out, then tinted and faded out.
+struct Flash {
+    /// The row's anchor key.
+    key: String,
+    started: std::time::Instant,
+    /// Frames of the page drawn when it was picked: the row's bounds count only after that.
+    after_frame: u64,
+    /// Still to scroll to the row.
+    scroll: bool,
+}
+
+impl Flash {
+    fn new(key: String, now: std::time::Instant, after_frame: u64) -> Self {
+        Self { key, started: now, after_frame, scroll: true }
+    }
+
+    /// The tint's share (1 → 0) at `now`.
+    fn level(&self, now: std::time::Instant) -> f32 {
+        flash_level(now.saturating_duration_since(self.started))
+    }
+
+    fn done(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.started) >= super::settings_kit::FLASH_END
+    }
+}
+
+/// How far to move the page's offset so that a row at `row` is centred in `view` (both in window
+/// coordinates, `offset` the scroll offset now, `max` how far the page scrolls): the page's new
+/// offset, never past its ends.
+fn centred_offset(view: Bounds<Pixels>, row: Bounds<Pixels>, offset: Pixels, max: Pixels) -> Pixels {
+    let shift = row.center().y - view.center().y;
+    (offset - shift).clamp(-max, px(0.0))
+}
+
 /// The search results grouped by page (the popover's "Category › Page" headings): pages in the order
 /// of their best hit, each page's own hit first.
 fn search_groups(query: &str) -> Vec<(&'static str, Vec<Hit>)> {
@@ -313,6 +354,8 @@ pub struct SettingsUi {
     scrolled: bool,
     /// ⌘ is held: the category tabs show their shortcuts.
     cmd_held: bool,
+    /// The row of the picked search result, flashing.
+    flash: Option<Flash>,
 }
 
 pub(super) fn row(c: Colors, label: impl Into<SharedString>, hint: Option<String>, control: impl IntoElement) -> Div {
@@ -402,6 +445,7 @@ impl Root {
             content_w: CONTENT_MAX_W - 64.0,
             scrolled: false,
             cmd_held: false,
+            flash: None,
         });
         cx.spawn(async move |this, cx| {
             let list = tauri::async_runtime::spawn(async { serde_json::to_value(editors::editors_list().await).unwrap_or_default() }).await.unwrap_or_default();
@@ -871,6 +915,7 @@ impl Root {
             ui.content_w = w.min(CONTENT_MAX_W) - 2.0 * pad;
             (ui.search.clone(), ui.page_scroll.clone(), ui.search_sel, ui.search_open, ui.scrolled, ui.cmd_held)
         };
+        self.settings_flash_frame(c, &scroll, window);
         let query = search.read(cx).value().trim().to_string();
         let groups = if open { search_groups(&query) } else { Vec::new() };
         let popover_open = open && !query.is_empty();
@@ -1122,7 +1167,7 @@ impl Root {
                 let i = n;
                 n += 1;
                 let on = i == sel;
-                let (pid, plabel) = (hit.page, hit.label);
+                let (pid, plabel, is_page) = (hit.page, hit.label, hit.is_page);
                 let sub = hit.words;
                 list = list.child(
                     div().id(SharedString::from(format!("settings-hit-{i}"))).flex().items_center().gap(SP_5).px(SP_4).py(px(7.0)).rounded(px(7.0)).cursor_pointer().min_w_0()
@@ -1135,7 +1180,7 @@ impl Root {
                         }))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.open_settings_hit(pid, plabel, window, cx);
+                            this.open_settings_hit(pid, plabel, is_page, window, cx);
                         }))
                         .child(Icon::new(if hit.is_page { page_icon } else { IconName::ChevronRight }).size(if hit.is_page { ICON } else { ICON_SM }).flex_shrink_0().text_color(if on { c.fg } else { c.subtle }))
                         .child(div().flex_1().min_w_0().flex().flex_col()
@@ -1162,10 +1207,15 @@ impl Root {
                 .when(total > 0, |d| d.child(format!("{total} result{}", if total == 1 { "" } else { "s" }))))
     }
 
-    /// Opens a search result: its page, the tab that holds it, and clears the search.
-    fn open_settings_hit(&mut self, page: &'static str, label: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens a search result: its page, the tab that holds it, and clears the search. Its row then
+    /// scrolls to the middle of the page and flashes.
+    fn open_settings_hit(&mut self, page: &'static str, label: &'static str, is_page: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_page(page, window, cx);
         self.open_tab_for_hit(page, label);
+        let flash = hit_anchor(label, is_page).map(|key| Flash::new(key, std::time::Instant::now(), frame_count()));
+        if let Some(s) = self.settings.as_mut() {
+            s.flash = flash;
+        }
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1224,8 +1274,8 @@ impl Root {
             }
             "enter" => {
                 if let Some(hit) = hits.get(self.settings.as_ref().map_or(0, |s| s.search_sel)) {
-                    let (page, label) = (hit.page, hit.label);
-                    self.open_settings_hit(page, label, window, cx);
+                    let (page, label, is_page) = (hit.page, hit.label, hit.is_page);
+                    self.open_settings_hit(page, label, is_page, window, cx);
                 }
                 true
             }
@@ -1240,6 +1290,42 @@ impl Root {
             }
             _ => false,
         }
+    }
+
+    /// Before each frame of the settings page: scrolls the picked result's row to the middle once it
+    /// has laid out, and gives the rows this frame's tint. Asks for another frame only while the
+    /// flash runs (none once it has faded).
+    fn settings_flash_frame(&mut self, c: Colors, scroll: &ScrollHandle, window: &mut Window) {
+        let now = std::time::Instant::now();
+        let mut tint = None;
+        if let Some(s) = self.settings.as_mut() {
+            if s.flash.as_ref().is_some_and(|f| f.done(now)) {
+                s.flash = None;
+            }
+            if let Some(f) = s.flash.as_mut() {
+                if f.scroll {
+                    if let Some(row) = take_anchor(&f.key, f.after_frame) {
+                        f.scroll = false;
+                        let y = centred_offset(scroll.bounds(), row, scroll.offset().y, scroll.max_offset().y);
+                        scroll.set_offset(point(px(0.0), y));
+                    }
+                }
+                tint = Some((f.key.clone(), alpha(c.accent_soft, f.level(now))));
+                window.request_animation_frame();
+            }
+        }
+        begin_frame(tint);
+    }
+
+    /// Development aid: picks the first search result for `query`, as a click on it would.
+    #[cfg(debug_assertions)]
+    pub(super) fn pick_first_settings_hit_for_dev(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = search_groups(query).into_iter().flat_map(|g| g.1).next() else { return };
+        if let Ok(path) = std::env::var("WINFER_NATIVE_PICK_FILE") {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let _ = std::fs::write(path, ms.to_string());
+        }
+        self.open_settings_hit(hit.page, hit.label, hit.is_page, window, cx);
     }
 
     /// Development aid: open settings with this search typed in.
@@ -1323,6 +1409,7 @@ impl Root {
             s.open_select = None;
             s.search_open = false;
             s.scrolled = false;
+            s.flash = None;
             s.search.update(cx, |i, cx| i.set_value("", window, cx));
         }
         self.update_state(cx, |s| s.settings_page = page.to_string());
@@ -1517,5 +1604,130 @@ mod settings_search_tests {
         assert_eq!(ids, vec!["winfer", "claude", "codex", "agy", "shell"]);
         assert_eq!(state.providers[0].name, "WinferCode");
         assert_eq!(state.default_provider_id(), "winfer");
+    }
+}
+
+/// The search-result flash: which row a hit points at, where it scrolls and how the tint runs.
+#[cfg(test)]
+mod settings_flash_tests {
+    use super::{Flash, centred_offset, hit_anchor, search_groups};
+    use super::super::settings_kit::{FLASH_END, FLASH_HOLD, anchor_key, anchor_matches, flash_level};
+    use gpui_kit::{Bounds, point, px, size};
+    use std::time::{Duration, Instant};
+
+    /// Where a page's rows are written: the source of the page (the file its `page_*` lives in).
+    fn page_source(page: &str) -> &'static str {
+        match page {
+            "general" | "theme" | "browser" => include_str!("settings.rs"),
+            "agents" => include_str!("settings_agents.rs"),
+            "winfer-code" => include_str!("settings_code.rs"),
+            "voice" | "home" | "ai" => include_str!("settings_more.rs"),
+            "data" | "diagnostics" => include_str!("settings_system.rs"),
+            "jarvis" => include_str!("settings_jarvis.rs"),
+            "connect" => include_str!("settings_connect.rs"),
+            other => panic!("no source for page {other}"),
+        }
+    }
+
+    /// The string literals of a page's code (its rows' labels among them).
+    fn quoted_labels(source: &str) -> Vec<&str> {
+        source.split('"').skip(1).step_by(2).collect()
+    }
+
+    /// Every search result of these pages resolves to a row anchor, and the row (its label) is on
+    /// that page's code. Tabbed pages: the result's tab is the one the label is looked up on.
+    #[test]
+    fn search_hits_resolve_to_a_row_of_their_page() {
+        let cases: [(&str, &str, &str); 14] = [
+            ("general", "Code editor", "Code editor"),
+            ("general", "Keyboard shortcuts", "Keyboard shortcuts"),
+            ("theme", "Light or dark", "Light or dark"),
+            ("voice", "Microphone", "Microphone"),
+            ("voice", "Wake phrase", "Wake phrase"),
+            ("agents", "Default agent", "panes"),
+            ("agents", "Instructions for every agent", "prompt"),
+            ("agents", "Run tests when an agent finishes", "review"),
+            ("winfer-code", "Permission mode", "Permissions"),
+            ("winfer-code", "Full compact at", "Efficiency"),
+            ("winfer-code", "Endpoint URL", "Local"),
+            ("data", "Include secrets", "export"),
+            ("diagnostics", "Verbose logging", "logs"),
+            ("diagnostics", "Latest crash", "crashes"),
+        ];
+        for (page, label, tab) in cases {
+            let hit = search_groups(label).into_iter().flat_map(|g| g.1).find(|h| h.page == page && h.label == label).unwrap_or_else(|| panic!("{page} / {label} is a search result"));
+            let key = hit_anchor(hit.label, hit.is_page).unwrap_or_else(|| panic!("{page} / {label} has an anchor"));
+            assert_eq!(key, anchor_key(label));
+            assert!(quoted_labels(page_source(page)).iter().any(|row| anchor_matches(&anchor_key(row), &key)), "{page} / {label}: no such row on the page");
+            let found_tab = match page {
+                "agents" => super::super::settings_agents::tab_for_label(label).to_string(),
+                "winfer-code" => format!("{:?}", super::super::settings_code::tab_for_label(label)),
+                "data" => (if label.starts_with("Import") { "import" } else { "export" }).to_string(),
+                "diagnostics" => (if label == "Latest crash" { "crashes" } else { "logs" }).to_string(),
+                _ => tab.to_string(),
+            };
+            assert_eq!(found_tab, tab, "{page} / {label}");
+        }
+    }
+
+    /// A page result opens its page and flashes nothing; anchors ignore case and outer spaces.
+    #[test]
+    fn a_row_matches_its_result_by_label_or_the_labels_start() {
+        assert!(anchor_matches("full compact", "full compact at"));
+        assert!(anchor_matches("default agent", "default agent"));
+        assert!(anchor_matches("logs", "logs"));
+        assert!(!anchor_matches("full", "fullscreen"));
+        assert!(!anchor_matches("model", "reasoning effort"));
+        assert!(!anchor_matches("", "model"));
+    }
+
+    #[test]
+    fn page_results_have_no_row() {
+        assert_eq!(hit_anchor("Voice", true), None);
+        assert_eq!(hit_anchor("Voice", false).as_deref(), Some("voice"));
+        assert_eq!(anchor_key("  Default Agent "), "default agent");
+    }
+
+    #[test]
+    fn the_tint_holds_then_fades_out() {
+        assert_eq!(flash_level(Duration::ZERO), 1.0);
+        assert_eq!(flash_level(FLASH_HOLD), 1.0);
+        let (a, b) = (flash_level(FLASH_HOLD + Duration::from_millis(250)), flash_level(FLASH_HOLD + Duration::from_millis(700)));
+        assert!(1.0 > a && a > b && b > 0.0, "{a} {b}");
+        assert_eq!(flash_level(FLASH_END), 0.0);
+        assert_eq!(flash_level(FLASH_END + Duration::from_secs(5)), 0.0);
+        assert!(FLASH_END <= Duration::from_millis(1600));
+    }
+
+    #[test]
+    fn a_flash_starts_on_pick_restarts_on_another_and_ends() {
+        let t0 = Instant::now();
+        let first = Flash::new("default agent".into(), t0, 7);
+        assert!(first.scroll && first.level(t0) == 1.0 && !first.done(t0));
+        let mid = t0 + FLASH_HOLD + Duration::from_millis(300);
+        assert!(first.level(mid) > 0.0 && first.level(mid) < 1.0 && !first.done(mid));
+        // Picking another result replaces it: the new row starts at full tint again.
+        let second = Flash::new("system prompt".into(), mid, 9);
+        assert_ne!(first.key, second.key);
+        assert_eq!(second.level(mid), 1.0);
+        assert!(second.scroll && second.after_frame == 9);
+        // The first one would be over by now, the second is not.
+        let later = t0 + FLASH_END + Duration::from_millis(10);
+        assert!(first.done(later) && first.level(later) == 0.0);
+        assert!(!second.done(later) && second.level(later) > 0.0);
+        assert!(second.done(mid + FLASH_END));
+    }
+
+    #[test]
+    fn the_row_is_centred_in_the_page_and_never_past_its_ends() {
+        let view = Bounds::new(point(px(0.0), px(100.0)), size(px(800.0), px(400.0)));
+        let row_at = |top: f32| Bounds::new(point(px(0.0), px(top)), size(px(800.0), px(40.0)));
+        // A row 600px down (centre 620) moves to the view's centre (300): scroll by 320 more.
+        assert_eq!(centred_offset(view, row_at(600.0), px(0.0), px(2000.0)), px(-320.0));
+        // Already scrolled by 100: the same row sits where it sits, shift is relative.
+        assert_eq!(centred_offset(view, row_at(500.0), px(-100.0), px(2000.0)), px(-320.0));
+        // Near the top it can't scroll past the start, near the bottom not past the end.
+        assert_eq!(centred_offset(view, row_at(150.0), px(0.0), px(2000.0)), px(0.0));
+        assert_eq!(centred_offset(view, row_at(2000.0), px(0.0), px(500.0)), px(-500.0));
     }
 }
