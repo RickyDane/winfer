@@ -145,6 +145,8 @@ export const MODES: { id: "m-ask" | "m-edit" | "m-plan" | "m-yolo"; label: strin
 ];
 export function modeOf(mode: string | undefined, yolo?: boolean): (typeof MODES)[number] {
   const m = (mode ?? "").toLowerCase();
+  // "Auto-edit" edits without asking but still asks before commands.
+  if (!yolo && /auto-?edit|accept/.test(m)) return MODES[1];
   if (yolo || /yolo|auto|bypass|full/.test(m)) return MODES[3];
   if (/plan/.test(m)) return MODES[2];
   if (/edit|accept/.test(m)) return MODES[1];
