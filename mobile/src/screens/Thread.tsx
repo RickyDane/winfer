@@ -802,7 +802,18 @@ export function Thread({ client, paneId, paneOverride, title, sub, subs = [], ba
           Waiting for approval
         </div>
       )}
-      {qv && (
+      {form && form.offset + form.questions.length > 1 && (
+        <div className="qwait">
+          <i />
+          Waiting for your answers…
+          {form.offset > 0 && (
+            <span style={{ color: "var(--subtle)", fontSize: 12.5 }}>
+              {form.offset} of {form.offset + form.questions.length} answered
+            </span>
+          )}
+        </div>
+      )}
+      {qv && !(form && form.offset + form.questions.length > 1) && (
         <div className="qwait">
           <i />
           Waiting for your answer{qv.total ? "s" : ""}…
