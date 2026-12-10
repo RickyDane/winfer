@@ -1310,7 +1310,7 @@ impl Root {
                         scroll.set_offset(point(px(0.0), y));
                     }
                 }
-                tint = Some((f.key.clone(), alpha(c.accent_soft, f.level(now))));
+                tint = Some((f.key.clone(), alpha(flash_tint(&c), f.level(now))));
                 window.request_animation_frame();
             }
         }
@@ -1729,5 +1729,31 @@ mod settings_flash_tests {
         // Near the top it can't scroll past the start, near the bottom not past the end.
         assert_eq!(centred_offset(view, row_at(150.0), px(0.0), px(2000.0)), px(0.0));
         assert_eq!(centred_offset(view, row_at(2000.0), px(0.0), px(500.0)), px(-500.0));
+    }
+}
+
+
+/// The search flash's tint: the soft accent in coloured themes, a neutral
+/// foreground wash when the accent is grey (the default dark theme), where the
+/// accent tint would barely show.
+fn flash_tint(c: &Colors) -> Hsla {
+    if c.accent.s < 0.18 { alpha(c.fg, 0.09) } else { c.accent_soft }
+}
+
+#[cfg(test)]
+mod flash_tint_tests {
+    use super::flash_tint;
+    use gpui_kit::hsla;
+    #[test]
+    fn grey_accent_uses_a_neutral_tint_and_coloured_accent_its_own() {
+        let mut c = crate::theme::colors("dark");
+        c.accent = hsla(0.0, 0.0, 0.7, 1.0);
+        c.fg = hsla(0.0, 0.0, 0.95, 1.0);
+        let t = flash_tint(&c);
+        assert_eq!(t.s, 0.0);
+        assert!((t.a - 0.09).abs() < 1e-4);
+        c.accent = hsla(0.72, 0.6, 0.6, 1.0);
+        c.accent_soft = hsla(0.72, 0.6, 0.6, 0.12);
+        assert_eq!(flash_tint(&c), c.accent_soft);
     }
 }
