@@ -345,12 +345,20 @@ impl Root {
         {
             let main = self.overview_main_pane_id_readonly(&task, cx);
             let tiled = |p: &str| self.state.read(cx).pane(p).is_some_and(|p| !p.headless);
-            let target = match sub {
-                Some(p) if main.as_deref() != Some(p) => Some(p.to_string()).filter(|p| tiled(p)),
-                _ => main.filter(|_| task.mode == TaskMode::Light),
+            let main = main.filter(|_| task.mode == TaskMode::Light);
+            // A sub-agent tiled on its own (opened as a pane, popped out) is focused itself; a
+            // headless one is drilled into inside its thread's tile, as on the Overview.
+            let (target, drill) = match sub {
+                Some(p) if main.as_deref() != Some(p) && tiled(p) => (Some(p.to_string()), None),
+                Some(p) if main.as_deref() != Some(p) => (main, Some(p.to_string())),
+                _ => (main, None),
             };
             if let Some(p) = target.filter(|p| self.shows_in_project(p, cx)) {
                 self.show_pane_in_project(&p, cx);
+                match drill {
+                    Some(sub) => self.drill_overview_sub_thread(task_id, &sub, cx),
+                    None => self.exit_overview_sub_thread(task_id, cx),
+                }
                 return;
             }
         }

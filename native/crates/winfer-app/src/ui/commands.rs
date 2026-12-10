@@ -1026,8 +1026,8 @@ impl Root {
             }
             C::Interrupt(target) => {
                 if let Some(id) = self.resolve_pane(&target, cx) {
-                    if let Some(task_id) = super::thread_overview::parse_thread_tile_id(&id) {
-                        self.interrupt_overview_thread_tile(task_id, cx);
+                    if let Some(task_id) = self.focused_thread_tile(&id, cx) {
+                        self.interrupt_overview_thread_tile(&task_id, cx);
                     } else {
                         let _ = self.interrupt_pane(&id, cx);
                     }
@@ -1413,8 +1413,8 @@ impl Root {
                         }),
                 },
                 _ => s.focused_pane_id.as_deref().and_then(|id| {
-                    super::thread_overview::parse_thread_tile_id(id)
-                        .and_then(|tid| self.overview_tile_code_model(tid, cx))
+                    self.focused_thread_tile(id, cx)
+                        .and_then(|tid| self.overview_tile_code_model(&tid, cx))
                         .or_else(|| self.code_models.get(id).cloned())
                 }),
             };

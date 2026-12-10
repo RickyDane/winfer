@@ -444,7 +444,14 @@ fn arrangement(s: &AppState, narrow: bool) -> Option<LayoutNode> {
 /// layout, else in the Overview's. The full Overview layout is edited even while the project
 /// filter hides some tiles, so they keep their places.
 fn edit_arrangement(s: &mut AppState, narrow: bool, f: impl FnOnce(&LayoutNode) -> LayoutNode) {
-    if let Some(g) = s.group_view() {
+    if s.view() == View::Workspace {
+        // The project tab: the project's own pane layout.
+        if let Some(w) = s.active_mut()
+            && let Some(tree) = w.layout.as_ref()
+        {
+            w.layout = Some(f(tree));
+        }
+    } else if let Some(g) = s.group_view() {
         let Some(tree) = g.layout(narrow) else { return };
         let id = g.id.clone();
         s.thread_groups.set_layout(&id, f(&tree));
@@ -1458,8 +1465,8 @@ impl Root {
         // Not a pane: Home's chats focus their own composer; thread tiles in Overview focus
         // their active CodeView composer or TerminalView.
         if let Some(id) = focused.filter(|id| !crate::voice::is_orchestrator(id)) {
-            if let Some(task_id) = thread_overview::parse_thread_tile_id(&id) {
-                self.focus_overview_thread_tile(task_id, window, cx);
+            if let Some(task_id) = self.focused_thread_tile(&id, cx) {
+                self.focus_overview_thread_tile(&task_id, window, cx);
                 return;
             }
             let provider = self.state.read(cx).pane(&id).map(|p| p.provider.clone()).unwrap_or_default();
@@ -1963,17 +1970,29 @@ impl Root {
             _ if self.state.read(cx).view() == View::Overview && self.state.read(cx).group_view().is_none() && self.thread_ui.overview_only.is_some() => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut Vec::new()),
             _ => place(&tree, bounds, &mut Vec::new(), &mut rects, &mut gutters),
         }
+        // The project tab keeps the project's own pane layout, but a thread's own agent pane shows
+        // as its thread's tile (the Overview's) in the pane's place, under the pane's id so
+        // splits, drag and drop, resize, zoom and ⌘1-9 keep working on the project's layout.
+        let thread_leaves: std::collections::HashMap<String, String> =
+            rects.iter().filter_map(|r| self.project_thread_tile(&r.id, cx).map(|t| (r.id.clone(), t))).collect();
         let pane_tile_ids: std::collections::HashSet<String> = rects
             .iter()
-            .filter(|r| !thread_overview::is_thread_tile(&r.id))
+            .filter(|r| !thread_overview::is_thread_tile(&r.id) && !thread_leaves.contains_key(&r.id))
             .map(|r| r.id.clone())
             .collect();
         for rect in rects {
             let index = order.iter().position(|id| *id == rect.id).unwrap_or(0) + 1;
+            let zoomed_here = zoomed.as_ref() == Some(&rect.id);
             if let Some(task_id) = thread_overview::parse_thread_tile_id(&rect.id) {
-                if let Some(element) = self.render_thread_tile(&rect.id, task_id, threads, &pane_tile_ids, index, zoomed.as_ref() == Some(&rect.id), rect.bounds, origin, c, window, cx) {
+                if let Some(element) = self.render_thread_tile(&rect.id, task_id, threads, &pane_tile_ids, index, zoomed_here, rect.bounds, origin, c, window, cx) {
                     area = area.child(element);
                 }
+                continue;
+            }
+            if let Some(task_id) = thread_leaves.get(&rect.id)
+                && let Some(element) = self.render_thread_tile(&rect.id, task_id, threads, &pane_tile_ids, index, zoomed_here, rect.bounds, origin, c, window, cx)
+            {
+                area = area.child(element);
                 continue;
             }
             let Some(pane) = self.state.read(cx).pane(&rect.id).cloned() else { continue };
@@ -2743,6 +2762,20 @@ mod arrangement_tests {
         // Resizing in the group keeps to the group too.
         edit_arrangement(&mut s, false, |l| layout::set_sizes_at(l, &[], &[0.7, 0.3]));
         assert!(matches!(s.group_view().unwrap().layout(false), Some(LayoutNode::Split { sizes, .. }) if sizes == vec![0.7, 0.3]));
+        assert_eq!(s.overview.layout, overview);
+    }
+
+    #[test]
+    fn a_drop_in_the_project_tab_arranges_the_projects_panes_and_leaves_the_overview_alone() {
+        let mut s = state(&["thread:a"]);
+        let overview = s.overview.layout.clone();
+        let a = s.add_pane("shell", crate::model::AddPane::default());
+        let b = s.add_pane("shell", crate::model::AddPane::default());
+        s.set_view(crate::model::View::Workspace);
+        edit_arrangement(&mut s, false, |l| layout::move_pane(l, &b, &a, DropSide::Bottom));
+        let tree = s.active().and_then(|w| w.layout.clone()).unwrap();
+        assert!(matches!(tree, LayoutNode::Split { dir: SplitDir::Col, .. }), "{tree:?}");
+        assert_eq!(leaves(&tree), vec![a, b]);
         assert_eq!(s.overview.layout, overview);
     }
 

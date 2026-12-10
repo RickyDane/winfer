@@ -152,6 +152,28 @@ pub fn overview_tile_ids(state: &AppState, tasks: &[HomeTask], threads: &ThreadL
     out
 }
 
+/// What a leaf of a project's own pane layout shows as in the project tab: the thread (task id)
+/// whose own agent the pane is, drawn as that thread's tile (the one the Overview draws, in the
+/// pane's place in the project's layout), or None to keep the plain pane.
+/// - A thread's own agent (a Light thread's first open agent, a remote thread's mirror) -> its thread.
+/// - Shells and direct agents of no thread -> plain panes.
+/// - A thread's other agents tiled in the project (sub-threads opened as panes, or popped out)
+///   -> plain panes, as the Overview shows popped-out ones; by default sub-agents run headless
+///   and show inside their thread's tile, never as their own tile.
+/// - A Fork thread has no own pane (its orchestrator is headless), so it never claims a leaf.
+pub fn project_leaf_thread<'a>(state: &AppState, tasks: &'a [HomeTask], pane_id: &str) -> Option<&'a str> {
+    let pane = state.pane(pane_id).filter(|p| !p.archived)?;
+    let remote = pane.remote.as_ref().map(|r| (r.peer.as_str(), r.pane.as_str()));
+    let tid = home_nav::owning_task(tasks, pane_id, remote)?;
+    let task = tasks.iter().find(|t| t.id == tid)?;
+    let own = match task.mode {
+        TaskMode::Light => task.panes.iter().find(|p| state.pane(p).is_some_and(|p| !p.archived)).is_some_and(|p| p == pane_id),
+        TaskMode::Remote => remote.is_some_and(|(peer, there)| task.machine.as_deref() == Some(peer) && task.remote_pane.as_deref() == Some(there)),
+        TaskMode::Fork => false,
+    };
+    own.then_some(tid)
+}
+
 /// Sums cached diff stats across unique worktree paths so shared worktrees aren't double-counted.
 #[cfg(test)]
 pub fn aggregate_diff_stats<'a>(paths: impl IntoIterator<Item = &'a str>, cache: &HashMap<String, DiffStats>) -> Option<DiffStats> {
@@ -444,10 +466,34 @@ impl Root {
         }
     }
 
+    /// The thread a leaf of the project tab shows as (see [`project_leaf_thread`]); None outside
+    /// the project tab, where thread tiles have their own `"thread:<id>"` ids.
+    pub(super) fn project_thread_tile(&self, pane_id: &str, cx: &App) -> Option<String> {
+        let s = self.state.read(cx);
+        if s.view() != View::Workspace {
+            return None;
+        }
+        project_leaf_thread(s, &self.home.tasks, pane_id).map(str::to_string)
+    }
+
+    /// The thread a focused tile id stands for: a `"thread:<id>"` tile, or in the project tab a
+    /// thread's own agent pane drawn as its thread.
+    pub(super) fn focused_thread_tile(&self, tile_id: &str, cx: &App) -> Option<String> {
+        parse_thread_tile_id(tile_id).map(str::to_string).or_else(|| self.project_thread_tile(tile_id, cx))
+    }
+
+    /// The tile id a thread's tile has in the current view: its own agent's pane in the project
+    /// tab (the leaf it takes the place of), else `"thread:<id>"`.
+    fn thread_tile_leaf(&self, task_id: &str, cx: &App) -> String {
+        let main = self.task(task_id).and_then(|t| self.overview_main_pane_id_readonly(t, cx));
+        main.filter(|p| self.project_thread_tile(p, cx).as_deref() == Some(task_id))
+            .unwrap_or_else(|| thread_tile_id(task_id))
+    }
+
     /// Drills into a sub-thread inside an Overview tile without leaving Overview.
     pub(super) fn drill_overview_sub_thread(&mut self, task_id: &str, pane_id: &str, cx: &mut Context<Self>) {
         self.thread_ui.tile_drill.insert(task_id.to_string(), pane_id.to_string());
-        let tile_id = thread_tile_id(task_id);
+        let tile_id = self.thread_tile_leaf(task_id, cx);
         self.update_state(cx, |s| {
             if s.focused_pane_id.as_deref() != Some(tile_id.as_str()) {
                 s.focus_pane(&tile_id);
@@ -620,13 +666,13 @@ impl Root {
                         view.update(cx, |v, cx| v.focus_composer(window, cx));
                     }
                 } else {
-                    let dual = self
-                        .state
-                        .read(cx)
-                        .overview
-                        .layout
-                        .as_ref()
-                        .is_some_and(|l| leaves(l).iter().any(|id| id == &pid));
+                    // Also tiled on its own (popped out): that tile owns the terminal. In the
+                    // project tab the thread's own pane is the thread tile's leaf, not a second tile.
+                    let dual = {
+                        let s = self.state.read(cx);
+                        let tree = if s.view() == View::Workspace { s.active().and_then(|w| w.layout.as_ref()) } else { s.overview.layout.as_ref() };
+                        tree.is_some_and(|l| leaves(l).iter().any(|id| id == &pid))
+                    } && self.project_thread_tile(&pid, cx).is_none();
                     if !dual {
                         let term = self.terminal(&pid, cx);
                         term.read(cx).focus.clone().focus(window, cx);
@@ -1560,6 +1606,48 @@ mod tests {
         let threads3 = build_threads(&s, &tasks, &HashMap::new(), 2000);
         let ids3 = overview_tile_ids(&s, &tasks, &threads3);
         assert_eq!(ids3, vec![thread_tile_id("t1"), shell, direct]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn project_tab_draws_a_threads_own_pane_as_its_thread_and_keeps_shells_and_sub_agents_as_panes() {
+        let (mut s, ws) = make_state();
+        let pane = |s: &mut AppState, provider: &str, headless: bool| {
+            s.add_pane(provider, AddPane { workspace_id: Some(ws.clone()), headless, ..Default::default() })
+        };
+        let own_a = pane(&mut s, "winfer", false);
+        let sub_a = pane(&mut s, "winfer", true);
+        let own_b = pane(&mut s, "claude", false);
+        let sub_b = pane(&mut s, "winfer", false);
+        let shell = pane(&mut s, "shell", false);
+        let direct = pane(&mut s, "claude", false);
+        let fork_sub = pane(&mut s, "winfer", false);
+        let tasks = vec![
+            task("ta", 1, Some(&ws), TaskMode::Light, Stage::Running, vec![own_a.clone(), sub_a.clone()]),
+            // b's sub-agent is tiled in the project ("sub-threads as panes").
+            task("tb", 2, Some(&ws), TaskMode::Light, Stage::Running, vec![own_b.clone(), sub_b.clone()]),
+            task("tf", 3, Some(&ws), TaskMode::Fork, Stage::Running, vec![fork_sub.clone()]),
+        ];
+        let leaf = |s: &AppState, id: &str| project_leaf_thread(s, &tasks, id).map(str::to_string);
+        // Each thread's own agent pane shows as that thread (one tile per thread).
+        assert_eq!(leaf(&s, &own_a).as_deref(), Some("ta"));
+        assert_eq!(leaf(&s, &own_b).as_deref(), Some("tb"));
+        // Sub-agents never become a second tile of their thread: headless ones live in the
+        // thread's tile, tiled ones stay plain panes (as popped-out panes on the Overview).
+        assert_eq!(leaf(&s, &sub_a), None);
+        assert_eq!(leaf(&s, &sub_b), None);
+        // A fork thread's orchestrator is headless: its agents keep their plain panes.
+        assert_eq!(leaf(&s, &fork_sub), None);
+        // Shells and direct agents of no thread stay plain panes.
+        assert_eq!(leaf(&s, &shell), None);
+        assert_eq!(leaf(&s, &direct), None);
+        // The project's layout keeps every tiled pane; one leaf per thread maps to its tile.
+        let tiled = s.active().and_then(|w| w.layout.clone()).map(|l| leaves(&l)).unwrap_or_default();
+        let threads: Vec<String> = tiled.iter().filter_map(|id| leaf(&s, id)).collect();
+        assert_eq!(threads, vec!["ta".to_string(), "tb".to_string()]);
+        // With a's own agent archived its next open agent becomes the thread's pane.
+        s.pane_mut(&own_a).unwrap().archived = true;
+        assert_eq!(leaf(&s, &own_a), None);
+        assert_eq!(leaf(&s, &sub_a).as_deref(), Some("ta"));
     }
 
     #[::core::prelude::v1::test]
