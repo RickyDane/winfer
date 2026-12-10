@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>winfer · Settings overhaul · B — Categories, sub-nav, section asides</title>
+<style>/*BASE*/
+/*LAYOUT*/</style></head><body>
+<!--ICONS-->
+<div class="desk" aria-hidden="true"><div class="dtb"><i></i><i></i><i></i></div><div class="dside"><span></span><span></span><span></span><span></span><span></span><span></span></div><div class="dmain"></div></div>
+<div class="scrim">
+  <div class="modal" role="dialog" aria-label="Settings">
+    <div class="top">
+      <div class="ttl"><svg class="ico"><use href="#gear"/></svg><span>Settings</span><small>winfer 0.1.101 · Nebula</small></div>
+      <div class="qs" id="qs"><label class="box"><svg class="ico s"><use href="#search"/></svg><input id="q" placeholder="Search all settings" autocomplete="off" spellcheck="false"><kbd>⌘F</kbd></label>
+        <div class="pop" id="pop"><div class="lst" id="hits"></div><div class="pf"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span><span class="sp"></span><span id="hitn"></span></div></div></div>
+      <div class="rt"><kbd>esc</kbd><button class="btn i sm" title="Close"><svg class="ico s"><use href="#x"/></svg></button></div>
+    </div>
+    <nav class="cats" id="cats"></nav>
+    <div class="body">
+      <div class="subs" id="subs"></div>
+      <div class="scroll" id="scroll"><div class="wrap" id="wrap"></div></div>
+    </div>
+    <span class="grip"></span>
+  </div>
+</div>
+<script>/*CORE*/</script>
+</body></html>

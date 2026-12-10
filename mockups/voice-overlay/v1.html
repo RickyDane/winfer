@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>winfer · Voice conversation, docked</title>
+<style>
+/* tokens: ui-polish v2 / settings-overhaul v1-b */
+:root{
+  --app:#0f0f11;--panel:#161618;--raised:#1e1e21;--float:rgba(28,28,31,.97);
+  --hover:rgba(255,255,255,.04);--active:rgba(255,255,255,.07);
+  --line:rgba(255,255,255,.06);--line-2:rgba(255,255,255,.10);
+  --fg:#ececee;--muted:#9d9da6;--subtle:#66666e;
+  --accent:#8b7cff;--accent-soft:rgba(139,124,255,.13);--on-accent:#fff;
+  --ok:#5fd38d;--warn:#f2b84b;--bad:#f07171;--desk:#08080a;
+  --t-xs:11px;--t-sm:12px;--t-md:13px;
+  --r-sm:6px;--r-md:8px;--r-lg:12px;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,sans-serif;
+  --mono:"SF Mono",ui-monospace,Menlo,monospace;
+  color-scheme:dark;
+}
+html.light{
+  --app:#f3f3f5;--panel:#fff;--raised:#f7f7f8;--float:rgba(255,255,255,.98);
+  --hover:rgba(0,0,0,.035);--active:rgba(0,0,0,.06);
+  --line:rgba(0,0,0,.07);--line-2:rgba(0,0,0,.12);
+  --fg:#18181b;--muted:#5d5d66;--subtle:#8f8f98;
+  --accent:#6b5af0;--accent-soft:rgba(107,90,240,.10);
+  --ok:#1f9d57;--warn:#b97a12;--bad:#d64545;--desk:#dcdce2;
+  color-scheme:light;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--desk);color:var(--fg);font:var(--t-md)/1.45 var(--font);-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.ico{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.ico.s{width:14px;height:14px}.ico use[href="#stop"]{fill:currentColor}.ico.xs{width:12px;height:12px}
+.sp{flex:1}
+
+/* mockup switcher (not part of the design) */
+.sw{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:2px;padding:8px 10px;font-size:var(--t-sm)}
+.sw button{padding:3px 9px;border-radius:999px;color:var(--muted)}
+.sw button.on{background:var(--active);color:var(--fg)}
+.sw i{width:1px;height:16px;background:var(--line-2);margin:0 6px}
+html.bare .sw{display:none}
+
+/* window */
+.win{flex:1;min-height:0;background:var(--app);display:grid;grid-template-rows:40px minmax(0,1fr);grid-template-columns:248px minmax(0,1fr)}
+.tb{grid-column:1/-1;position:relative;display:flex;align-items:center;gap:8px;padding:0 10px 0 14px}
+.lights{display:flex;gap:8px;margin-right:10px}.lights i{width:12px;height:12px;border-radius:50%;background:var(--active)}
+.mid{position:absolute;left:50%;transform:translateX(-50%);display:flex;gap:2px;padding:2px;border-radius:var(--r-md);background:var(--hover)}
+.mid span{height:24px;padding:0 10px;display:flex;align-items:center;border-radius:6px;font-size:var(--t-sm);color:var(--muted)}
+.mid span.on{background:var(--active);color:var(--fg)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:26px;padding:0 9px;border-radius:var(--r-sm);font-size:var(--t-sm);color:var(--muted);white-space:nowrap;flex:none}
+.btn:hover{background:var(--hover);color:var(--fg)}
+.btn.i{width:26px;padding:0}
+.btn.line{box-shadow:inset 0 0 0 1px var(--line-2);color:var(--fg)}
+.btn.on{background:var(--active);color:var(--fg)}
+.btn.warn{color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,transparent)}
+.btn[disabled]{opacity:.35;pointer-events:none}
+.side{display:flex;flex-direction:column;gap:2px;padding:4px 8px 8px}
+.nav{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px;border-radius:9px;color:var(--muted)}
+.nav.on{background:var(--raised);color:var(--fg);box-shadow:inset 0 0 0 1px var(--line)}
+.sec{height:28px;display:flex;align-items:center;padding:0 10px;margin-top:10px;font-size:var(--t-xs);font-weight:600;color:var(--subtle)}
+.th{padding:7px 10px;border-radius:9px;display:flex;flex-direction:column;gap:2px}
+.th small{color:var(--subtle);font-size:var(--t-xs)}
+.main{margin:0 8px 8px 0;border-radius:var(--r-lg);background:var(--panel);box-shadow:inset 0 0 0 1px var(--line);display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.hd{height:44px;flex:none;display:flex;align-items:center;gap:8px;padding:0 8px 0 16px;border-bottom:1px solid var(--line)}
+.hd h1{font-size:var(--t-md);font-weight:600}
+
+/* transcript: normal layout flow, never covered */
+.thr{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center}
+.feed{width:100%;max-width:760px;flex:1;min-height:0;overflow-y:auto;scrollbar-width:none;display:flex;flex-direction:column;gap:14px;padding:18px 20px 14px}
+.feed>*{flex:none}.feed>:first-child{margin-top:auto}
+.u{align-self:flex-end;max-width:78%;background:var(--raised);padding:8px 13px;border-radius:14px 14px 4px 14px;box-shadow:inset 0 0 0 1px var(--line)}
+.u .via{display:inline-block;vertical-align:-2px;margin-right:6px;color:var(--subtle)}
+.a .who{display:flex;align-items:center;gap:6px;font-size:var(--t-xs);color:var(--subtle);margin-bottom:4px}
+.a ul{padding-left:18px;margin-top:4px;display:flex;flex-direction:column;gap:2px}
+.a li::marker{color:var(--subtle)}
+.a b{font-weight:600}
+.work{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:var(--t-sm)}
+
+/* composer */
+.composer{flex:none;margin:0 0 16px;width:min(760px,calc(100% - 40px));border-radius:var(--r-lg);background:var(--raised);box-shadow:inset 0 0 0 1px var(--line-2)}
+.cbody{padding:10px 8px 8px 14px}
+.field{height:24px;display:flex;align-items:center;gap:10px;margin-bottom:10px;min-width:0}
+.ph{color:var(--subtle);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tools{display:flex;align-items:center;gap:2px;height:28px}
+.chip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:var(--r-sm);font-size:var(--t-sm);color:var(--muted);white-space:nowrap}
+.chip .pm{width:7px;height:7px;border-radius:50%;background:#d97757}
+.round{width:28px;height:28px;flex:none;border-radius:50%;display:grid;place-items:center;margin-left:4px;background:var(--accent);color:var(--on-accent)}
+.round.off{background:var(--active);color:var(--subtle)}
+
+/* voice parts */
+.wave{display:flex;align-items:center;justify-content:center;gap:2px;width:28px;height:18px;flex:none}
+.wave i{width:2px;height:3px;border-radius:1px;background:var(--muted)}
+.wave.flat i{background:var(--subtle)}
+.spin{width:12px;height:12px;border-radius:50%;border:1.5px solid var(--muted);border-right-color:transparent;animation:spin .8s linear infinite;flex:none}
+.spinbox{width:28px;height:18px;display:grid;place-items:center;flex:none}
+@keyframes spin{to{transform:rotate(360deg)}}
+.state{display:flex;align-items:center;gap:6px;flex:none;font-size:var(--t-sm);font-weight:500;white-space:nowrap}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--subtle);flex:none}
+.dot.live{background:var(--accent)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}
+.cap{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:var(--t-sm)}
+.cap.said{color:var(--fg)}
+.cap.hint{color:var(--subtle)}
+.caret{display:inline-block;width:1.5px;height:1em;vertical-align:-2px;margin-left:2px;background:var(--accent);animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+kbd{font:500 10px/1 var(--font);color:var(--subtle);background:var(--hover);box-shadow:inset 0 0 0 1px var(--line);border-radius:4px;padding:3px 5px}
+.mode-pick{display:inline-flex;align-items:center;gap:3px;padding:2px 4px;margin:0 -4px;border-radius:var(--r-sm)}
+.mode-pick:hover{background:var(--hover)}
+.mode-pick .ico{color:var(--subtle)}
+.menu{position:fixed;z-index:9;width:200px;padding:4px;border-radius:10px;background:var(--float);box-shadow:inset 0 0 0 1px var(--line-2),0 12px 32px rgba(0,0,0,.28);display:none}
+.menu.on{display:block}
+.menu div{display:flex;align-items:center;gap:8px;height:28px;padding:0 8px;border-radius:var(--r-sm);font-size:var(--t-sm);cursor:pointer}
+.menu div:hover{background:var(--hover)}
+.menu div .ico{margin-left:auto}
+.menu hr{border:0;border-top:1px solid var(--line);margin:4px 0}
+
+/* A: strip, the top row of the composer card */
+.strip{height:42px;display:flex;align-items:center;gap:10px;padding:0 8px 0 14px;border-bottom:1px solid var(--line)}
+.strip .acts{display:flex;align-items:center;gap:2px;flex:none}
+.strip>.ico{margin:0 6px}
+
+/* off-Home: title bar pill */
+.tpill{display:flex;align-items:center;gap:8px;height:28px;max-width:320px;padding:0 2px 0 8px;border-radius:var(--r-md);box-shadow:inset 0 0 0 1px var(--line-2);background:var(--panel)}
+.tpill .cap{max-width:170px}
+.panes{flex:1;display:flex;gap:8px;padding:8px;min-height:0}
+.pane{flex:1;min-width:0;border-radius:10px;background:var(--app);box-shadow:inset 0 0 0 1px var(--line);padding:12px 14px;font:12px/1.7 var(--mono);color:var(--muted);white-space:pre-line}
+
+/* desktop bubble (own window) */
+.desk{flex:1;min-height:0;display:flex;align-items:flex-end;justify-content:center;gap:32px;padding:0 24px 64px}
+.bcol{display:flex;flex-direction:column;align-items:flex-end;gap:10px;width:320px}
+.blabel{align-self:flex-start;font-size:var(--t-xs);color:var(--subtle)}
+.bpanel{width:100%;padding:8px 8px 8px 12px;border-radius:var(--r-lg);background:var(--float);box-shadow:inset 0 0 0 1px var(--line-2),0 12px 32px rgba(0,0,0,.25);display:flex;flex-direction:column;gap:8px}
+.bhead{display:flex;align-items:center;gap:2px;font-size:var(--t-xs);color:var(--subtle)}
+.bhead .state{margin-right:auto;color:var(--fg)}
+.bline{font-size:var(--t-sm);padding-right:4px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.bline.you{color:var(--muted);-webkit-line-clamp:1}
+.binput{height:28px;display:flex;align-items:center;padding:0 10px;margin-left:-4px;border-radius:var(--r-md);box-shadow:inset 0 0 0 1px var(--line);color:var(--subtle);font-size:var(--t-sm)}
+.orb{width:56px;height:56px;border-radius:50%;background:var(--raised);box-shadow:inset 0 0 0 1px var(--line-2),0 8px 20px rgba(0,0,0,.25);display:grid;place-items:center}
+</style>
+<script>
+const P=new URLSearchParams(location.search);
+if(P.get('theme')==='light')document.documentElement.classList.add('light');
+if(P.has('bare'))document.documentElement.classList.add('bare');
+</script>
+</head>
+<body>
+<svg style="display:none">
+ <symbol id="home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+ <symbol id="grid" viewBox="0 0 24 24"><path d="M4 4h7v16H4zM13 4h7v16h-7z"/></symbol>
+ <symbol id="code" viewBox="0 0 24 24"><path d="m9 8-4 4 4 4M15 8l4 4-4 4"/></symbol>
+ <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+ <symbol id="bolt" viewBox="0 0 24 24"><path d="M13 3 5 14h6l-1 7 8-11h-6z"/></symbol>
+ <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+ <symbol id="micoff" viewBox="0 0 24 24"><path d="M9 9v2a3 3 0 0 0 5 2.2M15 10V6a3 3 0 0 0-5.7-1.3M5 11a7 7 0 0 0 11.5 5.4M19 11a7 7 0 0 1-.4 2.3M12 18v3M4 4l16 16"/></symbol>
+ <symbol id="up" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+ <symbol id="x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+ <symbol id="stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></symbol>
+ <symbol id="wv" viewBox="0 0 24 24"><path d="M3 10v4M7 7v10M11 4v16M15 8v8M19 10v4"/></symbol>
+ <symbol id="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+ <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
+ <symbol id="alert" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19zM12 10v4M12 17.2v.1"/></symbol>
+ <symbol id="eyeoff" viewBox="0 0 24 24"><path d="M3 3l18 18M10.5 6.2c6-1 10 5.8 10 5.8a17 17 0 0 1-2.8 3.3M6.4 7.6A16 16 0 0 0 3.5 12s3 6 8.5 6c1.3 0 2.5-.3 3.5-.8"/></symbol>
+ <symbol id="win" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18"/></symbol>
+</svg>
+<div class="sw" id="sw"></div>
+<div id="root" style="flex:1;min-height:0;display:flex;flex-direction:column"></div>
+<div class="menu" id="menu"></div>
+<script>
+const I=(n,c='s')=>`<svg class="ico ${c}"><use href="#${n}"/></svg>`;
+const STATES=[['idle','Idle'],['listening','Listening'],['partial','Live caption'],['transcribing','Finishing'],['thinking','Thinking'],['speaking','Speaking'],['followup','Follow-up'],['interrupted','Interrupted'],['muted','Muted'],['offer','For Jarvis?'],['nospeech','No speech'],['error','Error'],['denied','Mic denied'],['typing','Typing'],['away','Not on Home'],['bubble','Desktop bubble']];
+const SAY=['Dein Mac ist ein MacBook Pro mit 14 Zoll und M3 Pro.','Er hat 36 Gigabyte Arbeitsspeicher und 412 Gigabyte sind frei.','Angeschlossen ist außerdem ein externer UWQHD-Monitor.'];
+
+/* One description per state; A and B only lay it out differently.
+   wave: live|flat|spin · act: contextual button · cap: said|hint|'' */
+const V={
+ listening:{label:'Listening',dot:'live',wave:'live',cap:'Say something…',kind:'hint',mode:1},
+ partial:{label:'Listening',dot:'live',wave:'live',cap:'…und wie viel Speicher ist da noch frei',kind:'said',caret:1,act:['send','Send'],mode:1},
+ transcribing:{label:'Finishing…',wave:'spin',cap:'Was für Hardware hat mein Mac?',kind:'said'},
+ thinking:{label:'Thinking',wave:'spin',cap:'Reading system info · 3s',act:['talk','Talk over']},
+ speaking:{label:'Speaking',dot:'live',wave:'live',cap:SAY[0],kind:'said',act:['talk','Interrupt']},
+ followup:{label:'Follow-up',dot:'live',wave:'live',cap:'Ask more, or stay quiet to end',kind:'hint',mode:1},
+ interrupted:{label:'Interrupted',dot:'live',wave:'live',cap:'Go ahead. The full answer stays in the chat.',kind:'hint'},
+ muted:{label:'Muted',dot:'warn',wave:'flat',cap:'Unmute to talk to Jarvis.',muted:1},
+ offer:{label:'For Jarvis?',dot:'warn',wave:'flat',cap:'“Kannst du das morgen noch mal prüfen?”',kind:'said',offer:1},
+ nospeech:{label:'Didn’t hear anything',cap:'Check the input device, or try again.',wave:'flat',btns:[['Voice settings',''],['Try again','line']]},
+ error:{icon:['alert','var(--bad)'],label:'Couldn’t listen',cap:'Speech recognition keeps failing.',btns:[['Voice settings',''],['Try again','line']]},
+ denied:{icon:['micoff','var(--warn)'],label:'Microphone is off',cap:'Allow winfer under Privacy & Security.',btns:[['Open System Settings','line']]},
+ typing:{label:'Listening',dot:'live',wave:'live',cap:'',mode:1},
+};
+
+const wave=k=>k==='spin'?'<span class="spinbox"><span class="spin"></span></span>':`<span class="wave ${k==='flat'?'flat':''}" data-live="${k==='live'?1:0}">${'<i></i>'.repeat(7)}</span>`;
+const lead=v=>v.icon?`<svg class="ico s" style="color:${v.icon[1]}"><use href="#${v.icon[0]}"/></svg>`:wave(v.wave);
+const label=v=>`<span class="state">${v.dot?`<span class="dot ${v.dot}"></span>`:''}${v.mode?`<button class="mode-pick" data-mode title="How Jarvis listens">${v.label}${I('chev','xs')}</button>`:v.label}</span>`;
+const cap=v=>`<span class="cap ${v.kind||''}" data-cap title="${v.cap.replace(/"/g,'&quot;')}">${v.cap}${v.caret?'<span class="caret"></span>':''}</span>`;
+const mute=v=>`<button class="btn i ${v.muted?'warn':''}" data-go="${v.muted?'listening':'muted'}" title="${v.muted?'Unmute':'Mute'} microphone">${I(v.muted?'micoff':'mic')}</button>`;
+const retry=t=>t==='Try again'||t==='Open System Settings'?'data-go="listening"':'';
+const btns=v=>(v.btns||[]).map(([t,c])=>`<button class="btn ${c}" ${retry(t)}>${t}</button>`).join('')
+  +(v.offer?`<button class="btn" data-go="idle">Not for me</button><button class="btn line" data-go="thinking">Send to Jarvis</button>`:'');
+
+const tools=(right,tail)=>`<div class="tools"><button class="btn i" title="Attach">${I('plus')}</button><button class="btn i" title="Mode: Autopilot" style="color:var(--fg)">${I('bolt')}</button><span class="chip"><span class="pm"></span>Sonnet 5.5 · High</span><span class="sp"></span>${right}${tail}</div>`;
+const send=on=>`<span class="round ${on?'':'off'}" title="Send (Enter)">${I('up')}</span>`;
+const dict=dis=>`<button class="btn i" title="Hold to dictate" ${dis?'disabled':''}>${I('mic')}</button>`;
+const PH='<div class="field"><span class="ph">Ask Home…  @ for workspaces, / for commands</span></div>';
+const plain=()=>`<div class="composer"><div class="cbody">${PH}${tools('',dict()+send(0))}</div></div>`;
+
+function composerA(s){
+  const v=V[s];if(!v)return plain();
+  const typing=s==='typing';
+  const act=v.act?`<button class="btn line" data-go="${v.act[0]==='send'?'thinking':'interrupted'}">${v.act[1]} <kbd>⌘⌥V</kbd></button>`:'';
+  const field=typing?'<div class="field">und schick mir danach eine Zusammenfassung<span class="caret"></span></div>':PH;
+  const row={...v,cap:typing?'Say something…':v.cap,kind:typing?'hint':v.kind};
+  return `<div class="composer"><div class="strip">${lead(v)}${label(v)}${cap(row)}<span class="acts">${act}${btns(v)}${v.btns||v.offer?'':mute(v)}<button class="btn i" data-go="idle" title="End voice (Esc)">${I('x')}</button></span></div>
+    <div class="cbody">${field}${tools('',dict(true)+send(typing))}</div></div>`;
+}
+function composerB(s){
+  const v=V[s];if(!v)return plain();
+  const typing=s==='typing';
+  const field=typing
+    ?'<div class="field">und schick mir danach eine Zusammenfassung<span class="caret"></span></div>'
+    :`<div class="field" data-go="${s==='partial'?'thinking':''}">${lead(v)}${cap(v)}${btns(v)}</div>`;
+  const status=`<span class="chip" style="gap:8px">${typing?wave('live'):''}${label(v)}</span>`;
+  const stop=`<button class="btn i" data-go="idle" title="End voice (Esc)">${I('stop')}</button>`;
+  let primary='';
+  if(typing||s==='partial')primary=`<button class="round" data-go="thinking" title="Send now">${I('up')}</button>`;
+  else if(s==='thinking'||s==='speaking')primary=`<button class="round off" style="color:var(--fg)" data-go="interrupted" title="Talk over (⌘⌥V)">${I('mic')}</button>`;
+  else if(['listening','followup','interrupted','muted','transcribing'].includes(s))primary=send(0);
+  const hasMute=!v.btns&&!v.offer;
+  return `<div class="composer"><div class="cbody">${field}${tools(status+(hasMute?mute(v):''),stop+primary)}</div></div>`;
+}
+
+const U=(t,voice)=>`<div class="u">${voice?`<span class="via" title="Spoken">${I('wv')}</span>`:''}${t}</div>`;
+const A=h=>`<div class="a"><div class="who">${I('home','xs')}Home</div>${h}</div>`;
+const HISTORY=U('Which agents are still working?')+A(`<p>Two are running:</p><ul><li><b>UI polish · tokens</b>: draft PR #418, checks running</li><li><b>Bisect flaky deploy</b>: 6 commits left to test</li></ul>`)+U('Tell me when the checks are green.')+A('<p>I’ll watch #418 and report here when its checks finish.</p>');
+const ASK=U('Was für Hardware hat mein Mac?',1);
+const ANSWER=A(`<p>Dein Mac im Überblick:</p><ul><li><b>Modell:</b> MacBook Pro 14″ (M3 Pro)</li><li><b>Arbeitsspeicher:</b> 36 GB</li><li><b>Datenträger:</b> 1 TB, davon 412 GB frei</li><li><b>Displays:</b> intern und UWQHD (extern, 3440 × 1440)</li><li><b>System:</b> macOS 27.2</li></ul>`);
+function feed(s){
+  if(s==='transcribing')return HISTORY;
+  if(s==='thinking')return HISTORY+ASK+`<div class="work"><span class="spin"></span>Reading system info</div>`;
+  if(['speaking','followup','interrupted','typing','away'].includes(s))return HISTORY+ASK+ANSWER;
+  return HISTORY;
+}
+
+const titlebar=(tab,s)=>`<div class="tb"><span class="lights"><i></i><i></i><i></i></span><span class="mid"><span class="${tab==='home'?'on':''}">Home</span><span class="${tab==='ws'?'on':''}">Workspaces</span><span>Code</span></span><span class="sp"></span>${
+  s==='away'
+  ?`<span class="tpill">${wave('live')}<span class="state">Speaking</span><span class="cap" data-cap>${SAY[0]}</span><button class="btn i" data-go="idle" title="End voice (Esc)">${I('x')}</button></span>`
+  :`<button class="btn i ${s==='idle'?'':'on'}" data-go="${s==='idle'?'listening':'idle'}" title="Live voice conversation (⌘⌥V)">${I('wv')}</button>`}</div>`;
+const side=tab=>`<div class="side"><div class="nav ${tab==='home'?'on':''}">${I('home')}Home</div><div class="nav ${tab==='ws'?'on':''}">${I('grid')}winfer</div><div class="nav">${I('code')}docs</div><div class="sec">Working</div><div class="th">UI polish · tokens<small>winfer · ui-polish-tokens</small></div><div class="th">Bisect flaky deploy<small>infra · a3f9c21</small></div></div>`;
+
+function app(dir,s){
+  if(s==='away')return `<div class="win">${titlebar('ws',s)}${side('ws')}<div class="main"><div class="hd">${I('grid')}<h1>winfer</h1></div><div class="panes"><div class="pane">$ cargo test -p winfer-app
+running 214 tests
+test result: ok. 214 passed</div><div class="pane">⏺ Reading voice_ui.rs
+⏺ Editing the composer
+  esc to interrupt</div></div></div></div>`;
+  return `<div class="win">${titlebar('home',s)}${side('home')}<div class="main"><div class="hd">${I('home')}<h1>Home</h1><span class="sp"></span><button class="btn">${I('plus')}New chat</button></div>
+   <div class="thr"><div class="feed" id="feed">${feed(s)}</div>${dir==='a'?composerA(s):composerB(s)}</div></div></div>`;
+}
+
+function bubble(){
+  const head=(v,talk)=>`<div class="bhead">${label({...v,mode:0})}${talk?`<button class="btn i" title="Stop">${I('stop','xs')}</button>`:''}<button class="btn i" title="Hide the conversation">${I('eyeoff')}</button><button class="btn i" title="Recent turns">${I('chev')}</button><button class="btn i" title="Open winfer">${I('win')}</button><button class="btn i" title="Close">${I('x')}</button></div>`;
+  const col=(name,v,body,talk)=>`<div class="bcol"><span class="blabel">${name}</span><div class="bpanel">${head(v,talk)}${body}<div class="binput">Message Jarvis…</div></div><div class="orb">${wave(v.wave)}</div></div>`;
+  return `<div class="desk">${
+    col('Listening',V.listening,'<div class="bline">…und wie viel Speicher ist da noch frei<span class="caret"></span></div>',1)}${
+    col('Speaking',V.speaking,`<div class="bline you">Was für Hardware hat mein Mac?</div><div class="bline" data-cap>${SAY[0]}</div>`,1)}${
+    col('Mic denied',{label:'Microphone is off',dot:'warn',wave:'flat'},'<div class="bline">Allow winfer under Privacy &amp; Security.</div><div style="display:flex;justify-content:flex-end;gap:4px"><button class="btn">Not now</button><button class="btn line">Open System Settings</button></div>',0)}</div>`;
+}
+
+let dir='a',state='speaking';
+const root=document.getElementById('root'),menu=document.getElementById('menu');
+function render(){
+  root.innerHTML=state==='bubble'?bubble():app(dir,state);
+  const f=document.getElementById('feed');if(f)f.scrollTop=f.scrollHeight;
+  menu.classList.remove('on');
+  document.getElementById('sw').innerHTML=`<button data-dir="a" class="${dir==='a'?'on':''}">A · strip</button><button data-dir="b" class="${dir==='b'?'on':''}">B · composer morphs</button><i></i>`
+    +STATES.map(([k,n])=>`<button data-state="${k}" class="${k===state?'on':''}">${n}</button>`).join('')+'<i></i><button data-theme>Light / dark</button>';
+  paint(0);
+}
+function paint(t){
+  document.querySelectorAll('.wave').forEach(w=>[...w.children].forEach((b,i)=>{
+    b.style.height=(w.dataset.live==='1'?4+Math.abs(Math.sin(t/3+i*1.3))*(i>0&&i<6?12:6):3)+'px';
+  }));
+}
+function read(){
+  const m=location.hash.slice(1).match(/^(?:([ab])-)?(\w+)$/);
+  if(m){dir=m[1]||dir;if(STATES.some(([k])=>k===m[2]))state=m[2];}
+  render();
+}
+const go=()=>{const h='#'+dir+'-'+state;if(location.hash===h)render();else location.hash=h;};
+addEventListener('hashchange',read);
+addEventListener('click',e=>{
+  const t=e.target.closest('[data-dir],[data-state],[data-theme],[data-go],[data-mode]');
+  if(!t||t.tagName==='HTML'){menu.classList.remove('on');return;}
+  if(t.dataset.dir){dir=t.dataset.dir;go();}
+  else if(t.dataset.state){state=t.dataset.state;go();}
+  else if(t.hasAttribute('data-theme'))document.documentElement.classList.toggle('light');
+  else if(t.dataset.go){state=t.dataset.go;go();}
+  else if(t.hasAttribute('data-mode')){
+    const r=t.getBoundingClientRect();
+    menu.innerHTML=`<div>Push to talk${I('check')}</div><div>Wake phrase</div><div>Continuously</div><hr><div>Voice settings…</div>`;
+    menu.classList.add('on');
+    menu.style.left=Math.min(r.left,innerWidth-208)+'px';menu.style.top=(r.top-menu.offsetHeight-6)+'px';
+  }
+});
+addEventListener('keydown',e=>{if(e.key==='Escape'&&state!=='idle'){state='idle';go();}});
+/* Still frames under ?bare, so screenshots are stable. */
+if(!P.has('bare')){
+  let t=0,n=0;
+  setInterval(()=>{paint(++t);
+    if(state==='speaking'&&t%25===0){n=(n+1)%SAY.length;document.querySelectorAll('[data-cap]').forEach(c=>c.textContent=SAY[n]);}
+  },110);
+}
+read();
+</script>
+</body></html>

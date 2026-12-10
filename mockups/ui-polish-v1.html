@@ -1,0 +1,296 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>winfer · polish v1</title>
+<style>
+/* ── Tokens: the whole system ───────────────────────────── */
+:root{
+  /* surfaces (3 levels only) */
+  --app:#111113; --panel:#18181b; --raised:#222226;
+  --hover:rgba(255,255,255,.045); --active:rgba(255,255,255,.08);
+  --line:rgba(255,255,255,.07); --line-strong:rgba(255,255,255,.12);
+  /* text (3 levels) */
+  --fg:#ededef; --muted:#a1a1aa; --subtle:#6b6b73;
+  /* one accent + state colours used only for state */
+  --accent:#8b7cff; --accent-soft:rgba(139,124,255,.14);
+  --ok:#4ade80; --warn:#fbbf24; --bad:#f87171;
+  /* type scale: 4 sizes */
+  --t-xs:11px; --t-sm:12px; --t-md:13px; --t-lg:15px;
+  /* 4px grid */
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s6:24px;
+  /* radii */
+  --r-sm:6px; --r-md:8px; --r-lg:12px;
+  --ease:cubic-bezier(.2,.8,.2,1); --dur:140ms;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,sans-serif;
+  --mono:"SF Mono",ui-monospace,Menlo,monospace;
+}
+*{box-sizing:border-box;margin:0}
+body{background:#0b0b0d;color:var(--fg);font:var(--t-md)/1.45 var(--font);padding:var(--s4);-webkit-font-smoothing:antialiased}
+.tabs{display:flex;gap:var(--s1);margin-bottom:var(--s3)}
+.tabs button{all:unset;cursor:pointer;padding:6px 12px;border-radius:999px;color:var(--muted);font-size:var(--t-sm)}
+.tabs button.on{background:var(--raised);color:var(--fg)}
+.screen{display:none}.screen.on{display:block}
+
+/* ── Window ─────────────────────────────────────────────── */
+.win{height:620px;border-radius:var(--r-lg);overflow:hidden;background:var(--app);border:1px solid var(--line-strong);
+  display:grid;grid-template-columns:232px 1fr;box-shadow:0 30px 80px rgba(0,0,0,.5)}
+.side{padding:var(--s2);display:flex;flex-direction:column;gap:var(--s1)}
+.traffic{display:flex;gap:8px;padding:var(--s2) var(--s2) var(--s3)}
+.traffic i{width:12px;height:12px;border-radius:50%;background:#3a3a40}
+.search{display:flex;align-items:center;gap:var(--s2);height:30px;padding:0 var(--s2);border-radius:var(--r-md);
+  background:var(--hover);color:var(--subtle);font-size:var(--t-sm);margin-bottom:var(--s2)}
+.search kbd{margin-left:auto}
+kbd{font:500 10px var(--font);color:var(--subtle);border:1px solid var(--line-strong);border-radius:4px;padding:1px 5px}
+.sec{font-size:var(--t-xs);font-weight:600;color:var(--subtle);padding:var(--s3) var(--s2) var(--s1);display:flex;align-items:center}
+.sec .n{margin-left:auto;font-weight:500}
+.row{display:flex;align-items:center;gap:var(--s2);height:30px;padding:0 var(--s2);border-radius:var(--r-md);color:var(--muted);
+  transition:background var(--dur) var(--ease);cursor:default}
+.row:hover{background:var(--hover);color:var(--fg)}
+.row.sel{background:var(--active);color:var(--fg)}
+.row .meta{margin-left:auto;font-size:var(--t-xs);color:var(--subtle)}
+.ico{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.dot{width:6px;height:6px;border-radius:50%;flex:none;margin:0 5px}
+.dot.run{background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.dot.need{background:var(--warn)} .dot.idle{background:var(--subtle)} .dot.ok{background:var(--ok)}
+.side .foot{margin-top:auto}
+
+/* ── Main area: inset card (Arc-style) ──────────────────── */
+.main{margin:var(--s2) var(--s2) var(--s2) 0;border-radius:var(--r-lg);background:var(--panel);border:1px solid var(--line);
+  display:flex;flex-direction:column;overflow:hidden}
+.bar{height:44px;display:flex;align-items:center;gap:var(--s2);padding:0 var(--s3) 0 var(--s4);border-bottom:1px solid var(--line)}
+.bar h1{font-size:var(--t-md);font-weight:600}
+.crumb{color:var(--subtle);font-size:var(--t-sm)}
+.spacer{flex:1}
+.btn{all:unset;display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:var(--r-sm);
+  font-size:var(--t-sm);color:var(--muted);cursor:pointer;transition:background var(--dur) var(--ease)}
+.btn:hover{background:var(--hover);color:var(--fg)}
+.btn.icon{width:28px;padding:0;justify-content:center}
+.btn.primary{background:var(--accent);color:#fff;font-weight:500}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.ghost{border:1px solid var(--line-strong)}
+
+.panes{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line)}
+.pane{background:var(--panel);display:flex;flex-direction:column;min-width:0}
+.ph{height:36px;display:flex;align-items:center;gap:var(--s2);padding:0 var(--s2) 0 var(--s3);border-bottom:1px solid var(--line)}
+.ph .title{font-size:var(--t-sm);font-weight:500}
+.chip{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 7px;border-radius:999px;font-size:var(--t-xs);
+  color:var(--muted);background:var(--hover)}
+.chip.state-run{color:var(--accent);background:var(--accent-soft)}
+.chip.state-need{color:var(--warn);background:rgba(251,191,36,.12)}
+.term{flex:1;padding:var(--s3);font:12px/1.6 var(--mono);color:var(--muted);overflow:hidden}
+.term b{color:var(--fg);font-weight:500}.term .a{color:var(--accent)}.term .g{color:var(--ok)}
+.ask{margin:var(--s3);padding:var(--s3);border-radius:var(--r-md);background:var(--raised);border:1px solid var(--line-strong)}
+.ask p{font-size:var(--t-sm);margin-bottom:var(--s3)} .ask .acts{display:flex;gap:var(--s2);justify-content:flex-end}
+
+/* ── Home ───────────────────────────────────────────────── */
+.home{flex:1;display:flex;flex-direction:column;align-items:center;overflow:hidden}
+.feed{width:100%;max-width:640px;flex:1;padding:var(--s6) var(--s4);display:flex;flex-direction:column;gap:var(--s4)}
+.msg.user{align-self:flex-end;background:var(--raised);padding:var(--s2) var(--s3);border-radius:var(--r-lg);max-width:80%}
+.msg.ai{color:var(--fg)} .msg.ai .who{display:flex;align-items:center;gap:var(--s2);font-size:var(--t-xs);color:var(--subtle);margin-bottom:var(--s1)}
+.card{border:1px solid var(--line-strong);border-radius:var(--r-lg);background:var(--raised);overflow:hidden}
+.card .hd{display:flex;align-items:center;gap:var(--s2);padding:var(--s3) var(--s3) var(--s2)}
+.card .hd .t{font-weight:600}
+.card .bd{padding:0 var(--s3) var(--s3);color:var(--muted);font-size:var(--t-sm)}
+.card .ft{display:flex;align-items:center;gap:var(--s2);padding:var(--s2) var(--s3);border-top:1px solid var(--line)}
+.prog{height:3px;border-radius:2px;background:var(--hover);overflow:hidden;margin-top:var(--s2)}
+.prog i{display:block;height:100%;width:62%;background:var(--accent);border-radius:2px}
+.comp{width:100%;max-width:640px;padding:0 var(--s4) var(--s4)}
+.box{border:1px solid var(--line-strong);border-radius:var(--r-lg);background:var(--raised);padding:var(--s3)}
+.box .ph2{color:var(--subtle);margin-bottom:var(--s3)}
+.box .tools{display:flex;align-items:center;gap:var(--s1)}
+
+/* ── Palette (Raycast-style) ────────────────────────────── */
+.stage{position:relative}
+.scrim{position:absolute;inset:0;background:rgba(0,0,0,.35);backdrop-filter:blur(2px);display:flex;justify-content:center;padding-top:80px;border-radius:var(--r-lg)}
+.pal{width:560px;height:max-content;border-radius:14px;background:rgba(30,30,34,.92);backdrop-filter:blur(24px);
+  border:1px solid var(--line-strong);box-shadow:0 24px 60px rgba(0,0,0,.55);overflow:hidden}
+.pal .in{display:flex;align-items:center;gap:var(--s3);height:52px;padding:0 var(--s4);border-bottom:1px solid var(--line);font-size:var(--t-lg)}
+.pal .in span{color:var(--fg)} .pal .in .cur{width:1.5px;height:18px;background:var(--accent);margin-left:-10px}
+.pal .grp{padding:var(--s2)} .pal .grp .sec{padding:var(--s1) var(--s2) var(--s1)}
+.pal .it{display:flex;align-items:center;gap:var(--s3);height:40px;padding:0 var(--s2);border-radius:var(--r-md);color:var(--fg)}
+.pal .it.sel{background:var(--active)}
+.pal .it .tile{width:24px;height:24px;border-radius:var(--r-sm);background:var(--hover);display:grid;place-items:center;color:var(--muted)}
+.pal .it .k{margin-left:auto;display:flex;gap:4px} .pal .it .d{color:var(--subtle);font-size:var(--t-sm)}
+.pal .bt{display:flex;align-items:center;gap:var(--s3);height:40px;padding:0 var(--s4);border-top:1px solid var(--line);font-size:var(--t-xs);color:var(--subtle)}
+.pal .bt .r{margin-left:auto;display:flex;gap:var(--s3);align-items:center}
+
+/* ── Token sheet ────────────────────────────────────────── */
+.sheet{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);padding:var(--s6);display:grid;grid-template-columns:repeat(2,1fr);gap:var(--s6)}
+.sheet h3{font-size:var(--t-xs);color:var(--subtle);font-weight:600;margin-bottom:var(--s3);text-transform:uppercase;letter-spacing:.06em}
+.sw{display:flex;gap:var(--s2);flex-wrap:wrap}.sw div{width:64px}.sw i{display:block;height:40px;border-radius:var(--r-md);border:1px solid var(--line-strong);margin-bottom:4px}
+.sw small{font-size:var(--t-xs);color:var(--muted)}
+.ts div{margin-bottom:var(--s2)} .ts small{color:var(--subtle);font:var(--t-xs) var(--mono);margin-left:var(--s2)}
+.sp{display:flex;align-items:flex-end;gap:var(--s3)} .sp i{display:block;background:var(--accent-soft);border:1px solid var(--accent)} .sp small{display:block;text-align:center;font-size:var(--t-xs);color:var(--subtle);margin-top:4px}
+.note{color:var(--muted);font-size:var(--t-sm);margin-top:var(--s3);max-width:900px}
+</style></head><body>
+
+<svg width="0" height="0" style="position:absolute">
+ <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+ <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+ <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+ <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+ <symbol id="i-branch" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 8v8M18 10c0 4-6 3-10 6"/></symbol>
+ <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+ <symbol id="i-split" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></symbol>
+ <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+ <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+ <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+ <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+ <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
+ <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
+ <symbol id="i-merge" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M6 8v8M6 8c0 6 6 10 10 10"/></symbol>
+ <symbol id="i-clip" viewBox="0 0 24 24"><path d="m21 11-8.5 8.5a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 7"/></symbol>
+</svg>
+
+<div class="tabs">
+  <button class="on" data-s="ws">Workspace</button>
+  <button data-s="home">Home chat</button>
+  <button data-s="pal">Command palette</button>
+  <button data-s="tok">Tokens</button>
+</div>
+
+<!-- Shared sidebar -->
+<template id="side">
+  <aside class="side">
+    <div class="traffic"><i></i><i></i><i></i></div>
+    <div class="search"><svg class="ico"><use href="#i-search"/></svg>Search or run…<kbd>⌘K</kbd></div>
+    <div class="row" data-home><svg class="ico"><use href="#i-home"/></svg>Home</div>
+    <div class="sec">Needs you<span class="n">1</span></div>
+    <div class="row"><span class="dot need"></span>Fix login redirect<span class="meta">api</span></div>
+    <div class="sec">Running<span class="n">2</span></div>
+    <div class="row sel" data-ws><span class="dot run"></span>UI polish pass<span class="meta">winfer</span></div>
+    <div class="row"><span class="dot run"></span>CSV export<span class="meta">web</span></div>
+    <div class="sec">Settled</div>
+    <div class="row"><span class="dot ok"></span>Auto-clean worktrees<span class="meta">2h</span></div>
+    <div class="row"><span class="dot idle"></span>Old auth work<span class="meta">1d</span></div>
+    <div class="foot">
+      <div class="row"><svg class="ico"><use href="#i-plus"/></svg>New thread<span class="meta"><kbd>⌘N</kbd></span></div>
+      <div class="row"><svg class="ico"><use href="#i-gear"/></svg>Settings</div>
+    </div>
+  </aside>
+</template>
+
+<!-- 1 · Workspace -->
+<section class="screen on" id="ws"><div class="win">
+  <slot-side></slot-side>
+  <div class="main">
+    <div class="bar">
+      <h1>UI polish pass</h1><span class="crumb">winfer · task/ui-polish</span>
+      <span class="spacer"></span>
+      <button class="btn icon" title="Split"><svg class="ico"><use href="#i-split"/></svg></button>
+      <button class="btn icon" title="Side panel"><svg class="ico"><use href="#i-panel"/></svg></button>
+      <button class="btn ghost"><svg class="ico"><use href="#i-merge"/></svg>Review</button>
+    </div>
+    <div class="panes">
+      <div class="pane">
+        <div class="ph"><svg class="ico" style="color:var(--muted)"><use href="#i-term"/></svg><span class="title">Tokens</span>
+          <span class="chip state-run"><span class="dot run" style="margin:0"></span>Working</span>
+          <span class="spacer"></span><span class="chip">Sonnet</span><button class="btn icon"><svg class="ico"><use href="#i-more"/></svg></button></div>
+        <div class="term">
+          <div><b>›</b> Add Type / Space / Radius tokens to theme.rs</div><br>
+          <div class="a">● Read theme.rs</div>
+          <div class="a">● Edit theme.rs  <span style="color:var(--subtle)">+48 −3</span></div>
+          <div class="a">● Sweep ui/sidebar.rs  <span style="color:var(--subtle)">px(11.5) → t.sm · 23 edits</span></div>
+          <div class="g">✓ cargo test -p winfer-app  <span style="color:var(--subtle)">412 passed</span></div><br>
+          <div>Sweeping pane_header.rs…</div>
+        </div>
+      </div>
+      <div class="pane">
+        <div class="ph"><svg class="ico" style="color:var(--muted)"><use href="#i-term"/></svg><span class="title">Icons</span>
+          <span class="chip state-need">Needs you</span>
+          <span class="spacer"></span><span class="chip">GPT 6.1 Sol</span><button class="btn icon"><svg class="ico"><use href="#i-more"/></svg></button></div>
+        <div class="term">
+          <div><b>›</b> Unify icon set to one 1.6-stroke family</div><br>
+          <div class="a">● Found 9 solid SVGs in assets/solid</div>
+          <div class="a">● Redrew 6 as outline</div>
+        </div>
+        <div class="ask"><p>Replace the provider brand logos too, or keep them as the only filled icons?</p>
+          <div class="acts"><button class="btn ghost">Replace</button><button class="btn primary">Keep logos</button></div></div>
+      </div>
+    </div>
+  </div>
+</div></section>
+
+<!-- 2 · Home -->
+<section class="screen" id="home"><div class="win">
+  <slot-side></slot-side>
+  <div class="main">
+    <div class="bar"><h1>Home</h1><span class="spacer"></span>
+      <button class="btn icon"><svg class="ico"><use href="#i-more"/></svg></button></div>
+    <div class="home">
+      <div class="feed">
+        <div class="msg user">Polish the winfer UI: fewer colours, aligned spacing, one icon family.</div>
+        <div class="msg ai"><div class="who"><span class="dot run" style="margin:0"></span>Jarvis</div>
+          Started a forked task with three agents. Tokens first, then sweeps view by view.</div>
+        <div class="card">
+          <div class="hd"><span class="dot run" style="margin:0 2px"></span><span class="t">UI polish pass</span><span class="chip">winfer</span><span class="spacer"></span><span class="crumb">Task 7</span></div>
+          <div class="bd">Tokens done · sweeping 14 of 38 views<div class="prog"><i></i></div></div>
+          <div class="ft"><span class="chip">3 agents</span><span class="chip state-need">1 needs you</span><span class="spacer"></span>
+            <button class="btn">Open</button><button class="btn ghost"><svg class="ico"><use href="#i-check"/></svg>Answer</button></div>
+        </div>
+      </div>
+      <div class="comp"><div class="box">
+        <div class="ph2">Ask, or describe a task…</div>
+        <div class="tools">
+          <button class="btn icon"><svg class="ico"><use href="#i-clip"/></svg></button>
+          <span class="chip"><svg class="ico" style="width:12px;height:12px"><use href="#i-folder"/></svg>winfer</span>
+          <span class="chip">Auto model</span>
+          <span class="spacer"></span>
+          <button class="btn icon"><svg class="ico"><use href="#i-mic"/></svg></button>
+          <button class="btn primary icon" style="border-radius:999px"><svg class="ico"><use href="#i-up"/></svg></button>
+        </div>
+      </div></div>
+    </div>
+  </div>
+</div></section>
+
+<!-- 3 · Palette -->
+<section class="screen" id="pal"><div class="stage"><div class="win">
+  <slot-side></slot-side>
+  <div class="main"><div class="bar"><h1>UI polish pass</h1></div><div class="panes"><div class="pane"></div><div class="pane"></div></div></div>
+</div>
+<div class="scrim"><div class="pal">
+  <div class="in"><svg class="ico" style="color:var(--subtle)"><use href="#i-search"/></svg><span>merge</span><i class="cur"></i></div>
+  <div class="grp"><div class="sec">Threads</div>
+    <div class="it sel"><div class="tile"><svg class="ico"><use href="#i-merge"/></svg></div>Merge “Auto-clean worktrees”<span class="d">winfer</span><span class="k"><kbd>↵</kbd></span></div>
+    <div class="it"><div class="tile"><svg class="ico"><use href="#i-branch"/></svg></div>Show changes of “UI polish pass”<span class="d">winfer</span></div>
+  </div>
+  <div class="grp" style="padding-top:0"><div class="sec">Commands</div>
+    <div class="it"><div class="tile"><svg class="ico"><use href="#i-merge"/></svg></div>Merge worktree<span class="k"><kbd>⌘</kbd><kbd>⇧</kbd><kbd>M</kbd></span></div>
+    <div class="it"><div class="tile"><svg class="ico"><use href="#i-term"/></svg></div>New pane<span class="k"><kbd>⌘</kbd><kbd>T</kbd></span></div>
+  </div>
+  <div class="bt"><svg class="ico" style="width:14px;height:14px"><use href="#i-home"/></svg>winfer<span class="r">Open <kbd>↵</kbd> · Actions <kbd>⌘K</kbd></span></div>
+</div></div></div></section>
+
+<!-- 4 · Tokens -->
+<section class="screen" id="tok"><div class="sheet">
+  <div><h3>Surfaces &amp; text</h3><div class="sw">
+    <div><i style="background:var(--app)"></i><small>app</small></div><div><i style="background:var(--panel)"></i><small>panel</small></div>
+    <div><i style="background:var(--raised)"></i><small>raised</small></div><div><i style="background:var(--fg)"></i><small>fg</small></div>
+    <div><i style="background:var(--muted)"></i><small>muted</small></div><div><i style="background:var(--subtle)"></i><small>subtle</small></div></div></div>
+  <div><h3>Accent + state only</h3><div class="sw">
+    <div><i style="background:var(--accent)"></i><small>accent</small></div><div><i style="background:var(--ok)"></i><small>done</small></div>
+    <div><i style="background:var(--warn)"></i><small>needs you</small></div><div><i style="background:var(--bad)"></i><small>failed</small></div></div></div>
+  <div class="ts"><h3>Type · 4 sizes (was 9)</h3>
+    <div style="font-size:var(--t-lg);font-weight:600">15 · Titles, palette input<small>lg</small></div>
+    <div style="font-size:var(--t-md)">13 · Body, rows, chat<small>md</small></div>
+    <div style="font-size:var(--t-sm);color:var(--muted)">12 · Pane headers, buttons, meta<small>sm</small></div>
+    <div style="font-size:var(--t-xs);color:var(--subtle)">11 · Section labels, chips, kbd<small>xs</small></div></div>
+  <div><h3>Space · 4px grid &amp; radii</h3><div class="sp">
+    <div><i style="width:4px;height:4px"></i><small>4</small></div><div><i style="width:8px;height:8px"></i><small>8</small></div>
+    <div><i style="width:12px;height:12px"></i><small>12</small></div><div><i style="width:16px;height:16px"></i><small>16</small></div>
+    <div><i style="width:24px;height:24px"></i><small>24</small></div>
+    <div style="margin-left:24px"><i style="width:32px;height:32px;border-radius:6px"></i><small>r 6</small></div>
+    <div><i style="width:32px;height:32px;border-radius:8px"></i><small>r 8</small></div>
+    <div><i style="width:32px;height:32px;border-radius:12px"></i><small>r 12</small></div></div>
+    <p class="note">Icons: one outline family, 1.6 stroke, 16px in rows/buttons, 12px in chips. Controls are 28px high, rows 30, headers 36/44. Motion: 140ms, one easing.</p></div>
+</div></section>
+
+<script>
+const side=document.getElementById('side').content;
+document.querySelectorAll('slot-side').forEach(s=>s.replaceWith(side.cloneNode(true)));
+document.querySelectorAll('#home .row.sel').forEach(r=>r.classList.remove('sel'));
+document.querySelectorAll('#home [data-home]').forEach(r=>r.classList.add('sel'));
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.tabs button,.screen').forEach(e=>e.classList.remove('on'));
+  b.classList.add('on');document.getElementById(b.dataset.s).classList.add('on');});
+</script>
+</body></html>
