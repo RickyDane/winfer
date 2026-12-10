@@ -190,3 +190,7 @@ export function groupThreads(items: ThreadItem[], by: GroupBy = "status", projec
 
 /** Projects as the filter lists them: every workspace a thread is in, in first-seen order. */
 export const projectsOf = (items: ThreadItem[]) => [...new Set(items.map((it) => it.ws))];
+
+/** The thread belongs to project `w` (by id, or by name and machine for older desktops). */
+export const inProject = (it: ThreadItem, w: { id: string; name: string; machine?: string }) =>
+  it.pane?.workspaceId === w.id || (it.ws === w.name && it.machine === w.machine);

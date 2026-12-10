@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HomeTask, Pane } from "../protocol";
-import { groupThreads, matchesItem, parseApproval, parseQuestion, threadItems } from "./threadList";
+import { groupThreads, inProject, matchesItem, parseApproval, parseQuestion, threadItems } from "./threadList";
 
 const pane = (id: string, status: Pane["status"], o: Partial<Pane> = {}): Pane => ({ id, title: id, workspace: "winfer", provider: "claude", status, message: null, updatedAt: 10, request: null, reply: null, ...o });
 const task = (id: string, stage: HomeTask["stage"], panes: string[], o: Partial<HomeTask> = {}): HomeTask => ({
@@ -83,5 +83,14 @@ describe("task rows", () => {
     const home = pane("home", "idle", { home: true, tasks: [task("t", "running", ["a", "b"])] });
     const t = threadItems([home, pane("a", "working"), pane("b", "needs-input", { request: { kind: "approval", text: "Bash(npx wrangler deploy)" } })]).find((i) => i.kind === "task")!;
     expect(t).toMatchObject({ section: "need", code: "npx wrangler deploy", pane: expect.objectContaining({ id: "b" }) });
+  });
+});
+
+describe("inProject", () => {
+  it("matches by workspace id, else by name and machine", () => {
+    const [it0] = threadItems([pane("a", "idle", { workspaceId: "w1" })]);
+    expect(inProject(it0, { id: "w1", name: "other" })).toBe(true);
+    expect(inProject(it0, { id: "w2", name: "winfer" })).toBe(true);
+    expect(inProject(it0, { id: "w2", name: "winfer", machine: "m2" })).toBe(false);
   });
 });

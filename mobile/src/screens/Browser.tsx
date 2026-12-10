@@ -5,10 +5,11 @@ import type { DesktopClient } from "../client";
 import { go as goTo, haptic, useClient } from "../hooks";
 import { forMachine } from "../multi";
 import type { BrowserOp, BrowserState, BrowserTab } from "../protocol";
-import { Icon, linkState } from "./common";
+import { linkState } from "./common";
+import { I } from "../ui/icons";
+import { Row, Sec, Sheet } from "../ui/kit";
 import { LiveView, type Unit } from "./LiveView";
 import { BarButton, ComposeBar, Notice, PanelBar, call, useFrames, usePoll } from "./panelKit";
-import { Sheet } from "./Pickers";
 
 /** CDP key events for the keys the phone offers. */
 const KEYS: Record<string, { code: string; vk: number; text?: string }> = {
@@ -148,56 +149,45 @@ export function Browser({ client, workspaceId }: { client: DesktopClient; worksp
     );
   };
 
-  return (
-    <div className="screen panel-screen">
-      <PanelBar title={shown?.title || (shown ? host(shown.url) : "Browser")} subtitle={ws?.name}>
-        <button className="icon-btn tabs-count" aria-label="Tabs" title="Tabs" disabled={!bs?.ready} onClick={() => setTabsOpen(true)}>
-          <span>{tabs.length + others.reduce((n, o) => n + o.tabs.length, 0)}</span>
+  const machineName = ws?.machineName ?? state.welcome?.desktop ?? "your computer";
+  const count = tabs.length + others.reduce((n, o) => n + o.tabs.length, 0);
+  const tabRow = (t: BrowserTab, onOpen: () => void, close?: () => void) => (
+    <div key={t.id} className="tabr">
+      <Row
+        icon={t.favicon ? <img className="fav" src={t.favicon} alt="" /> : <I n="globe" />}
+        l={t.title || host(t.url) || "New tab"}
+        d={host(t.url)}
+        c={t.id === tab ? <I n="check" className="acc" /> : undefined}
+        chev={false}
+        onClick={onOpen}
+      />
+      {close && (
+        <button className="ib" aria-label="Close tab" onClick={close}>
+          <I n="x" s="s" />
         </button>
+      )}
+    </div>
+  );
+
+  return (
+    <>
+      <PanelBar title={shown?.title || (shown ? host(shown.url) : "Browser")} subtitle={shown ? `${host(shown.url)} · live from ${machineName}` : ws?.name}>
+        <BarButton icon="kbd" label="Type into page" active={typing} disabled={!tab} onClick={() => setTyping((t) => !t)} />
       </PanelBar>
-      <div className="browser-nav">
-        <BarButton icon="left" label="Back" disabled={!tab} onClick={() => void act("history", { tab, delta: -1 })} />
-        <BarButton icon="forward" label="Forward" disabled={!tab} onClick={() => void act("history", { tab, delta: 1 })} />
-        <form
-          className="address"
-          onSubmit={(e) => {
-            e.preventDefault();
-            go(address ?? "");
-          }}
-        >
-          {shown?.favicon ? <img src={shown.favicon} alt="" /> : <Icon name="globe" size={14} />}
-          <input
-            value={address ?? (shown ? (shown.url === "about:blank" ? "" : shown.url) : "")}
-            placeholder="Search or enter address"
-            inputMode="url"
-            enterKeyHint="go"
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            onFocus={(e) => {
-              setAddress(shown?.url === "about:blank" ? "" : (shown?.url ?? ""));
-              requestAnimationFrame(() => e.target.select());
-            }}
-            onBlur={() => setAddress(null)}
-            onChange={(e) => setAddress(e.target.value)}
-          />
-        </form>
-        <BarButton icon="refresh" label="Reload" disabled={!tab} onClick={() => void act("history", { tab, delta: 0 })} />
-        <BarButton icon="keyboard" label="Type" active={typing} disabled={!tab} onClick={() => setTyping((t) => !t)} />
-      </div>
-      {err && bs && <p className="inline-error panel-error">{err}</p>}
-      <div className="panel-stage">{body()}</div>
+      {err && bs && <div className="err-line top">{err}</div>}
+      <div className={`stage${tab && online && bs?.ready ? " page" : ""}`}>{body()}</div>
       {typing && tab && (
         <ComposeBar
           placeholder="Type into the page"
+          prompt={<I n="kbd" s="s" />}
           onText={(text, enter) => {
             if (text) input("Input.insertText", { text });
             if (enter) key("Enter");
           }}
           keys={[
-            { label: <Icon name="del" size={16} />, title: "Backspace", onPress: () => key("Backspace") },
-            { label: "Tab", title: "Tab", onPress: () => key("Tab") },
-            { label: "Esc", title: "Escape", onPress: () => key("Escape") },
+            { label: <I n="del" s="s" />, title: "Backspace", onPress: () => key("Backspace") },
+            { label: "tab", title: "Tab", onPress: () => key("Tab") },
+            { label: "esc", title: "Escape", onPress: () => key("Escape") },
             { label: "←", title: "Left", onPress: () => key("ArrowLeft") },
             { label: "↑", title: "Up", onPress: () => key("ArrowUp") },
             { label: "↓", title: "Down", onPress: () => key("ArrowDown") },
@@ -205,61 +195,82 @@ export function Browser({ client, workspaceId }: { client: DesktopClient; worksp
           ]}
         />
       )}
+      {!typing && (
+        <div className="ubar2">
+          <button className="ib" aria-label="Back" disabled={!tab} onClick={() => void act("history", { tab, delta: -1 })}>
+            <I n="back" />
+          </button>
+          <button className="ib" aria-label="Forward" disabled={!tab} onClick={() => void act("history", { tab, delta: 1 })}>
+            <I n="forward" />
+          </button>
+          <form
+            className="url"
+            onSubmit={(e) => {
+              e.preventDefault();
+              go(address ?? "");
+            }}
+          >
+            {shown?.favicon ? <img src={shown.favicon} alt="" /> : <I n={shown?.url.startsWith("https:") ? "lock" : "globe"} />}
+            <input
+              aria-label="Address"
+              value={address ?? (shown ? (shown.url === "about:blank" ? "" : host(shown.url)) : "")}
+              placeholder="Search or enter address"
+              inputMode="url"
+              enterKeyHint="go"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              onFocus={(e) => {
+                setAddress(shown?.url === "about:blank" ? "" : (shown?.url ?? ""));
+                requestAnimationFrame(() => e.target.select());
+              }}
+              onBlur={() => setAddress(null)}
+              onChange={(e) => setAddress(e.target.value)}
+            />
+            <button type="button" className="ib" aria-label="Reload" disabled={!tab} onClick={() => void act("history", { tab, delta: 0 })}>
+              <I n="reload" />
+            </button>
+          </form>
+          <button className="ib" aria-label="Tabs" disabled={!bs?.ready} onClick={() => setTabsOpen(true)}>
+            <span className="tabsn">{count}</span>
+          </button>
+        </div>
+      )}
       {tabsOpen && (
         <Sheet title="Tabs" sub={ws?.name} label="Tabs" onClose={() => setTabsOpen(false)}>
-          <div className="sheet-body">
-            {tabs.map((t) => (
-              <div key={t.id} className="pick-row tab-row" data-on={t.id === tab || undefined}>
-                <button
-                  className="tab-row-main"
-                  onClick={() => {
+          <div className="scroll">
+            <div className="rows">
+              {tabs.map((t) =>
+                tabRow(
+                  t,
+                  () => {
                     setPicked(t.id);
                     setTabsOpen(false);
                     void op("select", { tab: t.id }).catch(() => {});
-                  }}
-                >
-                  {t.favicon ? <img src={t.favicon} alt="" /> : <Icon name="globe" size={15} />}
-                  <span className="row-main">
-                    <b>{t.title || host(t.url) || "New tab"}</b>
-                    <span>{host(t.url)}</span>
-                  </span>
-                </button>
-                <button className="icon-btn" aria-label="Close tab" onClick={() => void act("closeTab", { tab: t.id })}>
-                  <Icon name="x" size={15} />
-                </button>
+                  },
+                  () => void act("closeTab", { tab: t.id }),
+                ),
+              )}
+              <Row
+                i="plus"
+                l="New tab"
+                chev={false}
+                onClick={() => {
+                  setTabsOpen(false);
+                  void act("newTab").then((id) => typeof id === "string" && setPicked(id));
+                }}
+              />
+            </div>
+            {others.map((o) => (
+              <div key={o.workspaceId}>
+                <Sec t={o.name} />
+                <div className="rows">{o.tabs.map((t) => tabRow(t, () => openOther(o.workspaceId, t.id)))}</div>
               </div>
             ))}
-            <button
-              className="pick-row"
-              onClick={() => {
-                setTabsOpen(false);
-                void act("newTab").then((id) => typeof id === "string" && setPicked(id));
-              }}
-            >
-              <Icon name="plus" size={16} />
-              <span className="row-main">
-                <b>New tab</b>
-              </span>
-            </button>
-            {others.map((o) => (
-              <section key={o.workspaceId} className="tab-group">
-                <h2>{o.name}</h2>
-                {o.tabs.map((t) => (
-                  <div key={t.id} className="pick-row tab-row">
-                    <button className="tab-row-main" onClick={() => openOther(o.workspaceId, t.id)}>
-                      {t.favicon ? <img src={t.favicon} alt="" /> : <Icon name="globe" size={15} />}
-                      <span className="row-main">
-                        <b>{t.title || host(t.url) || "New tab"}</b>
-                        <span>{host(t.url)}</span>
-                      </span>
-                    </button>
-                  </div>
-                ))}
-              </section>
-            ))}
+            <div style={{ height: 6 }} />
           </div>
         </Sheet>
       )}
-    </div>
+    </>
   );
 }

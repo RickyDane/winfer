@@ -5,7 +5,9 @@ import type { DesktopClient } from "../client";
 import { haptic, useClient } from "../hooks";
 import { forMachine } from "../multi";
 import type { AndroidOp, AndroidState, IosSimulator } from "../protocol";
-import { Icon, linkState } from "./common";
+import { linkState } from "./common";
+import { I, type IconId } from "../ui/icons";
+import { Row, Sec } from "../ui/kit";
 import { LiveView, type Unit } from "./LiveView";
 import { BarButton, ComposeBar, Notice, PanelBar, call, useFrames, usePoll } from "./panelKit";
 
@@ -110,23 +112,14 @@ export function Android({ client, workspaceId }: { client: DesktopClient; worksp
 
   const rows = (title: string, list: Device[], onPick: (d: Device) => void) =>
     list.length > 0 && (
-      <section className="group android-avds">
-        <h2>{title}</h2>
-        <div className="group-card">
+      <>
+        <Sec t={title} />
+        <div className="rows">
           {list.map((d) => (
-            <button key={d.id} className="row" aria-pressed={d.id === as?.current} onClick={() => onPick(d)}>
-              <span className="row-icon">
-                <Icon name="phone" size={15} />
-              </span>
-              <span className="row-main">
-                <b>{d.name}</b>
-                <span>{d.detail}</span>
-              </span>
-              <Icon name="right" size={16} />
-            </button>
+            <Row key={d.id} i="smartphone" l={d.name} d={d.detail} c={d.id === as?.current ? <I n="check" className="acc" /> : undefined} onClick={() => onPick(d)} />
           ))}
         </div>
-      </section>
+      </>
     );
 
   const body = () => {
@@ -138,7 +131,7 @@ export function Android({ client, workspaceId }: { client: DesktopClient; worksp
     if (as.adb === false && !as.ios?.simctl) return <Notice icon="phone" title="No adb or Xcode on the desktop" text="Install the Android SDK platform tools to mirror Android devices and emulators, or Xcode on a Mac for iOS Simulators." />;
     if (!current || picking)
       return (
-        <div className="android-empty">
+        <div className="scroll">
           {(!current || starting || as.error) && (
             <Notice
               icon="phone"
@@ -163,34 +156,40 @@ export function Android({ client, workspaceId }: { client: DesktopClient; worksp
   };
 
   const shown = current && !picking;
+  const btn = (i: IconId, label: string, onClick: () => void, text?: string, on?: boolean) => (
+    <button className={`btn sm soft${on ? " pri" : ""}`} aria-label={label} aria-pressed={on} onClick={() => (haptic(5), onClick())}>
+      <I n={i} s="s" />
+      {text}
+    </button>
+  );
   return (
-    <div className="screen panel-screen">
-      <PanelBar title={current?.name ?? "Devices"} subtitle={current ? `${current.detail}${mirror ? ` · ${MODE[mirror.mode]}` : ""}` : machineName ? `Devices on ${machineName}` : "The desktop's device mirror"}>
-        <BarButton icon="layers" label="Devices" active={picking} disabled={!current} onClick={() => setPicking((p) => !p)} />
-        <BarButton icon="keyboard" label="Type" active={typing} disabled={!shown || viewOnly} onClick={() => setTyping((t) => !t)} />
+    <>
+      <PanelBar title={current?.name ?? "Devices"} subtitle={current ? `${current.detail}${mirror ? ` · ${MODE[mirror.mode]}` : ""}` : machineName ? `Devices on ${machineName}` : "Your computer's devices"}>
+        <BarButton icon="layers" label="Pick a device" active={picking} disabled={!current} onClick={() => setPicking((p) => !p)} />
       </PanelBar>
       {shown && ready.length > 1 && (
-        <div className="panel-ws chips">
+        <div className="ttabs">
           {ready.map((d) => (
-            <button key={d.id} className="chip" aria-pressed={d.id === as?.current} onClick={() => select(d.id)}>
-              {d.name}
+            <button key={d.id} className={d.id === as?.current ? "on" : undefined} aria-pressed={d.id === as?.current} onClick={() => select(d.id)}>
+              <span className="ell">{d.name}</span>
             </button>
           ))}
         </div>
       )}
-      {err && as && <p className="inline-error panel-error">{err}</p>}
-      {shown && viewOnly && <p className="inline-error panel-error">View only: install AXe on the Mac to tap and type (brew install cameroncooke/axe/axe).</p>}
-      <div className="panel-stage android-stage">{body()}</div>
+      {err && as && <div className="err-line top">{err}</div>}
+      {shown && viewOnly && <div className="note">View only: install AXe on the Mac to tap and type (brew install cameroncooke/axe/axe).</div>}
+      <div className="stage">{body()}</div>
       {shown && !viewOnly && typing && (
         <ComposeBar
           placeholder="Type on the device"
+          prompt={<I n="kbd" s="s" />}
           onText={(text, enter) => {
             if (text) fire("text", { text });
             if (enter) key(KEY.enter);
           }}
           keys={[
-            { label: <Icon name="del" size={16} />, title: "Delete", onPress: () => key(KEY.del) },
-            { label: "Tab", title: "Tab", onPress: () => key(KEY.tab) },
+            { label: <I n="del" s="s" />, title: "Delete", onPress: () => key(KEY.del) },
+            { label: "tab", title: "Tab", onPress: () => key(KEY.tab) },
             { label: "←", title: "Left", onPress: () => key(KEY.left) },
             { label: "↑", title: "Up", onPress: () => key(KEY.up) },
             { label: "↓", title: "Down", onPress: () => key(KEY.down) },
@@ -201,17 +200,19 @@ export function Android({ client, workspaceId }: { client: DesktopClient; worksp
                   { label: "Vol+", title: "Volume up", onPress: () => key(KEY.volUp) },
                   { label: "Vol−", title: "Volume down", onPress: () => key(KEY.volDown) },
                 ]),
+            { label: <I n="x" s="s" />, title: "Hide keyboard", onPress: () => setTyping(false) },
           ]}
         />
       )}
-      {shown && !viewOnly && (
-        <nav className="android-keys" aria-label="Device buttons">
-          {!current.ios && <BarButton icon="back" label="Back" onClick={() => key(KEY.back)} />}
-          <BarButton icon="home" label="Home" onClick={() => key(KEY.home)} />
-          {!current.ios && <BarButton icon="layers" label="Recent apps" onClick={() => key(KEY.recents)} />}
-          <BarButton icon="power" label={current.ios ? "Lock" : "Power"} onClick={() => key(KEY.power)} />
-        </nav>
+      {shown && !viewOnly && !typing && (
+        <div className="dbtn" role="toolbar" aria-label="Device buttons">
+          {!current.ios && btn("back", "Back", () => key(KEY.back))}
+          {btn("home", "Home", () => key(KEY.home), "Home")}
+          {btn("kbd", "Type", () => setTyping(true), "Type")}
+          {!current.ios && btn("layers", "Recent apps", () => key(KEY.recents))}
+          {btn("power", current.ios ? "Lock" : "Power", () => key(KEY.power))}
+        </div>
       )}
-    </div>
+    </>
   );
 }

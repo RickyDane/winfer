@@ -1258,7 +1258,7 @@ html[data-nav="tab"]::view-transition-new(root) { animation: vt-fade-in 0.24s va
 .android-avds + .android-avds { margin-top: 18px; }
 
 .term-screen .bar { flex: none; }
-.term-host { flex: 1; min-height: 0; padding: 12px 2px 0 6px; background: var(--code-bg); overflow: hidden; }
+.term-host { height: 100%; overflow: hidden; }
 .term-host .xterm { height: 100%; }
 .term-host .xterm-viewport { scrollbar-width: none; }
 .term-keys { padding: 6px 8px calc(var(--sb) + 8px); background: var(--panel); border-top: 1px solid var(--border); }

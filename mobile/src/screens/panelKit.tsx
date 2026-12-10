@@ -1,9 +1,10 @@
 // Shared pieces of the side-panel screens (Browser, Android, Terminal, Files).
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { DesktopClient } from "../client";
-import { go, goBack } from "../hooks";
+import { go, goBack, haptic } from "../hooks";
 import type { DesktopMsg, PhoneMsg, StreamMsg } from "../protocol";
 import { Icon, type IconName } from "./common";
+import { I, type IconId } from "../ui/icons";
 
 /** A panel request's answer (`ack.value`); throws the desktop's error. */
 export async function call<T>(client: DesktopClient, msg: PhoneMsg): Promise<T> {
@@ -99,32 +100,32 @@ export function useFrames(client: DesktopClient, feed: "browser" | "android") {
   return { frame, error, drawn };
 }
 
-/** A screen's bar: back to where it was opened from (the Panel tab or a chat), a title and its actions. */
-export function PanelBar({ title, subtitle, back, children }: { title: string; subtitle?: string; back?: string | (() => void); children?: ReactNode }) {
+/** A screen's bar (`.hdr`): back to where it was opened from, a title and its actions. */
+export function PanelBar({ title, subtitle, back, children }: { title: string; subtitle?: ReactNode; back?: string | (() => void); children?: ReactNode }) {
   return (
-    <header className="bar">
-      <button className="icon-btn" aria-label="Back" onClick={() => (typeof back === "function" ? back() : back ? go(back) : goBack("/overview"))}>
-        <Icon name="back" size={19} />
+    <div className="hdr">
+      <button className="ib fg" aria-label="Back" onClick={() => (haptic(5), typeof back === "function" ? back() : back ? go(back) : goBack("/overview"))}>
+        <I n="back" />
       </button>
-      <div className="bar-title">
+      <div className="ttl">
         <b>{title}</b>
-        {subtitle && <span>{subtitle}</span>}
+        {subtitle && <small>{subtitle}</small>}
       </div>
       {children}
-    </header>
+    </div>
   );
 }
 
-export function BarButton({ icon, label, onClick, active, disabled }: { icon: IconName; label: string; onClick: () => void; active?: boolean; disabled?: boolean }) {
+export function BarButton({ icon, label, onClick, active, disabled }: { icon: IconId; label: string; onClick: () => void; active?: boolean; disabled?: boolean }) {
   return (
-    <button className="icon-btn" aria-label={label} title={label} data-on={active || undefined} disabled={disabled} onClick={onClick}>
-      <Icon name={icon} size={18} />
+    <button className={`ib${active ? " on" : ""}`} aria-label={label} title={label} aria-pressed={active} disabled={disabled} onClick={onClick}>
+      <I n={icon} />
     </button>
   );
 }
 
-/** One line typed into the page or device: sent with ⏎ (or the send button), plus quick keys. */
-export function ComposeBar({ placeholder, onText, keys }: { placeholder: string; onText: (text: string, enter: boolean) => void; keys: { label: ReactNode; title: string; onPress: () => void }[] }) {
+/** Quick keys (`.keys`) over one line typed into the page or device (`.tline`): sent with ⏎ or the send button. */
+export function ComposeBar({ placeholder, onText, keys, prompt, typeButton = true }: { placeholder: string; onText: (text: string, enter: boolean) => void; keys: { label: ReactNode; title: string; onPress: () => void; on?: boolean }[]; prompt?: ReactNode; typeButton?: boolean }) {
   const [text, setText] = useState("");
   const send = (enter: boolean) => {
     if (!text && !enter) return;
@@ -132,27 +133,33 @@ export function ComposeBar({ placeholder, onText, keys }: { placeholder: string;
     setText("");
   };
   return (
-    <div className="compose-bar">
-      <div className="compose-keys">
+    <>
+      <div className="keys" role="toolbar" aria-label="Keys">
         {keys.map((k) => (
-          <button key={k.title} className="key-btn" title={k.title} aria-label={k.title} onClick={k.onPress}>
+          <button key={k.title} className={k.on ? "on" : undefined} title={k.title} aria-label={k.title} aria-pressed={k.on} onClick={() => (haptic(4), k.onPress())}>
             {k.label}
           </button>
         ))}
       </div>
       <form
-        className="compose-line"
+        className="tline"
         onSubmit={(e) => {
           e.preventDefault();
           send(true);
         }}
       >
+        {prompt ?? "❯"}
         <input value={text} onChange={(e) => setText(e.target.value)} placeholder={placeholder} autoCapitalize="off" autoCorrect="off" spellCheck={false} enterKeyHint="send" />
-        <button type="button" className="key-btn" disabled={!text} onClick={() => send(false)} title="Type it without Enter">
-          Type
+        {typeButton && text && (
+          <button type="button" className="btn sm ghost" onClick={() => send(false)} title="Type it without Enter">
+            Type
+          </button>
+        )}
+        <button type="submit" className={`send${text ? "" : " off"}`} aria-label="Run">
+          <Icon name="send" size={18} className="ico" />
         </button>
       </form>
-    </div>
+    </>
   );
 }
 
@@ -160,13 +167,11 @@ export function ComposeBar({ placeholder, onText, keys }: { placeholder: string;
 export function Notice({ icon, title, text, action }: { icon: IconName; title: string; text?: ReactNode; action?: { label: string; onClick: () => void; busy?: boolean } }) {
   return (
     <div className="empty">
-      <span className="empty-mark">
-        <Icon name={icon} />
-      </span>
-      <h3>{title}</h3>
-      {text && <p className="sub">{text}</p>}
+      <Icon name={icon} className="ico" />
+      <h2>{title}</h2>
+      {text && <p>{text}</p>}
       {action && (
-        <button className="btn primary panel-notice-btn" disabled={action.busy} onClick={action.onClick}>
+        <button className="btn pri" disabled={action.busy} onClick={action.onClick}>
           {action.busy ? "Working…" : action.label}
         </button>
       )}

@@ -20,7 +20,7 @@ import { buildDisplayRows, collapseTurns, describeStep, turnLabel, useCompactToo
 import { useShowBgNotes } from "./bgNotes";
 import { Markdown } from "./Markdown";
 import { backendOf, effortLabel } from "./Pickers";
-import { hasPanel, paneWorkspace } from "./Panel";
+import { hasPanel, paneWorkspace } from "./Overview";
 import { findTaskOrchestratorPane } from "./tasks";
 import { VizReport } from "./Viz";
 
@@ -130,20 +130,21 @@ function EventRow({ msg }: { msg: Message }) {
 }
 
 /** Background tasks still running: the subagents and shells of the pane, with Stop. */
-function BgSheet({ client, paneId, items, ready, onClose }: { client: DesktopClient; paneId: string; items: BgItem[]; ready: boolean; onClose: () => void }) {
+/** What runs in the background (one thread's, or every thread's with `paneId` on each item), each with Stop. */
+export function BgSheet({ client, paneId, items, ready, onClose }: { client: DesktopClient; paneId: string; items: (BgItem & { paneId?: string })[]; ready: boolean; onClose: () => void }) {
   useTick(1000);
   const [stopping, setStopping] = useState<Set<string>>(new Set());
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     if (!items.length) onClose();
   }, [items.length, onClose]);
-  const stop = async (t: BgItem) => {
+  const stop = async (t: BgItem & { paneId?: string }) => {
     if (stopping.has(t.id)) return;
     haptic([6, 30, 6]);
     setErr(null);
     setStopping((s) => new Set(s).add(t.id));
     try {
-      await client.request({ t: "bg.stop", paneId, taskId: t.id });
+      await client.request({ t: "bg.stop", paneId: t.paneId ?? paneId, taskId: t.id });
     } catch (e) {
       setErr((e as Error).message);
       setStopping((s) => {

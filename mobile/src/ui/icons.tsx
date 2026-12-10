@@ -1,5 +1,5 @@
 import {
-  Activity, Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, Bot, Brain, Camera, ChartColumn, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronsRight,
+  Activity, Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, Bot, Brain, Camera, ChartColumn, Check, ChevronDown, ChevronRight, ChevronsRight,
   CircleAlert, ClipboardPaste, Clock, Code, Copy, Diff, Download, Ellipsis, Eye, EyeOff, FileText, Flashlight, Folder, FolderGit2, GitBranch, GitMerge, GitPullRequest,
   GitPullRequestDraft, Globe, Hand, House, Image, Info, Keyboard, Laptop, Layers, LayoutGrid, Link, ListChecks, ListFilter, Lock, Map as MapIcon, MessageCircleQuestionMark,
   MessageSquare, Mic, Monitor, Moon, Pencil, Pin, Plus, Power, QrCode, RefreshCw, RotateCw, Search, Server, Settings, Share, SlidersHorizontal, Smartphone, Sparkles,
@@ -13,7 +13,7 @@ import { PROVIDER_LOGOS } from "../../../src/features/providers/logos";
 const SET = {
   home: House, search: Search, plus: Plus, filter: ListFilter, grid: LayoutGrid, layers: Layers, download: Download, wt: FolderGit2, star: Star,
   "m-ask": MessageCircleQuestionMark, "m-edit": Pencil, "m-plan": MapIcon, "m-yolo": ChevronsRight, pr: GitPullRequest, prd: GitPullRequestDraft, merge: GitMerge,
-  chev: ChevronDown, right: ChevronRight, back: ChevronLeft, fwd: ChevronRight, left: ArrowLeft, forward: ArrowRight, clock: Clock, gear: Settings, bell: Bell, diff: Diff,
+  chev: ChevronDown, right: ChevronRight, back: ArrowLeft, fwd: ChevronRight, left: ArrowLeft, forward: ArrowRight, clock: Clock, gear: Settings, bell: Bell, diff: Diff,
   spark: Sparkles, list: ListChecks, mic: Mic, up: ArrowUp, down: ArrowDown, bolt: Zap, term: SquareTerminal, agent: Bot, bot: Bot, folder: Folder, branch: GitBranch,
   more: Ellipsis, x: X, archive: Archive, check: Check, globe: Globe, file: FileText, reload: RotateCw, sliders: SlidersHorizontal, chart: ChartColumn, moon: Moon,
   activity: Activity, smartphone: Smartphone, link: Link, ext: Share, trash: Trash, info: Info, alert: CircleAlert, lock: Lock, copy: Copy, kbd: Keyboard, server: Server,
