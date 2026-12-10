@@ -789,8 +789,6 @@ button.pill:active:not(:disabled) { background: var(--hover); color: var(--fg); 
 .group-card { border: 1px solid var(--edge); border-radius: var(--r-xl); background: var(--raised); overflow: hidden; box-shadow: var(--lift-sm); }
 .group-foot { margin: 0; padding: 7px 6px 0; font-size: 12px; line-height: 1.45; color: var(--subtle); }
 .group .inline-error { margin-top: 8px; }
-.row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px 12px; text-align: left; transition: background 0.15s; }
-.row + .row { border-top: 1px solid var(--border); }
 button.row:active { background: var(--hover); }
 .row-icon { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: var(--r-lg); background: color-mix(in srgb, var(--fg) 6%, transparent); color: var(--muted); }
 .row-icon svg { width: 15px; height: 15px; }

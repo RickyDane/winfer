@@ -6,7 +6,7 @@ import { MockClient } from "./mock";
 import { MultiClient } from "./multi";
 import { activePairing, addPairing, loadPairings, parsePairPayload } from "./pairing";
 import { Threads } from "./screens/Threads";
-import { NewSession } from "./screens/NewSession";
+import { Start } from "./screens/Start";
 import { Island } from "./screens/Island";
 import { Nav } from "./ui/kit";
 import { Pair } from "./screens/Pair";
@@ -137,7 +137,7 @@ function Screens({ client, mock, onChanged }: { client: DesktopClient; mock: boo
     ) : route.name === "files" ? (
       <Files key={route.workspaceId + (route.path ?? "")} client={client} workspaceId={route.workspaceId} path={route.path} />
     ) : route.name === "start" ? (
-      <NewSession client={client} workspaceId={route.workspaceId} />
+      <Start client={client} workspaceId={route.workspaceId} />
     ) : route.name === "task" ? (
       <TaskView key={route.id} client={client} taskId={route.id} pickedPaneId={route.paneId} />
     ) : paneId ? (
