@@ -1,9 +1,283 @@
 {
-  "description": "Shared vectors for docs/mobile/protocol.md: HKDF-SHA256(salt='winfer-mobile-v1'), AES-256-GCM frame = base64url(nonce || ciphertext+tag). All binary values base64url without padding.",
+  "description": "Shared vectors for docs/mobile/protocol.md: HKDF-SHA256(salt='winfer-mobile-v1'), AES-256-GCM frame = base64url(nonce || ciphertext+tag). All binary values base64url without padding. `protocol`: message shapes of the v1 extensions (see 'Features' in protocol.md), checked by the desktop's and the phone's tests.",
   "key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
   "authToken": "jAEmAUiO6YEo7hB8oaZ9AnCFx_KmDiQhO-16GmTzYUs",
   "encKey": "-SEy6dEvvoWpKBGlBBR01En5OmDxdoo07UdsXV4aJMQ",
   "nonce": "AgICAgICAgICAgIC",
   "plaintext": "{\"t\":\"hello\",\"id\":\"1\",\"device\":\"test\",\"ua\":\"vector\"}",
-  "frame": "AgICAgICAgICAgICvYR6WpVUMyUkIFbIWnYztab3uXYCBQw4o6fxTJCW4oJHsEHBWqvZYRvjK7K575pvdXriJdmCV3ppLrURiaXZu8mJDas"
+  "frame": "AgICAgICAgICAgICvYR6WpVUMyUkIFbIWnYztab3uXYCBQw4o6fxTJCW4oJHsEHBWqvZYRvjK7K575pvdXriJdmCV3ppLrURiaXZu8mJDas",
+  "protocol": {
+    "features": [
+      "pr",
+      "mode",
+      "ultracode",
+      "start.worktree",
+      "form",
+      "plan",
+      "stats",
+      "changes",
+      "usage.accounts",
+      "push.prefs"
+    ],
+    "welcome": {
+      "t": "welcome",
+      "id": "1",
+      "desktop": "MacBook Pro",
+      "version": "0.9.1",
+      "vapidPublicKey": "BA",
+      "server": false,
+      "features": [
+        "pr",
+        "mode",
+        "ultracode",
+        "start.worktree",
+        "form",
+        "plan",
+        "stats",
+        "changes",
+        "usage.accounts",
+        "push.prefs"
+      ],
+      "pushCategories": [
+        "needs",
+        "ready",
+        "error"
+      ],
+      "pushPrefs": {
+        "needs": true,
+        "ready": false,
+        "error": true
+      }
+    },
+    "welcomeOld": {
+      "t": "welcome",
+      "id": "1",
+      "desktop": "Old Mac",
+      "version": "0.8.0",
+      "vapidPublicKey": "BA"
+    },
+    "pr": {
+      "number": 412,
+      "title": "UI polish · tokens",
+      "url": "https://github.com/o/r/pull/412",
+      "state": "open",
+      "checks": "running"
+    },
+    "todos": [
+      {
+        "content": "Add Type, Space and Radius to theme.rs",
+        "status": "completed"
+      },
+      {
+        "content": "Sweep sidebar",
+        "status": "in_progress"
+      },
+      {
+        "content": "  ",
+        "status": "pending"
+      },
+      {
+        "content": "Screenshot every view",
+        "status": ""
+      }
+    ],
+    "plan": [
+      {
+        "text": "Add Type, Space and Radius to theme.rs",
+        "status": "completed"
+      },
+      {
+        "text": "Sweep sidebar",
+        "status": "in_progress"
+      },
+      {
+        "text": "Screenshot every view",
+        "status": "pending"
+      }
+    ],
+    "statsIn": {
+      "input": 2000,
+      "cached": 6000,
+      "output": 18034,
+      "tps": 119.6,
+      "ms": 271500,
+      "live": true
+    },
+    "stats": {
+      "in": 8000,
+      "out": 18034,
+      "cached": 75,
+      "tps": 120,
+      "ms": 271000,
+      "live": true
+    },
+    "statsLine": "4m 31s · 18.0k out · 120 tok/s · 75% cached",
+    "form": {
+      "id": "a1",
+      "offset": 1,
+      "questions": [
+        {
+          "header": "Rollback",
+          "question": "How should a failed migration roll back?",
+          "options": [
+            {
+              "label": "Transaction",
+              "detail": "All or nothing"
+            },
+            {
+              "label": "Manual"
+            }
+          ],
+          "multi": false
+        },
+        {
+          "header": "Seed",
+          "question": "Seed data?",
+          "options": [
+            {
+              "label": "Yes"
+            },
+            {
+              "label": "No"
+            }
+          ],
+          "multi": false
+        }
+      ]
+    },
+    "answer": {
+      "t": "answer",
+      "paneId": "p1",
+      "formId": "a1",
+      "answers": [
+        "Transaction",
+        ""
+      ]
+    },
+    "answersToAgent": [
+      "Transaction",
+      "(skipped)"
+    ],
+    "paneSet": {
+      "t": "pane.set",
+      "paneId": "p1",
+      "mode": "plan",
+      "ultracode": true
+    },
+    "paneNew": {
+      "t": "pane.new",
+      "workspaceId": "w1",
+      "provider": "winfer",
+      "text": "Fix the login redirect",
+      "mode": "auto-edit",
+      "worktree": true
+    },
+    "changesGet": {
+      "t": "changes.get",
+      "id": "7",
+      "paneId": "p1"
+    },
+    "changes": {
+      "t": "changes",
+      "id": "7",
+      "paneId": "p1",
+      "branch": "task/ui-polish-tokens",
+      "base": "main",
+      "files": [
+        {
+          "path": "native/src/theme.rs",
+          "kind": "M",
+          "add": 48,
+          "del": 3
+        },
+        {
+          "path": "native/src/ui/tokens.rs",
+          "kind": "A",
+          "add": 112,
+          "del": 0
+        },
+        {
+          "path": "native/src/ui/old_colors.rs",
+          "kind": "D",
+          "add": 0,
+          "del": 40
+        },
+        {
+          "path": "assets/logo.png",
+          "kind": "A",
+          "add": 0,
+          "del": 0,
+          "binary": true
+        }
+      ],
+      "add": 160,
+      "del": 43
+    },
+    "numstat": "48\t3\tnative/src/theme.rs\u00002\t0\tnative/src/ui/tokens.rs",
+    "changesDiff": {
+      "t": "changes.diff",
+      "id": "8",
+      "paneId": "p1",
+      "path": "native/src/theme.rs"
+    },
+    "patch": "diff --git a/native/src/theme.rs b/native/src/theme.rs\n--- a/native/src/theme.rs\n+++ b/native/src/theme.rs\n@@ -1,2 +1,3 @@\n use gpui::rgb;\n+pub const R_SM: f32 = 6.0;\ndiff --git a/other.rs b/other.rs\n--- a/other.rs\n+++ b/other.rs\n@@ -1 +1 @@\n-a\n+b\n",
+    "fileDiff": "diff --git a/native/src/theme.rs b/native/src/theme.rs\n--- a/native/src/theme.rs\n+++ b/native/src/theme.rs\n@@ -1,2 +1,3 @@\n use gpui::rgb;\n+pub const R_SM: f32 = 6.0;\n",
+    "pushPrefs": {
+      "t": "push.prefs",
+      "id": "9",
+      "prefs": {
+        "ready": false
+      }
+    },
+    "usageSet": {
+      "t": "usage.set",
+      "id": "10",
+      "autoSwitch": false
+    },
+    "usage": {
+      "t": "usage",
+      "id": "11",
+      "now": 1700000000000,
+      "autoSwitch": true,
+      "providers": [
+        {
+          "id": "claude",
+          "name": "Claude",
+          "pooled": null,
+          "accounts": [
+            {
+              "key": "claude",
+              "label": "Personal",
+              "at": 1700000000000,
+              "active": false,
+              "windows": [
+                {
+                  "kind": "session",
+                  "label": "5h",
+                  "left": 0,
+                  "resetsAt": 1700000600000,
+                  "runsOutAt": null
+                }
+              ]
+            },
+            {
+              "key": "claude:work",
+              "label": "Work",
+              "at": 1700000000000,
+              "active": true,
+              "windows": [
+                {
+                  "kind": "session",
+                  "label": "5h",
+                  "left": 88,
+                  "resetsAt": 1700003000000,
+                  "runsOutAt": null
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
 }

@@ -154,7 +154,7 @@ fn untracked(root: &Path, path: &str, patch: &mut String) -> FileChange {
 }
 
 /// One worktree's changed files and patch. `base`: the branch it started from, if known.
-fn worktree_changes(root: &Path, base: Option<&str>) -> Result<(Vec<(Kind, FileChange)>, String), String> {
+pub fn worktree_changes(root: &Path, base: Option<&str>) -> Result<(Vec<(Kind, FileChange)>, String), String> {
     let git = |args: &[&str]| git_with_timeout(root, args, TIMEOUT);
     let base = match base.filter(|b| !b.is_empty()) {
         Some(b) => b.to_string(),
@@ -186,6 +186,41 @@ fn worktree_changes(root: &Path, base: Option<&str>) -> Result<(Vec<(Kind, FileC
         }
     }
     Ok((files, patch))
+}
+
+/// A thread's changed files for the phone's "Changed" tab (`changes`): kind, lines added and
+/// removed per file (`binary` instead for files without lines), and the totals.
+pub fn phone_changes(files: &[(Kind, FileChange)]) -> serde_json::Value {
+    use serde_json::json;
+    let (mut add, mut del) = (0, 0);
+    let list: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(kind, f)| {
+            let kind = match kind {
+                Kind::Edited => "M",
+                Kind::Added => "A",
+                Kind::Deleted => "D",
+            };
+            let (a, d) = f.lines.unwrap_or_default();
+            add += a;
+            del += d;
+            let mut v = json!({ "path": f.path, "kind": kind, "add": a, "del": d });
+            if f.lines.is_none() {
+                v["binary"] = json!(true);
+            }
+            v
+        })
+        .collect();
+    json!({ "files": list, "add": add, "del": del })
+}
+
+/// One file's part of a patch (from its `diff --git` line to the next), None when it has none.
+pub fn file_patch(patch: &str, path: &str) -> Option<String> {
+    let head = format!("diff --git a/{path} b/{path}\n");
+    let start = if patch.starts_with(&head) { 0 } else { patch.find(&format!("\n{head}"))? + 1 };
+    let rest = &patch[start..];
+    let end = rest[head.len()..].find("\ndiff --git ").map_or(rest.len(), |i| head.len() + i + 1);
+    Some(rest[..end].to_string())
 }
 
 /// The summary and patch of a task's worktrees (folder, base). None when there is nothing to show:

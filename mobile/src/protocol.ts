@@ -13,6 +13,74 @@ export interface PaneRequest {
   text: string;
   /** Numbered choices shown under the question, when the agent offers them. */
   options?: RequestOption[];
+  /** Feature `form`: the whole form from `offset` on, answered at once with `answer`. */
+  form?: Form;
+}
+
+/** A form of questions (feature `form`): the phone steps through them and sends every answer at once. */
+export interface Form {
+  id: string;
+  /** Questions answered before (on the desktop): not in `questions`. */
+  offset: number;
+  questions: FormQuestion[];
+}
+export interface FormQuestion {
+  header: string;
+  question: string;
+  options: { label: string; detail?: string }[];
+  multi: boolean;
+}
+
+/** Protocol extensions a machine answers (`welcome.features`); see "Features" in docs/mobile/protocol.md. */
+export type Feature = "pr" | "mode" | "ultracode" | "start.worktree" | "form" | "plan" | "stats" | "changes" | "usage.accounts" | "push.prefs";
+
+/** Feature `pr`: the pull request of the thread's branch. */
+export interface PullRequest {
+  number: number;
+  title: string;
+  url: string;
+  state: "open" | "draft" | "merged" | "closed";
+  checks: "passed" | "running" | "failed" | null;
+}
+
+/** Feature `plan`: one item of the agent's plan. */
+export interface PlanItem {
+  text: string;
+  status: "pending" | "in_progress" | "completed" | string;
+}
+
+/** Feature `stats`: the running or last turn's tokens and speed. */
+export interface TurnStats {
+  in: number;
+  out: number;
+  /** Percent of the input read from the cache. */
+  cached: number;
+  tps: number | null;
+  ms: number | null;
+  live: boolean;
+}
+
+/** Feature `changes`: a thread's changed files. */
+export interface ChangedFile {
+  path: string;
+  kind: "M" | "A" | "D";
+  add: number;
+  del: number;
+  binary?: boolean;
+}
+export interface Changes {
+  paneId: string;
+  branch: string | null;
+  base: string | null;
+  files: ChangedFile[];
+  add: number;
+  del: number;
+}
+
+export interface ModeOption {
+  id: string;
+  label: string;
+  hint: string;
 }
 
 /** "Type something." / "Other" rows open a text field instead of answering. */
@@ -32,6 +100,12 @@ export interface PaneConfig {
   yolo?: boolean;
   cwd?: string | null;
   branch?: string | null;
+  /** Feature `mode`: the mode's id (for `pane.set {mode}`) and the modes the chat offers. */
+  modeId?: string;
+  modes?: ModeOption[];
+  /** Feature `ultracode`: on, and whether the model takes it. */
+  ultracode?: boolean;
+  ultracodeOk?: boolean;
 }
 
 /** The desktop's color theme (winfer's themes.json entry), so the phone matches it. */
@@ -75,6 +149,15 @@ export interface Pane {
   home?: boolean;
   /** Home's tasks, as the desktop's Home panel lists them (on the Home pane only). Older desktops don't send it. */
   tasks?: HomeTask[];
+  /** Feature `pr`: the thread's pull request. */
+  pr?: PullRequest | null;
+  /** Feature `plan`: the agent's plan. */
+  plan?: PlanItem[] | null;
+  /** Feature `stats`: the turn's tokens and speed. */
+  stats?: TurnStats | null;
+  /** The thread's branch (its worktree's) and the folder's checked-out branch otherwise. */
+  branch?: string | null;
+  head?: string | null;
 }
 
 export type TaskStage = "planning" | "running" | "checking" | "needs-you" | "ready" | "merged" | "failed" | "cancelled";
@@ -193,6 +276,8 @@ export interface UsageAccount {
   label: string;
   at: number;
   windows: UsageWindow[];
+  /** Feature `usage.accounts`: the account new sessions use. */
+  active?: boolean;
 }
 
 /** An agent's plan limits: `pooled` (several accounts combined) and each account's. */
@@ -273,8 +358,14 @@ export type PhoneMsg =
   | { t: "config.get"; paneId: string }
   | { t: "models.get"; provider: string }
   | { t: "usage.get"; range?: UsageRange }
-  | { t: "pane.set"; paneId: string; model?: string; effort?: string }
-  | { t: "pane.new"; workspaceId: string; provider?: string; text?: string; model?: string; effort?: string }
+  | { t: "pane.set"; paneId: string; model?: string; effort?: string; mode?: string; ultracode?: boolean }
+  | { t: "pane.new"; workspaceId: string; provider?: string; text?: string; model?: string; effort?: string; mode?: string; worktree?: boolean }
+  // Features `form`, `changes`, `usage.accounts`, `push.prefs`.
+  | { t: "answer"; paneId: string; formId: string; answers: string[] }
+  | { t: "changes.get"; paneId: string }
+  | { t: "changes.diff"; paneId: string; path: string }
+  | { t: "usage.set"; autoSwitch: boolean }
+  | { t: "push.prefs"; prefs: Record<string, boolean> }
   | { t: "pane.archive"; paneId: string; restore?: boolean }
   | { t: "pane.close"; paneId: string }
   | { t: "bg.stop"; paneId: string; taskId: string }
@@ -403,13 +494,15 @@ export type StreamMsg =
   | { t: "panel.error"; feed: "browser" | "android"; error: string; workspaceId?: string; tab?: string };
 
 export type DesktopMsg =
-  | { t: "welcome"; id?: string; desktop: string; version: string; vapidPublicKey: string; server?: boolean }
+  | { t: "welcome"; id?: string; desktop: string; version: string; vapidPublicKey: string; server?: boolean; features?: string[]; pushCategories?: string[]; pushPrefs?: Record<string, boolean> | null }
   | { t: "panes"; id?: string; panes: Pane[]; workspaces?: Workspace[]; providers?: Provider[]; defaultProvider?: string; theme?: Theme; compactTools?: boolean; showBgNotes?: boolean }
   | { t: "status"; pane: Pane; silent?: boolean }
   | { t: "thread"; id?: string; paneId: string; messages: Message[]; source: ThreadSource }
   | { t: "config"; id?: string; paneId: string; models: ModelOption[] }
   | { t: "models"; id?: string; provider: string; models: ModelOption[]; defaultModel?: string | null; defaultEffort?: string | null; defaultEfforts?: string[] }
-  | { t: "usage"; id?: string; providers: UsageProvider[]; tokens?: UsageTokens | null; now: number }
+  | { t: "usage"; id?: string; providers: UsageProvider[]; tokens?: UsageTokens | null; now: number; autoSwitch?: boolean }
+  | ({ t: "changes"; id?: string } & Changes)
+  | { t: "diff"; id?: string; paneId: string; path: string; diff: string; cut?: boolean }
   | { t: "ack"; id: string; ok: boolean; error?: string; paneId?: string; value?: unknown; received?: number }
   | { t: "error"; id?: string; error: string }
   | StreamMsg;

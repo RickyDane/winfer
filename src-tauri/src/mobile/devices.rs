@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::vault::values;
 
@@ -29,12 +30,48 @@ pub struct Device {
     pub paired: bool,
     #[serde(default)]
     pub push_subscription: Option<Value>,
+    /// Which kinds of pushes this phone wants (`PUSH_CATEGORIES`); a kind it never set is on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub push_prefs: BTreeMap<String, bool>,
+}
+
+/// The kinds of pushes a phone can turn off one by one: an agent needs you (approval or
+/// question), finished, or stopped with an error.
+pub const PUSH_CATEGORIES: [&str; 3] = ["needs", "ready", "error"];
+
+/// The push kind of a status a push goes out for.
+pub fn push_category(status: &str) -> Option<&'static str> {
+    match status {
+        "needs-input" => Some("needs"),
+        "done" => Some("ready"),
+        "error" => Some("error"),
+        _ => None,
+    }
 }
 
 impl Device {
     /// A pairing link nobody used in time.
     pub fn expired(&self, now: u64) -> bool {
         !self.paired && now.saturating_sub(self.created_at) > PAIR_TTL_MS
+    }
+
+    /// Whether this phone wants a push for `status`.
+    pub fn wants_push(&self, status: &str) -> bool {
+        push_category(status).is_some_and(|c| self.push_prefs.get(c).copied().unwrap_or(true))
+    }
+
+    /// The phone's choices, every kind listed (unset ones on).
+    pub fn push_prefs_json(&self) -> Value {
+        Value::Object(PUSH_CATEGORIES.iter().map(|c| (c.to_string(), Value::Bool(self.push_prefs.get(*c).copied().unwrap_or(true)))).collect())
+    }
+
+    /// Takes the known kinds from a phone's `push.prefs`; others are ignored.
+    pub fn set_push_prefs(&mut self, prefs: &Value) {
+        for c in PUSH_CATEGORIES {
+            if let Some(on) = prefs[c].as_bool() {
+                self.push_prefs.insert(c.to_string(), on);
+            }
+        }
     }
 }
 
@@ -93,6 +130,7 @@ mod tests {
             last_seen: None,
             paired: false,
             push_subscription: None,
+            push_prefs: Default::default(),
         };
         save(std::slice::from_ref(&device)).unwrap();
         assert_eq!(load(), [device.clone()]);
@@ -101,6 +139,18 @@ mod tests {
         assert!(!Device { paired: true, ..device }.expired(u64::MAX));
         save(&[]).unwrap();
         assert!(load().is_empty());
+    }
+
+    #[test]
+    fn push_prefs_default_on_and_filter_statuses() {
+        let mut d = Device { device_id: "d".into(), room_id: "r".into(), key: "k".into(), name: "P".into(), created_at: 0, last_seen: None, paired: true, push_subscription: None, push_prefs: Default::default() };
+        assert!(d.wants_push("done") && d.wants_push("needs-input") && d.wants_push("error") && !d.wants_push("working"));
+        d.set_push_prefs(&serde_json::json!({ "ready": false, "bogus": false, "error": "no" }));
+        assert!(!d.wants_push("done") && d.wants_push("error") && d.wants_push("needs-input"));
+        assert_eq!(d.push_prefs_json(), serde_json::json!({ "needs": true, "ready": false, "error": true }));
+        // Pairings saved before push kinds existed read as all on.
+        let old: Device = serde_json::from_str(r#"{"deviceId":"d","roomId":"r","key":"k","name":"P","createdAt":0}"#).unwrap();
+        assert!(old.push_prefs.is_empty() && old.wants_push("done"));
     }
 
     #[test]

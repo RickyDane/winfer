@@ -8,11 +8,22 @@ export interface Thread {
   loadedAt: number;
 }
 
+/** What a machine said when the phone connected (`features`: protocol extensions it answers). */
+export interface Welcome {
+  desktop: string;
+  version: string;
+  vapidPublicKey: string;
+  server?: boolean;
+  features?: string[];
+  pushCategories?: string[];
+  pushPrefs?: Record<string, boolean> | null;
+}
+
 export interface ClientState {
   socket: "connecting" | "open" | "closed";
   /** null until the relay reports presence. */
   desktopOnline: boolean | null;
-  welcome: { desktop: string; version: string; vapidPublicKey: string; server?: boolean } | null;
+  welcome: Welcome | null;
   panes: Pane[];
   /** The desktop's workspaces (empty from desktops that don't send them). */
   workspaces: Workspace[];
@@ -140,7 +151,10 @@ export abstract class BaseClient implements DesktopClient {
     for (const fn of this.streams) fn(msg);
     switch (msg.t) {
       case "welcome":
-        this.set({ welcome: { desktop: msg.desktop, version: msg.version, vapidPublicKey: msg.vapidPublicKey, server: msg.server }, error: null });
+        this.set({
+          welcome: { desktop: msg.desktop, version: msg.version, vapidPublicKey: msg.vapidPublicKey, server: msg.server, features: msg.features, pushCategories: msg.pushCategories, pushPrefs: msg.pushPrefs },
+          error: null,
+        });
         if (msg.server !== undefined) this.onServer(msg.server);
         break;
       case "panes":

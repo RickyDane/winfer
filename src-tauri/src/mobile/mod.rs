@@ -128,6 +128,21 @@ pub fn set_headless() {
     HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What this machine's phones may use beyond protocol v1 (`welcome.features`): the app that
+/// answers `mobile://request` names its own (`set_features`); `push.prefs` is handled here.
+static FEATURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Names the protocol extensions the host answers (docs/mobile/protocol.md, "Features").
+pub fn set_features(features: &[&str]) {
+    *FEATURES.lock().unwrap() = features.iter().map(|f| f.to_string()).collect();
+}
+
+fn features() -> Vec<String> {
+    let mut all = vec!["push.prefs".to_string()];
+    all.extend(FEATURES.lock().unwrap().iter().filter(|f| *f != "push.prefs").cloned());
+    all
+}
+
 /// This machine's name in pair links (a phone shows it).
 static NAME: OnceLock<String> = OnceLock::new();
 
@@ -235,6 +250,11 @@ impl Mobile {
                         device.push_subscription = None;
                         Some(json!({"t": "ack", "id": id, "ok": true}))
                     }
+                    "push.prefs" if msg["prefs"].is_object() => {
+                        device.set_push_prefs(&msg["prefs"]);
+                        Some(json!({"t": "ack", "id": id, "ok": true, "value": device.push_prefs_json()}))
+                    }
+                    "push.prefs" => Some(json!({"t": "ack", "id": id, "ok": false, "error": "no prefs"})),
                     _ => {
                         let _ = crate::diagnostics::emit_logged(&self.app, "mobile://request", json!({"device": device_id, "msg": msg}));
                         return;
@@ -242,6 +262,7 @@ impl Mobile {
                 }
             }
         };
+        let push_prefs = self.devices.lock().unwrap().iter().find(|d| d.device_id == device_id).map(Device::push_prefs_json);
         self.persist();
         self.changed();
         match reply {
@@ -255,6 +276,10 @@ impl Mobile {
                     "vapidPublicKey": crypto::b64(&self.vapid().public),
                     // A server (winferd): the phone says so when it's offline.
                     "server": HEADLESS.load(std::sync::atomic::Ordering::Relaxed),
+                    // Extensions this machine answers; a phone hides what isn't listed.
+                    "features": features(),
+                    "pushCategories": devices::PUSH_CATEGORIES,
+                    "pushPrefs": push_prefs,
                 });
                 self.send_to(device_id, &welcome);
                 // The webview answers with the panes.
@@ -314,7 +339,7 @@ impl Mobile {
             .lock()
             .unwrap()
             .iter()
-            .filter(|d| d.paired)
+            .filter(|d| d.paired && d.wants_push(status))
             .filter_map(|d| Some((d.device_id.clone(), d.push_subscription.clone()?)))
             .collect();
         if targets.is_empty() {
@@ -461,6 +486,7 @@ pub fn mobile_pair_start() -> Result<Pairing, String> {
         last_seen: None,
         paired: false,
         push_subscription: None,
+        push_prefs: Default::default(),
     };
     let link = pair_link(&m.relay_url(), &device.room_id, &device.key, &device.device_id, desktop_name());
     let qr = qrcode::QrCode::new(link.as_bytes()).map_err(|e| e.to_string())?;

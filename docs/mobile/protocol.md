@@ -59,8 +59,9 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 | `choose` | `paneId`, `option` (an option's `n`), `text?` (answer for a "Type something" row) | `ack` |
 | `config.get` | `paneId` | `config` (`models: {id, name, detail?, efforts[]}[]`; empty unless the pane is a winfer code chat) |
 | `models.get` | `provider` (an id from `providers`) | `models` (`provider`, `models: {id, name, detail?, efforts[]}[]`, `defaultModel?`, `defaultEffort?`, `defaultEfforts?`) |
-| `pane.set` | `paneId`, `model?` (a model `id`), `effort?` (one of that model's `efforts`) | `ack` |
-| `pane.new` | `workspaceId`, `provider?` (an id from `providers`; default: the desktop's default agent), `text?` (first message), `model?`, `effort?` | `ack` + `paneId` |
+| `pane.set` | `paneId`, `model?` (a model `id`), `effort?` (one of that model's `efforts`), `mode?` (feature `mode`: an id from `config.modes`), `ultracode?` (feature `ultracode`) | `ack` |
+| `pane.new` | `workspaceId`, `provider?` (an id from `providers`; default: the desktop's default agent), `text?` (first message), `model?`, `effort?`, `mode?` (WinferCode chats: a `Mode` id), `worktree?` (feature `start.worktree`: `true` new worktree, `false` current branch; absent: the project's setting) | `ack` + `paneId` |
+| `usage.get` | `range?` (`24h`/`7d`/`30d`/`90d`) | `usage` (`providers`, `tokens?`, `now`; feature `usage.accounts` adds `autoSwitch` and `accounts[].active`) |
 | `pane.archive` | `paneId`, `restore?` (default `false`: archive; `true`: restore from archive) | `ack` |
 | `pane.close` | `paneId` | `ack` |
 | `push.subscribe` | `subscription` (PushSubscription JSON) | `ack` |
@@ -70,7 +71,7 @@ JSON object, `t` = type. Requests carry `id` (string); replies echo it.
 
 | t | fields |
 |---|---|
-| `welcome` | `id`, `desktop` (name), `version`, `vapidPublicKey` (base64url, uncompressed P-256) |
+| `welcome` | `id`, `desktop` (name), `version`, `vapidPublicKey` (base64url, uncompressed P-256), `server?`, `features?: string[]` (see "Features"), `pushCategories?: string[]`, `pushPrefs?: Record<string, boolean>` |
 | `panes` | `id?`, `panes: Pane[]` (every workspace's, in desktop order), `workspaces: {id, name, active}[]`, `providers: {id, name}[]` (installed agents), `defaultProvider`, `theme?: {id, mode, ui}` (the desktop's themes.json entry; the phone wears its colors), `compactTools?: boolean` (desktop's compact tool calls setting, default true) — the whole mirror; sent on `panes.get` and whenever panes come, go or move, or workspaces or agents change |
 | `status` | `pane: Pane`, `silent?` (pushed whenever a pane's status/message/request changes; `silent: true` for other changes such as a new title, which never push a notification) |
 | `thread` | `id?` (absent for live updates), `paneId`, `messages: Message[]`, `source` (`claude`/`codex`/`opencode`/`winfer`/`screen`) |
@@ -104,6 +105,27 @@ interface Message {
   report?: Report;        // tools: a `visualize` call's validated report (see mobile/src/protocol.ts); the phone draws it as charts/tables instead of a tool row
 }
 ```
+
+## Features (v1 extensions)
+
+`welcome.features` lists the extensions a machine answers. Everything below is optional both ways:
+a desktop without a feature leaves its fields out and answers its requests `unknown request …`;
+a phone hides what its machine's `welcome` doesn't list (with several machines, per machine), and
+ignores fields it doesn't know. A new phone talking to an older desktop sees no `features` and
+behaves as before; an older phone ignores the new fields and never sends the new requests.
+
+| feature | what |
+|---|---|
+| `pr` | `Pane.pr?: {number, title, url, state: "open"\|"draft"\|"merged"\|"closed", checks: "passed"\|"running"\|"failed"\|null} \| null`: the pull request of the thread's branch (its worktree's, else the folder's checked-out branch; never `main`/`master`/`develop`), from the desktop's `gh pr list` cache (refreshed every 2 min while the sidebar shows or a phone is connected) |
+| `mode` | `config.modeId` (`ask`, `auto-edit`, `plan`, `yolo-plan`, `yolo`), `config.modes: {id, label, hint}[]`; `pane.set {mode}` changes a WinferCode chat's mode |
+| `ultracode` | `config.ultracode` (on), `config.ultracodeOk` (the model supports it); `pane.set {ultracode: bool}` |
+| `start.worktree` | `pane.new {worktree}` (and `mode`, `attachments` as `send`'s) |
+| `form` | `request.form?: {id, offset, questions: {header, question, options: {label, detail?}[], multi}[]}` on a question that is part of a form (WinferCode chats and `ask_user`): the questions from `offset` on. The phone steps through them (Back / Skip / Next, answers kept on the phone) and sends `answer {paneId, formId, answers: string[]}` once, one per question in `questions`; `""` skips one (the agent reads `(skipped)`). `ack ok:false` when the form is gone. `choose` keeps working, one question at a time |
+| `plan` | `Pane.plan?: {text, status: "pending"\|"in_progress"\|"completed"\|…}[] \| null`: the agent's todo list (WinferCode chats) |
+| `stats` | `Pane.stats?: {in, out, cached (% of input from cache), tps \| null, ms \| null, live} \| null`: the running or last turn's tokens and speed (WinferCode chats), sent at most every 3 s while a turn streams |
+| `changes` | `changes.get {paneId}` → `changes {paneId, branch, base, files: {path, kind: "M"\|"A"\|"D", add, del, binary?}[], add, del}` (merge-base with the base branch to the working tree, untracked files included; read off the UI thread); `changes.diff {paneId, path}` → `diff {paneId, path, diff, cut?}` (that file's unified diff, at most 256 KB) |
+| `usage.accounts` | `usage.autoSwitch` (move an agent to its next account at a limit) and `accounts[].active` (the account new sessions use); `usage.set {autoSwitch: bool}` → `ack` |
+| `push.prefs` | `welcome.pushCategories` (`needs`: approvals and questions, `ready`: finished, `error`), `welcome.pushPrefs` (this phone's, unset kinds on); `push.prefs {prefs: {needs?, ready?, error?}}` → `ack` with `value` (all of them). The push sender skips a phone for kinds it turned off. Handled by the relay side, so servers (winferd) list it too |
 
 ### Home and its tasks
 
@@ -176,7 +198,7 @@ follows how long acks take. Browser frames are screenshots of the tab's viewport
 
 ## Push
 
-Desktop holds a VAPID P-256 keypair (keychain, account `mobile-vapid`) and sends Web Push (RFC 8291 aes128gcm, RFC 8292 VAPID, `TTL: 3600`, `Urgency: high`) directly to each device's subscription on transitions to `done`, `needs-input`, `error` — throttled to 1 per pane per 5 s. Only while the user is away from the desktop: no winfer window is focused, or one is but had no key, click or scroll for 60 min (the webview reports input via `mobile_activity`, at most every 20 s). VAPID `sub` = `mailto:noreply@winfer.dev`.
+Desktop holds a VAPID P-256 keypair (keychain, account `mobile-vapid`) and sends Web Push (RFC 8291 aes128gcm, RFC 8292 VAPID, `TTL: 3600`, `Urgency: high`) directly to each device's subscription on transitions to `done`, `needs-input`, `error` — throttled to 1 per pane per 5 s, and only to phones that didn't turn that kind off (`push.prefs`). Only while the user is away from the desktop: no winfer window is focused, or one is but had no key, click or scroll for 60 min (the webview reports input via `mobile_activity`, at most every 20 s). VAPID `sub` = `mailto:noreply@winfer.dev`.
 
 Payload JSON: `{"title":"<pane title>","body":"<message or status>","paneId":"…","status":"…"}`.
 The service worker shows it and opens `/#/pane/<paneId>` on click. `404`/`410` from the push service → drop that subscription.
