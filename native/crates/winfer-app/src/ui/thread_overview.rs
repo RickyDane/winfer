@@ -45,6 +45,11 @@ pub fn is_thread_tile(tile_id: &str) -> bool {
 /// The panes that make `task` an archived thread: every one of its agents still open is in the
 /// archive (a remote thread: its mirror here). Empty: the thread is live.
 pub(super) fn archived_thread_panes<'a>(state: &'a AppState, task: &HomeTask) -> Vec<&'a Pane> {
+    // A forked thread's orchestrator runs while the task is open: it's archived only once that
+    // stopped too, not when just its agents went to the archive.
+    if task.mode == TaskMode::Fork && task.stage.open() {
+        return Vec::new();
+    }
     let own = task.panes.iter().filter_map(|id| state.pane(id));
     if task.mode != TaskMode::Remote {
         let own: Vec<&Pane> = own.collect();
@@ -1841,6 +1846,19 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn a_running_fork_is_not_archived_while_its_orchestrator_runs() {
+        let mut s = AppState::new();
+        s.seed_home_workspace();
+        let ws = s.active_workspace_id.clone();
+        let sub = s.add_pane("winfer", AddPane { workspace_id: Some(ws.clone()), headless: true, ..Default::default() });
+        s.archive_pane(&sub);
+        let running = task("f", 1, Some(&ws), TaskMode::Fork, Stage::Running, vec![sub.clone()]);
+        assert!(archived_thread_panes(&s, &running).is_empty());
+        let stopped = task("f", 1, Some(&ws), TaskMode::Fork, Stage::Cancelled, vec![sub.clone()]);
+        assert_eq!(archived_thread_panes(&s, &stopped).len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
     fn archived_threads_show_in_the_archive_only_until_restored() {
         let mut s = AppState::new();
         s.seed_home_workspace();
@@ -1850,7 +1868,8 @@ mod tests {
         let tasks = vec![
             task("a", 1, Some(&ws), TaskMode::Light, Stage::Running, vec![a.clone()]),
             task("b", 2, Some(&ws), TaskMode::Light, Stage::Merged, vec![b.clone(), b_sub.clone()]),
-            task("f", 3, Some(&ws), TaskMode::Fork, Stage::Running, vec![fork_sub.clone()]),
+            // A fork whose orchestrator stopped (merged): archived once its agents are.
+            task("f", 3, Some(&ws), TaskMode::Fork, Stage::Merged, vec![fork_sub.clone()]),
         ];
         let build = |s: &AppState| build_threads(s, &tasks, &HashMap::new(), 1_000);
         let ids = |items: &[super::super::threads::ThreadItem]| {

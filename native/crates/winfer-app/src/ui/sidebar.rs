@@ -497,6 +497,12 @@ pub(super) fn thread_subtitle_branch(thread_branch: Option<&str>, workspace_bran
     format_branch(thread_branch).or_else(|| format_branch(workspace_branch))
 }
 
+/// Keeps the first archived pane of each thread (by its task number); panes of no thread stay.
+pub(super) fn one_per_thread<T>(list: Vec<(String, bool, T, Option<u32>)>) -> Vec<(String, bool, T, Option<u32>)> {
+    let mut seen = HashSet::new();
+    list.into_iter().filter(|(_, _, _, n)| n.is_none_or(|n| seen.insert(n))).collect()
+}
+
 /// Collects archived panes across local workspaces, filtered by optional search query and
 /// workspace filter key.
 pub(super) fn filter_archived_panes<'a>(
@@ -2142,6 +2148,8 @@ impl Root {
                 .into_iter()
                 .map(|(ws, entry)| (ws.name.clone(), ws.is_no_project(), entry.pane.clone(), entry.task_number))
                 .collect();
+            // One row (and one count) per thread, like the Archived view.
+            let list = one_per_thread(list);
             (list, searching || section_open(s, "archived", false))
         };
         if !archived.is_empty() {
@@ -2501,6 +2509,19 @@ mod tests {
         assert_eq!(archived.len(), 3);
         let summary: Vec<(&str, Option<u32>)> = archived.iter().map(|a| (a.pane.id.as_str(), a.task_number)).collect();
         assert_eq!(summary, vec![("arch-task", Some(2)), ("arch-two", Some(2)), ("arch-other", None)]);
+    }
+
+    #[test]
+    fn archived_section_lists_and_counts_one_row_per_thread() {
+        let list = vec![
+            ("ws".to_string(), false, "a", Some(2)),
+            ("ws".to_string(), false, "b", Some(2)),
+            ("ws".to_string(), false, "c", None),
+            ("ws".to_string(), false, "d", Some(5)),
+            ("ws".to_string(), false, "e", None),
+        ];
+        let kept: Vec<&str> = super::one_per_thread(list).into_iter().map(|r| r.2).collect();
+        assert_eq!(kept, vec!["a", "c", "d", "e"]);
     }
 
     #[test]
